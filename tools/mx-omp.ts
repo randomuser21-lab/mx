@@ -1,0 +1,281 @@
+/**
+ * Native OMP extension: exposes mx workers as first-class tools.
+ *
+ * Load with: omp -e /path/to/tools/mx-omp.ts
+ * Scheduled: a `start` beside it, or `omp -e mx-omp` after installation.
+ */
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+// mx rewrites the placeholder below with the absolute path of the binary when
+// installing the extension, so it works even when mx is not on PATH.
+const MX_BIN = "__MX_BIN__";
+
+function mxBinary(): string {
+  const fromEnv = process.env.MX_BIN;
+  if (fromEnv) return fromEnv;
+  return MX_BIN === "__MX_BIN__" ? "mx" : MX_BIN;
+}
+
+async function runMx(
+  args: string[],
+  cwd: string,
+  signal: AbortSignal | undefined,
+): Promise<{ code: number; output: string }> {
+  const proc = Bun.spawn([mxBinary(), ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    signal,
+  });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  const code = await proc.exited;
+  return { code, output: `${stdout}${stderr}`.trim() };
+}
+
+export default function mxExtension(pi: ExtensionAPI) {
+  const z = pi.zod;
+
+  // No global registration guard: omp already dedupes by realpath, and
+  // factories are deliberately re-run for each child session. A global flag
+  // would silently hide every mx tool from sub-agents.
+  const project = process.env.MX_PROJECT;
+  const worker = process.env.MX_AGENT;
+  const base = project || process.cwd();
+  const rootArgs = (root?: string) => ["--root", root || base];
+
+  pi.registerTool({
+    name: "spawn_worker",
+    label: "Spawn mx worker",
+    description:
+      "Start an mx worker: an isolated tmux session running its own harness, " +
+      "separate from this process. Complements built-in subagents; use it for " +
+      "persistent work that should stay visible in the mx dashboard.",
+    parameters: z.object({
+      name: z.string().describe("Short unique name, for example auth-review"),
+      harness: z
+        .enum(["claude", "codex", "pi", "omp"])
+        .optional()
+        .describe("Harness to run in the worker"),
+      task: z.string().describe("Self-contained work for the worker"),
+      directory: z.string().optional().describe("Working directory"),
+    }),
+    approval: "exec",
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const args = [
+        ...rootArgs(),
+        "worker",
+        "spawn",
+        "--name",
+        params.name,
+        "--task",
+        params.task,
+      ];
+      // Let mx apply general.default_harness when the caller omits it, so
+      // OMP and Codex behave identically.
+      if (params.harness) args.push("--harness", params.harness);
+      if (params.directory) args.push("--dir", params.directory);
+      const result = await runMx(args, ctx.cwd || base, signal);
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              result.output ||
+              (result.code === 0 ? "worker started" : `mx exited with ${result.code}`),
+          },
+        ],
+        isError: result.code !== 0,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "list_workers",
+    label: "List mx workers",
+    description: "List mx workers with status, harness and parent, as JSON.",
+    parameters: z.object({}),
+    approval: "read",
+    loadMode: "essential",
+    async execute(_id, _params, signal, _onUpdate, ctx) {
+      const result = await runMx(
+        [...rootArgs(), "worker", "list", "--json"],
+        ctx.cwd || base,
+        signal,
+      );
+      return {
+        content: [{ type: "text", text: result.output }],
+        isError: result.code !== 0,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "read_worker",
+    label: "Read mx worker",
+    description: "Read the current terminal output of an mx worker.",
+    parameters: z.object({ name: z.string().describe("Worker name") }),
+    approval: "read",
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const result = await runMx(
+        [...rootArgs(), "worker", "capture", params.name],
+        ctx.cwd || base,
+        signal,
+      );
+      return {
+        content: [{ type: "text", text: result.output }],
+        isError: result.code !== 0,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "message_worker",
+    label: "Message mx worker",
+    description: "Send a message to a running mx worker session.",
+    parameters: z.object({
+      name: z.string().describe("Worker name"),
+      message: z.string().describe("Text to send"),
+    }),
+    approval: "exec",
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const result = await runMx(
+        [...rootArgs(), "worker", "send", params.name, params.message],
+        ctx.cwd || base,
+        signal,
+      );
+      return {
+        content: [{ type: "text", text: result.output || "sent" }],
+        isError: result.code !== 0,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "message_parent",
+    label: "Message parent worker",
+    description:
+      "Send a message to the worker that spawned this session. Use it to " +
+      "report progress or ask a question.",
+    parameters: z.object({ message: z.string() }),
+    approval: "exec",
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const r = await runMx(
+        [...rootArgs(), "worker", "send", process.env.MX_PARENT || "", params.message],
+        ctx.cwd || base,
+        signal,
+      );
+      return {
+        content: [{ type: "text", text: r.output || "sent" }],
+        isError: r.code !== 0,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "message_children",
+    label: "Message child workers",
+    description: "Send one message to all direct child workers of this session.",
+    parameters: z.object({ message: z.string() }),
+    approval: "exec",
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const children = await runMx(
+        [...rootArgs(), "worker", "list", "--json"],
+        ctx.cwd || base,
+        signal,
+      );
+      // The CLI prints a bare array and the MCP tool wraps it in
+      // `{workers: [...]}`; accept both instead of silently seeing none.
+      type Row = { name: string; parent?: string };
+      let rows: Row[] = [];
+      try {
+        const raw = JSON.parse(children.output);
+        rows = Array.isArray(raw) ? (raw as Row[]) : ((raw.workers ?? []) as Row[]);
+      } catch {
+        return { content: [{ type: "text", text: "cannot list workers" }], isError: true };
+      }
+      const me = process.env.MX_AGENT || "";
+      const kids = rows.filter(w => w.parent === me).map(w => w.name);
+      if (kids.length === 0) {
+        return { content: [{ type: "text", text: "no children" }] };
+      }
+      const results = [];
+      for (const name of kids) {
+        const r = await runMx(
+          [...rootArgs(), "worker", "send", name, params.message],
+          ctx.cwd || base,
+          signal,
+        );
+        results.push(`${name}:${r.code === 0 ? "ok" : "fail"}`);
+      }
+      return { content: [{ type: "text", text: results.join(", ") }] };
+    },
+  });
+
+  pi.registerTool({
+    name: "wait_workers",
+    label: "Wait for mx workers",
+    description:
+      "Wait for workers to finish, server-side, up to timeout_seconds. " +
+      "Use this instead of calling list_workers in a loop.",
+    parameters: z.object({
+      names: z.array(z.string()).optional(),
+      timeout_seconds: z.number().optional(),
+    }),
+    approval: "read",
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const args = [...rootArgs(), "worker", "wait"];
+      if (params.timeout_seconds) args.push("--timeout", String(params.timeout_seconds));
+      if (params.names?.length) args.push(...params.names);
+      const r = await runMx(args, ctx.cwd || base, signal);
+      return {
+        content: [{ type: "text", text: r.output || "done" }],
+        isError: r.code !== 0,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "set_worker_status",
+    label: "Set mx worker status",
+    description: "Set a worker status: running, waiting, done, error or paused.",
+    parameters: z.object({
+      name: z.string(),
+      status: z.enum(["running", "waiting", "done", "error", "paused"]),
+    }),
+    approval: "write",
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const result = await runMx(
+        [...rootArgs(), "worker", "status", params.name, params.status],
+        ctx.cwd || base,
+        signal,
+      );
+      return {
+        content: [{ type: "text", text: result.output || "updated" }],
+        isError: result.code !== 0,
+      };
+    },
+  });
+
+  // Inject the mx capability into the system prompt itself, so the model knows
+  // about these tools even when the project has no AGENTS.md or CLAUDE.md.
+  pi.on("before_agent_start", async event => {
+    const identity = worker ? ` This session is mx worker ${worker}.` : "";
+    const note =
+      "You have the mx worker tools: spawn_worker, wait_workers, list_workers, read_worker, " +
+      "message_worker, message_parent, message_children, set_worker_status. " +
+      "Use spawn_worker when work should run in its own persistent tmux " +
+      "session with a separate harness; built-in subagents remain available " +
+      "for quick in-process tasks." + identity;
+    return { systemPrompt: [...event.systemPrompt, note] };
+  });
+}

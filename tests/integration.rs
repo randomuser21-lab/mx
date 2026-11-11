@@ -1,0 +1,432 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn mx() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_mx"))
+}
+
+struct Project {
+    dir: PathBuf,
+    logs: PathBuf,
+}
+
+impl Project {
+    fn new(tag: &str) -> Project {
+        let dir = std::env::temp_dir().join(format!(
+            "mx-it-{}-{}-{}",
+            tag,
+            std::process::id(),
+            crate::stamp()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        let logs = dir.join("tmux.log");
+        let fake = dir.join("tmux");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-L" ]; then shift 2; fi
+echo "$@" >> {log}
+case "$1" in
+  -V) echo "tmux 3.8"; exit 0 ;;
+  has-session) target="${{3#=}}"; grep -qx "$target" {state}; exit $? ;;
+  new-session) name=""; prev=""; for a in "$@"; do if [ "$prev" = "-s" ]; then name="$a"; fi; prev="$a"; done; echo "$name" >> {state}; exit 0 ;;
+  list-sessions) cat {state} 2>/dev/null; exit 0 ;;
+  list-panes) case "$*" in *#{{pane_dead}}*) sed 's/$/	0/' {state} ;; *) exit 0 ;; esac ;;
+  capture-pane) printf 'hello from fake pane\n'; exit 0 ;;
+  kill-session) name="${{3#=}}"; grep -v "^$name$" {state} > {state}.tmp 2>/dev/null; mv {state}.tmp {state} 2>/dev/null; exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+            log = shell_quote(&logs.display().to_string()),
+            state = shell_quote(&dir.join("sessions").display().to_string()),
+        );
+        fs::write(&fake, script).unwrap();
+        let mut perms = fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake, perms).unwrap();
+        Project { dir, logs }
+    }
+
+    fn run(&self, args: &[&str]) -> (bool, String, String) {
+        let path = format!(
+            "{}:{}",
+            self.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new(mx())
+            .args(args)
+            .current_dir(&self.dir)
+            .env("PATH", path)
+            .env_remove("MX_AGENT")
+            .env_remove("MX_PROJECT")
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
+    fn logged(&self) -> String {
+        fs::read_to_string(&self.logs).unwrap_or_default()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn write_config(dir: &Path) {
+    fs::create_dir_all(dir.join(".multiplexeur")).unwrap();
+    fs::write(
+        dir.join(".multiplexeur/config.toml"),
+        r#"
+[general]
+default_harness = "claude"
+session_prefix = "mx-"
+status_hint = false
+
+[harnesses.claude]
+label = "Claude Code"
+command = "echo"
+args = ["--fake"]
+prompt = "{task}"
+
+[harnesses.codex]
+label = "Codex"
+command = "echo"
+prompt = ""
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn init_creates_config_and_orchestrator_notes() {
+    let p = Project::new("init");
+    let (ok, out, err) = p.run(&["init"]);
+    assert!(ok, "{}", err);
+    assert!(out.contains("created"));
+    assert!(p.dir.join(".multiplexeur/config.toml").exists());
+    assert!(p.dir.join(".multiplexeur/ORCHESTRATOR.md").exists());
+    let cfg = fs::read_to_string(p.dir.join(".multiplexeur/config.toml")).unwrap();
+    assert!(cfg.contains("[harnesses.claude]"));
+    assert!(cfg.contains("prompt = \"{task}\""));
+}
+
+#[test]
+fn spawn_list_capture_and_kill() {
+    let p = Project::new("lifecycle");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run(&[
+        "spawn",
+        "--name",
+        "reviewer",
+        "--task",
+        "check the parser",
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("mx-reviewer"));
+    assert!(p.dir.join(".multiplexeur/workers").exists());
+    let log = p.logged();
+    assert!(log.contains("new-session -d -s mx-reviewer -c"));
+    assert!(
+        log.contains("set-environment -t =mx-reviewer MX_AGENT reviewer"),
+        "log was:\n{log}"
+    );
+    assert!(
+        log.contains("echo --fake") && !log.contains("--mcp-config"),
+        "log was:\n{log}"
+    );
+    assert!(
+        log.contains("check the parser") && log.contains("mx workers"),
+        "log was:\n{log}"
+    );
+
+    let (ok, out, err) = p.run(&["list"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("reviewer"));
+    assert!(out.contains("running"));
+    assert!(out.contains("check the parser"));
+
+    let (ok, out, err) = p.run(&["list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.trim().starts_with('['));
+    assert!(out.contains("\"session\":\"mx-reviewer\""));
+
+    let (ok, out, err) = p.run(&["capture", "reviewer"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("hello from fake pane"));
+
+    let (ok, _, err) = p.run(&["status", "reviewer", "done"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert!(out.contains("\"status\":\"done\""));
+
+    let (ok, _, err) = p.run(&["kill", "reviewer"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = p.run(&["list"]);
+    assert!(out.contains("killed"));
+}
+
+#[test]
+fn spawn_is_idempotent_and_validates_names() {
+    let p = Project::new("validation");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "same", "--task", "one"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["spawn", "--name", "same", "--task", "two"]);
+    assert!(!ok);
+    assert!(err.contains("already exists"));
+    let (ok, _, err) = p.run(&["spawn", "--name", "x", "--harness", "nope"]);
+    assert!(!ok);
+    assert!(err.contains("unknown harness"));
+    let (ok, _, err) = p.run(&["status", "same", "bogus"]);
+    assert!(!ok);
+    assert!(err.contains("invalid status"));
+}
+
+#[test]
+fn restart_recreates_the_same_agent() {
+    let p = Project::new("restart");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "worker", "--task", "do it"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["restart", "worker"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("worker restarted"));
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert_eq!(out.matches("\"name\":\"worker\"").count(), 1);
+    assert!(p.logged().matches("new-session -d -s mx-worker").count() >= 2);
+}
+
+#[test]
+fn status_done_can_infer_agent_from_environment() {
+    let p = Project::new("env");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "envagent", "--task", "x"]);
+    assert!(ok, "{err}");
+    let out = Command::new(mx())
+        .args(["status", "done"])
+        .current_dir(&p.dir)
+        .env("MX_AGENT", "envagent")
+        .env("MX_PROJECT", &p.dir)
+        .env("PATH", format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert!(out.contains("\"status\":\"done\""));
+}
+
+#[test]
+fn kill_without_forget_keeps_the_record_and_forget_removes_it() {
+    let p = Project::new("forget");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "gone", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    let (ok, _, err) = p.run(&["kill", "gone"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert!(out.contains("\"name\":\"gone\""));
+    assert!(out.contains("\"status\":\"killed\""));
+
+    let (ok, _, err) = p.run(&["spawn", "--name", "gone2", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["kill", "gone2", "--forget"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert!(!out.contains("\"name\":\"gone2\""));
+    assert!(!p.dir.join(".multiplexeur/workers").read_dir().unwrap().any(|e| {
+        e.ok()
+            .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("gone2")))
+            .unwrap_or(false)
+    }));
+}
+
+#[test]
+fn deleting_a_parent_deletes_its_children() {
+    let p = Project::new("cascade");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let parent_env = [("MX_AGENT", "lead")];
+    for name in ["child", "grand"] {
+        let mut cmd = Command::new(mx());
+        cmd.args(["worker", "spawn", "--name", name, "--task", "x"])
+            .current_dir(&p.dir)
+            .env("PATH", format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()))
+            .env("MX_PROJECT", &p.dir)
+            .env("MX_AGENT", if name == "child" { "lead" } else { "child" });
+        let _ = &parent_env;
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.is_empty());
+    let (ok, _, err) = p.run(&["worker", "kill", "lead", "--forget"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"lead\""), "{json}");
+    assert!(!json.contains("\"name\":\"child\""), "{json}");
+    assert!(!json.contains("\"name\":\"grand\""), "{json}");
+}
+
+#[test]
+fn install_omp_writes_one_discoverable_extension() {
+    let p = Project::new("inst-omp");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run(&["install", "omp"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("installed"));
+    let ext = p.dir.join(".omp/extensions/mx-omp.ts");
+    assert!(ext.exists());
+    assert!(!p.dir.join(".multiplexeur/omp/mx-omp.ts").exists());
+    let text = fs::read_to_string(&ext).unwrap();
+    assert!(text.contains("spawn_worker"));
+}
+
+#[test]
+fn install_codex_writes_config_once() {
+    let p = Project::new("inst-codex");
+    write_config(&p.dir);
+    let home = p.dir.join("codex-home");
+    fs::create_dir_all(&home).unwrap();
+    let out = Command::new(mx())
+        .args(["install", "codex"])
+        .current_dir(&p.dir)
+        .env("CODEX_HOME", &home)
+        .env("PATH", format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    assert_eq!(config.matches("[mcp_servers.mx]").count(), 1);
+    assert!(config.contains("tool_timeout_sec"));
+    // Re-running must not duplicate the table.
+    let out = Command::new(mx())
+        .args(["install", "codex"])
+        .current_dir(&p.dir)
+        .env("CODEX_HOME", &home)
+        .env("PATH", format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    assert_eq!(config.matches("[mcp_servers.mx]").count(), 1);
+}
+
+#[test]
+fn restore_recreates_only_missing_live_workers() {
+    let p = Project::new("restore");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alive", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "dead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "finished", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "status", "finished", "done"]);
+    assert!(ok, "{err}");
+
+    // Simulate a reboot: the tmux server lost every session except one.
+    fs::write(p.dir.join("sessions"), "mx-alive\n").unwrap();
+    let (ok, out, err) = p.run(&["restore"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("dead"), "{out}");
+    assert!(!out.contains("alive"), "{out}");
+    assert!(!out.contains("finished"), "{out}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(sessions.contains("mx-dead"));
+    assert!(!sessions.contains("mx-finished"));
+    let log = p.logged();
+    assert_eq!(log.matches("new-session -d -s mx-alive").count(), 1);
+}
+
+#[test]
+fn forget_removes_a_record_whose_filename_was_renamed() {
+    let p = Project::new("renamed");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "legacy", "--task", "x"]);
+    assert!(ok, "{err}");
+    let dir = p.dir.join(".multiplexeur/workers");
+    let original = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_str().unwrap().starts_with("legacy"))
+        .unwrap()
+        .path();
+    std::fs::rename(&original, dir.join("unrelated-name.json")).unwrap();
+
+    let (ok, _, err) = p.run(&["kill", "legacy", "--forget"]);
+    assert!(ok, "{err}");
+    assert!(!dir.join("unrelated-name.json").exists());
+}
+
+#[test]
+fn long_names_do_not_collide_on_session_names() {
+    let p = Project::new("collision");
+    write_config(&p.dir);
+    let a = "reviewer-with-a-very-long-shared-prefix-alpha";
+    let b = "reviewer-with-a-very-long-shared-prefix-bravo";
+    let (ok, out_a, err) = p.run(&["spawn", "--name", a, "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, out_b, err) = p.run(&["spawn", "--name", b, "--task", "y"]);
+    assert!(ok, "{err}");
+    assert_ne!(out_a.split_whitespace().next(), out_b.split_whitespace().next());
+    let (_, json, _) = p.run(&["list", "--json"]);
+    assert_eq!(json.matches("\"name\":").count(), 2);
+}
+
+#[test]
+fn explicit_status_survives_a_stopped_session() {
+    let p = Project::new("status");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "finished", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["status", "finished", "done"]);
+    assert!(ok, "{err}");
+    // Simulate the session disappearing outside mx (crash, manual kill).
+    std::fs::write(p.dir.join("sessions"), "").unwrap();
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert!(out.contains("\"status\":\"done\""), "{out}");
+}
+
+#[test]
+fn doctor_fails_when_the_default_harness_is_missing() {
+    let p = Project::new("doctor");
+    fs::create_dir_all(p.dir.join(".multiplexeur")).unwrap();
+    fs::write(
+        p.dir.join(".multiplexeur/config.toml"),
+        "[general]\ndefault_harness = \"claude\"\n\n[harnesses.claude]\ncommand = \"definitely-not-installed-mx\"\nprompt = \"{task}\"\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(!ok);
+    assert!(out.contains("missing"), "{out}");
+    assert!(err.contains("problem"), "{err}");
+}
+

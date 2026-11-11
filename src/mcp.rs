@@ -1,0 +1,641 @@
+//! Minimal MCP server over stdio.
+//!
+//! Harnesses discover mx as a native tool through their MCP support, so
+//! delegation is a tool call rather than a shell command they might skip.
+use crate::worker::{self, SpawnRequest};
+use crate::config::Config;
+use crate::registry;
+use crate::tmux::Tmux;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+/// MCP revisions this server can speak. The list is oldest to newest.
+const PROTOCOL_VERSIONS: &[&str] = &[
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+];
+const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Statuses accepted by the set_worker_status tool. This must stay in sync
+/// with the enum in its input schema.
+const WORKER_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
+
+pub struct Server {
+    root: PathBuf,
+    cfg: Config,
+    tmux: Tmux,
+    /// Name of the worker owning this MCP server. `--self`, or MX_AGENT.
+    agent: String,
+    /// Name of that worker's parent. `--parent`, or MX_PARENT.
+    parent: String,
+}
+
+impl Server {
+    pub fn new(root: PathBuf, cfg: Config, tmux: Tmux) -> Server {
+        let agent = std::env::var("MX_AGENT").unwrap_or_default();
+        let parent = std::env::var("MX_PARENT").unwrap_or_default();
+        Server {
+            root,
+            cfg,
+            tmux,
+            agent,
+            parent,
+        }
+    }
+
+    /// Build a server that already knows its owning worker, for hosts that do
+    /// not forward the worker environment to MCP children.
+    ///
+    /// `self_name` is the worker running this server; `parent_name` is the
+    /// worker that spawned it. Mixing them made `message_parent` self-send.
+    pub fn with_identity(
+        root: PathBuf,
+        cfg: Config,
+        tmux: Tmux,
+        self_name: String,
+        parent_name: String,
+    ) -> Server {
+        Server {
+            root,
+            cfg,
+            tmux,
+            agent: self_name,
+            parent: parent_name,
+        }
+    }
+
+    pub fn run(&mut self) -> Result<(), String> {
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout().lock();
+        for line in stdin.lock().lines() {
+            let line = line.map_err(|e| format!("cannot read MCP input: {}", e))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let response = self.handle_line(&line);
+            if let Some(response) = response {
+                stdout
+                    .write_all(response.as_bytes())
+                    .and_then(|_| stdout.write_all(b"\n"))
+                    .and_then(|_| stdout.flush())
+                    .map_err(|e| format!("cannot write MCP output: {}", e))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_line(&mut self, line: &str) -> Option<String> {
+        let request = match Value::parse(line) {
+            Ok(v) => v,
+            Err(_) => {
+                return Some(error_response(Value::Null, -32700, "parse error"));
+            }
+        };
+        let Some(obj) = request.as_object() else {
+            // A non-object request is malformed JSON-RPC, not a notification:
+            // answer so a waiting client does not hang.
+            return Some(error_response(Value::Null, -32600, "invalid request"));
+        };
+        let id = obj_get(obj, "id").cloned().unwrap_or(Value::Null);
+        let method = obj_get(obj, "method").and_then(Value::as_str).unwrap_or("");
+        // Notifications carry no id and must not receive a response.
+        if !obj.iter().any(|(k, _)| k == "id") {
+            return None;
+        }
+        match method {
+            "initialize" => {
+                let requested = obj_get(obj, "params")
+                    .and_then(Value::as_object)
+                    .and_then(|p| obj_get(p, "protocolVersion"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let protocol = if PROTOCOL_VERSIONS.contains(&requested) {
+                    requested
+                } else {
+                    LATEST_PROTOCOL_VERSION
+                };
+                Some(success(
+                    id,
+                    &format!(
+                        "{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"mx\",\"version\":{}}},\"instructions\":{}}}",
+                        registry::json_string(protocol),
+                        registry::json_string(env!("CARGO_PKG_VERSION")),
+                        registry::json_string(&crate::mcpconfig::instructions_body()),
+                    ),
+                ))
+            }
+            "tools/list" => Some(success(id, &tools_json())),
+            "tools/call" => {
+                let Some(params) = obj_get(obj, "params").and_then(Value::as_object) else {
+                    return Some(error_response(
+                        id,
+                        -32602,
+                        "invalid params: tools/call requires an object",
+                    ));
+                };
+                let Some(name) = obj_get(params, "name").and_then(Value::as_str) else {
+                    return Some(error_response(
+                        id,
+                        -32602,
+                        "invalid params: tools/call requires a string name",
+                    ));
+                };
+                if name.is_empty() {
+                    return Some(error_response(
+                        id,
+                        -32602,
+                        "invalid params: tools/call requires a non-empty name",
+                    ));
+                }
+                let args = match obj_get(params, "arguments") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Object(items)) => Some(items),
+                    Some(_) => {
+                        return Some(error_response(
+                            id,
+                            -32602,
+                            "invalid params: arguments must be an object",
+                        ))
+                    }
+                };
+                let result = self.call_tool(name, args);
+                Some(match result {
+                    Ok(text) => success(id, &tool_result(&text, false)),
+                    Err(text) => success(id, &tool_result(&text, true)),
+                })
+            }
+            "ping" => Some(success(id, "{}")),
+            _ => Some(error_response(id, -32601, "method not found")),
+        }
+    }
+
+    fn call_tool(
+        &mut self,
+        name: &str,
+        args: Option<&Vec<(String, Value)>>,
+    ) -> Result<String, String> {
+        match name {
+            "spawn_worker" => {
+                let agent_name = string_arg(args, "name")?;
+                // `task` is required by the schema: an empty task would create
+                // a waiting worker instead of reporting the client mistake.
+                let task = string_arg(args, "task")?;
+                if task.trim().is_empty() {
+                    return Err("argument `task` must not be empty".to_string());
+                }
+                let harness = optional_string_arg(args, "harness")?
+                    .unwrap_or_else(|| self.cfg.general.default_harness.clone());
+                let dir = optional_string_arg(args, "directory")?.map(PathBuf::from);
+                let spawned = worker::spawn(
+                    &self.root,
+                    &self.cfg,
+                    &self.tmux,
+                    SpawnRequest {
+                        name: agent_name.clone(),
+                        harness,
+                        task,
+                        dir,
+                        created: None,
+                        orchestrator: None,
+                        // `--parent` wins over the environment: Codex may not
+                        // forward MX_AGENT to the MCP child, which flattened
+                        // the tree even though the spawn site knew the worker.
+                        parent: if !self.parent.is_empty() {
+                            Some(self.parent.clone())
+                        } else if self.agent.is_empty() {
+                            None
+                        } else {
+                            Some(self.agent.clone())
+                        },
+                    },
+                )?;
+                Ok(format!(
+                    "Started `{}` in session {} using {}. It appears under {} in the dashboard.",
+                    spawned.agent.name,
+                    spawned.agent.session,
+                    spawned.agent.harness,
+                    if self.agent.is_empty() { "the orchestrator" } else { &self.agent }
+                ))
+            }
+            "list_workers" => {
+                let mut workers = registry::list(&self.root)?;
+                // One tmux snapshot instead of one has-session per worker:
+                // 200 workers used to mean 200 subprocesses per poll.
+                let mut alive = std::collections::HashSet::new();
+                for (session, pane) in self.tmux.panes() {
+                    if !pane.dead {
+                        alive.insert(session);
+                    }
+                }
+                for a in &mut workers {
+                    let explicit = matches!(a.status.as_str(), "done" | "killed" | "paused");
+                    if !alive.contains(&a.session) && !explicit && a.status != "error" {
+                        a.status = "exited".to_string();
+                    } else if alive.contains(&a.session) && a.status == "exited" {
+                        a.status = "waiting".to_string();
+                    }
+                }
+                let items: Vec<String> = workers
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "{{\"name\":{},\"harness\":{},\"status\":{},\"session\":{},\"task\":{},\"parent\":{}}}",
+                            registry::json_string(&a.name),
+                            registry::json_string(&a.harness),
+                            registry::json_string(a.status_label()),
+                            registry::json_string(&a.session),
+                            registry::json_string(&a.task),
+                            registry::json_string(&a.parent)
+                        )
+                    })
+                    .collect();
+                // Report a finished harness as finished: a Codex worker keeps
+                // its session and its pane stays alive after it replies, so
+                // "running" would make callers poll forever.
+                let origin = if self.agent.is_empty() {
+                    "orchestrator"
+                } else {
+                    &self.agent
+                };
+                Ok(format!(
+                    "{{\"calling_agent\":{},\"parent\":{},\"workers\":[{}]}}",
+                    registry::json_string(origin),
+                    registry::json_string(&self.parent),
+                    items.join(",")
+                ))
+            }
+            "read_worker" => {
+                let name = string_arg(args, "name")?;
+                let a = find(&self.root, &name)?;
+                let output = if self.tmux.has_session(&a.session) {
+                    crate::util::sanitize_terminal_text(&self.tmux.capture(&a.session, 80)?)
+                } else {
+                    "(session is not running)".to_string()
+                };
+                Ok(format!(
+                    "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\n\n{}",
+                    a.name, a.harness, a.status_label(), a.task, output
+                ))
+            }
+            "message_worker" => {
+                let name = string_arg(args, "name")?;
+                let message = string_arg(args, "message")?;
+                let a = find(&self.root, &name)?;
+                if !self.tmux.has_session(&a.session) {
+                    return Err(format!("agent `{}` is not running", name));
+                }
+                self.tmux.send_text(&a.session, &message)?;
+                // A worker that was done/waiting is working again; keep the
+                // registry consistent with the CLI's send.
+                worker::set_status(&self.root, &name, "running")?;
+                Ok(format!("Message sent to `{}`.", name))
+            }
+            "message_parent" => {
+                let message = string_arg(args, "message")?;
+                if self.parent.is_empty() {
+                    return Err("this worker has no parent".to_string());
+                }
+                let parent = self.parent.clone();
+                let a = find(&self.root, &parent)?;
+                if !self.tmux.session_live(&a.session) {
+                    return Err(format!("parent `{}` is not running", parent));
+                }
+                self.tmux.send_text(&a.session, &message)?;
+                worker::set_status(&self.root, &parent, "running")?;
+                Ok(format!("Message sent to parent `{}`.", parent))
+            }
+            "message_children" => {
+                let message = string_arg(args, "message")?;
+                if self.agent.is_empty() {
+                    return Err("this session is not a worker".to_string());
+                }
+                let me = self.agent.clone();
+                let children: Vec<_> = crate::registry::list(&self.root)?
+                    .into_iter()
+                    .filter(|w| w.parent == me)
+                    .collect();
+                if children.is_empty() {
+                    return Ok("No children to message.".to_string());
+                }
+                let mut sent = Vec::new();
+                let mut failed = Vec::new();
+                for child in children {
+                    if !self.tmux.session_live(&child.session) {
+                        continue;
+                    }
+                    match self.tmux.send_text(&child.session, &message) {
+                        Ok(()) => {
+                            let _ = worker::set_status(&self.root, &child.name, "running");
+                            sent.push(child.name);
+                        }
+                        Err(e) => failed.push(format!("{}: {}", child.name, e)),
+                    }
+                }
+                Ok(format!(
+                    "Sent to: {}. Failed: {}.",
+                    if sent.is_empty() { "none".to_string() } else { sent.join(", ") },
+                    if failed.is_empty() { "none".to_string() } else { failed.join("; ") }
+                ))
+            }
+            "set_worker_status" => {
+                let name = string_arg(args, "name")?;
+                let status = string_arg(args, "status")?;
+                if !WORKER_STATUSES.contains(&status.as_str()) {
+                    return Err(format!(
+                        "invalid status '{}' (use {})",
+                        status,
+                        WORKER_STATUSES.join(", ")
+                    ));
+                }
+                worker::set_status(&self.root, &name, &status)?;
+                Ok(format!("{} is now {}.", name, status))
+            }
+            "wait_workers" => {
+                let timeout = args
+                    .and_then(|a| obj_get(a, "timeout_seconds"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(45)
+                    .clamp(1, crate::mcpconfig::WAIT_WORKERS_MAX_SEC);
+                let names: Option<Vec<String>> = match args.and_then(|a| obj_get(a, "names")) {
+                    Some(Value::Null) | None => None,
+                    Some(v) => Some(
+                        v.as_array_strings()
+                            .ok_or("argument `names` must be a string array")?,
+                    ),
+                };
+                crate::worker::wait(&self.root, &self.tmux, names, timeout)
+            }
+            other => Err(format!("unknown tool `{}`", other)),
+        }
+    }
+}
+
+fn find(root: &Path, name: &str) -> Result<registry::Worker, String> {
+    registry::find(root, name)?.ok_or_else(|| format!("unknown agent `{}`", name))
+}
+
+fn string_arg(args: Option<&Vec<(String, Value)>>, key: &str) -> Result<String, String> {
+    args.and_then(|a| obj_get(a, key))
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("missing string argument `{}`", key))
+}
+
+/// Distinguish an absent optional argument from a wrongly typed one.
+fn optional_string_arg(
+    args: Option<&Vec<(String, Value)>>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match args.and_then(|a| obj_get(a, key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("argument `{}` must be a string", key)),
+    }
+}
+
+fn obj_get<'a>(obj: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
+    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+pub use crate::registry::Json as Value;
+
+fn success(id: Value, result: &str) -> String {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+        id_json(&id),
+        result
+    )
+}
+
+fn error_response(id: Value, code: i32, message: &str) -> String {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{},\"message\":{}}}}}",
+        id_json(&id),
+        code,
+        registry::json_string(message)
+    )
+}
+
+fn id_json(id: &Value) -> String {
+    match id {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => registry::json_string(s),
+        _ => "null".to_string(),
+    }
+}
+
+fn tool_result(text: &str, is_error: bool) -> String {
+    format!(
+        "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":{}}}",
+        registry::json_string(text),
+        is_error
+    )
+}
+
+fn tools_json() -> String {
+    // One line, no newlines: the stdio transport is line-delimited, so any
+    // embedded newline makes the response unparseable for real clients.
+    let tools = [
+        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"claude, codex, pi or omp"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"}},"required":["name","task"]}}"#,
+        r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
+        r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{}}}"#,
+        r#"{"name":"read_worker","description":"Read the current terminal output of an mx worker.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}"#,
+        r#"{"name":"message_worker","description":"Send a message to a running mx worker session.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"message":{"type":"string"}},"required":["name","message"]}}"#,
+        r#"{"name":"message_parent","description":"Send a message to the worker that spawned this session. Use it to report progress or ask a question without knowing the parent name.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
+        r#"{"name":"message_children","description":"Send one message to all direct child workers of this session.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
+        r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error, paused.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused"]}},"required":["name","status"]}}"#,
+    ];
+    debug_assert_eq!(tools.len(), crate::mcpconfig::TOOL_NAMES.len());
+    format!("{{\"tools\":[{}]}}", tools.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_list_is_valid_json() {
+        let v = Value::parse(&tools_json()).unwrap();
+        assert!(v.as_object().is_some());
+        // The stdio framing is line-delimited: an embedded newline breaks
+        // every real MCP client, even though the payload itself is valid.
+        assert!(!tools_json().contains('\n'));
+    }
+
+    fn tool<'a>(list: &'a Value, name: &str) -> &'a Value {
+        let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
+            Value::Array(items) => items,
+            other => panic!("tools is not an array: {:?}", other),
+        };
+        tools
+            .iter()
+            .find(|tool| {
+                obj_get(tool.as_object().unwrap(), "name")
+                    .and_then(Value::as_str)
+                    == Some(name)
+            })
+            .unwrap_or_else(|| panic!("missing tool {}", name))
+    }
+
+    fn schema<'a>(list: &'a Value, name: &str) -> &'a Value {
+        obj_get(tool(list, name).as_object().unwrap(), "inputSchema").unwrap()
+    }
+
+    #[test]
+    fn tools_list_matches_the_shared_tool_names() {
+        let list = Value::parse(&tools_json()).unwrap();
+        let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
+            Value::Array(items) => items,
+            other => panic!("tools is not an array: {:?}", other),
+        };
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| {
+                obj_get(tool.as_object().unwrap(), "name")
+                    .and_then(Value::as_str)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(names, crate::mcpconfig::TOOL_NAMES);
+        assert!(!names.contains(&"back_to_orchestrator"));
+    }
+
+    #[test]
+    fn tool_schemas_match_the_arguments_they_accept() {
+        let list = Value::parse(&tools_json()).unwrap();
+        let status = obj_get(
+            schema(&list, "set_worker_status").as_object().unwrap(),
+            "properties",
+        )
+        .and_then(Value::as_object)
+        .and_then(|p| obj_get(p, "status"))
+        .and_then(Value::as_object)
+        .unwrap();
+        let values = match obj_get(status, "enum").unwrap() {
+            Value::Array(items) => items,
+            other => panic!("enum is not an array: {:?}", other),
+        }
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>();
+        assert_eq!(values, WORKER_STATUSES);
+
+        let timeout = obj_get(
+            schema(&list, "wait_workers").as_object().unwrap(),
+            "properties",
+        )
+        .and_then(Value::as_object)
+        .and_then(|p| obj_get(p, "timeout_seconds"))
+        .and_then(Value::as_object)
+        .unwrap();
+        assert_eq!(
+            obj_get(timeout, "type").and_then(Value::as_str),
+            Some("integer")
+        );
+        assert_eq!(
+            obj_get(timeout, "maximum").and_then(Value::as_u64),
+            Some(crate::mcpconfig::WAIT_WORKERS_MAX_SEC)
+        );
+    }
+
+    #[test]
+    fn initializes_and_lists_tools() {
+        let cfg = Config::default();
+        let mut server = Server::new(PathBuf::from("/tmp"), cfg, Tmux::default());
+        let init = server
+            .handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+            .unwrap();
+        assert!(init.contains("serverInfo"));
+        let list = server
+            .handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+            .unwrap();
+        assert!(list.contains("spawn_worker"));
+        assert!(server
+            .handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+            .is_none());
+    }
+
+    #[test]
+    fn initialize_negotiates_the_protocol_and_adds_instructions() {
+        let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+        for version in PROTOCOL_VERSIONS {
+            let request = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{}\"}}}}",
+                version
+            );
+            let response = server.handle_line(&request).unwrap();
+            assert!(response.contains(&format!("\"protocolVersion\":\"{}\"", version)));
+            assert!(response.contains("\"instructions\":"));
+            assert!(response.contains("spawn_worker"));
+            assert!(response.contains("wait_workers"));
+            assert!(!response.contains("<!-- mx:"));
+        }
+        let unknown = server
+            .handle_line(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}",
+            )
+            .unwrap();
+        assert!(unknown.contains(&format!(
+            "\"protocolVersion\":\"{}\"",
+            LATEST_PROTOCOL_VERSION
+        )));
+    }
+
+    #[test]
+    fn structurally_invalid_tools_call_is_invalid_params() {
+        let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+        for params in [
+            r#""params":{}"#,
+            r#""params":{"name":7}"#,
+            r#""params":{"name":""}"#,
+            r#""params":{"name":"list_workers","arguments":[]}"#,
+        ] {
+            let request = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",{}}}",
+                params
+            );
+            let response = server.handle_line(&request).unwrap();
+            assert!(
+                response.contains("\"error\":{\"code\":-32602"),
+                "{} -> {}",
+                request,
+                response
+            );
+        }
+    }
+
+    #[test]
+    fn tool_business_errors_stay_is_error_results() {
+        let root = std::env::temp_dir().join(format!("mx-mcpbad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".multiplexeur/workers")).unwrap();
+        let mut server = Server::new(root.clone(), Config::default(), Tmux::default());
+        let response = server
+            .handle_line(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"nobody\",\"status\":\"running\"}}}",
+            )
+            .unwrap();
+        assert!(response.contains("\"isError\":true"), "{}", response);
+        assert!(!response.contains("\"error\":"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_workers_returns_parseable_json() {
+        let root = std::env::temp_dir().join(format!("mx-mcplist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".multiplexeur/workers")).unwrap();
+        let cfg = Config::default();
+        let mut server = Server::new(root.clone(), cfg, Tmux::default());
+        let response = server
+            .handle_line(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",
+            )
+            .unwrap();
+        assert!(Value::parse(&response).is_ok());
+        assert!(response.contains("calling_agent"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

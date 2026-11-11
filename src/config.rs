@@ -1,0 +1,959 @@
+use crate::util::{global_config_path, project_config_path, shell_quote};
+use std::fs;
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct Harness {
+    pub name: String,
+    pub label: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub prompt: String,
+    /// Arguments that receive the mx system brief via the {brief} placeholder.
+    pub brief_args: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct General {
+    pub default_harness: String,
+    pub return_key: String,
+    pub status_hint: bool,
+    pub session_prefix: String,
+    pub orchestrator_session: String,
+    pub socket: String,
+    /// Inject the mx brief into each agent's harness.
+    pub brief: bool,
+    /// Extra project-specific instructions appended to the brief.
+    pub brief_extra: String,
+    /// Maximum nesting depth for agent-to-agent spawning. 0 disables spawning
+    /// from inside an agent.
+    pub max_depth: usize,
+    /// Recreate workers whose tmux session disappeared (for example after a
+    /// reboot) when the dashboard starts.
+    pub restore_on_start: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub general: General,
+    pub harnesses: Vec<Harness>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct GeneralLayer {
+    default_harness: Option<String>,
+    return_key: Option<String>,
+    status_hint: Option<bool>,
+    session_prefix: Option<String>,
+    orchestrator_session: Option<String>,
+    socket: Option<String>,
+    brief: Option<bool>,
+    brief_extra: Option<String>,
+    max_depth: Option<usize>,
+    restore_on_start: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HarnessLayer {
+    name: String,
+    label: Option<String>,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    prompt: Option<String>,
+    brief_args: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Layer {
+    general: GeneralLayer,
+    harnesses: Vec<HarnessLayer>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            general: General {
+                default_harness: "claude".to_string(),
+                return_key: "O".to_string(),
+                status_hint: true,
+                session_prefix: "mx-".to_string(),
+                orchestrator_session: String::new(),
+                socket: String::new(),
+                brief: true,
+                brief_extra: String::new(),
+                max_depth: 4,
+                restore_on_start: false,
+            },
+            harnesses: vec![
+                Harness {
+                    name: "claude".into(),
+                    label: "Claude Code".into(),
+                    command: "claude".into(),
+                    args: vec![],
+                    prompt: "{task}".into(),
+                    brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
+                },
+                Harness {
+                    name: "codex".into(),
+                    label: "Codex".into(),
+                    command: "codex".into(),
+                    args: vec![],
+                    prompt: "{task}".into(),
+                    // A worker launched by mx needs the brief in its own argv:
+                    // the installed config is shared, while the brief names the
+                    // worker and the project. --no-daemon makes the -c explicit
+                    // so Codex does not warn about embedded mode.
+                    brief_args: vec!["-c".into(), "developer_instructions={brief}".into()],
+                },
+                Harness {
+                    name: "pi".into(),
+                    label: "Pi".into(),
+                    command: "pi".into(),
+                    args: vec![],
+                    prompt: "{task}".into(),
+                    brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
+                },
+                Harness {
+                    name: "omp".into(),
+                    label: "OMP".into(),
+                    command: "omp".into(),
+                    args: vec![],
+                    prompt: "{task}".into(),
+                    brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
+                },
+            ],
+        }
+    }
+}
+
+impl Config {
+    pub fn load(project_root: &Path) -> Result<Config, String> {
+        let mut cfg = Config::default();
+        let global = global_config_path();
+        if global.exists() {
+            let layer = parse_file(&global)?;
+            cfg.apply(layer);
+        }
+        let project = project_config_path(project_root);
+        if project.exists() {
+            let layer = parse_file(&project)?;
+            cfg.apply(layer);
+        }
+        cfg.normalize()?;
+        Ok(cfg)
+    }
+
+    fn apply(&mut self, layer: Layer) {
+        if let Some(v) = layer.general.default_harness {
+            self.general.default_harness = v;
+        }
+        if let Some(v) = layer.general.return_key {
+            self.general.return_key = v;
+        }
+        if let Some(v) = layer.general.status_hint {
+            self.general.status_hint = v;
+        }
+        if let Some(v) = layer.general.session_prefix {
+            self.general.session_prefix = v;
+        }
+        if let Some(v) = layer.general.orchestrator_session {
+            self.general.orchestrator_session = v;
+        }
+        if let Some(v) = layer.general.socket {
+            self.general.socket = v;
+        }
+        if let Some(v) = layer.general.brief {
+            self.general.brief = v;
+        }
+        if let Some(v) = layer.general.brief_extra {
+            self.general.brief_extra = v;
+        }
+        if let Some(v) = layer.general.max_depth {
+            self.general.max_depth = v;
+        }
+        if let Some(v) = layer.general.restore_on_start {
+            self.general.restore_on_start = v;
+        }
+        for h in layer.harnesses {
+            if let Some(existing) = self.harnesses.iter_mut().find(|x| x.name == h.name) {
+                if let Some(v) = h.label {
+                    existing.label = v;
+                }
+                if let Some(v) = h.command {
+                    existing.command = v;
+                }
+                if let Some(v) = h.args {
+                    existing.args = v;
+                }
+                if let Some(v) = h.prompt {
+                    existing.prompt = v;
+                }
+                if let Some(v) = h.brief_args {
+                    existing.brief_args = v;
+                }
+            } else {
+                let command = h.command.unwrap_or_else(|| h.name.clone());
+                self.harnesses.push(Harness {
+                    label: h.label.unwrap_or_else(|| h.name.clone()),
+                    name: h.name,
+                    command,
+                    args: h.args.unwrap_or_default(),
+                    prompt: h.prompt.unwrap_or_else(|| "{task}".to_string()),
+                    brief_args: h.brief_args.unwrap_or_default(),
+                });
+            }
+        }
+    }
+
+    fn normalize(&mut self) -> Result<(), String> {
+        if self.harnesses.is_empty() {
+            return Err("no harness is configured".to_string());
+        }
+        for h in &self.harnesses {
+            if h.name.trim().is_empty() {
+                return Err("a harness has an empty name".to_string());
+            }
+            if h.command.trim().is_empty() {
+                return Err(format!("harness `{}` has an empty command", h.name));
+            }
+        }
+        if !self.harnesses.iter().any(|h| h.name == self.general.default_harness) {
+            return Err(format!(
+                "default_harness `{}` is not configured (available: {})",
+                self.general.default_harness,
+                self.harnesses
+                    .iter()
+                    .map(|h| h.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if self.general.session_prefix.trim().is_empty() {
+            self.general.session_prefix = "mx-".to_string();
+        }
+        self.general.session_prefix = self.general.session_prefix.trim().to_string();
+        if !self
+            .general
+            .session_prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Err(format!(
+                "invalid session_prefix `{}`: use letters, digits, - and _",
+                self.general.session_prefix
+            ));
+        }
+        if !self.general.return_key.is_empty()
+            && (self.general.return_key.contains(char::is_whitespace)
+                || self.general.return_key.contains('"')
+                || self.general.return_key.contains('\''))
+        {
+            return Err(format!(
+                "invalid tmux return_key `{}`: use a single key such as O",
+                self.general.return_key
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn harness(&self, name: &str) -> Option<&Harness> {
+        self.harnesses.iter().find(|h| h.name == name)
+    }
+
+    pub fn harness_index(&self, name: &str) -> usize {
+        self.harnesses
+            .iter()
+            .position(|h| h.name == name)
+            .unwrap_or(0)
+    }
+}
+
+pub struct Vars<'a> {
+    pub name: &'a str,
+    pub task: &'a str,
+    pub dir: &'a str,
+    pub session: &'a str,
+    pub orchestrator: &'a str,
+    pub parent: &'a str,
+    /// Project root, distinct from `dir` which is the worker's cwd.
+    pub root: &'a str,
+    pub brief: &'a str,
+    pub mcp_args: &'a [String],
+}
+
+pub fn expand(template: &str, vars: &Vars) -> String {
+    // Single pass: values are never rescanned for placeholders. A task such as
+    // "document {dir}" must stay literal instead of turning into a path.
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let key = &after[..end];
+        let value = match key {
+            "name" => Some(vars.name),
+            "task" => Some(vars.task),
+            "dir" => Some(vars.dir),
+            "root" => Some(vars.root),
+            "session" => Some(vars.session),
+            "orchestrator" => Some(vars.orchestrator),
+            "parent" => Some(vars.parent),
+            "brief" => Some(vars.brief),
+            _ => None,
+        };
+        match value {
+            Some(v) => out.push_str(v),
+            None => out.push_str(&rest[start..start + end + 2]),
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+impl Harness {
+    /// The executable prefix plus arguments, ready for a POSIX shell.
+    pub fn build_command(&self, vars: &Vars) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        // `command` is one executable, not a shell snippet. Quoting it keeps
+        // paths like "/opt/My Tools/claude" working.
+        parts.push(shell_quote(&expand(self.command.trim(), vars)));
+        for arg in &self.args {
+            parts.push(shell_quote(&expand(arg, vars)));
+        }
+        for arg in vars.mcp_args {
+            parts.push(shell_quote(arg));
+        }
+        // A blank brief means the user disabled it: do not inject an empty
+        // --append-system-prompt or a literal {brief} placeholder.
+        if !vars.brief.trim().is_empty() {
+            for arg in &self.brief_args {
+                parts.push(shell_quote(&expand(arg, vars)));
+            }
+        }
+        let prompt = expand(&self.prompt, vars);
+        if !prompt.trim().is_empty() {
+            parts.push(shell_quote(&prompt));
+        }
+        parts.join(" ")
+    }
+}
+
+fn parse_file(path: &Path) -> Result<Layer, String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    parse(&content).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+fn parse(content: &str) -> Result<Layer, String> {
+    let mut layer = Layer::default();
+    let mut section = Section::Root;
+    let mut pending: Option<(usize, String)> = None;
+    for (idx, raw) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_comment(raw).trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((start_line, mut joined)) = pending.take() {
+            joined.push(' ');
+            joined.push_str(&line);
+            if bracket_depth(&joined) > 0 {
+                pending = Some((start_line, joined));
+            } else {
+                let (key, value) = split_assignment(&joined)
+                    .ok_or_else(|| format!("line {}: expected key = value", start_line))?;
+                apply_value(&mut layer, &section, key, value, start_line)?;
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            let end = line
+                .rfind(']')
+                .ok_or_else(|| format!("line {}: unterminated section", line_no))?;
+            let inner = line[1..end].trim();
+            if inner == "general" {
+                section = Section::General;
+            } else if let Some(name) = inner.strip_prefix("harnesses.") {
+                let name = unquote(name.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
+                if name.is_empty() {
+                    return Err(format!("line {}: empty harness name", line_no));
+                }
+                if !layer.harnesses.iter().any(|h| h.name == name) {
+                    layer.harnesses.push(HarnessLayer {
+                        name: name.clone(),
+                        ..HarnessLayer::default()
+                    });
+                }
+                section = Section::Harness(name);
+            } else {
+                section = Section::Ignored;
+            }
+            continue;
+        }
+        let (key, value) = split_assignment(&line)
+            .ok_or_else(|| format!("line {}: expected key = value", line_no))?;
+        if value.trim_start().starts_with('[') && bracket_depth(value) > 0 {
+            pending = Some((line_no, line));
+            continue;
+        }
+        apply_value(&mut layer, &section, key, value, line_no)?;
+    }
+    if let Some((line_no, _)) = pending {
+        return Err(format!("line {}: unterminated array", line_no));
+    }
+    Ok(layer)
+}
+
+fn apply_value(
+    layer: &mut Layer,
+    section: &Section,
+    raw_key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let key = unquote(raw_key.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
+    let string = |v: &str| parse_string(v).map_err(|e| format!("line {}: {}", line_no, e));
+    match section {
+        Section::General => {
+            let g = &mut layer.general;
+            match key.as_str() {
+                "default_harness" => g.default_harness = Some(string(value)?),
+                "return_key" => g.return_key = Some(string(value)?),
+                "status_hint" => {
+                    g.status_hint = Some(
+                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "session_prefix" => g.session_prefix = Some(string(value)?),
+                "orchestrator_session" => g.orchestrator_session = Some(string(value)?),
+                "socket" => g.socket = Some(string(value)?),
+                "brief" => {
+                    g.brief = Some(
+                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "brief_extra" => g.brief_extra = Some(string(value)?),
+                "max_depth" => {
+                    g.max_depth = Some(
+                        value
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("line {}: max_depth must be a number", line_no))?,
+                    )
+                }
+                "restore_on_start" => {
+                    g.restore_on_start = Some(
+                        parse_bool(value)
+                            .map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                other => {
+                    return Err(format!(
+                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start)",
+                        line_no, other
+                    ))
+                }
+            }
+        }
+        Section::Harness(name) => {
+            let h = layer
+                .harnesses
+                .iter_mut()
+                .find(|h| &h.name == name)
+                .expect("harness section exists");
+            match key.as_str() {
+                "label" => h.label = Some(string(value)?),
+                "command" => h.command = Some(string(value)?),
+                "args" => {
+                    h.args = Some(
+                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "prompt" => h.prompt = Some(string(value)?),
+                "brief_args" => {
+                    h.brief_args = Some(
+                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                other => {
+                    return Err(format!(
+                        "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args)",
+                        line_no, other, name
+                    ))
+                }
+            }
+        }
+        Section::Root => {
+            return Err(format!(
+                "line {}: key `{}` is outside any section; add [general] or [harnesses.NAME]",
+                line_no, key
+            ))
+        }
+        Section::Ignored => {
+            return Err(format!(
+                "line {}: unknown section (expected [general] or [harnesses.NAME])",
+                line_no
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn bracket_depth(value: &str) -> i32 {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in value.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+enum Section {
+    Root,
+    General,
+    Harness(String),
+    Ignored,
+}
+
+fn strip_comment(line: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            out.push(ch);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            out.push(ch);
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            out.push(ch);
+            continue;
+        }
+        if ch == '#' {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn split_assignment(line: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch == '=' {
+            return Some((&line[..i], &line[i + 1..]));
+        }
+    }
+    None
+}
+
+fn parse_string(value: &str) -> Result<String, String> {
+    let v = value.trim();
+    if v.is_empty() {
+        return Ok(String::new());
+    }
+    unquote(v)
+}
+
+fn unquote(v: &str) -> Result<String, String> {
+    let v = v.trim();
+    if v.starts_with('"') || v.starts_with('\'') {
+        let quote = v.chars().next().unwrap();
+        if v.len() < 2 || !v.ends_with(quote) {
+            return Err(format!(
+                "unterminated string (missing closing {})",
+                quote
+            ));
+        }
+        // Reject trailing text after the closing quote: `"echo" extra` is a
+        // config mistake, not an executable name containing spaces.
+        let inner = &v[1..v.len() - 1];
+        if quote == '"' && inner.contains('"') && !inner.contains("\\\"") {
+            return Err("unexpected text after closing quote".to_string());
+        }
+    }
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        unescape(&v[1..v.len() - 1])
+    } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        Ok(v[1..v.len() - 1].to_string())
+    } else {
+        Ok(v.to_string())
+    }
+}
+
+fn unescape(s: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!("expected true or false, got `{}`", other)),
+    }
+}
+
+fn parse_array(value: &str) -> Result<Vec<String>, String> {
+    let v = value.trim();
+    if !v.starts_with('[') || !v.ends_with(']') {
+        return Err(format!("expected a string array, got `{}`", v));
+    }
+    let inner = &v[1..v.len() - 1];
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            current.push(ch);
+            continue;
+        }
+        if ch == ',' {
+            let item = current.trim();
+            if !item.is_empty() {
+                items.push(parse_string(item)?);
+            }
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+    }
+    if quote.is_some() {
+        return Err("unterminated string in array".to_string());
+    }
+    let item = current.trim();
+    if !item.is_empty() {
+        items.push(parse_string(item)?);
+    }
+    Ok(items)
+}
+
+pub fn default_config_text() -> String {
+    let cfg = Config::default();
+    let mut out = String::new();
+    out.push_str("# Multiplexeur — mx workers, each in its own harness session\n");
+    out.push_str("# This file is safe to commit with your project.\n\n");
+    out.push_str("[general]\n");
+    out.push_str(&format!(
+        "default_harness = \"{}\"\n",
+        cfg.general.default_harness
+    ));
+    out.push_str(&format!("session_prefix = \"{}\"\n", cfg.general.session_prefix));
+    out.push_str(&format!("return_key = \"{}\"   # prefix key in worker sessions\n", cfg.general.return_key));
+    out.push_str("status_hint = true      # show a return hint in worker status bars\n");
+    out.push_str("brief = true            # introduce mx workers alongside built-in subagents\n");
+    out.push_str("# brief_extra = \"Project-specific rules for every agent.\"\n");
+    out.push_str("# restore_on_start = true   # recreate workers after a reboot\n");
+    out.push_str("# orchestrator_session = \"main\"\n");
+    out.push_str("# socket = \"default\"\n\n");
+    for h in &cfg.harnesses {
+        out.push_str(&format!("[harnesses.{}]\n", h.name));
+        out.push_str(&format!("label = \"{}\"\n", h.label));
+        out.push_str(&format!("command = \"{}\"\n", h.command));
+        out.push_str("args = []\n");
+        out.push_str("prompt = \"{task}\"   # empty string = open interactively\n");
+        if h.brief_args.is_empty() {
+            out.push_str("brief_args = []\n\n");
+        } else {
+            let args = h
+                .brief_args
+                .iter()
+                .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("brief_args = [{}]\n\n", args));
+        }
+    }
+    out
+}
+
+pub fn orchestrator_instructions() -> String {
+    format!(
+        r#"# Multiplexeur orchestrator notes
+
+You are the orchestrator. Instead of running subagents inline, give each one
+its own tmux session and coding harness, then keep the main session for
+coordination.
+
+Create an agent:
+
+    mx worker spawn --name reviewer --harness claude --task "Review the auth changes"
+
+Useful commands:
+
+    mx worker list --json         machine-readable worker list
+    mx worker status reviewer running   running|waiting|done|error|paused
+    mx worker send reviewer "message"   type a message into the worker
+    mx back                      return to the orchestrator session
+    mx worker restart reviewer    restart its harness
+    mx worker kill reviewer       close the session
+
+Keep one task per agent, name workers by role, and ask them to report completion
+with `mx status done` from inside their session. Inspect them with `mx worker open`.
+
+Configuration: .multiplexeur/config.toml
+"#
+    )
+}
+
+/// The brief appended to every harness started by mx. It introduces mx
+/// workers as an additional capability; built-in subagents remain available.
+pub fn brief(vars: &Vars) -> String {
+    let parent = if vars.parent.is_empty() { "none (root)" } else { vars.parent };
+    let orchestrator = if vars.orchestrator.is_empty() { "unknown" } else { vars.orchestrator };
+    [
+        format!("You are mx worker {} working in {}.", vars.name, vars.dir),
+        String::new(),
+        "mx workers (an extra capability, alongside your normal subagents):".to_string(),
+        "- A worker is an isolated tmux session with its own harness, visible in".to_string(),
+        "  the mx dashboard and able to keep running after this turn.".to_string(),
+        "- Start one with:".to_string(),
+        "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
+        "- HARNESS is claude, codex, pi or omp; NAME is a short role name.".to_string(),
+        "- Wait for them with the `wait_workers` tool instead of polling `list_workers` in a loop.".to_string(),
+        "- On OMP and Codex, the mx MCP tools are available too:".to_string(),
+        "  spawn_worker, wait_workers, read_worker, message_worker, set_worker_status.".to_string(),
+        "- Your built-in subagents and task tool still work normally. Use them for".to_string(),
+        "  quick in-process work, and mx workers when you want a separate session.".to_string(),
+        "- When your own task is finished, set your status to done and stop.".to_string(),
+        String::new(),
+        format!("Project root: {}. mx state: {}/.multiplexeur", vars.root, vars.root),
+        format!("Working directory: {}.", vars.dir),
+        format!("Parent: {}. Orchestrator session: {}.", parent, orchestrator),
+    ]
+    .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sections_and_merges_defaults() {
+        let layer = parse(
+            r#"
+            [general]
+            default_harness = "codex"
+            status_hint = false
+            # a comment
+
+            [harnesses.claude]
+            command = "/opt/claude"
+            args = ["--model", "opus"]
+            prompt = ""
+
+            [harnesses.zed]
+            command = "zed-agent"
+            label = "Zed"
+            "#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        assert_eq!(cfg.general.default_harness, "codex");
+        assert!(!cfg.general.status_hint);
+        let claude = cfg.harness("claude").unwrap();
+        assert_eq!(claude.command, "/opt/claude");
+        assert_eq!(claude.args, vec!["--model", "opus"]);
+        assert_eq!(claude.prompt, "");
+        assert_eq!(cfg.harness("zed").unwrap().label, "Zed");
+    }
+
+    #[test]
+    fn commands_quote_user_text() {
+        let cfg = Config::default();
+        let h = cfg.harness("claude").unwrap();
+        let vars = Vars {
+            name: "r",
+            task: "fix it's $HOME `now`",
+            dir: "/tmp",
+            session: "mx-r",
+            orchestrator: "main",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+        };
+        let cmd = h.build_command(&vars);
+        assert_eq!(cmd, "claude 'fix it'\\''s $HOME `now`'");
+    }
+
+    #[test]
+    fn empty_task_opens_interactively() {
+        let cfg = Config::default();
+        let h = cfg.harness("pi").unwrap();
+        let vars = Vars {
+            name: "r",
+            task: "",
+            dir: "/tmp",
+            session: "mx-r",
+            orchestrator: "main",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+        };
+        assert_eq!(h.build_command(&vars), "pi");
+    }
+
+    #[test]
+    fn placeholders_are_expanded_once() {
+        let vars = Vars {
+            name: "r",
+            task: "document {dir} and {name}",
+            dir: "/secret/path",
+            session: "mx-r",
+            orchestrator: "main",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+        };
+        assert_eq!(
+            expand("{task}", &vars),
+            "document {dir} and {name}"
+        );
+        assert_eq!(expand("{dir}/{task}", &vars), "/secret/path/document {dir} and {name}");
+    }
+
+    #[test]
+    fn unknown_placeholder_is_literal() {
+        let vars = Vars {
+            name: "r",
+            task: "",
+            dir: "/tmp",
+            session: "s",
+            orchestrator: "m",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+        };
+        assert_eq!(expand("a {unknown} b {name}", &vars), "a {unknown} b r");
+        assert_eq!(expand("unterminated {name", &vars), "unterminated {name");
+    }
+
+    #[test]
+    fn command_with_spaces_is_quoted() {
+        let h = Harness {
+            name: "custom".into(),
+            label: "Custom".into(),
+            command: "/opt/My Tools/agent".into(),
+            args: vec![],
+            prompt: String::new(),
+            brief_args: vec![],
+        };
+        let vars = Vars {
+            name: "r",
+            task: "",
+            dir: "/tmp",
+            session: "s",
+            orchestrator: "m",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+        };
+        assert_eq!(
+            h.build_command(&vars),
+            "'/opt/My Tools/agent'"
+        );
+    }
+}
+

@@ -1,0 +1,244 @@
+# multiplexeur
+
+A tiny terminal home for coding harnesses. You keep the orchestrator in one tmux
+session; each subagent gets its own tmux session, its own harness (Claude Code,
+Codex, Pi, OMP, or anything you configure), and its own working directory. `mx`
+is the dashboard above them.
+
+```
+┌─ orchestrator ─────────────┐      ┌─ mx ───────────────────────────────┐
+│ claude / codex / …         │      │ AGENTS                             │
+│                            │      │ ● auth     claude · 4m             │
+│ $ mx spawn --name auth \   │─────▶│ ◐ tests    codex  · 12m            │
+│     --task "audit login"   │      │                                    │
+└────────────────────────────┘      │ harness claude · status running    │
+                                    │ dir ~/src/project                  │
+                                    │ ─ live output ─────────────────    │
+                                    │ …                                  │
+                                    └────────────────────────────────────┘
+```
+
+## Build
+
+The project has no third-party dependencies and builds offline:
+
+```sh
+cargo build --release --offline
+install -m 755 target/release/mx ~/.local/bin/mx
+```
+
+Requirements: Rust 1.89+ (the registry uses `File::lock`), tmux 3.2+, and the
+harness binary you want to use.
+
+## Use
+
+```sh
+cd ~/src/project
+mx init                       # .multiplexeur/config.toml + orchestrator notes
+mx worker spawn --name auth --harness claude --task "Audit the auth flow"
+mx worker spawn --name tests --harness codex --task "Add tests for parser.rs"
+mx                           # the dashboard
+```
+
+In the dashboard: `j`/`k` selects, `enter` jumps into the tmux session, `n`
+creates an agent, `r` restarts, `d` marks done, `p` pauses, `x` closes the
+session (history stays listed), `X` deletes the record permanently, `q` quits.
+The preview refreshes every two seconds.
+
+From inside an agent, these shortcuts know who they are:
+
+```sh
+mx worker status done                # uses MX_AGENT
+mx back                       # returns to the orchestrator session
+mx send reviewer "one more look at the tests"
+mx capture reviewer           # what the agent currently shows
+```
+
+`mx worker list --json` and `mx worker capture NAME --json` are meant for automation. A
+typical orchestrator loop can spawn work, poll `mx worker list --json`, then read a
+finished agent with `mx worker capture NAME`.
+
+## Configuration
+
+`mx init` writes `.multiplexeur/config.toml`. Project settings override the
+global file at `~/.config/multiplexeur/config.toml`.
+
+```toml
+[general]
+default_harness = "claude"
+session_prefix = "mx-"
+return_key = "O"        # prefix + O in an agent returns home
+status_hint = true      # adds a return hint to the agent status bar
+# orchestrator_session = "main"
+# socket = "default"
+
+[harnesses.claude]
+label = "Claude Code"
+command = "claude"
+args = []
+prompt = "{task}"       # empty string opens the harness interactively
+
+[harnesses.codex]
+label = "Codex"
+command = "codex"
+args = []
+prompt = "{task}"
+
+[harnesses.omp]
+label = "OMP"
+command = "omp"
+args = ["--model", "{model}"] # placeholders are expanded before quoting
+prompt = "{task}"
+```
+
+Available placeholders: `{task}`, `{name}`, `{dir}`, `{root}`, `{session}`,
+`{orchestrator}` and `{parent}`. `command` is a single executable; put options
+in `args`.
+
+## How isolation works
+
+Each agent is a detached tmux session named `<session_prefix><slug>`, started in
+the chosen directory with `MX_AGENT`, `MX_AGENT_SESSION`, `MX_ORCHESTRATOR` and
+`MX_PROJECT` in its environment. `MX_PARENT` records the mx agent that created
+it, which is what draws the tree in the dashboard. The command is run through the tmux server's
+shell, so the harness gets a real terminal. `remain-on-exit` is enabled, which
+keeps the final output visible when a harness exits; `mx worker restart` replaces it.
+
+## Delegation brief
+
+## Sessions, closing mx, and reboots
+
+Workers live in the tmux server, not in the `mx` process. Quitting the
+dashboard with `q` leaves every worker running; only the dashboard disappears.
+
+What survives what:
+
+| Event | Session | Record on disk |
+|---|---|---|
+| quit `mx` | keeps running | yes |
+| close the terminal | keeps running | yes |
+| reboot | gone | yes |
+
+After a reboot, `mx restore` recreates every worker whose session disappeared.
+Workers still alive are left untouched, and `done`/`killed` records are skipped.
+Parents are restored first, so the tree is rebuilt in order.
+
+```sh
+mx restore
+```
+
+To run it automatically when the dashboard starts, add to
+`.multiplexeur/config.toml`:
+
+```toml
+[general]
+restore_on_start = true
+```
+
+The configuration itself is already project-local (`.multiplexeur/config.toml`,
+plus the optional global file), so reopening the same folder reuses the same
+harnesses, keys, and MCP wiring without any extra setup.
+
+There is deliberately no background daemon: tmux is the supervisor, and `mx`
+stays a short-lived client. That keeps one source of truth for process state
+and avoids a second service to install, monitor, and secure.
+
+`mx` appends a short system brief to each agent. It introduces **mx workers**
+as an additional capability while leaving the harness's own subagents intact:
+
+```
+mx workers (an extra capability, alongside your normal subagents):
+- A worker is an isolated tmux session with its own harness, visible in
+  the mx dashboard and able to keep running after this turn.
+- Start one with:
+    mx worker spawn --name NAME --harness HARNESS --task "..."
+- Your built-in subagents and task tool still work normally. Use them for
+  quick in-process work, and mx workers when you want a separate session.
+```
+
+The distinction is deliberate: a **subagent** is the harness's internal
+mechanism, while an **mx worker** is a persistent, separately visible session.
+Workers are shown as a tree because each one records the agent that created it.
+
+`brief = true` in `[general]` enables it. Each harness declares how to pass the
+brief with `brief_args`, which receives it through the `{brief}` placeholder:
+
+```toml
+[harnesses.omp]
+brief_args = ["--append-system-prompt", "{brief}"]
+
+[harnesses.codex]
+brief_args = ["-c", "developer_instructions={brief}"]
+```
+
+Set `brief = false` to launch harnesses without it, or use `brief_extra` to add
+project rules.
+
+## Native mx tools (MCP)
+
+`mx` ships its own integration layer, so a worker can create other workers the
+same way it calls any other tool:
+
+```sh
+mx mcp            # stdio MCP server used by the harnesses
+mx mcp install    # write the per-harness wiring and show what was set up
+mx install codex  # add the mx server to CODEX_HOME/config.toml
+mx install omp    # add the extension to .omp/extensions
+```
+
+The tools are `spawn_worker`, `list_workers`, `read_worker`, `message_worker`,
+`set_worker_status` and `back_to_orchestrator`. `spawn_worker` records the
+calling worker as the parent, which is what draws the tree.
+
+Each harness gets the mechanism that fits it best. None of them loses its
+built-in subagents:
+
+| Harness | Integration | Built-in subagents |
+|---|---|---|
+| Codex | MCP stdio via `-c mcp_servers.mx=...` | untouched |
+| OMP | native TypeScript extension loaded with `-e` | untouched |
+| Claude Code | not wired yet | untouched |
+| Pi | not wired yet | untouched |
+
+OMP gets a native extension because it runs extension tools in-process: exact
+names such as `spawn_worker`, no JSON-RPC bridge, no prefixed `mcp__` name, and
+an `exec` approval tier that prompts in `always-ask`/`write` modes. Codex has no
+equivalent extension API for tools, so MCP stdio is its native surface; the
+launch adds `tool_timeout_sec` and an `enabled_tools` allowlist.
+
+`mx install omp` writes `.omp/extensions/mx-omp.ts` in the project. `mx install
+codex` writes the `[mcp_servers.mx]` table and `developer_instructions` into
+`CODEX_HOME/config.toml` (usually `~/.codex`) so Codex finds the tools without
+launching through mx. Claude and Pi still delegate through `mx worker spawn`.
+
+State lives in `.multiplexeur/workers/*.json` and is intentionally simple to
+inspect and to commit or ignore as you prefer. A killed worker keeps its record
+so its task and session name remain readable; `mx worker kill NAME --forget` removes it.
+
+The tmux `return_key` is bound globally for the current tmux server. Set it to
+an empty string to leave your key bindings alone.
+
+## Commands
+
+```
+mx                             dashboard
+mx init                        write config and orchestrator notes
+mx worker list [--json]        list workers
+mx worker spawn ...            start a worker session
+mx worker open NAME            jump to a session
+mx worker send NAME TEXT       send a prompt
+mx worker capture NAME [--lines N] [--json]
+mx worker status NAME STATE    running|waiting|done|error|paused
+mx worker restart NAME
+mx worker kill NAME [--forget]  close it; --forget deletes the record
+mx back                        return to the orchestrator
+mx doctor                      check tmux, harnesses and state
+mx orchestrator-prompt         print the notes intended for your orchestrator
+```
+
+The older top-level commands (`mx spawn`, `mx list`, `mx kill`, ...) remain
+available as aliases.
+
+Run `mx doctor` first when something does not start; it checks tmux, every
+configured harness, and the number of live sessions.
+

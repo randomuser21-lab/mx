@@ -1,0 +1,15 @@
+[package]
+name = "multiplexeur"
+version = "0.1.0"
+edition = "2021"
+description = "A tiny tmux-native home for coding harnesses"
+license = "MIT"
+
+[[bin]]
+name = "mx"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+strip = true
+

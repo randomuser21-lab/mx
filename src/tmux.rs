@@ -1,0 +1,427 @@
+use std::env;
+use std::process::{Command as Process, Output, Stdio};
+
+#[derive(Clone, Debug, Default)]
+pub struct Tmux {
+    pub socket: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionInfo {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PaneInfo {
+    pub dead: bool,
+}
+
+impl Tmux {
+    pub fn new(socket: &str) -> Self {
+        Tmux {
+            socket: socket.trim().to_string(),
+        }
+    }
+
+    fn base(&self) -> Process {
+        let mut cmd = Process::new("tmux");
+        if !self.socket.is_empty() {
+            cmd.arg("-L").arg(&self.socket);
+        }
+        cmd
+    }
+
+    pub fn run<I, S>(&self, args: I) -> Result<Output, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let output = self
+            .base()
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run tmux: {}", e))?;
+        Ok(output)
+    }
+
+    pub fn available(&self) -> bool {
+        self.run(["-V"]).map(|o| o.status.success()).unwrap_or(false)
+    }
+
+    pub fn has_session(&self, name: &str) -> bool {
+        let target = format!("={}", name);
+        self.run(["has-session", "-t", &target])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Like `has_session`, but reports transport failures instead of hiding
+    /// them as "absent". A dead socket must not make mx mark a live worker as
+    /// killed.
+    pub fn session_state(&self, name: &str) -> Result<bool, String> {
+        let target = format!("={}", name);
+        let out = self.run(["has-session", "-t", &target])?;
+        if out.status.success() {
+            return Ok(true);
+        }
+        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        if err.contains("can't find session")
+            || err.contains("session not found")
+            || err.contains("no server running")
+        {
+            Ok(false)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    /// True while the session exists and at least one pane is alive. With
+    /// remain-on-exit, the session survives its harness; this is what callers
+    /// need to decide whether to send or attach.
+    pub fn session_live(&self, name: &str) -> bool {
+        let target = format!("={}:", name);
+        self.run(["list-panes", "-t", &target, "-F", "#{pane_dead}"])
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+                        l.rsplit('\t').next().map(str::trim) == Some("0")
+                    })
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn new_session(
+        &self,
+        name: &str,
+        dir: &str,
+        command: &str,
+        envs: &[(String, String)],
+    ) -> Result<(), String> {
+        // Create the session idle first, then configure it and respawn. Passing
+        // the harness to new-session races with remain-on-exit: a command that
+        // exits immediately destroys the session before options are applied.
+        let out = self.run([
+            "new-session",
+            "-d",
+            "-s",
+            name,
+            "-c",
+            dir,
+        ])?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let target = format!("={}:", name);
+        let _ = self.run(["set-option", "-w", "-t", &target, "remain-on-exit", "on"]);
+        let session_target = format!("={}", name);
+        for (k, v) in envs {
+            let out = self.run(["set-environment", "-t", &session_target, k, v])?;
+            if !out.status.success() {
+                let _ = self.run(["kill-session", "-t", &session_target]);
+                return Err(format!(
+                    "cannot set {}: {}",
+                    k,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        if !command.trim().is_empty() {
+            let out = self.run([
+                "respawn-pane",
+                "-k",
+                "-t",
+                &target,
+                "-c",
+                dir,
+                command,
+            ])?;
+            if !out.status.success() {
+                let _ = self.run(["kill-session", "-t", &session_target]);
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            // remain-on-exit needs a few milliseconds to take effect, and a
+            // harness that fails instantly still shows pane_dead=0 on the very
+            // first sample. Observe a short minimum window before trusting a
+            // live reading, otherwise a missing binary looks like a success.
+            let started = std::time::Instant::now();
+            let mut dead = false;
+            let mut status_out = None;
+            for attempt in 0..8 {
+                if let Ok(status) = self.run([
+                    "list-panes",
+                    "-t",
+                    &target,
+                    "-F",
+                    "#{pane_dead}",
+                ]) {
+                    if status.status.success() {
+                        let sample_dead = String::from_utf8_lossy(&status.stdout)
+                            .lines()
+                            .any(|line| line.trim() == "1");
+                        status_out = Some(status);
+                        if sample_dead {
+                            dead = true;
+                            break;
+                        }
+                    }
+                }
+                let backoff = 10u64 << attempt.min(4);
+                std::thread::sleep(std::time::Duration::from_millis(backoff));
+                if started.elapsed() >= std::time::Duration::from_millis(120) {
+                    break;
+                }
+            }
+            if let Some(status) = status_out {
+                let _ = &status;
+                if dead {
+                    let output = self.capture(name, 40).unwrap_or_default();
+                    let _ = self.run(["kill-session", "-t", &session_target]);
+                    return Err(format!(
+                        "harness exited immediately in `{}`{}{}",
+                        name,
+                        if output.trim().is_empty() { "" } else { ": " },
+                        crate::util::sanitize_terminal_text(&output)
+                            .lines()
+                            .take(4)
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    ));
+                }
+            }
+        }
+        if !self.has_session(name) {
+            return Err(format!(
+                "session `{}` exited immediately (check the harness command)",
+                name
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn append_status_hint(&self, session: &str, text: &str) {
+        // Session option, not a global one: `-g` would append the hint to the
+        // server-wide status-right, leaking it into every session on the
+        // server and growing without bound on each spawn.
+        let target = format!("={}:", session);
+        let _ = self.run([
+            "set-option",
+            "-a",
+            "-t",
+            &target,
+            "status-right",
+            text,
+        ]);
+    }
+
+    pub fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
+        if key.trim().is_empty() || orchestrator.trim().is_empty() {
+            return Ok(());
+        }
+        let target = format!("={}", orchestrator);
+        let out = self.run([
+            "bind-key",
+            "-T",
+            "prefix",
+            key,
+            "switch-client",
+            "-t",
+            &target,
+        ])?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    pub fn switch_client(&self, session: &str) -> Result<(), String> {
+        let target = format!("={}", session);
+        let client = self.current_client_tty();
+        let out = if let Some(tty) = client {
+            self.run(["switch-client", "-c", &tty, "-t", &target])?
+        } else {
+            self.run(["switch-client", "-t", &target])?
+        };
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    pub fn attach(&self, session: &str) -> Result<(), String> {
+        let target = format!("={}", session);
+        let status = self
+            .base()
+            .args(["attach-session", "-t", &target])
+            .status()
+            .map_err(|e| format!("cannot attach to tmux: {}", e))?;
+        if status.success() {
+            return Ok(());
+        }
+        // Attaching to a session that ends or is killed returns non-zero. That
+        // is a normal way to leave, not an mx failure.
+        if !self.has_session(session) {
+            return Ok(());
+        }
+        Err(format!("tmux attach exited with {}", status))
+    }
+
+    pub fn kill_session(&self, session: &str) -> Result<(), String> {
+        let target = format!("={}", session);
+        let out = self.run(["kill-session", "-t", &target])?;
+        if out.status.success() || matches!(self.session_state(session), Ok(false)) {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    pub fn send_text(&self, session: &str, text: &str) -> Result<(), String> {
+        // send-keys addresses a pane, so target the session's active pane.
+        let target = format!("={}:", session);
+        if text.contains('\n') {
+            // `send-keys -l` turns each newline into an Enter, which would run
+            // a multiline prompt fragment by fragment. Buffer and paste it as
+            // one bracketed block instead, then submit once.
+            let buffer = format!("mx-{}", std::process::id());
+            let mut load = self.base();
+            load.args(["load-buffer", "-b", &buffer, "-"]);
+            let mut child = load
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("cannot run tmux: {}", e))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin
+                    .write_all(text.as_bytes())
+                    .map_err(|e| format!("cannot write tmux buffer: {}", e))?;
+            }
+            let loaded = child
+                .wait_with_output()
+                .map_err(|e| format!("cannot load tmux buffer: {}", e))?;
+            if !loaded.status.success() {
+                return Err(String::from_utf8_lossy(&loaded.stderr).trim().to_string());
+            }
+            let out = self.run(["paste-buffer", "-d", "-p", "-b", &buffer, "-t", &target])?;
+            if !out.status.success() {
+                let _ = self.run(["delete-buffer", "-b", &buffer]);
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+        } else if !text.is_empty() {
+            let out = self.run(["send-keys", "-t", &target, "-l", "--", text])?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+        }
+        let out = self.run(["send-keys", "-t", &target, "Enter"])?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(())
+    }
+
+    pub fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
+        // capture-pane addresses a pane, so target the session's active pane.
+        let target = format!("={}:", session);
+        let start = format!("-{}", lines.max(1));
+        // tmux 3.8 returns an empty grid for `capture-pane -a` on several
+        // full-screen harnesses, while the plain capture still contains the
+        // visible content. Prefer the plain capture and only fall back to -a
+        // when the primary screen is blank.
+        let plain = self.run([
+            "capture-pane", "-p", "-J", "-t", &target, "-S", &start,
+        ])?;
+        if plain.status.success() {
+            let text = String::from_utf8_lossy(&plain.stdout).to_string();
+            if text.trim().chars().any(|c| c.is_alphanumeric()) {
+                return Ok(text);
+            }
+        }
+        let alternate = self.run(["capture-pane", "-p", "-J", "-t", &target, "-a"])?;
+        if alternate.status.success() {
+            let text = String::from_utf8_lossy(&alternate.stdout).to_string();
+            if !text.trim().is_empty() {
+                return Ok(text);
+            }
+        }
+        Ok(String::from_utf8_lossy(&plain.stdout).to_string())
+    }
+
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        let format = "#{session_name}";
+        let out = match self.run(["list-sessions", "-F", format]) {
+            Ok(o) if o.status.success() => o,
+            _ => return Vec::new(),
+        };
+        let mut sessions = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let name = line.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            sessions.push(SessionInfo { name });
+        }
+        sessions
+    }
+
+    pub fn panes(&self) -> Vec<(String, PaneInfo)> {
+        let format = "#{session_name}\t#{pane_dead}";
+        let out = match self.run(["list-panes", "-a", "-F", format]) {
+            Ok(o) if o.status.success() => o,
+            _ => return Vec::new(),
+        };
+        let mut panes = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut parts = line.split('\t');
+            let session = parts.next().unwrap_or("").to_string();
+            if session.is_empty() {
+                continue;
+            }
+            panes.push((
+                session,
+                PaneInfo {
+                    dead: parts.next().map(|s| s == "1").unwrap_or(false),
+                },
+            ));
+        }
+        panes
+    }
+
+    pub fn current_session(&self) -> Option<String> {
+        let out = self.run(["display-message", "-p", "#S"]).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    pub fn current_client_tty(&self) -> Option<String> {
+        let out = self.run(["display-message", "-p", "#{client_tty}"]).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let tty = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if tty.is_empty() {
+            None
+        } else {
+            Some(tty)
+        }
+    }
+
+}
+
+pub fn inside_tmux() -> bool {
+    env::var_os("TMUX").map(|v| !v.is_empty()).unwrap_or(false)
+}
+
+
+

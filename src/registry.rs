@@ -1,0 +1,729 @@
+use crate::util::{atomic_write, ensure_dir, now_secs, project_state_dir};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct Worker {
+    pub name: String,
+    pub harness: String,
+    pub task: String,
+    pub dir: PathBuf,
+    pub session: String,
+    pub created: u64,
+    pub updated: u64,
+    pub status: String,
+    pub orchestrator: String,
+    /// Name of the mx agent that spawned this one. Empty for agents started
+    /// directly from the orchestrator session.
+    pub parent: String,
+    pub depth: usize,
+    /// tmux socket the session lives on. Empty means the legacy shared server.
+    pub socket: String,
+}
+
+impl Worker {
+    pub fn status_label(&self) -> &str {
+        match self.status.as_str() {
+            "running" => "running",
+            "waiting" => "waiting",
+            "done" => "done",
+            "error" => "error",
+            "paused" => "paused",
+            "killed" => "killed",
+            "exited" => "exited",
+            other => other,
+        }
+    }
+}
+
+pub fn workers_dir(root: &Path) -> PathBuf {
+    project_state_dir(root).join("workers")
+}
+
+/// Directory created by mx <= 0.1. Kept readable so existing workers survive
+/// the rename.
+fn legacy_agents_dir(root: &Path) -> PathBuf {
+    project_state_dir(root).join("agents")
+}
+
+pub fn ensure_state(root: &Path) -> Result<(), String> {
+    ensure_dir(&workers_dir(root)).map_err(|e| format!("cannot create state directory: {}", e))
+}
+
+/// Advisory project lock around read-modify-write sequences. Reads stay
+/// lock-free because writes are atomic renames.
+pub struct RegistryLock {
+    _file: fs::File,
+}
+
+pub fn lock(root: &Path) -> Result<RegistryLock, String> {
+    ensure_state(root)?;
+    let path = project_state_dir(root).join("workers.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+    file.lock()
+        .map_err(|e| format!("cannot lock {}: {}", path.display(), e))?;
+    Ok(RegistryLock { _file: file })
+}
+
+pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
+    let mut dirs = vec![workers_dir(root)];
+    let legacy = legacy_agents_dir(root);
+    if legacy.exists() {
+        dirs.push(legacy);
+    }
+    // Deterministic precedence: the canonical file in workers/ wins, then the
+    // most recently updated copy. Without this, read_dir order could make a
+    // stale duplicate overwrite the good record on the next save.
+    let mut by_name: std::collections::HashMap<String, (u8, u64, Worker)> =
+        std::collections::HashMap::new();
+    for (index, dir) in dirs.iter().enumerate() {
+        if !dir.exists() {
+            continue;
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            // A broken legacy directory must not hide a healthy registry.
+            Err(_) if index > 0 => continue,
+            Err(e) => return Err(format!("cannot read {}: {}", dir.display(), e)),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(worker) = read_worker(&path) else {
+                continue;
+            };
+            let canonical = if path == dir.join(format!("{}.json", file_stem(&worker.name))) {
+                1u8
+            } else {
+                0u8
+            };
+            let rank = (canonical, worker.updated);
+            match by_name.get(&worker.name) {
+                Some((c, u, _)) if (*c, *u) >= rank => {}
+                _ => {
+                    by_name.insert(worker.name.clone(), (rank.0, rank.1, worker));
+                }
+            }
+        }
+    }
+    let mut workers: Vec<Worker> = by_name.into_values().map(|(_, _, w)| w).collect();
+    workers.sort_by(|a, b| (a.created, &a.name).cmp(&(b.created, &b.name)));
+    // `find` and `list` both consume this order; tree order keeps children
+    // next to their parent in the dashboard.
+    let order = tree_order(&workers);
+    if order.len() == workers.len() {
+        let original = workers;
+        workers = order
+            .into_iter()
+            .map(|(i, _)| original[i].clone())
+            .collect();
+    }
+    Ok(workers)
+}
+
+pub fn find(root: &Path, name: &str) -> Result<Option<Worker>, String> {
+    // The filename is deterministic, so the common case is one open instead of
+    // parsing the whole registry. Fall back to a scan for renamed files.
+    let direct = workers_dir(root).join(format!("{}.json", file_stem(name)));
+    if let Ok(worker) = read_worker(&direct) {
+        if worker.name == name {
+            return Ok(Some(worker));
+        }
+    }
+    Ok(list(root)?.into_iter().find(|a| a.name == name))
+}
+
+pub fn save(root: &Path, worker: &Worker) -> Result<(), String> {
+    ensure_state(root)?;
+    let path = workers_dir(root).join(format!("{}.json", file_stem(&worker.name)));
+    let text = to_json(worker);
+    atomic_write(&path, &text).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+pub fn remove(root: &Path, name: &str) -> Result<(), String> {
+    // Match by content, not only by the derived filename. Renamed state files
+    // and records written by older versions must still be removable.
+    for dir in [workers_dir(root), legacy_agents_dir(root)] {
+        if !dir.exists() {
+            continue;
+        }
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let matches = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s == file_stem(name))
+                .unwrap_or(false)
+                || read_worker(&path).map(|a| a.name == name).unwrap_or(false);
+            if matches {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("cannot remove {}: {}", path.display(), e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn file_stem(name: &str) -> String {
+    let slug = crate::util::truncate_slug(name, 40);
+    let hash = crate::util::fnv1a(name);
+    // Full 64-bit hash: 32 bits were too easy to collide on for long names.
+    format!("{}-{:016x}", slug, hash)
+}
+
+fn read_worker(path: &Path) -> Result<Worker, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let value = Json::parse(&text).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let obj = value.as_object().ok_or("agent state is not an object")?;
+    let field = |key: &str| {
+        obj.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+            .and_then(Json::as_str)
+    };
+    let name = field("name").ok_or("missing name")?.to_string();
+    let harness = field("harness").unwrap_or("claude").to_string();
+    let task = field("task").unwrap_or("").to_string();
+    let dir = field("dir").unwrap_or(".").to_string();
+    let session = field("session").ok_or("missing session")?.to_string();
+    let number = |key: &str| {
+        obj.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+            .and_then(Json::as_u64)
+    };
+    let created = number("created").unwrap_or_else(now_secs);
+    let updated = number("updated").unwrap_or(created);
+    let status = field("status").unwrap_or("waiting").to_string();
+    let orchestrator = field("orchestrator").unwrap_or("").to_string();
+    let parent = field("parent").unwrap_or("").to_string();
+    let depth = number("depth").unwrap_or(0) as usize;
+    let socket = field("socket").unwrap_or("").to_string();
+    Ok(Worker {
+        name,
+        harness,
+        task,
+        dir: PathBuf::from(dir),
+        session,
+        created,
+        updated,
+        status,
+        orchestrator,
+        parent,
+        depth,
+        socket,
+    })
+}
+
+/// One-line JSON for `--json` consumers. The on-disk format stays readable,
+/// but line-delimited consumers (CLI scripts, the OMP extension) need a single
+/// line per record.
+pub fn to_json_line(w: &Worker) -> String {
+    let mut out = String::from("{");
+    let fields: [(&str, String); 12] = [
+        ("name", json_string(&w.name)),
+        ("harness", json_string(&w.harness)),
+        ("task", json_string(&w.task)),
+        ("dir", json_string(&w.dir.to_string_lossy())),
+        ("session", json_string(&w.session)),
+        ("created", w.created.to_string()),
+        ("updated", w.updated.to_string()),
+        ("status", json_string(w.status_label())),
+        ("orchestrator", json_string(&w.orchestrator)),
+        ("parent", json_string(&w.parent)),
+        ("depth", w.depth.to_string()),
+        ("socket", json_string(&w.socket)),
+    ];
+    for (i, (k, v)) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("\"{}\":{}", k, v));
+    }
+    out.push('}');
+    out
+}
+
+pub fn to_json(worker: &Worker) -> String {
+    format!(
+        concat!(
+            "{{\n",
+            "  \"name\": {},\n",
+            "  \"harness\": {},\n",
+            "  \"task\": {},\n",
+            "  \"dir\": {},\n",
+            "  \"session\": {},\n",
+            "  \"created\": {},\n",
+            "  \"updated\": {},\n",
+            "  \"status\": {},\n",
+            "  \"orchestrator\": {},\n",
+            "  \"parent\": {},\n",
+            "  \"depth\": {},\n",
+            "  \"socket\": {}\n",
+            "}}\n"
+        ),
+        json_string(&worker.name),
+        json_string(&worker.harness),
+        json_string(&worker.task),
+        json_string(&worker.dir.to_string_lossy()),
+        json_string(&worker.session),
+        worker.created,
+        worker.updated,
+        json_string(&worker.status),
+        json_string(&worker.orchestrator),
+        json_string(&worker.parent),
+        worker.depth,
+        json_string(&worker.socket),
+    )
+}
+
+/// Workers ordered depth-first, so the dashboard can render a tree.
+pub fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
+    let mut result = Vec::new();
+    fn walk(
+        workers: &[Worker],
+        parent: &str,
+        depth: usize,
+        result: &mut Vec<(usize, usize)>,
+        seen: &mut Vec<usize>,
+    ) {
+        for (i, worker) in workers.iter().enumerate() {
+            if worker.parent == parent && !seen.contains(&i) {
+                seen.push(i);
+                result.push((i, depth));
+                walk(workers, &worker.name, depth + 1, result, seen);
+            }
+        }
+    }
+    let mut seen = Vec::new();
+    walk(workers, "", 0, &mut result, &mut seen);
+    // Orphans and records from older versions remain visible at the root.
+    for (i, worker) in workers.iter().enumerate() {
+        if !seen.contains(&i) {
+            result.push((i, 0));
+            seen.push(i);
+            walk(workers, &worker.name, 1, &mut result, &mut seen);
+        }
+    }
+    result
+}
+
+pub fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Shared lightweight JSON value, used by the state files and the MCP server.
+#[derive(Debug, Clone)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    /// The literal as written. Kept raw so floats, exponents and large
+    /// integers survive a read-modify-write of a file mx does not own.
+    Number(String),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub fn parse(text: &str) -> Result<Json, String> {
+        let mut parser = JsonParser {
+            chars: text.chars().collect(),
+            pos: 0,
+            depth: 0,
+        };
+        let value = parser.value()?;
+        parser.skip_ws();
+        if parser.pos != parser.chars.len() {
+            return Err(format!("unexpected trailing input at char {}", parser.pos));
+        }
+        Ok(value)
+    }
+
+    pub fn as_object(&self) -> Option<&Vec<(String, Json)>> {
+        match self {
+            Json::Object(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// String array helper, used by MCP tool arguments.
+    pub fn as_array_strings(&self) -> Option<Vec<String>> {
+        match self {
+            Json::Array(items) => items
+                .iter()
+                .map(|v| v.as_str().map(|s| s.to_string()))
+                .collect(),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Number(n) => n.parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Serialize a value as compact JSON. Used to rewrite settings files that
+    /// mx only partially owns, so untouched keys keep their exact meaning.
+    pub fn to_json(&self) -> String {
+        match self {
+            Json::Null => "null".to_string(),
+            Json::Bool(b) => b.to_string(),
+            Json::Number(n) => n.clone(),
+            Json::String(s) => json_string(s),
+            Json::Array(items) => format!(
+                "[{}]",
+                items.iter().map(Json::to_json).collect::<Vec<_>>().join(",")
+            ),
+            Json::Object(items) => format!(
+                "{{{}}}",
+                items
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", json_string(k), v.to_json()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        }
+    }
+}
+
+struct JsonParser {
+    chars: Vec<char>,
+    pos: usize,
+    /// Guards against stack overflow on hostile or corrupt input: a single
+    /// deeply nested file must never abort the whole CLI.
+    depth: usize,
+}
+
+impl JsonParser {
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn expect(&mut self, expected: char) -> Result<(), String> {
+        match self.next() {
+            Some(ch) if ch == expected => Ok(()),
+            Some(ch) => Err(format!(
+                "expected `{}` but found `{}` at char {}",
+                expected,
+                ch,
+                self.pos - 1
+            )),
+            None => Err(format!("expected `{}` but input ended", expected)),
+        }
+    }
+
+    fn value(&mut self) -> Result<Json, String> {
+        if self.depth > 64 {
+            return Err("JSON nesting too deep".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some('{') => self.object(),
+            Some('[') => self.array(),
+            Some('"') => self.string().map(Json::String),
+            Some('t') => {
+                self.literal("true")?;
+                Ok(Json::Bool(true))
+            }
+            Some('f') => {
+                self.literal("false")?;
+                Ok(Json::Bool(false))
+            }
+            Some('n') => {
+                self.literal("null")?;
+                Ok(Json::Null)
+            }
+            Some(c) if c == '-' || c.is_ascii_digit() => self.number(),
+            Some(c) => Err(format!("unexpected `{}` at char {}", c, self.pos)),
+            None => Err("unexpected end of input".to_string()),
+        }
+    }
+
+    fn literal(&mut self, word: &str) -> Result<(), String> {
+        for expected in word.chars() {
+            if self.next() != Some(expected) {
+                return Err(format!("invalid literal, expected `{}`", word));
+            }
+        }
+        Ok(())
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        // JSON numbers: optional sign, digits, optional fraction, optional
+        // exponent. Floats matter: `settings.json` stores them (compaction
+        // thresholds, timeouts), and dropping the fraction would corrupt it.
+        while matches!(
+            self.peek(),
+            Some('0'..='9' | '-' | '+' | '.' | 'e' | 'E')
+        ) {
+            self.pos += 1;
+        }
+        let raw: String = self.chars[start..self.pos].iter().collect();
+        let valid = {
+            let body = raw.strip_prefix('-').unwrap_or(&raw);
+            let (mantissa, exponent) = match body.find(['e', 'E']) {
+                Some(i) => (&body[..i], Some(&body[i + 1..])),
+                None => (body, None),
+            };
+            let (int_part, frac) = match mantissa.find('.') {
+                Some(i) => (&mantissa[..i], Some(&mantissa[i + 1..])),
+                None => (mantissa, None),
+            };
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            let exp_ok = match exponent {
+                None => true,
+                Some(e) => {
+                    let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+                    digits(e)
+                }
+            };
+            digits(int_part) && frac.map(digits).unwrap_or(true) && exp_ok
+        };
+        if !valid {
+            return Err(format!("invalid number `{}`", raw));
+        }
+        Ok(Json::Number(raw))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.expect('"')?;
+        let mut out = String::new();
+        loop {
+            match self.next() {
+                None => return Err("unterminated string".to_string()),
+                Some('"') => return Ok(out),
+                Some('\\') => match self.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => out.push('\u{8}'),
+                    Some('f') => out.push('\u{c}'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('u') => {
+                        let mut hex = String::new();
+                        for _ in 0..4 {
+                            hex.push(self.next().ok_or("truncated unicode escape")?);
+                        }
+                        let code = u32::from_str_radix(&hex, 16)
+                            .map_err(|_| format!("invalid unicode escape \\u{}", hex))?;
+                        if (0xd800..=0xdbff).contains(&code) {
+                            // Surrogate pair.
+                            if self.next() != Some('\\') || self.next() != Some('u') {
+                                return Err("unpaired surrogate in string".to_string());
+                            }
+                            let mut low = String::new();
+                            for _ in 0..4 {
+                                low.push(self.next().ok_or("truncated surrogate")?);
+                            }
+                            let low = u32::from_str_radix(&low, 16)
+                                .map_err(|_| "invalid low surrogate".to_string())?;
+                            if !(0xdc00..=0xdfff).contains(&low) {
+                                return Err("invalid surrogate pair".to_string());
+                            }
+                            let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                            out.push(
+                                char::from_u32(combined)
+                                    .ok_or("invalid unicode codepoint")?,
+                            );
+                        } else {
+                            out.push(char::from_u32(code).ok_or("invalid unicode codepoint")?);
+                        }
+                    }
+                    Some(c) => return Err(format!("invalid escape `\\{}`", c)),
+                    None => return Err("unterminated escape".to_string()),
+                },
+                Some(ch) => out.push(ch),
+            }
+        }
+    }
+
+    fn array(&mut self) -> Result<Json, String> {
+        self.depth += 1;
+        let result = self.array_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn array_inner(&mut self) -> Result<Json, String> {
+        self.expect('[')?;
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.pos += 1;
+            return Ok(Json::Array(Vec::new()));
+        }
+        let mut items = Vec::new();
+        loop {
+            items.push(self.value()?);
+            self.skip_ws();
+            match self.next() {
+                Some(',') => continue,
+                Some(']') => return Ok(Json::Array(items)),
+                _ => return Err("expected `,` or `]` in array".to_string()),
+            }
+        }
+    }
+
+    fn object(&mut self) -> Result<Json, String> {
+        self.depth += 1;
+        let result = self.object_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn object_inner(&mut self) -> Result<Json, String> {
+        self.expect('{')?;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.pos += 1;
+            return Ok(Json::Object(items));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.string()?;
+            self.skip_ws();
+            self.expect(':')?;
+            let value = self.value()?;
+            items.push((key, value));
+            self.skip_ws();
+            match self.next() {
+                Some(',') => continue,
+                Some('}') => return Ok(Json::Object(items)),
+                _ => return Err("expected `,` or `}` in object".to_string()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_round_trip() {
+        let worker = Worker {
+            name: "review \"auth\"".into(),
+            harness: "claude".into(),
+            task: "line1\nline2\t$x".into(),
+            dir: PathBuf::from("/tmp/a b"),
+            session: "mx-review".into(),
+            created: 1,
+            updated: 2,
+            status: "running".into(),
+            orchestrator: "main".into(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+        };
+        let text = to_json(&worker);
+        let parsed = Json::parse(&text).unwrap();
+        let obj = parsed.as_object().unwrap();
+        let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        assert_eq!(field("name").and_then(Json::as_str), Some(worker.name.as_str()));
+        assert_eq!(field("task").and_then(Json::as_str), Some(worker.task.as_str()));
+        assert_eq!(field("updated").and_then(Json::as_u64), Some(2));
+    }
+
+    #[test]
+    fn parses_unicode_escapes_and_nested_values() {
+        let value = Json::parse(
+            r#"{"name":"caf\u00e9 \ud83d\ude80","numbers":[1,2],"nested":{"ok":true},"none":null}"#,
+        )
+        .unwrap();
+        let obj = value.as_object().unwrap();
+        let name = obj.iter().find(|(k, _)| k == "name").unwrap().1.as_str().unwrap();
+        assert_eq!(name, "café 🚀");
+        assert!(Json::parse("{\"a\":").is_err());
+        assert!(Json::parse("{} trailing").is_err());
+    }
+
+    #[test]
+    fn tree_order_puts_children_under_their_parent() {
+        let make = |name: &str, parent: &str| Worker {
+            name: name.into(),
+            harness: "omp".into(),
+            task: String::new(),
+            dir: PathBuf::from("/tmp"),
+            session: format!("mx-{name}"),
+            created: 0,
+            updated: 0,
+            status: "running".into(),
+            orchestrator: "main".into(),
+            parent: parent.into(),
+            depth: 0,
+            socket: String::new(),
+        };
+        let agents = vec![
+            make("lead", ""),
+            make("other", ""),
+            make("tests", "lead"),
+            make("review", "tests"),
+        ];
+        let order = tree_order(&agents);
+        let names: Vec<&str> = order
+            .iter()
+            .map(|(i, _)| agents[*i].name.as_str())
+            .collect();
+        assert_eq!(names, vec!["lead", "tests", "review", "other"]);
+        assert_eq!(order[2].1, 2);
+    }
+}
+

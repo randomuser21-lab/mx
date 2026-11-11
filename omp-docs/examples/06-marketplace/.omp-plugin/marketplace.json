@@ -1,0 +1,8 @@
+{
+  "name": "demo-market",
+  "owner": { "name": "Demo Owner" },
+  "metadata": { "description": "Local demo marketplace" },
+  "plugins": [
+    { "name": "mkt-plugin", "description": "Adds mkt_ping tool", "source": "./plugins/mkt-plugin", "version": "0.1.0" }
+  ]
+}
