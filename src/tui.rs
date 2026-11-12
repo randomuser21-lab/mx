@@ -1,9 +1,7 @@
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::term::Key;
-use crate::util::{
-    display_width, human_age, pad_right, shorten_path, visible_width,
-};
+use crate::util::{display_width, human_age, pad_right, shorten_path, visible_width};
 const FG: &str = "\x1b[38;5;252m";
 const MUTED: &str = "\x1b[38;5;244m";
 const FAINT: &str = "\x1b[38;5;240m";
@@ -19,6 +17,7 @@ const SEL_BG: &str = "\x1b[48;5;237m";
 pub enum Screen {
     Browse,
     New(NewAgentForm),
+    ConfirmRestart(String),
     ConfirmKill(String),
     ConfirmDelete(String),
 }
@@ -148,6 +147,7 @@ pub fn screen_id(app: &App) -> u8 {
         Screen::New(_) => 1,
         Screen::ConfirmKill(_) => 2,
         Screen::ConfirmDelete(_) => 3,
+        Screen::ConfirmRestart(_) => 4,
     }
 }
 
@@ -186,6 +186,7 @@ pub fn render(app: &App, width: usize, height: usize, full_clear: bool) -> Strin
     match &app.screen {
         Screen::Browse => {}
         Screen::New(form) => draw_new_form(&mut buf, app, form, width, height),
+        Screen::ConfirmRestart(name) => draw_restart_confirm(&mut buf, name, width, height),
         Screen::ConfirmKill(name) => draw_confirm(&mut buf, name, width, height),
         Screen::ConfirmDelete(name) => draw_delete_confirm(&mut buf, name, width, height),
     }
@@ -235,6 +236,7 @@ fn footer_keys(app: &App, width: usize) -> &'static str {
             "j/k move  enter jump  n new  r restart  d done  x kill  X delete  q quit"
         }
         Screen::New(_) => "tab field  h/l harness  enter create  esc cancel",
+        Screen::ConfirmRestart(_) => "y restart  esc cancel",
         Screen::ConfirmKill(_) => "y confirm  esc cancel",
         Screen::ConfirmDelete(_) => "y delete permanently  esc cancel",
     };
@@ -247,7 +249,7 @@ fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::Browse => "j/k n q",
         Screen::New(_) if width >= 24 => "tab  enter  esc",
         Screen::New(_) => "enter esc",
-        Screen::ConfirmKill(_) | Screen::ConfirmDelete(_) => "y  esc",
+        Screen::ConfirmRestart(_) | Screen::ConfirmKill(_) | Screen::ConfirmDelete(_) => "y  esc",
     }
 }
 
@@ -367,14 +369,7 @@ fn clear_row(buf: &mut String, row: usize, col: usize, width: usize) {
     ));
 }
 
-fn draw_agents(
-    buf: &mut String,
-    app: &App,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-) {
+fn draw_agents(buf: &mut String, app: &App, x: usize, y: usize, width: usize, height: usize) {
     let mut row = y;
     let mut title = Line::new(width);
     title.push(BOLD, "WORKERS");
@@ -504,19 +499,15 @@ fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
         .collect()
 }
 
-fn draw_preview(
-    buf: &mut String,
-    app: &App,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-) {
+fn draw_preview(buf: &mut String, app: &App, x: usize, y: usize, width: usize, height: usize) {
     let bottom = y + height;
     if bottom <= y || width < 8 {
         return;
     }
-    let Some(agent) = app.workers.get(app.selected.min(app.workers.len().saturating_sub(1))) else {
+    let Some(agent) = app
+        .workers
+        .get(app.selected.min(app.workers.len().saturating_sub(1)))
+    else {
         let mut title = Line::new(width);
         title.push(FAINT, &"─".repeat(width));
         place(buf, y, x, title.finish(""));
@@ -636,7 +627,10 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
     if height < 18 || width < 50 {
         dim_background(buf, width, height);
         let mut line = Line::new(width.saturating_sub(4));
-        line.push(YELLOW, "terminal too small for the new-worker form (need 50x18)");
+        line.push(
+            YELLOW,
+            "terminal too small for the new-worker form (need 50x18)",
+        );
         place(buf, height / 2, 3, line.finish(""));
         let mut hint = Line::new(width.saturating_sub(4));
         hint.push(FAINT, "esc cancel");
@@ -658,7 +652,10 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
         line.push(&format!("{}{}", bg, RED), "No harness is configured.");
         place(buf, y + 2, ix, line.finish(bg));
         let mut hint = Line::new(iw);
-        hint.push(&format!("{}{}", bg, FAINT), "esc close   edit .multiplexeur/config.toml");
+        hint.push(
+            &format!("{}{}", bg, FAINT),
+            "esc close   edit .multiplexeur/config.toml",
+        );
         place(buf, y + h - 2, ix, hint.finish(bg));
         return;
     };
@@ -686,7 +683,10 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
             1 => {
                 let mut value = Line::new(field_w);
                 value.push(&format!("{}{}", bg, FG), &harness.label);
-                value.push(&format!("{}{}", bg, FAINT), &format!("  ({})", harness.command));
+                value.push(
+                    &format!("{}{}", bg, FAINT),
+                    &format!("  ({})", harness.command),
+                );
                 place(buf, fy, vx, value.finish(bg));
                 if focused {
                     let mut arrows = Line::new(field_w);
@@ -952,10 +952,7 @@ mod tests {
             Some(Action::None)
         ));
         assert!(matches!(app.screen, Screen::ConfirmDelete(ref n) if n == "old"));
-        assert!(matches!(
-            handle_key(&mut app, Key::Esc),
-            None
-        ));
+        assert!(matches!(handle_key(&mut app, Key::Esc), None));
         assert!(matches!(app.screen, Screen::Browse));
     }
 
@@ -965,6 +962,49 @@ mod tests {
         let action = handle_key(&mut app, Key::Char('y'));
         assert!(matches!(action, Some(Action::Delete(ref n)) if n == "old"));
         assert!(matches!(app.screen, Screen::Browse));
+    }
+
+    #[test]
+    fn restart_shortcut_asks_for_confirmation() {
+        let agent = crate::registry::Worker {
+            name: "old".to_string(),
+            harness: "claude".to_string(),
+            task: "t".to_string(),
+            dir: std::path::PathBuf::from("/tmp"),
+            session: "mx-old".to_string(),
+            created: 0,
+            updated: 0,
+            status: "done".to_string(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+        };
+        let mut app = app_with(Screen::Browse);
+        app.workers.push(agent);
+        assert!(matches!(
+            handle_key(&mut app, Key::Char('r')),
+            Some(Action::None)
+        ));
+        assert!(matches!(app.screen, Screen::ConfirmRestart(ref n) if n == "old"));
+        assert!(handle_key(&mut app, Key::Esc).is_none());
+        assert!(matches!(app.screen, Screen::Browse));
+    }
+
+    #[test]
+    fn restart_confirmation_emits_restart_action() {
+        let mut app = app_with(Screen::ConfirmRestart("old".to_string()));
+        let action = handle_key(&mut app, Key::Char('y'));
+        assert!(matches!(action, Some(Action::Restart(ref n)) if n == "old"));
+        assert!(matches!(app.screen, Screen::Browse));
+    }
+
+    #[test]
+    fn restart_confirm_renders_without_touching_the_action() {
+        let app = app_with(Screen::ConfirmRestart("old".to_string()));
+        let frame = render(&app, 100, 30, true);
+        assert!(frame.contains("Restart"));
+        assert!(frame.contains("old"));
     }
 
     #[test]
@@ -1013,6 +1053,38 @@ fn draw_confirm(buf: &mut String, name: &str, width: usize, height: usize) {
     actions.push(&format!("{}{}", bg, FG), "esc");
     actions.push(&format!("{}{}", bg, MUTED), " cancel");
     place(buf, y + 6, ix, actions.finish(bg));
+}
+
+fn draw_restart_confirm(buf: &mut String, name: &str, width: usize, height: usize) {
+    let w = 68.min(width.saturating_sub(6)).max(30);
+    let h = 9;
+    let x = (width.saturating_sub(w)) / 2 + 1;
+    let y = (height.saturating_sub(h)) / 2 + 1;
+    let bg = "\x1b[48;5;236m";
+    dim_background(buf, width, height);
+    draw_box(buf, x, y, w, h);
+    let ix = x + 2;
+    let iw = w.saturating_sub(4);
+    let mut title = Line::new(iw);
+    title.push(&format!("{}{}", bg, YELLOW), "Restart ");
+    title.push(&format!("{}{}", bg, BOLD), name);
+    title.push(&format!("{}{}", bg, YELLOW), "?");
+    place(buf, y + 2, ix, title.finish(bg));
+    let body_lines = wrap(
+        "The current tmux session is closed and the harness starts again from its task.",
+        iw,
+    );
+    for (offset, part) in body_lines.iter().take(2).enumerate() {
+        let mut body = Line::new(iw);
+        body.push(&format!("{}{}", bg, MUTED), part);
+        place(buf, y + 4 + offset, ix, body.finish(bg));
+    }
+    let mut actions = Line::new(iw);
+    actions.push(&format!("{}{}", bg, GREEN), "y");
+    actions.push(&format!("{}{}", bg, MUTED), " restart   ");
+    actions.push(&format!("{}{}", bg, FG), "esc");
+    actions.push(&format!("{}{}", bg, MUTED), " cancel");
+    place(buf, y + h - 3, ix, actions.finish(bg));
 }
 
 fn draw_delete_confirm(buf: &mut String, name: &str, width: usize, height: usize) {
@@ -1075,13 +1147,7 @@ fn draw_box(buf: &mut String, x: usize, y: usize, w: usize, h: usize) {
     ));
     for row in 1..h - 1 {
         buf.push_str(&format!("\x1b[{};{}H{}{}│", y + row, x, ACCENT, bg));
-        buf.push_str(&format!(
-            "\x1b[{};{}H{}{}│",
-            y + row,
-            x + w - 1,
-            ACCENT,
-            bg
-        ));
+        buf.push_str(&format!("\x1b[{};{}H{}{}│", y + row, x + w - 1, ACCENT, bg));
     }
 }
 
@@ -1110,7 +1176,10 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         }
         // Preserve indentation: tasks often contain code blocks and lists.
         let indent_len = expanded.len() - expanded.trim_start().len();
-        let indent: String = expanded.chars().take(indent_len.min(width.saturating_sub(1))).collect();
+        let indent: String = expanded
+            .chars()
+            .take(indent_len.min(width.saturating_sub(1)))
+            .collect();
         let indent_w = display_width(&indent);
         let body = expanded[indent.len()..].trim_end();
         let mut line = indent.clone();
@@ -1160,9 +1229,7 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         }
         return None;
     }
-    app.selected = app
-        .selected
-        .min(app.workers.len().saturating_sub(1));
+    app.selected = app.selected.min(app.workers.len().saturating_sub(1));
     match &mut app.screen {
         Screen::Browse => match key {
             Key::Char('q') | Key::CtrlC => Some(Action::Quit),
@@ -1192,10 +1259,11 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 .workers
                 .get(app.selected)
                 .map(|a| Action::Open(a.session.clone())),
-            Key::Char('r') => app
-                .workers
-                .get(app.selected)
-                .map(|a| Action::Restart(a.name.clone())),
+            Key::Char('r') => app.workers.get(app.selected).map(|a| {
+                let name = a.name.clone();
+                app.screen = Screen::ConfirmRestart(name);
+                Action::None
+            }),
             Key::Char('d') => app
                 .workers
                 .get(app.selected)
@@ -1204,22 +1272,16 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 .workers
                 .get(app.selected)
                 .map(|a| Action::Status(a.name.clone(), "paused".to_string())),
-            Key::Char('x') => app
-                .workers
-                .get(app.selected)
-                .map(|a| {
-                    let name = a.name.clone();
-                    app.screen = Screen::ConfirmKill(name.clone());
-                    Action::None
-                }),
-            Key::Delete | Key::Char('X') => app
-                .workers
-                .get(app.selected)
-                .map(|a| {
-                    let name = a.name.clone();
-                    app.screen = Screen::ConfirmDelete(name);
-                    Action::None
-                }),
+            Key::Char('x') => app.workers.get(app.selected).map(|a| {
+                let name = a.name.clone();
+                app.screen = Screen::ConfirmKill(name.clone());
+                Action::None
+            }),
+            Key::Delete | Key::Char('X') => app.workers.get(app.selected).map(|a| {
+                let name = a.name.clone();
+                app.screen = Screen::ConfirmDelete(name);
+                Action::None
+            }),
             _ => None,
         },
         Screen::ConfirmKill(name) => match key {
@@ -1227,6 +1289,18 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 let n = name.clone();
                 app.screen = Screen::Browse;
                 Some(Action::Kill(n))
+            }
+            Key::Esc | Key::Char('n') | Key::Char('N') | Key::CtrlC => {
+                app.screen = Screen::Browse;
+                None
+            }
+            _ => None,
+        },
+        Screen::ConfirmRestart(name) => match key {
+            Key::Char('y') | Key::Char('Y') | Key::Enter => {
+                let n = name.clone();
+                app.screen = Screen::Browse;
+                Some(Action::Restart(n))
             }
             Key::Esc | Key::Char('n') | Key::Char('N') | Key::CtrlC => {
                 app.screen = Screen::Browse;
@@ -1284,7 +1358,11 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 };
                 let harness = harness.name.clone();
                 let task = form.task.text.trim().to_string();
-                if !name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+                if !name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                {
                     form.error = Some("Name must start with a letter or digit.".to_string());
                     form.focus = 0;
                     return None;
@@ -1364,10 +1442,13 @@ pub enum Action {
     None,
     Quit,
     Open(String),
-    Spawn { name: String, harness: String, task: String },
+    Spawn {
+        name: String,
+        harness: String,
+        task: String,
+    },
     Restart(String),
     Kill(String),
     Delete(String),
     Status(String, String),
 }
-

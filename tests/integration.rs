@@ -136,13 +136,7 @@ fn init_creates_config_and_orchestrator_notes() {
 fn spawn_list_capture_and_kill() {
     let p = Project::new("lifecycle");
     write_config(&p.dir);
-    let (ok, out, err) = p.run(&[
-        "spawn",
-        "--name",
-        "reviewer",
-        "--task",
-        "check the parser",
-    ]);
+    let (ok, out, err) = p.run(&["spawn", "--name", "reviewer", "--task", "check the parser"]);
     assert!(ok, "{err}");
     assert!(out.contains("mx-reviewer"));
     assert!(p.dir.join(".multiplexeur/workers").exists());
@@ -152,10 +146,12 @@ fn spawn_list_capture_and_kill() {
         log.contains("set-environment -t =mx-reviewer MX_AGENT reviewer"),
         "log was:\n{log}"
     );
-    assert!(
-        log.contains("echo --fake") && !log.contains("--mcp-config"),
-        "log was:\n{log}"
-    );
+    assert!(log.contains("echo --fake"), "log was:\n{log}");
+    // Claude Code is wired per worker: a private MCP file plus
+    // --strict-mcp-config, so no unrelated project server reaches the session.
+    assert!(log.contains("--mcp-config="), "log was:\n{log}");
+    assert!(log.contains("--strict-mcp-config"), "log was:\n{log}");
+    assert!(log.contains("mcp__mx__*"), "log was:\n{log}");
     assert!(
         log.contains("check the parser") && log.contains("mx workers"),
         "log was:\n{log}"
@@ -229,10 +225,17 @@ fn status_done_can_infer_agent_from_environment() {
         .current_dir(&p.dir)
         .env("MX_AGENT", "envagent")
         .env("MX_PROJECT", &p.dir)
-        .env("PATH", format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()))
+        .env(
+            "PATH",
+            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
+        )
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let (_, out, _) = p.run(&["list", "--json"]);
     assert!(out.contains("\"status\":\"done\""));
 }
@@ -256,11 +259,16 @@ fn kill_without_forget_keeps_the_record_and_forget_removes_it() {
     assert!(ok, "{err}");
     let (_, out, _) = p.run(&["list", "--json"]);
     assert!(!out.contains("\"name\":\"gone2\""));
-    assert!(!p.dir.join(".multiplexeur/workers").read_dir().unwrap().any(|e| {
-        e.ok()
-            .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("gone2")))
-            .unwrap_or(false)
-    }));
+    assert!(!p
+        .dir
+        .join(".multiplexeur/workers")
+        .read_dir()
+        .unwrap()
+        .any(|e| {
+            e.ok()
+                .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("gone2")))
+                .unwrap_or(false)
+        }));
 }
 
 #[test]
@@ -274,7 +282,10 @@ fn deleting_a_parent_deletes_its_children() {
         let mut cmd = Command::new(mx());
         cmd.args(["worker", "spawn", "--name", name, "--task", "x"])
             .current_dir(&p.dir)
-            .env("PATH", format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()))
+            .env(
+                "PATH",
+                format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
+            )
             .env("MX_PROJECT", &p.dir)
             .env("MX_AGENT", if name == "child" { "lead" } else { "child" });
         let _ = &parent_env;
@@ -319,10 +330,17 @@ fn install_codex_writes_config_once() {
         .args(["install", "codex"])
         .current_dir(&p.dir)
         .env("CODEX_HOME", &home)
-        .env("PATH", format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()))
+        .env(
+            "PATH",
+            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
+        )
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let config = fs::read_to_string(home.join("config.toml")).unwrap();
     assert_eq!(config.matches("[mcp_servers.mx]").count(), 1);
     assert!(config.contains("tool_timeout_sec"));
@@ -331,12 +349,55 @@ fn install_codex_writes_config_once() {
         .args(["install", "codex"])
         .current_dir(&p.dir)
         .env("CODEX_HOME", &home)
-        .env("PATH", format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()))
+        .env(
+            "PATH",
+            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
+        )
         .output()
         .unwrap();
     assert!(out.status.success());
     let config = fs::read_to_string(home.join("config.toml")).unwrap();
     assert_eq!(config.matches("[mcp_servers.mx]").count(), 1);
+}
+
+#[test]
+fn install_prime_writes_the_agent_dir_not_the_project() {
+    let p = Project::new("inst-prime");
+    write_config(&p.dir);
+    // Prime ignores project-scoped `mcpServers`: the entry must land in the
+    // user-level agent directory it actually reads.
+    let agent = p.dir.join("prime-agent");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        agent.join("settings.json"),
+        r#"{"defaultProvider":"groq","mcpServers":{"other":{"type":"stdio","command":"/bin/true","args":[]}}}"#,
+    )
+    .unwrap();
+    let out = Command::new(mx())
+        .args(["install", "prime"])
+        .current_dir(&p.dir)
+        .env("PRIME_AGENT_CODING_AGENT_DIR", &agent)
+        .env(
+            "PATH",
+            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let settings = fs::read_to_string(agent.join("settings.json")).unwrap();
+    assert!(settings.contains("\"mx\""), "{settings}");
+    assert!(
+        settings.contains("\"defaultProvider\": \"groq\""),
+        "{settings}"
+    );
+    assert!(settings.contains("\"other\""), "{settings}");
+    assert_eq!(settings.matches("\"mx\"").count(), 1, "{settings}");
+    // The project must stay clean: a project-scoped entry would be ignored.
+    assert!(!p.dir.join(".prime/agent/settings.json").exists());
 }
 
 #[test]
@@ -396,7 +457,10 @@ fn long_names_do_not_collide_on_session_names() {
     assert!(ok, "{err}");
     let (ok, out_b, err) = p.run(&["spawn", "--name", b, "--task", "y"]);
     assert!(ok, "{err}");
-    assert_ne!(out_a.split_whitespace().next(), out_b.split_whitespace().next());
+    assert_ne!(
+        out_a.split_whitespace().next(),
+        out_b.split_whitespace().next()
+    );
     let (_, json, _) = p.run(&["list", "--json"]);
     assert_eq!(json.matches("\"name\":").count(), 2);
 }
@@ -429,4 +493,3 @@ fn doctor_fails_when_the_default_harness_is_missing() {
     assert!(out.contains("missing"), "{out}");
     assert!(err.contains("problem"), "{err}");
 }
-

@@ -33,6 +33,13 @@ args = []
 prompt = "{task}"   # empty string = open interactively
 brief_args = ["--append-system-prompt", "{brief}"]
 
+[harnesses.prime]
+label = "Prime Agent"
+command = "prime-agent"
+args = []
+prompt = "{task}"   # empty string = open interactively
+brief_args = ["--append-system-prompt", "{brief}"]
+
 [harnesses.omp]
 label = "OMP"
 command = "omp"

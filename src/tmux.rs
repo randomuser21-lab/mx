@@ -46,7 +46,9 @@ impl Tmux {
     }
 
     pub fn available(&self) -> bool {
-        self.run(["-V"]).map(|o| o.status.success()).unwrap_or(false)
+        self.run(["-V"])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
 
     pub fn has_session(&self, name: &str) -> bool {
@@ -84,9 +86,9 @@ impl Tmux {
         self.run(["list-panes", "-t", &target, "-F", "#{pane_dead}"])
             .map(|o| {
                 o.status.success()
-                    && String::from_utf8_lossy(&o.stdout).lines().any(|l| {
-                        l.rsplit('\t').next().map(str::trim) == Some("0")
-                    })
+                    && String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .any(|l| l.rsplit('\t').next().map(str::trim) == Some("0"))
             })
             .unwrap_or(false)
     }
@@ -101,14 +103,7 @@ impl Tmux {
         // Create the session idle first, then configure it and respawn. Passing
         // the harness to new-session races with remain-on-exit: a command that
         // exits immediately destroys the session before options are applied.
-        let out = self.run([
-            "new-session",
-            "-d",
-            "-s",
-            name,
-            "-c",
-            dir,
-        ])?;
+        let out = self.run(["new-session", "-d", "-s", name, "-c", dir])?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
@@ -127,15 +122,7 @@ impl Tmux {
             }
         }
         if !command.trim().is_empty() {
-            let out = self.run([
-                "respawn-pane",
-                "-k",
-                "-t",
-                &target,
-                "-c",
-                dir,
-                command,
-            ])?;
+            let out = self.run(["respawn-pane", "-k", "-t", &target, "-c", dir, command])?;
             if !out.status.success() {
                 let _ = self.run(["kill-session", "-t", &session_target]);
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -148,13 +135,7 @@ impl Tmux {
             let mut dead = false;
             let mut status_out = None;
             for attempt in 0..8 {
-                if let Ok(status) = self.run([
-                    "list-panes",
-                    "-t",
-                    &target,
-                    "-F",
-                    "#{pane_dead}",
-                ]) {
+                if let Ok(status) = self.run(["list-panes", "-t", &target, "-F", "#{pane_dead}"]) {
                     if status.status.success() {
                         let sample_dead = String::from_utf8_lossy(&status.stdout)
                             .lines()
@@ -204,14 +185,7 @@ impl Tmux {
         // server-wide status-right, leaking it into every session on the
         // server and growing without bound on each spawn.
         let target = format!("={}:", session);
-        let _ = self.run([
-            "set-option",
-            "-a",
-            "-t",
-            &target,
-            "status-right",
-            text,
-        ]);
+        let _ = self.run(["set-option", "-a", "-t", &target, "status-right", text]);
     }
 
     pub fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
@@ -332,9 +306,7 @@ impl Tmux {
         // full-screen harnesses, while the plain capture still contains the
         // visible content. Prefer the plain capture and only fall back to -a
         // when the primary screen is blank.
-        let plain = self.run([
-            "capture-pane", "-p", "-J", "-t", &target, "-S", &start,
-        ])?;
+        let plain = self.run(["capture-pane", "-p", "-J", "-t", &target, "-S", &start])?;
         if plain.status.success() {
             let text = String::from_utf8_lossy(&plain.stdout).to_string();
             if text.trim().chars().any(|c| c.is_alphanumeric()) {
@@ -416,12 +388,8 @@ impl Tmux {
             Some(tty)
         }
     }
-
 }
 
 pub fn inside_tmux() -> bool {
     env::var_os("TMUX").map(|v| !v.is_empty()).unwrap_or(false)
 }
-
-
-

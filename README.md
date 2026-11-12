@@ -2,8 +2,8 @@
 
 A tiny terminal home for coding harnesses. You keep the orchestrator in one tmux
 session; each subagent gets its own tmux session, its own harness (Claude Code,
-Codex, Pi, OMP, or anything you configure), and its own working directory. `mx`
-is the dashboard above them.
+Codex, Pi, Prime Agent, OMP, or anything you configure), and its own working
+directory. `mx` is the dashboard above them.
 
 ```
 ┌─ orchestrator ─────────────┐      ┌─ mx ───────────────────────────────┐
@@ -89,7 +89,17 @@ label = "OMP"
 command = "omp"
 args = ["--model", "{model}"] # placeholders are expanded before quoting
 prompt = "{task}"
+
+[harnesses.prime]
+label = "Prime Agent"
+command = "prime-agent"
+args = []
+prompt = "{task}"
+brief_args = ["--append-system-prompt", "{brief}"]
 ```
+
+Claude, Codex, Pi, Prime Agent and OMP are built in. The Prime block above is
+written by `mx init`; select it with `--harness prime`.
 
 Available placeholders: `{task}`, `{name}`, `{dir}`, `{root}`, `{session}`,
 `{orchestrator}` and `{parent}`. `command` is a single executable; put options
@@ -182,23 +192,28 @@ same way it calls any other tool:
 ```sh
 mx mcp            # stdio MCP server used by the harnesses
 mx mcp install    # write the per-harness wiring and show what was set up
+mx install claude # add the mx server to the project .mcp.json and CLAUDE.md
 mx install codex  # add the mx server to CODEX_HOME/config.toml
+mx install prime  # merge the mx server into the user-level agent settings.json
+mx install pi     # add the project MCP entry and extension under .pi/
 mx install omp    # add the extension to .omp/extensions
 ```
 
-The tools are `spawn_worker`, `list_workers`, `read_worker`, `message_worker`,
-`set_worker_status` and `back_to_orchestrator`. `spawn_worker` records the
-calling worker as the parent, which is what draws the tree.
+The tools are `spawn_worker`, `wait_workers`, `list_workers`, `read_worker`,
+`message_worker`, `message_parent`, `message_children` and `set_worker_status`.
+`spawn_worker` records the calling worker as the parent, which is what draws the
+tree.
 
 Each harness gets the mechanism that fits it best. None of them loses its
 built-in subagents:
 
 | Harness | Integration | Built-in subagents |
 |---|---|---|
+| Claude Code | MCP stdio via per-worker `--mcp-config` + `--strict-mcp-config` | untouched |
 | Codex | MCP stdio via `-c mcp_servers.mx=...` | untouched |
+| Prime Agent | `mcpServers.mx` in `$PRIME_AGENT_CODING_AGENT_DIR/settings.json` | untouched |
+| Pi | project `.pi/mcp.json` plus a session extension loaded with `-e` | untouched |
 | OMP | native TypeScript extension loaded with `-e` | untouched |
-| Claude Code | not wired yet | untouched |
-| Pi | not wired yet | untouched |
 
 OMP gets a native extension because it runs extension tools in-process: exact
 names such as `spawn_worker`, no JSON-RPC bridge, no prefixed `mcp__` name, and
@@ -206,10 +221,21 @@ an `exec` approval tier that prompts in `always-ask`/`write` modes. Codex has no
 equivalent extension API for tools, so MCP stdio is its native surface; the
 launch adds `tool_timeout_sec` and an `enabled_tools` allowlist.
 
+Workers started through mx never depend on those installs: Claude gets a private
+JSON file under `.multiplexeur/mcp/` carrying the worker's own name in argv,
+because Claude does not guarantee that an MCP child inherits the worker's
+environment. Prime ignores project-scoped `mcpServers` by design, so all Prime
+workers share the one user-level entry; each launch still reports its own
+identity through `MX_AGENT`/`MX_PARENT` environment references, which Prime
+resolves from the worker's environment.
+
 `mx install omp` writes `.omp/extensions/mx-omp.ts` in the project. `mx install
 codex` writes the `[mcp_servers.mx]` table and `developer_instructions` into
-`CODEX_HOME/config.toml` (usually `~/.codex`) so Codex finds the tools without
-launching through mx. Claude and Pi still delegate through `mx worker spawn`.
+`CODEX_HOME/config.toml` (usually `~/.codex`). `mx install claude` merges the
+server into the project `.mcp.json` and appends the worker notes to `CLAUDE.md`;
+`mx install prime` merges it into the user-level agent `settings.json` without
+touching the user's models, packages or UI settings. `mx install pi` writes the
+project `.pi/mcp.json` and extension.
 
 State lives in `.multiplexeur/workers/*.json` and is intentionally simple to
 inspect and to commit or ignore as you prefer. A killed worker keeps its record

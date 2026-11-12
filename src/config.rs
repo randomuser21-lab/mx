@@ -114,6 +114,14 @@ impl Default for Config {
                     brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
                 },
                 Harness {
+                    name: "prime".into(),
+                    label: "Prime Agent".into(),
+                    command: "prime-agent".into(),
+                    args: vec![],
+                    prompt: "{task}".into(),
+                    brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
+                },
+                Harness {
                     name: "omp".into(),
                     label: "OMP".into(),
                     command: "omp".into(),
@@ -217,7 +225,11 @@ impl Config {
                 return Err(format!("harness `{}` has an empty command", h.name));
             }
         }
-        if !self.harnesses.iter().any(|h| h.name == self.general.default_harness) {
+        if !self
+            .harnesses
+            .iter()
+            .any(|h| h.name == self.general.default_harness)
+        {
             return Err(format!(
                 "default_harness `{}` is not configured (available: {})",
                 self.general.default_harness,
@@ -344,8 +356,8 @@ impl Harness {
 }
 
 fn parse_file(path: &Path) -> Result<Layer, String> {
-    let content = fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
     parse(&content).map_err(|e| format!("{}: {}", path.display(), e))
 }
 
@@ -617,10 +629,7 @@ fn unquote(v: &str) -> Result<String, String> {
     if v.starts_with('"') || v.starts_with('\'') {
         let quote = v.chars().next().unwrap();
         if v.len() < 2 || !v.ends_with(quote) {
-            return Err(format!(
-                "unterminated string (missing closing {})",
-                quote
-            ));
+            return Err(format!("unterminated string (missing closing {})", quote));
         }
         // Reject trailing text after the closing quote: `"echo" extra` is a
         // config mistake, not an executable name containing spaces.
@@ -733,8 +742,14 @@ pub fn default_config_text() -> String {
         "default_harness = \"{}\"\n",
         cfg.general.default_harness
     ));
-    out.push_str(&format!("session_prefix = \"{}\"\n", cfg.general.session_prefix));
-    out.push_str(&format!("return_key = \"{}\"   # prefix key in worker sessions\n", cfg.general.return_key));
+    out.push_str(&format!(
+        "session_prefix = \"{}\"\n",
+        cfg.general.session_prefix
+    ));
+    out.push_str(&format!(
+        "return_key = \"{}\"   # prefix key in worker sessions\n",
+        cfg.general.return_key
+    ));
     out.push_str("status_hint = true      # show a return hint in worker status bars\n");
     out.push_str("brief = true            # introduce mx workers alongside built-in subagents\n");
     out.push_str("# brief_extra = \"Project-specific rules for every agent.\"\n");
@@ -794,8 +809,16 @@ Configuration: .multiplexeur/config.toml
 /// The brief appended to every harness started by mx. It introduces mx
 /// workers as an additional capability; built-in subagents remain available.
 pub fn brief(vars: &Vars) -> String {
-    let parent = if vars.parent.is_empty() { "none (root)" } else { vars.parent };
-    let orchestrator = if vars.orchestrator.is_empty() { "unknown" } else { vars.orchestrator };
+    let parent = if vars.parent.is_empty() {
+        "none (root)"
+    } else {
+        vars.parent
+    };
+    let orchestrator = if vars.orchestrator.is_empty() {
+        "unknown"
+    } else {
+        vars.orchestrator
+    };
     [
         format!("You are mx worker {} working in {}.", vars.name, vars.dir),
         String::new(),
@@ -804,17 +827,26 @@ pub fn brief(vars: &Vars) -> String {
         "  the mx dashboard and able to keep running after this turn.".to_string(),
         "- Start one with:".to_string(),
         "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
-        "- HARNESS is claude, codex, pi or omp; NAME is a short role name.".to_string(),
-        "- Wait for them with the `wait_workers` tool instead of polling `list_workers` in a loop.".to_string(),
-        "- On OMP and Codex, the mx MCP tools are available too:".to_string(),
-        "  spawn_worker, wait_workers, read_worker, message_worker, set_worker_status.".to_string(),
+        "- HARNESS is claude, codex, prime, pi or omp; NAME is a short role name.".to_string(),
+        "- Wait for them with the `wait_workers` tool instead of polling `list_workers` in a loop."
+            .to_string(),
+        "- Native mx tools are wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(),
+        "  spawn_worker, wait_workers, list_workers, read_worker, message_worker,".to_string(),
+        "  message_parent, message_children, set_worker_status.".to_string(),
+        "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),
         "- Your built-in subagents and task tool still work normally. Use them for".to_string(),
         "  quick in-process work, and mx workers when you want a separate session.".to_string(),
         "- When your own task is finished, set your status to done and stop.".to_string(),
         String::new(),
-        format!("Project root: {}. mx state: {}/.multiplexeur", vars.root, vars.root),
+        format!(
+            "Project root: {}. mx state: {}/.multiplexeur",
+            vars.root, vars.root
+        ),
         format!("Working directory: {}.", vars.dir),
-        format!("Parent: {}. Orchestrator session: {}.", parent, orchestrator),
+        format!(
+            "Parent: {}. Orchestrator session: {}.",
+            parent, orchestrator
+        ),
     ]
     .join("\n")
 }
@@ -905,11 +937,11 @@ mod tests {
             brief: "",
             mcp_args: &[],
         };
+        assert_eq!(expand("{task}", &vars), "document {dir} and {name}");
         assert_eq!(
-            expand("{task}", &vars),
-            "document {dir} and {name}"
+            expand("{dir}/{task}", &vars),
+            "/secret/path/document {dir} and {name}"
         );
-        assert_eq!(expand("{dir}/{task}", &vars), "/secret/path/document {dir} and {name}");
     }
 
     #[test]
@@ -950,10 +982,6 @@ mod tests {
             brief: "",
             mcp_args: &[],
         };
-        assert_eq!(
-            h.build_command(&vars),
-            "'/opt/My Tools/agent'"
-        );
+        assert_eq!(h.build_command(&vars), "'/opt/My Tools/agent'");
     }
 }
-

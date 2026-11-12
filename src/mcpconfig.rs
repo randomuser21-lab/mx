@@ -1,6 +1,7 @@
 //! Per-session MCP wiring. Each harness gets the mx server natively, without
 //! requiring writes to the user's global config directories.
 use crate::config::Config;
+use crate::registry::{self, Json};
 use crate::util::atomic_write;
 use std::path::{Path, PathBuf};
 
@@ -66,12 +67,16 @@ pub fn tool_names_missing_from_instructions() -> Vec<&'static str> {
 pub fn instructions_body() -> String {
     let mut out = String::new();
     out.push_str("## mx workers\n\n");
-    out.push_str("This project uses `mx` to run workers: isolated tmux sessions, each with its own\n");
+    out.push_str(
+        "This project uses `mx` to run workers: isolated tmux sessions, each with its own\n",
+    );
     out.push_str("harness. The native tools are ");
     out.push_str(&TOOL_NAMES.join(", "));
     out.push_str(".\n\n");
     out.push_str("- Use `spawn_worker` for parallel work that should keep running in its own\n");
-    out.push_str("  session. Your built-in subagents still work and remain appropriate for quick\n");
+    out.push_str(
+        "  session. Your built-in subagents still work and remain appropriate for quick\n",
+    );
     out.push_str("  in-process tasks.\n");
     out.push_str("- Use `wait_workers` to wait for them, then `list_workers` and\n");
     out.push_str("  `read_worker` to inspect them.\n");
@@ -115,36 +120,28 @@ pub struct McpSetup {
 /// Prepare the MCP wiring for one harness in this project.
 ///
 /// Claude and Codex accept a per-invocation config, which keeps the user's
-/// global configuration untouched. Pi and OMP discover project-scoped JSON.
+/// global configuration untouched. Prime, Pi and OMP get project-scoped files.
 pub fn setup(root: &Path, harness: &str) -> Result<McpSetup, String> {
-    setup_for_worker(root, harness, "")
-}
-
-/// Same as `setup`, but tells the MCP server which worker owns it. Codex does
-/// not reliably forward the worker's environment to MCP children, so the parent
-/// name is passed explicitly instead of relying on inheritance.
-pub fn setup_for_worker(
-    root: &Path,
-    harness: &str,
-    worker: &str,
-) -> Result<McpSetup, String> {
-    setup_with_parent(root, harness, worker, "")
+    setup_in(root, harness, "", "", root)
 }
 
 /// `worker` is the session's own name; `parent` is the worker that spawned it.
 /// They must stay distinct: `message_parent` targets the parent, `spawn_worker`
 /// records this worker as the parent of its children.
-pub fn setup_with_parent(
+///
+/// `dir` is the worker's working directory. No harness needs it today: Prime
+/// Agent reads MCP servers from its user-level settings, not from the project.
+pub fn setup_in(
     root: &Path,
     harness: &str,
     worker: &str,
     parent: &str,
+    _dir: &Path,
 ) -> Result<McpSetup, String> {
     let kind = harness_kind(harness);
     let harness = kind.as_str();
-    // Only OMP and Codex receive the native mx tools for now. Claude and Pi
-    // use their own wiring until their flag sets are validated.
-    if !matches!(harness, "omp" | "codex") {
+    // Every harness with a validated integration gets the native mx tools here.
+    if !matches!(harness, "omp" | "codex" | "pi" | "claude" | "prime") {
         return Ok(McpSetup {
             args: vec![],
             files: vec![],
@@ -153,6 +150,56 @@ pub fn setup_with_parent(
     let mx = mx_binary();
     let mx_s = mx.display().to_string();
     match harness {
+        "claude" => {
+            // Claude Code reads MCP servers from `--mcp-config`, and
+            // `--strict-mcp-config` keeps a worker's toolset deterministic: no
+            // project `.mcp.json` approval prompt can stall a fresh session.
+            // Identity travels in argv because an MCP child's environment is
+            // not part of Claude's documented contract.
+            let file = crate::util::project_state_dir(root)
+                .join("mcp")
+                .join(format!(
+                    "claude-{}.json",
+                    crate::util::slugify(&session_key(worker, root))
+                ));
+            if let Some(parent_dir) = file.parent() {
+                crate::util::ensure_dir(parent_dir)
+                    .map_err(|e| format!("cannot create {}: {}", parent_dir.display(), e))?;
+            }
+            atomic_write(&file, &claude_mcp_json(&mx_s, root, worker, parent))
+                .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+            Ok(McpSetup {
+                args: vec![
+                    // `=` form: both flags are variadic, so a separate value
+                    // makes Claude swallow the task prompt as another entry.
+                    format!("--mcp-config={}", file.display()),
+                    "--strict-mcp-config".into(),
+                    "--allowedTools=mcp__mx__*".into(),
+                ],
+                files: vec![file],
+            })
+        }
+        "prime" => {
+            // Prime Agent reads `mcpServers` from its *user-level* settings only:
+            // project settings are loaded but `mcp_servers` is nulled there so a
+            // checkout cannot select a process. The worker identity therefore
+            // rides in `env` references that Prime resolves against the worker's
+            // own environment when it spawns the server.
+            let file = prime_settings_path()?;
+            if let Some(parent_dir) = file.parent() {
+                crate::util::ensure_dir(parent_dir)
+                    .map_err(|e| format!("cannot create {}: {}", parent_dir.display(), e))?;
+            }
+            let existing = std::fs::read_to_string(&file).unwrap_or_default();
+            let body = merge_prime_settings(&existing, &mx_s, root)
+                .map_err(|e| format!("cannot update {}: {}", file.display(), e))?;
+            atomic_write(&file, &body)
+                .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+            Ok(McpSetup {
+                args: vec![],
+                files: vec![file],
+            })
+        }
         "codex" => {
             // The mx server must run as a child of this worker's session so it
             // inherits MX_AGENT and records the right parent. That requires a
@@ -212,10 +259,27 @@ pub fn setup_with_parent(
                     1,
                 ),
             )
-                .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+            .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
             Ok(McpSetup {
                 args: vec!["-e".into(), file.display().to_string()],
                 files: vec![file],
+            })
+        }
+        "pi" => {
+            // Pi discovers `.pi/mcp.json` in a trusted project and also lets an
+            // extension register a server for the current session. The project
+            // file makes `pi mcp list` work; the explicitly loaded extension
+            // carries this worker's own --self/--parent and still works when Pi
+            // runs from a subdirectory or before the project is trusted.
+            let dir = crate::util::project_state_dir(root).join("pi");
+            crate::util::ensure_dir(&dir)
+                .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+            let file = dir.join("mx-pi.ts");
+            write_pi_extension(&file, &mx_s)?;
+            let mcp_file = write_pi_mcp_config(root, &mx_s)?;
+            Ok(McpSetup {
+                args: vec!["-e".into(), file.display().to_string()],
+                files: vec![file, mcp_file],
             })
         }
         _ => Ok(McpSetup {
@@ -225,14 +289,337 @@ pub fn setup_with_parent(
     }
 }
 
+/// Path Pi reads for project-scoped MCP servers, relative to the project root.
+const PI_MCP_FILE: &str = ".pi/mcp.json";
+
+fn write_pi_extension(path: &Path, mx: &str) -> Result<(), String> {
+    // Pi loads this file with -e; the placeholder only needs JavaScript
+    // string escaping, not shell quoting.
+    let body = include_str!("../tools/mx-pi.ts").replacen(
+        "__MX_BIN__",
+        &mx.replace('\\', "\\\\").replace('"', "\\\""),
+        1,
+    );
+    atomic_write(path, &body).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+/// The shared project entry. Pi expands `${VAR}` in `env` values, not in
+/// `args`, so identity stays implicit here: the stdio transport inherits the
+/// worker's environment, and `mx mcp` falls back to MX_AGENT/MX_PARENT.
+fn pi_mcp_entry(mx: &str, root: &Path) -> Json {
+    let root_s = root.display().to_string();
+    Json::Object(vec![
+        ("command".into(), Json::String(mx.to_string())),
+        (
+            "args".into(),
+            Json::Array(vec![
+                Json::String("mcp".into()),
+                Json::String("--root".into()),
+                Json::String(root_s.clone()),
+            ]),
+        ),
+        ("cwd".into(), Json::String(root_s)),
+        ("exposure".into(), Json::String("direct".into())),
+        ("timeout".into(), Json::Number(TOOL_TIMEOUT_SEC.to_string())),
+        (
+            "description".into(),
+            Json::String(
+                "mx workers: spawn, wait for, list, read, message and update persistent tmux sessions"
+                    .into(),
+            ),
+        ),
+    ])
+}
+
+/// Add or refresh the `mx` entry in the project `.pi/mcp.json`, keeping every
+/// other server and top-level key. The file is user-owned, so invalid JSON is
+/// reported instead of replaced.
+fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, String> {
+    let path = root.join(PI_MCP_FILE);
+    if let Some(dir) = path.parent() {
+        crate::util::ensure_dir(dir)
+            .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    }
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut parsed = if existing.trim().is_empty() {
+        Json::Object(Vec::new())
+    } else {
+        Json::parse(&existing).map_err(|e| format!("{}: {}", path.display(), e))?
+    };
+    let top = parsed
+        .as_object_mut()
+        .ok_or_else(|| format!("{}: expected a JSON object", path.display()))?;
+    let servers = match object_get_mut(top, "mcpServers") {
+        Some(value) => value.as_object_mut().ok_or_else(|| {
+            format!(
+                "{}: expected \"mcpServers\" to be an object",
+                path.display()
+            )
+        })?,
+        None => {
+            top.push(("mcpServers".into(), Json::Object(Vec::new())));
+            object_get_mut(top, "mcpServers")
+                .and_then(Json::as_object_mut)
+                .expect("mcpServers was just inserted as an object")
+        }
+    };
+    let entry = pi_mcp_entry(mx, root);
+    match object_get_mut(servers, "mx") {
+        Some(slot) => *slot = entry,
+        None => servers.push(("mx".into(), entry)),
+    }
+    let body = format!("{}\n", json_pretty(&parsed, 0));
+    atomic_write(&path, &body).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    Ok(path)
+}
+
+fn object_get_mut<'a>(items: &'a mut [(String, Json)], key: &str) -> Option<&'a mut Json> {
+    items.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+/// Two-space JSON, matching what `pi mcp add` writes. Kept local because the
+/// registry serializer is deliberately compact for line-framed output.
+fn json_pretty(value: &Json, depth: usize) -> String {
+    let pad = "  ".repeat(depth + 1);
+    let close = "  ".repeat(depth);
+    match value {
+        Json::Array(items) if items.is_empty() => "[]".to_string(),
+        Json::Array(items) => format!(
+            "[\n{}{}\n{}]",
+            pad,
+            items
+                .iter()
+                .map(|v| json_pretty(v, depth + 1))
+                .collect::<Vec<_>>()
+                .join(&format!(",\n{}", pad)),
+            close
+        ),
+        Json::Object(items) if items.is_empty() => "{}".to_string(),
+        Json::Object(items) => format!(
+            "{{\n{}{}\n{}}}",
+            pad,
+            items
+                .iter()
+                .map(|(k, v)| format!(
+                    "{}: {}",
+                    registry::json_string(k),
+                    json_pretty(v, depth + 1)
+                ))
+                .collect::<Vec<_>>()
+                .join(&format!(",\n{}", pad)),
+            close
+        ),
+        other => other.to_json(),
+    }
+}
+
 fn harness_kind(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    for known in ["claude", "codex", "pi", "omp"] {
+    // Order matters: `prime-agent` must match `prime` before the generic
+    // fallthrough, and `pi` is a different harness altogether.
+    for known in ["claude", "codex", "prime", "omp", "pi"] {
         if lower.contains(known) {
             return known.to_string();
         }
     }
     lower
+}
+
+fn session_key(worker: &str, root: &Path) -> String {
+    if worker.trim().is_empty() {
+        format!(
+            "project-{}",
+            crate::util::fnv1a(&root.display().to_string())
+        )
+    } else {
+        worker.to_string()
+    }
+}
+
+/// Arguments that tell `mx mcp` which worker it belongs to. A blank worker
+/// means the entry was installed outside a worker: there is no identity to
+/// report, so `--self` is omitted rather than passed empty.
+fn identity_args(root: &Path, worker: &str, parent: &str) -> Vec<String> {
+    let mut args = vec![
+        "mcp".to_string(),
+        "--root".to_string(),
+        root.display().to_string(),
+    ];
+    if !worker.trim().is_empty() {
+        args.push("--self".to_string());
+        args.push(worker.to_string());
+    }
+    if !parent.trim().is_empty() {
+        args.push("--parent".to_string());
+        args.push(parent.to_string());
+    }
+    args
+}
+
+/// The per-worker Claude Code MCP file. `--strict-mcp-config` limits the
+/// session to this server, so each worker gets its own identity instead of
+/// inheriting whichever project `.mcp.json` happens to be checked in.
+fn claude_mcp_json(mx: &str, root: &Path, worker: &str, parent: &str) -> String {
+    let args = identity_args(root, worker, parent);
+    merge_mcp_servers_json("", mx, &args, root, Some(TOOL_TIMEOUT_SEC * 1000))
+        .expect("an empty document is always valid")
+}
+
+/// Merge the mx entry into a Claude Code style `mcpServers` document.
+///
+/// Existing servers are preserved: a project may already declare others, and
+/// `--strict-mcp-config` only limits which files are read, not their contents.
+fn merge_mcp_servers_json(
+    existing: &str,
+    mx: &str,
+    args: &[String],
+    root: &Path,
+    timeout_ms: Option<u64>,
+) -> Result<String, String> {
+    let mut value = if existing.trim().is_empty() {
+        Json::Object(Vec::new())
+    } else {
+        Json::parse(existing)?
+    };
+    let Json::Object(ref mut top) = value else {
+        return Err(".mcp.json must contain a JSON object".to_string());
+    };
+    let servers = match top.iter().position(|(k, _)| k == "mcpServers") {
+        Some(i) => match &mut top[i].1 {
+            Json::Object(items) => items,
+            _ => return Err("the mcpServers setting must be a JSON object".to_string()),
+        },
+        None => {
+            top.push(("mcpServers".to_string(), Json::Object(Vec::new())));
+            match &mut top.last_mut().unwrap().1 {
+                Json::Object(items) => items,
+                _ => unreachable!(),
+            }
+        }
+    };
+    let mut fields = vec![
+        ("type".to_string(), Json::String("stdio".into())),
+        ("command".to_string(), Json::String(mx.to_string())),
+        (
+            "args".to_string(),
+            Json::Array(args.iter().map(|a| Json::String(a.clone())).collect()),
+        ),
+        ("cwd".to_string(), Json::String(root.display().to_string())),
+    ];
+    if let Some(ms) = timeout_ms {
+        fields.push(("timeout".to_string(), Json::Number(ms.to_string())));
+    }
+    let entry = Json::Object(fields);
+    match servers.iter().position(|(k, _)| k == "mx") {
+        Some(i) => servers[i].1 = entry,
+        None => servers.push(("mx".to_string(), entry)),
+    }
+    let mut body = value.to_json_pretty();
+    body.push('\n');
+    Ok(body)
+}
+
+/// Prime's user-level settings file: `$PRIME_AGENT_CODING_AGENT_DIR/settings.json`,
+/// else `$PI_CODING_AGENT_DIR/settings.json`, else `~/.prime/agent/settings.json`.
+fn prime_settings_path() -> Result<PathBuf, String> {
+    let agent_dir = prime_agent_dir_from(
+        std::env::var_os("PRIME_AGENT_CODING_AGENT_DIR"),
+        std::env::var_os("PI_CODING_AGENT_DIR"),
+        crate::util::home_dir(),
+    )
+    .ok_or("cannot locate PRIME_AGENT_CODING_AGENT_DIR or HOME")?;
+    Ok(agent_dir.join("settings.json"))
+}
+
+/// Pure half of [`prime_settings_path`], so the fallback order is testable
+/// without mutating the process environment.
+fn prime_agent_dir_from(
+    prime_dir: Option<std::ffi::OsString>,
+    pi_dir: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    prime_dir
+        .filter(|v| !v.is_empty())
+        .or_else(|| pi_dir.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".prime").join("agent")))
+}
+
+/// Merge the mx server into Prime Agent's user-level settings.
+///
+/// The model reaches the tools through `await mcp.call_tool("mx", ...)`.
+/// Prime passes only a short allowlist of environment variables to a stdio
+/// child, so the worker identity arrives through `env` references
+/// (`{"MX_AGENT": {"env": "MX_AGENT"}}`): Prime copies each referenced
+/// variable from its own environment, which is the worker's. The entry is
+/// global because Prime ignores project-scoped `mcpServers`.
+fn merge_prime_settings(existing: &str, mx: &str, root: &Path) -> Result<String, String> {
+    let mut value = if existing.trim().is_empty() {
+        Json::Object(Vec::new())
+    } else {
+        Json::parse(existing)?
+    };
+    let Json::Object(ref mut top) = value else {
+        return Err("settings.json must contain a JSON object".to_string());
+    };
+    let index = top.iter().position(|(k, _)| k == "mcpServers");
+    let servers = match index {
+        Some(i) => match &mut top[i].1 {
+            Json::Object(items) => items,
+            Json::Null => {
+                top[i].1 = Json::Object(Vec::new());
+                match &mut top[i].1 {
+                    Json::Object(items) => items,
+                    _ => unreachable!(),
+                }
+            }
+            _ => return Err("the mcpServers setting must be a JSON object".to_string()),
+        },
+        None => {
+            top.push(("mcpServers".to_string(), Json::Object(Vec::new())));
+            match &mut top.last_mut().unwrap().1 {
+                Json::Object(items) => items,
+                _ => unreachable!(),
+            }
+        }
+    };
+    let entry = Json::Object(vec![
+        ("type".into(), Json::String("stdio".into())),
+        ("command".into(), Json::String(mx.to_string())),
+        (
+            "args".into(),
+            Json::Array(vec![
+                Json::String("mcp".into()),
+                Json::String("--root".into()),
+                Json::String(root.display().to_string()),
+            ]),
+        ),
+        ("cwd".into(), Json::String(root.display().to_string())),
+        (
+            "env".into(),
+            Json::Object(vec![
+                (
+                    "MX_AGENT".into(),
+                    Json::Object(vec![("env".into(), Json::String("MX_AGENT".into()))]),
+                ),
+                (
+                    "MX_PARENT".into(),
+                    Json::Object(vec![("env".into(), Json::String("MX_PARENT".into()))]),
+                ),
+            ]),
+        ),
+        (
+            "callTimeoutMs".into(),
+            Json::Number((TOOL_TIMEOUT_SEC * 1000).to_string()),
+        ),
+    ]);
+    match servers.iter().position(|(k, _)| k == "mx") {
+        Some(i) => servers[i].1 = entry,
+        None => servers.push(("mx".to_string(), entry)),
+    }
+    let mut body = value.to_json_pretty();
+    body.push('\n');
+    Ok(body)
 }
 
 fn toml_string(s: &str) -> String {
@@ -250,13 +637,52 @@ pub fn install(root: &Path, cfg: &Config) -> Vec<(String, Result<McpSetup, Strin
 /// Write the integration into the harness's own configuration, so `mx` is
 /// available there without launching through mx.
 ///
-/// Codex gets an entry in CODEX_HOME/config.toml. OMP gets the extension under
-/// its project extension directory. Both are idempotent.
-pub fn install_into_harness(
-    root: &Path,
-    harness: &str,
-) -> Result<Vec<PathBuf>, String> {
+/// Claude gets a project `.mcp.json`, Codex an entry in CODEX_HOME/config.toml,
+/// Prime its user-level `settings.json`, Pi a project extension and OMP the
+/// extension under its project extension directory. All are idempotent; the
+/// per-worker launch wiring stays authoritative.
+pub fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, String> {
     match harness_kind(harness).as_str() {
+        "claude" => {
+            let file = root.join(".mcp.json");
+            let mx = mx_binary().display().to_string();
+            let existing = std::fs::read_to_string(&file).unwrap_or_default();
+            let body = merge_mcp_servers_json(
+                &existing,
+                &mx,
+                &[
+                    "mcp".to_string(),
+                    "--root".to_string(),
+                    root.display().to_string(),
+                ],
+                root,
+                None,
+            )
+            .map_err(|e| format!("cannot update {}: {}", file.display(), e))?;
+            atomic_write(&file, &body)
+                .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+            let mut files = vec![file];
+            // Claude Code reads CLAUDE.md as its project memory file.
+            files.push(write_instructions(root, "CLAUDE.md")?);
+            Ok(files)
+        }
+        "prime" => {
+            // Prime ignores project-scoped `mcpServers`, so the persistent
+            // install has to land in the same user-level file the per-worker
+            // launch uses.
+            let file = prime_settings_path()?;
+            crate::util::ensure_dir(file.parent().unwrap()).map_err(|e| {
+                format!("cannot create {}: {}", file.parent().unwrap().display(), e)
+            })?;
+            let existing = std::fs::read_to_string(&file).unwrap_or_default();
+            let mx = mx_binary().display().to_string();
+            let body = merge_prime_settings(&existing, &mx, root)?;
+            atomic_write(&file, &body)
+                .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+            let mut files = vec![file];
+            files.push(write_instructions(root, "AGENTS.md")?);
+            Ok(files)
+        }
         "codex" => {
             let home = std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
@@ -284,7 +710,6 @@ pub fn install_into_harness(
             let mut files = vec![config];
             files.push(write_instructions(root, "AGENTS.md")?);
             Ok(files)
-
         }
         "omp" => {
             let dir = root.join(".omp").join("extensions");
@@ -300,13 +725,28 @@ pub fn install_into_harness(
                     1,
                 ),
             )
-                .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+            .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
             let mut files = vec![file];
             files.push(write_instructions(root, "AGENTS.md")?);
             Ok(files)
         }
+        "pi" => {
+            // `mx install pi` is the persistent counterpart of the per-worker
+            // wiring: the project MCP file is discovered by `pi mcp list`, and
+            // `.pi/extensions` makes the tools available to any Pi started in
+            // the project, including one launched outside mx.
+            let dir = root.join(".pi").join("extensions");
+            crate::util::ensure_dir(&dir)
+                .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+            let file = dir.join("mx-pi.ts");
+            write_pi_extension(&file, &mx_binary().display().to_string())?;
+            let mcp_file = write_pi_mcp_config(root, &mx_binary().display().to_string())?;
+            let mut files = vec![file, mcp_file];
+            files.push(write_instructions(root, "AGENTS.md")?);
+            Ok(files)
+        }
         other => Err(format!(
-            "`mx install {}` is not supported yet (codex and omp only)",
+            "`mx install {}` is not supported yet (claude, codex, prime, pi and omp only)",
             other
         )),
     }
@@ -316,14 +756,147 @@ pub fn install_into_harness(
 mod tests {
     use super::*;
 
-    #[test]
-    fn claude_is_not_wired_for_now() {
-        let root = std::env::temp_dir().join(format!("mx-mcpc-{}", std::process::id()));
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("mx-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let setup = setup(&root, "claude").unwrap();
-        assert!(setup.args.is_empty());
-        assert!(setup.files.is_empty());
+        root
+    }
+
+    #[test]
+    fn claude_gets_a_per_worker_config_and_strict_tools() {
+        let root = temp_root("mcpc");
+        let setup = setup_in(&root, "claude", "reviewer", "parent", &root).unwrap();
+        let joined = setup.args.join(" ");
+        // Without --strict-mcp-config a project .mcp.json approval prompt can
+        // stall a fresh worker before its first turn.
+        assert!(joined.contains("--strict-mcp-config"), "{joined}");
+        assert!(joined.contains("--mcp-config="), "{joined}");
+        assert!(joined.contains("mcp__mx__*"), "{joined}");
+        let file = &setup.files[0];
+        let text = std::fs::read_to_string(file).unwrap();
+        let parsed = Json::parse(&text).unwrap();
+        let servers = parsed
+            .as_object()
+            .and_then(|o| o.iter().find(|(k, _)| k == "mcpServers"))
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        let mx = servers
+            .iter()
+            .find(|(k, _)| k == "mx")
+            .map(|(_, v)| v)
+            .expect("mx server missing");
+        let mx = mx.as_object().unwrap();
+        assert_eq!(mx[0].0, "type");
+        assert_eq!(mx[0].1.as_str(), Some("stdio"));
+        let args = mx
+            .iter()
+            .find(|(k, _)| k == "args")
+            .and_then(|(_, v)| v.as_array_strings())
+            .unwrap();
+        assert!(args.contains(&"--self".to_string()), "{args:?}");
+        assert!(args.contains(&"reviewer".to_string()), "{args:?}");
+        assert!(args.contains(&"parent".to_string()), "{args:?}");
+        assert!(
+            mx.iter()
+                .any(|(k, v)| k == "timeout" && v.as_u64() == Some(TOOL_TIMEOUT_SEC * 1000)),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prime_merges_settings_without_losing_user_values() {
+        let root = temp_root("mcpp");
+        let text = merge_prime_settings(
+            r#"{"defaultProvider":"groq","compaction":{"thresholdPercent":0.75},"mcpServers":{"other":{"type":"stdio","command":"/bin/true","args":[]}}}"#,
+            "/opt/mx",
+            &root,
+        )
+        .unwrap();
+        // Pretty output must stay valid JSON, including the preserved float.
+        assert!(Json::parse(&text).is_ok(), "{text}");
+        assert!(text.contains("\"defaultProvider\": \"groq\""), "{text}");
+        // Floats must round-trip exactly; the number parser once truncated them.
+        assert!(text.contains("0.75"), "{text}");
+        assert!(text.contains("\"other\""), "{text}");
+        assert!(text.contains("\"mx\""), "{text}");
+        // Prime only forwards a short allowlist to stdio children, so identity
+        // travels as env references resolved from the worker's environment.
+        let parsed = Json::parse(&text).unwrap();
+        let servers = parsed
+            .as_object()
+            .and_then(|o| o.iter().find(|(k, _)| k == "mcpServers"))
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        assert_eq!(servers.iter().filter(|(k, _)| k == "mx").count(), 1);
+        let mx = servers
+            .iter()
+            .find(|(k, _)| k == "mx")
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        let env = mx
+            .iter()
+            .find(|(k, _)| k == "env")
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        for name in ["MX_AGENT", "MX_PARENT"] {
+            let reference = env
+                .iter()
+                .find(|(k, _)| k == name)
+                .and_then(|(_, v)| v.as_object())
+                .unwrap_or_else(|| panic!("{name} missing from {text}"));
+            assert_eq!(reference.len(), 1, "{text}");
+            assert_eq!(reference[0].0, "env", "{text}");
+            assert_eq!(reference[0].1.as_str(), Some(name), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prime_reads_the_agent_dir_override_not_the_project() {
+        // Prime nulls `mcpServers` in project settings, so the integration must
+        // target the user-level agent directory.
+        assert_eq!(
+            prime_agent_dir_from(
+                Some("/tmp/prime-agent".into()),
+                Some("/tmp/pi-agent".into()),
+                Some("/home/someone".into()),
+            ),
+            Some(PathBuf::from("/tmp/prime-agent"))
+        );
+        assert_eq!(
+            prime_agent_dir_from(None, Some("/tmp/pi-agent".into()), None),
+            Some(PathBuf::from("/tmp/pi-agent"))
+        );
+        assert_eq!(
+            prime_agent_dir_from(None, None, Some("/home/someone".into())),
+            Some(PathBuf::from("/home/someone").join(".prime").join("agent"))
+        );
+    }
+
+    #[test]
+    fn install_claude_writes_a_project_mcp_json() {
+        let root = temp_root("mcpci");
+        std::fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"keep":{"type":"http","url":"https://example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        install_into_harness(&root, "claude").unwrap();
+        let text = std::fs::read_to_string(root.join(".mcp.json")).unwrap();
+        assert!(text.contains("\"keep\""), "{text}");
+        assert!(text.contains("\"mx\""), "{text}");
+        assert!(root.join("CLAUDE.md").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prime_setup_accepts_an_empty_mcp_servers_table() {
+        let root = temp_root("mcppe");
+        let text = merge_prime_settings(r#"{"mcpServers":{}}"#, "/opt/mx", &root).unwrap();
+        assert!(text.contains("\"mx\""), "{text}");
+        assert!(text.contains("--root"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -344,6 +917,78 @@ mod tests {
     }
 
     #[test]
+    fn pi_setup_loads_extension_and_project_mcp_file() {
+        let root = std::env::temp_dir().join(format!("mx-mcppworker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let setup = setup_in(&root, "pi", "child", "parent", &root).unwrap();
+        assert_eq!(setup.args.first().map(String::as_str), Some("-e"));
+        assert_eq!(setup.files.len(), 2);
+        let ext = std::fs::read_to_string(&setup.files[0]).unwrap();
+        assert!(ext.contains("registerMcpServer"));
+        assert!(ext.contains("MX_AGENT"));
+        let mcp = std::fs::read_to_string(&setup.files[1]).unwrap();
+        let parsed = Json::parse(&mcp).unwrap();
+        let servers = parsed
+            .as_object()
+            .and_then(|o| o.iter().find(|(k, _)| k == "mcpServers"))
+            .map(|(_, v)| v)
+            .and_then(Json::as_object)
+            .unwrap();
+        let entry = servers
+            .iter()
+            .find(|(k, _)| k == "mx")
+            .map(|(_, v)| v)
+            .and_then(Json::as_object)
+            .unwrap();
+        let get = |key: &str| {
+            entry
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert_eq!(get("exposure").as_str(), Some("direct"));
+        assert_eq!(get("timeout").as_u64(), Some(TOOL_TIMEOUT_SEC));
+        let args = get("args").as_array_strings().unwrap();
+        assert_eq!(args[0], "mcp");
+        assert!(args.iter().any(|a| a == "--root"));
+        // Identity stays implicit: Pi expands ${VAR} in env values, not args.
+        assert!(!args.iter().any(|a| a.contains("${")), "{args:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_mcp_config_keeps_other_servers_and_top_level_keys() {
+        let root = std::env::temp_dir().join(format!("mx-mcpk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".pi")).unwrap();
+        std::fs::write(
+            root.join(PI_MCP_FILE),
+            r#"{"mcpServers":{"docs":{"url":"https://example.com/mcp"}},"autoEnableCodemode":false}"#,
+        )
+        .unwrap();
+        write_pi_mcp_config(&root, "/opt/mx").unwrap();
+        write_pi_mcp_config(&root, "/opt/mx").unwrap();
+        let text = std::fs::read_to_string(root.join(PI_MCP_FILE)).unwrap();
+        let parsed = Json::parse(&text).unwrap();
+        let top = parsed.as_object().unwrap();
+        assert!(top
+            .iter()
+            .any(|(k, v)| k == "autoEnableCodemode" && v.as_bool() == Some(false)));
+        let servers = top
+            .iter()
+            .find(|(k, _)| k == "mcpServers")
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        assert!(servers.iter().any(|(k, _)| k == "docs"));
+        assert_eq!(servers.iter().filter(|(k, _)| k == "mx").count(), 1);
+        // Pretty output must stay valid JSON that Pi can read back.
+        assert!(Json::parse(&text).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn codex_setup_inherits_worker_env() {
         let root = std::env::temp_dir().join(format!("mx-mcpx-{}", std::process::id()));
         let setup = setup(&root, "codex").unwrap();
@@ -351,14 +996,17 @@ mod tests {
         // MX_AGENT and flattens the worker tree. Keep the table env-free.
         let joined = setup.args.join(" ");
         assert!(joined.contains("--no-daemon"), "{joined}");
-        assert!(!joined.contains("env="), "the MCP server must inherit env: {joined}");
+        assert!(
+            !joined.contains("env="),
+            "the MCP server must inherit env: {joined}"
+        );
         assert!(joined.contains("default_tools_approval_mode"), "{joined}");
     }
 
     #[test]
     fn codex_setup_passes_identity_timeout_and_shared_tools() {
         let root = std::env::temp_dir().join(format!("mx-mcpid-{}", std::process::id()));
-        let parented = setup_with_parent(&root, "codex", "child", "parent").unwrap();
+        let parented = setup_in(&root, "codex", "child", "parent", &root).unwrap();
         let joined = parented.args.join(" ");
         assert!(joined.contains("\"--self\",\"child\""), "{joined}");
         assert!(joined.contains("\"--parent\",\"parent\""), "{joined}");
@@ -508,7 +1156,10 @@ mod codex_rewrite_tests {
         let existing = "model = \"x\"\n\n[features]\nhooks = true\n\n[history]\npersist = true\n";
         let out = rewrite_codex_config(existing, "\n[mcp_servers.mx]\ncommand = \"mx\"\n", "NOTE");
         let root_part = out.split("\n[").next().unwrap();
-        assert!(root_part.contains("developer_instructions = \"NOTE\""), "{out}");
+        assert!(
+            root_part.contains("developer_instructions = \"NOTE\""),
+            "{out}"
+        );
         assert!(out.contains("[features]"));
         assert!(out.contains("[history]"));
         assert!(out.contains("[mcp_servers.mx]"));

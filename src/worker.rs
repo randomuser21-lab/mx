@@ -86,7 +86,10 @@ pub fn spawn(
     }
     let slug = session_slug(name, 36);
     let session = session_name(cfg, &slug);
-    if !session.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+    if !session
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
         return Err(format!(
             "invalid session name `{}`: use only letters, digits, - and _",
             session
@@ -113,11 +116,12 @@ pub fn spawn(
             session
         ));
     }
-    let dir = request
-        .dir
-        .unwrap_or_else(|| root.to_path_buf());
+    let dir = request.dir.unwrap_or_else(|| root.to_path_buf());
     if !dir.is_dir() {
-        return Err(format!("working directory does not exist: {}", dir.display()));
+        return Err(format!(
+            "working directory does not exist: {}",
+            dir.display()
+        ));
     }
     let dir = dir
         .canonicalize()
@@ -143,10 +147,18 @@ pub fn spawn(
         .filter(|p| !p.trim().is_empty())
         .or_else(|| env::var("MX_AGENT").ok().filter(|p| !p.trim().is_empty()))
         .unwrap_or_default();
-    let parent = if parent == name { String::new() } else { parent };
+    let parent = if parent == name {
+        String::new()
+    } else {
+        parent
+    };
     // Depth is only meaningful for agents spawned by another agent; a direct
     // spawn from the orchestrator is depth 0.
-    let depth = if parent.is_empty() { 0 } else { depth_of(root, &parent)? + 1 };
+    let depth = if parent.is_empty() {
+        0
+    } else {
+        depth_of(root, &parent)? + 1
+    };
     if depth > cfg.general.max_depth {
         return Err(format!(
             "agent nesting limit reached (max_depth = {}); ask the orchestrator to spawn this task",
@@ -168,12 +180,16 @@ pub fn spawn(
         if cfg.general.brief_extra.trim().is_empty() {
             base
         } else {
-            format!("{}\nAdditional project instructions:\n{}\n", base, cfg.general.brief_extra.trim())
+            format!(
+                "{}\nAdditional project instructions:\n{}\n",
+                base,
+                cfg.general.brief_extra.trim()
+            )
         }
     } else {
         String::new()
     };
-    let mcp = crate::mcpconfig::setup_with_parent(root, &harness.name, name, &parent)?;
+    let mcp = crate::mcpconfig::setup_in(root, &harness.name, name, &parent, &dir)?;
     let vars = Vars {
         name,
         task: &task,
@@ -188,6 +204,9 @@ pub fn spawn(
     let command = harness.build_command(&vars);
     let envs = vec![
         ("MX_AGENT".to_string(), name.to_string()),
+        // The OMP extension runs in-process and can lose MX_AGENT when the
+        // harness starts a child session; MX_WORKER gives it a stable name.
+        ("MX_WORKER".to_string(), name.to_string()),
         ("MX_AGENT_SESSION".to_string(), session.clone()),
         ("MX_ORCHESTRATOR".to_string(), orchestrator.clone()),
         ("MX_PROJECT".to_string(), root.display().to_string()),
@@ -226,7 +245,11 @@ pub fn spawn(
     let now = crate::util::now_secs();
     // A freshly restarted harness needs the user (or a new prompt); the old
     // `done` status must not survive the restart.
-    let status = if task.is_empty() { "waiting" } else { "running" };
+    let status = if task.is_empty() {
+        "waiting"
+    } else {
+        "running"
+    };
     let agent = Worker {
         name: name.to_string(),
         harness: harness.name.clone(),
@@ -249,6 +272,7 @@ pub fn spawn(
 }
 
 pub fn restart(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Worker, String> {
+    let _lock = crate::registry::lock(root)?;
     let old = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", name))?;
     if tmux.has_session(&old.session) {
@@ -259,12 +283,10 @@ pub fn restart(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Wor
 
 /// Recreate a worker from its saved record, without touching a live session.
 /// Used by restart and by restore after a reboot.
-fn respawn_record(
-    root: &Path,
-    cfg: &Config,
-    tmux: &Tmux,
-    old: &Worker,
-) -> Result<Worker, String> {
+fn respawn_record(root: &Path, cfg: &Config, tmux: &Tmux, old: &Worker) -> Result<Worker, String> {
+    // `remove` then `spawn` must not interleave with another registry writer;
+    // restart already holds this lock, so the acquisition is reentrant.
+    let _lock = crate::registry::lock(root)?;
     // Validate everything before removing the record. Failing afterwards would
     // leave the user with neither a process nor usable metadata.
     if !old.dir.is_dir() {
@@ -322,8 +344,8 @@ pub fn restore(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<Vec<Restored>, 
         if worker.status == "killed" || worker.status == "done" {
             continue;
         }
-        let result = respawn_record(root, cfg, tmux, &worker)
-            .map(|w| format!("{} ({})", w.name, w.session));
+        let result =
+            respawn_record(root, cfg, tmux, &worker).map(|w| format!("{} ({})", w.name, w.session));
         out.push(Restored {
             name: worker.name,
             result,
@@ -333,6 +355,9 @@ pub fn restore(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<Vec<Restored>, 
 }
 
 pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), String> {
+    // The read-check-write sequence must be atomic with respect to a spawn of
+    // the same name (and with respect to another kill or status change).
+    let _lock = crate::registry::lock(root)?;
     let target = match crate::registry::find(root, name)? {
         Some(worker) => worker,
         // A corrupt state file makes the worker invisible. `--forget` must
@@ -448,14 +473,26 @@ pub fn wait(
                 .iter()
                 .filter(|w| selected(w))
                 .map(|w| {
-                    let note = if settled.contains(&w.name) { " (idle)" } else { "" };
+                    let note = if settled.contains(&w.name) {
+                        " (idle)"
+                    } else {
+                        ""
+                    };
                     format!("{}{}={}", w.name, note, w.status_label())
                 })
                 .collect();
             return Ok(format!(
                 "finished: {}. pending: {}. statuses: {}",
-                if settled.is_empty() { "none".to_string() } else { settled.join(", ") },
-                if still_working.is_empty() { "none".to_string() } else { still_working.join(", ") },
+                if settled.is_empty() {
+                    "none".to_string()
+                } else {
+                    settled.join(", ")
+                },
+                if still_working.is_empty() {
+                    "none".to_string()
+                } else {
+                    still_working.join(", ")
+                },
                 summary.join(", ")
             ));
         }
@@ -472,9 +509,33 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
             ALLOWED.join(", ")
         ));
     }
+    let _lock = crate::registry::lock(root)?;
     let mut agent = crate::registry::find(root, name)?
         .ok_or_else(|| format!("agent `{}` does not exist", name))?;
     agent.status = status.to_string();
+    agent.updated = crate::util::now_secs();
+    crate::registry::save(root, &agent)?;
+    Ok(agent)
+}
+
+/// Send a prompt to a worker and mark it running as one locked sequence.
+///
+/// The CLI and MCP call sites live in files owned by another change; this
+/// helper is the locked form they should use instead of `find` + `send_text`
+/// + `save`, which could otherwise resurrect a record killed in between.
+#[allow(dead_code)]
+pub fn send(root: &Path, tmux: &Tmux, name: &str, text: &str) -> Result<Worker, String> {
+    if text.trim().is_empty() {
+        return Err("message cannot be empty".to_string());
+    }
+    let _lock = crate::registry::lock(root)?;
+    let mut agent = crate::registry::find(root, name)?
+        .ok_or_else(|| format!("worker `{}` does not exist", name))?;
+    if !tmux.session_live(&agent.session) {
+        return Err(format!("worker `{}` is not running", agent.name));
+    }
+    tmux.send_text(&agent.session, text)?;
+    agent.status = "running".to_string();
     agent.updated = crate::util::now_secs();
     crate::registry::save(root, &agent)?;
     Ok(agent)
@@ -541,9 +602,7 @@ fn unmanaged_session(tmux: &Tmux, root: &Path) -> String {
         .sessions()
         .into_iter()
         .map(|s| s.name)
-        .filter(|name| {
-            !name.starts_with(&prefix) && !known.iter().any(|k| k == name)
-        })
+        .filter(|name| !name.starts_with(&prefix) && !known.iter().any(|k| k == name))
         .collect();
     if candidates.len() == 1 {
         candidates.remove(0)
@@ -551,4 +610,3 @@ fn unmanaged_session(tmux: &Tmux, root: &Path) -> String {
         String::new()
     }
 }
-

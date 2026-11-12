@@ -1,5 +1,6 @@
 /target
 /.tmux-test
 /.multiplexeur/agents/
+/.multiplexeur/mcp/
 /.multiplexeur/ORCHESTRATOR.md
 

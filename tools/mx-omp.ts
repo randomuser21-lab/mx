@@ -9,6 +9,9 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 // mx rewrites the placeholder below with the absolute path of the binary when
 // installing the extension, so it works even when mx is not on PATH.
 const MX_BIN = "__MX_BIN__";
+// mx may also rewrite the worker name below when it installs one extension per
+// worker. The sentinel means "not installed for a specific worker".
+const MX_WORKER = "__MX_WORKER__";
 
 function mxBinary(): string {
   const fromEnv = process.env.MX_BIN;
@@ -16,17 +19,35 @@ function mxBinary(): string {
   return MX_BIN === "__MX_BIN__" ? "mx" : MX_BIN;
 }
 
+function workerName(): string {
+  const fromEnv = process.env.MX_AGENT || process.env.MX_WORKER;
+  if (fromEnv && fromEnv.trim()) return fromEnv.trim();
+  return MX_WORKER === "__MX_WORKER__" ? "" : MX_WORKER;
+}
+
 async function runMx(
   args: string[],
   cwd: string,
   signal: AbortSignal | undefined,
 ): Promise<{ code: number; output: string }> {
-  const proc = Bun.spawn([mxBinary(), ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-    signal,
-  });
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn([mxBinary(), ...args], {
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+      signal,
+    });
+  } catch (e: any) {
+    // Without this, a moved or uninstalled mx surfaces as an uncaught
+    // exception and every mx tool appears broken.
+    return {
+      code: 127,
+      output:
+        `cannot run mx (${mxBinary()}): ${e?.message ?? e}\n` +
+        "set MX_BIN to the mx binary, or reinstall the extension",
+    };
+  }
   const [stdout, stderr] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
@@ -42,7 +63,7 @@ export default function mxExtension(pi: ExtensionAPI) {
   // factories are deliberately re-run for each child session. A global flag
   // would silently hide every mx tool from sub-agents.
   const project = process.env.MX_PROJECT;
-  const worker = process.env.MX_AGENT;
+  const worker = workerName();
   const base = project || process.cwd();
   const rootArgs = (root?: string) => ["--root", root || base];
 
@@ -166,8 +187,15 @@ export default function mxExtension(pi: ExtensionAPI) {
     approval: "exec",
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
+      const parent = (process.env.MX_PARENT || "").trim();
+      if (!parent) {
+        return {
+          content: [{ type: "text", text: "this worker has no parent" }],
+          isError: true,
+        };
+      }
       const r = await runMx(
-        [...rootArgs(), "worker", "send", process.env.MX_PARENT || "", params.message],
+        [...rootArgs(), "worker", "send", parent, params.message],
         ctx.cwd || base,
         signal,
       );
@@ -201,7 +229,20 @@ export default function mxExtension(pi: ExtensionAPI) {
       } catch {
         return { content: [{ type: "text", text: "cannot list workers" }], isError: true };
       }
-      const me = process.env.MX_AGENT || "";
+      const me = workerName();
+      if (!me) {
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                "this session has no mx worker name (MX_AGENT and MX_WORKER are unset); " +
+                "start it through mx worker spawn, or install the extension for this worker",
+            },
+          ],
+          isError: true,
+        };
+      }
       const kids = rows.filter(w => w.parent === me).map(w => w.name);
       if (kids.length === 0) {
         return { content: [{ type: "text", text: "no children" }] };

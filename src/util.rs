@@ -12,7 +12,9 @@ pub fn now_secs() -> u64 {
 }
 
 pub fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+    env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn config_dir() -> PathBuf {
@@ -82,7 +84,11 @@ pub fn truncate_slug(input: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s
     } else {
-        s.chars().take(max).collect::<String>().trim_end_matches('-').to_string()
+        s.chars()
+            .take(max)
+            .collect::<String>()
+            .trim_end_matches('-')
+            .to_string()
     }
 }
 
@@ -91,7 +97,8 @@ pub fn shell_quote(s: &str) -> String {
         return "''".to_string();
     }
     let safe = s.chars().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '%' | '+' | ',' | '=')
+        c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '%' | '+' | ',' | '=')
     });
     if safe {
         s.to_string()
@@ -439,11 +446,7 @@ pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
     // A unique temp name keeps concurrent mx processes from writing the same
     // file. sync_all means a crash leaves either the old or the new state.
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        random_id()
-    ));
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_id()));
     let result = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(content.as_bytes())?;
@@ -471,4 +474,3 @@ pub fn fnv1a(s: &str) -> u64 {
     }
     hash
 }
-

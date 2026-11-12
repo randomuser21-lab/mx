@@ -1,4 +1,6 @@
 use crate::util::{atomic_write, ensure_dir, now_secs, project_state_dir};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -53,7 +55,19 @@ pub fn ensure_state(root: &Path) -> Result<(), String> {
 /// Advisory project lock around read-modify-write sequences. Reads stay
 /// lock-free because writes are atomic renames.
 pub struct RegistryLock {
-    _file: fs::File,
+    /// `None` for a nested acquisition: the outermost guard owns the file.
+    _file: Option<fs::File>,
+    /// Which depth entry this guard owns, so drop releases exactly that one.
+    key: Option<PathBuf>,
+}
+
+// The same lock is taken by `save`, by `worker::spawn`, and by callers that
+// read-check-write a record. A second `flock` on another descriptor would
+// either block or silently weaken the first lock, so nested acquisitions on
+// the same thread are counted here instead. The file lock still serialises
+// other threads and other processes.
+thread_local! {
+    static LOCK_DEPTH: RefCell<HashMap<PathBuf, usize>> = RefCell::new(HashMap::new());
 }
 
 pub fn lock(root: &Path) -> Result<RegistryLock, String> {
@@ -65,9 +79,49 @@ pub fn lock(root: &Path) -> Result<RegistryLock, String> {
         .write(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+    // Canonicalise so `/tmp/x` and `/tmp/x/` (or a relative spelling) share
+    // one depth entry; otherwise a nested call would wait on our own lock.
+    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    let nested = LOCK_DEPTH.with(|depth| depth.borrow().get(&key).copied().unwrap_or(0));
+    if nested > 0 {
+        LOCK_DEPTH.with(|depth| {
+            if let Some(count) = depth.borrow_mut().get_mut(&key) {
+                *count += 1;
+            }
+        });
+        return Ok(RegistryLock {
+            _file: None,
+            key: Some(key),
+        });
+    }
     file.lock()
         .map_err(|e| format!("cannot lock {}: {}", path.display(), e))?;
-    Ok(RegistryLock { _file: file })
+    LOCK_DEPTH.with(|depth| {
+        depth.borrow_mut().insert(key.clone(), 1);
+    });
+    Ok(RegistryLock {
+        _file: Some(file),
+        key: Some(key),
+    })
+}
+
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        // Decrement the depth even for reentrant guards. Only the guard that
+        // takes the count to zero releases the file lock, so dropping an inner
+        // guard cannot unlock the registry while the outer scope still works.
+        if let Some(key) = self.key.take() {
+            LOCK_DEPTH.with(|depth| {
+                let mut depth = depth.borrow_mut();
+                match depth.get_mut(&key) {
+                    Some(count) if *count > 1 => *count -= 1,
+                    _ => {
+                        depth.remove(&key);
+                    }
+                }
+            });
+        }
+    }
 }
 
 pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
@@ -141,6 +195,9 @@ pub fn find(root: &Path, name: &str) -> Result<Option<Worker>, String> {
 }
 
 pub fn save(root: &Path, worker: &Worker) -> Result<(), String> {
+    // Every write goes through the same advisory lock as `spawn`, so two
+    // concurrent spawns cannot overwrite each other's newly created record.
+    let _lock = lock(root)?;
     ensure_state(root)?;
     let path = workers_dir(root).join(format!("{}.json", file_stem(&worker.name)));
     let text = to_json(worker);
@@ -340,6 +397,7 @@ pub fn json_string(s: &str) -> String {
 
 /// Shared lightweight JSON value, used by the state files and the MCP server.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // readers exist in the MCP/settings code
 pub enum Json {
     Null,
     Bool(bool),
@@ -373,6 +431,15 @@ impl Json {
         }
     }
 
+    /// Mutable view for read-modify-write of files mx shares with a harness,
+    /// such as `.pi/mcp.json`.
+    pub fn as_object_mut(&mut self) -> Option<&mut Vec<(String, Json)>> {
+        match self {
+            Json::Object(items) => Some(items),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Json::String(s) => Some(s),
@@ -398,6 +465,7 @@ impl Json {
         }
     }
 
+    #[allow(dead_code)]
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(b) => Some(*b),
@@ -407,6 +475,7 @@ impl Json {
 
     /// Serialize a value as compact JSON. Used to rewrite settings files that
     /// mx only partially owns, so untouched keys keep their exact meaning.
+    #[allow(dead_code)]
     pub fn to_json(&self) -> String {
         match self {
             Json::Null => "null".to_string(),
@@ -415,7 +484,11 @@ impl Json {
             Json::String(s) => json_string(s),
             Json::Array(items) => format!(
                 "[{}]",
-                items.iter().map(Json::to_json).collect::<Vec<_>>().join(",")
+                items
+                    .iter()
+                    .map(Json::to_json)
+                    .collect::<Vec<_>>()
+                    .join(",")
             ),
             Json::Object(items) => format!(
                 "{{{}}}",
@@ -426,6 +499,64 @@ impl Json {
                     .join(",")
             ),
         }
+    }
+
+    /// Readable rendering, used when mx edits a configuration file it shares
+    /// with the user (Prime Agent's settings keep their shape this way).
+    pub fn to_json_pretty(&self) -> String {
+        let mut out = String::new();
+        write_pretty(self, 0, &mut out);
+        out
+    }
+}
+
+fn write_pretty(value: &Json, indent: usize, out: &mut String) {
+    let pad = |n: usize| "  ".repeat(n);
+    match value {
+        Json::Object(items) if !items.is_empty() => {
+            out.push_str("{\n");
+            for (i, (key, item)) in items.iter().enumerate() {
+                out.push_str(&pad(indent + 1));
+                out.push_str(&json_string(key));
+                out.push_str(": ");
+                write_pretty(item, indent + 1, out);
+                if i + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&pad(indent));
+            out.push('}');
+        }
+        Json::Array(items) if !items.is_empty() => {
+            let flat = items
+                .iter()
+                .all(|v| !matches!(v, Json::Object(_) | Json::Array(_)));
+            if flat {
+                out.push('[');
+                out.push_str(
+                    &items
+                        .iter()
+                        .map(Json::to_json)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                out.push(']');
+            } else {
+                out.push_str("[\n");
+                for (i, item) in items.iter().enumerate() {
+                    out.push_str(&pad(indent + 1));
+                    write_pretty(item, indent + 1, out);
+                    if i + 1 < items.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&pad(indent));
+                out.push(']');
+            }
+        }
+        other => out.push_str(&other.to_json()),
     }
 }
 
@@ -508,10 +639,7 @@ impl JsonParser {
         // JSON numbers: optional sign, digits, optional fraction, optional
         // exponent. Floats matter: `settings.json` stores them (compaction
         // thresholds, timeouts), and dropping the fraction would corrupt it.
-        while matches!(
-            self.peek(),
-            Some('0'..='9' | '-' | '+' | '.' | 'e' | 'E')
-        ) {
+        while matches!(self.peek(), Some('0'..='9' | '-' | '+' | '.' | 'e' | 'E')) {
             self.pos += 1;
         }
         let raw: String = self.chars[start..self.pos].iter().collect();
@@ -526,6 +654,8 @@ impl JsonParser {
                 None => (mantissa, None),
             };
             let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            // JSON has no leading zeros: `0` and `0.5` are valid, `01` is not.
+            let int_ok = digits(int_part) && (int_part == "0" || !int_part.starts_with('0'));
             let exp_ok = match exponent {
                 None => true,
                 Some(e) => {
@@ -533,7 +663,7 @@ impl JsonParser {
                     digits(e)
                 }
             };
-            digits(int_part) && frac.map(digits).unwrap_or(true) && exp_ok
+            int_ok && frac.map(digits).unwrap_or(true) && exp_ok
         };
         if !valid {
             return Err(format!("invalid number `{}`", raw));
@@ -579,10 +709,7 @@ impl JsonParser {
                                 return Err("invalid surrogate pair".to_string());
                             }
                             let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-                            out.push(
-                                char::from_u32(combined)
-                                    .ok_or("invalid unicode codepoint")?,
-                            );
+                            out.push(char::from_u32(combined).ok_or("invalid unicode codepoint")?);
                         } else {
                             out.push(char::from_u32(code).ok_or("invalid unicode codepoint")?);
                         }
@@ -677,8 +804,14 @@ mod tests {
         let parsed = Json::parse(&text).unwrap();
         let obj = parsed.as_object().unwrap();
         let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-        assert_eq!(field("name").and_then(Json::as_str), Some(worker.name.as_str()));
-        assert_eq!(field("task").and_then(Json::as_str), Some(worker.task.as_str()));
+        assert_eq!(
+            field("name").and_then(Json::as_str),
+            Some(worker.name.as_str())
+        );
+        assert_eq!(
+            field("task").and_then(Json::as_str),
+            Some(worker.task.as_str())
+        );
         assert_eq!(field("updated").and_then(Json::as_u64), Some(2));
     }
 
@@ -689,10 +822,109 @@ mod tests {
         )
         .unwrap();
         let obj = value.as_object().unwrap();
-        let name = obj.iter().find(|(k, _)| k == "name").unwrap().1.as_str().unwrap();
+        let name = obj
+            .iter()
+            .find(|(k, _)| k == "name")
+            .unwrap()
+            .1
+            .as_str()
+            .unwrap();
         assert_eq!(name, "café 🚀");
         assert!(Json::parse("{\"a\":").is_err());
         assert!(Json::parse("{} trailing").is_err());
+    }
+
+    #[test]
+    fn fractional_ids_keep_their_exact_text() {
+        let value =
+            Json::parse("{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"tools/list\"}").unwrap();
+        let obj = value.as_object().unwrap();
+        let id = obj.iter().find(|(k, _)| k == "id").unwrap();
+        assert!(matches!(id.1, Json::Number(ref n) if n == "1.5"));
+        // The id must round-trip as a number, not become null or a string.
+        assert_eq!(id.1.to_json(), "1.5");
+    }
+
+    #[test]
+    fn exponents_and_negative_numbers_parse() {
+        for raw in ["-2", "0", "2.0", "1e3", "-1.5e-4"] {
+            let value = Json::parse(raw).unwrap();
+            assert_eq!(value.to_json(), raw);
+        }
+        assert!(Json::parse("01").is_err());
+        assert!(Json::parse("1.").is_err());
+        assert!(Json::parse("-").is_err());
+    }
+
+    #[test]
+    fn nesting_limit_is_still_enforced() {
+        let deep = "[".repeat(80) + &"]".repeat(80);
+        assert!(Json::parse(&deep).is_err());
+        let ok = "[".repeat(40) + &"]".repeat(40);
+        assert!(Json::parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn nested_locks_are_reentrant_on_one_thread() {
+        let root = std::env::temp_dir().join(format!("mx-reglock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let outer = lock(&root).unwrap();
+        // `save` takes the lock itself; it must not deadlock under `outer`.
+        let worker = Worker {
+            name: "locked".into(),
+            harness: "omp".into(),
+            task: String::new(),
+            dir: root.clone(),
+            session: "mx-locked".into(),
+            created: 1,
+            updated: 1,
+            status: "running".into(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+        };
+        save(&root, &worker).unwrap();
+        drop(outer);
+        // The outer guard still owns the file: a fresh acquisition in this
+        // thread remains reentrant and must succeed immediately.
+        let again = lock(&root).unwrap();
+        drop(again);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saves_from_two_threads_do_not_lose_records() {
+        let root = std::env::temp_dir().join(format!("mx-regthread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let make = |n: usize| Worker {
+            name: format!("w{n}"),
+            harness: "omp".into(),
+            task: String::new(),
+            dir: root.clone(),
+            session: format!("mx-w{n}"),
+            created: 1,
+            updated: 1,
+            status: "running".into(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+        };
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let root = &root;
+                scope.spawn(move || {
+                    for i in 0..10 {
+                        save(root, &make(t * 10 + i)).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(list(&root).unwrap().len(), 40);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -726,4 +958,3 @@ mod tests {
         assert_eq!(order[2].1, 2);
     }
 }
-

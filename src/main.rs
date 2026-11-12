@@ -1,4 +1,3 @@
-mod worker;
 mod config;
 mod mcp;
 mod mcpconfig;
@@ -7,8 +6,8 @@ mod term;
 mod tmux;
 mod tui;
 mod util;
+mod worker;
 
-use crate::worker::SpawnRequest;
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::term::{KeyParser, Terminal};
@@ -18,6 +17,7 @@ use crate::util::{
     ensure_dir, first_token, human_age, now_secs, project_config_path, project_state_dir,
     sanitize_terminal_text, shorten_path, which,
 };
+use crate::worker::SpawnRequest;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ Usage:
   mx doctor                  check tmux, harness commands and config
   mx mcp                     run the MCP server on stdio (used by harnesses)
   mx mcp install             prepare native MCP wiring for each harness
-  mx install codex|omp       install mx into the harness's own config
+  mx install claude|codex|prime|pi|omp  install mx into the harness's own config
   mx restore                 recreate workers lost to a reboot
   mx orchestrator-prompt     print notes meant for the orchestrator
 
@@ -90,16 +90,47 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     if let Some(command) = rest.first().cloned() {
         let safe = matches!(
             command.as_str(),
-            "list" | "ls" | "open" | "attach" | "go" | "capture" | "tail" | "read"
-                | "status" | "restart" | "kill" | "rm" | "delete" | "doctor" | "config"
-                | "restore" | "init" | "install" | "mcp" | "spawn" | "new"
-        ) || command == "worker" && rest.get(1).is_some_and(|s| {
-            matches!(
-                s.as_str(),
-                "list" | "ls" | "open" | "capture" | "read" | "tail" | "status"
-                    | "restart" | "kill" | "rm" | "delete" | "spawn" | "new" | "start"
-            )
-        });
+            "list"
+                | "ls"
+                | "open"
+                | "attach"
+                | "go"
+                | "capture"
+                | "tail"
+                | "read"
+                | "status"
+                | "restart"
+                | "kill"
+                | "rm"
+                | "delete"
+                | "doctor"
+                | "config"
+                | "restore"
+                | "init"
+                | "install"
+                | "mcp"
+                | "spawn"
+                | "new"
+        ) || command == "worker"
+            && rest.get(1).is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "list"
+                        | "ls"
+                        | "open"
+                        | "capture"
+                        | "read"
+                        | "tail"
+                        | "status"
+                        | "restart"
+                        | "kill"
+                        | "rm"
+                        | "delete"
+                        | "spawn"
+                        | "new"
+                        | "start"
+                )
+            });
         if safe {
             let mut kept = Vec::new();
             let mut i = 0;
@@ -197,7 +228,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                         Ok(setup) => println!(
                             "mcp         {:<8} ready{} ({} file(s))",
                             name,
-                            if setup.args.is_empty() { " via project config" } else { " via launch args" },
+                            if setup.args.is_empty() {
+                                " via project config"
+                            } else {
+                                " via launch args"
+                            },
                             setup.files.len()
                         ),
                         Err(e) => {
@@ -375,17 +410,17 @@ fn cmd_restore(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, String> {
 
 fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
     let Some(harness) = args.first() else {
-        return Err("usage: mx install codex|omp".to_string());
+        return Err("usage: mx install claude|codex|prime|pi|omp".to_string());
     };
     if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
         return Err(format!(
-            "unknown option '{}' for mx install\n\nusage: mx install codex|omp",
+            "unknown option '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp",
             option
         ));
     }
     if let Some(extra) = args.get(1) {
         return Err(format!(
-            "unexpected argument '{}' for mx install\n\nusage: mx install codex|omp",
+            "unexpected argument '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp",
             extra
         ));
     }
@@ -395,10 +430,16 @@ fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
             for file in files {
                 println!("  {}", file.display());
             }
-            if harness_kind(harness) == "codex" {
-                println!("  restart codex, then check with `codex mcp list`");
-            } else {
-                println!("  restart omp in this project, then check with `/tools`");
+            match harness_kind(harness).as_str() {
+                "codex" => println!("  restart codex, then check with `codex mcp list`"),
+                "claude" => println!("  restart claude in this project, then check with `/mcp`"),
+                "prime" => {
+                    println!(
+                        "  restart prime-agent, then run `await mcp.list_tools(\"mx\")` (user-level settings)"
+                    )
+                }
+                "pi" => println!("  restart pi in this project, then check with `pi mcp list`"),
+                _ => println!("  restart omp in this project, then check with `/tools`"),
             }
             Ok(0)
         }
@@ -408,7 +449,7 @@ fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
 
 fn harness_kind(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    for known in ["claude", "codex", "pi", "omp"] {
+    for known in ["claude", "codex", "prime", "pi", "omp"] {
         if lower.contains(known) {
             return known.to_string();
         }
@@ -429,7 +470,11 @@ mod install_tests {
             vec!["codex".to_string(), "extra".to_string()],
         ] {
             let err = cmd_install(root, &args).unwrap_err();
-            assert!(err.contains("usage: mx install codex|omp"), "{}", err);
+            assert!(
+                err.contains("usage: mx install claude|codex|prime|pi|omp"),
+                "{}",
+                err
+            );
         }
         assert!(cmd_install(root, &["--dry-run".to_string()])
             .unwrap_err()
@@ -484,13 +529,7 @@ fn cmd_config(root: &Path, cfg: &Config) -> Result<i32, String> {
     for h in &cfg.harnesses {
         let found = which(&first_token(&h.command));
         let mark = if found.is_some() { "ok" } else { "missing" };
-        println!(
-            "{:<10} {:<14} {:<8} {}",
-            h.name,
-            h.label,
-            mark,
-            h.command
-        );
+        println!("{:<10} {:<14} {:<8} {}", h.name, h.label, mark, h.command);
     }
     Ok(0)
 }
@@ -510,7 +549,10 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
         println!("No workers yet. Start one with `mx spawn --name auth --task \"...\"`.");
         return Ok(0);
     }
-    println!("{:<22} {:<9} {:<9} {:<7} {}", "NAME", "HARNESS", "STATUS", "AGE", "TASK");
+    println!(
+        "{:<22} {:<9} {:<9} {:<7} {}",
+        "NAME", "HARNESS", "STATUS", "AGE", "TASK"
+    );
     for a in &workers {
         let task = a.task.lines().next().unwrap_or("");
         println!(
@@ -673,9 +715,7 @@ fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     let env_agent = env::var("MX_AGENT").ok().filter(|v| !v.trim().is_empty());
     let (name, status) = match (args.first(), args.get(1), env_agent.as_deref()) {
         (Some(a), Some(s), _) => (a.clone(), s.clone()),
-        (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => {
-            (a.to_string(), s.clone())
-        }
+        (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => (a.to_string(), s.clone()),
         _ => {
             return Err(
                 "usage: mx status NAME STATE (or, inside an agent: mx status done)".to_string(),
@@ -766,7 +806,14 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
     };
     let tmux = Tmux::new(&socket_for(&cfg, root, socket_arg));
     if tmux.available() {
-        println!("tmux        ok{}", if tmux.socket.is_empty() { String::new() } else { format!(" (socket {})", tmux.socket) });
+        println!(
+            "tmux        ok{}",
+            if tmux.socket.is_empty() {
+                String::new()
+            } else {
+                format!(" (socket {})", tmux.socket)
+            }
+        );
     } else {
         println!("tmux        missing");
         problems += 1;
@@ -827,7 +874,11 @@ fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {
     } else {
         format!(
             "available: {}",
-            known.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+            known
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     };
     Err(format!("unknown agent `{}` ({})", name, hint))
@@ -879,13 +930,19 @@ fn refresh_statuses(tmux: &Tmux, workers: &mut [Worker]) {
     }
     for worker in workers.iter_mut() {
         if !sessions.contains(&worker.session) {
-            if !matches!(worker.status.as_str(), "killed" | "done" | "error" | "paused") {
+            if !matches!(
+                worker.status.as_str(),
+                "killed" | "done" | "error" | "paused"
+            ) {
                 worker.status = "exited".to_string();
             }
             continue;
         }
         if dead.get(&worker.session).copied().unwrap_or(false) {
-            if !matches!(worker.status.as_str(), "killed" | "done" | "error" | "paused") {
+            if !matches!(
+                worker.status.as_str(),
+                "killed" | "done" | "error" | "paused"
+            ) {
                 worker.status = "exited".to_string();
             }
         } else if worker.status == "exited" {
@@ -913,7 +970,11 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 restore_note = Some(if failed == 0 {
                     format!("restored {} worker(s)", items.len())
                 } else {
-                    format!("restored {} worker(s), {} failed", items.len() - failed, failed)
+                    format!(
+                        "restored {} worker(s), {} failed",
+                        items.len() - failed,
+                        failed
+                    )
                 });
             }
             Ok(_) => {}
@@ -1017,7 +1078,9 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 let full_clear = screen != last_screen;
                 last_screen = screen;
                 let frame = tui::render(&app, size.0, size.1, full_clear);
-                terminal.draw(&frame).map_err(|e| format!("cannot draw: {}", e))?;
+                terminal
+                    .draw(&frame)
+                    .map_err(|e| format!("cannot draw: {}", e))?;
                 dirty = false;
             }
             let bytes = terminal.read_input();
@@ -1028,13 +1091,7 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 }
                 for key in parser.push(&bytes) {
                     if let Some(action) = tui::handle_key(&mut app, key) {
-                        match handle_action(
-                            &mut app,
-                            &root,
-                            &tmux,
-                            &mut terminal,
-                            action,
-                        )? {
+                        match handle_action(&mut app, &root, &tmux, &mut terminal, action)? {
                             ActionFlow::Continue => {}
                             ActionFlow::Quit => {
                                 app.quit = true;
@@ -1073,11 +1130,7 @@ fn handle_action(
         Action::Open(session) => {
             // Resolve the worker's own socket: a session created before the
             // move to per-project servers lives on the shared one.
-            let worker = app
-                .workers
-                .iter()
-                .find(|w| w.session == session)
-                .cloned();
+            let worker = app.workers.iter().find(|w| w.session == session).cloned();
             let target = worker
                 .as_ref()
                 .map(|w| worker_tmux(w, tmux))
@@ -1101,7 +1154,11 @@ fn handle_action(
             }
             Ok(ActionFlow::Continue)
         }
-        Action::Spawn { name, harness, task } => {
+        Action::Spawn {
+            name,
+            harness,
+            task,
+        } => {
             match worker::spawn(
                 root,
                 &app.cfg,
@@ -1120,11 +1177,7 @@ fn handle_action(
                     let warnings = spawned.warnings;
                     app.screen = Screen::Browse;
                     app.workers = registry::list(root)?;
-                    app.selected = app
-                        .workers
-                        .iter()
-                        .position(|a| a.name == name)
-                        .unwrap_or(0);
+                    app.selected = app.workers.iter().position(|a| a.name == name).unwrap_or(0);
                     app.preview_for.clear();
                     let message = if warnings.is_empty() {
                         format!("{} started", name)
@@ -1185,4 +1238,3 @@ fn handle_action(
         }
     }
 }
-

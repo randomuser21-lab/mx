@@ -2,20 +2,15 @@
 //!
 //! Harnesses discover mx as a native tool through their MCP support, so
 //! delegation is a tool call rather than a shell command they might skip.
-use crate::worker::{self, SpawnRequest};
 use crate::config::Config;
 use crate::registry;
 use crate::tmux::Tmux;
+use crate::worker::{self, SpawnRequest};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 /// MCP revisions this server can speak. The list is oldest to newest.
-const PROTOCOL_VERSIONS: &[&str] = &[
-    "2024-11-05",
-    "2025-03-26",
-    "2025-06-18",
-    "2025-11-25",
-];
+const PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 
 /// Statuses accepted by the set_worker_status tool. This must stay in sync
@@ -216,7 +211,11 @@ impl Server {
                     spawned.agent.name,
                     spawned.agent.session,
                     spawned.agent.harness,
-                    if self.agent.is_empty() { "the orchestrator" } else { &self.agent }
+                    if self.agent.is_empty() {
+                        "the orchestrator"
+                    } else {
+                        &self.agent
+                    }
                 ))
             }
             "list_workers" => {
@@ -276,7 +275,11 @@ impl Server {
                 };
                 Ok(format!(
                     "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\n\n{}",
-                    a.name, a.harness, a.status_label(), a.task, output
+                    a.name,
+                    a.harness,
+                    a.status_label(),
+                    a.task,
+                    output
                 ))
             }
             "message_worker" => {
@@ -335,8 +338,16 @@ impl Server {
                 }
                 Ok(format!(
                     "Sent to: {}. Failed: {}.",
-                    if sent.is_empty() { "none".to_string() } else { sent.join(", ") },
-                    if failed.is_empty() { "none".to_string() } else { failed.join("; ") }
+                    if sent.is_empty() {
+                        "none".to_string()
+                    } else {
+                        sent.join(", ")
+                    },
+                    if failed.is_empty() {
+                        "none".to_string()
+                    } else {
+                        failed.join("; ")
+                    }
                 ))
             }
             "set_worker_status" => {
@@ -438,7 +449,7 @@ fn tools_json() -> String {
     // One line, no newlines: the stdio transport is line-delimited, so any
     // embedded newline makes the response unparseable for real clients.
     let tools = [
-        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"claude, codex, pi or omp"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"}},"required":["name","task"]}}"#,
+        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"claude, codex, prime, pi or omp"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"}},"required":["name","task"]}}"#,
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{}}}"#,
         r#"{"name":"read_worker","description":"Read the current terminal output of an mx worker.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}"#,
@@ -472,9 +483,7 @@ mod tests {
         tools
             .iter()
             .find(|tool| {
-                obj_get(tool.as_object().unwrap(), "name")
-                    .and_then(Value::as_str)
-                    == Some(name)
+                obj_get(tool.as_object().unwrap(), "name").and_then(Value::as_str) == Some(name)
             })
             .unwrap_or_else(|| panic!("missing tool {}", name))
     }

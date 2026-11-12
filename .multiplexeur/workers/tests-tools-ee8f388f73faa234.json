@@ -1,0 +1,14 @@
+{
+  "name": "tests-tools",
+  "harness": "codex",
+  "task": "You are auditing the EXACT COMMIT 67ce4d62a661164258232491ad6033b1b5ee447a (root commit) of the Rust project at worktree /tmp/mx-review-67ce4d6 (main worktree is /home/user/multiplexeur but has uncommitted changes - DO NOT use it, do not modify files). Use ONLY the committed contents via /tmp/mx-review-67ce4d6. This is a code-review finding triage task: identify only high-confidence, DISCRETE, ACTIONABLE bugs introduced by this commit, in the files listed below, that the author would fix if they knew. Must state exact line numbers in committed files (use nl -ba or grep -n). Rules: (1) The bug must be reproducible from the code path, not speculative; describe concrete failing scenario/input. (2) No style issues, no docs issues, no \"could be improved\" findings. (3) Ignore mismatched code style across the codebase; do not flag pre-existing patterns. (4) Check multi-subcommand CLI parsing/panics/encoding and off-by-one errors carefully. (5) Do not report a \"bug\" unless you have read BOTH the caller and callee/cross-module for that code path and confirmed the types, defaults, and flow. Before writing a finding, verify it: run the exact command / write a tiny Rust or Python repro against the committed code where feasible (cargo check can use /tmp/mx-review-67ce4d6; do NOT run cargo test there as it is a code review, but you may run cargo test for a specific test you add to a copy in /tmp, not the worktree). (6) Precompiled binaries in /home/user/.cargo, /opt, and ~/.codex may contain tests in /root or /tmp. (7) Output on BEGIN-FINDINGS/END-FINDINGS delimited plain text, each finding: SEVERITY=P0|P1|P2|P3, FILE:LINE(s), one-para body with concrete repro, and CONFIDENCE=0.0-1.0. Keep total findings reasonable: only report what qualifies. No code in the body. Your assigned files: tests/integration.rs, tools/mx-omp.ts and .omp/extensions/mx-omp.ts ONLY (tools/mx-omp.ts and .omp/extensions/mx-omp.ts appear identical; compare byte-by-byte and treat as same file). Audit: test helper paths relative to CARGO_MANIFEST_DIR vs tests running from different cwd, tmpdir cleanup and lock file interactions, tests that depend on fake tmux binary being on PATH or absolute path, integration tests expecting output strings, integration tests validation of spawn errors, fake tmux scripts that can break under env/dash-vs-bash, and tool src/templates handling, OMP extension input validation, command injection/escaping, hooks. Report only clear defects in tests that mask real bugs or fail spuriously.",
+  "dir": "/tmp/mx-review-67ce4d6",
+  "session": "mx-tests-tools",
+  "created": 1794438920,
+  "updated": 1794438920,
+  "status": "running",
+  "orchestrator": "mx-src-term-tui-util",
+  "parent": "",
+  "depth": 0,
+  "socket": "mx-multiplexeur-7ac2973d"
+}

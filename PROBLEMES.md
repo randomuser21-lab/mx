@@ -540,6 +540,57 @@ Pour éviter que ces points ne soient re-signalés comme bugs :
   depuis un sous-répertoire perd `.omp/extensions/` du projet.
 - Enregistrer un outil nommé `read` écrase silencieusement le builtin (mesuré : `FAKE READ WON`).
 
+---
+
+## D15 — Prime Agent ignorait l'entrée MCP écrite par mx
+
+**Sévérité P1, corrigé.** L'intégration Prime écrivait `mcpServers.mx` dans
+`<worker cwd>/.prime/agent/settings.json`. Prime charge bien ce fichier, mais **annule**
+`mcpServers` pour la portée projet : seules les préférences sûres y sont lues, jamais un
+processus. L'entrée n'était donc jamais connectée.
+
+**Preuve (source amont).** `crates/pa-core/src/settings/manager.rs`, `load_scope` :
+
+```rust
+if scope == SettingsScope::Project {
+    // A repository can supply this file before the user opens it. Keep its document
+    // on disk, but never let it select a process, command prefix, package installer,
+    // or MCP server through an effective settings read.
+    settings.mcp_servers = None;
+}
+```
+
+`crates/pa-core/src/settings/types.rs` le confirme : « Execution reads this from global
+settings only; project overrides are ignored. » Le daemon ne lit d'ailleurs que
+`settings.global_settings().mcp_servers` (`crates/pa-daemon/src/agent_engine/lifecycle.rs:79-92`).
+
+**Preuve (binaire installé).** Avec un projet qui déclare `projone` et un agent dir qui
+déclare `homeone` :
+
+```
+$ PRIME_AGENT_CODING_AGENT_DIR=/tmp/pa/agent prime-agent mcp list
+homeone: stdio
+$ PRIME_AGENT_CODING_AGENT_DIR=/tmp/pa/agent prime-agent prompt --cwd /tmp/pa/proj | grep 'Enabled generic'
+Enabled generic MCP servers: `homeone`.
+```
+
+`mcp add --local` n'existe pas non plus (`Unknown MCP add option: --local`) : seule
+l'écriture dans `$PRIME_AGENT_CODING_AGENT_DIR/settings.json` compte.
+
+**Correctif appliqué.** `setup_in` et `install_into_harness` écrivent désormais dans
+`$PRIME_AGENT_CODING_AGENT_DIR/settings.json` (sinon `$PI_CODING_AGENT_DIR`, sinon
+`~/.prime/agent/settings.json`), en fusionnant le document existant. L'identité du worker
+voyage par références d'environnement, que Prime résout depuis l'environnement du worker :
+
+```json
+"env": { "MX_AGENT": { "env": "MX_AGENT" }, "MX_PARENT": { "env": "MX_PARENT" } }
+```
+
+L'argv ne peut pas porter l'identité : l'entrée utilisateur est partagée par tous les
+workers Prime. Limite assumée : un seul serveur `mx`, chaque worker rapportant son nom via
+`MX_AGENT`. Vérifié avec le binaire installé (`prime-agent mcp list` → `mx: stdio`) et par
+le test `install_prime_writes_the_agent_dir_not_the_project`.
+
 ## Reste non vérifié
 
 - ~~`mx worker wait` en CLI~~ **vérifié : la sous-commande n'existe pas** (voir D3), le

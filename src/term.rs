@@ -10,6 +10,12 @@ pub struct Terminal {
     output: File,
 }
 
+/// Bracketed paste, so the terminal marks pasted text (ESC[200~ … ESC[201~)
+/// instead of delivering it as individual keystrokes. Without it, pasting a
+/// sentence containing `x` or `r` could kill or restart the selected worker.
+const BRACKETED_PASTE_ON: &[u8] = b"\x1b[?2004h";
+const BRACKETED_PASTE_OFF: &[u8] = b"\x1b[?2004l";
+
 impl Terminal {
     pub fn new() -> Result<Terminal, String> {
         let input = OpenOptions::new()
@@ -35,15 +41,15 @@ impl Terminal {
 
     fn enter_screen(&mut self) {
         let out = &mut self.output;
-        let _ = out.write_all(
-            b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\x1b[H\x1b[0m",
-        );
+        let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\x1b[H\x1b[0m");
+        let _ = out.write_all(BRACKETED_PASTE_ON);
         let _ = out.flush();
         self.alt = true;
     }
 
     fn leave_screen(&mut self) {
         let out = &mut self.output;
+        let _ = out.write_all(BRACKETED_PASTE_OFF);
         let _ = out.write_all(b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
         let _ = out.flush();
         self.alt = false;
@@ -203,7 +209,12 @@ pub enum Key {
 #[derive(Default)]
 pub struct KeyParser {
     buf: Vec<u8>,
+    /// Inside a bracketed paste: drop every byte until ESC[201~.
+    pasting: bool,
 }
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
 
 impl KeyParser {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Key> {
@@ -222,6 +233,22 @@ impl KeyParser {
     fn next_key(&mut self) -> Option<Result<Key, ()>> {
         if self.buf.is_empty() {
             return None;
+        }
+        if self.pasting {
+            return self.consume_paste();
+        }
+        // A bracketed paste starts with ESC[200~. Wait for a split marker
+        // instead of treating its prefix as Escape and the rest as commands.
+        if self.buf.len() >= 2
+            && self.buf.len() < PASTE_START.len()
+            && PASTE_START.starts_with(&self.buf)
+        {
+            return None;
+        }
+        if self.buf.starts_with(PASTE_START) {
+            self.buf.drain(..PASTE_START.len());
+            self.pasting = true;
+            return self.consume_paste();
         }
         let b = self.buf[0];
         if b == 0x1b {
@@ -307,6 +334,26 @@ impl KeyParser {
             }
         }
     }
+
+    /// Discard pasted bytes, keeping only a possible partial end marker so a
+    /// paste split across two reads is still recognised.
+    fn consume_paste(&mut self) -> Option<Result<Key, ()>> {
+        if let Some(pos) = find_bytes(&self.buf, PASTE_END) {
+            self.buf.drain(..pos + PASTE_END.len());
+            self.pasting = false;
+            return Some(Err(()));
+        }
+        let keep = (1..PASTE_END.len())
+            .rev()
+            .find(|n| self.buf.len() >= *n && self.buf.ends_with(&PASTE_END[..*n]))
+            .unwrap_or(0);
+        self.buf.drain(..self.buf.len() - keep);
+        None
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn utf8_len(b: u8) -> usize {
@@ -366,5 +413,30 @@ mod tests {
         assert!(p.push(b"\xc3").is_empty());
         assert_eq!(p.push(b"\xa9"), vec![Key::Char('é')]);
     }
-}
 
+    #[test]
+    fn bracketed_paste_is_ignored_as_a_whole() {
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1b[200~").is_empty());
+        assert!(p.push(b"delete xXr q\nsecond line").is_empty());
+        assert!(p.push(b"\x1b[201~").is_empty());
+        // Normal keys after the paste still work.
+        assert_eq!(p.push(b"j"), vec![Key::Char('j')]);
+    }
+
+    #[test]
+    fn bracketed_paste_markers_split_between_reads() {
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1b[20").is_empty());
+        assert!(p.push(b"0~rest\x1b[2").is_empty());
+        assert!(p.push(b"01~").is_empty());
+        assert_eq!(p.push(b"k"), vec![Key::Char('k')]);
+    }
+
+    #[test]
+    fn paste_bytes_do_not_become_commands() {
+        let mut p = KeyParser::default();
+        let keys = p.push(b"\x1b[200~x X r d q\x1b[201~");
+        assert!(keys.is_empty());
+    }
+}
