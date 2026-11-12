@@ -1,6 +1,7 @@
 mod config;
 mod mcp;
 mod mcpconfig;
+mod prime;
 mod registry;
 mod term;
 mod tmux;
@@ -539,7 +540,20 @@ fn cmd_config(root: &Path, cfg: &Config) -> Result<i32, String> {
 fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let json = args.iter().any(|a| a == "--json");
     let mut workers = registry::list(root)?;
-    refresh_statuses(tmux, &mut workers);
+    // Only Prime consumers need the config at this point; a project without
+    // Prime workers must keep listing even if the file has become invalid.
+    let cfg = if workers.iter().any(|w| w.harness == "prime") {
+        Some(Config::load(root)?)
+    } else {
+        None
+    };
+    if let Some(cfg) = cfg.as_ref() {
+        if let Some(warning) = refresh_statuses(root, cfg, tmux, &mut workers) {
+            eprintln!("warning: {}", warning);
+        }
+    } else {
+        refresh_tmux_statuses(tmux, &mut workers);
+    }
     if json {
         // Reuse the registry serializer: a hand-written subset silently lost
         // parent/depth/socket and broke worker-to-children messaging.
@@ -629,6 +643,8 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
             created: None,
             orchestrator: None,
             parent: None,
+            prime_session_file: None,
+            prime_session_id: None,
         },
     )?;
     for warning in &spawned.warnings {
@@ -938,7 +954,30 @@ fn enter_session(session: &str, tmux: &Tmux) -> Result<(), String> {
     Ok(())
 }
 
-fn refresh_statuses(tmux: &Tmux, workers: &mut [Worker]) {
+fn refresh_statuses(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    workers: &mut [Worker],
+) -> Option<String> {
+    refresh_statuses_inner(root, cfg, tmux, workers, true)
+}
+
+/// Status refresh without loading or querying Prime Agent. Used by `list` for
+/// projects that have no Prime worker, where a broken config must not hide the
+/// registry.
+fn refresh_tmux_statuses(tmux: &Tmux, workers: &mut [Worker]) {
+    let cfg = Config::default();
+    let _ = refresh_statuses_inner(&PathBuf::from("."), &cfg, tmux, workers, false);
+}
+
+fn refresh_statuses_inner(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    workers: &mut [Worker],
+    prime: bool,
+) -> Option<String> {
     use std::collections::{HashMap, HashSet};
     // One snapshot, indexed once: the previous version scanned both vectors
     // for every worker, which is O(N^2) on each two-second tick.
@@ -951,7 +990,38 @@ fn refresh_statuses(tmux: &Tmux, workers: &mut [Worker]) {
         let entry = dead.entry(session).or_insert(true);
         *entry = *entry && pane.dead;
     }
+    let needs_prime = prime && workers.iter().any(|w| w.harness == "prime");
+    let prime_snapshot = if needs_prime {
+        cfg.harness("prime").map(crate::prime::snapshot)
+    } else {
+        None
+    };
+    // A roster failure must not turn a live worker into a guessed status.
+    // Keep the tmux view and surface one warning instead.
+    let prime_ready = prime_snapshot
+        .as_ref()
+        .filter(|snapshot| snapshot.error.is_none());
+    if needs_prime {
+        if let Some(snapshot) = prime_ready {
+            worker::adopt_prime_identities(root, cfg, workers, snapshot);
+        }
+    }
+    let warning = prime_snapshot.as_ref().and_then(crate::prime::warning_once);
     for worker in workers.iter_mut() {
+        let pane_live = sessions.contains(&worker.session)
+            && !dead.get(&worker.session).copied().unwrap_or(false);
+        if worker.harness == "prime"
+            && !matches!(worker.status.as_str(), "killed" | "done" | "error")
+        {
+            if let Some(snapshot) = prime_ready {
+                if worker.prime_session_id.is_some() || worker.prime_session_file.is_some() {
+                    if let Some(status) = snapshot.status_for(worker, pane_live) {
+                        worker.status = status.as_str().to_string();
+                        continue;
+                    }
+                }
+            }
+        }
         if !sessions.contains(&worker.session) {
             if !matches!(
                 worker.status.as_str(),
@@ -972,6 +1042,7 @@ fn refresh_statuses(tmux: &Tmux, workers: &mut [Worker]) {
             worker.status = "waiting".to_string();
         }
     }
+    warning
 }
 
 fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
@@ -1005,7 +1076,7 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         }
     }
     let mut workers = registry::list(&root)?;
-    refresh_statuses(&tmux, &mut workers);
+    let warning = refresh_statuses(&root, &cfg, &tmux, &mut workers);
     let mut app = App {
         root: root.clone(),
         cfg,
@@ -1021,6 +1092,9 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
     };
     if let Some(note) = restore_note {
         app.toast = Some((note, now_secs()));
+    }
+    if let Some(warning) = warning {
+        app.toast = Some((warning, now_secs()));
     }
     let mut terminal = Terminal::new()?;
     let mut parser = KeyParser::default();
@@ -1050,7 +1124,11 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 if last_refresh.elapsed() >= Duration::from_secs(1) {
                     match registry::list(&root) {
                         Ok(mut list) => {
-                            refresh_statuses(&tmux, &mut list);
+                            if let Some(warning) =
+                                refresh_statuses(&root, &app.cfg, &tmux, &mut list)
+                            {
+                                app.toast = Some((warning, now_secs()));
+                            }
                             app.workers = list;
                         }
                         Err(e) => app.toast = Some((e, now_secs())),
@@ -1196,6 +1274,8 @@ fn handle_action(
                     created: None,
                     orchestrator: None,
                     parent: None,
+                    prime_session_file: None,
+                    prime_session_id: None,
                 },
             ) {
                 Ok(spawned) => {
@@ -1234,7 +1314,9 @@ fn handle_action(
                 Err(e) => app.toast = Some((e, now_secs())),
             }
             let mut list = registry::list(root)?;
-            refresh_statuses(tmux, &mut list);
+            if let Some(warning) = refresh_statuses(root, &app.cfg, tmux, &mut list) {
+                app.toast = Some((warning, now_secs()));
+            }
             app.workers = list;
             app.preview_for.clear();
             Ok(ActionFlow::Continue)
@@ -1245,7 +1327,9 @@ fn handle_action(
                 Err(e) => app.toast = Some((e, now_secs())),
             }
             let mut list = registry::list(root)?;
-            refresh_statuses(tmux, &mut list);
+            if let Some(warning) = refresh_statuses(root, &app.cfg, tmux, &mut list) {
+                app.toast = Some((warning, now_secs()));
+            }
             app.workers = list;
             if app.selected >= app.workers.len() && !app.workers.is_empty() {
                 app.selected = app.workers.len() - 1;

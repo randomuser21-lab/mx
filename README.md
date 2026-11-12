@@ -27,8 +27,8 @@ cargo build --release --offline
 install -m 755 target/release/mx ~/.local/bin/mx
 ```
 
-Requirements: Rust 1.89+ (the registry uses `File::lock`), tmux 3.2+, and the
-harness binary you want to use.
+Requirements: Rust 1.85+ (the registry binds POSIX `flock` directly), tmux 3.2+,
+and the harness binary you want to use.
 
 ## Use
 
@@ -45,9 +45,9 @@ creates an agent, `r` restarts, `d` marks done, `p` pauses, `x` closes the
 session (history stays listed), `X` deletes the record permanently, `q` quits.
 The preview refreshes every two seconds.
 
-On restart, an OMP worker resumes its last conversation automatically. Pass
-`--fresh` to start a new conversation without deleting the worker or its old
-sessions:
+On restart, an OMP worker resumes its last conversation automatically, and a
+Prime Agent worker resumes the same session file. Pass `--fresh` to start a new
+conversation without deleting the worker or its old sessions:
 
 ```sh
 mx worker restart auth --fresh
@@ -112,8 +112,14 @@ Claude, Codex, Pi, Prime Agent and OMP are built in. `mx init` writes these
 built-in blocks; select one with `--harness`.
 
 Available placeholders: `{task}`, `{name}`, `{dir}`, `{root}`, `{session}`,
-`{orchestrator}` and `{parent}`. `command` is a single executable; put options
-in `args`.
+`{orchestrator}`, `{parent}`, `{prime_session_file}` and `{prime_session_id}`.
+`command` is a single executable; put options in `args`.
+
+`resume_args` are used instead of the task prompt when `mx` resumes a worker.
+The built-in Prime harness sets `["--resume", "{prime_session_file}"]`; the
+other built-in harnesses leave it empty. `args`, the MCP arguments and
+`brief_args` still apply to a resume. A custom alias for `prime-agent` must set
+`resume_args` explicitly to get the same behavior.
 
 ## How isolation works
 
@@ -132,6 +138,32 @@ so `--continue` cannot resume a sibling's conversation. `mx worker restart` and
 `mx restore` resume that directory; `--fresh` skips the resume. The first
 restart of an OMP worker created by an older mx starts a new session in the new
 directory; the previous default OMP storage is left untouched.
+Prime workers are different because the conversation lives in the user's Prime
+daemon. When one is spawned, mx records the durable `sessionFile` and
+`sessionId`; both appear as `prime_session_file` and `prime_session_id` in
+`mx worker list --json`. The transient `activeSessionId` is resolved from the
+daemon whenever it is needed and is never written to disk. A restart detaches
+the old pane and runs `prime-agent --resume <sessionFile>`, so the conversation
+continues under the same id. If that file has disappeared, restart or restore
+starts a fresh Prime session and clears the stale identity.
+
+`mx worker kill` first stops the resident Prime worker
+(`prime-agent stop <activeSessionId>`) and then closes the tmux pane. If there
+is no resident session, it just closes the pane. If `stop` fails, both the pane
+and the record are kept so the operation can be retried. `kill --forget` uses
+the same stop path, removes the mx record, and keeps the JSONL transcript for a
+manual resume.
+
+For Prime, `list`, `status` refreshes and `wait` follow the daemon rather than
+the pane. A session that is working with no client attached stays `running`;
+an idle resident session is `waiting`; an archived or crashed session is
+`paused`; and a saved session with no pane and no resident worker is `exited`.
+`wait` treats an idle Prime session as finished once its daemon state has been
+stable for six seconds. The daemon itself is shared with the user: mx never
+calls `prime-agent shutdown` and never deletes a transcript on its own.
+
+The session model, discovery rules and current limits are described in
+[`docs/prime-sessions.md`](docs/prime-sessions.md).
 
 ## Sessions, closing mx, and reboots
 

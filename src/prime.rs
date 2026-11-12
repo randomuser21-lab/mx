@@ -1,0 +1,713 @@
+//! Prime Agent session discovery and lifecycle helpers.
+//!
+//! Prime Agent keeps the conversation in a JSONL transcript, while the daemon
+//! uses a short-lived `activeSessionId` to route commands to the resident
+//! worker. Only the transcript file and its `sessionId` are durable, so those
+//! are the only Prime identity mx stores in a worker record. This module is the
+//! single place that talks to the Prime CLI and translates its roster into the
+//! statuses mx understands.
+
+use crate::config::Harness;
+use crate::registry::{Json, Worker};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const CLI_TIMEOUT: Duration = Duration::from_secs(2);
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const SNAPSHOT_TTL: Duration = Duration::from_secs(2);
+/// Creation-time tolerance. A session file can be written just before tmux
+/// records the worker, and discovery may observe it several seconds later.
+const CREATED_BEFORE: u64 = 5;
+const CREATED_AFTER: u64 = 60;
+
+#[derive(Clone, Debug)]
+pub struct SessionRow {
+    pub session_id: String,
+    pub session_file: PathBuf,
+    pub active_session_id: Option<String>,
+    pub cwd: PathBuf,
+    pub lifecycle: String,
+    pub activity: String,
+    pub is_streaming: bool,
+    pub attached_clients: u64,
+    pub created: Option<String>,
+    pub first_message: Option<String>,
+    /// True for a row returned by `sessions --json`, which is a resident
+    /// daemon worker. `list --all --json` also includes saved/archived rows.
+    pub resident: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub rows: Vec<SessionRow>,
+    /// Set when one of the roster commands failed. Callers keep the tmux
+    /// status instead of inventing a Prime status from an empty snapshot.
+    pub error: Option<String>,
+    /// True when `sessions --json` was read successfully. `kill` only needs
+    /// this half of the roster (resident routing ids), so a failing catalog
+    /// command must not block a stop.
+    pub resident_ready: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Discovery {
+    Found {
+        session_id: String,
+        session_file: PathBuf,
+    },
+    Ambiguous,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimeStatus {
+    Running,
+    Waiting,
+    Paused,
+    Exited,
+}
+
+impl PrimeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrimeStatus::Running => "running",
+            PrimeStatus::Waiting => "waiting",
+            PrimeStatus::Paused => "paused",
+            PrimeStatus::Exited => "exited",
+        }
+    }
+}
+
+pub fn has_identity(worker: &Worker) -> bool {
+    worker.prime_session_id.is_some() || worker.prime_session_file.is_some()
+}
+
+impl Snapshot {
+    /// Resolve the row that belongs to a worker using only durable identity.
+    /// An active id is never treated as a session identity.
+    pub fn row_for(&self, worker: &Worker) -> Option<&SessionRow> {
+        self.row_for_identity(
+            worker.prime_session_id.as_deref(),
+            worker.prime_session_file.as_deref(),
+        )
+    }
+
+    pub fn row_for_identity(
+        &self,
+        session_id: Option<&str>,
+        session_file: Option<&Path>,
+    ) -> Option<&SessionRow> {
+        if session_id.is_none() && session_file.is_none() {
+            return None;
+        }
+        let found: Vec<&SessionRow> = self
+            .rows
+            .iter()
+            .filter(|row| {
+                let id_match = session_id.is_some_and(|id| row.session_id == id);
+                let file_match =
+                    session_file.is_some_and(|file| same_path(&row.session_file, file));
+                id_match || file_match
+            })
+            .collect();
+        let first = *found.first()?;
+        // The roster merges the resident and catalog views of the same
+        // conversation. They are one identity when either key agrees, so the
+        // duplicate is reduced before ambiguity is judged.
+        if found.iter().skip(1).any(|other| {
+            !(other.session_id == first.session_id
+                || same_path(&other.session_file, &first.session_file))
+        }) {
+            return None;
+        }
+        Some(first)
+    }
+
+    /// The active id is only meaningful for a resident worker. Archived saved
+    /// rows can contain a stale value, which must never be used for `stop`.
+    pub fn active_session_id(&self, worker: &Worker) -> Option<&str> {
+        self.row_for(worker)
+            .filter(|row| row.resident)
+            .and_then(|row| row.active_session_id.as_deref())
+    }
+
+    /// Associate a worker launched without identity with exactly one session.
+    /// The cwd and creation window narrow the roster; ids already claimed by
+    /// another mx worker are excluded. More than one candidate stays
+    /// ambiguous rather than guessing between two conversations.
+    pub fn discover(
+        &self,
+        worker: &Worker,
+        reference_secs: u64,
+        claimed: &HashSet<String>,
+    ) -> Discovery {
+        let worker_dir = canonical(&worker.dir);
+        let mut candidates: Vec<&SessionRow> = Vec::new();
+        for row in &self.rows {
+            if !row.resident {
+                continue;
+            }
+            if canonical(&row.cwd) != worker_dir {
+                continue;
+            }
+            if claimed.contains(&row.session_id)
+                || claimed.contains(&row.session_file.to_string_lossy().to_string())
+            {
+                continue;
+            }
+            let Some(created) = row.created.as_deref().and_then(parse_rfc3339_secs) else {
+                continue;
+            };
+            if created < reference_secs.saturating_sub(CREATED_BEFORE)
+                || created > reference_secs.saturating_add(CREATED_AFTER)
+            {
+                continue;
+            }
+            if !candidates
+                .iter()
+                .any(|existing| existing.session_id == row.session_id)
+            {
+                candidates.push(row);
+            }
+        }
+        match candidates.as_slice() {
+            [] => Discovery::None,
+            [row] => Discovery::Found {
+                session_id: row.session_id.clone(),
+                session_file: row.session_file.clone(),
+            },
+            _ => Discovery::Ambiguous,
+        }
+    }
+
+    /// Prime status plus the tmux fallback for a worker without a resolvable
+    /// roster row.
+    pub fn status_for(&self, worker: &Worker, pane_live: bool) -> Option<PrimeStatus> {
+        let row = self.row_for(worker)?;
+        Some(status_for_row(row, pane_live))
+    }
+}
+
+pub fn status_for_row(row: &SessionRow, pane_live: bool) -> PrimeStatus {
+    if row.lifecycle == "archived" || row.lifecycle == "crash" {
+        return PrimeStatus::Paused;
+    }
+    if row.resident {
+        if row.activity == "working" || row.is_streaming {
+            return PrimeStatus::Running;
+        }
+        return PrimeStatus::Waiting;
+    }
+    if pane_live {
+        PrimeStatus::Waiting
+    } else {
+        PrimeStatus::Exited
+    }
+}
+
+/// Parse the `sessions --json` / `list --all --json` envelope. Rows without a
+/// durable id or file are skipped: they cannot be addressed safely later.
+pub fn parse_sessions(text: &str) -> Result<Vec<SessionRow>, String> {
+    parse_rows(text, true)
+}
+
+pub fn parse_catalog(text: &str) -> Result<Vec<SessionRow>, String> {
+    parse_rows(text, false)
+}
+
+fn parse_rows(text: &str, resident: bool) -> Result<Vec<SessionRow>, String> {
+    let value = Json::parse(text)?;
+    let items = match &value {
+        Json::Object(fields) => match field(fields, "sessions") {
+            Some(Json::Array(items)) => items,
+            Some(_) => return Err("`sessions` is not an array".to_string()),
+            None => return Err("missing `sessions` array".to_string()),
+        },
+        Json::Array(items) => items,
+        _ => return Err("Prime roster is not a JSON object".to_string()),
+    };
+    let mut rows = Vec::new();
+    for item in items {
+        let Json::Object(fields) = item else {
+            continue;
+        };
+        let Some(session_id) = field(fields, "sessionId").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(session_file) = field(fields, "sessionFile").and_then(Json::as_str) else {
+            continue;
+        };
+        if session_id.trim().is_empty() || session_file.trim().is_empty() {
+            continue;
+        }
+        let active_session_id = field(fields, "activeSessionId")
+            .and_then(Json::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        rows.push(SessionRow {
+            session_id: session_id.to_string(),
+            session_file: PathBuf::from(session_file),
+            active_session_id,
+            cwd: PathBuf::from(field(fields, "cwd").and_then(Json::as_str).unwrap_or("")),
+            lifecycle: field(fields, "lifecycle")
+                .and_then(Json::as_str)
+                .unwrap_or("live")
+                .to_string(),
+            activity: field(fields, "activity")
+                .and_then(Json::as_str)
+                .unwrap_or("idle")
+                .to_string(),
+            is_streaming: field(fields, "isStreaming")
+                .and_then(Json::as_bool)
+                .unwrap_or(false),
+            attached_clients: field(fields, "attachedClients")
+                .and_then(Json::as_u64)
+                .unwrap_or(0),
+            created: field(fields, "created")
+                .and_then(Json::as_str)
+                .map(str::to_string),
+            first_message: field(fields, "firstMessage")
+                .and_then(Json::as_str)
+                .map(str::to_string),
+            resident,
+        });
+    }
+    Ok(rows)
+}
+
+fn field<'a>(fields: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+    fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn merge_rows(resident: Vec<SessionRow>, catalog: Vec<SessionRow>) -> Vec<SessionRow> {
+    let mut rows = catalog;
+    for row in resident {
+        if let Some(existing) = rows.iter_mut().find(|r| {
+            r.session_id == row.session_id || same_path(&r.session_file, &row.session_file)
+        }) {
+            // The resident row is fresher for routing and activity. Keep
+            // catalog-only metadata when the resident row omitted it.
+            let first_message = existing.first_message.clone();
+            let created = existing.created.clone().or_else(|| row.created.clone());
+            *existing = row;
+            existing.first_message = existing.first_message.clone().or(first_message);
+            existing.created = created;
+        } else {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+/// Load a fresh roster snapshot. Both commands are attempted: `sessions`
+/// supplies resident routing ids and activity, while `list --all` supplies the
+/// archived lifecycle. One failing command does not discard the other's rows.
+pub fn load(harness: &Harness) -> Snapshot {
+    let mut errors = Vec::new();
+    let mut resident_ready = true;
+    let sessions = match run_json(harness, &["sessions", "--json"]) {
+        Ok(text) => match parse_sessions(&text) {
+            Ok(rows) => rows,
+            Err(e) => {
+                errors.push(format!("sessions: {}", e));
+                resident_ready = false;
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            errors.push(format!("sessions: {}", e));
+            resident_ready = false;
+            Vec::new()
+        }
+    };
+    let catalog = match run_json(harness, &["list", "--all", "--json"]) {
+        Ok(text) => match parse_catalog(&text) {
+            Ok(rows) => rows,
+            Err(e) => {
+                errors.push(format!("list: {}", e));
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            errors.push(format!("list: {}", e));
+            Vec::new()
+        }
+    };
+    Snapshot {
+        rows: merge_rows(sessions, catalog),
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        },
+        resident_ready,
+    }
+}
+
+thread_local! {
+    static CACHE: RefCell<HashMap<String, (Instant, Snapshot)>> = RefCell::new(HashMap::new());
+    static LAST_WARNING: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Cached roster for status ticks. A TUI refresh every two seconds must not
+/// spawn two CLI processes per worker.
+pub fn snapshot(harness: &Harness) -> Snapshot {
+    let key = harness.command.trim().to_string();
+    if let Some((_, cached)) = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&key)
+            .filter(|(at, _)| at.elapsed() < SNAPSHOT_TTL)
+            .cloned()
+    }) {
+        return cached;
+    }
+    let loaded = load(harness);
+    CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .insert(key, (Instant::now(), loaded.clone()));
+    });
+    loaded
+}
+
+/// Bypass the two-second cache. Spawn discovery polls every 250 ms and must
+/// observe a session that appeared after the previous call.
+pub fn snapshot_fresh(harness: &Harness) -> Snapshot {
+    let loaded = load(harness);
+    CACHE.with(|cache| {
+        cache.borrow_mut().insert(
+            harness.command.trim().to_string(),
+            (Instant::now(), loaded.clone()),
+        );
+    });
+    loaded
+}
+
+/// Continuous roster failures produce one user-visible warning per process,
+/// not one per dashboard tick.
+pub fn warning_once(snapshot: &Snapshot) -> Option<String> {
+    let current = snapshot.error.clone();
+    LAST_WARNING.with(|last| {
+        let mut last = last.borrow_mut();
+        if current == *last {
+            return None;
+        }
+        *last = current.clone();
+        current.map(|e| format!("Prime Agent session roster unavailable: {}", e))
+    })
+}
+
+/// Stop the resident worker hosting a saved session. The daemon and its other
+/// sessions are shared with the user, so mx never calls the global `shutdown`.
+pub fn stop(harness: &Harness, active_session_id: &str) -> Result<(), String> {
+    let output = run_child(
+        command_for(harness, &["stop", active_session_id]),
+        STOP_TIMEOUT,
+    )?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "prime-agent stop {} failed: {}",
+        active_session_id,
+        output_message(&output)
+    ))
+}
+
+struct ChildOutput {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn output_message(output: &ChildOutput) -> String {
+    let stderr = output.stderr.trim();
+    if !stderr.is_empty() {
+        return stderr.to_string();
+    }
+    let stdout = output.stdout.trim();
+    if !stdout.is_empty() {
+        return stdout.to_string();
+    }
+    format!("exit status {}", output.status)
+}
+
+fn command_for(harness: &Harness, args: &[&str]) -> Command {
+    let binary = harness.command.trim().trim_matches('"').trim_matches('\'');
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn run_json(harness: &Harness, args: &[&str]) -> Result<String, String> {
+    let output = run_child(command_for(harness, args), CLI_TIMEOUT)?;
+    if !output.status.success() {
+        return Err(output_message(&output));
+    }
+    Ok(output.stdout)
+}
+
+/// `std::process::Command::output` has no timeout. A stuck TUI/daemon client
+/// must not freeze the dashboard, so poll the child and kill it at the deadline.
+fn run_child(mut command: Command, timeout: Duration) -> Result<ChildOutput, String> {
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot run Prime Agent CLI: {}", e))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "cannot read Prime Agent stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "cannot read Prime Agent stderr".to_string())?;
+    let stdout_reader = std::thread::spawn(move || read_all(stdout));
+    let stderr_reader = std::thread::spawn(move || read_all(stderr));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _status = child
+                    .wait()
+                    .map_err(|e| format!("cannot wait for Prime Agent CLI: {}", e))?;
+                let _stdout = stdout_reader.join().unwrap_or_default();
+                let stderr = stderr_reader.join().unwrap_or_default();
+                return Err(format!(
+                    "Prime Agent CLI timed out after {}s{}",
+                    timeout.as_secs(),
+                    if stderr.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", stderr.trim())
+                    }
+                ));
+            }
+            Err(e) => return Err(format!("cannot poll Prime Agent CLI: {}", e)),
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(ChildOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_all(mut reader: impl Read) -> String {
+    let mut buffer = Vec::new();
+    let _ = reader.read_to_end(&mut buffer);
+    String::from_utf8_lossy(&buffer).to_string()
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || canonical(a) == canonical(b)
+}
+
+/// Parse the timestamp Prime writes (`2026-11-12T20:58:32.810Z`). Date math is
+/// enough for a creation window and avoids pulling in a date dependency.
+fn parse_rfc3339_secs(text: &str) -> Option<u64> {
+    let (date, rest) = text.split_once('T')?;
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let time = rest.trim_end_matches('Z');
+    let time = time.split(['.', '+']).next()?;
+    let mut time = time.split(':');
+    let hour: i64 = time.next()?.parse().ok()?;
+    let minute: i64 = time.next()?.parse().ok()?;
+    let second: i64 = time.next()?.parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let seconds = days.checked_mul(86_400)? + hour * 3_600 + minute * 60 + second;
+    u64::try_from(seconds).ok()
+}
+
+// Howard Hinnant's civil-date conversion, with 1970-01-01 as day zero.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * month + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_json(id: &str, file: &str, cwd: &str, created: &str) -> String {
+        format!(
+            r#"{{"sessionId":"{id}","sessionFile":"{file}","activeSessionId":"active-{id}","cwd":"{cwd}","lifecycle":"live","activity":"idle","isStreaming":false,"attachedClients":0,"created":"{created}","workerPid":42,"firstMessage":"hello"}}"#
+        )
+    }
+
+    fn worker(dir: &str, created: u64) -> Worker {
+        Worker {
+            name: "p".into(),
+            harness: "prime".into(),
+            task: String::new(),
+            dir: PathBuf::from(dir),
+            session: "mx-p".into(),
+            created,
+            updated: created,
+            status: "running".into(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
+        }
+    }
+
+    #[test]
+    fn parses_complete_rows_and_optional_fields() {
+        let text = format!(
+            r#"{{"sessions":[{},{{"sessionId":"s2","sessionFile":"/tmp/s2.jsonl"}},{{"sessionId":"missing-file"}}]}}"#,
+            row_json(
+                "s1",
+                "/tmp/s1.jsonl",
+                "/project",
+                "2026-11-12T20:58:32.810Z"
+            )
+        );
+        let rows = parse_sessions(&text).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].active_session_id.as_deref(), Some("active-s1"));
+        assert_eq!(rows[0].created.as_deref(), Some("2026-11-12T20:58:32.810Z"));
+        assert_eq!(rows[1].activity, "idle");
+        assert!(rows[1].active_session_id.is_none());
+        assert!(rows[1].created.is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_json_and_missing_envelope() {
+        assert!(parse_sessions("not json").is_err());
+        assert!(parse_sessions(r#"{"other":[]}"#).is_err());
+        assert!(parse_sessions(r#"{"sessions":{}}"#).is_err());
+        assert!(parse_sessions("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolves_durable_identity_but_not_an_active_id() {
+        let text = format!(
+            r#"{{"sessions":[{}]}}"#,
+            row_json(
+                "s1",
+                "/tmp/s1.jsonl",
+                "/project",
+                "2026-11-12T20:58:32.810Z"
+            )
+        );
+        let snapshot = Snapshot {
+            rows: parse_sessions(&text).unwrap(),
+            error: None,
+            resident_ready: true,
+        };
+        let mut w = worker("/project", 1);
+        w.prime_session_id = Some("s1".into());
+        w.prime_session_file = Some(PathBuf::from("/tmp/s1.jsonl"));
+        assert_eq!(snapshot.active_session_id(&w), Some("active-s1"));
+        w.prime_session_id = Some("active-s1".into());
+        w.prime_session_file = None;
+        assert!(snapshot.row_for(&w).is_none());
+    }
+
+    #[test]
+    fn discovery_is_ambiguous_rather_than_guessing() {
+        let created = "2026-11-12T20:58:32.000Z";
+        let text = format!(
+            r#"{{"sessions":[{},{}]}}"#,
+            row_json("s1", "/tmp/s1.jsonl", "/project", created),
+            row_json("s2", "/tmp/s2.jsonl", "/project", created)
+        );
+        let snapshot = Snapshot {
+            rows: parse_sessions(&text).unwrap(),
+            error: None,
+            resident_ready: true,
+        };
+        let w = worker("/project", parse_rfc3339_secs(created).unwrap());
+        assert_eq!(
+            snapshot.discover(&w, w.updated, &HashSet::new()),
+            Discovery::Ambiguous
+        );
+        let claimed: HashSet<String> = ["s1".to_string(), "/tmp/s1.jsonl".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            snapshot.discover(&w, w.updated, &claimed),
+            Discovery::Found {
+                session_id: "s2".into(),
+                session_file: PathBuf::from("/tmp/s2.jsonl")
+            }
+        );
+        let empty = Snapshot::default();
+        assert_eq!(
+            empty.discover(&w, w.updated, &HashSet::new()),
+            Discovery::None
+        );
+    }
+
+    #[test]
+    fn maps_daemon_activity_to_mx_statuses() {
+        let live = |activity: &str, streaming: bool| SessionRow {
+            session_id: "s".into(),
+            session_file: PathBuf::from("/tmp/s"),
+            active_session_id: Some("a".into()),
+            cwd: PathBuf::from("/p"),
+            lifecycle: "live".into(),
+            activity: activity.into(),
+            is_streaming: streaming,
+            attached_clients: 0,
+            created: None,
+            first_message: None,
+            resident: true,
+        };
+        assert_eq!(
+            status_for_row(&live("working", false), false),
+            PrimeStatus::Running
+        );
+        assert_eq!(
+            status_for_row(&live("idle", true), false),
+            PrimeStatus::Running
+        );
+        assert_eq!(
+            status_for_row(&live("idle", false), false),
+            PrimeStatus::Waiting
+        );
+        let mut archived = live("idle", false);
+        archived.resident = false;
+        archived.lifecycle = "archived".into();
+        assert_eq!(status_for_row(&archived, true), PrimeStatus::Paused);
+        let mut saved = live("idle", false);
+        saved.resident = false;
+        assert_eq!(status_for_row(&saved, false), PrimeStatus::Exited);
+    }
+}

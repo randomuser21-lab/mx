@@ -875,6 +875,8 @@ mod tests {
             parent: String::new(),
             depth: 0,
             socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
         });
         let frame = render(&app, 100, 30, false);
         // Our own styling uses ESC, so look for the injected payloads only.
@@ -900,6 +902,8 @@ mod tests {
             parent: String::new(),
             depth: 0,
             socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
         });
         for height in [18, 19, 20, 24] {
             let frame = render(&app, 100, height, false);
@@ -944,6 +948,8 @@ mod tests {
             parent: String::new(),
             depth: 0,
             socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);
@@ -979,6 +985,8 @@ mod tests {
             parent: String::new(),
             depth: 0,
             socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);

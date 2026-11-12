@@ -21,6 +21,12 @@ pub struct Worker {
     pub depth: usize,
     /// tmux socket the session lives on. Empty means the legacy shared server.
     pub socket: String,
+    /// Durable Prime Agent transcript. Together with `prime_session_id` this
+    /// is the worker's Prime identity; both are absent for other harnesses.
+    pub prime_session_file: Option<PathBuf>,
+    /// Durable Prime Agent session id (the transcript identity), never the
+    /// ephemeral routing id used by the daemon.
+    pub prime_session_id: Option<String>,
 }
 
 impl Worker {
@@ -94,8 +100,7 @@ pub fn lock(root: &Path) -> Result<RegistryLock, String> {
             key: Some(key),
         });
     }
-    file.lock()
-        .map_err(|e| format!("cannot lock {}: {}", path.display(), e))?;
+    lock_file(&file).map_err(|e| format!("cannot lock {}: {}", path.display(), e))?;
     LOCK_DEPTH.with(|depth| {
         depth.borrow_mut().insert(key.clone(), 1);
     });
@@ -122,6 +127,29 @@ impl Drop for RegistryLock {
             });
         }
     }
+}
+
+/// `File::lock` is stable only after Rust 1.89. mx supports 1.85, so bind the
+/// one POSIX lock call it needs. The fd stays owned by the guard; closing it
+/// releases the lock after the manual unlock in `Drop` for the outermost guard.
+#[cfg(unix)]
+fn lock_file(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_file(_file: &fs::File) -> std::io::Result<()> {
+    Ok(())
 }
 
 pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
@@ -268,6 +296,12 @@ fn read_worker(path: &Path) -> Result<Worker, String> {
     let parent = field("parent").unwrap_or("").to_string();
     let depth = number("depth").unwrap_or(0) as usize;
     let socket = field("socket").unwrap_or("").to_string();
+    let prime_session_file = field("prime_session_file")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let prime_session_id = field("prime_session_id")
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
     Ok(Worker {
         name,
         harness,
@@ -281,6 +315,8 @@ fn read_worker(path: &Path) -> Result<Worker, String> {
         parent,
         depth,
         socket,
+        prime_session_file,
+        prime_session_id,
     })
 }
 
@@ -289,7 +325,8 @@ fn read_worker(path: &Path) -> Result<Worker, String> {
 /// line per record.
 pub fn to_json_line(w: &Worker) -> String {
     let mut out = String::from("{");
-    let fields: [(&str, String); 12] = [
+    let optional = |value: Option<String>| value.unwrap_or_else(|| "null".to_string());
+    let fields: [(&str, String); 14] = [
         ("name", json_string(&w.name)),
         ("harness", json_string(&w.harness)),
         ("task", json_string(&w.task)),
@@ -302,6 +339,18 @@ pub fn to_json_line(w: &Worker) -> String {
         ("parent", json_string(&w.parent)),
         ("depth", w.depth.to_string()),
         ("socket", json_string(&w.socket)),
+        (
+            "prime_session_file",
+            optional(
+                w.prime_session_file
+                    .as_ref()
+                    .map(|p| json_string(&p.to_string_lossy())),
+            ),
+        ),
+        (
+            "prime_session_id",
+            optional(w.prime_session_id.as_ref().map(|s| json_string(s))),
+        ),
     ];
     for (i, (k, v)) in fields.iter().enumerate() {
         if i > 0 {
@@ -314,6 +363,8 @@ pub fn to_json_line(w: &Worker) -> String {
 }
 
 pub fn to_json(worker: &Worker) -> String {
+    let optional_string =
+        |value: Option<&str>| value.map(json_string).unwrap_or_else(|| "null".to_string());
     format!(
         concat!(
             "{{\n",
@@ -328,7 +379,9 @@ pub fn to_json(worker: &Worker) -> String {
             "  \"orchestrator\": {},\n",
             "  \"parent\": {},\n",
             "  \"depth\": {},\n",
-            "  \"socket\": {}\n",
+            "  \"socket\": {},\n",
+            "  \"prime_session_file\": {},\n",
+            "  \"prime_session_id\": {}\n",
             "}}\n"
         ),
         json_string(&worker.name),
@@ -343,6 +396,14 @@ pub fn to_json(worker: &Worker) -> String {
         json_string(&worker.parent),
         worker.depth,
         json_string(&worker.socket),
+        optional_string(
+            worker
+                .prime_session_file
+                .as_ref()
+                .map(|p| p.to_string_lossy())
+                .as_deref(),
+        ),
+        optional_string(worker.prime_session_id.as_deref()),
     )
 }
 
@@ -799,6 +860,8 @@ mod tests {
             parent: String::new(),
             depth: 0,
             socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
         };
         let text = to_json(&worker);
         let parsed = Json::parse(&text).unwrap();
@@ -813,6 +876,68 @@ mod tests {
             Some(worker.task.as_str())
         );
         assert_eq!(field("updated").and_then(Json::as_u64), Some(2));
+        assert!(matches!(field("prime_session_file"), Some(Json::Null)));
+        assert!(matches!(field("prime_session_id"), Some(Json::Null)));
+        let line = to_json_line(&worker);
+        assert!(line.contains("\"prime_session_file\":null"), "{}", line);
+        assert!(line.contains("\"prime_session_id\":null"), "{}", line);
+    }
+
+    #[test]
+    fn old_records_without_prime_fields_still_load() {
+        let root = std::env::temp_dir().join(format!("mx-regprime-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_state(&root).unwrap();
+        let path = workers_dir(&root).join("legacy.json");
+        std::fs::write(
+            &path,
+            r#"{"name":"legacy","harness":"claude","task":"old","dir":"/tmp","session":"mx-legacy","created":1,"updated":1,"status":"waiting","orchestrator":"main","parent":"","depth":0,"socket":""}"#,
+        )
+        .unwrap();
+        let worker = read_worker(&path).unwrap();
+        assert_eq!(worker.name, "legacy");
+        assert!(worker.prime_session_file.is_none());
+        assert!(worker.prime_session_id.is_none());
+        // Saving an old record writes explicit nulls so a later read has the
+        // same shape as a new record.
+        save(&root, &worker).unwrap();
+        let saved = find(&root, "legacy").unwrap().unwrap();
+        let saved_path = workers_dir(&root).join(format!("{}.json", file_stem(&saved.name)));
+        let text = std::fs::read_to_string(&saved_path).unwrap();
+        assert!(text.contains("\"prime_session_file\": null"), "{text}");
+        assert!(text.contains("\"prime_session_id\": null"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prime_identity_survives_a_json_round_trip() {
+        let root = std::env::temp_dir().join(format!("mx-regprime-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_state(&root).unwrap();
+        let worker = Worker {
+            name: "prime".into(),
+            harness: "prime".into(),
+            task: "keep it".into(),
+            dir: PathBuf::from("/tmp"),
+            session: "mx-prime".into(),
+            created: 3,
+            updated: 4,
+            status: "waiting".into(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+            prime_session_file: Some(PathBuf::from("/tmp/sessions/a b.jsonl")),
+            prime_session_id: Some("01a1d1a4-bf7b-76ac-beb0-05463bc29971".into()),
+        };
+        save(&root, &worker).unwrap();
+        let loaded = find(&root, "prime").unwrap().unwrap();
+        assert_eq!(loaded.prime_session_file, worker.prime_session_file);
+        assert_eq!(loaded.prime_session_id, worker.prime_session_id);
+        let line = to_json_line(&loaded);
+        assert!(line.contains("\"prime_session_id\":\"01a1d1a4-bf7b-76ac-beb0-05463bc29971\""));
+        assert!(line.contains("/tmp/sessions/a b.jsonl"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -884,6 +1009,8 @@ mod tests {
             parent: String::new(),
             depth: 0,
             socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
         };
         save(&root, &worker).unwrap();
         drop(outer);
@@ -912,6 +1039,8 @@ mod tests {
             parent: String::new(),
             depth: 0,
             socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
         };
         std::thread::scope(|scope| {
             for t in 0..4 {
@@ -942,6 +1071,8 @@ mod tests {
             parent: parent.into(),
             depth: 0,
             socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
         };
         let agents = vec![
             make("lead", ""),

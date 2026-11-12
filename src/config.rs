@@ -12,6 +12,9 @@ pub struct Harness {
     /// Arguments that receive the mx system brief via the {brief} placeholder.
     /// OMP leaves this empty because its extension reads MX_BRIEF instead.
     pub brief_args: Vec<String>,
+    /// Arguments used instead of the task prompt when resuming a saved
+    /// conversation. Empty means the harness has no resume mode.
+    pub resume_args: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +65,7 @@ struct HarnessLayer {
     args: Option<Vec<String>>,
     prompt: Option<String>,
     brief_args: Option<Vec<String>>,
+    resume_args: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -93,6 +97,7 @@ impl Default for Config {
                     args: vec![],
                     prompt: "{task}".into(),
                     brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
+                    resume_args: Vec::new(),
                 },
                 Harness {
                     name: "codex".into(),
@@ -105,6 +110,7 @@ impl Default for Config {
                     // worker and the project. --no-daemon makes the -c explicit
                     // so Codex does not warn about embedded mode.
                     brief_args: vec!["-c".into(), "developer_instructions={brief}".into()],
+                    resume_args: Vec::new(),
                 },
                 Harness {
                     name: "pi".into(),
@@ -113,6 +119,7 @@ impl Default for Config {
                     args: vec![],
                     prompt: "{task}".into(),
                     brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
+                    resume_args: Vec::new(),
                 },
                 Harness {
                     name: "prime".into(),
@@ -121,6 +128,7 @@ impl Default for Config {
                     args: vec![],
                     prompt: "{task}".into(),
                     brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
+                    resume_args: vec!["--resume".into(), "{prime_session_file}".into()],
                 },
                 Harness {
                     name: "omp".into(),
@@ -132,6 +140,7 @@ impl Default for Config {
                     // .omp/APPEND_SYSTEM.md instead of adding to it. Its
                     // extension receives the brief through MX_BRIEF.
                     brief_args: vec![],
+                    resume_args: Vec::new(),
                 },
             ],
         }
@@ -203,6 +212,9 @@ impl Config {
                 if let Some(v) = h.brief_args {
                     existing.brief_args = v;
                 }
+                if let Some(v) = h.resume_args {
+                    existing.resume_args = v;
+                }
             } else {
                 let command = h.command.unwrap_or_else(|| h.name.clone());
                 self.harnesses.push(Harness {
@@ -212,6 +224,7 @@ impl Config {
                     args: h.args.unwrap_or_default(),
                     prompt: h.prompt.unwrap_or_else(|| "{task}".to_string()),
                     brief_args: h.brief_args.unwrap_or_default(),
+                    resume_args: h.resume_args.unwrap_or_default(),
                 });
             }
         }
@@ -303,6 +316,8 @@ pub struct Vars<'a> {
     pub root: &'a str,
     pub brief: &'a str,
     pub mcp_args: &'a [String],
+    pub prime_session_file: &'a str,
+    pub prime_session_id: &'a str,
 }
 
 pub fn expand(template: &str, vars: &Vars) -> String {
@@ -327,6 +342,8 @@ pub fn expand(template: &str, vars: &Vars) -> String {
             "orchestrator" => Some(vars.orchestrator),
             "parent" => Some(vars.parent),
             "brief" => Some(vars.brief),
+            "prime_session_file" => Some(vars.prime_session_file),
+            "prime_session_id" => Some(vars.prime_session_id),
             _ => None,
         };
         match value {
@@ -342,6 +359,16 @@ pub fn expand(template: &str, vars: &Vars) -> String {
 impl Harness {
     /// The executable prefix plus arguments, ready for a POSIX shell.
     pub fn build_command(&self, vars: &Vars) -> String {
+        self.build(vars, false)
+    }
+
+    /// Build a resume command: `resume_args` replaces the task prompt while
+    /// the harness args, MCP arguments and brief stay in place.
+    pub fn build_resume_command(&self, vars: &Vars) -> String {
+        self.build(vars, true)
+    }
+
+    fn build(&self, vars: &Vars, resume: bool) -> String {
         let mut parts: Vec<String> = Vec::new();
         // `command` is one executable, not a shell snippet. Quoting it keeps
         // paths like "/opt/My Tools/claude" working.
@@ -359,9 +386,15 @@ impl Harness {
                 parts.push(shell_quote(&expand(arg, vars)));
             }
         }
-        let prompt = expand(&self.prompt, vars);
-        if !prompt.trim().is_empty() {
-            parts.push(shell_quote(&prompt));
+        if resume {
+            for arg in &self.resume_args {
+                parts.push(shell_quote(&expand(arg, vars)));
+            }
+        } else {
+            let prompt = expand(&self.prompt, vars);
+            if !prompt.trim().is_empty() {
+                parts.push(shell_quote(&prompt));
+            }
         }
         parts.join(" ")
     }
@@ -504,9 +537,14 @@ fn apply_value(
                         parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
                     )
                 }
+                "resume_args" => {
+                    h.resume_args = Some(
+                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args)",
+                        "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args, resume_args)",
                         line_no, other, name
                     ))
                 }
@@ -775,7 +813,7 @@ pub fn default_config_text() -> String {
         out.push_str("args = []\n");
         out.push_str("prompt = \"{task}\"   # empty string = open interactively\n");
         if h.brief_args.is_empty() {
-            out.push_str("brief_args = []\n\n");
+            out.push_str("brief_args = []\n");
         } else {
             let args = h
                 .brief_args
@@ -783,8 +821,18 @@ pub fn default_config_text() -> String {
                 .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push_str(&format!("brief_args = [{}]\n\n", args));
+            out.push_str(&format!("brief_args = [{}]\n", args));
         }
+        if !h.resume_args.is_empty() {
+            let args = h
+                .resume_args
+                .iter()
+                .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("resume_args = [{}]\n", args));
+        }
+        out.push('\n');
     }
     out
 }
@@ -917,6 +965,8 @@ mod tests {
             root: "/tmp",
             brief: "",
             mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
         };
         let cmd = h.build_command(&vars);
         assert_eq!(cmd, "claude 'fix it'\\''s $HOME `now`'");
@@ -936,6 +986,8 @@ mod tests {
             root: "/tmp",
             brief: "",
             mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
         };
         assert_eq!(h.build_command(&vars), "pi");
     }
@@ -952,6 +1004,8 @@ mod tests {
             root: "/tmp",
             brief: "",
             mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
         };
         assert_eq!(expand("{task}", &vars), "document {dir} and {name}");
         assert_eq!(
@@ -972,6 +1026,8 @@ mod tests {
             root: "/tmp",
             brief: "",
             mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
         };
         assert_eq!(expand("a {unknown} b {name}", &vars), "a {unknown} b r");
         assert_eq!(expand("unterminated {name", &vars), "unterminated {name");
@@ -986,6 +1042,7 @@ mod tests {
             args: vec![],
             prompt: String::new(),
             brief_args: vec![],
+            resume_args: vec![],
         };
         let vars = Vars {
             name: "r",
@@ -997,6 +1054,8 @@ mod tests {
             root: "/tmp",
             brief: "",
             mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
         };
         assert_eq!(h.build_command(&vars), "'/opt/My Tools/agent'");
     }
@@ -1040,6 +1099,8 @@ mod tests {
             root: "/tmp",
             brief: "",
             mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
         };
         let brief_text = brief(&vars);
         let instructions = orchestrator_instructions();

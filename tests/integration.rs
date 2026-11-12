@@ -10,6 +10,7 @@ fn mx() -> PathBuf {
 struct Project {
     dir: PathBuf,
     logs: PathBuf,
+    prime_log: PathBuf,
 }
 
 impl Project {
@@ -24,11 +25,13 @@ impl Project {
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(dir.join(".git")).unwrap();
         let logs = dir.join("tmux.log");
+        let timeline = dir.join("timeline.log");
         let fake = dir.join("tmux");
         let script = format!(
             r#"#!/bin/sh
 if [ "$1" = "-L" ]; then shift 2; fi
 echo "$@" >> {log}
+echo "tmux $*" >> {timeline}
 case "$1" in
   -V) echo "tmux 3.8"; exit 0 ;;
   has-session) target="${{3#=}}"; grep -qx "$target" {state}; exit $? ;;
@@ -41,13 +44,18 @@ case "$1" in
 esac
 "#,
             log = shell_quote(&logs.display().to_string()),
+            timeline = shell_quote(&timeline.display().to_string()),
             state = shell_quote(&dir.join("sessions").display().to_string()),
         );
         fs::write(&fake, script).unwrap();
         let mut perms = fs::metadata(&fake).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&fake, perms).unwrap();
-        Project { dir, logs }
+        Project {
+            dir,
+            logs,
+            prime_log: PathBuf::new(),
+        }
     }
 
     fn run(&self, args: &[&str]) -> (bool, String, String) {
@@ -72,8 +80,76 @@ esac
         )
     }
 
+    fn run_env(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
+        let path = format!(
+            "{}:{}",
+            self.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut command = Command::new(mx());
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .env("PATH", path)
+            .env_remove("MX_AGENT")
+            .env_remove("MX_PROJECT")
+            .env_remove("TMUX");
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let out = command.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
     fn logged(&self) -> String {
         fs::read_to_string(&self.logs).unwrap_or_default()
+    }
+
+    /// Install a fake `prime-agent` that records every invocation and serves
+    /// the given `sessions --json` / `list --all --json` fixtures. Tests never
+    /// reach the user's real daemon.
+    fn with_prime(&mut self, sessions: &str, catalog: &str) {
+        let sessions_file = self.dir.join("prime-sessions.json");
+        let catalog_file = self.dir.join("prime-catalog.json");
+        fs::write(&sessions_file, sessions).unwrap();
+        fs::write(&catalog_file, catalog).unwrap();
+        self.prime_log = self.dir.join("prime.log");
+        let timeline = self.dir.join("timeline.log");
+        let fake = self.dir.join("prime-agent");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> {log}
+echo "prime $*" >> {timeline}
+case "$1" in
+  sessions) cat {sessions} ;;
+  list) cat {catalog} ;;
+  stop)
+    if [ -n "$PRIME_STOP_FAIL" ]; then echo "stop refused" >&2; exit 9; fi
+    echo "stopped $2" >> {log} ;;
+  *) exit 0 ;;
+esac
+"#,
+            log = shell_quote(&self.prime_log.display().to_string()),
+            timeline = shell_quote(&timeline.display().to_string()),
+            sessions = shell_quote(&sessions_file.display().to_string()),
+            catalog = shell_quote(&catalog_file.display().to_string()),
+        );
+        fs::write(&fake, script).unwrap();
+        let mut perms = fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake, perms).unwrap();
+    }
+
+    fn prime_logged(&self) -> String {
+        fs::read_to_string(&self.prime_log).unwrap_or_default()
+    }
+
+    fn timeline(&self) -> String {
+        fs::read_to_string(self.dir.join("timeline.log")).unwrap_or_default()
     }
 }
 
@@ -140,6 +216,64 @@ prompt = "{task}"
     .unwrap();
 }
 
+fn write_prime_config(dir: &Path) {
+    fs::create_dir_all(dir.join(".multiplexeur")).unwrap();
+    fs::write(
+        dir.join(".multiplexeur/config.toml"),
+        r#"
+[general]
+default_harness = "prime"
+session_prefix = "mx-"
+status_hint = false
+brief = false
+
+[harnesses.prime]
+label = "Prime Agent"
+command = "prime-agent"
+args = []
+prompt = "{task}"
+brief_args = []
+resume_args = ["--resume", "{prime_session_file}"]
+"#,
+    )
+    .unwrap();
+}
+
+/// One resident Prime row. `created` is an RFC3339 UTC timestamp.
+fn prime_session(id: &str, cwd: &Path, created: &str, activity: &str) -> String {
+    format!(
+        r#"{{"sessionId":"{id}","sessionFile":"{file}","activeSessionId":"active-{id}","cwd":"{cwd}","lifecycle":"live","activity":"{activity}","isStreaming":false,"attachedClients":0,"created":"{created}","workerPid":123,"firstMessage":"task"}}"#,
+        id = id,
+        file = cwd.join(format!("{id}.jsonl")).display(),
+        cwd = cwd.display(),
+        activity = activity,
+        created = created,
+    )
+}
+
+fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Convert Unix seconds to a UTC civil date, mirroring the parser in mx.
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        year, month, day, hour, minute, second
+    )
+}
 fn respawn_commands(log: &str) -> Vec<String> {
     log.lines()
         .filter(|line| line.starts_with("respawn-pane "))
@@ -636,4 +770,275 @@ fn doctor_fails_when_the_default_harness_is_missing() {
     assert!(!ok);
     assert!(out.contains("missing"), "{out}");
     assert!(err.contains("problem"), "{err}");
+}
+
+#[test]
+fn prime_spawn_records_the_session_and_restart_resumes_it() {
+    let mut p = Project::new("prime-spawn");
+    write_prime_config(&p.dir);
+    // The fake daemon does not write transcripts; restart needs a real file
+    // to pass the durable-identity check.
+    fs::write(p.dir.join("sess-1.jsonl"), "{}").unwrap();
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-1", &p.dir, &created, "working")
+    );
+    p.with_prime(&sessions, &sessions);
+
+    let (ok, out, err) = p.run(&["worker", "spawn", "--name", "p", "--task", "do the task"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("mx-p"), "{out}");
+    assert!(
+        p.prime_logged().contains("sessions --json"),
+        "{}",
+        p.prime_logged()
+    );
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(json.contains("\"prime_session_id\":\"sess-1\""), "{json}");
+    assert!(json.contains("\"prime_session_file\""), "{json}");
+
+    let (ok, _, err) = p.run(&["worker", "restart", "p"]);
+    assert!(ok, "{err}");
+    let log = p.prime_logged();
+    assert!(log.contains("sessions --json"), "{log}");
+    let commands = respawn_commands(&p.logged());
+    let resumed = commands.last().unwrap();
+    assert!(resumed.contains("--resume"), "{resumed}");
+    assert!(resumed.contains("sess-1.jsonl"), "{resumed}");
+    assert!(!resumed.contains("do the task"), "{resumed}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"task\":\"do the task\""), "{json}");
+    assert!(json.contains("\"prime_session_id\":\"sess-1\""), "{json}");
+}
+
+#[test]
+fn prime_restore_resumes_and_falls_back_when_the_file_is_gone() {
+    let mut p = Project::new("prime-restore");
+    write_prime_config(&p.dir);
+    fs::write(p.dir.join("sess-2.jsonl"), "{}").unwrap();
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-2", &p.dir, &created, "idle")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, _, err) = p.run(&["spawn", "--name", "r", "--task", "first task"]);
+    assert!(ok, "{err}");
+    let file = p.dir.join("sess-2.jsonl");
+    // Simulate a reboot: drop the tmux session from the fake server.
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let (ok, out, err) = p.run(&["restore"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("restored"), "{out}");
+    let commands = respawn_commands(&p.logged());
+    let resumed = commands.last().unwrap();
+    assert!(resumed.contains("--resume"), "{resumed}");
+    assert!(resumed.contains("sess-2.jsonl"), "{resumed}");
+    assert!(!resumed.contains("first task"), "{resumed}");
+
+    fs::remove_file(&file).unwrap();
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    // A deleted transcript also leaves the resident roster.
+    p.with_prime("{\"sessions\":[]}", "{\"sessions\":[]}");
+    let (ok, _, err) = p.run(&["restore"]);
+    assert!(ok, "{err}");
+    let commands = respawn_commands(&p.logged());
+    let fresh = commands.last().unwrap();
+    assert!(!fresh.contains("--resume"), "{fresh}");
+    assert!(fresh.contains("first task"), "{fresh}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"prime_session_id\":\"sess-2\""), "{json}");
+}
+
+#[test]
+fn prime_kill_stops_the_resident_session_before_the_pane() {
+    let mut p = Project::new("prime-kill");
+    write_prime_config(&p.dir);
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-3", &p.dir, &created, "idle")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, _, err) = p.run(&["spawn", "--name", "k", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "kill", "k"]);
+    assert!(ok, "{err}");
+    let log = p.prime_logged();
+    assert!(log.contains("stop active-sess-3"), "{log}");
+    // The fake scripts write one shared journal so ordering is observable
+    // without relying on two independent log files' timestamps.
+    let timeline = p.timeline();
+    let stop_at = timeline.find("stop active-sess-3").unwrap();
+    let kill_at = timeline.find("tmux kill-session").unwrap();
+    assert!(stop_at < kill_at, "{timeline}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"killed\""), "{json}");
+}
+
+#[test]
+fn prime_kill_failure_keeps_the_record_and_pane() {
+    let mut p = Project::new("prime-kill-fail");
+    write_prime_config(&p.dir);
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-4", &p.dir, &created, "working")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, _, err) = p.run(&["spawn", "--name", "f", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(&["worker", "kill", "f"], &[("PRIME_STOP_FAIL", "1")]);
+    assert!(!ok, "kill should fail when stop fails");
+    assert!(err.contains("stop"), "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"running\""), "{json}");
+    let sessions_state = fs::read_to_string(p.dir.join("sessions")).unwrap_or_default();
+    assert!(sessions_state.contains("mx-f"), "{sessions_state}");
+}
+
+#[test]
+fn prime_kill_forget_stops_and_keeps_the_transcript() {
+    let mut p = Project::new("prime-forget");
+    write_prime_config(&p.dir);
+    fs::write(p.dir.join("sess-5.jsonl"), "{}").unwrap();
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-5", &p.dir, &created, "idle")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, _, err) = p.run(&["spawn", "--name", "g", "--task", "x"]);
+    assert!(ok, "{err}");
+    let transcript = p.dir.join("sess-5.jsonl");
+    assert!(transcript.is_file());
+    let (ok, _, err) = p.run(&["worker", "kill", "g", "--forget"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"g\""), "{json}");
+    assert!(p.prime_logged().contains("stop active-sess-5"));
+    assert!(transcript.is_file(), "--forget must keep the transcript");
+}
+
+#[test]
+fn prime_status_comes_from_the_daemon_with_a_tmux_fallback() {
+    let mut p = Project::new("prime-status");
+    write_prime_config(&p.dir);
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-6", &p.dir, &created, "working")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, _, err) = p.run(&["spawn", "--name", "s", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["list", "--json"]);
+    assert!(json.contains("\"status\":\"running\""), "{json}");
+
+    let idle = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-6", &p.dir, &created, "idle")
+    );
+    p.with_prime(&idle, &idle);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let (_, json, _) = p.run(&["list", "--json"]);
+    assert!(json.contains("\"status\":\"waiting\""), "{json}");
+
+    // The pane is still alive in this fixture, but an archived row means the
+    // session is stopped and resumable, not running.
+    let archived = format!(
+        r#"{{"sessions":[{{"sessionId":"sess-6","sessionFile":"{}","cwd":"{}","lifecycle":"archived","activity":"idle","isStreaming":false,"attachedClients":0}}]}}"#,
+        p.dir.join("sess-6.jsonl").display(),
+        p.dir.display()
+    );
+    p.with_prime("{\"sessions\":[]}", &archived);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let (_, json, _) = p.run(&["list", "--json"]);
+    assert!(json.contains("\"status\":\"paused\""), "{json}");
+}
+
+#[test]
+fn prime_session_without_a_pane_is_still_running() {
+    let mut p = Project::new("prime-pane");
+    write_prime_config(&p.dir);
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-7", &p.dir, &created, "idle")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, _, err) = p.run(&["spawn", "--name", "t", "--task", "x"]);
+    assert!(ok, "{err}");
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let working = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-7", &p.dir, &created, "working")
+    );
+    p.with_prime(&working, &working);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let (_, json, _) = p.run(&["list", "--json"]);
+    assert!(json.contains("\"status\":\"running\""), "{json}");
+
+    // With no resident row and no pane, the durable session is simply exited.
+    p.with_prime("{\"sessions\":[]}", "{\"sessions\":[]}");
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let (_, json, _) = p.run(&["list", "--json"]);
+    assert!(json.contains("\"status\":\"exited\""), "{json}");
+}
+
+#[test]
+fn prime_wait_does_not_finish_while_the_session_is_busy() {
+    let mut p = Project::new("prime-wait");
+    write_prime_config(&p.dir);
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-8", &p.dir, &created, "working")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, _, err) = p.run(&["spawn", "--name", "w", "--task", "x"]);
+    assert!(ok, "{err}");
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let (ok, out, err) = p.run(&["worker", "wait", "w", "--timeout", "1"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("pending: w"), "{out}");
+
+    let idle = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-8", &p.dir, &created, "idle")
+    );
+    p.with_prime(&idle, &idle);
+    let (ok, out, err) = p.run(&["worker", "wait", "w", "--timeout", "8"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("finished: w"), "{out}");
+}
+
+#[test]
+fn prime_status_falls_back_to_tmux_when_the_roster_fails() {
+    let mut p = Project::new("prime-status-fail");
+    write_prime_config(&p.dir);
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-9", &p.dir, &created, "idle")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, _, err) = p.run(&["spawn", "--name", "z", "--task", "x"]);
+    assert!(ok, "{err}");
+    // Corrupt both roster commands; the pane is still live in the fake tmux,
+    // so the status stored at spawn must be preserved rather than guessed.
+    let catalog = p.dir.join("prime-catalog.json");
+    fs::write(&catalog, "not json").unwrap();
+    let sessions_file = p.dir.join("prime-sessions.json");
+    fs::write(&sessions_file, "not json").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let (ok, out, err) = p.run(&["list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"status\":\"running\""), "{out}");
+    assert!(
+        err.contains("Prime Agent session roster unavailable"),
+        "{err}"
+    );
 }

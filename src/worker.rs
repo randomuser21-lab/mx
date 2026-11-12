@@ -22,6 +22,9 @@ pub struct SpawnRequest {
     pub orchestrator: Option<String>,
     /// Preserve the original parent when restarting.
     pub parent: Option<String>,
+    /// Durable Prime identity propagated by restart/restore.
+    pub prime_session_file: Option<PathBuf>,
+    pub prime_session_id: Option<String>,
 }
 
 pub struct Spawned {
@@ -144,6 +147,27 @@ pub fn spawn(
         )
     })?;
     let task = request.task.trim().to_string();
+    let is_prime = harness.name == "prime";
+    // A record can outlive its transcript (user cleanup, a different agent
+    // dir, or a daemon-only fixture). Probe the path, but keep the identity:
+    // the file may be materialized between this check and the daemon open.
+    // `restore` is the one path that erases identity after a reboot.
+    let prime_missing = is_prime
+        && request
+            .prime_session_file
+            .as_ref()
+            .is_some_and(|file| !file.is_file());
+    let prime_session_file = if is_prime && !prime_missing {
+        request.prime_session_file.clone()
+    } else {
+        None
+    };
+    let prime_session_id = if is_prime && !prime_missing {
+        request.prime_session_id.clone()
+    } else {
+        None
+    };
+    let prime_resume = is_prime && prime_session_file.is_some() && !request.fresh && !prime_missing;
     let orchestrator = request
         .orchestrator
         .filter(|o| !o.trim().is_empty())
@@ -182,6 +206,8 @@ pub fn spawn(
             root: root.to_str().unwrap_or(""),
             brief: "",
             mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
         });
         if cfg.general.brief_extra.trim().is_empty() {
             base
@@ -217,6 +243,11 @@ pub fn spawn(
         }
     }
     let command_args = [mcp.args.clone(), omp_session_args].concat();
+    let prime_file_text = prime_session_file
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let prime_id_text = prime_session_id.clone().unwrap_or_default();
     let vars = Vars {
         name,
         task: &task,
@@ -229,8 +260,14 @@ pub fn spawn(
         // Session options belong before the prompt: OMP stops parsing its
         // flags after the positional message.
         mcp_args: &command_args,
+        prime_session_file: &prime_file_text,
+        prime_session_id: &prime_id_text,
     };
-    let command = harness.build_command(&vars);
+    let command = if prime_resume {
+        harness.build_resume_command(&vars)
+    } else {
+        harness.build_command(&vars)
+    };
     let envs = vec![
         ("MX_AGENT".to_string(), name.to_string()),
         // The OMP extension runs in-process and can lose MX_AGENT when the
@@ -295,14 +332,140 @@ pub fn spawn(
         parent,
         depth,
         socket: tmux.socket.clone(),
+        prime_session_file,
+        prime_session_id,
     };
     if let Err(e) = crate::registry::save(root, &agent) {
         let _ = tmux.kill_session(&agent.session);
         return Err(format!("cannot save agent state: {}", e));
     }
+    if is_prime && agent.prime_session_id.is_none() {
+        let (identity, warning) = discover_prime_identity(root, cfg, harness, &agent);
+        if let Some(warning) = warning {
+            warnings.push(warning);
+        }
+        if let Some((session_file, session_id)) = identity {
+            let mut agent = agent;
+            agent.prime_session_file = Some(session_file);
+            agent.prime_session_id = Some(session_id);
+            crate::registry::save(root, &agent)?;
+            return Ok(Spawned { agent, warnings });
+        }
+    }
     Ok(Spawned { agent, warnings })
 }
 
+/// Poll the shared Prime daemon for the session this worker just created.
+/// Discovery is bounded to ten seconds. Ambiguity is not resolved by picking a
+/// row: the record stays without identity and a later refresh can retry.
+fn discover_prime_identity(
+    root: &Path,
+    _cfg: &Config,
+    harness: &crate::config::Harness,
+    agent: &Worker,
+) -> (Option<(PathBuf, String)>, Option<String>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let snapshot = crate::prime::snapshot_fresh(harness);
+        if let Some(error) = snapshot.error.clone() {
+            return (
+                None,
+                Some(format!(
+                    "{} has no recorded Prime session yet: {}",
+                    agent.name, error
+                )),
+            );
+        }
+        let claimed = claimed_prime_ids(root, &agent.name);
+        match snapshot.discover(agent, agent.updated, &claimed) {
+            crate::prime::Discovery::Found {
+                session_id,
+                session_file,
+            } => return (Some((session_file, session_id)), None),
+            crate::prime::Discovery::Ambiguous => {
+                return (
+                    None,
+                    Some(format!(
+                        "{}: several Prime sessions match; refusing to guess",
+                        agent.name
+                    )),
+                )
+            }
+            crate::prime::Discovery::None => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return (
+                None,
+                Some(format!(
+                    "{}: Prime session not discovered within 10s; will retry on refresh",
+                    agent.name
+                )),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// Prime ids already owned by other mx records. They must not be assigned to a
+/// new worker in the same cwd.
+pub fn claimed_prime_ids(root: &Path, exclude: &str) -> std::collections::HashSet<String> {
+    let mut claimed = std::collections::HashSet::new();
+    if let Ok(workers) = crate::registry::list(root) {
+        for worker in workers.iter().filter(|w| w.name != exclude) {
+            if let Some(id) = &worker.prime_session_id {
+                claimed.insert(id.clone());
+            }
+            if let Some(file) = &worker.prime_session_file {
+                claimed.insert(file.to_string_lossy().to_string());
+            }
+        }
+    }
+    claimed
+}
+
+/// Passive identity discovery during status refreshes. It only fills records
+/// that were left ambiguous at spawn, and never overwrites an existing id.
+pub fn adopt_prime_identities(
+    root: &Path,
+    cfg: &Config,
+    workers: &mut [Worker],
+    snapshot: &crate::prime::Snapshot,
+) {
+    let mut claimed = claimed_prime_ids(root, "");
+    for worker in workers.iter() {
+        if let Some(id) = &worker.prime_session_id {
+            claimed.insert(id.clone());
+        }
+        if let Some(file) = &worker.prime_session_file {
+            claimed.insert(file.to_string_lossy().to_string());
+        }
+    }
+    for worker in workers.iter_mut() {
+        if worker.harness != "prime" {
+            continue;
+        }
+        if worker.prime_session_id.is_some() {
+            continue;
+        }
+        // Keep the current record out of the claimed set: it has no identity
+        // yet, but a stale file from an older failed attempt may still exist.
+        if let Some(existing) = &worker.prime_session_file {
+            claimed.remove(&existing.to_string_lossy().to_string());
+        }
+        if let crate::prime::Discovery::Found {
+            session_id,
+            session_file,
+        } = snapshot.discover(worker, worker.updated, &claimed)
+        {
+            worker.prime_session_file = Some(session_file.clone());
+            worker.prime_session_id = Some(session_id.clone());
+            claimed.insert(session_id);
+            claimed.insert(session_file.to_string_lossy().to_string());
+            let _ = crate::registry::save(root, worker);
+        }
+    }
+    let _ = cfg;
+}
 pub fn restart(
     root: &Path,
     cfg: &Config,
@@ -361,6 +524,12 @@ fn respawn_record(
             old.harness
         )
     })?;
+    let prime_resume = !fresh
+        && harness.name == "prime"
+        && old
+            .prime_session_file
+            .as_ref()
+            .is_some_and(|file| file.is_file());
     // spawn refuses duplicate records, so free the slot first.
     crate::registry::remove(root, &old.name)?;
     let result = spawn(
@@ -372,7 +541,7 @@ fn respawn_record(
             harness: harness.name.clone(),
             // A resumed OMP conversation already contains the original task;
             // sending it again would duplicate the prompt.
-            task: if resume && is_omp(&harness.name) && !fresh {
+            task: if resume && !fresh && (is_omp(&harness.name) || prime_resume) {
                 String::new()
             } else {
                 old.task.clone()
@@ -383,6 +552,16 @@ fn respawn_record(
             created: Some(old.created),
             orchestrator: Some(old.orchestrator.clone()),
             parent: Some(old.parent.clone()),
+            prime_session_file: if prime_resume {
+                old.prime_session_file.clone()
+            } else {
+                None
+            },
+            prime_session_id: if prime_resume {
+                old.prime_session_id.clone()
+            } else {
+                None
+            },
         },
     );
     match result {
@@ -451,7 +630,53 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
     let mut subtree = descendants(root, name)?;
     subtree.push(target);
     subtree.sort_by_key(|w| std::cmp::Reverse(w.depth));
+    // Resolve the Prime roster once for the whole subtree. A shared daemon is
+    // queried freshly: kill must not act on an active id cached two seconds
+    // ago, especially after a resume changed that id.
+    let needs_prime = subtree
+        .iter()
+        .any(|w| w.harness == "prime" && crate::prime::has_identity(w));
+    let (prime_harness, prime_snapshot) = if needs_prime {
+        let cfg = Config::load(root)?;
+        let harness = cfg
+            .harness("prime")
+            .ok_or("Prime harness is no longer configured")?
+            .clone();
+        let snapshot = crate::prime::load(&harness);
+        (Some(harness), Some(snapshot))
+    } else {
+        (None, None)
+    };
     for worker in subtree {
+        if worker.harness == "prime" && crate::prime::has_identity(&worker) {
+            let harness = prime_harness
+                .as_ref()
+                .expect("prime harness loaded for a Prime worker");
+            let snapshot = prime_snapshot
+                .as_ref()
+                .expect("prime snapshot loaded for a Prime worker");
+            if !snapshot.resident_ready {
+                let error = snapshot
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "sessions --json failed".to_string());
+                return Err(format!(
+                    "cannot resolve {}'s Prime session before stop: {} (pane and record kept)",
+                    worker.name, error
+                ));
+            }
+            if let Some(active_id) = snapshot.active_session_id(&worker) {
+                // If stop fails, leave both the pane and the record intact so
+                // the user can retry instead of losing the only handle on a
+                // still-running Prime agent.
+                crate::prime::stop(harness, active_id).map_err(|e| {
+                    format!(
+                        "cannot stop {}'s Prime session: {} (pane and record kept)",
+                        worker.name, e
+                    )
+                })?;
+            }
+        }
         if tmux.has_session(&worker.session) {
             tmux.kill_session(&worker.session)?;
         }
@@ -505,8 +730,27 @@ pub fn wait(
     let selected = |w: &Worker| names.as_ref().map(|n| n.contains(&w.name)).unwrap_or(true);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
+    let prime_cfg = Config::load(root)?;
+    let prime_harness = prime_cfg.harness("prime").cloned();
+    let needs_prime = crate::registry::list(root)?
+        .iter()
+        .any(|w| w.harness == "prime" && selected(w) && crate::prime::has_identity(w));
+    let mut prime_snapshot = if needs_prime {
+        prime_harness.as_ref().map(crate::prime::snapshot)
+    } else {
+        None
+    };
+    let mut last_prime_state: HashMap<String, (String, std::time::Instant)> = HashMap::new();
     loop {
         let workers = crate::registry::list(root)?;
+        let has_prime = workers
+            .iter()
+            .any(|w| w.harness == "prime" && selected(w) && crate::prime::has_identity(w));
+        if has_prime {
+            if let Some(harness) = prime_harness.as_ref() {
+                prime_snapshot = Some(crate::prime::snapshot(harness));
+            }
+        }
         let mut alive = HashSet::new();
         for (session, pane) in tmux.panes() {
             if !pane.dead {
@@ -517,14 +761,53 @@ pub fn wait(
             .iter()
             .filter(|w| selected(w))
             .filter(|w| {
-                !matches!(w.status.as_str(), "done" | "killed" | "error")
-                    && alive.contains(&w.session)
+                if matches!(w.status.as_str(), "done" | "killed" | "error") {
+                    return false;
+                }
+                if w.harness == "prime" && crate::prime::has_identity(w) {
+                    // A Prime session outlives its client pane. Follow the
+                    // daemon row; a saved/archived session is not pending. If
+                    // the roster failed, fall back to the pane instead of
+                    // declaring the worker finished.
+                    return match prime_snapshot.as_ref() {
+                        Some(snapshot) if snapshot.error.is_none() => snapshot.row_for(w).is_some(),
+                        _ => alive.contains(&w.session),
+                    };
+                }
+                alive.contains(&w.session)
             })
             .map(|w| w.name.clone())
             .collect();
         let mut settled = Vec::new();
         let now = std::time::Instant::now();
         for w in workers.iter().filter(|w| pending.contains(&w.name)) {
+            if w.harness == "prime" && crate::prime::has_identity(w) {
+                let Some(row) = prime_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.row_for(w))
+                else {
+                    continue;
+                };
+                let state = format!(
+                    "{}:{}:{}",
+                    row.activity, row.is_streaming, row.attached_clients
+                );
+                let idle = matches!(
+                    crate::prime::status_for_row(row, alive.contains(&w.session)),
+                    crate::prime::PrimeStatus::Waiting | crate::prime::PrimeStatus::Paused
+                );
+                match last_prime_state.get(&w.name) {
+                    Some((previous, since)) if *previous == state && idle => {
+                        if now.duration_since(*since) >= std::time::Duration::from_secs(6) {
+                            settled.push(w.name.clone());
+                        }
+                    }
+                    _ => {
+                        last_prime_state.insert(w.name.clone(), (state, now));
+                    }
+                }
+                continue;
+            }
             let hash = tmux
                 .capture(&w.session, 40)
                 .map(|t| crate::util::fnv1a(&crate::util::sanitize_terminal_text(&t)))

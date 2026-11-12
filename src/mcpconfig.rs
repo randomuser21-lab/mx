@@ -415,7 +415,7 @@ fn json_pretty(value: &Json, depth: usize) -> String {
     }
 }
 
-fn harness_kind(name: &str) -> String {
+pub(crate) fn harness_kind(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     // Order matters: `prime-agent` must match `prime` before the generic
     // fallthrough, and `pi` is a different harness altogether.
