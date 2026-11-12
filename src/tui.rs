@@ -125,6 +125,9 @@ pub struct NewAgentForm {
     pub name: Field,
     pub task: Field,
     pub harness_idx: usize,
+    /// Index into `app.cfg.sandboxes`; 0 is "none" and the profiles follow.
+    pub sandbox_idx: usize,
+    pub mx_tools: Field,
     pub focus: usize,
     pub error: Option<String>,
 }
@@ -135,6 +138,13 @@ impl NewAgentForm {
             name: Field::new(""),
             task: Field::new(""),
             harness_idx: cfg.harness_index(&cfg.general.default_harness),
+            sandbox_idx: cfg
+                .sandboxes
+                .iter()
+                .position(|s| s.name == cfg.general.default_sandbox)
+                .map(|i| i + 1)
+                .unwrap_or(0),
+            mx_tools: Field::new(""),
             focus: 0,
             error: None,
         }
@@ -564,7 +574,32 @@ fn draw_preview(buf: &mut String, app: &App, x: usize, y: usize, width: usize, h
         session.push(MUTED, "tmux ");
         session.push(FAINT, &agent.session);
         place(buf, row, x, session.finish(""));
-        row += 2;
+        row += 1;
+        // Only worth a row when the worker actually restricts one of them.
+        if !agent.sandbox.is_empty() || agent.mx_tools.is_some() {
+            let mut limits = Line::new(width);
+            limits.push(MUTED, "sandbox ");
+            limits.push(
+                FG,
+                if agent.sandbox.is_empty() {
+                    "none"
+                } else {
+                    &agent.sandbox
+                },
+            );
+            limits.push(FAINT, "  ·  ");
+            limits.push(MUTED, "tools ");
+            limits.push(
+                FG,
+                &agent
+                    .mx_tools
+                    .as_ref()
+                    .map(|names| names.join(","))
+                    .unwrap_or_else(|| "all".to_string()),
+            );
+            place(buf, row, x, limits.finish(""));
+        }
+        row += 1;
     }
 
     let task = if agent.task.trim().is_empty() {
@@ -624,12 +659,14 @@ fn draw_preview(buf: &mut String, app: &App, x: usize, y: usize, width: usize, h
 }
 
 fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize, height: usize) {
-    if height < 18 || width < 50 {
+    // The form grew two rows for sandbox and mx tools; below this the info
+    // line and the error line would overlap the border.
+    if height < 21 || width < 50 {
         dim_background(buf, width, height);
         let mut line = Line::new(width.saturating_sub(4));
         line.push(
             YELLOW,
-            "terminal too small for the new-worker form (need 50x18)",
+            "terminal too small for the new-worker form (need 50x21)",
         );
         place(buf, height / 2, 3, line.finish(""));
         let mut hint = Line::new(width.saturating_sub(4));
@@ -638,7 +675,7 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
         return;
     }
     let w = 78.min(width.saturating_sub(4)).max(50);
-    let h = 16;
+    let h = 19;
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
     let bg = "\x1b[48;5;236m";
@@ -666,7 +703,7 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
     header.push(&format!("{}{}", bg, MUTED), "   isolated harness session");
     place(buf, y + 1, ix, header.finish(bg));
 
-    let labels = ["name", "harness", "task"];
+    let labels = ["name", "harness", "sandbox", "task", "mx tools"];
     for (idx, label) in labels.iter().enumerate() {
         let fy = y + 3 + idx * 2;
         let focused = form.focus == idx;
@@ -695,7 +732,29 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
                     place(buf, fy + 1, vx, arrows.finish(bg));
                 }
             }
-            _ => draw_field(
+            2 => {
+                // Index 0 is "no sandbox"; the configured profiles follow.
+                let name = form
+                    .sandbox_idx
+                    .checked_sub(1)
+                    .and_then(|i| app.cfg.sandboxes.get(i))
+                    .map(|s| s.name.clone());
+                let mut value = Line::new(field_w);
+                match &name {
+                    Some(name) => value.push(&format!("{}{}", bg, FG), name),
+                    None => value.push(&format!("{}{}", bg, FAINT), "none"),
+                }
+                if app.cfg.sandboxes.is_empty() {
+                    value.push(
+                        &format!("{}{}", bg, FAINT),
+                        "  (add [sandboxes.NAME])",
+                    );
+                } else if focused {
+                    value.push(&format!("{}{}", bg, ACCENT), "  ◀▶");
+                }
+                place(buf, fy, vx, value.finish(bg));
+            }
+            3 => draw_field(
                 buf,
                 &form.task,
                 fy,
@@ -704,11 +763,20 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
                 focused,
                 "what should it work on?",
             ),
+            _ => draw_field(
+                buf,
+                &form.mx_tools,
+                fy,
+                vx,
+                field_w,
+                focused,
+                "all, parent-only, or a list",
+            ),
         }
     }
 
-    let info = if form.focus == 1 {
-        format!(
+    let info = match form.focus {
+        1 => format!(
             "harnesses: {}",
             app.cfg
                 .harnesses
@@ -716,23 +784,36 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
                 .map(|h| h.name.as_str())
                 .collect::<Vec<_>>()
                 .join(" / ")
-        )
-    } else {
-        format!(
+        ),
+        2 => format!(
+            "sandboxes: {}",
+            if app.cfg.sandboxes.is_empty() {
+                "none configured".to_string()
+            } else {
+                app.cfg
+                    .sandboxes
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            }
+        ),
+        4 => "mx tools: blank inherits from the parent; parent-only = message_parent".to_string(),
+        _ => format!(
             "starts {} in a new tmux session · leave task empty to open it interactively",
             harness.label
-        )
+        ),
     };
     for (offset, part) in wrap(&info, iw).into_iter().take(2).enumerate() {
         let mut line = Line::new(iw);
         line.push(&format!("{}{}", bg, FAINT), &part);
-        place(buf, y + 10 + offset, ix, line.finish(bg));
+        place(buf, y + 13 + offset, ix, line.finish(bg));
     }
 
     if let Some(err) = &form.error {
         let mut line = Line::new(iw);
         line.push(&format!("{}{}", bg, RED), err);
-        place(buf, y + 13, ix, line.finish(bg));
+        place(buf, y + 16, ix, line.finish(bg));
     }
 
     let mut actions = Line::new(iw);
@@ -877,6 +958,8 @@ mod tests {
             socket: String::new(),
             prime_session_file: None,
             prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
         });
         let frame = render(&app, 100, 30, false);
         // Our own styling uses ESC, so look for the injected payloads only.
@@ -904,6 +987,8 @@ mod tests {
             socket: String::new(),
             prime_session_file: None,
             prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
         });
         for height in [18, 19, 20, 24] {
             let frame = render(&app, 100, height, false);
@@ -950,6 +1035,8 @@ mod tests {
             socket: String::new(),
             prime_session_file: None,
             prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);
@@ -987,6 +1074,8 @@ mod tests {
             socket: String::new(),
             prime_session_file: None,
             prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);
@@ -1033,6 +1122,59 @@ mod tests {
         }
         assert!(handle_key(&mut app, Key::Enter).is_none());
         assert!(matches!(app.screen, Screen::New(_)));
+    }
+
+    #[test]
+    fn form_shows_sandbox_and_tool_rows() {
+        let mut cfg = Config::default();
+        cfg.sandboxes.push(crate::config::Sandbox {
+            name: "strict".into(),
+            command: "bwrap".into(),
+            read_only: vec!["/".into()],
+            writable: vec!["{dir}".into()],
+            network: true,
+            extra_args: vec![],
+        });
+        let mut app = app_with(Screen::New(NewAgentForm::new(&cfg)));
+        // `app_with` starts from the default config; the form reads profiles
+        // from the app, not from the screen.
+        app.cfg = cfg;
+        if let Screen::New(form) = &mut app.screen {
+            form.sandbox_idx = 1;
+        }
+        let frame = render(&app, 100, 30, true);
+        for label in ["sandbox", "mx tools", "strict", "parent-only"] {
+            assert!(frame.contains(label), "{label} missing from the form");
+        }
+    }
+
+    #[test]
+    fn choosing_no_sandbox_is_an_explicit_none() {
+        let mut cfg = Config::default();
+        cfg.sandboxes.push(crate::config::Sandbox {
+            name: "strict".into(),
+            command: "bwrap".into(),
+            read_only: vec!["/".into()],
+            writable: vec!["{dir}".into()],
+            network: true,
+            extra_args: vec![],
+        });
+        let mut app = app_with(Screen::New(NewAgentForm::new(&cfg)));
+        app.cfg = cfg;
+        app.size = (100, 30);
+        if let Screen::New(form) = &mut app.screen {
+            form.name.text = "agent".into();
+            form.name.cursor = 5;
+            form.sandbox_idx = 0;
+        }
+        let action = handle_key(&mut app, Key::CtrlS);
+        match action {
+            Some(Action::Spawn { sandbox, mx_tools, .. }) => {
+                assert_eq!(sandbox.as_deref(), Some("none"));
+                assert!(mx_tools.is_none());
+            }
+            _ => panic!("expected a spawn action"),
+        }
     }
 }
 
@@ -1227,7 +1369,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     let visible = app.size.0 >= 48 && app.size.1 >= 12;
-    let form_visible = app.size.0 >= 50 && app.size.1 >= 18;
+    // Must match `draw_new_form`: below this the form cannot show every row.
+    let form_visible = app.size.0 >= 50 && app.size.1 >= 21;
     if !visible {
         if matches!(key, Key::Esc | Key::CtrlC | Key::Char('q')) {
             if matches!(app.screen, Screen::Browse) {
@@ -1340,16 +1483,16 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 None
             }
             Key::Tab => {
-                form.focus = (form.focus + 1) % 3;
+                form.focus = (form.focus + 1) % 5;
                 None
             }
             Key::BackTab => {
-                form.focus = (form.focus + 2) % 3;
+                form.focus = (form.focus + 4) % 5;
                 None
             }
             // Enter in the task field inserts a newline: tasks are often
             // multi-line. Ctrl-S creates the worker from any field.
-            Key::Enter if form.focus == 2 => {
+            Key::Enter if form.focus == 3 => {
                 form.task.insert('\n');
                 None
             }
@@ -1366,6 +1509,23 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 };
                 let harness = harness.name.clone();
                 let task = form.task.text.trim().to_string();
+                // Index 0 is an explicit "none": it must override
+                // `general.default_sandbox`, not fall back to it.
+                let sandbox = match form.sandbox_idx.checked_sub(1) {
+                    Some(i) => app.cfg.sandboxes.get(i).map(|s| s.name.clone()),
+                    None => Some("none".to_string()),
+                };
+                let tools_text = form.mx_tools.text.trim().to_string();
+                let mx_tools = if tools_text.is_empty() {
+                    None
+                } else {
+                    if let Err(e) = crate::policy::ToolPolicy::parse(&tools_text) {
+                        form.error = Some(e);
+                        form.focus = 4;
+                        return None;
+                    }
+                    Some(tools_text)
+                };
                 if !name
                     .chars()
                     .next()
@@ -1384,7 +1544,29 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                     name,
                     harness,
                     task,
+                    sandbox,
+                    mx_tools,
                 })
+            }
+            Key::Left if form.focus == 2 => {
+                let n = app.cfg.sandboxes.len() + 1;
+                form.sandbox_idx = (form.sandbox_idx + n - 1) % n;
+                None
+            }
+            Key::Right if form.focus == 2 => {
+                let n = app.cfg.sandboxes.len() + 1;
+                form.sandbox_idx = (form.sandbox_idx + 1) % n;
+                None
+            }
+            Key::Char('h') if form.focus == 2 => {
+                let n = app.cfg.sandboxes.len() + 1;
+                form.sandbox_idx = (form.sandbox_idx + n - 1) % n;
+                None
+            }
+            Key::Char('l') if form.focus == 2 => {
+                let n = app.cfg.sandboxes.len() + 1;
+                form.sandbox_idx = (form.sandbox_idx + 1) % n;
+                None
             }
             Key::Left if form.focus == 1 => {
                 let n = app.cfg.harnesses.len();
@@ -1421,7 +1603,8 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
             _ => {
                 let field = match form.focus {
                     0 => &mut form.name,
-                    2 => &mut form.task,
+                    3 => &mut form.task,
+                    4 => &mut form.mx_tools,
                     _ => return None,
                 };
                 form.error = None;
@@ -1454,6 +1637,8 @@ pub enum Action {
         name: String,
         harness: String,
         task: String,
+        sandbox: Option<String>,
+        mx_tools: Option<String>,
     },
     Restart(String),
     Kill(String),

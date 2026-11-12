@@ -1,0 +1,279 @@
+//! Bubblewrap profiles for workers.
+//!
+//! A profile names the paths a worker may read and write, plus whether it
+//! keeps the host network. `mx` adds the mounts a worker genuinely needs
+//! (its cwd, the project state directory and the tmux socket) so a sandboxed
+//! worker can still use the dashboard, its MCP wiring and nested mx calls.
+use crate::config::{expand, Config, Vars};
+use crate::util::{home_dir, shell_quote, which};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+pub struct Resolved {
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+/// Build the wrapper prefix for a worker, or `None` when no sandbox applies.
+///
+/// The returned arguments must be followed by `--` and the harness command.
+pub fn wrap(
+    root: &Path,
+    cfg: &Config,
+    profile_name: &str,
+    vars: &Vars,
+    socket_dir: Option<&Path>,
+) -> Result<Option<Resolved>, String> {
+    let profile_name = profile_name.trim();
+    if profile_name.is_empty() || profile_name == "none" {
+        return Ok(None);
+    }
+    let profile = cfg.sandbox(profile_name).ok_or_else(|| {
+        format!(
+            "unknown sandbox `{}` (available: {})",
+            profile_name,
+            if cfg.sandboxes.is_empty() {
+                "none configured; add [sandboxes.NAME] to .multiplexeur/config.toml".to_string()
+            } else {
+                cfg.sandboxes
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        )
+    })?;
+    if which(&profile.command).is_none() {
+        return Err(format!(
+            "sandbox `{}` needs `{}`, which is not on PATH",
+            profile.name, profile.command
+        ));
+    }
+    if profile.read_only.is_empty() {
+        return Err(format!(
+            "sandbox `{}` has an empty read_only list; at least one path (usually \"/\") is required",
+            profile.name
+        ));
+    }
+    let mut args = Vec::new();
+    args.push("--die-with-parent".to_string());
+    args.push("--unshare-pid".to_string());
+    args.push("--unshare-ipc".to_string());
+    args.push("--unshare-uts".to_string());
+    if !profile.network {
+        // `--unshare-net` is rejected outright on hosts that forbid it (for
+        // example a container without CAP_SYS_ADMIN). Starting the harness
+        // anyway would quietly run it unsandboxed, so fail here instead.
+        if !network_isolation_available(&profile.command) {
+            return Err(format!(
+                "sandbox `{}` asks for network isolation, but `{}` cannot create a network namespace on this host (try network = true)",
+                profile.name, profile.command
+            ));
+        }
+        args.push("--unshare-net".to_string());
+    }
+    args.push("--dev".to_string());
+    args.push("/dev".to_string());
+    args.push("--proc".to_string());
+    args.push("/proc".to_string());
+
+    let mut writable: Vec<PathBuf> = Vec::new();
+    for path in profile.read_only.iter() {
+        let path = expand_path(path, vars)?;
+        args.push("--ro-bind".to_string());
+        args.push(path.display().to_string());
+        args.push(path.display().to_string());
+    }
+    for path in profile.writable.iter() {
+        let path = expand_path(path, vars)?;
+        push_unique(&mut writable, path);
+    }
+    // A worker must always be able to write where it works, where mx keeps
+    // its state, and where the tmux server listens. Without these the harness
+    // starts and then fails on its first write.
+    push_unique(
+        &mut writable,
+        PathBuf::from(vars.dir).canonicalize().unwrap_or_else(|_| PathBuf::from(vars.dir)),
+    );
+    push_unique(&mut writable, crate::util::project_state_dir(root));
+    if let Some(dir) = socket_dir {
+        push_unique(&mut writable, dir.to_path_buf());
+    }
+    for path in writable {
+        if !path.exists() {
+            crate::util::ensure_dir(&path).map_err(|e| {
+                format!(
+                    "sandbox `{}` needs a writable directory but {} cannot be created: {}",
+                    profile.name,
+                    path.display(),
+                    e
+                )
+            })?;
+        }
+        args.push("--bind".to_string());
+        args.push(path.display().to_string());
+        args.push(path.display().to_string());
+    }
+    args.push("--chdir".to_string());
+    args.push(vars.dir.to_string());
+    for extra in &profile.extra_args {
+        args.push(expand(extra, vars));
+    }
+    Ok(Some(Resolved {
+        name: profile.name.clone(),
+        args,
+    }))
+}
+
+/// Wrap an already quoted harness command. The command goes through a shell so
+/// `bwrap` sees one process to exec, exactly as tmux did before.
+pub fn wrap_command(binary: &str, args: &[String], command: &str) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 4);
+    parts.push(shell_quote(binary));
+    for arg in args {
+        parts.push(shell_quote(arg));
+    }
+    parts.push("--".to_string());
+    parts.push("/bin/sh".to_string());
+    parts.push("-c".to_string());
+    parts.push(shell_quote(command));
+    parts.join(" ")
+}
+
+/// Probe whether the wrapper can create a network namespace. Runs the same
+/// binary a profile would use, so `doctor` and `spawn` agree.
+pub fn network_isolation_available(binary: &str) -> bool {
+    std::process::Command::new(binary)
+        .args(["--unshare-net", "--ro-bind", "/", "/", "/bin/true"])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// Directory holding the tmux socket. `bwrap` cannot create the socket file on
+/// a read-only `/tmp`, so the directory has to stay writable for the harness
+/// and its MCP children.
+pub fn socket_dir(_cfg: &Config, _tmux: &crate::tmux::Tmux) -> Option<PathBuf> {
+    // tmux places its per-user sockets under TMPDIR (usually /tmp) in a
+    // directory named after the uid. Keeping that directory writable is enough
+    // for both the shared server and a `-L` socket.
+    let base = std::env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    Some(base.join(format!("tmux-{}", uid())))
+}
+
+/// Effective uid, read from /proc so mx needs no libc dependency.
+fn uid() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
+fn expand_path(template: &str, vars: &Vars) -> Result<PathBuf, String> {
+    let template = if template.contains("{home}") {
+        let home = home_dir().ok_or_else(|| {
+            "HOME is not set; replace `{home}` with an absolute path in the sandbox profile".to_string()
+        })?;
+        template.replace("{home}", &home.display().to_string())
+    } else {
+        template.to_string()
+    };
+    let expanded = expand(&template, vars);
+    if expanded.trim().is_empty() {
+        return Err(format!("sandbox path `{}` expanded to nothing", template));
+    }
+    let path = PathBuf::from(expanded);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        PathBuf::from(vars.root).join(path)
+    };
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn vars<'a>(dir: &'a str, root: &'a str) -> Vars<'a> {
+        Vars {
+            name: "audit",
+            task: "x",
+            dir,
+            session: "mx-audit",
+            orchestrator: "main",
+            parent: "lead",
+            root,
+            brief: "",
+            mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
+            home: "/home/tester",
+        }
+    }
+
+    fn config_with(read_only: Vec<&str>, writable: Vec<&str>, network: bool) -> Config {
+        let mut cfg = Config::default();
+        cfg.sandboxes.push(crate::config::Sandbox {
+            name: "strict".into(),
+            command: "bwrap".into(),
+            read_only: read_only.into_iter().map(str::to_string).collect(),
+            writable: writable.into_iter().map(str::to_string).collect(),
+            network,
+            extra_args: vec!["--clearenv".into()],
+        });
+        cfg
+    }
+
+    #[test]
+    fn empty_and_none_disable_the_sandbox() {
+        let cfg = Config::default();
+        let v = vars("/tmp", "/tmp");
+        assert!(wrap(Path::new("/tmp"), &cfg, "", &v, None).unwrap().is_none());
+        assert!(wrap(Path::new("/tmp"), &cfg, "none", &v, None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn unknown_profile_lists_the_configured_ones() {
+        let cfg = config_with(vec!["/"], vec!["{dir}"], true);
+        let v = vars("/tmp", "/tmp");
+        let err = wrap(Path::new("/tmp"), &cfg, "missing", &v, None).unwrap_err();
+        assert!(err.contains("strict"), "{err}");
+    }
+
+    #[test]
+    fn empty_read_only_paths_fail_before_tmux() {
+        let cfg = config_with(vec![], vec!["{dir}"], true);
+        let v = vars("/tmp", "/tmp");
+        let err = wrap(Path::new("/tmp"), &cfg, "strict", &v, None).unwrap_err();
+        assert!(err.contains("read_only"), "{err}");
+    }
+
+    #[test]
+    fn wrapper_keeps_the_harness_in_one_shell() {
+        let args = vec!["--die-with-parent".to_string(), "--dev".to_string()];
+        let command = wrap_command("bwrap", &args, "claude 'fix it'");
+        assert_eq!(
+            command,
+            "bwrap --die-with-parent --dev -- /bin/sh -c 'claude '\\''fix it'\\'''"
+        );
+    }
+}
+

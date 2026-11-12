@@ -72,7 +72,20 @@ export default function mxExtension(pi: ExtensionAPI) {
   const base = project || process.cwd();
   const rootArgs = (root?: string) => ["--root", root || base];
 
-  pi.registerTool({
+  // `MX_TOOLS` carries the worker's policy. Registering a tool the policy
+  // forbids would leak it into the model's tool list even though mx would
+  // refuse the call, so the extension filters at registration time.
+  const allowed = (process.env.MX_TOOLS || "")
+    .split(",")
+    .map(name => name.trim())
+    .filter(Boolean);
+  const unrestricted = allowed.length === 0 || allowed.includes("all");
+  const permits = (name: string) => unrestricted || allowed.includes(name);
+  const registerTool = (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => {
+    if (permits(tool.name)) pi.registerTool(tool);
+  };
+
+  registerTool({
     name: "spawn_worker",
     label: "Spawn mx worker",
     description:
@@ -124,7 +137,7 @@ export default function mxExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerTool({
+  registerTool({
     name: "list_workers",
     label: "List mx workers",
     description: "List mx workers with status, harness and parent, as JSON.",
@@ -144,7 +157,7 @@ export default function mxExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerTool({
+  registerTool({
     name: "read_worker",
     label: "Read mx worker",
     description: "Read the current terminal output of an mx worker.",
@@ -164,7 +177,7 @@ export default function mxExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerTool({
+  registerTool({
     name: "message_worker",
     label: "Message mx worker",
     description: "Send a message to a running mx worker session.",
@@ -187,7 +200,7 @@ export default function mxExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerTool({
+  registerTool({
     name: "message_parent",
     label: "Message parent worker",
     description:
@@ -216,7 +229,7 @@ export default function mxExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerTool({
+  registerTool({
     name: "message_children",
     label: "Message child workers",
     description: "Send one message to all direct child workers of this session.",
@@ -277,7 +290,7 @@ export default function mxExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerTool({
+  registerTool({
     name: "wait_workers",
     label: "Wait for mx workers",
     description:
@@ -301,7 +314,7 @@ export default function mxExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerTool({
+  registerTool({
     name: "set_worker_status",
     label: "Set mx worker status",
     description:
@@ -329,9 +342,12 @@ export default function mxExtension(pi: ExtensionAPI) {
   // about these tools even when the project has no AGENTS.md or CLAUDE.md.
   pi.on("before_agent_start", async event => {
     const identity = worker ? ` This session is mx worker ${worker}.` : "";
+    const names = unrestricted
+      ? "spawn_worker, wait_workers, list_workers, read_worker, message_worker, " +
+        "message_parent, message_children, set_worker_status"
+      : allowed.join(", ");
     const note =
-      "You have the mx worker tools: spawn_worker, wait_workers, list_workers, read_worker, " +
-      "message_worker, message_parent, message_children, set_worker_status. " +
+      `You have the mx worker tools: ${names}. ` +
       "Use spawn_worker when work should run in its own persistent tmux " +
       "session with a separate harness; built-in subagents remain available " +
       "for quick in-process tasks." + identity;

@@ -584,6 +584,8 @@ mod tests {
             socket: String::new(),
             prime_session_file: None,
             prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
         }
     }
 

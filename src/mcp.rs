@@ -25,6 +25,9 @@ pub struct Server {
     agent: String,
     /// Name of that worker's parent. `--parent`, or MX_PARENT.
     parent: String,
+    /// mx tools this worker may call. Loaded from its record, from `MX_TOOLS`
+    /// as a fallback, or unrestricted when neither is present.
+    policy: crate::policy::ToolPolicy,
 }
 
 impl Server {
@@ -38,12 +41,14 @@ impl Server {
             .or_else(|| std::env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()))
             .unwrap_or_default();
         let parent = std::env::var("MX_PARENT").unwrap_or_default();
+        let policy = policy_for(&root, &agent);
         Server {
             root,
             cfg,
             tmux,
             agent,
             parent,
+            policy,
         }
     }
 
@@ -60,6 +65,7 @@ impl Server {
         parent_name: String,
     ) -> Server {
         Server {
+            policy: policy_for(&root, &self_name),
             root,
             cfg,
             tmux,
@@ -128,7 +134,7 @@ impl Server {
                     ),
                 ))
             }
-            "tools/list" => Some(success(id, &tools_json())),
+            "tools/list" => Some(success(id, &tools_json(&self.policy))),
             "tools/call" => {
                 let Some(params) = obj_get(obj, "params").and_then(Value::as_object) else {
                     return Some(error_response(
@@ -178,6 +184,15 @@ impl Server {
         name: &str,
         args: Option<&Vec<(String, Value)>>,
     ) -> Result<String, String> {
+        // The allowlist is enforced here, not only in `tools/list`: a harness
+        // or script that calls a hidden tool by name must be refused.
+        if !self.policy.allows(name) {
+            return Err(format!(
+                "tool `{}` is not available to this worker (allowed: {})",
+                name,
+                self.policy.names().join(", ")
+            ));
+        }
         match name {
             "spawn_worker" => {
                 let agent_name = string_arg(args, "name")?;
@@ -190,6 +205,8 @@ impl Server {
                 let harness = optional_string_arg(args, "harness")?
                     .unwrap_or_else(|| self.cfg.general.default_harness.clone());
                 let dir = optional_string_arg(args, "directory")?.map(PathBuf::from);
+                let sandbox = optional_string_arg(args, "sandbox")?;
+                let mx_tools = optional_string_arg(args, "mx_tools")?;
                 let spawned = worker::spawn(
                     &self.root,
                     &self.cfg,
@@ -216,6 +233,8 @@ impl Server {
                         },
                         prime_session_file: None,
                         prime_session_id: None,
+                        sandbox,
+                        mx_tools,
                     },
                 )?;
                 Ok(format!(
@@ -450,7 +469,23 @@ fn tool_result(text: &str, is_error: bool) -> String {
     )
 }
 
-fn tools_json() -> String {
+/// Resolve this server's policy: the worker record is authoritative, and
+/// `MX_TOOLS` covers harnesses that cannot pass their record name through.
+fn policy_for(root: &Path, agent: &str) -> crate::policy::ToolPolicy {
+    if !agent.trim().is_empty() {
+        if let Ok(Some(worker)) = registry::find(root, agent) {
+            if let Some(names) = worker.mx_tools {
+                return crate::policy::ToolPolicy::from_names(names);
+            }
+            return crate::policy::ToolPolicy::all();
+        }
+    }
+    let from_env = std::env::var("MX_TOOLS").unwrap_or_default();
+    crate::policy::ToolPolicy::parse_optional(&from_env)
+        .unwrap_or_else(|_| crate::policy::ToolPolicy::all())
+}
+
+fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
     // One line, no newlines: the stdio transport is line-delimited, so any
     // embedded newline makes the response unparseable for real clients.
     let tools = [
@@ -464,7 +499,15 @@ fn tools_json() -> String {
         r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error, paused or killed.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused","killed"]}},"required":["name","status"]}}"#,
     ];
     debug_assert_eq!(tools.len(), crate::mcpconfig::TOOL_NAMES.len());
-    format!("{{\"tools\":[{}]}}", tools.join(","))
+    // Keep the declaration and the policy in the same order so a filtered
+    // list is stable across calls and easy to compare in tests.
+    let selected = crate::mcpconfig::TOOL_NAMES
+        .iter()
+        .zip(tools.iter())
+        .filter(|(name, _)| policy.allows(name))
+        .map(|(_, spec)| *spec)
+        .collect::<Vec<_>>();
+    format!("{{\"tools\":[{}]}}", selected.join(","))
 }
 
 #[cfg(test)]
@@ -473,11 +516,11 @@ mod tests {
 
     #[test]
     fn tools_list_is_valid_json() {
-        let v = Value::parse(&tools_json()).unwrap();
+        let v = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
         assert!(v.as_object().is_some());
         // The stdio framing is line-delimited: an embedded newline breaks
         // every real MCP client, even though the payload itself is valid.
-        assert!(!tools_json().contains('\n'));
+        assert!(!tools_json(&crate::policy::ToolPolicy::all()).contains('\n'));
     }
 
     fn tool<'a>(list: &'a Value, name: &str) -> &'a Value {
@@ -499,7 +542,7 @@ mod tests {
 
     #[test]
     fn tools_list_matches_the_shared_tool_names() {
-        let list = Value::parse(&tools_json()).unwrap();
+        let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
         let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
             Value::Array(items) => items,
             other => panic!("tools is not an array: {:?}", other),
@@ -518,7 +561,7 @@ mod tests {
 
     #[test]
     fn tool_schemas_match_the_arguments_they_accept() {
-        let list = Value::parse(&tools_json()).unwrap();
+        let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
         let status = obj_get(
             schema(&list, "set_worker_status").as_object().unwrap(),
             "properties",
