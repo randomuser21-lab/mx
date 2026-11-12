@@ -875,6 +875,29 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
                 }
             }
         }
+        // Codex stalls on its first shell command when it is launched with an
+        // interactive approval policy, and the stall looks like a busy worker.
+        // `--no-alt-screen` keeps the scrollback that `capture` and `read`
+        // inspect. Warn instead of failing: a user may have a deliberate setup.
+        if !is_codex_harness(h) {
+            continue;
+        }
+        // Only `never` runs unattended. `on-request` is exactly the setting
+        // that leaves a worker waiting on a prompt, so it must not pass.
+        let unattended = h.args.iter().any(|a| a == "--approve-for-me")
+            || h.args
+                .windows(2)
+                .any(|w| matches!(w[0].as_str(), "-a" | "--ask-for-approval") && w[1] == "never");
+        if !unattended {
+            println!(
+                "warning     codex    no approval flag: workers will wait on a prompt (add args = [\"-a\", \"never\"])"
+            );
+        }
+        if !h.args.iter().any(|a| a == "--no-alt-screen") {
+            println!(
+                "warning     codex    no --no-alt-screen: capture only sees the visible screen"
+            );
+        }
     }
     let state = project_state_dir(root);
     println!("state       {}", state.display());
@@ -895,6 +918,12 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
     }
     println!("\nEverything is ready.");
     Ok(0)
+}
+
+/// Whether a harness entry is the built-in Codex UI. Name matching mirrors
+/// `mcpconfig::harness_kind`: configured aliases such as `codex-fast` count.
+fn is_codex_harness(h: &crate::config::Harness) -> bool {
+    crate::mcpconfig::harness_kind(&h.name) == "codex"
 }
 
 fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {

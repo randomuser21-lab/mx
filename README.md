@@ -90,7 +90,7 @@ prompt = "{task}"       # empty string opens the harness interactively
 [harnesses.codex]
 label = "Codex"
 command = "codex"
-args = []
+args = ["-a", "never", "-s", "workspace-write", "--no-alt-screen"]
 prompt = "{task}"
 
 [harnesses.omp]
@@ -110,6 +110,24 @@ brief_args = ["--append-system-prompt", "{brief}"]
 
 Claude, Codex, Pi, Prime Agent and OMP are built in. `mx init` writes these
 built-in blocks; select one with `--harness`.
+
+`mx init` writes every harness's real `args`, not a blanket empty list. The
+Codex defaults run unattended (`-a never -s workspace-write`) so a worker never
+stalls on its first command, and add `--no-alt-screen` so Codex keeps its
+scrollback in the tmux pane. Without it, `mx worker capture`, `read_worker` and
+the `wait_workers` output heuristic only see the visible screen. Projects created
+by an older mx inherit those defaults unless their config pins `args`.
+
+`mx doctor` warns when a configured Codex harness has no approval flag or no
+`--no-alt-screen`.
+
+Codex also stops on a `Trust this folder?` prompt for a directory it has not
+seen, before the task runs. No CLI flag disables it, and overriding the trust
+key with `-c` is not enough. Each Codex worker launch therefore writes a small
+profile layer in `$CODEX_HOME/mx-<worker>.config.toml` (`[projects."<dir>"]`
+with `trust_level = "trusted"`) and starts Codex with `--profile`. That trusts
+only the directory the worker was launched in. `mx install codex` and read-only
+inspections do not write it.
 
 Available placeholders: `{task}`, `{name}`, `{dir}`, `{root}`, `{session}`,
 `{orchestrator}`, `{parent}`, `{prime_session_file}` and `{prime_session_id}`.
@@ -164,6 +182,12 @@ calls `prime-agent shutdown` and never deletes a transcript on its own.
 
 The session model, discovery rules and current limits are described in
 [`docs/prime-sessions.md`](docs/prime-sessions.md).
+
+MCP's `default_tools_approval_mode = "approve"` only applies when Codex can ask
+for approval at all. Under a worker launched with `-a never`, it is inert; it
+still guards a globally installed server running with an interactive policy.
+
+## Delegation brief
 
 ## Sessions, closing mx, and reboots
 
