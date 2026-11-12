@@ -1,5 +1,0 @@
-{
-  "name": "omp-demo-plugin",
-  "version": "0.0.1",
-  "omp": { "extensions": ["./src/main.ts"] }
-}
