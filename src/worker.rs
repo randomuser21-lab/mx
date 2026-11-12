@@ -25,6 +25,12 @@ pub struct SpawnRequest {
     /// Durable Prime identity propagated by restart/restore.
     pub prime_session_file: Option<PathBuf>,
     pub prime_session_id: Option<String>,
+    /// Sandbox profile name. `None` falls back to `general.default_sandbox`;
+    /// `Some("none")` explicitly disables it.
+    pub sandbox: Option<String>,
+    /// Requested mx tool policy. `None` means "inherit from the parent"; for
+    /// an orchestrator that resolves to every tool.
+    pub mx_tools: Option<String>,
 }
 
 pub struct Spawned {
@@ -195,6 +201,30 @@ pub fn spawn(
             cfg.general.max_depth
         ));
     }
+    // A worker may only narrow the tool policy it inherits. An orchestrator
+    // has no parent record, so it starts unrestricted.
+    let inherited_tools = if parent.is_empty() {
+        crate::policy::ToolPolicy::all()
+    } else {
+        crate::registry::find(root, &parent)?
+            .and_then(|record| record.mx_tools)
+            .map(|names| crate::policy::ToolPolicy::from_names(names))
+            .unwrap_or_else(crate::policy::ToolPolicy::all)
+    };
+    let mx_tools = match request.mx_tools.as_deref() {
+        Some(spec) => {
+            let requested = crate::policy::ToolPolicy::parse(spec)?;
+            if !requested.is_subset_of(&inherited_tools) {
+                return Err(format!(
+                    "tool policy `{}` widens what this worker's parent allows (allowed: {})",
+                    spec.trim(),
+                    inherited_tools.spec()
+                ));
+            }
+            requested
+        }
+        None => inherited_tools,
+    };
     let brief_text = if cfg.general.brief {
         let base = crate::config::brief(&Vars {
             name,
@@ -208,6 +238,7 @@ pub fn spawn(
             mcp_args: &[],
             prime_session_file: "",
             prime_session_id: "",
+            home: "",
         });
         if cfg.general.brief_extra.trim().is_empty() {
             base
@@ -221,7 +252,7 @@ pub fn spawn(
     } else {
         String::new()
     };
-    let mcp = crate::mcpconfig::setup_in(root, &harness.name, name, &parent, &dir)?;
+    let mcp = crate::mcpconfig::setup_in(root, &harness.name, name, &parent, &dir, &mx_tools)?;
     // OMP otherwise stores every conversation of a project in one directory,
     // and --continue would resume whichever worker last wrote there. A
     // dedicated directory isolates this worker from its siblings. It also
@@ -268,12 +299,44 @@ pub fn spawn(
         mcp_args: &command_args,
         prime_session_file: &prime_file_text,
         prime_session_id: &prime_id_text,
+        home: &crate::util::home_dir()
+            .map(|h| h.display().to_string())
+            .unwrap_or_default(),
     };
     let command = if prime_resume {
         harness.build_resume_command(&vars)
     } else {
         harness.build_command(&vars)
     };
+    // Resolve the sandbox before tmux starts: a bad profile must fail the
+    // spawn instead of leaving a half-started session behind.
+    let sandbox_name = request
+        .sandbox
+        .as_deref()
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.general.default_sandbox.clone());
+    let socket_dir = crate::sandbox::socket_dir(cfg, tmux);
+    let wrapped = crate::sandbox::wrap(
+        root,
+        cfg,
+        &sandbox_name,
+        &vars,
+        socket_dir.as_deref(),
+    )?;
+    let command = match &wrapped {
+        Some(profile) => {
+            let binary = cfg
+                .sandbox(&profile.name)
+                .map(|s| s.command.clone())
+                .unwrap_or_else(|| "bwrap".to_string());
+            crate::sandbox::wrap_command(&binary, &profile.args, &command)
+        }
+        None => command,
+    };
+    let sandbox_name = wrapped
+        .as_ref()
+        .map(|profile| profile.name.clone())
+        .unwrap_or_default();
     let envs = vec![
         ("MX_AGENT".to_string(), name.to_string()),
         // The OMP extension runs in-process and can lose MX_AGENT when the
@@ -293,6 +356,9 @@ pub fn spawn(
         ),
         // Keep nested mx calls on the same tmux server as their parent.
         ("MX_TMUX_SOCKET".to_string(), tmux.socket.clone()),
+        // The MCP server and the native extensions refuse tools outside this
+        // policy, even when a harness passes its own environment through.
+        ("MX_TOOLS".to_string(), mx_tools.spec()),
     ];
     tmux.new_session(&session, dir.to_str().unwrap_or(""), &command, &envs)
         .map_err(|e| format!("cannot create tmux session: {}", e))?;
@@ -340,6 +406,12 @@ pub fn spawn(
         socket: tmux.socket.clone(),
         prime_session_file,
         prime_session_id,
+        sandbox: sandbox_name,
+        mx_tools: if mx_tools.is_unrestricted() {
+            None
+        } else {
+            Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
+        },
     };
     if let Err(e) = crate::registry::save(root, &agent) {
         let _ = tmux.kill_session(&agent.session);
@@ -479,9 +551,38 @@ pub fn restart(
     name: &str,
     fresh: bool,
 ) -> Result<Worker, String> {
+    restart_with(root, cfg, tmux, name, fresh, None, None)
+}
+
+/// Restart a worker, optionally replacing its sandbox or tool policy. An
+/// omitted option keeps the recorded value.
+pub fn restart_with(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    name: &str,
+    fresh: bool,
+    sandbox: Option<String>,
+    mx_tools: Option<String>,
+) -> Result<Worker, String> {
     let _lock = crate::registry::lock(root)?;
-    let old = crate::registry::find(root, name)?
+    let mut old = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", name))?;
+    if let Some(sandbox) = sandbox {
+        old.sandbox = if sandbox.trim() == "none" {
+            String::new()
+        } else {
+            sandbox
+        };
+    }
+    if let Some(spec) = mx_tools {
+        let policy = crate::policy::ToolPolicy::parse(&spec)?;
+        old.mx_tools = if policy.is_unrestricted() {
+            None
+        } else {
+            Some(policy.names().iter().map(|n| n.to_string()).collect())
+        };
+    }
     if tmux.has_session(&old.session) {
         tmux.kill_session(&old.session)?;
     }
@@ -568,6 +669,9 @@ fn respawn_record(
             } else {
                 None
             },
+            // Restart and restore keep the recorded restrictions.
+            sandbox: Some(old.sandbox.clone()),
+            mx_tools: old.mx_tools.as_ref().map(|names| names.join(",")),
         },
     );
     match result {

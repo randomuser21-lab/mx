@@ -27,6 +27,11 @@ pub struct Worker {
     /// Durable Prime Agent session id (the transcript identity), never the
     /// ephemeral routing id used by the daemon.
     pub prime_session_id: Option<String>,
+    /// Sandbox profile this worker runs in. Empty means none.
+    pub sandbox: String,
+    /// mx tools this worker may use. `None` (key absent) means every tool, so
+    /// records written before the policy existed keep working.
+    pub mx_tools: Option<Vec<String>>,
 }
 
 impl Worker {
@@ -302,6 +307,22 @@ fn read_worker(path: &Path) -> Result<Worker, String> {
     let prime_session_id = field("prime_session_id")
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
+    let sandbox = field("sandbox").unwrap_or("").to_string();
+    // Read the raw value: `field` only yields strings, and the policy is a
+    // JSON array. A missing key and `null` both mean unrestricted.
+    let mx_tools = obj
+        .iter()
+        .find(|(k, _)| k == "mx_tools")
+        .and_then(|(_, v)| match v {
+            Json::Array(items) => Some(
+                items
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        });
     Ok(Worker {
         name,
         harness,
@@ -317,6 +338,8 @@ fn read_worker(path: &Path) -> Result<Worker, String> {
         socket,
         prime_session_file,
         prime_session_id,
+        sandbox,
+        mx_tools,
     })
 }
 
@@ -326,7 +349,7 @@ fn read_worker(path: &Path) -> Result<Worker, String> {
 pub fn to_json_line(w: &Worker) -> String {
     let mut out = String::from("{");
     let optional = |value: Option<String>| value.unwrap_or_else(|| "null".to_string());
-    let fields: [(&str, String); 14] = [
+    let fields: [(&str, String); 16] = [
         ("name", json_string(&w.name)),
         ("harness", json_string(&w.harness)),
         ("task", json_string(&w.task)),
@@ -351,6 +374,13 @@ pub fn to_json_line(w: &Worker) -> String {
             "prime_session_id",
             optional(w.prime_session_id.as_ref().map(|s| json_string(s))),
         ),
+        ("sandbox", json_string(&w.sandbox)),
+        ("mx_tools", optional(w.mx_tools.as_ref().map(|names| {
+            format!(
+                "[{}]",
+                names.iter().map(|n| json_string(n)).collect::<Vec<_>>().join(",")
+            )
+        }))),
     ];
     for (i, (k, v)) in fields.iter().enumerate() {
         if i > 0 {
@@ -381,7 +411,9 @@ pub fn to_json(worker: &Worker) -> String {
             "  \"depth\": {},\n",
             "  \"socket\": {},\n",
             "  \"prime_session_file\": {},\n",
-            "  \"prime_session_id\": {}\n",
+            "  \"prime_session_id\": {},\n",
+            "  \"sandbox\": {},\n",
+            "  \"mx_tools\": {}\n",
             "}}\n"
         ),
         json_string(&worker.name),
@@ -404,6 +436,21 @@ pub fn to_json(worker: &Worker) -> String {
                 .as_deref(),
         ),
         optional_string(worker.prime_session_id.as_deref()),
+        json_string(&worker.sandbox),
+        worker
+            .mx_tools
+            .as_ref()
+            .map(|names| {
+                format!(
+                    "[{}]",
+                    names
+                        .iter()
+                        .map(|n| json_string(n))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })
+            .unwrap_or_else(|| "null".to_string()),
     )
 }
 
@@ -862,6 +909,8 @@ mod tests {
             socket: String::new(),
             prime_session_file: None,
             prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
         };
         let text = to_json(&worker);
         let parsed = Json::parse(&text).unwrap();
@@ -929,6 +978,8 @@ mod tests {
             socket: String::new(),
             prime_session_file: Some(PathBuf::from("/tmp/sessions/a b.jsonl")),
             prime_session_id: Some("01a1d1a4-bf7b-76ac-beb0-05463bc29971".into()),
+            sandbox: String::new(),
+            mx_tools: None,
         };
         save(&root, &worker).unwrap();
         let loaded = find(&root, "prime").unwrap().unwrap();
@@ -1011,6 +1062,8 @@ mod tests {
             socket: String::new(),
             prime_session_file: None,
             prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
         };
         save(&root, &worker).unwrap();
         drop(outer);
@@ -1041,6 +1094,8 @@ mod tests {
             socket: String::new(),
             prime_session_file: None,
             prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
         };
         std::thread::scope(|scope| {
             for t in 0..4 {
@@ -1073,6 +1128,8 @@ mod tests {
             socket: String::new(),
             prime_session_file: None,
             prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
         };
         let agents = vec![
             make("lead", ""),

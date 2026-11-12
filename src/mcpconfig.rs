@@ -142,8 +142,9 @@ pub fn instructions_body() -> String {
     out
 }
 
-fn enabled_tools_toml() -> String {
-    let names: Vec<String> = TOOL_NAMES
+fn enabled_tools_toml(policy: &crate::policy::ToolPolicy) -> String {
+    let names: Vec<String> = policy
+        .names()
         .iter()
         .map(|name| format!("\"{}\"", name))
         .collect();
@@ -180,7 +181,14 @@ pub struct McpSetup {
 /// global configuration untouched. Pi and OMP get project-scoped files; Prime
 /// reads only its user-level settings, so its entry goes there.
 pub fn setup(root: &Path, harness: &str) -> Result<McpSetup, String> {
-    setup_in(root, harness, "", "", root)
+    setup_in(
+        root,
+        harness,
+        "",
+        "",
+        root,
+        &crate::policy::ToolPolicy::all(),
+    )
 }
 
 /// `worker` is the session's own name; `parent` is the worker that spawned it.
@@ -195,6 +203,7 @@ pub fn setup_in(
     worker: &str,
     parent: &str,
     _dir: &Path,
+    policy: &crate::policy::ToolPolicy,
 ) -> Result<McpSetup, String> {
     let kind = harness_kind(harness);
     let harness = kind.as_str();
@@ -290,7 +299,7 @@ pub fn setup_in(
                     format!(",\"--parent\",{}", toml_string(parent))
                 },
                 TOOL_TIMEOUT_SEC,
-                enabled_tools_toml(),
+                enabled_tools_toml(policy),
             );
             Ok(McpSetup {
                 args: [
@@ -773,7 +782,7 @@ pub fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, 
                 toml_string(&mx),
                 toml_string(&root_s),
                 TOOL_TIMEOUT_SEC,
-                enabled_tools_toml(),
+                enabled_tools_toml(&crate::policy::ToolPolicy::all()),
             );
             let existing = std::fs::read_to_string(&config).unwrap_or_default();
             // `developer_instructions` is a ROOT key: it must appear before the
@@ -841,7 +850,7 @@ mod tests {
     #[test]
     fn claude_gets_a_per_worker_config_and_strict_tools() {
         let root = temp_root("mcpc");
-        let setup = setup_in(&root, "claude", "reviewer", "parent", &root).unwrap();
+        let setup = setup_in(&root, "claude", "reviewer", "parent", &root, &crate::policy::ToolPolicy::all()).unwrap();
         let joined = setup.args.join(" ");
         // Without --strict-mcp-config a project .mcp.json approval prompt can
         // stall a fresh worker before its first turn.
@@ -996,7 +1005,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mx-mcppworker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let setup = setup_in(&root, "pi", "child", "parent", &root).unwrap();
+        let setup = setup_in(&root, "pi", "child", "parent", &root, &crate::policy::ToolPolicy::all()).unwrap();
         assert_eq!(setup.args.first().map(String::as_str), Some("-e"));
         assert_eq!(setup.files.len(), 2);
         let ext = std::fs::read_to_string(&setup.files[0]).unwrap();
@@ -1081,7 +1090,7 @@ mod tests {
     #[test]
     fn codex_setup_passes_identity_timeout_and_shared_tools() {
         let root = std::env::temp_dir().join(format!("mx-mcpid-{}", std::process::id()));
-        let parented = setup_in(&root, "codex", "child", "parent", &root).unwrap();
+        let parented = setup_in(&root, "codex", "child", "parent", &root, &crate::policy::ToolPolicy::all()).unwrap();
         let joined = parented.args.join(" ");
         assert!(joined.contains("\"--self\",\"child\""), "{joined}");
         assert!(joined.contains("\"--parent\",\"parent\""), "{joined}");
@@ -1106,7 +1115,7 @@ mod tests {
 
     #[test]
     fn enabled_tools_block_matches_the_shared_list() {
-        let block = enabled_tools_toml();
+        let block = enabled_tools_toml(&crate::policy::ToolPolicy::all());
         let expected = TOOL_NAMES
             .iter()
             .map(|name| format!("\"{}\"", name))
@@ -1114,6 +1123,12 @@ mod tests {
             .join(",");
         assert_eq!(block, format!("[{}]", expected));
         assert!(!block.contains("back_to_orchestrator"));
+    }
+
+    #[test]
+    fn enabled_tools_follows_a_restricted_policy() {
+        let policy = crate::policy::ToolPolicy::parse("parent-only").unwrap();
+        assert_eq!(enabled_tools_toml(&policy), "[\"message_parent\"]");
     }
 
     #[test]
@@ -1142,7 +1157,7 @@ mod tests {
     #[test]
     fn codex_setup_uses_the_profile_and_never_writes_it() {
         let root = std::env::temp_dir().join("prof-setup");
-        let setup = setup_in(&root, "codex", "child", "parent", &root).unwrap();
+        let setup = setup_in(&root, "codex", "child", "parent", &root, &crate::policy::ToolPolicy::all()).unwrap();
         let joined = setup.args.join(" ");
         assert!(joined.contains("--profile mx-child"), "{joined}");
         assert!(

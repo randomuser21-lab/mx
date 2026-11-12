@@ -35,12 +35,32 @@ pub struct General {
     /// Recreate workers whose tmux session disappeared (for example after a
     /// reboot) when the dashboard starts.
     pub restore_on_start: bool,
+    /// Sandbox profile applied when `--sandbox` is omitted. Empty means none.
+    pub default_sandbox: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sandbox {
+    pub name: String,
+    /// Wrapper binary, normally `bwrap`.
+    pub command: String,
+    /// Paths mounted read-only. `["/"]` gives the harness the whole system
+    /// while everything else stays read-only.
+    pub read_only: Vec<String>,
+    /// Paths mounted read-write. `{dir}`, `{root}`, `{home}`, `{session}` and
+    /// `{name}` are expanded.
+    pub writable: Vec<String>,
+    /// `true` keeps the host network.
+    pub network: bool,
+    /// Extra wrapper arguments, appended after the generated mounts.
+    pub extra_args: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub general: General,
     pub harnesses: Vec<Harness>,
+    pub sandboxes: Vec<Sandbox>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +75,17 @@ struct GeneralLayer {
     brief_extra: Option<String>,
     max_depth: Option<usize>,
     restore_on_start: Option<bool>,
+    default_sandbox: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SandboxLayer {
+    name: String,
+    command: Option<String>,
+    read_only: Option<Vec<String>>,
+    writable: Option<Vec<String>>,
+    network: Option<bool>,
+    extra_args: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -72,6 +103,7 @@ struct HarnessLayer {
 struct Layer {
     general: GeneralLayer,
     harnesses: Vec<HarnessLayer>,
+    sandboxes: Vec<SandboxLayer>,
 }
 
 impl Default for Config {
@@ -88,6 +120,7 @@ impl Default for Config {
                 brief_extra: String::new(),
                 max_depth: 4,
                 restore_on_start: false,
+                default_sandbox: String::new(),
             },
             harnesses: vec![
                 Harness {
@@ -153,6 +186,7 @@ impl Default for Config {
                     resume_args: Vec::new(),
                 },
             ],
+            sandboxes: Vec::new(),
         }
     }
 }
@@ -205,6 +239,9 @@ impl Config {
         if let Some(v) = layer.general.restore_on_start {
             self.general.restore_on_start = v;
         }
+        if let Some(v) = layer.general.default_sandbox {
+            self.general.default_sandbox = v;
+        }
         for h in layer.harnesses {
             if let Some(existing) = self.harnesses.iter_mut().find(|x| x.name == h.name) {
                 if let Some(v) = h.label {
@@ -238,12 +275,68 @@ impl Config {
                 });
             }
         }
+        for s in layer.sandboxes {
+            if let Some(existing) = self.sandboxes.iter_mut().find(|x| x.name == s.name) {
+                if let Some(v) = s.command {
+                    existing.command = v;
+                }
+                if let Some(v) = s.read_only {
+                    existing.read_only = v;
+                }
+                if let Some(v) = s.writable {
+                    existing.writable = v;
+                }
+                if let Some(v) = s.network {
+                    existing.network = v;
+                }
+                if let Some(v) = s.extra_args {
+                    existing.extra_args = v;
+                }
+            } else {
+                self.sandboxes.push(Sandbox {
+                    command: s.command.unwrap_or_else(|| "bwrap".to_string()),
+                    name: s.name,
+                    read_only: s.read_only.unwrap_or_else(|| vec!["/".to_string()]),
+                    writable: s.writable.unwrap_or_default(),
+                    network: s.network.unwrap_or(true),
+                    extra_args: s.extra_args.unwrap_or_default(),
+                });
+            }
+        }
     }
 
     fn normalize(&mut self) -> Result<(), String> {
         if self.harnesses.is_empty() {
             return Err("no harness is configured".to_string());
         }
+        for s in &self.sandboxes {
+            if s.name.trim().is_empty() {
+                return Err("a sandbox has an empty name".to_string());
+            }
+            if s.command.trim().is_empty() {
+                return Err(format!("sandbox `{}` has an empty command", s.name));
+            }
+            if s.read_only.is_empty() {
+                return Err(format!(
+                    "sandbox `{}` needs at least one read-only path (usually \"/\")",
+                    s.name
+                ));
+            }
+        }
+        if !self.general.default_sandbox.trim().is_empty()
+            && self.sandbox(self.general.default_sandbox.trim()).is_none()
+        {
+            return Err(format!(
+                "default_sandbox `{}` is not configured (available: {})",
+                self.general.default_sandbox,
+                self.sandboxes
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        self.general.default_sandbox = self.general.default_sandbox.trim().to_string();
         for h in &mut self.harnesses {
             if h.name.trim().is_empty() {
                 return Err("a harness has an empty name".to_string());
@@ -307,6 +400,10 @@ impl Config {
         self.harnesses.iter().find(|h| h.name == name)
     }
 
+    pub fn sandbox(&self, name: &str) -> Option<&Sandbox> {
+        self.sandboxes.iter().find(|s| s.name == name)
+    }
+
     pub fn harness_index(&self, name: &str) -> usize {
         self.harnesses
             .iter()
@@ -328,6 +425,8 @@ pub struct Vars<'a> {
     pub mcp_args: &'a [String],
     pub prime_session_file: &'a str,
     pub prime_session_id: &'a str,
+    /// User home directory, so sandbox profiles can use `{home}`.
+    pub home: &'a str,
 }
 
 pub fn expand(template: &str, vars: &Vars) -> String {
@@ -354,6 +453,7 @@ pub fn expand(template: &str, vars: &Vars) -> String {
             "brief" => Some(vars.brief),
             "prime_session_file" => Some(vars.prime_session_file),
             "prime_session_id" => Some(vars.prime_session_id),
+            "home" => Some(vars.home),
             _ => None,
         };
         match value {
@@ -457,6 +557,18 @@ fn parse(content: &str) -> Result<Layer, String> {
                     });
                 }
                 section = Section::Harness(name);
+            } else if let Some(name) = inner.strip_prefix("sandboxes.") {
+                let name = unquote(name.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
+                if name.is_empty() {
+                    return Err(format!("line {}: empty sandbox name", line_no));
+                }
+                if !layer.sandboxes.iter().any(|s| s.name == name) {
+                    layer.sandboxes.push(SandboxLayer {
+                        name: name.clone(),
+                        ..SandboxLayer::default()
+                    });
+                }
+                section = Section::Sandbox(name);
             } else {
                 section = Section::Ignored;
             }
@@ -519,10 +631,47 @@ fn apply_value(
                             .map_err(|e| format!("line {}: {}", line_no, e))?,
                     )
                 }
+                "default_sandbox" => g.default_sandbox = Some(string(value)?),
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start)",
+                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox)",
                         line_no, other
+                    ))
+                }
+            }
+        }
+        Section::Sandbox(name) => {
+            let s = layer
+                .sandboxes
+                .iter_mut()
+                .find(|s| &s.name == name)
+                .expect("sandbox section exists");
+            match key.as_str() {
+                "command" => s.command = Some(string(value)?),
+                "read_only" => {
+                    s.read_only = Some(
+                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "writable" => {
+                    s.writable = Some(
+                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "network" => {
+                    s.network = Some(
+                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "extra_args" => {
+                    s.extra_args = Some(
+                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                other => {
+                    return Err(format!(
+                        "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, extra_args)",
+                        line_no, other, name
                     ))
                 }
             }
@@ -568,7 +717,7 @@ fn apply_value(
         }
         Section::Ignored => {
             return Err(format!(
-                "line {}: unknown section (expected [general] or [harnesses.NAME])",
+                "line {}: unknown section (expected [general], [harnesses.NAME] or [sandboxes.NAME])",
                 line_no
             ))
         }
@@ -609,6 +758,7 @@ enum Section {
     Root,
     General,
     Harness(String),
+    Sandbox(String),
     Ignored,
 }
 
@@ -815,7 +965,8 @@ pub fn default_config_text() -> String {
     out.push_str("# brief_extra = \"Project-specific rules for every agent.\"\n");
     out.push_str("# restore_on_start = true   # recreate workers after a reboot\n");
     out.push_str("# orchestrator_session = \"main\"\n");
-    out.push_str("# socket = \"default\"\n\n");
+    out.push_str("# socket = \"default\"\n");
+    out.push_str("# default_sandbox = \"strict\"   # apply a [sandboxes.*] profile by default\n\n");
     for h in &cfg.harnesses {
         out.push_str(&format!("[harnesses.{}]\n", h.name));
         out.push_str(&format!("label = \"{}\"\n", h.label));
@@ -845,6 +996,14 @@ pub fn default_config_text() -> String {
         }
         out.push('\n');
     }
+    out.push_str("# A worker can run inside bubblewrap:\n");
+    out.push_str("#   mx worker spawn --name audit --sandbox strict --mx-tools parent-only --task \"...\"\n");
+    out.push_str("# [sandboxes.strict]\n");
+    out.push_str("# command = \"bwrap\"\n");
+    out.push_str("# read_only = [\"/\"]\n");
+    out.push_str("# writable = [\"{dir}\"]   # harness state dirs go here too, e.g. \"{home}/.codex\"\n");
+    out.push_str("# network = true          # false needs working --unshare-net\n");
+    out.push_str("# extra_args = []\n");
     out
 }
 
@@ -869,6 +1028,15 @@ coordination.
 Create an agent:
 
     mx worker spawn --name reviewer --harness claude --task "Review the auth changes"
+
+Restrict an agent and isolate it:
+
+    mx worker spawn --name audit --sandbox strict --mx-tools parent-only \
+        --task "Read the config and report back"
+
+`--mx-tools parent-only` lets the worker call only `message_parent`; the mx
+MCP server refuses every other tool. `--sandbox PROFILE` applies a
+[sandboxes.PROFILE] bubblewrap profile.
 
 Useful commands:
 
@@ -914,6 +1082,8 @@ pub fn brief(vars: &Vars) -> String {
         "- Start one with:".to_string(),
         "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
         "- HARNESS is claude, codex, prime, pi or omp; NAME is a short role name.".to_string(),
+        "- Add `--sandbox PROFILE` to run it inside bubblewrap, and".to_string(),
+        "  `--mx-tools parent-only` to let it answer you and nothing else.".to_string(),
         "- Wait for them with the `wait_workers` tool instead of polling `list_workers` in a loop."
             .to_string(),
         "- Native mx tools are wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(),
@@ -988,6 +1158,7 @@ mod tests {
             mcp_args: &[],
             prime_session_file: "",
             prime_session_id: "",
+            home: "",
         };
         let cmd = h.build_command(&vars);
         assert_eq!(cmd, "claude 'fix it'\\''s $HOME `now`'");
@@ -1009,6 +1180,7 @@ mod tests {
             mcp_args: &[],
             prime_session_file: "",
             prime_session_id: "",
+            home: "",
         };
         assert_eq!(h.build_command(&vars), "pi");
     }
@@ -1027,6 +1199,7 @@ mod tests {
             mcp_args: &[],
             prime_session_file: "",
             prime_session_id: "",
+            home: "",
         };
         assert_eq!(expand("{task}", &vars), "document {dir} and {name}");
         assert_eq!(
@@ -1049,6 +1222,7 @@ mod tests {
             mcp_args: &[],
             prime_session_file: "",
             prime_session_id: "",
+            home: "",
         };
         assert_eq!(expand("a {unknown} b {name}", &vars), "a {unknown} b r");
         assert_eq!(expand("unterminated {name", &vars), "unterminated {name");
@@ -1077,6 +1251,7 @@ mod tests {
             mcp_args: &[],
             prime_session_file: "",
             prime_session_id: "",
+            home: "",
         };
         assert_eq!(h.build_command(&vars), "'/opt/My Tools/agent'");
     }
@@ -1109,6 +1284,77 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_profiles_merge_and_validate() {
+        let layer = parse(
+            r#"
+            [general]
+            default_sandbox = "strict"
+
+            [sandboxes.strict]
+            read_only = ["/"]
+            writable = ["{dir}", "{home}/.codex"]
+            network = false
+
+            [sandboxes.loose]
+            command = "/usr/bin/bwrap"
+            "#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        assert_eq!(cfg.general.default_sandbox, "strict");
+        let strict = cfg.sandbox("strict").unwrap();
+        assert_eq!(strict.command, "bwrap");
+        assert!(!strict.network);
+        assert_eq!(strict.writable.len(), 2);
+        let loose = cfg.sandbox("loose").unwrap();
+        assert_eq!(loose.read_only, vec!["/"]);
+        assert!(loose.network);
+    }
+
+    #[test]
+    fn unknown_default_sandbox_is_rejected() {
+        let layer = parse("[general]\ndefault_sandbox = \"nope\"\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        let err = cfg.normalize().unwrap_err();
+        assert!(err.contains("not configured"), "{err}");
+    }
+
+    #[test]
+    fn sandbox_without_a_read_only_path_is_rejected() {
+        let layer = parse("[sandboxes.x]\nread_only = []\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        let err = cfg.normalize().unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+    }
+
+    #[test]
+    fn health_placeholder_expands_only_in_sandbox_paths() {
+        let cfg = Config::default();
+        let h = cfg.harness("claude").unwrap();
+        let vars = Vars {
+            name: "r",
+            task: "x",
+            dir: "/tmp",
+            session: "s",
+            orchestrator: "m",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
+            home: "/home/u",
+        };
+        assert_eq!(expand("{home}/.codex", &vars), "/home/u/.codex");
+        // A task that mentions {home} must stay literal.
+        assert_eq!(h.build_command(&vars), "claude x");
+    }
+
+    #[test]
     fn brief_and_instructions_name_every_tool() {
         let vars = Vars {
             name: "r",
@@ -1122,6 +1368,7 @@ mod tests {
             mcp_args: &[],
             prime_session_file: "",
             prime_session_id: "",
+            home: "",
         };
         let brief_text = brief(&vars);
         let instructions = orchestrator_instructions();

@@ -1,8 +1,10 @@
 mod config;
 mod mcp;
 mod mcpconfig;
+mod policy;
 mod prime;
 mod registry;
+mod sandbox;
 mod term;
 mod tmux;
 mod tui;
@@ -31,13 +33,15 @@ Usage:
   mx init                    create .multiplexeur/config.toml
   mx worker list [--json]    list workers and their sessions
   mx worker spawn --name NAME [--harness H] [--task TEXT] [-d DIR]
+                    [--sandbox PROFILE] [--mx-tools all|parent-only|LIST]
   mx worker open NAME       jump into a worker session
   mx worker send NAME TEXT  send a prompt to a worker
   mx worker capture NAME    read a worker terminal
   mx worker status NAME STATE  running|waiting|done|error|paused|killed
   mx worker status done     (from a worker: uses MX_AGENT)
   mx worker wait [NAME...]  wait for workers to finish
-  mx worker restart NAME [--fresh]  restart; OMP resumes unless --fresh
+  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
+                             restart; OMP resumes unless --fresh
   mx worker kill NAME [--forget]  close it; --forget deletes the record
   mx back                    return to the orchestrator session
   mx doctor                  check tmux, harness commands and config
@@ -54,7 +58,13 @@ Global options:
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
   mx worker spawn --name tests --harness codex --task "Add tests for parser.rs"
+  mx worker spawn --name audit --sandbox strict --mx-tools parent-only \
+      --task "Read the config and report to me"
   mx worker open auth
+
+Sandbox profiles live in [sandboxes.NAME]; see `mx init`. `--mx-tools`
+limits which mx tools the worker may call: `all`, `parent-only`, or a
+comma-separated list such as `message_parent,read_worker`.
 
 The old top-level spellings (mx spawn, mx list, ...) still work as aliases.
 "#;
@@ -192,6 +202,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 return cmd_list(&root, &tmux, &[]);
             };
             let sub_args = &tail[1..];
+            enforce_worker_policy(&root, sub, sub_args)?;
             match sub.as_str() {
                 "list" | "ls" => cmd_list(&root, &tmux, sub_args),
                 "spawn" | "new" | "start" => cmd_spawn(&root, &cfg, &tmux, sub_args),
@@ -584,10 +595,20 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    // A restricted worker drives mx through the CLI as well as through MCP.
+    // Refuse the command here so the policy is not just a prompt hint.
+    enforce_worker_policy_for(
+        root,
+        "spawn",
+        args.first().map(String::as_str),
+        std::env::var("MX_PARENT").ok().as_deref(),
+    )?;
     let mut name = None;
     let mut harness = None;
     let mut task = None;
     let mut dir = None;
+    let mut sandbox = None;
+    let mut mx_tools = None;
     let mut open = false;
     let mut i = 0;
     while i < args.len() {
@@ -606,6 +627,18 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
             }
             "--dir" | "-d" => {
                 dir = Some(args.get(i + 1).ok_or("--dir needs a value")?.clone());
+                i += 2;
+            }
+            "--sandbox" | "-S" => {
+                sandbox = Some(args.get(i + 1).ok_or("--sandbox needs a profile name")?.clone());
+                i += 2;
+            }
+            "--mx-tools" => {
+                mx_tools = Some(
+                    args.get(i + 1)
+                        .ok_or("--mx-tools needs `all`, `parent-only` or a list")?
+                        .clone(),
+                );
                 i += 2;
             }
             "--open" => {
@@ -645,6 +678,8 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
             parent: None,
             prime_session_file: None,
             prime_session_id: None,
+            sandbox,
+            mx_tools,
         },
     )?;
     for warning in &spawned.warnings {
@@ -658,6 +693,51 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
         enter_agent(&spawned.agent, cfg, tmux)?;
     }
     Ok(0)
+}
+
+/// Apply this worker's mx tool policy to a `mx worker` subcommand.
+fn enforce_worker_policy(root: &Path, sub: &str, args: &[String]) -> Result<(), String> {
+    let parent = std::env::var("MX_PARENT").ok();
+    enforce_worker_policy_for(root, sub, args.first().map(String::as_str), parent.as_deref())
+}
+
+/// The orchestrator (no `MX_AGENT`) is never restricted, and records without
+/// a policy keep the historical unrestricted behaviour.
+fn enforce_worker_policy_for(
+    root: &Path,
+    sub: &str,
+    target: Option<&str>,
+    parent: Option<&str>,
+) -> Result<(), String> {
+    let agent = std::env::var("MX_AGENT").unwrap_or_default();
+    if agent.trim().is_empty() {
+        return Ok(());
+    }
+    let Some(record) = registry::find(root, &agent)? else {
+        return Ok(());
+    };
+    let Some(names) = record.mx_tools else {
+        return Ok(());
+    };
+    let policy = crate::policy::ToolPolicy::from_names(names);
+    // `mx back` and `mx worker open` are terminal navigation, not a tool, but
+    // a restricted worker should not reach a sibling's session either.
+    let tool = crate::policy::tool_for_command(sub, target, parent);
+    match tool {
+        Some(tool) if policy.allows(tool) => Ok(()),
+        Some(tool) => Err(format!(
+            "worker `{}` may not use `{}` (allowed: {})",
+            agent,
+            tool,
+            policy.names().join(", ")
+        )),
+        None => Err(format!(
+            "worker `{}` may not run `mx worker {}` (allowed: {})",
+            agent,
+            sub,
+            policy.names().join(", ")
+        )),
+    }
 }
 
 fn cmd_open(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
@@ -797,12 +877,34 @@ fn cmd_wait(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
 fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let mut name = None;
     let mut fresh = false;
-    for arg in args {
-        match arg.as_str() {
-            "--fresh" => fresh = true,
+    let mut sandbox = None;
+    let mut mx_tools = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fresh" => {
+                fresh = true;
+                i += 1;
+            }
+            "--sandbox" | "-S" => {
+                sandbox = Some(
+                    args.get(i + 1)
+                        .ok_or("--sandbox needs a profile name")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--mx-tools" => {
+                mx_tools = Some(
+                    args.get(i + 1)
+                        .ok_or("--mx-tools needs `all`, `parent-only` or a list")?
+                        .clone(),
+                );
+                i += 2;
+            }
             other if other.starts_with('-') => {
                 return Err(format!(
-                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh]",
+                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh] [--sandbox NAME|none] [--mx-tools all|parent-only|LIST]",
                     other
                 ))
             }
@@ -811,11 +913,12 @@ fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Resul
                     return Err("mx worker restart takes one worker name".to_string());
                 }
                 name = Some(other.to_string());
+                i += 1;
             }
         }
     }
     let name = name.ok_or("mx worker restart needs an agent name")?;
-    let agent = worker::restart(root, cfg, tmux, &name, fresh)?;
+    let agent = worker::restart_with(root, cfg, tmux, &name, fresh, sandbox, mx_tools)?;
     println!("{} restarted in {}", agent.name, agent.session);
     Ok(0)
 }
@@ -897,6 +1000,36 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
             println!(
                 "warning     codex    no --no-alt-screen: capture only sees the visible screen"
             );
+        }
+    }
+    for sandbox in &cfg.sandboxes {
+        match which(&sandbox.command) {
+            Some(path) => println!(
+                "sandbox     {:<8} ok  {}",
+                sandbox.name,
+                path.display()
+            ),
+            None => {
+                println!(
+                    "sandbox     {:<8} missing  {}",
+                    sandbox.name, sandbox.command
+                );
+                problems += 1;
+            }
+        }
+        if !sandbox.network {
+            if crate::sandbox::network_isolation_available(&sandbox.command) {
+                println!(
+                    "sandbox     {:<8} network isolation available",
+                    sandbox.name
+                );
+            } else {
+                println!(
+                    "sandbox     {:<8} network isolation unavailable; this profile will fail to start",
+                    sandbox.name
+                );
+                problems += 1;
+            }
         }
     }
     let state = project_state_dir(root);
@@ -1288,6 +1421,8 @@ fn handle_action(
             name,
             harness,
             task,
+            sandbox,
+            mx_tools,
         } => {
             match worker::spawn(
                 root,
@@ -1305,6 +1440,8 @@ fn handle_action(
                     parent: None,
                     prime_session_file: None,
                     prime_session_id: None,
+                    sandbox,
+                    mx_tools,
                 },
             ) {
                 Ok(spawned) => {

@@ -281,6 +281,198 @@ fn respawn_commands(log: &str) -> Vec<String> {
         .collect()
 }
 
+/// Feed one JSON-RPC line to `mx mcp` and return its response.
+fn mcp_call(p: &Project, envs: &[(&str, &str)], request: &str) -> String {
+    use std::io::Write;
+    let path = format!(
+        "{}:{}",
+        p.dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut command = Command::new(mx());
+    command
+        .args(["mcp", "--root", p.dir.to_str().unwrap()])
+        .current_dir(&p.dir)
+        .env("PATH", path)
+        .env_remove("MX_AGENT")
+        .env_remove("MX_PROJECT")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(request.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn spawn_records_sandbox_and_tool_policy() {
+    let p = Project::new("limits");
+    write_config(&p.dir);
+    // A sandbox profile whose wrapper is `true`: the launch is recorded, not
+    // executed, by the fake tmux.
+    let cfg = fs::read_to_string(p.dir.join(".multiplexeur/config.toml")).unwrap();
+    fs::write(
+        p.dir.join(".multiplexeur/config.toml"),
+        format!("{cfg}\n[sandboxes.box]\ncommand = \"true\"\nread_only = [\"/\"]\nwritable = [\"{{dir}}\"]\n"),
+    )
+    .unwrap();
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "audit",
+        "--task",
+        "look",
+        "--sandbox",
+        "box",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"sandbox\":\"box\""), "{json}");
+    assert!(json.contains("\"mx_tools\":[\"message_parent\"]"), "{json}");
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(command.contains("true --die-with-parent"), "{command}");
+
+    // Restart without options keeps both.
+    let (ok, _, err) = p.run(&["worker", "restart", "audit"]);
+    assert!(ok, "{err}");
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(command.contains("true --die-with-parent"), "{command}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"mx_tools\":[\"message_parent\"]"), "{json}");
+
+    // Explicit release restores the unrestricted behaviour.
+    let (ok, _, err) = p.run(&[
+        "worker", "restart", "audit", "--sandbox", "none", "--mx-tools", "all",
+    ]);
+    assert!(ok, "{err}");
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(!command.contains("true --die-with-parent"), "{command}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"sandbox\":\"\""), "{json}");
+    assert!(json.contains("\"mx_tools\":null"), "{json}");
+}
+
+#[test]
+fn unknown_sandbox_and_tool_name_are_rejected() {
+    let p = Project::new("limits-bad");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "a", "--task", "x", "--sandbox", "nope",
+    ]);
+    assert!(!ok);
+    assert!(err.contains("unknown sandbox"), "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "b", "--task", "x", "--mx-tools", "bogus",
+    ]);
+    assert!(!ok);
+    assert!(err.contains("unknown mx tool"), "{err}");
+}
+
+#[test]
+fn restricted_worker_cannot_use_other_mx_commands() {
+    let p = Project::new("policy-cli");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "child", "--task", "y", "--mx-tools", "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
+    let (ok, out, err) = p.run_env(&["worker", "send", "lead", "hi"], &env);
+    assert!(ok, "{err}");
+    assert!(out.is_empty() || out.contains("lead"), "{out}");
+    let (ok, _, err) = p.run_env(&["worker", "list"], &env);
+    assert!(!ok);
+    assert!(err.contains("list_workers"), "{err}");
+    // A parent-only worker cannot spawn at all, so it cannot widen anything.
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "grand", "--task", "z", "--mx-tools", "all"],
+        &env,
+    );
+    assert!(!ok);
+    assert!(err.contains("spawn_worker"), "{err}");
+}
+
+#[test]
+fn a_child_may_narrow_but_never_widen_its_parent_policy() {
+    let p = Project::new("policy-inherit");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "y",
+        "--mx-tools",
+        "spawn_worker,message_parent",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
+    // Not in the parent's allowed set.
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "grand", "--task", "z", "--mx-tools", "all"],
+        &env,
+    );
+    assert!(!ok);
+    assert!(err.contains("widens"), "{err}");
+    // A narrower request succeeds and inherits the parent's restriction.
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "grand", "--task", "z"],
+        &env,
+    );
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(
+        json.contains("\"name\":\"grand\"")
+            && json.contains("\"mx_tools\":[\"spawn_worker\",\"message_parent\"]"),
+        "{json}"
+    );
+}
+
+#[test]
+fn mcp_hides_and_refuses_tools_outside_the_policy() {
+    let p = Project::new("policy-mcp");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "child", "--task", "y", "--mx-tools", "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child")];
+    let listed = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+    );
+    assert!(listed.contains("message_parent"), "{listed}");
+    assert!(!listed.contains("spawn_worker"), "{listed}");
+    assert!(!listed.contains("list_workers"), "{listed}");
+    let refused = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}\n",
+    );
+    assert!(refused.contains("not available to this worker"), "{refused}");
+    assert!(refused.contains("message_parent"), "{refused}");
+}
+
 #[test]
 fn init_creates_config_and_orchestrator_notes() {
     let p = Project::new("init");

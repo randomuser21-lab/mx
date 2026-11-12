@@ -139,6 +139,59 @@ other built-in harnesses leave it empty. `args`, the MCP arguments and
 `brief_args` still apply to a resume. A custom alias for `prime-agent` must set
 `resume_args` explicitly to get the same behavior.
 
+## Sandbox profiles
+
+A worker can run inside [bubblewrap](https://github.com/containers/bubblewrap).
+Profiles live in the project config and are selected per launch:
+
+```toml
+[sandboxes.strict]
+command = "bwrap"
+read_only = ["/"]                # the whole system stays readable
+writable = ["{dir}", "{home}/.codex", "{home}/.claude"]
+network = true                    # false needs working --unshare-net
+extra_args = []
+```
+
+```sh
+mx worker spawn --name audit --sandbox strict --task "Read the config"
+```
+
+`mx` always mounts the worker's directory, `.multiplexeur` and the tmux socket
+directory read-write; without them the harness starts and then fails on its
+first write, or cannot reach `mx`. Harness state directories such as
+`{home}/.codex` belong in `writable`, because a harness writes its own config
+and sessions there. Available placeholders in paths are `{dir}`, `{root}`,
+`{home}`, `{session}` and `{name}`.
+
+`--sandbox none`, or no flag and no `general.default_sandbox`, launches
+without a wrapper. A profile that asks for `network = false` is checked
+before tmux starts: where the host forbids network namespaces, the spawn fails
+with an explicit message instead of quietly running unsandboxed. `mx doctor`
+reports the wrapper binary and the network probe for every profile.
+
+## Tool policies
+
+`--mx-tools` limits which mx tools a worker may call:
+
+```sh
+mx worker spawn --name audit --mx-tools parent-only --task "Report back"
+mx worker spawn --name reader --mx-tools message_parent,read_worker --task "..."
+```
+
+`all` means unrestricted, `parent-only` is exactly `message_parent`, and a
+comma-separated list selects tools by name. The policy is enforced on three
+surfaces: `mx mcp` hides the tools in `tools/list` and refuses them in
+`tools/call`, the OMP extension registers only the allowed ones, and Codex
+receives the matching `enabled_tools` allowlist. `mx worker …` also refuses a
+command outside the policy when it runs inside a restricted worker.
+
+A worker that omits `--mx-tools` inherits its parent's policy, so a restricted
+worker cannot grant more to its children; requesting a wider list fails the
+spawn. `mx worker restart NAME --mx-tools all` (or `--sandbox none`) lifts the
+restriction explicitly. The dashboard shows both values in the preview and
+`mx worker list --json` exposes `sandbox` and `mx_tools` (`null` means all).
+
 ## How isolation works
 
 Each agent is a detached tmux session named `<session_prefix><slug>`, started in
