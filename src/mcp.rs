@@ -29,7 +29,14 @@ pub struct Server {
 
 impl Server {
     pub fn new(root: PathBuf, cfg: Config, tmux: Tmux) -> Server {
-        let agent = std::env::var("MX_AGENT").unwrap_or_default();
+        // MX_AGENT can disappear in a harness subagent; MX_WORKER is mx's
+        // stable fallback. Reading only MX_AGENT made list_workers report
+        // "orchestrator" while spawn recorded a parent.
+        let agent = std::env::var("MX_AGENT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()))
+            .unwrap_or_default();
         let parent = std::env::var("MX_PARENT").unwrap_or_default();
         Server {
             root,
@@ -225,22 +232,10 @@ impl Server {
             }
             "list_workers" => {
                 let mut workers = registry::list(&self.root)?;
-                // One tmux snapshot instead of one has-session per worker:
-                // 200 workers used to mean 200 subprocesses per poll.
-                let mut alive = std::collections::HashSet::new();
-                for (session, pane) in self.tmux.panes() {
-                    if !pane.dead {
-                        alive.insert(session);
-                    }
-                }
-                for a in &mut workers {
-                    let explicit = matches!(a.status.as_str(), "done" | "killed" | "paused");
-                    if !alive.contains(&a.session) && !explicit && a.status != "error" {
-                        a.status = "exited".to_string();
-                    } else if alive.contains(&a.session) && a.status == "exited" {
-                        a.status = "waiting".to_string();
-                    }
-                }
+                // Same status calculation as `mx worker list --json`. A
+                // tmux-only copy reported a Prime worker as exited when its
+                // daemon session was still working.
+                worker::refresh_statuses(&self.root, Some(&self.cfg), &self.tmux, &mut workers);
                 // Same serializer as the CLI list: a second, hand-written
                 // subset silently drifted from the registry and hid
                 // depth/socket from every MCP consumer.
@@ -262,13 +257,26 @@ impl Server {
             }
             "read_worker" => {
                 let name = string_arg(args, "name")?;
-                let a = find(&self.root, &name)?;
+                let mut a = find(&self.root, &name)?;
+                // Refresh before reporting: the registry record alone said
+                // "running" for a dead or vanished session, so a client
+                // checking isError saw success on a worker that was gone.
+                worker::refresh_statuses(
+                    &self.root,
+                    Some(&self.cfg),
+                    &self.tmux,
+                    std::slice::from_mut(&mut a),
+                );
                 // has_session is true for a dead pane too (remain-on-exit),
                 // and capturing that pane returns the harness final output.
                 let output = if self.tmux.has_session(&a.session) {
                     crate::util::sanitize_terminal_text(&self.tmux.capture(&a.session, 80)?)
                 } else {
-                    "(session is not running)".to_string()
+                    return Err(format!(
+                        "worker `{}` has no session (status: {})",
+                        a.name,
+                        a.status_label()
+                    ));
                 };
                 Ok(format!(
                     "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\n\n{}",

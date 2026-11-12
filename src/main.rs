@@ -987,92 +987,14 @@ fn refresh_statuses(
     tmux: &Tmux,
     workers: &mut [Worker],
 ) -> Option<String> {
-    refresh_statuses_inner(root, cfg, tmux, workers, true)
+    worker::refresh_statuses(root, Some(cfg), tmux, workers)
 }
 
-/// Status refresh without loading or querying Prime Agent. Used by `list` for
-/// projects that have no Prime worker, where a broken config must not hide the
-/// registry.
+/// Status refresh without loading the config or querying Prime Agent. Used by
+/// `list` for projects that have no Prime worker, where a broken config must
+/// not hide the registry.
 fn refresh_tmux_statuses(tmux: &Tmux, workers: &mut [Worker]) {
-    let cfg = Config::default();
-    let _ = refresh_statuses_inner(&PathBuf::from("."), &cfg, tmux, workers, false);
-}
-
-fn refresh_statuses_inner(
-    root: &Path,
-    cfg: &Config,
-    tmux: &Tmux,
-    workers: &mut [Worker],
-    prime: bool,
-) -> Option<String> {
-    use std::collections::{HashMap, HashSet};
-    // One snapshot, indexed once: the previous version scanned both vectors
-    // for every worker, which is O(N^2) on each two-second tick.
-    let panes = tmux.panes();
-    let mut sessions: HashSet<String> = HashSet::new();
-    let mut dead: HashMap<String, bool> = HashMap::new();
-    for (session, pane) in panes {
-        sessions.insert(session.clone());
-        // A session is dead only when every pane is dead.
-        let entry = dead.entry(session).or_insert(true);
-        *entry = *entry && pane.dead;
-    }
-    let needs_prime = prime && workers.iter().any(|w| worker::is_prime(&w.harness));
-    let prime_snapshot = if needs_prime {
-        cfg.harnesses
-            .iter()
-            .find(|h| worker::is_prime(&h.name))
-            .map(crate::prime::snapshot)
-    } else {
-        None
-    };
-    // A roster failure must not turn a live worker into a guessed status.
-    // Keep the tmux view and surface one warning instead.
-    let prime_ready = prime_snapshot
-        .as_ref()
-        .filter(|snapshot| snapshot.error.is_none());
-    if needs_prime {
-        if let Some(snapshot) = prime_ready {
-            worker::adopt_prime_identities(root, cfg, workers, snapshot);
-        }
-    }
-    let warning = prime_snapshot.as_ref().and_then(crate::prime::warning_once);
-    for worker in workers.iter_mut() {
-        let pane_live = sessions.contains(&worker.session)
-            && !dead.get(&worker.session).copied().unwrap_or(false);
-        if worker::is_prime(&worker.harness)
-            && !matches!(worker.status.as_str(), "killed" | "done" | "error")
-        {
-            if let Some(snapshot) = prime_ready {
-                if worker.prime_session_id.is_some() || worker.prime_session_file.is_some() {
-                    if let Some(status) = snapshot.status_for(worker, pane_live) {
-                        worker.status = status.as_str().to_string();
-                        continue;
-                    }
-                }
-            }
-        }
-        if !sessions.contains(&worker.session) {
-            if !matches!(
-                worker.status.as_str(),
-                "killed" | "done" | "error" | "paused"
-            ) {
-                worker.status = "exited".to_string();
-            }
-            continue;
-        }
-        if dead.get(&worker.session).copied().unwrap_or(false) {
-            if !matches!(
-                worker.status.as_str(),
-                "killed" | "done" | "error" | "paused"
-            ) {
-                worker.status = "exited".to_string();
-            }
-        } else if worker.status == "exited" {
-            worker.status = "waiting".to_string();
-        }
-    }
-    warning
+    worker::refresh_statuses(Path::new("."), None, tmux, workers);
 }
 
 fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {

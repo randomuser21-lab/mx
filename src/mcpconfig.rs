@@ -492,10 +492,22 @@ fn json_pretty(value: &Json, depth: usize) -> String {
 
 pub(crate) fn harness_kind(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    // Order matters: `prime-agent` must match `prime` before the generic
-    // fallthrough, and `pi` is a different harness altogether.
+    // Exact names first. A substring match turned a custom harness such as
+    // `company` into `omp` and gave it OMP flags, and made any wrapper
+    // whose name merely mentioned a built-in inherit its integration.
+    if matches!(lower.as_str(), "claude" | "codex" | "prime" | "omp" | "pi") {
+        return lower;
+    }
+    // Configured aliases such as `prime-fast` or `prime-agent` are named
+    // after the built-in they wrap. Match only at a word boundary so
+    // `company` stays a custom harness.
     for known in ["claude", "codex", "prime", "omp", "pi"] {
-        if lower.contains(known) {
+        if lower == known
+            || lower.starts_with(&format!("{}-", known))
+            || lower.starts_with(&format!("{}_", known))
+            || lower.ends_with(&format!("-{}", known))
+            || lower.ends_with(&format!("_{}", known))
+        {
             return known.to_string();
         }
     }
@@ -1160,6 +1172,18 @@ mod tests {
     #[test]
     fn codex_timeout_outlives_wait_workers() {
         assert!(TOOL_TIMEOUT_SEC > WAIT_WORKERS_MAX_SEC);
+    }
+
+    #[test]
+    fn harness_aliases_match_builtins_without_swallowing_custom_names() {
+        assert_eq!(harness_kind("prime-agent"), "prime");
+        assert_eq!(harness_kind("prime-fast"), "prime");
+        assert_eq!(harness_kind("codex-fast"), "codex");
+        assert_eq!(harness_kind("fast-codex"), "codex");
+        // A custom harness must stay custom: substring matching turned this
+        // into OMP and handed it OMP session flags.
+        assert_eq!(harness_kind("company"), "company");
+        assert_eq!(harness_kind("pilot"), "pilot");
     }
 
     #[test]

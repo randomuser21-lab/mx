@@ -42,7 +42,10 @@ pub fn depth_of(root: &Path, name: &str) -> Result<usize, String> {
     let agents = crate::registry::list(root)?;
     let mut depth = 0;
     let mut current = name.to_string();
-    for _ in 0..64 {
+    // Track visited names, not just self-loops: a legacy or hand-edited
+    // record can form a two-node cycle and would otherwise count to the cap.
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(current.clone()) {
         let Some(agent) = agents.iter().find(|a| a.name == current) else {
             break;
         };
@@ -175,16 +178,22 @@ pub fn spawn(
         .orchestrator
         .filter(|o| !o.trim().is_empty())
         .unwrap_or_else(|| orchestrator_session(cfg, tmux));
-    let parent = request
-        .parent
-        .filter(|p| !p.trim().is_empty())
+    // `Some("")` is an explicit root: restore and restart pass the saved
+    // parent verbatim, and falling back to the environment there turned a
+    // root record into a child of the restoring worker, creating a cycle.
+    // Only an absent parent means "infer it from the environment".
+    let parent = match request.parent {
+        Some(p) => p.trim().to_string(),
         // MX_AGENT is the harness-facing identity and can disappear inside a
         // harness subagent. MX_WORKER is set by mx for exactly that case and
         // remains stable, so a grandchild stays under the worker that
         // actually spawned it instead of being reparented to the root.
-        .or_else(|| env::var("MX_AGENT").ok().filter(|p| !p.trim().is_empty()))
-        .or_else(|| env::var("MX_WORKER").ok().filter(|p| !p.trim().is_empty()))
-        .unwrap_or_default();
+        None => env::var("MX_AGENT")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| env::var("MX_WORKER").ok().filter(|p| !p.trim().is_empty()))
+            .unwrap_or_default(),
+    };
     let parent = if parent == name {
         String::new()
     } else {
@@ -443,7 +452,7 @@ pub fn adopt_prime_identities(
     root: &Path,
     cfg: &Config,
     workers: &mut [Worker],
-    snapshot: &crate::prime::Snapshot,
+    snapshots: &std::collections::HashMap<String, crate::prime::Snapshot>,
 ) {
     let mut claimed = claimed_prime_ids(root, "");
     for worker in workers.iter() {
@@ -458,6 +467,11 @@ pub fn adopt_prime_identities(
         if crate::mcpconfig::harness_kind(&worker.harness) != "prime" {
             continue;
         }
+        // Each alias can point at a different daemon. Adopting an id from
+        // another installation roster would attach the wrong transcript.
+        let Some(snapshot) = snapshots.get(&worker.harness) else {
+            continue;
+        };
         if worker.prime_session_id.is_some() {
             continue;
         }
@@ -508,7 +522,7 @@ pub fn omp_session_dir(root: &Path, session: &str) -> PathBuf {
 /// True when a worker's harness is OMP. Keep this exact rather than matching
 /// substrings: a custom harness named `company` must not gain OMP flags.
 pub fn is_omp(harness: &str) -> bool {
-    harness == "omp"
+    crate::mcpconfig::harness_kind(harness) == "omp"
 }
 
 /// True when a worker's harness is Prime Agent, including configured aliases
@@ -516,6 +530,109 @@ pub fn is_omp(harness: &str) -> bool {
 /// refresh, wait, restore) must use this rather than an exact name match.
 pub fn is_prime(harness: &str) -> bool {
     crate::mcpconfig::harness_kind(harness) == "prime"
+}
+
+/// Recompute statuses from one tmux snapshot and, when a config is given, the
+/// Prime daemon roster. The CLI, the dashboard and the MCP server all call
+/// this, so the same record does not read "running" on one surface and
+/// "exited" on another.
+pub fn refresh_statuses(
+    root: &Path,
+    cfg: Option<&Config>,
+    tmux: &Tmux,
+    workers: &mut [Worker],
+) -> Option<String> {
+    use std::collections::{HashMap, HashSet};
+    // One snapshot, indexed once: scanning both vectors for every worker was
+    // O(N^2) on each two-second tick.
+    let panes = tmux.panes();
+    let mut sessions: HashSet<String> = HashSet::new();
+    let mut dead: HashMap<String, bool> = HashMap::new();
+    for (session, pane) in panes {
+        sessions.insert(session.clone());
+        // A session is dead only when every pane is dead.
+        let entry = dead.entry(session).or_insert(true);
+        *entry = *entry && pane.dead;
+    }
+    // One snapshot per harness: an alias may point at a different daemon
+    // than the built-in Prime one, so a single roster reads the wrong one.
+    let mut prime_snapshots: HashMap<String, crate::prime::Snapshot> = HashMap::new();
+    let mut warning = None;
+    if let Some(cfg) = cfg {
+        let mut harnesses: Vec<String> = workers
+            .iter()
+            .filter(|w| is_prime(&w.harness))
+            .map(|w| w.harness.clone())
+            .collect();
+        harnesses.sort();
+        harnesses.dedup();
+        for name in harnesses {
+            let Some(snapshot) = prime_snapshot(cfg, &name, false) else {
+                continue;
+            };
+            if warning.is_none() {
+                warning = crate::prime::warning_once(&snapshot);
+            }
+            prime_snapshots.insert(name, snapshot);
+        }
+        adopt_prime_identities(root, cfg, workers, &prime_snapshots);
+    }
+    for worker in workers.iter_mut() {
+        let pane_live = sessions.contains(&worker.session)
+            && !dead.get(&worker.session).copied().unwrap_or(false);
+        if is_prime(&worker.harness)
+            && !matches!(worker.status.as_str(), "killed" | "done" | "error")
+        {
+            if let Some(snapshot) = prime_snapshots
+                .get(&worker.harness)
+                .filter(|snapshot| snapshot.error.is_none())
+            {
+                if crate::prime::has_identity(worker) {
+                    if let Some(status) = snapshot.status_for(worker, pane_live) {
+                        worker.status = status.as_str().to_string();
+                        continue;
+                    }
+                }
+            }
+        }
+        if !sessions.contains(&worker.session) {
+            if !matches!(
+                worker.status.as_str(),
+                "killed" | "done" | "error" | "paused"
+            ) {
+                worker.status = "exited".to_string();
+            }
+            continue;
+        }
+        if dead.get(&worker.session).copied().unwrap_or(false) {
+            if !matches!(
+                worker.status.as_str(),
+                "killed" | "done" | "error" | "paused"
+            ) {
+                worker.status = "exited".to_string();
+            }
+        } else if worker.status == "exited" {
+            worker.status = "waiting".to_string();
+        }
+    }
+    warning
+}
+
+
+/// Load the Prime roster for a worker's own harness. Two aliases can point
+/// at two different daemons, so a single snapshot for the whole project
+/// would read (and later stop) the wrong installation.
+pub fn prime_snapshot(
+    cfg: &Config,
+    harness_name: &str,
+    fresh: bool,
+) -> Option<crate::prime::Snapshot> {
+    let harness = cfg.harness(harness_name)?;
+    Some(if fresh {
+        crate::prime::snapshot_fresh(harness)
+    } else {
+        crate::prime::snapshot(harness)
+    })
 }
 
 /// Recreate a worker from its saved record, without touching a live session.
@@ -657,31 +774,35 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
     let needs_prime = subtree
         .iter()
         .any(|w| is_prime(&w.harness) && crate::prime::has_identity(w));
-    let (prime_harness, prime_snapshot) = if needs_prime {
+    // One fresh snapshot per distinct harness: alias `prime-fast` may point
+    // at a different daemon than the built-in `prime`, so selecting the
+    // first Prime-like record stopped the wrong installation.
+    let mut prime: std::collections::HashMap<String, (crate::config::Harness, crate::prime::Snapshot)> =
+        std::collections::HashMap::new();
+    if needs_prime {
         let cfg = Config::load(root)?;
-        // Use the worker's own configured harness: an alias may point at a
-        // different binary or agent dir, and the daemon roster must come
-        // from the same installation that owns the session.
-        let harness = subtree
+        for worker in subtree
             .iter()
-            .find(|w| is_prime(&w.harness) && crate::prime::has_identity(w))
-            .and_then(|w| cfg.harness(&w.harness))
-            .or_else(|| cfg.harness("prime"))
-            .ok_or("Prime harness is no longer configured")?
-            .clone();
-        let snapshot = crate::prime::load(&harness);
-        (Some(harness), Some(snapshot))
-    } else {
-        (None, None)
-    };
+            .filter(|w| is_prime(&w.harness) && crate::prime::has_identity(w))
+        {
+            if prime.contains_key(&worker.harness) {
+                continue;
+            }
+            let harness = cfg.harness(&worker.harness).ok_or_else(|| {
+                format!(
+                    "Prime harness `{}` is no longer configured",
+                    worker.harness
+                )
+            })?;
+            let snapshot = crate::prime::load(harness);
+            prime.insert(worker.harness.clone(), (harness.clone(), snapshot));
+        }
+    }
     for worker in subtree {
         if is_prime(&worker.harness) && crate::prime::has_identity(&worker) {
-            let harness = prime_harness
-                .as_ref()
-                .expect("prime harness loaded for a Prime worker");
-            let snapshot = prime_snapshot
-                .as_ref()
-                .expect("prime snapshot loaded for a Prime worker");
+            let (harness, snapshot) = prime
+                .get(&worker.harness)
+                .expect("Prime roster loaded for this worker harness");
             if !snapshot.resident_ready {
                 let error = snapshot
                     .error
@@ -758,21 +879,22 @@ pub fn wait(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
     let prime_cfg = Config::load(root)?;
-    // A project may configure a Prime alias instead of the built-in name.
-    // Resolve it from the selected workers, with the built-in as fallback.
-    let prime_harness = prime_cfg
-        .harnesses
-        .iter()
-        .find(|h| is_prime(&h.name))
-        .cloned();
+    // Snapshots are keyed by the worker harness: an alias may point at a
+    // different daemon than the built-in `prime`.
+    let mut prime_snapshots: HashMap<String, Option<crate::prime::Snapshot>> = HashMap::new();
     let needs_prime = crate::registry::list(root)?
         .iter()
         .any(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w));
-    let mut prime_snapshot = if needs_prime {
-        prime_harness.as_ref().map(crate::prime::snapshot)
-    } else {
-        None
-    };
+    if needs_prime {
+        for w in crate::registry::list(root)?
+            .iter()
+            .filter(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w))
+        {
+            prime_snapshots
+                .entry(w.harness.clone())
+                .or_insert_with(|| prime_snapshot(&prime_cfg, &w.harness, false));
+        }
+    }
     let mut last_prime_state: HashMap<String, (String, std::time::Instant)> = HashMap::new();
     loop {
         let workers = crate::registry::list(root)?;
@@ -780,8 +902,14 @@ pub fn wait(
             .iter()
             .any(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w));
         if has_prime {
-            if let Some(harness) = prime_harness.as_ref() {
-                prime_snapshot = Some(crate::prime::snapshot(harness));
+            for w in workers
+                .iter()
+                .filter(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w))
+            {
+                prime_snapshots.insert(
+                    w.harness.clone(),
+                    prime_snapshot(&prime_cfg, &w.harness, false),
+                );
             }
         }
         let mut alive = HashSet::new();
@@ -802,7 +930,7 @@ pub fn wait(
                     // daemon row; a saved/archived session is not pending. If
                     // the roster failed, fall back to the pane instead of
                     // declaring the worker finished.
-                    return match prime_snapshot.as_ref() {
+                    return match prime_snapshots.get(&w.harness).and_then(|s| s.as_ref()) {
                         Some(snapshot) if snapshot.error.is_none() => snapshot.row_for(w).is_some(),
                         _ => alive.contains(&w.session),
                     };
@@ -815,8 +943,9 @@ pub fn wait(
         let now = std::time::Instant::now();
         for w in workers.iter().filter(|w| pending.contains(&w.name)) {
             if is_prime(&w.harness) && crate::prime::has_identity(w) {
-                let Some(row) = prime_snapshot
-                    .as_ref()
+                let Some(row) = prime_snapshots
+                    .get(&w.harness)
+                    .and_then(|snapshot| snapshot.as_ref())
                     .and_then(|snapshot| snapshot.row_for(w))
                 else {
                     continue;

@@ -650,6 +650,34 @@ fn mcp_spawn_records_the_calling_worker_as_parent() {
     assert!(grand.contains("\"depth\":2"), "{grand}");
 }
 
+/// Restoring must keep a root worker at the root. Passing its saved empty
+/// parent must not fall back to the environment identity of the restorer,
+/// which previously turned lead/child into a two-node cycle.
+#[test]
+fn restore_keeps_a_root_worker_rooted() {
+    let p = Project::new("restore-root");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "child", "--task", "x"],
+        &[("MX_AGENT", "lead")],
+    );
+    assert!(ok, "{err}");
+    // Simulate a reboot, then restore while an unrelated worker identity is
+    // present in the environment (as it would be inside a harness session).
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let (ok, out, err) = p.run_env(&["restore"], &[("MX_WORKER", "child")]);
+    assert!(ok, "{err}\n{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    let lead = json
+        .split("{\"name\":\"lead\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("lead missing: {json}"));
+    assert!(lead.contains("\"parent\":\"\""), "{lead}");
+    assert!(lead.contains("\"depth\":0"), "{lead}");
+}
+
 #[test]
 fn install_omp_writes_one_discoverable_extension() {
     let p = Project::new("inst-omp");
@@ -670,6 +698,12 @@ fn omp_extension_carries_the_brief_and_headless_approvals() {
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/mx-omp.ts")).unwrap();
     assert!(source.contains("MX_BRIEF"));
     assert!(source.contains("\"killed\""));
+    // stderr is diagnostics: merging it into stdout made `worker list --json`
+    // unparseable whenever mx warned about a Prime roster.
+    assert!(
+        source.contains("code === 0 ? stdout.trim()"),
+        "runMx must keep stderr out of successful JSON output"
+    );
     assert_eq!(source.matches("approval: { tier:").count(), 5);
     for tool in [
         "spawn_worker",
@@ -1093,6 +1127,79 @@ fn prime_session_without_a_pane_is_still_running() {
     std::thread::sleep(std::time::Duration::from_millis(2100));
     let (_, json, _) = p.run(&["list", "--json"]);
     assert!(json.contains("\"status\":\"exited\""), "{json}");
+}
+
+/// Two Prime aliases can drive two different daemons. Refreshing the record
+/// must query the alias's own CLI, not the first Prime-like entry in config.
+#[test]
+fn prime_alias_refreshes_from_its_own_daemon() {
+    let mut p = Project::new("prime-alias");
+    // Built-in prime points at a binary that does not exist; the alias is the
+    // one that owns this worker.
+    fs::create_dir_all(p.dir.join(".multiplexeur")).unwrap();
+    fs::write(
+        p.dir.join(".multiplexeur/config.toml"),
+        r#"
+[general]
+default_harness = "prime"
+session_prefix = "mx-"
+status_hint = false
+brief = false
+
+[harnesses.prime]
+label = "Prime Agent"
+command = "prime-agent-missing"
+args = []
+prompt = "{task}"
+brief_args = []
+resume_args = ["--resume", "{prime_session_file}"]
+
+[harnesses.prime-fast]
+label = "Prime fast"
+command = "prime-agent"
+args = []
+prompt = "{task}"
+brief_args = []
+resume_args = ["--resume", "{prime_session_file}"]
+ "#
+    )
+    .unwrap();
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("alias-1", &p.dir, &created, "idle")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, out, err) = p.run(
+        &["worker", "spawn", "--name", "fast", "--harness", "prime-fast", "--task", "x"],
+    );
+    assert!(ok, "{err}\n{out}");
+    // A Prime session outlives its client pane. Without the pane, only the
+    // daemon roster can say the worker is still alive; reading the built-in
+    // prime CLI (which is missing) reports it as exited.
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    // Publish a busy row: a resident working session is "running" no matter
+    // the pane, and only the alias daemon reports it.
+    let busy = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("alias-1", &p.dir, &created, "working")
+    );
+    p.with_prime(&busy, &busy);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    let row = json
+        .split("{\"name\":\"fast\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("fast missing: {json}"));
+    // The alias daemon is reachable, so the worker must not be reported as
+    // exited just because the built-in prime CLI is missing.
+    assert!(row.contains("\"status\":\"running\""), "{row}");
+    assert!(
+        p.prime_logged().contains("sessions --json"),
+        "{}",
+        p.prime_logged()
+    );
 }
 
 #[test]

@@ -29,7 +29,7 @@ async function runMx(
   args: string[],
   cwd: string,
   signal: AbortSignal | undefined,
-): Promise<{ code: number; output: string }> {
+): Promise<{ code: number; output: string; stderr: string }> {
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn([mxBinary(), ...args], {
@@ -46,6 +46,7 @@ async function runMx(
       output:
         `cannot run mx (${mxBinary()}): ${e?.message ?? e}\n` +
         "set MX_BIN to the mx binary, or reinstall the extension",
+      stderr: "",
     };
   }
   const [stdout, stderr] = await Promise.all([
@@ -53,7 +54,11 @@ async function runMx(
     new Response(proc.stderr).text(),
   ]);
   const code = await proc.exited;
-  return { code, output: `${stdout}${stderr}`.trim() };
+  // stderr is diagnostics, not payload: `mx worker list --json` writes a
+  // valid array to stdout and a Prime roster warning to stderr, and merging
+  // them made the JSON unparseable for message_children.
+  const output = code === 0 ? stdout.trim() : `${stdout}${stderr}`.trim();
+  return { code, output, stderr: stderr.trim() };
 }
 
 export default function mxExtension(pi: ExtensionAPI) {
@@ -77,9 +82,11 @@ export default function mxExtension(pi: ExtensionAPI) {
     parameters: z.object({
       name: z.string().describe("Short unique name, for example auth-review"),
       harness: z
-        .enum(["claude", "codex", "pi", "omp"])
+        // mx defines the harnesses; a fixed enum here rejected valid
+        // configured aliases and the built-in Prime harness outright.
+        .string()
         .optional()
-        .describe("Harness to run in the worker"),
+        .describe("Harness to run in the worker (defaults to general.default_harness)"),
       task: z.string().describe("Self-contained work for the worker"),
       directory: z.string().optional().describe("Working directory"),
     }),
@@ -251,15 +258,22 @@ export default function mxExtension(pi: ExtensionAPI) {
         return { content: [{ type: "text", text: "no children" }] };
       }
       const results = [];
+      let delivered = 0;
       for (const name of kids) {
         const r = await runMx(
           [...rootArgs(), "worker", "send", name, params.message],
           ctx.cwd || base,
           signal,
         );
+        if (r.code === 0) delivered += 1;
         results.push(`${name}:${r.code === 0 ? "ok" : "fail"}`);
       }
-      return { content: [{ type: "text", text: results.join(", ") }] };
+      // A child whose session died makes send fail. Reporting a successful
+      // tool result in that case hides that nothing was delivered.
+      return {
+        content: [{ type: "text", text: results.join(", ") }],
+        isError: delivered === 0,
+      };
     },
   });
 
@@ -290,7 +304,8 @@ export default function mxExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "set_worker_status",
     label: "Set mx worker status",
-    description: "Set a worker status: running, waiting, done, error, paused or killed.",
+    description:
+      "Set a worker status: running, waiting, done, error, paused or killed.",
     parameters: z.object({
       name: z.string(),
       status: z.enum(["running", "waiting", "done", "error", "paused", "killed"]),
