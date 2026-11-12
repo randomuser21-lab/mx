@@ -120,7 +120,8 @@ pub struct McpSetup {
 /// Prepare the MCP wiring for one harness in this project.
 ///
 /// Claude and Codex accept a per-invocation config, which keeps the user's
-/// global configuration untouched. Prime, Pi and OMP get project-scoped files.
+/// global configuration untouched. Pi and OMP get project-scoped files; Prime
+/// reads only its user-level settings, so its entry goes there.
 pub fn setup(root: &Path, harness: &str) -> Result<McpSetup, String> {
     setup_in(root, harness, "", "", root)
 }
@@ -129,8 +130,8 @@ pub fn setup(root: &Path, harness: &str) -> Result<McpSetup, String> {
 /// They must stay distinct: `message_parent` targets the parent, `spawn_worker`
 /// records this worker as the parent of its children.
 ///
-/// `dir` is the worker's working directory. No harness needs it today: Prime
-/// Agent reads MCP servers from its user-level settings, not from the project.
+/// `dir` is the worker's working directory. It is kept for harnesses that
+/// resolve configuration relative to where they start.
 pub fn setup_in(
     root: &Path,
     harness: &str,
