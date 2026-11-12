@@ -119,6 +119,34 @@ prompt = ""
     .unwrap();
 }
 
+fn write_omp_config(dir: &Path) {
+    fs::create_dir_all(dir.join(".multiplexeur")).unwrap();
+    fs::write(
+        dir.join(".multiplexeur/config.toml"),
+        r#"
+[general]
+default_harness = "omp"
+session_prefix = "mx-"
+status_hint = false
+brief = false
+
+[harnesses.omp]
+label = "OMP"
+command = "echo"
+args = []
+prompt = "{task}"
+"#,
+    )
+    .unwrap();
+}
+
+fn respawn_commands(log: &str) -> Vec<String> {
+    log.lines()
+        .filter(|line| line.starts_with("respawn-pane "))
+        .map(str::to_string)
+        .collect()
+}
+
 #[test]
 fn init_creates_config_and_orchestrator_notes() {
     let p = Project::new("init");
@@ -212,6 +240,96 @@ fn restart_recreates_the_same_agent() {
     let (_, out, _) = p.run(&["list", "--json"]);
     assert_eq!(out.matches("\"name\":\"worker\"").count(), 1);
     assert!(p.logged().matches("new-session -d -s mx-worker").count() >= 2);
+}
+
+#[test]
+fn omp_spawn_isolates_sessions_and_restart_resumes() {
+    let p = Project::new("omp-restart");
+    write_omp_config(&p.dir);
+    let original = "carry out the original task";
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alpha", "--task", original]);
+    assert!(ok, "{err}");
+
+    let alpha_dir = p.dir.join(".multiplexeur/omp/sessions/mx-alpha");
+    assert!(alpha_dir.is_dir(), "OMP session directory was not created");
+    let first = respawn_commands(&p.logged());
+    assert_eq!(first.len(), 1, "{:?}", first);
+    assert!(first[0].contains("--session-dir"), "{}", first[0]);
+    assert!(
+        first[0].contains(alpha_dir.to_str().unwrap()),
+        "{}",
+        first[0]
+    );
+    assert!(!first[0].contains("--continue"), "{}", first[0]);
+
+    let (ok, _, err) = p.run(&["worker", "restart", "alpha"]);
+    assert!(ok, "{err}");
+    let commands = respawn_commands(&p.logged());
+    let resumed = commands.last().unwrap();
+    assert!(resumed.contains("--continue"), "{}", resumed);
+    assert!(!resumed.contains(original), "{}", resumed);
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(
+        json.contains(&format!("\"task\":\"{}\"", original)),
+        "{json}"
+    );
+
+    let (ok, _, err) = p.run(&["worker", "restart", "alpha", "--fresh"]);
+    assert!(ok, "{err}");
+    let commands = respawn_commands(&p.logged());
+    assert!(!commands.last().unwrap().contains("--continue"));
+
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "beta", "--task", original]);
+    assert!(ok, "{err}");
+    let beta_dir = p.dir.join(".multiplexeur/omp/sessions/mx-beta");
+    assert!(beta_dir.is_dir());
+    assert_ne!(alpha_dir, beta_dir);
+    let commands = respawn_commands(&p.logged());
+    assert!(commands
+        .last()
+        .unwrap()
+        .contains(beta_dir.to_str().unwrap()));
+}
+
+#[test]
+fn list_json_exposes_the_parent_tree_shape() {
+    let p = Project::new("json-parent");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let out = Command::new(mx())
+        .args(["worker", "spawn", "--name", "child", "--task", "y"])
+        .current_dir(&p.dir)
+        .env(
+            "PATH",
+            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("MX_AGENT", "lead")
+        .env("MX_PROJECT", &p.dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    let parsed = Command::new("python3")
+        .args(["-c", "import json,sys; json.load(sys.stdin)"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(json.as_bytes())?;
+            child.wait()
+        })
+        .unwrap();
+    assert!(parsed.success(), "invalid JSON: {json}");
+    assert!(json.contains("\"parent\":\"lead\""), "{json}");
+    assert!(json.contains("\"depth\":1"), "{json}");
+    assert!(json.contains("\"socket\":"), "{json}");
 }
 
 #[test]
@@ -318,6 +436,32 @@ fn install_omp_writes_one_discoverable_extension() {
     assert!(!p.dir.join(".multiplexeur/omp/mx-omp.ts").exists());
     let text = fs::read_to_string(&ext).unwrap();
     assert!(text.contains("spawn_worker"));
+}
+
+#[test]
+fn omp_extension_carries_the_brief_and_headless_approvals() {
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/mx-omp.ts")).unwrap();
+    assert!(source.contains("MX_BRIEF"));
+    assert!(source.contains("\"killed\""));
+    assert_eq!(source.matches("approval: { tier:").count(), 5);
+    for tool in [
+        "spawn_worker",
+        "message_worker",
+        "message_parent",
+        "message_children",
+        "set_worker_status",
+    ] {
+        let declaration = source
+            .split(&format!("name: \"{}\"", tool))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{tool} missing"));
+        let next = declaration.split("pi.registerTool").next().unwrap();
+        assert!(
+            next.contains("policy: \"allow\""),
+            "{tool} is not approved for headless use"
+        );
+    }
 }
 
 #[test]

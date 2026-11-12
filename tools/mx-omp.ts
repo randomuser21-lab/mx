@@ -83,7 +83,10 @@ export default function mxExtension(pi: ExtensionAPI) {
       task: z.string().describe("Self-contained work for the worker"),
       directory: z.string().optional().describe("Working directory"),
     }),
-    approval: "exec",
+    // `policy: "allow"` keeps the tool usable in a headless worker even with
+    // tools.approvalMode: always-ask. The tier stays exec so the tool is still
+    // classified as a mutation, but mx itself is the trusted dispatcher here.
+    approval: { tier: "exec", policy: "allow" },
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
       const args = [
@@ -162,7 +165,7 @@ export default function mxExtension(pi: ExtensionAPI) {
       name: z.string().describe("Worker name"),
       message: z.string().describe("Text to send"),
     }),
-    approval: "exec",
+    approval: { tier: "exec", policy: "allow" },
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
       const result = await runMx(
@@ -184,7 +187,7 @@ export default function mxExtension(pi: ExtensionAPI) {
       "Send a message to the worker that spawned this session. Use it to " +
       "report progress or ask a question.",
     parameters: z.object({ message: z.string() }),
-    approval: "exec",
+    approval: { tier: "exec", policy: "allow" },
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
       const parent = (process.env.MX_PARENT || "").trim();
@@ -211,7 +214,7 @@ export default function mxExtension(pi: ExtensionAPI) {
     label: "Message child workers",
     description: "Send one message to all direct child workers of this session.",
     parameters: z.object({ message: z.string() }),
-    approval: "exec",
+    approval: { tier: "exec", policy: "allow" },
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
       const children = await runMx(
@@ -287,12 +290,12 @@ export default function mxExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "set_worker_status",
     label: "Set mx worker status",
-    description: "Set a worker status: running, waiting, done, error or paused.",
+    description: "Set a worker status: running, waiting, done, error, paused or killed.",
     parameters: z.object({
       name: z.string(),
-      status: z.enum(["running", "waiting", "done", "error", "paused"]),
+      status: z.enum(["running", "waiting", "done", "error", "paused", "killed"]),
     }),
-    approval: "write",
+    approval: { tier: "write", policy: "allow" },
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
       const result = await runMx(
@@ -317,6 +320,11 @@ export default function mxExtension(pi: ExtensionAPI) {
       "Use spawn_worker when work should run in its own persistent tmux " +
       "session with a separate harness; built-in subagents remain available " +
       "for quick in-process tasks." + identity;
-    return { systemPrompt: [...event.systemPrompt, note] };
+    const brief = (process.env.MX_BRIEF || "").trim();
+    return {
+      systemPrompt: brief
+        ? [...event.systemPrompt, note, brief]
+        : [...event.systemPrompt, note],
+    };
   });
 }

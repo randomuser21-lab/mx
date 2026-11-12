@@ -2,5 +2,6 @@
 /.tmux-test
 /.multiplexeur/agents/
 /.multiplexeur/mcp/
+/.multiplexeur/omp/
 /.multiplexeur/ORCHESTRATOR.md
 

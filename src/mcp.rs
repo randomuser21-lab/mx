@@ -15,7 +15,7 @@ const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 
 /// Statuses accepted by the set_worker_status tool. This must stay in sync
 /// with the enum in its input schema.
-const WORKER_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
+const WORKER_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
 
 pub struct Server {
     root: PathBuf,
@@ -192,6 +192,8 @@ impl Server {
                         harness,
                         task,
                         dir,
+                        resume: false,
+                        fresh: false,
                         created: None,
                         orchestrator: None,
                         // `--parent` wins over the environment: Codex may not
@@ -449,14 +451,14 @@ fn tools_json() -> String {
     // One line, no newlines: the stdio transport is line-delimited, so any
     // embedded newline makes the response unparseable for real clients.
     let tools = [
-        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"claude, codex, prime, pi or omp"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"}},"required":["name","task"]}}"#,
+        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness. For an OMP worker, a restart resumes its conversation unless you pass --fresh.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"claude, codex, prime, pi or omp"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"}},"required":["name","task"]}}"#,
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{}}}"#,
         r#"{"name":"read_worker","description":"Read the current terminal output of an mx worker.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}"#,
         r#"{"name":"message_worker","description":"Send a message to a running mx worker session.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"message":{"type":"string"}},"required":["name","message"]}}"#,
         r#"{"name":"message_parent","description":"Send a message to the worker that spawned this session. Use it to report progress or ask a question without knowing the parent name.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
         r#"{"name":"message_children","description":"Send one message to all direct child workers of this session.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
-        r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error, paused.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused"]}},"required":["name","status"]}}"#,
+        r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error, paused or killed.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused","killed"]}},"required":["name","status"]}}"#,
     ];
     debug_assert_eq!(tools.len(), crate::mcpconfig::TOOL_NAMES.len());
     format!("{{\"tools\":[{}]}}", tools.join(","))
@@ -530,6 +532,7 @@ mod tests {
         .map(|v| v.as_str().unwrap())
         .collect::<Vec<_>>();
         assert_eq!(values, WORKER_STATUSES);
+        assert!(values.contains(&"killed"));
 
         let timeout = obj_get(
             schema(&list, "wait_workers").as_object().unwrap(),

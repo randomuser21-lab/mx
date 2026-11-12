@@ -234,10 +234,11 @@ pub fn setup_in(
         }
         "omp" => {
             // OMP loads a native TypeScript extension in-process: exact tool
-            // names, no JSON-RPC bridge, and `exec` approval per call.
+            // names and no JSON-RPC bridge. The extension declares the mx
+            // tools' approval policies itself.
             // Always pass -e: OMP only discovers .omp/extensions from its cwd,
-            // and a worker may run in a different directory. The extension's
-            // own guard prevents double registration.
+            // and a worker may run in a different directory. OMP already
+            // deduplicates extension paths by realpath.
             let installed = root.join(".omp").join("extensions").join("mx-omp.ts");
             if installed.exists() {
                 return Ok(McpSetup {

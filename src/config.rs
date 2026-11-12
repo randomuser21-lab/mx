@@ -10,6 +10,7 @@ pub struct Harness {
     pub args: Vec<String>,
     pub prompt: String,
     /// Arguments that receive the mx system brief via the {brief} placeholder.
+    /// OMP leaves this empty because its extension reads MX_BRIEF instead.
     pub brief_args: Vec<String>,
 }
 
@@ -127,7 +128,10 @@ impl Default for Config {
                     command: "omp".into(),
                     args: vec![],
                     prompt: "{task}".into(),
-                    brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
+                    // OMP's --append-system-prompt replaces
+                    // .omp/APPEND_SYSTEM.md instead of adding to it. Its
+                    // extension receives the brief through MX_BRIEF.
+                    brief_args: vec![],
                 },
             ],
         }
@@ -217,12 +221,20 @@ impl Config {
         if self.harnesses.is_empty() {
             return Err("no harness is configured".to_string());
         }
-        for h in &self.harnesses {
+        for h in &mut self.harnesses {
             if h.name.trim().is_empty() {
                 return Err("a harness has an empty name".to_string());
             }
             if h.command.trim().is_empty() {
                 return Err(format!("harness `{}` has an empty command", h.name));
+            }
+            // Older mx versions passed the brief to OMP through
+            // --append-system-prompt, which masked .omp/APPEND_SYSTEM.md.
+            // Migrate only that exact historical value; a custom vector stays.
+            if h.name == "omp"
+                && h.brief_args == ["--append-system-prompt".to_string(), "{brief}".to_string()]
+            {
+                h.brief_args.clear();
             }
         }
         if !self
@@ -792,21 +804,26 @@ Create an agent:
 Useful commands:
 
     mx worker list --json         machine-readable worker list
-    mx worker status reviewer running   running|waiting|done|error|paused
+    mx worker status reviewer running   running|waiting|done|error|paused|killed
     mx worker send reviewer "message"   type a message into the worker
+    mx worker wait [NAME...]      wait for workers to finish
     mx back                      return to the orchestrator session
-    mx worker restart reviewer    restart its harness
+    mx worker restart reviewer [--fresh]  restart, resuming OMP by default
     mx worker kill reviewer       close the session
 
 Keep one task per agent, name workers by role, and ask them to report completion
-with `mx status done` from inside their session. Inspect them with `mx worker open`.
+with `mx worker status done` from inside their session. Inspect them with `mx worker open`.
+
+Native tools: {}.
 
 Configuration: .multiplexeur/config.toml
-"#
+"#,
+        crate::mcpconfig::TOOL_NAMES.join(", ")
     )
 }
 
-/// The brief appended to every harness started by mx. It introduces mx
+/// The brief passed to every harness started by mx. Most harnesses receive it
+/// through `brief_args`; OMP receives it through `MX_BRIEF`. It introduces mx
 /// workers as an additional capability; built-in subagents remain available.
 pub fn brief(vars: &Vars) -> String {
     let parent = if vars.parent.is_empty() {
@@ -831,8 +848,7 @@ pub fn brief(vars: &Vars) -> String {
         "- Wait for them with the `wait_workers` tool instead of polling `list_workers` in a loop."
             .to_string(),
         "- Native mx tools are wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(),
-        "  spawn_worker, wait_workers, list_workers, read_worker, message_worker,".to_string(),
-        "  message_parent, message_children, set_worker_status.".to_string(),
+        format!("  {}.", crate::mcpconfig::TOOL_NAMES.join(", ")),
         "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),
         "- Your built-in subagents and task tool still work normally. Use them for".to_string(),
         "  quick in-process work, and mx workers when you want a separate session.".to_string(),
@@ -983,5 +999,59 @@ mod tests {
             mcp_args: &[],
         };
         assert_eq!(h.build_command(&vars), "'/opt/My Tools/agent'");
+    }
+
+    #[test]
+    fn omp_brief_args_migrate_the_legacy_vector_only() {
+        let mut cfg = Config::default();
+        let omp = cfg.harnesses.iter_mut().find(|h| h.name == "omp").unwrap();
+        omp.brief_args = vec!["--append-system-prompt".into(), "{brief}".into()];
+        cfg.normalize().unwrap();
+        assert!(cfg.harness("omp").unwrap().brief_args.is_empty());
+
+        let mut cfg = Config::default();
+        let omp = cfg.harnesses.iter_mut().find(|h| h.name == "omp").unwrap();
+        omp.brief_args = vec!["--custom".into(), "{brief}".into()];
+        cfg.normalize().unwrap();
+        assert_eq!(
+            cfg.harness("omp").unwrap().brief_args,
+            vec!["--custom", "{brief}"]
+        );
+    }
+
+    #[test]
+    fn generated_config_does_not_append_the_brief_to_omp() {
+        let text = default_config_text();
+        let omp = text.split("[harnesses.omp]").nth(1).unwrap();
+        let omp = omp.split("[harnesses.").next().unwrap();
+        assert!(omp.contains("brief_args = []"), "{omp}");
+        assert!(!omp.contains("--append-system-prompt"), "{omp}");
+    }
+
+    #[test]
+    fn brief_and_instructions_name_every_tool() {
+        let vars = Vars {
+            name: "r",
+            task: "x",
+            dir: "/tmp",
+            session: "mx-r",
+            orchestrator: "main",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+        };
+        let brief_text = brief(&vars);
+        let instructions = orchestrator_instructions();
+        for name in crate::mcpconfig::TOOL_NAMES {
+            assert!(brief_text.contains(name), "{} missing from brief", name);
+            assert!(
+                instructions.contains(name),
+                "{} missing from orchestrator instructions",
+                name
+            );
+        }
+        assert!(!brief_text.contains("mx status done"));
+        assert!(!instructions.contains("mx status done"));
     }
 }

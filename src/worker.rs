@@ -10,6 +10,12 @@ pub struct SpawnRequest {
     pub harness: String,
     pub task: String,
     pub dir: Option<PathBuf>,
+    /// OMP only: resume the previous conversation in the worker's session
+    /// directory. New workers always start fresh; restart and restore resume.
+    pub resume: bool,
+    /// OMP only: start a new conversation instead of resuming. Used by
+    /// `mx worker restart --fresh`.
+    pub fresh: bool,
     /// Preserve the original creation time when restarting.
     pub created: Option<u64>,
     /// Preserve the original orchestrator when restarting.
@@ -190,6 +196,27 @@ pub fn spawn(
         String::new()
     };
     let mcp = crate::mcpconfig::setup_in(root, &harness.name, name, &parent, &dir)?;
+    // OMP otherwise stores every conversation of a project in one directory,
+    // and --continue would resume whichever worker last wrote there. A
+    // dedicated directory isolates this worker from its siblings. It also
+    // keeps resume independent of the pane's tmux breadcrumb.
+    let mut omp_session_args = Vec::new();
+    if is_omp(&harness.name) {
+        let session_dir = omp_session_dir(root, &session);
+        crate::util::ensure_dir(&session_dir).map_err(|e| {
+            format!(
+                "cannot create OMP session directory {}: {}",
+                session_dir.display(),
+                e
+            )
+        })?;
+        omp_session_args.push("--session-dir".to_string());
+        omp_session_args.push(session_dir.display().to_string());
+        if request.resume && !request.fresh {
+            omp_session_args.push("--continue".to_string());
+        }
+    }
+    let command_args = [mcp.args.clone(), omp_session_args].concat();
     let vars = Vars {
         name,
         task: &task,
@@ -199,7 +226,9 @@ pub fn spawn(
         parent: &parent,
         root: root.to_str().unwrap_or(""),
         brief: &brief_text,
-        mcp_args: &mcp.args,
+        // Session options belong before the prompt: OMP stops parsing its
+        // flags after the positional message.
+        mcp_args: &command_args,
     };
     let command = harness.build_command(&vars);
     let envs = vec![
@@ -212,6 +241,9 @@ pub fn spawn(
         ("MX_PROJECT".to_string(), root.display().to_string()),
         ("MX_PARENT".to_string(), parent.clone()),
         ("MX_DEPTH".to_string(), depth.to_string()),
+        // Only the OMP extension consumes this: it appends the brief through
+        // before_agent_start, which keeps .omp/APPEND_SYSTEM.md visible.
+        ("MX_BRIEF".to_string(), brief_text.clone()),
         (
             "MX_BIN".to_string(),
             crate::mcpconfig::mx_binary().display().to_string(),
@@ -271,19 +303,47 @@ pub fn spawn(
     Ok(Spawned { agent, warnings })
 }
 
-pub fn restart(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Worker, String> {
+pub fn restart(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    name: &str,
+    fresh: bool,
+) -> Result<Worker, String> {
     let _lock = crate::registry::lock(root)?;
     let old = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", name))?;
     if tmux.has_session(&old.session) {
         tmux.kill_session(&old.session)?;
     }
-    respawn_record(root, cfg, tmux, &old)
+    respawn_record(root, cfg, tmux, &old, true, fresh)
+}
+
+/// Directory holding one worker's OMP conversations, keyed by its tmux session
+/// name. The prefix and slug are already validated, so the path stays simple.
+pub fn omp_session_dir(root: &Path, session: &str) -> PathBuf {
+    crate::util::project_state_dir(root)
+        .join("omp")
+        .join("sessions")
+        .join(session)
+}
+
+/// True when a worker's harness is OMP. Keep this exact rather than matching
+/// substrings: a custom harness named `company` must not gain OMP flags.
+pub fn is_omp(harness: &str) -> bool {
+    harness == "omp"
 }
 
 /// Recreate a worker from its saved record, without touching a live session.
 /// Used by restart and by restore after a reboot.
-fn respawn_record(root: &Path, cfg: &Config, tmux: &Tmux, old: &Worker) -> Result<Worker, String> {
+fn respawn_record(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    old: &Worker,
+    resume: bool,
+    fresh: bool,
+) -> Result<Worker, String> {
     // `remove` then `spawn` must not interleave with another registry writer;
     // restart already holds this lock, so the acquisition is reentrant.
     let _lock = crate::registry::lock(root)?;
@@ -310,15 +370,32 @@ fn respawn_record(root: &Path, cfg: &Config, tmux: &Tmux, old: &Worker) -> Resul
         SpawnRequest {
             name: old.name.clone(),
             harness: harness.name.clone(),
-            task: old.task.clone(),
+            // A resumed OMP conversation already contains the original task;
+            // sending it again would duplicate the prompt.
+            task: if resume && is_omp(&harness.name) && !fresh {
+                String::new()
+            } else {
+                old.task.clone()
+            },
             dir: Some(old.dir.clone()),
+            resume,
+            fresh,
             created: Some(old.created),
             orchestrator: Some(old.orchestrator.clone()),
             parent: Some(old.parent.clone()),
         },
     );
     match result {
-        Ok(spawned) => Ok(spawned.agent),
+        Ok(mut spawned) => {
+            // Resume deliberately sends no prompt, but the record must keep
+            // the original task so the dashboard and `list --json` remain
+            // useful after the restart.
+            if spawned.agent.task != old.task {
+                spawned.agent.task = old.task.clone();
+                crate::registry::save(root, &spawned.agent)?;
+            }
+            Ok(spawned.agent)
+        }
         Err(e) => {
             let _ = crate::registry::save(root, old);
             Err(e)
@@ -341,11 +418,11 @@ pub fn restore(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<Vec<Restored>, 
         if tmux.has_session(&worker.session) {
             continue;
         }
-        if worker.status == "killed" || worker.status == "done" {
+        if matches!(worker.status.as_str(), "killed" | "done") {
             continue;
         }
-        let result =
-            respawn_record(root, cfg, tmux, &worker).map(|w| format!("{} ({})", w.name, w.session));
+        let result = respawn_record(root, cfg, tmux, &worker, true, false)
+            .map(|w| format!("{} ({})", w.name, w.session));
         out.push(Restored {
             name: worker.name,
             result,

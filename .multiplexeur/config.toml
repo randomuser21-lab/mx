@@ -45,5 +45,5 @@ label = "OMP"
 command = "omp"
 args = []
 prompt = "{task}"   # empty string = open interactively
-brief_args = ["--append-system-prompt", "{brief}"]
+brief_args = []      # the OMP extension receives the brief through MX_BRIEF
 

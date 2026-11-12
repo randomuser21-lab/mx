@@ -45,13 +45,22 @@ creates an agent, `r` restarts, `d` marks done, `p` pauses, `x` closes the
 session (history stays listed), `X` deletes the record permanently, `q` quits.
 The preview refreshes every two seconds.
 
+On restart, an OMP worker resumes its last conversation automatically. Pass
+`--fresh` to start a new conversation without deleting the worker or its old
+sessions:
+
+```sh
+mx worker restart auth --fresh
+```
+
 From inside an agent, these shortcuts know who they are:
 
 ```sh
 mx worker status done                # uses MX_AGENT
 mx back                       # returns to the orchestrator session
-mx send reviewer "one more look at the tests"
-mx capture reviewer           # what the agent currently shows
+mx worker send reviewer "one more look at the tests"
+mx worker capture reviewer    # what the agent currently shows
+mx worker wait reviewer       # wait until it finishes
 ```
 
 `mx worker list --json` and `mx worker capture NAME --json` are meant for automation. A
@@ -89,6 +98,7 @@ label = "OMP"
 command = "omp"
 args = ["--model", "{model}"] # placeholders are expanded before quoting
 prompt = "{task}"
+brief_args = []             # the mx extension reads MX_BRIEF instead
 
 [harnesses.prime]
 label = "Prime Agent"
@@ -98,8 +108,8 @@ prompt = "{task}"
 brief_args = ["--append-system-prompt", "{brief}"]
 ```
 
-Claude, Codex, Pi, Prime Agent and OMP are built in. The Prime block above is
-written by `mx init`; select it with `--harness prime`.
+Claude, Codex, Pi, Prime Agent and OMP are built in. `mx init` writes these
+built-in blocks; select one with `--harness`.
 
 Available placeholders: `{task}`, `{name}`, `{dir}`, `{root}`, `{session}`,
 `{orchestrator}` and `{parent}`. `command` is a single executable; put options
@@ -110,11 +120,18 @@ in `args`.
 Each agent is a detached tmux session named `<session_prefix><slug>`, started in
 the chosen directory with `MX_AGENT`, `MX_AGENT_SESSION`, `MX_ORCHESTRATOR` and
 `MX_PROJECT` in its environment. `MX_PARENT` records the mx agent that created
-it, which is what draws the tree in the dashboard. The command is run through the tmux server's
-shell, so the harness gets a real terminal. `remain-on-exit` is enabled, which
-keeps the final output visible when a harness exits; `mx worker restart` replaces it.
+it, which is what draws the tree in the dashboard. `MX_BRIEF` carries the
+delegation brief to the OMP extension. The command is run through the tmux
+server's shell, so the harness gets a real terminal. `remain-on-exit` is enabled,
+which keeps the final output visible when a harness exits; `mx worker restart`
+replaces it.
 
-## Delegation brief
+OMP workers store their conversations under
+`.multiplexeur/omp/sessions/<session>/`. Each worker gets a separate directory,
+so `--continue` cannot resume a sibling's conversation. `mx worker restart` and
+`mx restore` resume that directory; `--fresh` skips the resume. The first
+restart of an OMP worker created by an older mx starts a new session in the new
+directory; the previous default OMP storage is left untouched.
 
 ## Sessions, closing mx, and reboots
 
@@ -153,6 +170,8 @@ There is deliberately no background daemon: tmux is the supervisor, and `mx`
 stays a short-lived client. That keeps one source of truth for process state
 and avoids a second service to install, monitor, and secure.
 
+## Delegation brief
+
 `mx` appends a short system brief to each agent. It introduces **mx workers**
 as an additional capability while leaving the harness's own subagents intact:
 
@@ -170,16 +189,20 @@ The distinction is deliberate: a **subagent** is the harness's internal
 mechanism, while an **mx worker** is a persistent, separately visible session.
 Workers are shown as a tree because each one records the agent that created it.
 
-`brief = true` in `[general]` enables it. Each harness declares how to pass the
-brief with `brief_args`, which receives it through the `{brief}` placeholder:
+`brief = true` in `[general]` enables it. Most harnesses pass it through
+`brief_args`, which receives the text through the `{brief}` placeholder:
 
 ```toml
-[harnesses.omp]
-brief_args = ["--append-system-prompt", "{brief}"]
-
 [harnesses.codex]
 brief_args = ["-c", "developer_instructions={brief}"]
 ```
+
+OMP is the exception. `--append-system-prompt` would hide
+`.omp/APPEND_SYSTEM.md`, so mx exports the brief as `MX_BRIEF` and the native
+extension adds it to the system prompt at `before_agent_start`. Generated
+configs therefore write `brief_args = []` for OMP. The old vector
+`["--append-system-prompt", "{brief}"]` is migrated to `[]` when a config is
+loaded; a custom OMP vector is left alone.
 
 Set `brief = false` to launch harnesses without it, or use `brief_extra` to add
 project rules.
@@ -216,10 +239,13 @@ built-in subagents:
 | OMP | native TypeScript extension loaded with `-e` | untouched |
 
 OMP gets a native extension because it runs extension tools in-process: exact
-names such as `spawn_worker`, no JSON-RPC bridge, no prefixed `mcp__` name, and
-an `exec` approval tier that prompts in `always-ask`/`write` modes. Codex has no
-equivalent extension API for tools, so MCP stdio is its native surface; the
-launch adds `tool_timeout_sec` and an `enabled_tools` allowlist.
+names such as `spawn_worker`, no JSON-RPC bridge, and no prefixed `mcp__` name.
+The five mutating mx tools keep their real tier (`exec` or `write`) and also
+declare `policy: "allow"`, so a headless worker with
+`tools.approvalMode: always-ask` can still use them without a dialog.
+`list_workers`, `read_worker` and `wait_workers` stay at the `read` tier. Codex
+has no equivalent extension API for tools, so MCP stdio is its native surface;
+the launch adds `tool_timeout_sec` and an `enabled_tools` allowlist.
 
 Workers started through mx never depend on those installs: Claude gets a private
 JSON file under `.multiplexeur/mcp/` carrying the worker's own name in argv,
@@ -254,8 +280,9 @@ mx worker spawn ...            start a worker session
 mx worker open NAME            jump to a session
 mx worker send NAME TEXT       send a prompt
 mx worker capture NAME [--lines N] [--json]
-mx worker status NAME STATE    running|waiting|done|error|paused
-mx worker restart NAME
+mx worker status NAME STATE    running|waiting|done|error|paused|killed
+mx worker wait [NAME...]       wait for workers to finish
+mx worker restart NAME [--fresh]
 mx worker kill NAME [--forget]  close it; --forget deletes the record
 mx back                        return to the orchestrator
 mx doctor                      check tmux, harnesses and state

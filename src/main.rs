@@ -33,9 +33,10 @@ Usage:
   mx worker open NAME       jump into a worker session
   mx worker send NAME TEXT  send a prompt to a worker
   mx worker capture NAME    read a worker terminal
-  mx worker status NAME STATE  running|waiting|done|error|paused
+  mx worker status NAME STATE  running|waiting|done|error|paused|killed
   mx worker status done     (from a worker: uses MX_AGENT)
-  mx worker restart NAME    restart its harness in the same session
+  mx worker wait [NAME...]  wait for workers to finish
+  mx worker restart NAME [--fresh]  restart; OMP resumes unless --fresh
   mx worker kill NAME [--forget]  close it; --forget deletes the record
   mx back                    return to the orchestrator session
   mx doctor                  check tmux, harness commands and config
@@ -122,6 +123,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                         | "read"
                         | "tail"
                         | "status"
+                        | "wait"
                         | "restart"
                         | "kill"
                         | "rm"
@@ -200,7 +202,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "wait" => cmd_wait(&root, &tmux, sub_args),
                 "kill" | "rm" | "delete" => cmd_kill(&root, &tmux, sub_args),
                 other => Err(format!(
-                    "unknown worker subcommand `{}`\n\n  mx worker list|spawn|open|send|capture|status|restart|kill\n",
+                    "unknown worker subcommand `{}`\n\n  mx worker list|spawn|open|send|capture|status|wait|restart|kill\n",
                     other
                 )),
             }
@@ -622,6 +624,8 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
             harness,
             task,
             dir,
+            resume: false,
+            fresh: false,
             created: None,
             orchestrator: None,
             parent: None,
@@ -713,15 +717,15 @@ fn trim_blank_edges(text: &str) -> String {
 fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
     let env_agent = env::var("MX_AGENT").ok().filter(|v| !v.trim().is_empty());
-    let (name, status) = match (args.first(), args.get(1), env_agent.as_deref()) {
-        (Some(a), Some(s), _) => (a.clone(), s.clone()),
-        (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => (a.to_string(), s.clone()),
-        _ => {
-            return Err(
-                "usage: mx status NAME STATE (or, inside an agent: mx status done)".to_string(),
-            )
-        }
-    };
+    let (name, status) =
+        match (args.first(), args.get(1), env_agent.as_deref()) {
+            (Some(a), Some(s), _) => (a.clone(), s.clone()),
+            (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => (a.to_string(), s.clone()),
+            _ => return Err(
+                "usage: mx worker status NAME STATE (or, inside an agent: mx worker status done)"
+                    .to_string(),
+            ),
+        };
     let agent = worker::set_status(root, &name, &status)?;
     println!("{} {}", agent.name, agent.status);
     Ok(0)
@@ -775,8 +779,27 @@ fn cmd_wait(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
-    let name = args.first().ok_or("mx restart needs an agent name")?;
-    let agent = worker::restart(root, cfg, tmux, name)?;
+    let mut name = None;
+    let mut fresh = false;
+    for arg in args {
+        match arg.as_str() {
+            "--fresh" => fresh = true,
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh]",
+                    other
+                ))
+            }
+            other => {
+                if name.is_some() {
+                    return Err("mx worker restart takes one worker name".to_string());
+                }
+                name = Some(other.to_string());
+            }
+        }
+    }
+    let name = name.ok_or("mx worker restart needs an agent name")?;
+    let agent = worker::restart(root, cfg, tmux, &name, fresh)?;
     println!("{} restarted in {}", agent.name, agent.session);
     Ok(0)
 }
@@ -1168,6 +1191,8 @@ fn handle_action(
                     harness,
                     task,
                     dir: None,
+                    resume: false,
+                    fresh: false,
                     created: None,
                     orchestrator: None,
                     parent: None,
@@ -1195,7 +1220,7 @@ fn handle_action(
             Ok(ActionFlow::Continue)
         }
         Action::Restart(name) => {
-            match worker::restart(root, &app.cfg, tmux, &name) {
+            match worker::restart(root, &app.cfg, tmux, &name, false) {
                 Ok(a) => app.toast = Some((format!("{} restarted", a.name), now_secs())),
                 Err(e) => app.toast = Some((e, now_secs())),
             }
