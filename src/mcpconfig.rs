@@ -9,6 +9,63 @@ pub fn mx_binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mx"))
 }
 
+/// `$CODEX_HOME`, or `~/.codex` when it is unset.
+fn codex_home() -> Result<PathBuf, String> {
+    let home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+        .ok_or("cannot locate CODEX_HOME or HOME")?;
+    crate::util::ensure_dir(&home)
+        .map_err(|e| format!("cannot create {}: {}", home.display(), e))?;
+    Ok(home)
+}
+
+/// Name of the per-worker Codex profile layer, or `None` for an install or
+/// preview call that has no worker identity.
+fn codex_profile_name(worker: &str, root: &Path) -> Option<String> {
+    if worker.trim().is_empty() {
+        return None;
+    }
+    Some(format!(
+        "mx-{}",
+        crate::util::slugify(&session_key(worker, root))
+    ))
+}
+
+/// Write the profile layer Codex loads with `--profile`. It carries the
+/// project trust entry; without it a fresh directory stops on "Trust this
+/// folder?" and never runs the task. Returns the file that was written.
+pub fn write_codex_profile(
+    root: &Path,
+    worker: &str,
+    dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let home = codex_home()?;
+    write_codex_profile_in(&home, root, worker, dir)
+}
+
+/// Same as [`write_codex_profile`] with an explicit home, so tests never touch
+/// the real `$CODEX_HOME`.
+fn write_codex_profile_in(
+    home: &Path,
+    root: &Path,
+    worker: &str,
+    dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let Some(profile) = codex_profile_name(worker, root) else {
+        return Ok(None);
+    };
+    let file = home.join(format!("{}.config.toml", profile));
+    let body = format!(
+        "[projects.{}]\ntrust_level = \"trusted\"\n",
+        toml_string(&dir.display().to_string())
+    );
+    crate::util::ensure_dir(home)
+        .map_err(|e| format!("cannot create {}: {}", home.display(), e))?;
+    atomic_write(&file, &body).map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+    Ok(Some(file))
+}
+
 /// Marker so re-installing updates our block instead of duplicating it.
 const INSTRUCTIONS_BEGIN: &str = "<!-- mx:begin -->";
 const INSTRUCTIONS_END: &str = "<!-- mx:end -->";
@@ -206,10 +263,24 @@ pub fn setup_in(
             // inherits MX_AGENT and records the right parent. That requires a
             // per-invocation config, which makes Codex run embedded: say so
             // explicitly with --no-daemon to avoid the shared-server warning.
+            // A worker also gets a private profile layer. It carries the
+            // project trust entry that suppresses Codex's "Trust this
+            // folder?" prompt: no launch flag disables that prompt, and a `-c`
+            // override was not enough. The file is written by the launch path
+            // (worker::spawn), so install and inspection never touch the
+            // user's CODEX_HOME.
+            let profile = codex_profile_name(worker, root);
+            let profile_args = match profile {
+                Some(name) => vec!["--profile".into(), name],
+                None => vec![],
+            };
             let args = format!(
                 // No `env` table: MCP servers must inherit the worker's
                 // environment so MX_AGENT (the parent) survives. Declaring env
                 // replaces it, which silently flattened the tree.
+                // `default_tools_approval_mode = "approve"` only matters when
+                // the worker runs with an approval policy that can prompt. A
+                // worker launched with `-a never` (mx's default) never asks.
                 "mcp_servers.mx={{command={},args=[\"mcp\",\"--self\",{}{}],startup_timeout_sec=10,tool_timeout_sec={},enabled_tools={},default_tools_approval_mode=\"approve\"}}",
                 toml_string(&mx_s),
                 toml_string(worker),
@@ -222,13 +293,17 @@ pub fn setup_in(
                 enabled_tools_toml(),
             );
             Ok(McpSetup {
-                args: vec![
-                    "--no-daemon".into(),
-                    "-c".into(),
-                    args,
-                    "-c".into(),
-                    "approval_policy=\"never\"".into(),
-                ],
+                args: [
+                    vec!["--no-daemon".into()],
+                    profile_args,
+                    vec![
+                        "-c".into(),
+                        args,
+                        "-c".into(),
+                        "approval_policy=\"never\"".into(),
+                    ],
+                ]
+                .concat(),
                 files: vec![],
             })
         }
@@ -686,16 +761,14 @@ pub fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, 
             Ok(files)
         }
         "codex" => {
-            let home = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
-                .ok_or("cannot locate CODEX_HOME or HOME")?;
+            let home = codex_home()?;
             let config = home.join("config.toml");
-            crate::util::ensure_dir(&home)
-                .map_err(|e| format!("cannot create {}: {}", home.display(), e))?;
             let mx = mx_binary().display().to_string();
             let root_s = root.display().to_string();
             let block = format!(
+                // `approve` is inert under an `approval_policy = "never"`
+                // worker; it still guards a globally installed server running
+                // with an interactive policy.
                 "\n[mcp_servers.mx]\ncommand = {}\nargs = [\"mcp\", \"--root\", {}]\nstartup_timeout_sec = 10\ntool_timeout_sec = {}\nenabled_tools = {}\ndefault_tools_approval_mode = \"approve\"\n",
                 toml_string(&mx),
                 toml_string(&root_s),
@@ -1041,6 +1114,41 @@ mod tests {
             .join(",");
         assert_eq!(block, format!("[{}]", expected));
         assert!(!block.contains("back_to_orchestrator"));
+    }
+
+    #[test]
+    fn codex_profile_carries_the_project_trust_entry() {
+        let home = std::env::temp_dir().join(format!("mx-profhome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let root = std::env::temp_dir().join("proj");
+        let file = write_codex_profile_in(&home, &root, "reviewer", &root)
+            .unwrap()
+            .expect("a worker must get a profile");
+        let body = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            body,
+            format!(
+                "[projects.{}]\ntrust_level = \"trusted\"\n",
+                toml_string("/tmp/proj")
+            )
+        );
+        // An install/preview call has no worker identity and writes nothing.
+        assert!(write_codex_profile_in(&home, &root, "", &root)
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_setup_uses_the_profile_and_never_writes_it() {
+        let root = std::env::temp_dir().join("prof-setup");
+        let setup = setup_in(&root, "codex", "child", "parent", &root).unwrap();
+        let joined = setup.args.join(" ");
+        assert!(joined.contains("--profile mx-child"), "{joined}");
+        assert!(
+            setup.files.is_empty(),
+            "setup must not create CODEX_HOME files"
+        );
     }
 
     #[test]

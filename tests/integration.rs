@@ -292,6 +292,20 @@ fn init_creates_config_and_orchestrator_notes() {
     let cfg = fs::read_to_string(p.dir.join(".multiplexeur/config.toml")).unwrap();
     assert!(cfg.contains("[harnesses.claude]"));
     assert!(cfg.contains("prompt = \"{task}\""));
+    // The generated Codex block must not repeat the silent-stall bug: without
+    // approval flags a worker waits on its first command, and without
+    // --no-alt-screen capture only sees the visible screen.
+    let codex = cfg.split("[harnesses.codex]").nth(1).unwrap();
+    let codex = codex.split("[harnesses.").next().unwrap();
+    for flag in [
+        "\"-a\"",
+        "\"never\"",
+        "\"-s\"",
+        "\"workspace-write\"",
+        "\"--no-alt-screen\"",
+    ] {
+        assert!(codex.contains(flag), "{flag} missing from:\n{codex}");
+    }
 }
 
 #[test]
@@ -1041,4 +1055,50 @@ fn prime_status_falls_back_to_tmux_when_the_roster_fails() {
         err.contains("Prime Agent session roster unavailable"),
         "{err}"
     );
+}
+
+#[test]
+fn doctor_warns_about_an_unattended_codex_misconfiguration() {
+    let p = Project::new("doctor-codex");
+    fs::create_dir_all(p.dir.join(".multiplexeur")).unwrap();
+    fs::write(
+        p.dir.join(".multiplexeur/config.toml"),
+        // `args = []` is what an older mx wrote: it inherits nothing, so the
+        // worker would launch with no approval flag and no --no-alt-screen.
+        "[general]\ndefault_harness = \"codex\"\n\n[harnesses.codex]\ncommand = \"echo\"\nargs = []\nprompt = \"{task}\"\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "doctor must warn, not fail: {err}");
+    assert!(out.contains("no approval flag"), "{out}");
+    assert!(out.contains("--no-alt-screen"), "{out}");
+}
+
+#[test]
+fn doctor_still_warns_for_on_request_approval() {
+    let p = Project::new("doctor-codex-ask");
+    fs::create_dir_all(p.dir.join(".multiplexeur")).unwrap();
+    fs::write(
+        p.dir.join(".multiplexeur/config.toml"),
+        "[general]\ndefault_harness = \"codex\"\n\n[harnesses.codex]\ncommand = \"echo\"\nargs = [\"-a\", \"on-request\", \"--no-alt-screen\"]\nprompt = \"{task}\"\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("no approval flag"), "{out}");
+}
+
+#[test]
+fn doctor_accepts_an_unattended_codex_configuration() {
+    let p = Project::new("doctor-codex-ok");
+    fs::create_dir_all(p.dir.join(".multiplexeur")).unwrap();
+    fs::write(
+        p.dir.join(".multiplexeur/config.toml"),
+        "[general]\ndefault_harness = \"codex\"\n\n[harnesses.codex]\ncommand = \"echo\"\nargs = [\"-a\", \"never\", \"-s\", \"workspace-write\", \"--no-alt-screen\"]\nprompt = \"{task}\"\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "{err}");
+    assert!(!out.contains("no approval flag"), "{out}");
+    assert!(!out.contains("no --no-alt-screen"), "{out}");
 }

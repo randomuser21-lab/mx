@@ -248,6 +248,12 @@ pub fn spawn(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     let prime_id_text = prime_session_id.clone().unwrap_or_default();
+    if crate::mcpconfig::harness_kind(&harness.name) == "codex" {
+        // Codex asks "Trust this folder?" on a directory it has not seen and
+        // stops there. The prompt only disappears when the trust entry is in
+        // an effective config layer, so the launch owns writing it.
+        crate::mcpconfig::write_codex_profile(root, name, &dir)?;
+    }
     let vars = Vars {
         name,
         task: &task,

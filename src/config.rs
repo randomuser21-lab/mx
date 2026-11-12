@@ -103,7 +103,17 @@ impl Default for Config {
                     name: "codex".into(),
                     label: "Codex".into(),
                     command: "codex".into(),
-                    args: vec![],
+                    // A worker must run unattended, and it must keep its
+                    // scrollback: Codex's alternate screen leaves the tmux
+                    // history empty, which blinds `mx worker capture`,
+                    // `read_worker` and the wait heuristic.
+                    args: vec![
+                        "-a".into(),
+                        "never".into(),
+                        "-s".into(),
+                        "workspace-write".into(),
+                        "--no-alt-screen".into(),
+                    ],
                     prompt: "{task}".into(),
                     // A worker launched by mx needs the brief in its own argv:
                     // the installed config is shared, while the brief names the
@@ -810,18 +820,19 @@ pub fn default_config_text() -> String {
         out.push_str(&format!("[harnesses.{}]\n", h.name));
         out.push_str(&format!("label = \"{}\"\n", h.label));
         out.push_str(&format!("command = \"{}\"\n", h.command));
-        out.push_str("args = []\n");
+        // The harness's own args matter: Codex blocks on an approval prompt
+        // and loses its scrollback unless it is launched unattended with
+        // --no-alt-screen. Writing a blanket `args = []` silently dropped
+        // them for every project created by `mx init`.
+        out.push_str(&format!("args = {}\n", toml_string_array(&h.args)));
         out.push_str("prompt = \"{task}\"   # empty string = open interactively\n");
         if h.brief_args.is_empty() {
             out.push_str("brief_args = []\n");
         } else {
-            let args = h
-                .brief_args
-                .iter()
-                .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!("brief_args = [{}]\n", args));
+            out.push_str(&format!(
+                "brief_args = {}\n",
+                toml_string_array(&h.brief_args)
+            ));
         }
         if !h.resume_args.is_empty() {
             let args = h
@@ -835,6 +846,16 @@ pub fn default_config_text() -> String {
         out.push('\n');
     }
     out
+}
+
+/// Render a string list as a TOML array. Backslashes and quotes must survive
+/// a re-parse, or `mx init` could write a config it then refuses to load.
+fn toml_string_array(values: &[String]) -> String {
+    let items: Vec<String> = values
+        .iter()
+        .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    format!("[{}]", items.join(", "))
 }
 
 pub fn orchestrator_instructions() -> String {
@@ -1114,5 +1135,51 @@ mod tests {
         }
         assert!(!brief_text.contains("mx status done"));
         assert!(!instructions.contains("mx status done"));
+    }
+
+    #[test]
+    fn codex_defaults_run_unattended_and_keep_scrollback() {
+        let cfg = Config::default();
+        let codex = cfg.harness("codex").unwrap();
+        assert_eq!(
+            codex.args,
+            vec!["-a", "never", "-s", "workspace-write", "--no-alt-screen"]
+        );
+    }
+
+    #[test]
+    fn generated_config_writes_the_harness_args() {
+        let text = default_config_text();
+        let codex = text.split("[harnesses.codex]").nth(1).unwrap();
+        let codex = codex.split("[harnesses.").next().unwrap();
+        assert!(
+            codex.contains(r#"args = ["-a", "never", "-s", "workspace-write", "--no-alt-screen"]"#),
+            "{codex}"
+        );
+        // The other harnesses keep an explicit empty list rather than losing
+        // the key: a missing key inherits the default, which is not the same.
+        let claude = text.split("[harnesses.claude]").nth(1).unwrap();
+        let claude = claude.split("[harnesses.").next().unwrap();
+        assert!(claude.contains("args = []"), "{claude}");
+    }
+
+    #[test]
+    fn generated_config_round_trips_through_the_parser() {
+        let layer = parse(&default_config_text()).unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        assert_eq!(
+            cfg.harness("codex").unwrap().args,
+            vec!["-a", "never", "-s", "workspace-write", "--no-alt-screen"]
+        );
+    }
+
+    #[test]
+    fn toml_arrays_escape_quotes_and_backslashes() {
+        let values = ["a\\b".to_string(), "say \"hi\"".to_string()];
+        let text = format!("[harnesses.x]\nargs = {}\n", toml_string_array(&values));
+        let layer = parse(&text).unwrap();
+        assert_eq!(layer.harnesses[0].args.as_deref(), Some(&values[..]));
     }
 }

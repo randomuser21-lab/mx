@@ -22,7 +22,7 @@ brief_args = ["--append-system-prompt", "{brief}"]
 [harnesses.codex]
 label = "Codex"
 command = "codex"
-args = ["-a", "never", "-s", "workspace-write"]
+args = ["-a", "never", "-s", "workspace-write", "--no-alt-screen"]
 prompt = "{task}"   # empty string = open interactively
 brief_args = ["-c", "developer_instructions={brief}"]
 
