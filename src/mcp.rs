@@ -196,12 +196,13 @@ impl Server {
                         fresh: false,
                         created: None,
                         orchestrator: None,
-                        // `--parent` wins over the environment: Codex may not
-                        // forward MX_AGENT to the MCP child, which flattened
-                        // the tree even though the spawn site knew the worker.
-                        parent: if !self.parent.is_empty() {
-                            Some(self.parent.clone())
-                        } else if self.agent.is_empty() {
+                        // The caller is the parent, not the caller's own
+                        // parent. Using `self.parent` made every grandchild
+                        // appear under its grandparent and flattened the
+                        // tree by one level. `self.agent` is authoritative
+                        // here: it comes from --self or MX_AGENT, not from
+                        // the MCP child environment.
+                        parent: if self.agent.is_empty() {
                             None
                         } else {
                             Some(self.agent.clone())
@@ -240,20 +241,10 @@ impl Server {
                         a.status = "waiting".to_string();
                     }
                 }
-                let items: Vec<String> = workers
-                    .iter()
-                    .map(|a| {
-                        format!(
-                            "{{\"name\":{},\"harness\":{},\"status\":{},\"session\":{},\"task\":{},\"parent\":{}}}",
-                            registry::json_string(&a.name),
-                            registry::json_string(&a.harness),
-                            registry::json_string(a.status_label()),
-                            registry::json_string(&a.session),
-                            registry::json_string(&a.task),
-                            registry::json_string(&a.parent)
-                        )
-                    })
-                    .collect();
+                // Same serializer as the CLI list: a second, hand-written
+                // subset silently drifted from the registry and hid
+                // depth/socket from every MCP consumer.
+                let items: Vec<String> = workers.iter().map(registry::to_json_line).collect();
                 // Report a finished harness as finished: a Codex worker keeps
                 // its session and its pane stays alive after it replies, so
                 // "running" would make callers poll forever.
@@ -272,6 +263,8 @@ impl Server {
             "read_worker" => {
                 let name = string_arg(args, "name")?;
                 let a = find(&self.root, &name)?;
+                // has_session is true for a dead pane too (remain-on-exit),
+                // and capturing that pane returns the harness final output.
                 let output = if self.tmux.has_session(&a.session) {
                     crate::util::sanitize_terminal_text(&self.tmux.capture(&a.session, 80)?)
                 } else {
@@ -652,4 +645,5 @@ mod tests {
         assert!(response.contains("calling_agent"));
         let _ = std::fs::remove_dir_all(&root);
     }
+
 }

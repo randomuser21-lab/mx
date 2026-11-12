@@ -433,7 +433,7 @@ fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
             for file in files {
                 println!("  {}", file.display());
             }
-            match harness_kind(harness).as_str() {
+            match mcpconfig::harness_kind(harness).as_str() {
                 "codex" => println!("  restart codex, then check with `codex mcp list`"),
                 "claude" => println!("  restart claude in this project, then check with `/mcp`"),
                 "prime" => {
@@ -448,16 +448,6 @@ fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
         }
         Err(e) => Err(e),
     }
-}
-
-fn harness_kind(name: &str) -> String {
-    let lower = name.to_ascii_lowercase();
-    for known in ["claude", "codex", "prime", "pi", "omp"] {
-        if lower.contains(known) {
-            return known.to_string();
-        }
-    }
-    lower
 }
 
 #[cfg(test)]
@@ -542,7 +532,7 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let mut workers = registry::list(root)?;
     // Only Prime consumers need the config at this point; a project without
     // Prime workers must keep listing even if the file has become invalid.
-    let cfg = if workers.iter().any(|w| w.harness == "prime") {
+    let cfg = if workers.iter().any(|w| worker::is_prime(&w.harness)) {
         Some(Config::load(root)?)
     } else {
         None
@@ -696,8 +686,11 @@ fn cmd_capture(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String>
             .ok_or("--lines needs a number")?;
     }
     let agent = find_agent(root, name)?;
-    if !tmux.session_live(&agent.session) {
-        return Err(format!("worker `{}` is not running", agent.name));
+    // remain-on-exit keeps the pane after the harness exits, and that final
+    // output is exactly what an orchestrator wants to read. Refusing here
+    // made the CLI disagree with the MCP `read_worker` tool.
+    if !tmux.has_session(&agent.session) {
+        return Err(format!("worker `{}` has no session", agent.name));
     }
     let raw = tmux.capture(&agent.session, lines)?;
     let mut clean = sanitize_terminal_text(&raw);
@@ -732,7 +725,12 @@ fn trim_blank_edges(text: &str) -> String {
 
 fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
-    let env_agent = env::var("MX_AGENT").ok().filter(|v| !v.trim().is_empty());
+    // MX_AGENT is lost in some harness subagent environments; MX_WORKER is
+    // the stable fallback mx sets for exactly that case.
+    let env_agent = env::var("MX_AGENT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()));
     let (name, status) =
         match (args.first(), args.get(1), env_agent.as_deref()) {
             (Some(a), Some(s), _) => (a.clone(), s.clone()),
@@ -1019,9 +1017,12 @@ fn refresh_statuses_inner(
         let entry = dead.entry(session).or_insert(true);
         *entry = *entry && pane.dead;
     }
-    let needs_prime = prime && workers.iter().any(|w| w.harness == "prime");
+    let needs_prime = prime && workers.iter().any(|w| worker::is_prime(&w.harness));
     let prime_snapshot = if needs_prime {
-        cfg.harness("prime").map(crate::prime::snapshot)
+        cfg.harnesses
+            .iter()
+            .find(|h| worker::is_prime(&h.name))
+            .map(crate::prime::snapshot)
     } else {
         None
     };
@@ -1039,7 +1040,7 @@ fn refresh_statuses_inner(
     for worker in workers.iter_mut() {
         let pane_live = sessions.contains(&worker.session)
             && !dead.get(&worker.session).copied().unwrap_or(false);
-        if worker.harness == "prime"
+        if worker::is_prime(&worker.harness)
             && !matches!(worker.status.as_str(), "killed" | "done" | "error")
         {
             if let Some(snapshot) = prime_ready {

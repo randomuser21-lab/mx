@@ -147,7 +147,10 @@ pub fn spawn(
         )
     })?;
     let task = request.task.trim().to_string();
-    let is_prime = harness.name == "prime";
+    // Configured aliases such as `prime-fast` resolve through the same
+    // classifier as the built-in name; an exact match skipped identity
+    // tracking and resume for every alias.
+    let is_prime = is_prime(&harness.name);
     // A record can outlive its transcript (user cleanup, a different agent
     // dir, or a daemon-only fixture). Probe the path, but keep the identity:
     // the file may be materialized between this check and the daemon open.
@@ -175,7 +178,12 @@ pub fn spawn(
     let parent = request
         .parent
         .filter(|p| !p.trim().is_empty())
+        // MX_AGENT is the harness-facing identity and can disappear inside a
+        // harness subagent. MX_WORKER is set by mx for exactly that case and
+        // remains stable, so a grandchild stays under the worker that
+        // actually spawned it instead of being reparented to the root.
         .or_else(|| env::var("MX_AGENT").ok().filter(|p| !p.trim().is_empty()))
+        .or_else(|| env::var("MX_WORKER").ok().filter(|p| !p.trim().is_empty()))
         .unwrap_or_default();
     let parent = if parent == name {
         String::new()
@@ -447,7 +455,7 @@ pub fn adopt_prime_identities(
         }
     }
     for worker in workers.iter_mut() {
-        if worker.harness != "prime" {
+        if crate::mcpconfig::harness_kind(&worker.harness) != "prime" {
             continue;
         }
         if worker.prime_session_id.is_some() {
@@ -503,6 +511,13 @@ pub fn is_omp(harness: &str) -> bool {
     harness == "omp"
 }
 
+/// True when a worker's harness is Prime Agent, including configured aliases
+/// such as `prime-fast`. Every path that needs the daemon (spawn discovery,
+/// refresh, wait, restore) must use this rather than an exact name match.
+pub fn is_prime(harness: &str) -> bool {
+    crate::mcpconfig::harness_kind(harness) == "prime"
+}
+
 /// Recreate a worker from its saved record, without touching a live session.
 /// Used by restart and by restore after a reboot.
 fn respawn_record(
@@ -531,7 +546,7 @@ fn respawn_record(
         )
     })?;
     let prime_resume = !fresh
-        && harness.name == "prime"
+        && is_prime(&harness.name)
         && old
             .prime_session_file
             .as_ref()
@@ -641,11 +656,17 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
     // ago, especially after a resume changed that id.
     let needs_prime = subtree
         .iter()
-        .any(|w| w.harness == "prime" && crate::prime::has_identity(w));
+        .any(|w| is_prime(&w.harness) && crate::prime::has_identity(w));
     let (prime_harness, prime_snapshot) = if needs_prime {
         let cfg = Config::load(root)?;
-        let harness = cfg
-            .harness("prime")
+        // Use the worker's own configured harness: an alias may point at a
+        // different binary or agent dir, and the daemon roster must come
+        // from the same installation that owns the session.
+        let harness = subtree
+            .iter()
+            .find(|w| is_prime(&w.harness) && crate::prime::has_identity(w))
+            .and_then(|w| cfg.harness(&w.harness))
+            .or_else(|| cfg.harness("prime"))
             .ok_or("Prime harness is no longer configured")?
             .clone();
         let snapshot = crate::prime::load(&harness);
@@ -654,7 +675,7 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
         (None, None)
     };
     for worker in subtree {
-        if worker.harness == "prime" && crate::prime::has_identity(&worker) {
+        if is_prime(&worker.harness) && crate::prime::has_identity(&worker) {
             let harness = prime_harness
                 .as_ref()
                 .expect("prime harness loaded for a Prime worker");
@@ -737,10 +758,16 @@ pub fn wait(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
     let prime_cfg = Config::load(root)?;
-    let prime_harness = prime_cfg.harness("prime").cloned();
+    // A project may configure a Prime alias instead of the built-in name.
+    // Resolve it from the selected workers, with the built-in as fallback.
+    let prime_harness = prime_cfg
+        .harnesses
+        .iter()
+        .find(|h| is_prime(&h.name))
+        .cloned();
     let needs_prime = crate::registry::list(root)?
         .iter()
-        .any(|w| w.harness == "prime" && selected(w) && crate::prime::has_identity(w));
+        .any(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w));
     let mut prime_snapshot = if needs_prime {
         prime_harness.as_ref().map(crate::prime::snapshot)
     } else {
@@ -751,7 +778,7 @@ pub fn wait(
         let workers = crate::registry::list(root)?;
         let has_prime = workers
             .iter()
-            .any(|w| w.harness == "prime" && selected(w) && crate::prime::has_identity(w));
+            .any(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w));
         if has_prime {
             if let Some(harness) = prime_harness.as_ref() {
                 prime_snapshot = Some(crate::prime::snapshot(harness));
@@ -770,7 +797,7 @@ pub fn wait(
                 if matches!(w.status.as_str(), "done" | "killed" | "error") {
                     return false;
                 }
-                if w.harness == "prime" && crate::prime::has_identity(w) {
+                if is_prime(&w.harness) && crate::prime::has_identity(w) {
                     // A Prime session outlives its client pane. Follow the
                     // daemon row; a saved/archived session is not pending. If
                     // the roster failed, fall back to the pane instead of
@@ -787,7 +814,7 @@ pub fn wait(
         let mut settled = Vec::new();
         let now = std::time::Instant::now();
         for w in workers.iter().filter(|w| pending.contains(&w.name)) {
-            if w.harness == "prime" && crate::prime::has_identity(w) {
+            if is_prime(&w.harness) && crate::prime::has_identity(w) {
                 let Some(row) = prime_snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot.row_for(w))

@@ -77,9 +77,11 @@ export default function mxExtension(pi: ExtensionAPI) {
     parameters: z.object({
       name: z.string().describe("Short unique name, for example auth-review"),
       harness: z
-        .enum(["claude", "codex", "pi", "omp"])
+        // mx defines the harnesses; a fixed enum here rejected valid
+        // configured aliases and the built-in Prime harness outright.
+        .string()
         .optional()
-        .describe("Harness to run in the worker"),
+        .describe("Harness to run in the worker (defaults to general.default_harness)"),
       task: z.string().describe("Self-contained work for the worker"),
       directory: z.string().optional().describe("Working directory"),
     }),

@@ -303,6 +303,10 @@ declare `policy: "allow"`, so a headless worker with
 has no equivalent extension API for tools, so MCP stdio is its native surface;
 the launch adds `tool_timeout_sec` and an `enabled_tools` allowlist.
 
+`spawn_worker` accepts any harness name configured in `.multiplexeur/config.toml`,
+so aliases such as `prime-fast` or a project-specific wrapper work the same way
+as the built-in names. Omit it to use `general.default_harness`.
+
 Workers started through mx never depend on those installs: Claude gets a private
 JSON file under `.multiplexeur/mcp/` carrying the worker's own name in argv,
 because Claude does not guarantee that an MCP child inherits the worker's

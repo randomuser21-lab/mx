@@ -71,6 +71,9 @@ esac
             .env_remove("MX_AGENT")
             .env_remove("MX_PROJECT")
             .env_remove("TMUX")
+            // Prime reads only user-level settings. Keep every test inside
+            // its temporary project instead of mutating the real ~/.prime.
+            .env("PRIME_AGENT_CODING_AGENT_DIR", self.dir.join("prime-agent-dir"))
             .output()
             .unwrap();
         (
@@ -94,6 +97,7 @@ esac
             .env_remove("MX_AGENT")
             .env_remove("MX_PROJECT")
             .env_remove("TMUX");
+        command.env("PRIME_AGENT_CODING_AGENT_DIR", self.dir.join("prime-agent-dir"));
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -107,6 +111,45 @@ esac
 
     fn logged(&self) -> String {
         fs::read_to_string(&self.logs).unwrap_or_default()
+    }
+
+    /// Run mx and feed one line to its stdin. The MCP server is line-framed,
+    /// so this exercises the real dispatch instead of a stubbed tool call.
+    fn run_stdin(&self, args: &[&str], input: &str, envs: &[(&str, &str)]) -> (bool, String, String) {
+        use std::io::Write;
+        let path = format!(
+            "{}:{}",
+            self.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut command = Command::new(mx());
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .env("PATH", path)
+            .env_remove("MX_AGENT")
+            .env_remove("MX_PROJECT")
+            .env_remove("TMUX")
+            .env("PRIME_AGENT_CODING_AGENT_DIR", self.dir.join("prime-agent-dir"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
     }
 
     /// Install a fake `prime-agent` that records every invocation and serves
@@ -572,6 +615,41 @@ fn deleting_a_parent_deletes_its_children() {
     assert!(!json.contains("\"name\":\"grand\""), "{json}");
 }
 
+/// A worker that spawns another must be its direct parent. Reading the
+/// caller parent instead attached the grandchild to the lead.
+#[test]
+fn mcp_spawn_records_the_calling_worker_as_parent() {
+    let p = Project::new("mcp-tree");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "child", "--task", "x"],
+        &[("MX_AGENT", "lead")],
+    );
+    assert!(ok, "{err}");
+    let request = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
+        "\"name\":\"spawn_worker\",\"arguments\":{\"name\":\"grand\",\"task\":\"x\"}}}\n"
+    );
+    let (ok, out, err) = p.run_stdin(
+        &["mcp", "--self", "child", "--parent", "lead"],
+        request,
+        &[],
+    );
+    assert!(ok, "{err}\n{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    let grand = json
+        .split("{\"name\":\"grand\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("grand missing: {json}"))
+        .split('}')
+        .next()
+        .unwrap();
+    assert!(grand.contains("\"parent\":\"child\""), "{grand}");
+    assert!(grand.contains("\"depth\":2"), "{grand}");
+}
+
 #[test]
 fn install_omp_writes_one_discoverable_extension() {
     let p = Project::new("inst-omp");
@@ -769,6 +847,21 @@ fn explicit_status_survives_a_stopped_session() {
     std::fs::write(p.dir.join("sessions"), "").unwrap();
     let (_, out, _) = p.run(&["list", "--json"]);
     assert!(out.contains("\"status\":\"done\""), "{out}");
+}
+
+/// A harness subagent can lose MX_AGENT but keeps MX_WORKER. Reporting
+/// completion must still resolve the worker instead of failing usage.
+#[test]
+fn status_done_falls_back_to_mx_worker() {
+    let p = Project::new("status-worker-env");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "solo", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run_env(&["worker", "status", "done"], &[("MX_WORKER", "solo")]);
+    assert!(ok, "{err}");
+    assert!(out.contains("solo done"), "{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"done\""), "{json}");
 }
 
 #[test]
