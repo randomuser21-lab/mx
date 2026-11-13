@@ -862,6 +862,8 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
         // still be able to clean it up by its derived filename.
         None if forget => {
             crate::registry::remove(root, name)?;
+            // Also clean the cursor: the record this worker owned is gone.
+            crate::inbox::remove_cursor(root, name)?;
             return Ok(());
         }
         None => return Err(format!("worker `{}` does not exist", name)),
@@ -934,6 +936,9 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
         }
         if forget {
             crate::registry::remove(root, &worker.name)?;
+            // The record is gone, so its inbox cursor would be an orphan:
+            // a later worker reusing the name must start from a clean slate.
+            crate::inbox::remove_cursor(root, &worker.name)?;
         } else {
             let mut worker = worker;
             worker.status = "killed".to_string();

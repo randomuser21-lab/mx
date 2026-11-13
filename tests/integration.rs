@@ -440,6 +440,14 @@ fn restricted_worker_cannot_use_other_mx_commands() {
     let (ok, _, err) = p.run_env(&["worker", "list"], &env);
     assert!(!ok);
     assert!(err.contains("list_workers"), "{err}");
+    // Reading the inbox is reading a worker's report, so it needs the same
+    // capability as `capture`.
+    let (ok, _, err) = p.run_env(&["worker", "inbox", "child"], &env);
+    assert!(!ok);
+    assert!(err.contains("read_worker"), "{err}");
+    let (ok, _, err) = p.run_env(&["worker", "inbox", "--all"], &env);
+    assert!(!ok);
+    assert!(err.contains("read_worker"), "{err}");
     // A parent-only worker cannot spawn at all, so it cannot widen anything.
     let (ok, _, err) = p.run_env(
         &["worker", "spawn", "--name", "grand", "--task", "z", "--mx-tools", "all"],
@@ -1493,4 +1501,307 @@ fn doctor_accepts_an_unattended_codex_configuration() {
     assert!(ok, "{err}");
     assert!(!out.contains("no approval flag"), "{out}");
     assert!(!out.contains("no --no-alt-screen"), "{out}");
+}
+
+/// Append raw bytes to a worker's outbox, creating `sandbox/<name>/` the way
+/// a worker inside its own sandbox would.
+fn outbox_append(project: &Project, name: &str, text: &str) {
+    use std::io::Write;
+    let dir = project.dir.join("sandbox").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("OUTBOX.jsonl"))
+        .unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+fn spawn_one(p: &Project, name: &str) {
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", name, "--task", "x"]);
+    assert!(ok, "{err}");
+}
+
+/// The orchestrator reads each complete line exactly once: the first call
+/// returns everything appended so far, the second returns nothing.
+#[test]
+fn inbox_reads_appends_once_and_persists_the_cursor() {
+    let p = Project::new("inbox-once");
+    write_config(&p.dir);
+    spawn_one(&p, "reporter");
+    outbox_append(&p, "reporter", "{\"kind\":\"note\",\"what\":\"a\"}\n");
+    outbox_append(&p, "reporter", "{\"kind\":\"done\"}\n");
+    outbox_append(&p, "reporter", "{\"kind\":\"note\",\"what\":\"b\"}\n");
+
+    let (ok, out, err) = p.run(&["worker", "inbox", "reporter", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 3, "{out}");
+    assert!(out.contains("\"name\":\"reporter\""), "{out}");
+    assert!(out.contains("\"skipped\":0"), "{out}");
+    assert!(out.contains("\"json\":{\"kind\":\"done\"}"), "{out}");
+    assert!(out.contains("\"cursor\":\""), "cursor must be encoded: {out}");
+    // The cursor file lives beside the worker records.
+    let cursors: Vec<_> = fs::read_dir(p.dir.join(".multiplexeur/workers"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".inbox.cursor"))
+        .collect();
+    assert_eq!(cursors.len(), 1, "{cursors:?}");
+    let saved = fs::read_to_string(cursors[0].path()).unwrap();
+    assert!(saved.contains("\"byte_offset\""), "{saved}");
+    assert!(saved.contains("\"last_line\": 3"), "{saved}");
+
+    let (ok, out, err) = p.run(&["worker", "inbox", "reporter", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+    assert!(out.contains("\"skipped\":0"), "{out}");
+}
+
+/// A line without its newline is a write in progress: it stays invisible and
+/// the cursor must not pass it.
+#[test]
+fn inbox_waits_for_the_newline_before_returning_a_line() {
+    let p = Project::new("inbox-partial");
+    write_config(&p.dir);
+    spawn_one(&p, "writer");
+    outbox_append(&p, "writer", "{\"a\":1}");
+    let (ok, out, err) = p.run(&["worker", "inbox", "writer", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+    outbox_append(&p, "writer", "\n");
+    let (ok, out, err) = p.run(&["worker", "inbox", "writer", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+    assert!(out.contains("\"json\":{\"a\":1}"), "{out}");
+}
+
+/// A malformed line is never swallowed: it comes back with `json: null` and
+/// bumps `skipped`, and the rest of the read still works.
+#[test]
+fn inbox_reports_malformed_json_instead_of_failing() {
+    let p = Project::new("inbox-badjson");
+    write_config(&p.dir);
+    spawn_one(&p, "sloppy");
+    outbox_append(&p, "sloppy", "not json\n{\"kind\":\"ok\"}\n");
+    let (ok, out, err) = p.run(&["worker", "inbox", "sloppy", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"skipped\":1"), "{out}");
+    assert!(out.contains("\"line\":1,\"json\":null"), "{out}");
+    assert!(out.contains("\"line\":2,\"json\":{\"kind\":\"ok\"}"), "{out}");
+    // Human output names the problem instead of dropping the line.
+    let (ok, out, err) = p.run(&["worker", "inbox", "sloppy"]);
+    assert!(ok, "{err}");
+    assert!(out.is_empty(), "{out}");
+}
+
+/// A worker that never wrote anything is not an error; the JSON cursor is
+/// null so a caller can tell "no outbox" from "nothing new".
+#[test]
+fn inbox_without_an_outbox_succeeds_with_a_null_cursor() {
+    let p = Project::new("inbox-absent");
+    write_config(&p.dir);
+    spawn_one(&p, "quiet");
+    let (ok, out, err) = p.run(&["worker", "inbox", "quiet", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"cursor\":null"), "{out}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+    assert!(out.contains("\"skipped\":0"), "{out}");
+    // Human output points at the path a worker is expected to write.
+    let (ok, out, err) = p.run(&["worker", "inbox", "quiet"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("no OUTBOX.jsonl yet"), "{out}");
+    assert!(out.contains("sandbox/quiet/OUTBOX.jsonl"), "{out}");
+}
+
+/// An unknown worker name is a hard error, like every other worker command.
+#[test]
+fn inbox_rejects_an_unknown_worker() {
+    let p = Project::new("inbox-unknown");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "inbox", "nobody"]);
+    assert!(!ok);
+    assert!(err.contains("unknown worker 'nobody'"), "{err}");
+    let (ok, _, err) = p.run(&["worker", "inbox"]);
+    assert!(!ok);
+    assert!(err.contains("--all"), "{err}");
+    // A name combined with --all must not be silently ignored.
+    let (ok, _, err) = p.run(&["worker", "inbox", "nobody", "--all"]);
+    assert!(!ok);
+    assert!(err.contains("not both"), "{err}");
+}
+
+/// A replaced file (truncate then append) cannot use the stored offset: mx
+/// restarts from zero and says so on stderr.
+#[test]
+fn inbox_resets_after_truncation_with_a_warning() {
+    let p = Project::new("inbox-trunc");
+    write_config(&p.dir);
+    spawn_one(&p, "cycler");
+    outbox_append(
+        &p,
+        "cycler",
+        "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n",
+    );
+    let (ok, out, err) = p.run(&["worker", "inbox", "cycler", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 3, "{out}");
+    fs::write(
+        p.dir.join("sandbox/cycler/OUTBOX.jsonl"),
+        "{\"fresh\":true}\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["worker", "inbox", "cycler", "--json"]);
+    assert!(ok, "{err}");
+    assert!(err.contains("truncated, cursor reset"), "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+    assert!(out.contains("\"line\":1,\"json\":{\"fresh\":true}"), "{out}");
+}
+
+/// --reset replays the file from the beginning for exactly this call, then
+/// stores the resulting position so the next read is silent again.
+#[test]
+fn inbox_reset_replays_everything() {
+    let p = Project::new("inbox-reset");
+    write_config(&p.dir);
+    spawn_one(&p, "replayer");
+    outbox_append(&p, "replayer", "{\"n\":1}\n{\"n\":2}\n");
+    let (ok, _, err) = p.run(&["worker", "inbox", "replayer"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["worker", "inbox", "replayer", "--reset", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 2, "{out}");
+    let (ok, out, err) = p.run(&["worker", "inbox", "replayer", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+}
+
+/// --since replays from an explicit cursor without touching the stored one.
+#[test]
+fn inbox_since_replays_without_moving_the_cursor() {
+    let p = Project::new("inbox-since");
+    write_config(&p.dir);
+    spawn_one(&p, "sourced");
+    outbox_append(&p, "sourced", "{\"n\":1}\n");
+    let (ok, out, err) = p.run(&["worker", "inbox", "sourced", "--json"]);
+    assert!(ok, "{err}");
+    let cursor = out
+        .split("\"cursor\":\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    outbox_append(&p, "sourced", "{\"n\":2}\n");
+    // The zero cursor re-reads the first line as well.
+    let zero = "eyJvZmZzZXQiOjAsImxpbmUiOjB9";
+    let (ok, out, err) = p.run(&["worker", "inbox", "sourced", "--since", zero, "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 2, "{out}");
+    // The stored cursor still points after line 1, and --since moved nothing.
+    let saved: Vec<_> = fs::read_dir(p.dir.join(".multiplexeur/workers"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".inbox.cursor"))
+        .collect();
+    assert_eq!(saved.len(), 1);
+    let text = fs::read_to_string(saved[0].path()).unwrap();
+    assert!(text.contains("\"last_line\": 1"), "{text}");
+    // Re-reading from the cursor the caller just received returns only line 2.
+    let (ok, out, err) = p.run(&["worker", "inbox", "sourced", "--since", &cursor, "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+    assert!(out.contains("\"line\":2"), "{out}");
+    // The persisted position is unchanged by both replays.
+    let text = fs::read_to_string(saved[0].path()).unwrap();
+    assert!(text.contains("\"last_line\": 1"), "{text}");
+    // A malformed cursor is rejected.
+    let (ok, _, err) = p.run(&["worker", "inbox", "sourced", "--since", "nope"]);
+    assert!(!ok);
+    assert!(err.contains("base64") || err.contains("invalid"), "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker", "inbox", "sourced", "--since", "eyJvZmZzZXQiOjAsImxpbmUiOjB9", "--all",
+    ]);
+    assert!(!ok);
+    assert!(err.contains("--all"), "{err}");
+}
+
+/// --all returns the workers that actually have an outbox, and skips the rest.
+#[test]
+fn inbox_all_lists_only_workers_with_an_outbox() {
+    let p = Project::new("inbox-all");
+    write_config(&p.dir);
+    for name in ["alpha", "bravo", "charlie", "delta"] {
+        spawn_one(&p, name);
+    }
+    outbox_append(&p, "alpha", "{\"who\":\"alpha\"}\n");
+    outbox_append(&p, "bravo", "{\"who\":\"bravo\"}\n");
+    outbox_append(&p, "charlie", "not json\n");
+    // delta never wrote anything and must not appear.
+    let (ok, out, err) = p.run(&["worker", "inbox", "--all", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.starts_with("{\"workers\":{"), "{out}");
+    for name in ["alpha", "bravo", "charlie"] {
+        assert!(out.contains(&format!("\"{}\":{{", name)), "{}: {out}", name);
+    }
+    assert!(!out.contains("delta"), "{out}");
+    assert!(out.contains("\"skipped\":1"), "{out}");
+    // A second pass is silent for every worker.
+    let (ok, out, err) = p.run(&["worker", "inbox", "--all", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"lines\":[]").count(), 3, "{out}");
+    // Human output prefixes every message with its worker.
+    outbox_append(&p, "alpha", "{\"who\":\"alpha\"}\n");
+    let (ok, out, err) = p.run(&["worker", "inbox", "--all"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("alpha:2"), "{out}");
+}
+
+/// `list --json` announces which workers have an outbox, which is what a
+/// script uses to decide whether to read one.
+#[test]
+fn list_json_reports_has_outbox() {
+    let p = Project::new("inbox-list-flag");
+    write_config(&p.dir);
+    spawn_one(&p, "writer");
+    spawn_one(&p, "silent");
+    outbox_append(&p, "writer", "{\"a\":1}\n");
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    let writer = json.split("\"name\":\"writer\"").nth(1).unwrap();
+    assert!(writer.contains("\"has_outbox\":true"), "{json}");
+    let silent = json.split("\"name\":\"silent\"").nth(1).unwrap();
+    assert!(silent.contains("\"has_outbox\":false"), "{json}");
+}
+
+/// A killed worker keeps its record, so a late collection still works — the
+/// scenario the cursor exists for.
+#[test]
+fn inbox_reads_a_killed_worker_and_forget_drops_the_cursor() {
+    let p = Project::new("inbox-killed");
+    write_config(&p.dir);
+    spawn_one(&p, "gone");
+    let (ok, _, err) = p.run(&["worker", "kill", "gone"]);
+    assert!(ok, "{err}");
+    outbox_append(&p, "gone", "{\"kind\":\"done\"}\n");
+    let (ok, out, err) = p.run(&["worker", "inbox", "gone", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+    assert!(p.dir.join(".multiplexeur/workers").exists());
+    let cursors = |p: &Project| {
+        fs::read_dir(p.dir.join(".multiplexeur/workers"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".inbox.cursor"))
+            .count()
+    };
+    assert_eq!(cursors(&p), 1);
+    let (ok, _, err) = p.run(&["worker", "kill", "gone", "--forget"]);
+    assert!(ok, "{err}");
+    // The record and its cursor are both gone; the outbox file is untouched.
+    assert_eq!(cursors(&p), 0);
+    assert!(p.dir.join("sandbox/gone/OUTBOX.jsonl").is_file());
+    let (ok, _, err) = p.run(&["worker", "inbox", "gone"]);
+    assert!(!ok);
+    assert!(err.contains("unknown worker"), "{err}");
 }

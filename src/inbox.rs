@@ -1,0 +1,594 @@
+//! Worker inbox: read the JSONL outbox a worker writes from inside its
+//! sandbox.
+//!
+//! A worker leaves messages for its orchestrator in
+//! `<worker dir>/sandbox/<worker name>/OUTBOX.jsonl`, one JSON value per line,
+//! appended from inside the sandbox. `mx worker inbox` returns the complete
+//! lines that appeared since the last read and remembers where it stopped in
+//! `.multiplexeur/workers/<stem>.inbox.cursor`, so a crash or a restart never
+//! loses or duplicates a message it already returned. The outbox itself is
+//! only ever read: mx never writes, truncates or deletes it.
+use crate::registry::{self, Json, Worker};
+use crate::util::atomic_write;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+/// Byte position and line number after the last complete line returned.
+///
+/// The persisted file stores the fields under their long names
+/// (`byte_offset`, `last_line`); `encode`/`decode` turn a cursor into the
+/// opaque base64 value that `--json` prints and `--since` accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    /// Bytes consumed in OUTBOX.jsonl.
+    pub byte_offset: u64,
+    /// 1-based number of the last complete line consumed.
+    pub last_line: u64,
+}
+
+impl Cursor {
+    pub fn zero() -> Cursor {
+        Cursor {
+            byte_offset: 0,
+            last_line: 0,
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        let json = format!(
+            "{{\"offset\":{},\"line\":{}}}",
+            self.byte_offset, self.last_line
+        );
+        base64_encode(json.as_bytes())
+    }
+
+    pub fn decode(text: &str) -> Result<Cursor, String> {
+        // Every failure names the cursor: `--since` gets its value from a
+        // caller, and "invalid cursor" is what tells them which argument to
+        // fix instead of a bare JSON or UTF-8 complaint.
+        let failed = |detail: String| format!("invalid cursor: {}", detail);
+        let bytes = base64_decode(text.trim()).map_err(failed)?;
+        let text = String::from_utf8(bytes).map_err(|_| failed("not UTF-8".to_string()))?;
+        let value = Json::parse(&text).map_err(|e| failed(format!("not JSON: {}", e)))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| failed("not an object".to_string()))?;
+        let field = |key: &str| {
+            obj.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v)
+                .and_then(Json::as_u64)
+        };
+        Ok(Cursor {
+            byte_offset: field("offset").ok_or_else(|| failed("missing `offset`".to_string()))?,
+            last_line: field("line").ok_or_else(|| failed("missing `line`".to_string()))?,
+        })
+    }
+}
+
+/// One complete outbox line.
+#[derive(Clone, Debug)]
+pub struct InboxLine {
+    /// 1-based line number in OUTBOX.jsonl.
+    pub number: u64,
+    /// The line exactly as written, without the trailing newline.
+    pub text: String,
+    /// Parsed value; `None` when the line is not valid JSON.
+    pub parsed: Option<Json>,
+}
+
+impl InboxLine {
+    /// Compact JSON value, or `None` for a malformed line.
+    pub fn json_text(&self) -> Option<String> {
+        self.parsed.as_ref().map(Json::to_json)
+    }
+
+    /// `{"line":N,"json":VALUE}`; `json` is null on a malformed line.
+    pub fn to_json(&self) -> String {
+        match self.json_text() {
+            Some(text) => format!("{{\"line\":{},\"json\":{}}}", self.number, text),
+            None => format!("{{\"line\":{},\"json\":null}}", self.number),
+        }
+    }
+}
+
+/// What a read starts from and whether it moves the persisted cursor.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Explicit starting point from `--since`; bypasses the stored cursor.
+    pub since: Option<Cursor>,
+    /// Start from zero (`--reset`).
+    pub reset: bool,
+    /// Write the resulting cursor back. False for a non-destructive `--since`.
+    pub persist: bool,
+}
+
+pub struct Outcome {
+    /// Path of the OUTBOX.jsonl this read looked at.
+    pub path: PathBuf,
+    /// False when the worker has no OUTBOX.jsonl at all.
+    pub present: bool,
+    /// Encoded cursor after the read; absent when there is no file.
+    pub cursor: Option<String>,
+    pub lines: Vec<InboxLine>,
+    /// Complete lines that were not valid JSON.
+    pub skipped: usize,
+    /// Non-fatal problems: a truncated file, an unreadable cursor file.
+    pub warnings: Vec<String>,
+}
+
+impl Outcome {
+    pub fn lines_json(&self) -> String {
+        format!(
+            "[{}]",
+            self.lines
+                .iter()
+                .map(InboxLine::to_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+}
+
+/// `<worker dir>/sandbox/<worker name>/OUTBOX.jsonl`.
+pub fn outbox_path(worker: &Worker) -> PathBuf {
+    worker
+        .dir
+        .join("sandbox")
+        .join(&worker.name)
+        .join("OUTBOX.jsonl")
+}
+
+/// True when the worker has an outbox file, even an empty one. Reported as
+/// `has_outbox` by `mx worker list --json` and the MCP `list_workers` tool.
+pub fn has_outbox(worker: &Worker) -> bool {
+    outbox_path(worker).is_file()
+}
+
+/// `<root>/.multiplexeur/workers/<stem>.inbox.cursor`.
+pub fn cursor_path(root: &Path, name: &str) -> PathBuf {
+    registry::workers_dir(root).join(format!("{}.inbox.cursor", registry::file_stem(name)))
+}
+
+/// Drop the persisted cursor. Called by `mx worker kill --forget` so no orphan
+/// file outlives the record.
+pub fn remove_cursor(root: &Path, name: &str) -> Result<(), String> {
+    let path = cursor_path(root, name);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove {}: {}", path.display(), e)),
+    }
+}
+
+/// Read the complete lines this worker appended since the cursor.
+pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
+    let path = outbox_path(worker);
+    if !path.is_file() {
+        // A worker that wrote nothing is a normal state, not an error.
+        return Ok(Outcome {
+            path,
+            present: false,
+            cursor: None,
+            lines: Vec::new(),
+            skipped: 0,
+            warnings: Vec::new(),
+        });
+    }
+    // A consuming read is a read-modify-write of the cursor file, so it runs
+    // under the same project lock as the rest of the registry. Without it, two
+    // concurrent inboxes would start from the same offset and return the same
+    // lines twice, and a `kill --forget` finishing mid-read could have the
+    // cursor it deleted written back afterwards.
+    let _lock = if options.persist {
+        Some(registry::lock(root)?)
+    } else {
+        None
+    };
+    let mut warnings = Vec::new();
+    let (mut start, warning) = match options.since {
+        Some(since) => (since, None),
+        None if options.reset => (Cursor::zero(), None),
+        None => load_cursor(root, &worker.name),
+    };
+    warnings.extend(warning);
+    let mut file =
+        fs::File::open(&path).map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+    let size = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {}", path.display(), e))?
+        .len();
+    if start.byte_offset > size {
+        // The worker replaced or truncated the file: the stored position no
+        // longer means anything, so restart from the beginning.
+        warnings.push(format!("{}: truncated, cursor reset", path.display()));
+        start = Cursor::zero();
+    }
+    file.seek(SeekFrom::Start(start.byte_offset))
+        .map_err(|e| format!("cannot seek {}: {}", path.display(), e))?;
+    let mut buffer = Vec::new();
+    file.read_to_end(&mut buffer)
+        .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    // A line counts only once its newline arrived: the worker may be halfway
+    // through writing the last one.
+    let complete = match buffer.iter().rposition(|b| *b == b'\n') {
+        Some(last) => last + 1,
+        None => 0,
+    };
+    let mut lines = Vec::new();
+    let mut number = start.last_line + 1;
+    for chunk in buffer[..complete].split_inclusive(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(&chunk[..chunk.len() - 1])
+            .trim_end_matches('\r')
+            .to_string();
+        let parsed = Json::parse(&text).ok();
+        lines.push(InboxLine {
+            number,
+            text,
+            parsed,
+        });
+        number += 1;
+    }
+    let end = Cursor {
+        byte_offset: start.byte_offset + complete as u64,
+        last_line: number - 1,
+    };
+    if options.persist {
+        save_cursor(root, &worker.name, end)?;
+    }
+    let skipped = lines.iter().filter(|line| line.parsed.is_none()).count();
+    Ok(Outcome {
+        path,
+        present: true,
+        cursor: Some(end.encode()),
+        lines,
+        skipped,
+        warnings,
+    })
+}
+
+fn load_cursor(root: &Path, name: &str) -> (Cursor, Option<String>) {
+    let path = cursor_path(root, name);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Cursor::zero(), None),
+        Err(e) => {
+            return (
+                Cursor::zero(),
+                Some(format!("cannot read {}: {}", path.display(), e)),
+            )
+        }
+    };
+    let parsed = Json::parse(&text)
+        .ok()
+        .filter(|value| value.as_object().is_some());
+    let cursor = parsed.and_then(|value| {
+        let obj = value.as_object()?;
+        let field = |key: &str| {
+            obj.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v)
+                .and_then(Json::as_u64)
+        };
+        Some(Cursor {
+            byte_offset: field("byte_offset")?,
+            last_line: field("last_line").unwrap_or(0),
+        })
+    });
+    match cursor {
+        Some(cursor) => (cursor, None),
+        None => (
+            Cursor::zero(),
+            Some(format!(
+                "{}: unreadable inbox cursor, reading from the start",
+                path.display()
+            )),
+        ),
+    }
+}
+
+fn save_cursor(root: &Path, name: &str, cursor: Cursor) -> Result<(), String> {
+    registry::ensure_state(root)?;
+    let path = cursor_path(root, name);
+    let text = format!(
+        "{{\n  \"byte_offset\": {},\n  \"last_line\": {}\n}}\n",
+        cursor.byte_offset, cursor.last_line
+    );
+    atomic_write(&path, &text).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut bits: u32 = 0;
+    let mut held: u32 = 0;
+    for ch in text.chars() {
+        if ch == '=' || ch.is_ascii_whitespace() {
+            continue;
+        }
+        let value =
+            B64.iter()
+                .position(|b| *b as char == ch)
+                .ok_or_else(|| format!("invalid base64 character `{}`", ch))? as u32;
+        bits = ((bits << 6) | value) & 0xff_ffff;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("mx-inbox-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".multiplexeur/workers")).unwrap();
+        root
+    }
+
+    fn worker(root: &Path, name: &str) -> Worker {
+        Worker {
+            name: name.into(),
+            harness: "claude".into(),
+            task: String::new(),
+            dir: root.to_path_buf(),
+            session: format!("mx-{name}"),
+            created: 1,
+            updated: 1,
+            status: "running".into(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
+        }
+    }
+
+    fn append(worker: &Worker, text: &str) {
+        use std::io::Write;
+        let path = outbox_path(worker);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn read_now(root: &Path, worker: &Worker) -> Outcome {
+        read(
+            root,
+            worker,
+            &Options {
+                since: None,
+                reset: false,
+                persist: true,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn complete_lines_advance_the_cursor_and_partial_lines_wait() {
+        let root = project("partial");
+        let w = worker(&root, "w");
+        append(&w, "{\"a\":1}\n{\"b\":2}");
+        let first = read_now(&root, &w);
+        assert_eq!(first.lines.len(), 1);
+        assert_eq!(first.lines[0].number, 1);
+        assert_eq!(first.lines[0].json_text().as_deref(), Some("{\"a\":1}"));
+        assert_eq!(first.skipped, 0);
+        // The partial line is only returned once its newline arrived.
+        append(&w, "\n");
+        let second = read_now(&root, &w);
+        assert_eq!(second.lines.len(), 1);
+        assert_eq!(second.lines[0].number, 2);
+        assert_eq!(second.lines[0].text, "{\"b\":2}");
+        let third = read_now(&root, &w);
+        assert!(third.lines.is_empty());
+        assert_eq!(third.cursor, second.cursor);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_lines_are_returned_and_counted() {
+        let root = project("malformed");
+        let w = worker(&root, "w");
+        append(&w, "not json\n{\"ok\":true}\n");
+        let outcome = read_now(&root, &w);
+        assert_eq!(outcome.lines.len(), 2);
+        assert_eq!(outcome.skipped, 1);
+        assert!(outcome.lines[0].parsed.is_none());
+        assert_eq!(outcome.lines[0].to_json(), "{\"line\":1,\"json\":null}");
+        assert_eq!(
+            outcome.lines[1].to_json(),
+            "{\"line\":2,\"json\":{\"ok\":true}}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncation_resets_the_cursor_with_a_warning() {
+        let root = project("trunc");
+        let w = worker(&root, "w");
+        append(&w, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n");
+        assert_eq!(read_now(&root, &w).lines.len(), 3);
+        // Truncate and write a fresh line: the stored offset is now past EOF.
+        fs::write(outbox_path(&w), "{\"fresh\":true}\n").unwrap();
+        let second = read_now(&root, &w);
+        assert_eq!(second.lines.len(), 1);
+        assert_eq!(second.lines[0].number, 1);
+        assert_eq!(
+            second.lines[0].json_text().as_deref(),
+            Some("{\"fresh\":true}")
+        );
+        assert!(
+            second
+                .warnings
+                .iter()
+                .any(|w| w.contains("truncated, cursor reset")),
+            "{:?}",
+            second.warnings
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_outbox_is_not_an_error() {
+        let root = project("absent");
+        let w = worker(&root, "w");
+        let outcome = read_now(&root, &w);
+        assert!(!outcome.present);
+        assert_eq!(outcome.cursor, None);
+        assert!(outcome.lines.is_empty());
+        assert!(outcome.warnings.is_empty());
+        // Nothing is written for a worker that has no outbox yet.
+        assert!(!cursor_path(&root, "w").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn since_reads_from_a_given_cursor_without_persisting_it() {
+        let root = project("since");
+        let w = worker(&root, "w");
+        append(&w, "{\"n\":1}\n");
+        let first = read_now(&root, &w);
+        let saved = first.cursor.clone().unwrap();
+        append(&w, "{\"n\":2}\n{\"n\":3}\n");
+        // A targeted re-read from zero is non-destructive.
+        let replay = read(
+            &root,
+            &w,
+            &Options {
+                since: Some(Cursor::zero()),
+                reset: false,
+                persist: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(replay.lines.len(), 3);
+        // The stored cursor still points after line 1, not after the replay.
+        let after = read_now(&root, &w);
+        assert_eq!(after.lines.len(), 2);
+        assert_eq!(after.lines[0].number, 2);
+        assert_eq!(Cursor::decode(&saved).unwrap().byte_offset, 8);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_replays_the_whole_file() {
+        let root = project("reset");
+        let w = worker(&root, "w");
+        append(&w, "{\"n\":1}\n{\"n\":2}\n");
+        assert_eq!(read_now(&root, &w).lines.len(), 2);
+        assert!(read_now(&root, &w).lines.is_empty());
+        let replay = read(
+            &root,
+            &w,
+            &Options {
+                since: None,
+                reset: true,
+                persist: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(replay.lines.len(), 2);
+        assert!(read_now(&root, &w).lines.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_corrupt_cursor_file_starts_over_with_a_warning() {
+        let root = project("corrupt");
+        let w = worker(&root, "w");
+        append(&w, "{\"n\":1}\n{\"n\":2}\n");
+        fs::write(cursor_path(&root, "w"), "not json").unwrap();
+        let outcome = read_now(&root, &w);
+        assert_eq!(outcome.lines.len(), 2);
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("unreadable inbox cursor")),
+            "{:?}",
+            outcome.warnings
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cursor_encodes_as_opaque_base64() {
+        let cursor = Cursor {
+            byte_offset: 4231,
+            last_line: 17,
+        };
+        assert_eq!(cursor.encode(), "eyJvZmZzZXQiOjQyMzEsImxpbmUiOjE3fQ==");
+        assert_eq!(
+            Cursor::decode("eyJvZmZzZXQiOjQyMzEsImxpbmUiOjE3fQ==").unwrap(),
+            cursor
+        );
+        assert!(Cursor::decode("not base64!").is_err());
+        assert!(Cursor::decode(&base64_encode(b"{\"nope\":1}")).is_err());
+        assert!(Cursor::decode("").is_err());
+    }
+
+    /// Two readers of the same outbox must not both return the same lines.
+    /// The project lock serialises the read-modify-write of the cursor, so one
+    /// of the two calls returns everything and the other returns nothing.
+    #[test]
+    fn concurrent_reads_do_not_double_deliver() {
+        let root = project("race");
+        let w = worker(&root, "w");
+        let mut expected = String::new();
+        for n in 0..40 {
+            expected.push_str(&format!("{{\"n\":{}}}\n", n));
+        }
+        append(&w, &expected);
+        let (first, second) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| read_now(&root, &w).lines.len());
+            let two = scope.spawn(|| read_now(&root, &w).lines.len());
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert_eq!(
+            first + second,
+            40,
+            "each line must be delivered exactly once ({first} + {second})"
+        );
+        assert!(read_now(&root, &w).lines.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+}

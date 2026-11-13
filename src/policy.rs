@@ -124,6 +124,9 @@ pub fn tool_for_command<'a>(
     match subcommand {
         "list" | "ls" => Some("list_workers"),
         "capture" | "tail" | "read" => Some("read_worker"),
+        // The inbox is a second way to read a worker's report, so it needs
+        // the same capability as `capture`.
+        "inbox" => Some("read_worker"),
         "status" => Some("set_worker_status"),
         "wait" => Some("wait_workers"),
         "spawn" | "new" | "start" => Some("spawn_worker"),

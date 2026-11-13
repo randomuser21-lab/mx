@@ -1,4 +1,5 @@
 mod config;
+mod inbox;
 mod mcp;
 mod mcpconfig;
 mod policy;
@@ -37,6 +38,8 @@ Usage:
   mx worker open NAME       jump into a worker session
   mx worker send NAME TEXT  send a prompt to a worker
   mx worker capture NAME    read a worker terminal
+  mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
+                             read what workers wrote to their OUTBOX.jsonl
   mx worker status NAME STATE  running|waiting|done|error|paused|killed
   mx worker status done     (from a worker: uses MX_AGENT)
   mx worker wait [NAME...]  wait for workers to finish
@@ -133,6 +136,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                         | "capture"
                         | "read"
                         | "tail"
+                        | "inbox"
                         | "status"
                         | "wait"
                         | "restart"
@@ -209,12 +213,13 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "open" | "attach" | "go" => cmd_open(&root, &tmux, sub_args),
                 "send" | "message" => cmd_send(&root, &tmux, sub_args),
                 "capture" | "tail" | "read" => cmd_capture(&root, &tmux, sub_args),
+                "inbox" => cmd_inbox(&root, sub_args),
                 "status" => cmd_status(&root, sub_args),
                 "restart" => cmd_restart(&root, &cfg, &tmux, sub_args),
                 "wait" => cmd_wait(&root, &tmux, sub_args),
                 "kill" | "rm" | "delete" => cmd_kill(&root, &tmux, sub_args),
                 other => Err(format!(
-                    "unknown worker subcommand `{}`\n\n  mx worker list|spawn|open|send|capture|status|wait|restart|kill\n",
+                    "unknown worker subcommand `{}`\n\n  mx worker list|spawn|open|send|capture|inbox|status|wait|restart|kill\n",
                     other
                 )),
             }
@@ -801,6 +806,159 @@ fn trim_blank_edges(text: &str) -> String {
         lines.pop();
     }
     lines.join("\n")
+}
+
+/// `mx worker inbox`: read the JSONL outbox a worker writes from inside its
+/// sandbox, advancing a persisted cursor so messages are read exactly once.
+/// Pull-only and read-only: the outbox itself is never modified.
+fn cmd_inbox(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut name: Option<String> = None;
+    let mut all = false;
+    let mut json = false;
+    let mut since: Option<inbox::Cursor> = None;
+    let mut reset = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => {
+                all = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--reset" => {
+                reset = true;
+                i += 1;
+            }
+            "--since" => {
+                let value = args.get(i + 1).ok_or("--since needs a cursor")?;
+                since = Some(inbox::Cursor::decode(value)?);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown inbox option `{}`\n\nusage: mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]",
+                    other
+                ))
+            }
+            other => {
+                if name.is_some() {
+                    return Err("mx worker inbox takes one worker name".to_string());
+                }
+                name = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let options = inbox::Options {
+        since,
+        reset,
+        // A replay from an explicit cursor must not move the stored position;
+        // a plain read and --reset both persist where they stopped.
+        persist: since.is_none(),
+    };
+    if since.is_some() && all {
+        return Err("--since takes one worker; it cannot be combined with --all".to_string());
+    }
+    if name.is_some() && all {
+        // Silently ignoring the name would read every worker while the caller
+        // believes it asked for one.
+        return Err("mx worker inbox takes a name or --all, not both".to_string());
+    }
+    if since.is_some() && reset {
+        return Err("--since and --reset both choose a starting point; use one".to_string());
+    }
+    if all {
+        let mut results = Vec::new();
+        for worker in registry::list(root)? {
+            // Only workers that actually have an outbox appear in the dict.
+            if !inbox::has_outbox(&worker) {
+                continue;
+            }
+            let outcome = inbox::read(root, &worker, &options)?;
+            for warning in &outcome.warnings {
+                eprintln!("warning: {}", warning);
+            }
+            results.push((worker.name.clone(), outcome));
+        }
+        if json {
+            let items: Vec<String> = results
+                .iter()
+                .map(|(name, outcome)| {
+                    format!(
+                        "{}:{{\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
+                        registry::json_string(name),
+                        outcome
+                            .cursor
+                            .as_ref()
+                            .map(|c| registry::json_string(c))
+                            .unwrap_or_else(|| "null".to_string()),
+                        outcome.lines_json(),
+                        outcome.skipped
+                    )
+                })
+                .collect();
+            println!("{{\"workers\":{{{}}}}}", items.join(","));
+        } else {
+            for (name, outcome) in &results {
+                print_inbox_lines(name, outcome, &mut std::io::stdout());
+            }
+        }
+        return Ok(0);
+    }
+    let name = name.ok_or("mx worker inbox needs a worker name or --all")?;
+    let worker =
+        registry::find(root, &name)?.ok_or_else(|| format!("unknown worker '{}'", name))?;
+    let outcome = inbox::read(root, &worker, &options)?;
+    for warning in &outcome.warnings {
+        eprintln!("warning: {}", warning);
+    }
+    if json {
+        println!(
+            "{{\"name\":{},\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
+            registry::json_string(&worker.name),
+            outcome
+                .cursor
+                .as_ref()
+                .map(|c| registry::json_string(c))
+                .unwrap_or_else(|| "null".to_string()),
+            outcome.lines_json(),
+            outcome.skipped
+        );
+    } else {
+        // Human output distinguishes "nothing new" (silence) from "this
+        // worker never wrote anything", which JSON consumers read from the
+        // null cursor instead.
+        if outcome.present {
+            print_inbox_lines(&worker.name, &outcome, &mut std::io::stdout());
+        } else {
+            println!(
+                "{}: no OUTBOX.jsonl yet ({})",
+                worker.name,
+                outcome.path.display()
+            );
+        }
+    }
+    Ok(0)
+}
+
+/// Human output: one prefixed line per message. A malformed line still
+/// prints, marked as such, so nothing is swallowed silently.
+fn print_inbox_lines(name: &str, outcome: &inbox::Outcome, out: &mut impl std::io::Write) {
+    for line in &outcome.lines {
+        let text = crate::util::display_safe(&line.text, false);
+        match line.json_text() {
+            Some(json) => {
+                let _ = writeln!(out, "{}:{}  {}", name, line.number, json);
+            }
+            None => {
+                let _ = writeln!(out, "{}:{}  invalid JSON: {}", name, line.number, text);
+            }
+        }
+    }
+    let _ = out.flush();
 }
 
 fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {

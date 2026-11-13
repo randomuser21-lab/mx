@@ -190,7 +190,37 @@ A worker that omits `--mx-tools` inherits its parent's policy, so a restricted
 worker cannot grant more to its children; requesting a wider list fails the
 spawn. `mx worker restart NAME --mx-tools all` (or `--sandbox none`) lifts the
 restriction explicitly. The dashboard shows both values in the preview and
-`mx worker list --json` exposes `sandbox` and `mx_tools` (`null` means all).
+`mx worker list --json` exposes `sandbox`, `mx_tools` (`null` means all) and
+`has_outbox`, which tells a script whether the worker has an inbox to read.
+
+## Worker inbox
+
+A sandboxed worker reports through a file instead of typing into its tmux
+session: it appends one JSON value per line to
+`<worker dir>/sandbox/<worker name>/OUTBOX.jsonl`. `mx worker inbox` reads the
+complete lines that appeared since the last call and remembers where it
+stopped, so a crash or a restart never loses or repeats a message:
+
+```sh
+mx worker inbox reporter             # human: "reporter:3  {...}" per message
+mx worker inbox reporter --json      # {name, cursor, lines:[{line,json}], skipped}
+mx worker inbox --all --json         # {workers:{NAME:{cursor,lines,skipped}}}
+```
+
+The cursor lives in `.multiplexeur/workers/<stem>.inbox.cursor` as
+`{"byte_offset":N,"last_line":N}` and is written atomically. `--json` prints
+it as an opaque base64 string; `--since CURSOR` replays from a value a caller
+already holds without moving the stored cursor, and `--reset` starts over from
+the beginning. `mx worker kill --forget` deletes the cursor with the record,
+so a later worker reusing the name starts clean.
+
+A line counts only once its newline arrived, so a half-written message is
+never returned. A line that is not valid JSON is still returned, with
+`"json":null` and `skipped` incremented, so nothing is dropped silently. A
+missing `OUTBOX.jsonl` is not an error (`cursor` is null), and a file that was
+truncated resets the cursor with a warning on stderr. The inbox only reads:
+mx never rewrites, truncates or deletes an outbox. Because it reads a worker's
+report, it needs the same capability as `capture`: `read_worker`.
 
 ## How isolation works
 
@@ -393,6 +423,7 @@ mx worker spawn ...            start a worker session
 mx worker open NAME            jump to a session
 mx worker send NAME TEXT       send a prompt
 mx worker capture NAME [--lines N] [--json]
+mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
 mx worker status NAME STATE    running|waiting|done|error|paused|killed
 mx worker wait [NAME...]       wait for workers to finish
 mx worker restart NAME [--fresh]
