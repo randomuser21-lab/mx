@@ -72,7 +72,15 @@ pub fn session_name(cfg: &Config, slug: &str) -> String {
 /// agent names silently map to the same tmux session.
 pub fn session_slug(name: &str, max: usize) -> String {
     let slug = truncate_slug(name, max);
-    if slug.chars().count() < crate::util::slugify(name).chars().count() {
+    let plain = crate::util::slugify(name);
+    // Two collisions exist. Truncation is the obvious one. The other is a
+    // name that slugify cannot represent at all: it falls back to the
+    // literal "agent", so "日本" and "中国" would share one tmux
+    // session. Hash only in that degenerate case, never for an accent that
+    // folds cleanly ("café" must keep the session "mx-cafe" it has always
+    // had, or a restart would orphan its OMP conversation directory).
+    let degenerate = plain == "agent" && !name.eq_ignore_ascii_case("agent");
+    if degenerate || slug.chars().count() < plain.chars().count() {
         let hash = crate::util::fnv1a(name) as u32;
         format!("{}-{:04x}", slug, (hash >> 16) as u16)
     } else {
@@ -982,38 +990,67 @@ pub fn wait(
     let selected = |w: &Worker| names.as_ref().map(|n| n.contains(&w.name)).unwrap_or(true);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
-    let prime_cfg = Config::load(root)?;
+    // Waiting on a name that does not exist is a caller mistake, not a
+    // reason to report a quiet success after the whole timeout.
+    let known = crate::registry::list(root)?;
+    // Requested names are validated against each fresh listing inside the
+    // loop rather than against this snapshot: a worker spawned by someone
+    // else while we wait is legitimate, and only a typo should fail. The
+    // grace period keeps a real typo from burning the whole timeout, and an
+    // unknown name still fails at the deadline if it never appears.
+    let mut unknown: Vec<String> = Vec::new();
+    if let Some(requested) = &names {
+        for name in requested {
+            if !known.iter().any(|w| &w.name == name) {
+                unknown.push(name.clone());
+            }
+        }
+    }
+    let started = std::time::Instant::now();
+    // Only a Prime worker needs the config: a project with a broken config
+    // must still be able to wait on its plain tmux workers.
+    let wants_prime =
+        |w: &Worker| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w);
+    let prime_cfg = if known.iter().any(|w| wants_prime(w)) {
+        Some(Config::load(root)?)
+    } else {
+        None
+    };
     // Snapshots are keyed by the worker harness: an alias may point at a
     // different daemon than the built-in `prime`.
     let mut prime_snapshots: HashMap<String, Option<crate::prime::Snapshot>> = HashMap::new();
-    let needs_prime = crate::registry::list(root)?
-        .iter()
-        .any(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w));
-    if needs_prime {
-        for w in crate::registry::list(root)?
-            .iter()
-            .filter(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w))
-        {
+    if let Some(cfg) = prime_cfg.as_ref() {
+        for w in known.iter().filter(|w| wants_prime(w)) {
             prime_snapshots
                 .entry(w.harness.clone())
-                .or_insert_with(|| prime_snapshot(&prime_cfg, &w.harness, false));
+                .or_insert_with(|| prime_snapshot(cfg, &w.harness, false));
         }
     }
     let mut last_prime_state: HashMap<String, (String, std::time::Instant)> = HashMap::new();
     loop {
         let workers = crate::registry::list(root)?;
+        if !unknown.is_empty() {
+            unknown.retain(|name| !workers.iter().any(|w| &w.name == name));
+            if !unknown.is_empty()
+                && started.elapsed() >= std::time::Duration::from_secs(2)
+            {
+                return Err(format!("unknown worker `{}`", unknown.join(", ")));
+            }
+        }
         let has_prime = workers
             .iter()
             .any(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w));
         if has_prime {
-            for w in workers
-                .iter()
-                .filter(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w))
-            {
-                prime_snapshots.insert(
-                    w.harness.clone(),
-                    prime_snapshot(&prime_cfg, &w.harness, false),
-                );
+            if let Some(cfg) = prime_cfg.as_ref() {
+                for w in workers
+                    .iter()
+                    .filter(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w))
+                {
+                    prime_snapshots.insert(
+                        w.harness.clone(),
+                        prime_snapshot(cfg, &w.harness, false),
+                    );
+                }
             }
         }
         let mut alive = HashSet::new();
@@ -1094,7 +1131,14 @@ pub fn wait(
             .filter(|n| !settled.contains(n))
             .cloned()
             .collect();
-        if still_working.is_empty() || now >= deadline {
+        // An unresolved name outranks an empty pending set: reporting
+        // success while the requested worker still does not exist would
+        // hide exactly the typo this check is for.
+        let waiting_on_unknown = !unknown.is_empty() && now < deadline;
+        if (still_working.is_empty() && !waiting_on_unknown) || now >= deadline {
+            if !unknown.is_empty() {
+                return Err(format!("unknown worker `{}`", unknown.join(", ")));
+            }
             let summary: Vec<String> = workers
                 .iter()
                 .filter(|w| selected(w))
@@ -1146,10 +1190,9 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
 
 /// Send a prompt to a worker and mark it running as one locked sequence.
 ///
-/// The CLI and MCP call sites live in files owned by another change; this
-/// helper is the locked form they should use instead of `find` + `send_text`
-/// + `save`, which could otherwise resurrect a record killed in between.
-#[allow(dead_code)]
+/// Both the CLI `send` and the MCP `message_worker` tool call this: doing
+/// `find` + `send_text` + `save` by hand could resurrect a record that a
+/// concurrent kill removed in between.
 pub fn send(root: &Path, tmux: &Tmux, name: &str, text: &str) -> Result<Worker, String> {
     if text.trim().is_empty() {
         return Err("message cannot be empty".to_string());

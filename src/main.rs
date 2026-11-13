@@ -49,11 +49,13 @@ Usage:
   mx mcp install             prepare native MCP wiring for each harness
   mx install claude|codex|prime|pi|omp  install mx into the harness's own config
   mx restore                 recreate workers lost to a reboot
+  mx sandbox --help          explain [sandboxes.NAME] isolation profiles
   mx orchestrator-prompt     print notes meant for the orchestrator
 
 Global options:
   --root DIR                 project root (default: current directory)
   --socket NAME              tmux socket
+  --version, -V              print the build identity
 
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
@@ -67,7 +69,319 @@ limits which mx tools the worker may call: `all`, `parent-only`, or a
 comma-separated list such as `message_parent,read_worker`.
 
 The old top-level spellings (mx spawn, mx list, ...) still work as aliases.
+
+Every command answers --help: mx worker spawn --help prints that command's
+options, mx sandbox --help explains the [sandboxes.NAME] profiles, and
+mx help COMMAND prints the same page.
 "#;
+
+/// Worker overview, printed for "mx worker --help" and whenever a help flag
+/// appears in a payload position where a precise page cannot be inferred.
+const WORKER_HELP: &str = r#"mx worker — manage workers in their own tmux sessions
+
+Usage:
+  mx worker list [--json]                    list workers and their sessions
+  mx worker spawn ...                        start a worker (see below)
+  mx worker open NAME                        attach to a worker's session
+  mx worker send NAME TEXT                   type a message into a worker
+  mx worker capture NAME [--lines N] [--json]
+                                             read a worker's terminal
+  mx worker status NAME STATE                running|waiting|done|error|paused|killed
+  mx worker wait [NAME...] [--timeout SEC]   wait for workers to finish
+  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
+                                             restart; OMP and Prime resume
+  mx worker kill NAME [--forget]             close it; --forget drops the record
+
+Run "mx worker <subcommand> --help" for one command's options.
+"#;
+
+/// The page an agent reads before spawning. It must list every option the
+/// parser accepts: the generic index here is what sent agents into mx's
+/// source tree to find out whether a flag exists.
+const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker in its own tmux session
+
+Usage:
+  mx worker spawn --name NAME [--harness HARNESS] [--task TEXT] [-d DIR]
+                  [--sandbox PROFILE] [--mx-tools all|parent-only|LIST] [--open]
+
+Options:
+  --name, -n NAME      worker name, unique in this project (max 48 characters)
+  --harness, -H NAME   configured harness name; defaults to
+                       general.default_harness. Built-ins are claude, codex,
+                       pi, prime and omp; "mx config" lists what is configured.
+  --task, -t TEXT      the work to do; also accepted as the first free
+                       argument. Empty opens the harness interactively.
+  --dir, -d DIR        working directory (default: the project root)
+  --sandbox, -S NAME   run inside a [sandboxes.NAME] profile; see
+                       "mx sandbox --help". "none" disables it for this worker.
+  --mx-tools SPEC      which mx tools the worker may call: all, parent-only,
+                       or a comma-separated list such as
+                       message_parent,read_worker. A child can only narrow
+                       its parent's policy, never widen it.
+  --open               attach to the new session after starting it
+
+Examples:
+  mx worker spawn --name auth --harness claude --task "Audit the auth flow"
+  mx worker spawn --name audit --sandbox strict --mx-tools parent-only --task "Read the config"
+
+Afterwards:
+  mx worker list --json    machine-readable state
+  mx worker capture auth   what its terminal shows now
+  mx worker wait auth      block until it finishes
+"#;
+
+const WORKER_LIST_HELP: &str = r#"mx worker list — list workers in this project
+
+Usage:
+  mx worker list [--json]
+
+Without --json: one line per worker (name, harness, status, age, task).
+With --json: an array with every field per worker: name, harness, task, dir,
+session, created, updated, status, orchestrator, parent, depth, socket,
+prime_session_file, prime_session_id, sandbox and mx_tools.
+"#;
+
+const WORKER_OPEN_HELP: &str = r#"mx worker open NAME — attach to the worker's tmux session
+
+Usage:
+  mx worker open NAME
+
+Use "mx back" inside a worker to return to the orchestrator session.
+"#;
+
+const WORKER_SEND_HELP: &str = r#"mx worker send NAME TEXT — type a message into a worker
+
+Usage:
+  mx worker send NAME TEXT
+
+TEXT is sent as keys followed by enter, so it can answer a harness that is
+waiting on a prompt.
+"#;
+
+const WORKER_CAPTURE_HELP: &str = r#"mx worker capture NAME [--lines N] [--json] — read a worker's terminal
+
+Usage:
+  mx worker capture NAME [--lines N] [--json]
+
+--lines N (default 80) limits how much scrollback is read. The capture still
+works after the harness exits: remain-on-exit keeps the final output visible.
+--json returns name, session, status and output.
+"#;
+
+const WORKER_STATUS_HELP: &str = r#"mx worker status — update a worker's status
+
+Usage:
+  mx worker status NAME STATE      running|waiting|done|error|paused|killed
+  mx worker status STATE           from inside a worker: uses MX_AGENT/MX_WORKER
+
+A worker reports completion with: mx worker status done
+"#;
+
+const WORKER_WAIT_HELP: &str = r#"mx worker wait [NAME...] [--timeout SEC] — wait until workers finish
+
+Usage:
+  mx worker wait [NAME...] [--timeout SEC]
+
+Waits for the named workers (all workers when none are named) until they stop
+changing: a worker counts as finished when its status is done/error/killed, or
+when its terminal output has been idle for six seconds. SEC defaults to 45 and
+is capped at 120.
+"#;
+
+const WORKER_RESTART_HELP: &str = r#"mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC]
+
+Usage:
+  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC]
+
+Restarts the worker's harness in the same session. An OMP worker resumes its
+last conversation and a Prime worker resumes its session file; --fresh starts
+a new conversation instead. Omitted options keep the recorded sandbox and tool
+policy; "none" and "all" lift them.
+"#;
+
+const WORKER_KILL_HELP: &str = r#"mx worker kill NAME [--forget] — close a worker's session
+
+Usage:
+  mx worker kill NAME [--forget]
+
+Closes the tmux session; the record stays listed until --forget removes it.
+Children of the worker are closed with it. A Prime worker has its resident
+session stopped first.
+"#;
+
+const SANDBOX_HELP: &str = r#"mx sandbox — bubblewrap isolation profiles for workers
+
+A sandbox profile is a [sandboxes.NAME] table in .multiplexeur/config.toml.
+Select one per launch:
+
+  mx worker spawn --name audit --sandbox strict --task "Read the config"
+
+or apply it to every worker with general.default_sandbox. "mx worker spawn
+--sandbox none" launches a single worker without isolation.
+
+  [sandboxes.strict]
+  command = "bwrap"
+  read_only = ["/"]
+  writable = ["{dir}", "{home}/.codex"]
+  network = true
+  extra_args = []
+
+mx always mounts the worker's directory, .multiplexeur and the tmux socket
+read-write; list the harness state directories a worker needs in writable.
+Placeholders: {dir}, {root}, {home}, {session}, {name}. A profile with
+network = false is checked before tmux starts, so a host that forbids network
+namespaces fails the launch with an explicit message instead of running
+unsandboxed. "mx doctor" reports the wrapper binary and the network probe for
+every profile.
+
+Not implemented yet: mx sandbox test, --deadline/--warn-at, mx worker inbox,
+mx worker spawn --brief, and purging a worker's files (mx worker rm --purge).
+A real spawn plus "mx doctor" are the checks that exist today.
+"#;
+
+const INIT_HELP: &str = r#"mx init — write .multiplexeur/config.toml and .multiplexeur/ORCHESTRATOR.md
+
+An existing valid config is kept. If the file no longer parses, mx saves a
+config.toml.invalid backup and writes a fresh one.
+"#;
+
+const INSTALL_HELP: &str = r#"mx install claude|codex|prime|pi|omp
+
+Writes mx's wiring into that harness's own configuration, so mx works outside
+a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
+for Codex, the user-level settings.json for Prime, .pi/ for Pi and
+.omp/extensions/ for OMP.
+"#;
+
+const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, sandbox wrappers and worker state
+mx config — show the project root, the config files and every harness
+"#;
+
+const RESTORE_HELP: &str = r#"mx restore — recreate workers whose tmux session vanished
+
+Sessions that are still alive are left untouched, and done/killed records are
+skipped. Parents are restored before their children, so the dashboard tree is
+rebuilt in order. Set general.restore_on_start to run it with the dashboard.
+"#;
+
+const MCP_HELP: &str = r#"mx mcp — mx's MCP server and its wiring
+
+Usage:
+  mx mcp          run the MCP server on stdio (harnesses start this themselves)
+  mx mcp install  prepare the MCP wiring for every configured harness
+
+The tools are spawn_worker, wait_workers, list_workers, read_worker,
+message_worker, message_parent, message_children and set_worker_status.
+spawn_worker accepts name, task, harness, directory, sandbox and mx_tools.
+"#;
+
+const DASHBOARD_HELP: &str = r#"mx — the worker dashboard
+
+j/k move, enter attaches to a session, n creates a worker, r restarts, d marks
+done, p pauses, x closes the session (history stays listed), X deletes the
+record permanently, q quits. The preview refreshes every two seconds.
+"#;
+
+const BACK_HELP: &str = r#"mx back — return to the orchestrator session
+
+Usage:
+  mx back [SESSION]
+
+Inside a worker, mx back switches to general.orchestrator_session (or the
+MX_ORCHESTRATOR the worker was launched with). The tmux return key does the
+same.
+"#;
+
+/// Page for `mx orchestrator-prompt`. Its alias `prompt` had none, so
+/// `mx help prompt` printed the generic overview while `mx prompt --help`
+/// silently ran the command and dumped the notes instead of answering.
+const ORCHESTRATOR_PROMPT_HELP: &str = r#"mx orchestrator-prompt — print notes meant for the orchestrator
+
+Usage:
+  mx orchestrator-prompt
+  mx prompt                  alias
+
+Prints the delegation notes mx would give your orchestrator session: how to
+spawn workers, how to read them back, and what the dashboard shows. `mx init`
+writes the same text to .multiplexeur/ORCHESTRATOR.md.
+"#;
+
+/// Map a command path to its help page. "None" means the path is not a
+/// command mx knows, and the caller falls back to the generic overview.
+fn command_help(path: &[&str]) -> Option<String> {
+    let first = path.first().copied()?;
+    let second = path.get(1).copied();
+    let page = match (first, second) {
+        ("worker" | "workers", Some("spawn" | "new" | "start")) => WORKER_SPAWN_HELP,
+        ("worker" | "workers", Some("list" | "ls")) => WORKER_LIST_HELP,
+        ("worker" | "workers", Some("open" | "attach" | "go")) => WORKER_OPEN_HELP,
+        ("worker" | "workers", Some("send" | "message")) => WORKER_SEND_HELP,
+        ("worker" | "workers", Some("capture" | "tail" | "read")) => WORKER_CAPTURE_HELP,
+        ("worker" | "workers", Some("status")) => WORKER_STATUS_HELP,
+        ("worker" | "workers", Some("wait")) => WORKER_WAIT_HELP,
+        ("worker" | "workers", Some("restart")) => WORKER_RESTART_HELP,
+        ("worker" | "workers", Some("kill" | "rm" | "delete")) => WORKER_KILL_HELP,
+        ("worker" | "workers", _) => WORKER_HELP,
+        ("sandbox", _) => SANDBOX_HELP,
+        ("spawn" | "new", _) => WORKER_SPAWN_HELP,
+        ("list" | "ls", _) => WORKER_LIST_HELP,
+        ("open" | "attach" | "go", _) => WORKER_OPEN_HELP,
+        ("send", _) => WORKER_SEND_HELP,
+        ("capture" | "tail", _) => WORKER_CAPTURE_HELP,
+        ("read", _) => WORKER_CAPTURE_HELP,
+        ("message", _) => WORKER_SEND_HELP,
+        ("status", _) => WORKER_STATUS_HELP,
+        ("wait", _) => WORKER_WAIT_HELP,
+        ("restart", _) => WORKER_RESTART_HELP,
+        ("kill" | "rm" | "delete", _) => WORKER_KILL_HELP,
+        ("init", _) => INIT_HELP,
+        ("install", _) => INSTALL_HELP,
+        ("doctor" | "config", _) => DOCTOR_HELP,
+        ("restore", _) => RESTORE_HELP,
+        ("mcp", _) => MCP_HELP,
+        ("tui" | "dashboard", _) => DASHBOARD_HELP,
+        ("back" | "home", _) => BACK_HELP,
+        ("orchestrator-prompt" | "prompt", _) => ORCHESTRATOR_PROMPT_HELP,
+        _ => return None,
+    };
+    Some(page.to_string())
+}
+
+fn command_path(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// Explain the subcommands agents expect from the broader mx specification.
+/// Answering "unknown subcommand" alone reads like a typo; naming the feature
+/// as not-yet-implemented is what stops a source dive.
+fn unimplemented_worker_hint(sub: &str) -> &'static str {
+    match sub {
+        "inbox" => {
+            "\n\n  mx worker inbox is not implemented yet: workers report through\n  mx worker capture and mx worker status, and the orchestrator reads\n  --json output"
+        }
+        "log" | "logs" => "\n\n  not implemented; use mx worker capture NAME --lines N",
+        "purge" | "rm-files" => {
+            "\n\n  not implemented; mx worker kill only closes the session"
+        }
+        "test" => "\n\n  not implemented; mx sandbox --help describes what exists",
+        _ => "",
+    }
+}
+
+/// "mx COMMAND --help" is how an agent learns the real option list. Answering
+/// with the generic index instead is what sent agents into mx's source tree.
+/// "mx help COMMAND" is handled separately, at the top of run().
+fn help_request(args: &[String]) -> Option<String> {
+    let flag = args.iter().position(|a| a == "--help" || a == "-h")?;
+    match args[..flag].len() {
+        // "mx --root DIR --help": the flag is the whole request.
+        0 => Some(HELP.to_string()),
+        // The flag must sit directly after a command path. Past that it is
+        // payload text: "mx worker send NAME --help" is a message, not a query.
+        1 | 2 => command_help(&command_path(&args[..flag])),
+        _ => None,
+    }
+}
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -87,15 +401,30 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         let socket = socket_for(&cfg, &root, None);
         return run_tui(Some(root), Some(Tmux::new(&socket)));
     }
-    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if matches!(args[0].as_str(), "-h" | "--help") {
         println!("{}", HELP);
         return Ok(0);
     }
+    // "mx help COMMAND" prints the same page a command prints for its own
+    // --help; without a known command it falls back to the overview.
+    if args[0] == "help" {
+        let page = command_help(&command_path(&args[1..])).unwrap_or_else(|| HELP.to_string());
+        print!("{}", page);
+        return Ok(0);
+    }
     if args[0] == "--version" || args[0] == "-V" {
-        println!("mx {}", env!("CARGO_PKG_VERSION"));
+        // Falls back to the Cargo version when the build had no git checkout.
+        println!("mx {}", util::version());
         return Ok(0);
     }
     let (mut root_arg, mut socket_arg, mut rest) = extract_globals(&args)?;
+    // Also answer after the global options, the way --help does: the help
+    // page lists --version beside --root and --socket, and a user typing
+    // `mx --root DIR --version` should not get "unknown command".
+    if rest.first().is_some_and(|a| a == "--version" || a == "-V") {
+        println!("mx {}", util::version());
+        return Ok(0);
+    }
     // After the command, still honour --root/--socket for subcommands that do
     // not take free text. For send/spawn, the tail may legitimately contain
     // these words, so it stays untouched.
@@ -120,9 +449,12 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 | "restore"
                 | "init"
                 | "install"
+                | "sandbox"
                 | "mcp"
                 | "spawn"
                 | "new"
+                | "tui"
+                | "dashboard"
         ) || command == "worker"
             && rest.get(1).is_some_and(|s| {
                 matches!(
@@ -166,16 +498,34 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             rest = kept;
         }
     }
+    // Help is static text, so answer it before anything touches the
+    // filesystem: a broken config or a missing directory must not hide the
+    // documentation an agent is asking for.
+    if let Some(page) = help_request(&rest) {
+        print!("{}", page);
+        return Ok(0);
+    }
     let root = resolve_root(root_arg.as_deref())?;
     if rest.first().is_some_and(|c| c == "doctor") {
         return cmd_doctor(&root, socket_arg);
     }
     // These commands must work even when the config is broken: they are how a
-    // user repairs or installs the integration.
+    // user repairs or installs the integration, and how they read about
+    // isolation profiles while a profile is broken.
     if let Some(command) = rest.first() {
         match command.as_str() {
             "init" => return cmd_init(&root),
             "install" => return cmd_install(&root, &rest[1..]),
+            "sandbox" => {
+                if rest.get(1).is_some_and(|c| c == "test") {
+                    eprintln!(
+                        "mx: `mx sandbox test` is not implemented yet; spawn a throwaway worker with --sandbox PROFILE and read it back with `mx worker capture`"
+                    );
+                    return Ok(1);
+                }
+                print!("{}", SANDBOX_HELP);
+                return Ok(0);
+            }
             _ => {}
         }
     }
@@ -191,14 +541,15 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         "tui" | "dashboard" => run_tui(Some(root), Some(tmux)),
         "restore" => cmd_restore(&root, &cfg, &tmux),
         "config" => cmd_config(&root, &cfg),
+        // sandbox is dispatched before the config loads: its page must be
+        // readable while a profile is the thing that is broken.
+        "sandbox" => unreachable!("sandbox is handled before config loading"),
         "worker" | "workers" => {
-            // `mx worker --help` and `mx worker spawn --help` are how an agent
-            // discovers the interface; treat them as documentation, not errors.
-            if tail.iter().any(|a| a == "--help" || a == "-h") {
-                println!("{}", HELP);
-                return Ok(0);
-            }
+            // Help was already answered above: mx worker --help prints the
+            // worker overview and mx worker spawn --help prints that
+            // command's own options.
             let Some(sub) = tail.first() else {
+                enforce_worker_policy(&root, "list", &[])?;
                 return cmd_list(&root, &tmux, &[]);
             };
             let sub_args = &tail[1..];
@@ -214,21 +565,64 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "wait" => cmd_wait(&root, &tmux, sub_args),
                 "kill" | "rm" | "delete" => cmd_kill(&root, &tmux, sub_args),
                 other => Err(format!(
-                    "unknown worker subcommand `{}`\n\n  mx worker list|spawn|open|send|capture|status|wait|restart|kill\n",
-                    other
+                    "unknown worker subcommand `{}`{}\n\n  mx worker list|spawn|open|send|capture|status|wait|restart|kill\n  mx worker --help shows every subcommand\n",
+                    other,
+                    unimplemented_worker_hint(other)
                 )),
             }
         }
         // Legacy spellings kept so existing scripts keep working.
-        "list" | "ls" => cmd_list(&root, &tmux, tail),
+        // The policy gate applies here too: routing them straight to the
+        // cmd_* functions let a restricted worker bypass `mx worker ...`
+        // by writing `mx list`, `mx kill` and friends.
+        "list" | "ls" => {
+            enforce_worker_policy(&root, "list", tail)?;
+            cmd_list(&root, &tmux, tail)
+        }
         "spawn" | "new" => cmd_spawn(&root, &cfg, &tmux, tail),
-        "open" | "attach" | "go" => cmd_open(&root, &tmux, tail),
-        "send" => cmd_send(&root, &tmux, tail),
-        "capture" | "tail" => cmd_capture(&root, &tmux, tail),
-        "status" => cmd_status(&root, tail),
+        "open" | "attach" | "go" => {
+            enforce_worker_policy(&root, "open", tail)?;
+            cmd_open(&root, &tmux, tail)
+        }
+        "send" => {
+            enforce_worker_policy(&root, "send", tail)?;
+            cmd_send(&root, &tmux, tail)
+        }
+        "capture" | "tail" => {
+            enforce_worker_policy(&root, "capture", tail)?;
+            cmd_capture(&root, &tmux, tail)
+        }
+        // The remaining worker subcommands are aliased too, so scripts do
+        // not have to discover that `mx wait` exists but `mx read` does not.
+        "read" => {
+            enforce_worker_policy(&root, "capture", tail)?;
+            cmd_capture(&root, &tmux, tail)
+        }
+        "message" => {
+            enforce_worker_policy(&root, "send", tail)?;
+            cmd_send(&root, &tmux, tail)
+        }
+        "wait" => {
+            enforce_worker_policy(&root, "wait", tail)?;
+            cmd_wait(&root, &tmux, tail)
+        }
+        "status" => {
+            enforce_worker_policy(&root, "status", tail)?;
+            cmd_status(&root, tail)
+        }
+        "restart" => {
+            enforce_worker_policy(&root, "restart", tail)?;
+            cmd_restart(&root, &cfg, &tmux, tail)
+        }
+        "kill" | "rm" => {
+            enforce_worker_policy(&root, "kill", tail)?;
+            cmd_kill(&root, &tmux, tail)
+        }
+        "delete" => {
+            enforce_worker_policy(&root, "kill", tail)?;
+            cmd_kill(&root, &tmux, tail)
+        }
         "back" | "home" => cmd_back(&cfg, &tmux, tail),
-        "restart" => cmd_restart(&root, &cfg, &tmux, tail),
-        "kill" | "rm" => cmd_kill(&root, &tmux, tail),
         // Handled before config loading so a broken config can be diagnosed.
         "doctor" => unreachable!("doctor is dispatched before config loading"),
         "mcp" => {
@@ -348,6 +742,24 @@ fn extract_globals(
                     .ok_or_else(|| "--socket needs a name".to_string())?;
                 socket = Some(value.clone());
                 i += 2;
+            }
+            // `--root=/dir` is the form scripts reach for first; treating
+            // it as an unknown command wasted the whole invocation.
+            other if other.starts_with("--root=") => {
+                let value = other.trim_start_matches("--root=").to_string();
+                if value.is_empty() {
+                    return Err("--root needs a directory".to_string());
+                }
+                root = Some(value);
+                i += 1;
+            }
+            other if other.starts_with("--socket=") => {
+                let value = other.trim_start_matches("--socket=").to_string();
+                if value.is_empty() {
+                    return Err("--socket needs a name".to_string());
+                }
+                socket = Some(value);
+                i += 1;
             }
             "--" => {
                 before_command = false;
@@ -483,6 +895,58 @@ mod install_tests {
         assert!(cmd_install(root, &["--dry-run".to_string()])
             .unwrap_err()
             .contains("unknown option '--dry-run'"));
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn every_help_flag_answers_without_the_generic_index() {
+        // Each pair must reach the command's own page: a generic index here
+        // is what made agents read mx's source to find out which flags exist.
+        let cases: &[(&[&str], &str)] = &[
+            (&["worker", "spawn", "--help"], "--mx-tools SPEC"),
+            (&["worker", "list", "--help"], "prime_session_file"),
+            (&["worker", "--help"], "mx worker capture NAME"),
+            (&["sandbox", "--help"], "[sandboxes.NAME]"),
+            (&["spawn", "--help"], "--sandbox"),
+            (&["help", "worker", "spawn"], "--harness, -H NAME"),
+            (&["help", "sandbox"], "network = false"),
+            (&["init", "--help"], "config.toml.invalid"),
+            (&["restore", "--help"], "restore_on_start"),
+            (&["mcp", "--help"], "spawn_worker"),
+        ];
+        for (args, needle) in cases {
+            let args = strings(args);
+            let page = if args.first().map(String::as_str) == Some("help") {
+                command_help(&command_path(&args[1..])).unwrap_or_else(|| HELP.to_string())
+            } else {
+                help_request(&args).unwrap_or_else(|| panic!("{args:?} was not answered"))
+            };
+            assert!(page.contains(needle), "{args:?} lacks {needle}:\n{page}");
+        }
+    }
+
+    #[test]
+    fn help_flags_in_payload_positions_are_left_alone() {
+        // A worker name or a message is not a command path: treating these as
+        // queries would swallow the user's text instead of sending it.
+        for args in [
+            strings(&["worker", "send", "reviewer", "--help"]),
+            strings(&["worker", "capture", "reviewer", "-h"]),
+            strings(&["worker", "spawn", "--name", "x", "--task", "fix --help"]),
+        ] {
+            assert!(help_request(&args).is_none(), "{args:?} was hijacked");
+        }
+    }
+
+    #[test]
+    fn undocumented_capabilities_name_themselves_as_missing() {
+        assert!(unimplemented_worker_hint("inbox").contains("not implemented"));
+        // The generic path stays empty: an unknown word should read like a
+        // typo, not like a feature promise.
+        assert!(unimplemented_worker_hint("bogus").is_empty());
     }
 }
 
@@ -636,7 +1100,28 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
                 i += 1;
             }
             other if other.starts_with('-') => {
-                return Err(format!("unknown spawn option `{}`", other));
+                // Name the flags agents ask about by name: half of the
+                // preflight in the wild is checking whether they exist.
+                if other == "--brief" {
+                    return Err(
+                        "unknown spawn option `--brief`: not implemented yet; pass the text\n  through --task, or write a file and reference it from the task".to_string(),
+                    );
+                }
+                if other == "--deadline" || other == "--warn-at" || other == "--on-deadline" {
+                    return Err(format!(
+                        "unknown spawn option `{}`: deadlines are not implemented yet; a\n  worker runs until it finishes or is killed",
+                        other
+                    ));
+                }
+                if other == "--label" {
+                    return Err(
+                        "unknown spawn option `--label`: not implemented yet; --name is the only\n  identifier, and it is shown verbatim in the dashboard".to_string(),
+                    );
+                }
+                return Err(format!(
+                    "unknown spawn option `{}`\n\n  run `mx worker spawn --help` for the options mx accepts",
+                    other
+                ));
             }
             other => {
                 if task.is_none() {
@@ -699,7 +1184,15 @@ fn enforce_worker_policy_for(
     target: Option<&str>,
     parent: Option<&str>,
 ) -> Result<(), String> {
-    let agent = std::env::var("MX_AGENT").unwrap_or_default();
+    // MX_AGENT can disappear inside a harness subagent; MX_WORKER is the
+    // stable fallback mx sets for exactly that case (worker.rs and mcp.rs
+    // both read it). Reading only MX_AGENT let a restricted worker whose
+    // subagent lost it list, capture, kill and set status through the CLI.
+    let agent = env::var("MX_AGENT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_default();
     if agent.trim().is_empty() {
         return Ok(());
     }
@@ -719,13 +1212,13 @@ fn enforce_worker_policy_for(
             "worker `{}` may not use `{}` (allowed: {})",
             agent,
             tool,
-            policy.names().join(", ")
+            policy.describe()
         )),
         None => Err(format!(
             "worker `{}` may not run `mx worker {}` (allowed: {})",
             agent,
             sub,
-            policy.names().join(", ")
+            policy.describe()
         )),
     }
 }
@@ -743,15 +1236,10 @@ fn cmd_send(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     if text.trim().is_empty() {
         return Err("mx send needs a message".to_string());
     }
+    // Accept a session name too, then send through the locked helper so a
+    // concurrent kill cannot be resurrected by the status write.
     let agent = find_agent(root, name)?;
-    if !tmux.session_live(&agent.session) {
-        return Err(format!("worker `{}` is not running", agent.name));
-    }
-    tmux.send_text(&agent.session, &text)?;
-    let mut agent = agent;
-    agent.status = "running".to_string();
-    agent.updated = now_secs();
-    registry::save(root, &agent)?;
+    worker::send(root, tmux, &agent.name, &text)?;
     Ok(0)
 }
 
@@ -922,8 +1410,37 @@ fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Resul
 }
 
 fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
-    let name = args.first().ok_or("mx kill needs an agent name")?;
+    // "mx worker rm --purge NAME" and "mx worker kill NAME --purge" both put
+    // the flag where the other expects the payload, so scan every position.
+    // A worker name may itself start with dashes - the spawn path accepts
+    // them - so an option-looking argument is only rejected when no record
+    // carries that exact name. Without this, `kill --weird` could never
+    // close the worker `spawn --name --weird` had just created.
+    let named = |a: &String| registry::find(root, a).ok().flatten().is_some();
+    if let Some(other) = args
+        .iter()
+        .find(|a| a.starts_with("--") && *a != "--forget" && !named(a))
+    {
+        if other == "--purge" {
+            return Err(
+                "unknown kill option `--purge`: not implemented yet; kill closes the tmux\n  session and keeps the record (--forget removes the record)".to_string(),
+            );
+        }
+        return Err(format!(
+            "unknown kill option `{}`\n\n  usage: mx worker kill NAME [--forget]",
+            other
+        ));
+    }
+    // The flag may precede the name ("kill --forget NAME"); taking the
+    // first argument blindly made `--forget` the worker name, so the command
+    // printed success while removing nothing.
     let forget = args.iter().any(|a| a == "--forget");
+    let name = args
+        .iter()
+        // Skip only the flag itself: a worker name may legally start with a
+        // single dash, and rejecting it was a regression.
+        .find(|a| a.as_str() != "--forget")
+        .ok_or("mx kill needs an agent name")?;
     worker::kill(root, tmux, name, forget)?;
     if forget {
         println!("{} removed", name);

@@ -129,7 +129,7 @@ impl Server {
                     &format!(
                         "{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"mx\",\"version\":{}}},\"instructions\":{}}}",
                         registry::json_string(protocol),
-                        registry::json_string(env!("CARGO_PKG_VERSION")),
+                        registry::json_string(crate::util::version()),
                         registry::json_string(&crate::mcpconfig::instructions_body()),
                     ),
                 ))
@@ -190,7 +190,7 @@ impl Server {
             return Err(format!(
                 "tool `{}` is not available to this worker (allowed: {})",
                 name,
-                self.policy.names().join(", ")
+                self.policy.describe()
             ));
         }
         match name {
@@ -309,18 +309,28 @@ impl Server {
             "message_worker" => {
                 let name = string_arg(args, "name")?;
                 let message = string_arg(args, "message")?;
+                // An empty string would just press Enter in the target
+                // pane; the CLI refuses an empty message, so match it.
+                if message.trim().is_empty() {
+                    return Err("argument `message` must not be empty".to_string());
+                }
                 let a = find(&self.root, &name)?;
-                if !self.tmux.has_session(&a.session) {
+                // has_session stays true for a dead pane (remain-on-exit),
+                // which sent keys into a harness that was already gone.
+                if !self.tmux.session_live(&a.session) {
                     return Err(format!("agent `{}` is not running", name));
                 }
-                self.tmux.send_text(&a.session, &message)?;
-                // A worker that was done/waiting is working again; keep the
-                // registry consistent with the CLI's send.
-                worker::set_status(&self.root, &name, "running")?;
+                // Same locked send the CLI uses: send_text + status write
+                // must not interleave with a concurrent kill, which would
+                // otherwise resurrect the record it just removed.
+                worker::send(&self.root, &self.tmux, &name, &message)?;
                 Ok(format!("Message sent to `{}`.", name))
             }
             "message_parent" => {
                 let message = string_arg(args, "message")?;
+                if message.trim().is_empty() {
+                    return Err("argument `message` must not be empty".to_string());
+                }
                 if self.parent.is_empty() {
                     return Err("this worker has no parent".to_string());
                 }
@@ -329,12 +339,14 @@ impl Server {
                 if !self.tmux.session_live(&a.session) {
                     return Err(format!("parent `{}` is not running", parent));
                 }
-                self.tmux.send_text(&a.session, &message)?;
-                worker::set_status(&self.root, &parent, "running")?;
+                worker::send(&self.root, &self.tmux, &parent, &message)?;
                 Ok(format!("Message sent to parent `{}`.", parent))
             }
             "message_children" => {
                 let message = string_arg(args, "message")?;
+                if message.trim().is_empty() {
+                    return Err("argument `message` must not be empty".to_string());
+                }
                 if self.agent.is_empty() {
                     return Err("this session is not a worker".to_string());
                 }
@@ -352,11 +364,8 @@ impl Server {
                     if !self.tmux.session_live(&child.session) {
                         continue;
                     }
-                    match self.tmux.send_text(&child.session, &message) {
-                        Ok(()) => {
-                            let _ = worker::set_status(&self.root, &child.name, "running");
-                            sent.push(child.name);
-                        }
+                    match worker::send(&self.root, &self.tmux, &child.name, &message) {
+                        Ok(_) => sent.push(child.name),
                         Err(e) => failed.push(format!("{}: {}", child.name, e)),
                     }
                 }
@@ -489,7 +498,10 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
     // One line, no newlines: the stdio transport is line-delimited, so any
     // embedded newline makes the response unparseable for real clients.
     let tools = [
-        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness. For an OMP worker, a restart resumes its conversation unless you pass --fresh.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"claude, codex, prime, pi or omp"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"}},"required":["name","task"]}}"#,
+        // Every argument the dispatcher accepts must appear here. A schema
+        // that hid sandbox and mx_tools told agents the feature was missing
+        // and sent them into mx's source tree to check.
+        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness. For an OMP worker, a restart resumes its conversation unless you pass --fresh.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp)"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, or a comma-separated list such as message_parent,read_worker. A child can only narrow its parent policy."}},"required":["name","task"]}}"#,
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{}}}"#,
         r#"{"name":"read_worker","description":"Read the current terminal output of an mx worker.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}"#,
@@ -562,6 +574,17 @@ mod tests {
     #[test]
     fn tool_schemas_match_the_arguments_they_accept() {
         let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
+        // Every argument the dispatcher reads must be declared: a schema that
+        // hid sandbox and mx_tools told agents the feature did not exist.
+        let spawn = schema(&list, "spawn_worker").as_object().unwrap();
+        let props = obj_get(spawn, "properties").unwrap();
+        for key in ["name", "task", "harness", "directory", "sandbox", "mx_tools"] {
+            assert!(
+                obj_get(props.as_object().unwrap(), key).is_some(),
+                "spawn_worker schema lacks `{}`",
+                key
+            );
+        }
         let status = obj_get(
             schema(&list, "set_worker_status").as_object().unwrap(),
             "properties",
@@ -602,6 +625,10 @@ mod tests {
     fn initializes_and_lists_tools() {
         let cfg = Config::default();
         let mut server = Server::new(PathBuf::from("/tmp"), cfg, Tmux::default());
+        // Server::new reads MX_AGENT/MX_TOOLS from the process environment,
+        // so a test run from inside an mx worker would inherit a restricted
+        // policy. Pin it here instead of relying on a scrubbed shell.
+        server.policy = crate::policy::ToolPolicy::all();
         let init = server
             .handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
             .unwrap();
@@ -618,6 +645,7 @@ mod tests {
     #[test]
     fn initialize_negotiates_the_protocol_and_adds_instructions() {
         let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+        server.policy = crate::policy::ToolPolicy::all();
         for version in PROTOCOL_VERSIONS {
             let request = format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{}\"}}}}",
@@ -687,6 +715,9 @@ mod tests {
         std::fs::create_dir_all(root.join(".multiplexeur/workers")).unwrap();
         let cfg = Config::default();
         let mut server = Server::new(root.clone(), cfg, Tmux::default());
+        // Same reason as `initializes_and_lists_tools`: the ambient MX_TOOLS
+        // of a worker running the test suite must not hide the tool.
+        server.policy = crate::policy::ToolPolicy::all();
         let response = server
             .handle_line(
                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",

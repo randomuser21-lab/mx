@@ -7,6 +7,29 @@ fn mx() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mx"))
 }
 
+/// Remove every variable mx exports into a worker session. A test run from
+/// inside an mx worker would otherwise inherit a policy, an identity or a
+/// socket and fail for reasons unrelated to the code under test. Keep this
+/// in sync with the spawn environment in src/worker.rs.
+fn scrub_worker_env(command: &mut Command) {
+    for key in [
+        "MX_AGENT",
+        "MX_AGENT_SESSION",
+        "MX_BIN",
+        "MX_BRIEF",
+        "MX_DEPTH",
+        "MX_ORCHESTRATOR",
+        "MX_PARENT",
+        "MX_PROJECT",
+        "MX_TMUX_SOCKET",
+        "MX_TOOLS",
+        "MX_WORKER",
+        "TMUX",
+    ] {
+        command.env_remove(key);
+    }
+}
+
 struct Project {
     dir: PathBuf,
     logs: PathBuf,
@@ -59,28 +82,7 @@ esac
     }
 
     fn run(&self, args: &[&str]) -> (bool, String, String) {
-        let path = format!(
-            "{}:{}",
-            self.dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let out = Command::new(mx())
-            .args(args)
-            .current_dir(&self.dir)
-            .env("PATH", path)
-            .env_remove("MX_AGENT")
-            .env_remove("MX_PROJECT")
-            .env_remove("TMUX")
-            // Prime reads only user-level settings. Keep every test inside
-            // its temporary project instead of mutating the real ~/.prime.
-            .env("PRIME_AGENT_CODING_AGENT_DIR", self.dir.join("prime-agent-dir"))
-            .output()
-            .unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        )
+        self.run_env(args, &[])
     }
 
     fn run_env(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
@@ -93,10 +95,8 @@ esac
         command
             .args(args)
             .current_dir(&self.dir)
-            .env("PATH", path)
-            .env_remove("MX_AGENT")
-            .env_remove("MX_PROJECT")
-            .env_remove("TMUX");
+            .env("PATH", path);
+        scrub_worker_env(&mut command);
         command.env("PRIME_AGENT_CODING_AGENT_DIR", self.dir.join("prime-agent-dir"));
         for (key, value) in envs {
             command.env(key, value);
@@ -113,6 +113,33 @@ esac
         fs::read_to_string(&self.logs).unwrap_or_default()
     }
 
+    /// Like `run_env`, for the tests that need a custom environment
+    /// (`CODEX_HOME`, a fake agent dir) while still scrubbing every MX_*
+    /// variable mx would otherwise inherit from the shell running the suite.
+    fn run_extra(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
+        use std::process::Command as StdCommand;
+        let path = format!(
+            "{}:{}",
+            self.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut command = StdCommand::new(mx());
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .env("PATH", path);
+        scrub_worker_env(&mut command);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let out = command.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
     /// Run mx and feed one line to its stdin. The MCP server is line-framed,
     /// so this exercises the real dispatch instead of a stubbed tool call.
     fn run_stdin(&self, args: &[&str], input: &str, envs: &[(&str, &str)]) -> (bool, String, String) {
@@ -127,13 +154,11 @@ esac
             .args(args)
             .current_dir(&self.dir)
             .env("PATH", path)
-            .env_remove("MX_AGENT")
-            .env_remove("MX_PROJECT")
-            .env_remove("TMUX")
             .env("PRIME_AGENT_CODING_AGENT_DIR", self.dir.join("prime-agent-dir"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        scrub_worker_env(&mut command);
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -337,10 +362,9 @@ fn mcp_call(p: &Project, envs: &[(&str, &str)], request: &str) -> String {
         .args(["mcp", "--root", p.dir.to_str().unwrap()])
         .current_dir(&p.dir)
         .env("PATH", path)
-        .env_remove("MX_AGENT")
-        .env_remove("MX_PROJECT")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
+    scrub_worker_env(&mut command);
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -447,6 +471,15 @@ fn restricted_worker_cannot_use_other_mx_commands() {
     );
     assert!(!ok);
     assert!(err.contains("spawn_worker"), "{err}");
+    // MX_AGENT disappears inside some harness subagents; MX_WORKER is the
+    // documented fallback, and the CLI gate must read it too.
+    let fallback = [("MX_WORKER", "child"), ("MX_PARENT", "lead")];
+    let (ok, _, err) = p.run_env(&["worker", "list"], &fallback);
+    assert!(!ok, "MX_WORKER must not lose the policy gate");
+    assert!(err.contains("list_workers"), "{err}");
+    let (ok, _, err) = p.run_env(&["list"], &fallback);
+    assert!(!ok, "the legacy alias must be gated under MX_WORKER too");
+    assert!(err.contains("list_workers"), "{err}");
 }
 
 #[test]
@@ -541,6 +574,35 @@ fn init_creates_config_and_orchestrator_notes() {
     ] {
         assert!(codex.contains(flag), "{flag} missing from:\n{codex}");
     }
+}
+
+/// An agent probing the interface before spawning work must get the real
+/// option lists from mx itself. The generic command index is what sent a
+/// worker into the mx source tree during a live preflight.
+#[test]
+fn help_is_specific_and_survives_a_bare_project() {
+    let p = Project::new("help");
+    // No config, no init: help is static text and must answer anyway.
+    let (ok, out, err) = p.run(&["worker", "spawn", "--help"]);
+    assert!(ok, "{err}");
+    for needle in ["--sandbox, -S NAME", "--mx-tools SPEC", "--harness, -H NAME"] {
+        assert!(out.contains(needle), "{needle} missing from:\n{out}");
+    }
+    let (ok, out, _) = p.run(&["sandbox", "--help"]);
+    assert!(ok);
+    assert!(out.contains("[sandboxes.NAME]"), "{out}");
+    assert!(out.contains("Not implemented yet"), "{out}");
+    // The flags the sandbox spec asks for are named as missing instead of
+    // failing as typos, so a preflight can record the gap and move on.
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "x", "--brief", "/tmp/b"]);
+    assert!(!ok);
+    assert!(err.contains("not implemented yet"), "{err}");
+    let (ok, _, err) = p.run(&["worker", "inbox"]);
+    assert!(!ok);
+    assert!(err.contains("not implemented yet"), "{err}");
+    let (ok, _, err) = p.run(&["worker", "rm", "--purge", "x"]);
+    assert!(!ok);
+    assert!(err.contains("not implemented yet"), "{err}");
 }
 
 #[test]
@@ -683,6 +745,9 @@ fn list_json_exposes_the_parent_tree_shape() {
     let out = Command::new(mx())
         .args(["worker", "spawn", "--name", "child", "--task", "y"])
         .current_dir(&p.dir)
+        .env_remove("MX_TOOLS")
+        .env_remove("MX_PARENT")
+        .env_remove("MX_TMUX_SOCKET")
         .env(
             "PATH",
             format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
@@ -724,6 +789,9 @@ fn status_done_can_infer_agent_from_environment() {
     let out = Command::new(mx())
         .args(["status", "done"])
         .current_dir(&p.dir)
+        .env_remove("MX_TOOLS")
+        .env_remove("MX_PARENT")
+        .env_remove("MX_TMUX_SOCKET")
         .env("MX_AGENT", "envagent")
         .env("MX_PROJECT", &p.dir)
         .env(
@@ -783,6 +851,8 @@ fn deleting_a_parent_deletes_its_children() {
         let mut cmd = Command::new(mx());
         cmd.args(["worker", "spawn", "--name", name, "--task", "x"])
             .current_dir(&p.dir)
+            .env_remove("MX_TOOLS")
+            .env_remove("MX_TMUX_SOCKET")
             .env(
                 "PATH",
                 format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
@@ -884,6 +954,27 @@ fn install_omp_writes_one_discoverable_extension() {
     assert!(text.contains("spawn_worker"));
 }
 
+/// A worker must not keep loading an extension generated by an older mx: it
+/// would advertise the old tool schema (no sandbox, no mx_tools) forever.
+#[test]
+fn spawn_refreshes_a_stale_omp_extension() {
+    let p = Project::new("omp-stale");
+    write_omp_config(&p.dir);
+    let ext = p.dir.join(".omp/extensions/mx-omp.ts");
+    fs::create_dir_all(ext.parent().unwrap()).unwrap();
+    fs::write(&ext, "// generated by an older mx\nconst stale = 1;\n").unwrap();
+    // The spawn reaches tmux through the fake binary; it is recorded, not run.
+    let _ = p.run(&["worker", "spawn", "--name", "fresh", "--task", "x"]);
+    let text = fs::read_to_string(&ext).unwrap();
+    assert!(text.contains("mx-extension-schema"), "{text}");
+    assert!(text.contains("mx_tools"), "the refreshed extension lacks mx_tools");
+    assert!(!text.contains("const stale = 1"), "{text}");
+    // A second spawn over the current copy is stable: no duplicate header.
+    let _ = p.run(&["worker", "spawn", "--name", "fresh2", "--task", "x"]);
+    let again = fs::read_to_string(&ext).unwrap();
+    assert_eq!(again.matches("mx-extension-schema").count(), 1, "{again}");
+}
+
 #[test]
 fn omp_extension_carries_the_brief_and_headless_approvals() {
     let source =
@@ -922,36 +1013,14 @@ fn install_codex_writes_config_once() {
     write_config(&p.dir);
     let home = p.dir.join("codex-home");
     fs::create_dir_all(&home).unwrap();
-    let out = Command::new(mx())
-        .args(["install", "codex"])
-        .current_dir(&p.dir)
-        .env("CODEX_HOME", &home)
-        .env(
-            "PATH",
-            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
-        )
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let (ok, _, err) = p.run_extra(&["install", "codex"], &[("CODEX_HOME", home.to_str().unwrap())]);
+    assert!(ok, "{err}");
     let config = fs::read_to_string(home.join("config.toml")).unwrap();
     assert_eq!(config.matches("[mcp_servers.mx]").count(), 1);
     assert!(config.contains("tool_timeout_sec"));
     // Re-running must not duplicate the table.
-    let out = Command::new(mx())
-        .args(["install", "codex"])
-        .current_dir(&p.dir)
-        .env("CODEX_HOME", &home)
-        .env(
-            "PATH",
-            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
-        )
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    let (ok, _, err) = p.run_extra(&["install", "codex"], &[("CODEX_HOME", home.to_str().unwrap())]);
+    assert!(ok, "{err}");
     let config = fs::read_to_string(home.join("config.toml")).unwrap();
     assert_eq!(config.matches("[mcp_servers.mx]").count(), 1);
 }
@@ -969,21 +1038,11 @@ fn install_prime_writes_the_agent_dir_not_the_project() {
         r#"{"defaultProvider":"groq","mcpServers":{"other":{"type":"stdio","command":"/bin/true","args":[]}}}"#,
     )
     .unwrap();
-    let out = Command::new(mx())
-        .args(["install", "prime"])
-        .current_dir(&p.dir)
-        .env("PRIME_AGENT_CODING_AGENT_DIR", &agent)
-        .env(
-            "PATH",
-            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
-        )
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    let (ok, _, err) = p.run_extra(
+        &["install", "prime"],
+        &[("PRIME_AGENT_CODING_AGENT_DIR", agent.to_str().unwrap())],
     );
+    assert!(ok, "{err}");
     let settings = fs::read_to_string(agent.join("settings.json")).unwrap();
     assert!(settings.contains("\"mx\""), "{settings}");
     assert!(
@@ -1493,4 +1552,177 @@ fn doctor_accepts_an_unattended_codex_configuration() {
     assert!(ok, "{err}");
     assert!(!out.contains("no approval flag"), "{out}");
     assert!(!out.contains("no --no-alt-screen"), "{out}");
+}
+
+/// The flag used to be read as the worker name, so `kill --forget NAME`
+/// removed nothing while still printing success.
+#[test]
+fn kill_flag_before_the_name_still_forgets() {
+    let p = Project::new("forget-order");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "ghost", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "kill", "--forget", "ghost"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!out.contains("\"name\":\"ghost\""), "{out}");
+    assert!(!p
+        .dir
+        .join(".multiplexeur/workers")
+        .read_dir()
+        .unwrap()
+        .any(|e| e
+            .ok()
+            .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("ghost")))
+            .unwrap_or(false)),
+        "the record file survived"
+    );
+}
+
+/// The legacy spellings used to dispatch straight to cmd_list/cmd_kill, so a
+/// restricted worker could read and kill through them.
+#[test]
+fn legacy_aliases_respect_the_worker_policy() {
+    let p = Project::new("policy-alias");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "child", "--task", "y", "--mx-tools", "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
+    let (ok, _, err) = p.run_env(&["list"], &env);
+    assert!(!ok, "mx list must not bypass the policy");
+    assert!(err.contains("list_workers"), "{err}");
+    let (ok, _, err) = p.run_env(&["kill", "lead"], &env);
+    assert!(!ok, "mx kill must not bypass the policy");
+    assert!(err.contains("may not"), "{err}");
+}
+
+/// Silently reporting nothing pending hid a typo for the whole timeout.
+#[test]
+fn wait_rejects_an_unknown_worker_name() {
+    let p = Project::new("wait-unknown");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "known", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "wait", "typo", "--timeout", "1"]);
+    assert!(!ok);
+    assert!(err.contains("unknown worker"), "{err}");
+}
+
+/// `--root=/dir` was treated as an unknown command.
+#[test]
+fn root_equals_form_is_accepted() {
+    let p = Project::new("root-eq");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        &format!("--root={}", p.dir.display()),
+        "worker",
+        "list",
+    ]);
+    assert!(ok, "{err}");
+}
+
+/// Non-Latin names slugify to nothing, so without a hash suffix the second
+/// spawn collided on the tmux session of the first.
+#[test]
+fn non_latin_names_do_not_share_a_session() {
+    let p = Project::new("unicode-slug");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "日本語", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "中文", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert_eq!(json.matches("mx-agent-").count(), 2, "{json}");
+}
+
+/// The options scan used to reject `kill --weird` outright, so a worker
+/// whose name starts with two dashes could never be closed.
+#[test]
+fn kill_accepts_a_worker_name_that_starts_with_dashes() {
+    let p = Project::new("kill-dash");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "--weird", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "kill", "--weird"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"killed\""), "{json}");
+    // The flag-first order must still work for such a name too.
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "--weird2", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "kill", "--forget", "--weird2"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("--weird2"), "{json}");
+}
+
+/// `--root=/path` inside a --task used to be stripped from the tail and
+/// silently moved the project the worker was created in.
+#[test]
+fn task_text_containing_the_root_flag_stays_payload() {
+    let p = Project::new("task-root");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "t1", "--task", "--root=/tmp/other"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"--root=/tmp/other\""), "{json}");
+    // And the record stayed in this project rather than /tmp/other.
+    assert!(json.contains(p.dir.to_str().unwrap()), "{json}");
+}
+
+/// The grace period must expire: a typo fails after ~2s, not after the
+/// whole timeout, and a name that appears while waiting succeeds.
+#[test]
+fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
+    let p = Project::new("wait-grace");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "known", "--task", "x"]);
+    assert!(ok, "{err}");
+    let started = std::time::Instant::now();
+    let (ok, _, err) = p.run(&["worker", "wait", "typo", "--timeout", "30"]);
+    assert!(!ok);
+    assert!(err.contains("unknown worker"), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "typo took {:?}", started.elapsed());
+    // A worker spawned while the wait is running is accepted.
+    let dir = p.dir.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let state = std::fs::read_to_string(dir.join("sessions")).unwrap_or_default();
+        std::fs::write(dir.join("sessions"), format!("{state}mx-late\n")).unwrap();
+        let mut record = dir.join(".multiplexeur/workers/late-0000000000000000.json");
+        if let Ok(entries) = dir.join(".multiplexeur/workers").read_dir() {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("late") {
+                    record = entry.path();
+                }
+            }
+        }
+        std::fs::write(
+            &record,
+            r#"{"name":"late","harness":"claude","task":"x","dir":"/tmp","session":"mx-late","created":1,"updated":1,"status":"waiting","orchestrator":"","parent":"","depth":0,"socket":"","sandbox":"","mx_tools":null}"#,
+        )
+        .unwrap();
+    });
+    let (ok, out, err) = p.run(&["worker", "wait", "late", "--timeout", "20"]);
+    handle.join().unwrap();
+    assert!(ok, "{err}");
+    assert!(!err.contains("unknown worker"), "{err}");
+    assert!(out.contains("late"), "{out}");
+}
+
+/// `mx help prompt` printed the generic overview while `mx prompt --help`
+/// silently ran the command. Both must answer with the page now.
+#[test]
+fn orchestrator_prompt_has_a_help_page() {
+    let p = Project::new("prompt-help");
+    let (ok, out, err) = p.run(&["help", "prompt"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("orchestrator-prompt"), "{out}");
+    let (ok, out, err) = p.run(&["orchestrator-prompt", "--help"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Usage:") && out.contains("orchestrator-prompt"), "{out}");
 }

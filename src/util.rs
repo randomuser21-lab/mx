@@ -11,6 +11,14 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Build identity for `mx --version` and the MCP `serverInfo`. The build
+/// script derives `MX_VERSION` from the checkout (Cargo version plus the
+/// commit count and short hash), so the number changes with every commit;
+/// a build without git falls back to the Cargo version alone.
+pub fn version() -> &'static str {
+    option_env!("MX_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME")
         .filter(|v| !v.is_empty())
@@ -252,7 +260,6 @@ pub fn char_width(ch: char) -> usize {
         || (0x2795..=0x2797).contains(&cp)
         || cp == 0x27b0
         || cp == 0x27bf
-        || (0x2e80..=0xa4cf).contains(&cp)
         || (0x1100..=0x115f).contains(&cp)
         || (0x2e80..=0xa4cf).contains(&cp)
         || (0xac00..=0xd7a3).contains(&cp)
@@ -280,80 +287,82 @@ pub fn display_width(s: &str) -> usize {
     let mut width = 0;
     let mut i = 0;
     while i < chars.len() {
-        let ch = chars[i];
-        let cp = ch as u32;
-        // Regional indicators pair into one flag glyph (2 columns total).
-        if (0x1f1e6..=0x1f1ff).contains(&cp) {
-            if i + 1 < chars.len() && (0x1f1e6..=0x1f1ff).contains(&(chars[i + 1] as u32)) {
-                width += 2;
-                i += 2;
-            } else {
-                width += 2;
-                i += 1;
-            }
-            continue;
-        }
-        let mut w = char_width(ch);
-        i += 1;
-        let mut joined = false;
-        // Absorb variation selectors, skin tones and ZWJ sequences into the
-        // base glyph: the terminal renders them as a single cell cluster.
-        while i < chars.len() {
-            let next = chars[i] as u32;
-            if next == 0xfe0f {
-                if w == 1 {
-                    w = 2;
-                }
-                i += 1;
-            } else if next == 0xfe0e {
-                i += 1;
-            } else if (0x1f3fb..=0x1f3ff).contains(&next) {
-                i += 1;
-            } else if next == 0x200d && i + 1 < chars.len() {
-                i += 2;
-                joined = true;
-            } else {
-                break;
-            }
-        }
-        if joined {
-            w = w.max(2);
-        }
+        let (w, next) = cluster_at(&chars, i);
         width += w;
+        i = next;
     }
     width
 }
 
-pub fn visible_width(s: &str) -> usize {
-    let mut out = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(ch);
+/// One rendered glyph starting at `chars[i]`: the base character plus the
+/// variation selectors, skin tones and ZWJ continuations a terminal folds
+/// into the same cell cluster. Returns the cluster's width in columns and
+/// the index just past it.
+///
+/// `display_width` and `clip` must walk identical clusters, or clipped text
+/// is wider than the budget the caller clipped it against.
+fn cluster_at(chars: &[char], i: usize) -> (usize, usize) {
+    let cp = chars[i] as u32;
+    // Regional indicators pair into one flag glyph (2 columns total).
+    if (0x1f1e6..=0x1f1ff).contains(&cp) {
+        let paired = i + 1 < chars.len() && (0x1f1e6..=0x1f1ff).contains(&(chars[i + 1] as u32));
+        return (2, i + if paired { 2 } else { 1 });
     }
-    display_width(&out)
+    let mut w = char_width(chars[i]);
+    let mut j = i + 1;
+    let mut joined = false;
+    while j < chars.len() {
+        let next = chars[j] as u32;
+        if next == 0xfe0f {
+            if w == 1 {
+                w = 2;
+            }
+            j += 1;
+        } else if next == 0xfe0e {
+            j += 1;
+        } else if (0x1f3fb..=0x1f3ff).contains(&next) {
+            j += 1;
+        } else if next == 0x200d && j + 1 < chars.len() {
+            // A ZWJ joins the next glyph, so both count once. When the
+            // character after the ZWJ is a space or a control code - which
+            // is exactly what padding appends - swallowing it would report
+            // a column the terminal never draws, and `pad_right` overflowed
+            // its budget by one cell.
+            let after = chars[j + 1];
+            if after.is_whitespace() || after.is_control() {
+                break;
+            }
+            j += 2;
+            joined = true;
+        } else {
+            break;
+        }
+    }
+    if joined {
+        w = w.max(2);
+    }
+    (w, j)
+}
+
+pub fn visible_width(s: &str) -> usize {
+    // Route through the same sanitizer the renderer uses: stripping only
+    // CSI left OSC titles and other escape strings counted as visible cells.
+    display_width(&sanitize_terminal_text(s))
 }
 
 pub fn clip(s: &str, max_width: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut used = 0;
-    for ch in s.chars() {
-        let w = char_width(ch);
+    let mut i = 0;
+    while i < chars.len() {
+        let (w, j) = cluster_at(&chars, i);
         if used + w > max_width {
             break;
         }
-        out.push(ch);
+        out.extend(chars[i..j].iter());
         used += w;
+        i = j;
     }
     out
 }
@@ -436,10 +445,17 @@ pub fn first_token(command: &str) -> String {
 }
 
 pub fn ensure_dir(path: &Path) -> std::io::Result<()> {
-    if !path.exists() {
-        fs::create_dir_all(path)?;
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        // `create_dir_all` would fail here too, but the callers treat any
+        // Ok as proof of a usable directory. An existing regular file must
+        // not pretend to be one.
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} exists and is not a directory", path.display()),
+        )),
+        Err(_) => fs::create_dir_all(path),
     }
-    Ok(())
 }
 
 pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
@@ -473,4 +489,72 @@ pub fn fnv1a(s: &str) -> u64 {
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_is_never_empty() {
+        // The composition contract: build.rs can only ever append a suffix
+        // to the Cargo version ("0.1.0+13.e9d2e458.dirty"), so the base must
+        // always be the prefix, git checkout or not.
+        let v = version();
+        assert!(
+            v.starts_with(env!("CARGO_PKG_VERSION")),
+            "{v} does not start with the Cargo version"
+        );
+        if let Some(suffix) = v.strip_prefix(&format!("{}+", env!("CARGO_PKG_VERSION"))) {
+            let mut parts = suffix.split('.');
+            let count = parts.next().unwrap_or_default();
+            let hash = parts.next().unwrap_or_default();
+            let tail = parts.next();
+            assert!(!count.is_empty() && count.chars().all(|c| c.is_ascii_digit()), "{v}");
+            assert!(hash.len() >= 6 && hash.chars().all(|c| c.is_ascii_hexdigit()), "{v}");
+            assert!(tail.is_none() || tail == Some("dirty"), "{v}");
+            assert!(parts.next().is_none(), "{v}");
+        }
+    }
+
+    #[test]
+    fn slugify_folds_accents_and_falls_back() {
+        assert_eq!(slugify("Réviewer Nord"), "reviewer-nord");
+        // Non-Latin input has no ASCII form; the fallback is what makes
+        // session_slug append its hash suffix.
+        assert_eq!(slugify("日本語"), "agent");
+    }
+
+    #[test]
+    fn ensure_dir_rejects_a_regular_file() {
+        let dir = std::env::temp_dir().join(format!("mx-ensure-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(ensure_dir(&file).is_err());
+        assert!(ensure_dir(&dir.join("sub/dir")).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visible_width_ignores_escape_strings() {
+        assert_eq!(visible_width("\x1b]0;title\x07hello"), 5);
+        assert_eq!(visible_width("\x1b[31mred\x1b[0m"), 3);
+    }
+
+    #[test]
+    fn clip_keeps_clusters_whole() {
+        let clipped = clip("👨‍👩", 2);
+        assert!(display_width(&clipped) <= 2, "{clipped:?}");
+        assert!(!clipped.ends_with('\u{200d}'), "{clipped:?}");
+        assert_eq!(clip("abcdef", 3), "abc");
+        // Too wide for the budget: nothing is emitted rather than half a glyph.
+        assert_eq!(clip("🇫🇷", 1), "");
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
 }

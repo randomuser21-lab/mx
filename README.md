@@ -30,6 +30,12 @@ install -m 755 target/release/mx ~/.local/bin/mx
 Requirements: Rust 1.85+ (the registry binds POSIX `flock` directly), tmux 3.2+,
 and the harness binary you want to use.
 
+`mx --version` prints the build identity. It is composed at compile time by
+`build.rs` from the Cargo version plus the git commit count and short hash
+(`mx 0.1.0+13.e9d2e458`), so it changes with every commit; a checkout without
+git falls back to the plain Cargo version. The MCP `serverInfo` reports the
+same string, and a build from a dirty worktree is marked `.dirty`.
+
 ## Use
 
 ```sh
@@ -96,7 +102,7 @@ prompt = "{task}"
 [harnesses.omp]
 label = "OMP"
 command = "omp"
-args = ["--model", "{model}"] # placeholders are expanded before quoting
+args = []                   # extra flags, e.g. ["--model", "sonnet"]
 prompt = "{task}"
 brief_args = []             # the mx extension reads MX_BRIEF instead
 
@@ -240,8 +246,6 @@ MCP's `default_tools_approval_mode = "approve"` only applies when Codex can ask
 for approval at all. Under a worker launched with `-a never`, it is inert; it
 still guards a globally installed server running with an interactive policy.
 
-## Delegation brief
-
 ## Sessions, closing mx, and reboots
 
 Workers live in the tmux server, not in the `mx` process. Quitting the
@@ -334,7 +338,9 @@ mx install omp    # add the extension to .omp/extensions
 The tools are `spawn_worker`, `wait_workers`, `list_workers`, `read_worker`,
 `message_worker`, `message_parent`, `message_children` and `set_worker_status`.
 `spawn_worker` records the calling worker as the parent, which is what draws the
-tree.
+tree. Its schema carries every argument the CLI accepts — `name`, `task`,
+`harness`, `directory`, `sandbox` and `mx_tools` — so a caller can select a
+sandbox profile or narrow a child's tool policy without leaving the tool.
 
 Each harness gets the mechanism that fits it best. None of them loses its
 built-in subagents:
@@ -399,8 +405,14 @@ mx worker restart NAME [--fresh]
 mx worker kill NAME [--forget]  close it; --forget deletes the record
 mx back                        return to the orchestrator
 mx doctor                      check tmux, harnesses and state
+mx sandbox --help              how [sandboxes.NAME] profiles work
 mx orchestrator-prompt         print the notes intended for your orchestrator
 ```
+
+Every command answers `--help` with its own page, and `mx help COMMAND` prints
+the same text. Those pages are the authoritative interface: they list the
+exact options and name the capabilities that are not implemented yet, so an
+agent never has to read mx's source tree to find out whether a flag exists.
 
 The older top-level commands (`mx spawn`, `mx list`, `mx kill`, ...) remain
 available as aliases.

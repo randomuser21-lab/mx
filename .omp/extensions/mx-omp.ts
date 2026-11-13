@@ -1,3 +1,4 @@
+// mx-extension-schema: aa9117d6d71cb8cb
 /**
  * Native OMP extension: exposes mx workers as first-class tools.
  *
@@ -102,6 +103,20 @@ export default function mxExtension(pi: ExtensionAPI) {
         .describe("Harness to run in the worker (defaults to general.default_harness)"),
       task: z.string().describe("Self-contained work for the worker"),
       directory: z.string().optional().describe("Working directory"),
+      sandbox: z
+        .string()
+        .optional()
+        .describe(
+          "Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, " +
+            "or none to disable the default",
+        ),
+      mx_tools: z
+        .string()
+        .optional()
+        .describe(
+          "Which mx tools the worker may call: all, parent-only, or a comma-separated " +
+            "list. A child can only narrow its parent policy.",
+        ),
     }),
     // `policy: "allow"` keeps the tool usable in a headless worker even with
     // tools.approvalMode: always-ask. The tier stays exec so the tool is still
@@ -122,6 +137,8 @@ export default function mxExtension(pi: ExtensionAPI) {
       // OMP and Codex behave identically.
       if (params.harness) args.push("--harness", params.harness);
       if (params.directory) args.push("--dir", params.directory);
+      if (params.sandbox) args.push("--sandbox", params.sandbox);
+      if (params.mx_tools) args.push("--mx-tools", params.mx_tools);
       const result = await runMx(args, ctx.cwd || base, signal);
       return {
         content: [

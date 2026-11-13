@@ -74,8 +74,17 @@ impl ToolPolicy {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        // Records are hand-editable and can carry a tool from an older mx.
+        // Keeping an unknown name made `allows()` true for a tool that no
+        // longer exists, so filter against the declared set here.
         ToolPolicy {
-            allowed: Some(names.into_iter().map(Into::into).collect()),
+            allowed: Some(
+                names
+                    .into_iter()
+                    .map(Into::into)
+                    .filter(|name: &String| TOOL_NAMES.contains(&name.as_str()))
+                    .collect(),
+            ),
         }
     }
 
@@ -110,6 +119,18 @@ impl ToolPolicy {
     /// `True` when every tool this policy allows is also allowed by `parent`.
     pub fn is_subset_of(&self, parent: &ToolPolicy) -> bool {
         self.names().iter().all(|name| parent.allows(name))
+    }
+
+    /// Human-readable allowlist for error messages: "all", the allowed tool
+    /// names, or "none" when a record allowed only tools this mx no longer
+    /// defines. That last case is a real, empty allowlist - nothing is
+    /// permitted - and printing "" for it read like a bug.
+    pub fn describe(&self) -> String {
+        match &self.allowed {
+            None => "all".to_string(),
+            Some(names) if names.is_empty() => "none".to_string(),
+            Some(names) => names.iter().cloned().collect::<Vec<_>>().join(", "),
+        }
     }
 
 }
@@ -159,6 +180,18 @@ mod tests {
         assert!(ToolPolicy::parse("bogus").unwrap_err().contains("unknown"));
         assert!(ToolPolicy::parse("").is_err());
         assert!(ToolPolicy::parse("message_parent,").is_err());
+    }
+
+    #[test]
+    fn describe_names_an_empty_allowlist() {
+        assert_eq!(ToolPolicy::all().describe(), "all");
+        assert_eq!(
+            ToolPolicy::parse("parent-only").unwrap().describe(),
+            "message_parent"
+        );
+        // A record from an older mx can allow only retired tools: the
+        // allowlist is genuinely empty, and the message must say so.
+        assert_eq!(ToolPolicy::from_names(["old_tool"]).describe(), "none");
     }
 
     #[test]

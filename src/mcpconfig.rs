@@ -9,6 +9,31 @@ pub fn mx_binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mx"))
 }
 
+/// The OMP extension text with the binary path baked in. `replacen(1)`: only
+/// the declaration gets the absolute path; the guard inside mxBinary() must
+/// keep its sentinel, otherwise the comparison always matches and falls back
+/// to PATH.
+fn omp_extension_body(mx: &str) -> String {
+    let body = include_str!("../tools/mx-omp.ts").replacen(
+        "__MX_BIN__",
+        &mx.replace('\\', "\\\\").replace('"', "\\\""),
+        1,
+    );
+    format!("{}\n{}", extension_fingerprint(), body)
+}
+
+/// Marker identifying the extension text this binary would write. A copy
+/// without it comes from an older mx and is refreshed before use, so an
+/// upgraded binary never keeps advertising a stale tool schema. The hash is
+/// computed from the template alone, so the marker does not depend on where
+/// the binary happens to live.
+fn extension_fingerprint() -> String {
+    format!(
+        "// mx-extension-schema: {:016x}",
+        crate::util::fnv1a(include_str!("../tools/mx-omp.ts"))
+    )
+}
+
 /// `$CODEX_HOME`, or `~/.codex` when it is unset.
 fn codex_home() -> Result<PathBuf, String> {
     let home = std::env::var_os("CODEX_HOME")
@@ -94,7 +119,7 @@ pub const TOOL_TIMEOUT_SEC: u64 = 130;
 /// One-line reminder injected into the harness system prompt.
 pub fn prompt_note() -> String {
     format!(
-        "You have the mx worker tools: {}. Use spawn_worker when work should run in its own persistent tmux session with a separate harness; use wait_workers instead of polling list_workers. Built-in subagents remain available for quick in-process tasks.",
+        "You have the mx worker tools: {}. Use spawn_worker when work should run in its own persistent tmux session with a separate harness; use wait_workers instead of polling list_workers. Built-in subagents remain available for quick in-process tasks. The mx interface documents itself: run mx worker spawn --help and mx sandbox --help for the exact options.",
         TOOL_NAMES.join(", ")
     )
 }
@@ -138,6 +163,9 @@ pub fn instructions_body() -> String {
     out.push_str("- Use `wait_workers` to wait for them, then `list_workers` and\n");
     out.push_str("  `read_worker` to inspect them.\n");
     out.push_str("- Each worker records its parent, so the dashboard shows the tree.\n");
+    out.push_str("- mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and\n");
+    out.push_str("  `mx worker --help` print the exact options and say which capabilities are\n");
+    out.push_str("  not implemented yet. Check them before working around a missing feature.\n");
     out.push_str("- If the tools are unavailable, use the CLI: `mx worker spawn --name NAME --task \"...\"`.\n");
     out
 }
@@ -324,27 +352,28 @@ pub fn setup_in(
             // and a worker may run in a different directory. OMP already
             // deduplicates extension paths by realpath.
             let installed = root.join(".omp").join("extensions").join("mx-omp.ts");
+            // A copy written by an older mx keeps advertising the tool schema
+            // of that binary: an upgrade would leave workers without the new
+            // arguments (sandbox, mx_tools) forever. Refresh a stale copy in
+            // place; when the project is read-only the spawn still proceeds
+            // with the private copy below, and "mx install omp" is the repair.
             if installed.exists() {
-                return Ok(McpSetup {
-                    args: vec!["-e".into(), installed.display().to_string()],
-                    files: vec![installed],
-                });
+                let fresh = std::fs::read_to_string(&installed)
+                    .map(|text| text.contains(&extension_fingerprint()))
+                    .unwrap_or(false);
+                let usable = fresh || atomic_write(&installed, &omp_extension_body(&mx_s)).is_ok();
+                if usable {
+                    return Ok(McpSetup {
+                        args: vec!["-e".into(), installed.display().to_string()],
+                        files: vec![installed],
+                    });
+                }
             }
             let dir = crate::util::project_state_dir(root).join("omp");
             crate::util::ensure_dir(&dir)
                 .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
             let file = dir.join("mx-omp.ts");
-            // replacen(1): only the declaration gets the absolute path. The
-            // guard inside mxBinary() must keep its sentinel, otherwise the
-            // comparison always matches and falls back to PATH.
-            atomic_write(
-                &file,
-                &include_str!("../tools/mx-omp.ts").replacen(
-                    "__MX_BIN__",
-                    &mx_s.replace('\\', "\\\\").replace('"', "\\\""),
-                    1,
-                ),
-            )
+            atomic_write(&file, &omp_extension_body(&mx_s))
             .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
             Ok(McpSetup {
                 args: vec!["-e".into(), file.display().to_string()],
@@ -813,14 +842,7 @@ pub fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, 
             crate::util::ensure_dir(&dir)
                 .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
             let file = dir.join("mx-omp.ts");
-            atomic_write(
-                &file,
-                &include_str!("../tools/mx-omp.ts").replacen(
-                    "__MX_BIN__",
-                    &mx_path.replace('\\', "\\\\").replace('"', "\\\""),
-                    1,
-                ),
-            )
+            atomic_write(&file, &omp_extension_body(&mx_path))
             .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
             let mut files = vec![file];
             files.push(write_instructions(root, "AGENTS.md")?);

@@ -534,7 +534,22 @@ fn parse_rfc3339_secs(text: &str) -> Option<u64> {
         return None;
     }
     let time = rest.trim_end_matches('Z');
-    let time = time.split(['.', '+']).next()?;
+    // A non-UTC offset must be applied, not ignored: dropping it made a
+    // session created at 22:00+02:00 look two hours newer than it is and
+    // could push it outside the discovery window.
+    //
+    // Order matters: RFC 3339 puts the fraction *before* the offset
+    // (`20:58:32.810-05:00`), so the offset has to be split off first.
+    // Stripping the fraction first silently discarded a negative offset.
+    let (time, offset) = match time.find(['+', '-']) {
+        Some(pos) => {
+            let sign = if time.as_bytes()[pos] == b'+' { 1 } else { -1 };
+            let offset = sign * parse_offset(&time[pos + 1..])?;
+            (time[..pos].to_string(), offset)
+        }
+        None => (time.to_string(), 0),
+    };
+    let time = time.split('.').next()?;
     let mut time = time.split(':');
     let hour: i64 = time.next()?.parse().ok()?;
     let minute: i64 = time.next()?.parse().ok()?;
@@ -543,8 +558,39 @@ fn parse_rfc3339_secs(text: &str) -> Option<u64> {
         return None;
     }
     let days = days_from_civil(year, month, day);
-    let seconds = days.checked_mul(86_400)? + hour * 3_600 + minute * 60 + second;
+    let seconds = days.checked_mul(86_400)? + hour * 3_600 + minute * 60 + second - offset;
     u64::try_from(seconds).ok()
+}
+
+/// Seconds east of UTC for an RFC 3339 offset body: "02:00", "0200" or "02".
+fn parse_offset(body: &str) -> Option<i64> {
+    // Validate the shape instead of collecting digits from anywhere in the
+    // string: filtering let `+aa11` through as an eleven-hour shift and
+    // accepted `+02:00junk` as +02:00.
+    if !body.is_ascii() {
+        return None;
+    }
+    let (hours, minutes) = match body.len() {
+        2 => (body, ""),
+        4 => (&body[..2], &body[2..]),
+        5 if body.as_bytes()[2] == b':' => (&body[..2], &body[3..]),
+        _ => return None,
+    };
+    if !hours.bytes().all(|b| b.is_ascii_digit())
+        || !minutes.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours: i64 = hours.parse().ok()?;
+    let minutes: i64 = if minutes.is_empty() {
+        0
+    } else {
+        minutes.parse().ok()?
+    };
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(hours * 3_600 + minutes * 60)
 }
 
 // Howard Hinnant's civil-date conversion, with 1970-01-01 as day zero.
@@ -615,6 +661,36 @@ mod tests {
         assert!(parse_sessions(r#"{"other":[]}"#).is_err());
         assert!(parse_sessions(r#"{"sessions":{}}"#).is_err());
         assert!(parse_sessions("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn converts_non_utc_offsets_in_timestamps() {
+        let utc = parse_rfc3339_secs("2026-11-12T20:58:32.810Z").unwrap();
+        // Same instant, written with an offset. The fraction sits before the
+        // offset in RFC 3339, so stripping it first used to drop the offset.
+        assert_eq!(
+            parse_rfc3339_secs("2026-11-12T22:58:32.810+02:00").unwrap(),
+            utc
+        );
+        assert_eq!(
+            parse_rfc3339_secs("2026-11-12T15:58:32.810-05:00").unwrap(),
+            utc
+        );
+        assert_eq!(
+            parse_rfc3339_secs("2026-11-12T22:58:32+02:00").unwrap(),
+            utc
+        );
+        // A malformed offset body is rejected rather than read as UTC.
+        assert!(parse_rfc3339_secs("2026-11-12T20:58:32+xx").is_none());
+        // Garbage with the right digit count must not be reinterpreted:
+        // collecting digits from anywhere read `+aa11` as +11:00.
+        assert!(parse_rfc3339_secs("2026-11-12T20:58:32+aa11").is_none());
+        assert!(parse_rfc3339_secs("2026-11-12T20:58:32+02:0x").is_none());
+        assert!(parse_rfc3339_secs("2026-11-12T20:58:32+02:00junk").is_none());
+        assert!(parse_rfc3339_secs("2026-11-12T20:58:32+0260").is_none());
+        // The three accepted shapes agree.
+        let no_colon = parse_rfc3339_secs("2026-11-12T22:58:32+0200").unwrap();
+        assert_eq!(no_colon, utc);
     }
 
     #[test]

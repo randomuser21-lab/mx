@@ -243,7 +243,7 @@ fn draw_header(buf: &mut String, app: &App, width: usize) {
 fn footer_keys(app: &App, width: usize) -> &'static str {
     let full = match &app.screen {
         Screen::Browse => {
-            "j/k move  enter jump  n new  r restart  d done  x kill  X delete  q quit"
+            "j/k move  enter jump  n new  r restart  d done  p pause  x kill  X delete  q quit"
         }
         Screen::New(_) => "tab field  h/l harness  enter create  esc cancel",
         Screen::ConfirmRestart(_) => "y restart  esc cancel",

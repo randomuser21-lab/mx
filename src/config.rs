@@ -1048,6 +1048,11 @@ Useful commands:
     mx worker restart reviewer [--fresh]  restart, resuming OMP by default
     mx worker kill reviewer       close the session
 
+The interface documents itself: `mx worker spawn --help` lists the exact
+spawn options, and `mx sandbox --help` explains the isolation profiles. Both
+name the capabilities that are not implemented yet, so prefer them over
+reconstructing behaviour from the mx source tree.
+
 Keep one task per agent, name workers by role, and ask them to report completion
 with `mx worker status done` from inside their session. Inspect them with `mx worker open`.
 
@@ -1084,6 +1089,9 @@ pub fn brief(vars: &Vars) -> String {
         "- HARNESS is claude, codex, prime, pi or omp; NAME is a short role name.".to_string(),
         "- Add `--sandbox PROFILE` to run it inside bubblewrap, and".to_string(),
         "  `--mx-tools parent-only` to let it answer you and nothing else.".to_string(),
+        "- The interface is documented by mx itself: `mx worker spawn --help`,".to_string(),
+        "  `mx sandbox --help` and `mx worker --help` print the exact options, and".to_string(),
+        "  say plainly which capabilities are not implemented yet.".to_string(),
         "- Wait for them with the `wait_workers` tool instead of polling `list_workers` in a loop."
             .to_string(),
         "- Native mx tools are wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(),
