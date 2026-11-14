@@ -384,6 +384,18 @@ fn draw_agents(buf: &mut String, app: &App, x: usize, y: usize, width: usize, he
     let mut title = Line::new(width);
     title.push(BOLD, "WORKERS");
     title.push(FAINT, &format!("  {}", app.workers.len()));
+    let mut teams: Vec<&str> = app
+        .workers
+        .iter()
+        .map(|w| w.objective.as_str())
+        .filter(|name| !name.is_empty())
+        .collect();
+    teams.sort_unstable();
+    teams.dedup();
+    if !teams.is_empty() {
+        title.push(FAINT, &format!("  ·  {}", teams.len()));
+        title.push(FAINT, if teams.len() == 1 { " objective" } else { " objectives" });
+    }
     place(buf, row, x, title.finish(""));
     row += 1;
 
@@ -575,6 +587,13 @@ fn draw_preview(buf: &mut String, app: &App, x: usize, y: usize, width: usize, h
         session.push(FAINT, &agent.session);
         place(buf, row, x, session.finish(""));
         row += 1;
+        if !agent.objective.is_empty() {
+            let mut objective = Line::new(width);
+            objective.push(MUTED, "objective ");
+            objective.push(FG, &agent.objective);
+            place(buf, row, x, objective.finish(""));
+            row += 1;
+        }
         // Only worth a row when the worker actually restricts one of them.
         if !agent.sandbox.is_empty() || agent.mx_tools.is_some() {
             let mut limits = Line::new(width);
@@ -1005,6 +1024,59 @@ mod tests {
                 "task missing at height {height}"
             );
         }
+    }
+
+    #[test]
+    fn a_worker_shows_the_objective_it_belongs_to() {
+        let mut app = app_with(Screen::Browse);
+        app.workers.push(crate::registry::Worker {
+            name: "w".to_string(),
+            harness: "omp".to_string(),
+            task: "x".to_string(),
+            dir: std::path::PathBuf::from("/tmp"),
+            session: "mx-w".to_string(),
+            created: 0,
+            updated: 0,
+            status: "running".to_string(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
+            objective: "de-risk-mx".to_string(),
+        });
+        let frame = render(&app, 100, 30, false);
+        // Styling splits the label from the slug, so assert on the parts.
+        assert!(
+            frame.contains("objective ") && frame.contains("de-risk-mx"),
+            "the preview must name the shared objective\n{frame}"
+        );
+        let plain = strip_escapes(&frame);
+        assert!(
+            plain.contains("1 objective"),
+            "the list header must count the objectives\n{plain}"
+        );
+    }
+
+    /// Drop SGR/CSI sequences so a test can assert on what a human reads.
+    fn strip_escapes(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\x1b' {
+                out.push(ch);
+                continue;
+            }
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     #[test]
