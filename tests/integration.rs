@@ -948,6 +948,14 @@ fn install_codex_writes_config_once() {
     let config = fs::read_to_string(home.join("config.toml")).unwrap();
     assert_eq!(config.matches("[mcp_servers.mx]").count(), 1);
     assert!(config.contains("tool_timeout_sec"));
+    // The global Codex config is shared by every session on the machine, so the
+    // mx entry must not pin a project root: Codex gives the stdio child its own
+    // working directory and mx walks up from there. A pinned root sent workers
+    // in every other project to this directory's registry.
+    assert!(
+        !config.contains("--root"),
+        "the global mx entry must stay project-agnostic:\n{config}"
+    );
     // Re-running must not duplicate the table.
     let out = Command::new(mx())
         .args(["install", "codex"])
@@ -1000,6 +1008,10 @@ fn install_prime_writes_the_agent_dir_not_the_project() {
     );
     assert!(settings.contains("\"other\""), "{settings}");
     assert_eq!(settings.matches("\"mx\"").count(), 1, "{settings}");
+    // Prime's file is user-level and shared by every project, so its entry must
+    // not pin a root either; MX_PROJECT carries the project instead.
+    assert!(!settings.contains("--root"), "{settings}");
+    assert!(!settings.contains("\"cwd\""), "{settings}");
     // The project must stay clean: a project-scoped entry would be ignored.
     assert!(!p.dir.join(".prime/agent/settings.json").exists());
 }

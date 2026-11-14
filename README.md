@@ -395,8 +395,15 @@ JSON file under `.multiplexeur/mcp/` carrying the worker's own name in argv,
 because Claude does not guarantee that an MCP child inherits the worker's
 environment. Prime ignores project-scoped `mcpServers` by design, so all Prime
 workers share the one user-level entry; each launch still reports its own
-identity through `MX_AGENT`/`MX_PARENT` environment references, which Prime
-resolves from the worker's environment.
+identity and project through `MX_AGENT`/`MX_PARENT`/`MX_PROJECT` environment
+references, which Prime resolves from the worker's environment.
+
+The Codex and Prime installs live in *user-level* files (a machine may have one
+of each), so those entries never pin a project root: Codex hands the stdio child
+the working directory of the session that started it, and `mx mcp` walks up to
+the nearest project from there. Pinning a root in a global file would send every
+Codex or Prime session on the machine — in any project — to the registry of the
+directory where `mx install` first ran.
 
 `mx install omp` writes `.omp/extensions/mx-omp.ts` in the project. `mx install
 codex` writes the `[mcp_servers.mx]` table and `developer_instructions` into
