@@ -276,10 +276,10 @@ what makes `wait_workers` return without waiting for the idle timeout. A
   `navigate` capability.
 - `back_to_orchestrator` is deliberately absent from the tool list; the MCP
   test suite asserts it stays out.
-- `mx worker log`/`logs`, `mx worker rm --purge`, `mx sandbox test`,
-  `--deadline`/`--warn-at` and `mx worker spawn --brief` are documented as not
-  implemented; `mx worker capture` and a real spawn plus `mx doctor` are the
-  supported checks.
+- `mx worker log`/`logs`, `mx worker rm --purge`, `--deadline`/`--warn-at`
+  and `mx worker spawn --brief` are documented as not implemented;
+  `mx worker capture`, `mx doctor` and `mx sandbox test` are the supported
+  checks (`docs/sharp-edges.md` says what `mx sandbox test` verifies).
 - Custom harnesses configured in `[harnesses.*]` receive no native tools until
   `mcpconfig::setup_in` learns them; they keep the CLI.
 
