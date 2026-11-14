@@ -110,6 +110,7 @@ from the main checkout, after merge, on purpose.
 | worker record, JSON store, flock, tree order | `src/registry.rs` |
 | every tmux call, exact targets, capture, send, panes | `src/tmux.rs` |
 | config layering, TOML subset, placeholders, harness commands | `src/config.rs` |
+| harness identity and per-harness drivers (launch args, wiring, install, status source) | `src/harness.rs` |
 | dashboard rendering and keys | `src/tui.rs`, `src/term.rs` |
 | MCP server and per-harness wiring | `src/mcp.rs`, `src/mcpconfig.rs`, `src/policy.rs` |
 | sandbox profiles | `src/sandbox.rs` |

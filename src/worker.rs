@@ -87,6 +87,16 @@ pub fn is_finished_status(status: &str) -> bool {
     is_terminal_status(status) || status == "exited"
 }
 
+/// A harness whose real state lives in a daemon roster needs the Prime
+/// snapshot machinery; every other harness is judged by its tmux pane.
+fn needs_prime_roster(w: &Worker) -> bool {
+    crate::harness::HarnessKind::from_name(&w.harness)
+        .driver()
+        .status_source()
+        == crate::harness::StatusSource::PrimeRoster
+        && crate::prime::has_identity(w)
+}
+
 fn inherited_tools(root: &Path, parent: &str) -> Result<crate::policy::ToolPolicy, String> {
     if parent.is_empty() {
         return Ok(crate::policy::ToolPolicy::all());
@@ -235,7 +245,8 @@ pub fn spawn(
     // Configured aliases such as `prime-fast` resolve through the same
     // classifier as the built-in name; an exact match skipped identity
     // tracking and resume for every alias.
-    let is_prime = is_prime(&harness.name);
+    let kind = crate::harness::HarnessKind::from_name(&harness.name);
+    let is_prime = kind.status_source() == crate::harness::StatusSource::PrimeRoster;
     // A record can outlive its transcript (user cleanup, a different agent
     // dir, or a daemon-only fixture). Probe the path, but keep the identity:
     // the file may be materialized between this check and the daemon open.
@@ -350,38 +361,23 @@ pub fn spawn(
         &tmux.socket,
         &mx_tools,
     )?;
-    // OMP otherwise stores every conversation of a project in one directory,
-    // and --continue would resume whichever worker last wrote there. A
-    // dedicated directory isolates this worker from its siblings. It also
-    // keeps resume independent of the pane's tmux breadcrumb.
-    let mut omp_session_args = Vec::new();
-    if is_omp(&harness.name) {
-        let session_dir = omp_session_dir(root, &session);
-        crate::util::ensure_dir(&session_dir).map_err(|e| {
-            format!(
-                "cannot create OMP session directory {}: {}",
-                session_dir.display(),
-                e
-            )
-        })?;
-        omp_session_args.push("--session-dir".to_string());
-        omp_session_args.push(session_dir.display().to_string());
-        if request.resume && !request.fresh {
-            omp_session_args.push("--continue".to_string());
-        }
-    }
-    let command_args = [mcp.args.clone(), omp_session_args].concat();
+    let plan = kind.driver().spawn_plan(&crate::harness::HarnessCtx {
+        worker: name,
+        parent: &parent,
+        root,
+        dir: &dir,
+        socket: &tmux.socket,
+        policy: &mx_tools,
+        session: &session,
+        resume: request.resume,
+        fresh: request.fresh,
+    })?;
+    let command_args = [mcp.args.clone(), plan.args].concat();
     let prime_file_text = prime_session_file
         .as_ref()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     let prime_id_text = prime_session_id.clone().unwrap_or_default();
-    if crate::mcpconfig::harness_kind(&harness.name) == "codex" {
-        // Codex asks "Trust this folder?" on a directory it has not seen and
-        // stops there. The prompt only disappears when the trust entry is in
-        // an effective config layer, so the launch owns writing it.
-        crate::mcpconfig::write_codex_profile(root, name, &dir)?;
-    }
     let vars = Vars {
         name,
         task: &task,
@@ -821,7 +817,9 @@ pub fn spawn_team(
         // Prime spawns drop the registry lock while they poll the daemon, so
         // they cannot be part of a batch that promises one coordinated
         // creation. One at a time is slower but honest.
-        if is_prime(&request.harness) {
+        if crate::harness::HarnessKind::from_name(&request.harness).status_source()
+            == crate::harness::StatusSource::PrimeRoster
+        {
             return Err(format!(
                 "worker {} (`{}`) uses the Prime harness, which cannot be part of a \
                  team: spawn it on its own with spawn_worker",
@@ -1076,7 +1074,9 @@ pub fn adopt_prime_identities(
         }
     }
     for worker in workers.iter_mut() {
-        if crate::mcpconfig::harness_kind(&worker.harness) != "prime" {
+        if crate::harness::HarnessKind::from_name(&worker.harness).status_source()
+            != crate::harness::StatusSource::PrimeRoster
+        {
             continue;
         }
         // Each alias can point at a different daemon. Adopting an id from
@@ -1238,28 +1238,6 @@ pub fn restart_with(
     result
 }
 
-/// Directory holding one worker's OMP conversations, keyed by its tmux session
-/// name. The prefix and slug are already validated, so the path stays simple.
-pub fn omp_session_dir(root: &Path, session: &str) -> PathBuf {
-    crate::util::project_state_dir(root)
-        .join("omp")
-        .join("sessions")
-        .join(session)
-}
-
-/// True when a worker's harness is OMP. Keep this exact rather than matching
-/// substrings: a custom harness named `company` must not gain OMP flags.
-pub fn is_omp(harness: &str) -> bool {
-    crate::mcpconfig::harness_kind(harness) == "omp"
-}
-
-/// True when a worker's harness is Prime Agent, including configured aliases
-/// such as `prime-fast`. Every path that needs the daemon (spawn discovery,
-/// refresh, wait, restore) must use this rather than an exact name match.
-pub fn is_prime(harness: &str) -> bool {
-    crate::mcpconfig::harness_kind(harness) == "prime"
-}
-
 /// Recompute statuses from one tmux snapshot and, when a config is given, the
 /// Prime daemon roster. The CLI, the dashboard and the MCP server all call
 /// this, so the same record does not read "running" on one surface and
@@ -1326,7 +1304,10 @@ pub fn refresh_statuses(
     if let Some(cfg) = cfg {
         let mut harnesses: Vec<String> = workers
             .iter()
-            .filter(|w| is_prime(&w.harness))
+            .filter(|w| {
+                crate::harness::HarnessKind::from_name(&w.harness).status_source()
+                    == crate::harness::StatusSource::PrimeRoster
+            })
             .map(|w| w.harness.clone())
             .collect();
         harnesses.sort();
@@ -1351,7 +1332,7 @@ pub fn refresh_statuses(
         let key = (socket, worker.session.clone());
         let pane_live = live.contains(&key);
         let session_present = present.contains(&key);
-        if is_prime(&worker.harness) && !is_terminal_status(&worker.status) {
+        if needs_prime_roster(worker) && !is_terminal_status(&worker.status) {
             if let Some(snapshot) = prime_snapshots
                 .get(&worker.harness)
                 .filter(|snapshot| snapshot.error.is_none())
@@ -1442,7 +1423,8 @@ fn respawn_record(
         )
     })?;
     let prime_resume = !fresh
-        && is_prime(&harness.name)
+        && crate::harness::HarnessKind::from_name(&harness.name).status_source()
+            == crate::harness::StatusSource::PrimeRoster
         && old
             .prime_session_file
             .as_ref()
@@ -1459,7 +1441,11 @@ fn respawn_record(
             harness: harness.name.clone(),
             // A resumed OMP conversation already contains the original task;
             // sending it again would duplicate the prompt.
-            task: if resume && !fresh && (is_omp(&harness.name) || prime_resume) {
+            task: if resume
+                && !fresh
+                && (crate::harness::HarnessKind::from_name(&harness.name).is_omp()
+                    || prime_resume)
+            {
                 String::new()
             } else {
                 old.task.clone()
@@ -1614,9 +1600,7 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
     // Resolve the Prime roster once for the whole subtree. A shared daemon is
     // queried freshly: kill must not act on an active id cached two seconds
     // ago, especially after a resume changed that id.
-    let needs_prime = subtree
-        .iter()
-        .any(|w| is_prime(&w.harness) && crate::prime::has_identity(w));
+    let needs_prime = subtree.iter().any(needs_prime_roster);
     // One fresh snapshot per distinct harness: alias `prime-fast` may point
     // at a different daemon than the built-in `prime`, so selecting the
     // first Prime-like record stopped the wrong installation.
@@ -1626,10 +1610,7 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
     > = std::collections::HashMap::new();
     if needs_prime {
         let cfg = Config::load(root)?;
-        for worker in subtree
-            .iter()
-            .filter(|w| is_prime(&w.harness) && crate::prime::has_identity(w))
-        {
+        for worker in subtree.iter().filter(|w| needs_prime_roster(w)) {
             if prime.contains_key(&worker.harness) {
                 continue;
             }
@@ -1641,7 +1622,7 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
         }
     }
     for worker in subtree {
-        if is_prime(&worker.harness) && crate::prime::has_identity(&worker) {
+        if needs_prime_roster(&worker) {
             let (harness, snapshot) = prime
                 .get(&worker.harness)
                 .expect("Prime roster loaded for this worker harness");
@@ -1692,11 +1673,14 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
             // The record is gone, so its inbox cursor would be an orphan:
             // a later worker reusing the name must start from a clean slate.
             crate::inbox::remove_cursor(root, &worker.name)?;
-            if is_omp(&worker.harness) {
+            if crate::harness::HarnessKind::from_name(&worker.harness).is_omp() {
                 // Keep the transcript on plain kill so restart can resume it,
                 // but a forgotten worker must not leak a conversation into a
                 // future worker that reuses the session name.
-                let _ = std::fs::remove_dir_all(omp_session_dir(root, &worker.session));
+                let _ = std::fs::remove_dir_all(crate::harness::omp_session_dir(
+                    root,
+                    &worker.session,
+                ));
             }
         } else {
             let mut worker = worker;
@@ -1819,8 +1803,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
     let started = std::time::Instant::now();
     // Only a Prime worker needs the config: a project with a broken config
     // must still be able to wait on its plain tmux workers.
-    let wants_prime =
-        |w: &Worker| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w);
+    let wants_prime = |w: &Worker| needs_prime_roster(w) && selected(w);
     let prime_cfg = if known.iter().any(|w| wants_prime(w)) {
         Some(Config::load(root)?)
     } else {
@@ -1848,14 +1831,10 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
                 return Err(format!("unknown worker `{}`", unknown.join(", ")));
             }
         }
-        let has_prime = workers
-            .iter()
-            .any(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w));
+        let has_prime = workers.iter().any(|w| wants_prime(w));
         if has_prime {
             if let Some(cfg) = prime_cfg.as_ref() {
-                for w in workers.iter().filter(|w| {
-                    is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w)
-                }) {
+                for w in workers.iter().filter(|w| wants_prime(w)) {
                     prime_snapshots
                         .insert(w.harness.clone(), prime_snapshot(cfg, &w.harness, false));
                 }
@@ -1889,7 +1868,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
                     return false;
                 }
                 let key = (tmux_for(w).socket, w.session.clone());
-                if is_prime(&w.harness) && crate::prime::has_identity(w) {
+                if needs_prime_roster(w) {
                     // A Prime session outlives its client pane. Follow the
                     // daemon row; a saved/archived session is not pending. If
                     // the roster failed, fall back to the pane instead of
@@ -1908,7 +1887,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
         for w in workers.iter().filter(|w| pending.contains(&w.name)) {
             let key = (tmux_for(w).socket, w.session.clone());
             let handle = handles.get(&key.0).cloned().unwrap_or_else(|| tmux_for(w));
-            if is_prime(&w.harness) && crate::prime::has_identity(w) {
+            if needs_prime_roster(w) {
                 let Some(row) = prime_snapshots
                     .get(&w.harness)
                     .and_then(|snapshot| snapshot.as_ref())

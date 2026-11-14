@@ -1,4 +1,5 @@
 mod config;
+mod harness;
 mod inbox;
 mod mcp;
 mod mcpconfig;
@@ -1098,7 +1099,7 @@ fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
             for file in files {
                 println!("  {}", file.display());
             }
-            match mcpconfig::harness_kind(harness).as_str() {
+            match crate::harness::HarnessKind::from_name(harness).as_str() {
                 "codex" => println!("  restart codex, then check with `codex mcp list`"),
                 "claude" => println!("  restart claude in this project, then check with `/mcp`"),
                 "prime" => {
@@ -1274,7 +1275,10 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     }
     // Only Prime consumers need the config at this point; a project without
     // Prime workers must keep listing even if the file has become invalid.
-    let cfg = if workers.iter().any(|w| worker::is_prime(&w.harness)) {
+    let cfg = if workers.iter().any(|w| {
+        crate::harness::HarnessKind::from_name(&w.harness).status_source()
+            == crate::harness::StatusSource::PrimeRoster
+    }) {
         Some(Config::load(root)?)
     } else {
         None
@@ -2784,7 +2788,8 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
         // interactive approval policy, and the stall looks like a busy worker.
         // `--no-alt-screen` keeps the scrollback that `capture` and `read`
         // inspect. Warn instead of failing: a user may have a deliberate setup.
-        if !is_codex_harness(h) {
+        // Aliases such as `codex-fast` are the same UI, so match the kind.
+        if !crate::harness::HarnessKind::from_name(&h.name).is_codex() {
             continue;
         }
         // Only `never` runs unattended. `on-request` is exactly the setting
@@ -2887,12 +2892,6 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
     }
     println!("\nEverything is ready.");
     Ok(0)
-}
-
-/// Whether a harness entry is the built-in Codex UI. Name matching mirrors
-/// `mcpconfig::harness_kind`: configured aliases such as `codex-fast` count.
-fn is_codex_harness(h: &crate::config::Harness) -> bool {
-    crate::mcpconfig::harness_kind(&h.name) == "codex"
 }
 
 fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {

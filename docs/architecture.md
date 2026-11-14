@@ -31,14 +31,16 @@ argv
        `-- dashboard: render -> key -> tmux attach (src/tui.rs + src/term.rs)
 ```
 
-A spawn flows through `worker::spawn`: wire MCP (`mcpconfig.rs`), build the
-harness command from `config.rs`, add the sandbox wrapper if requested, persist
-the record through `registry.rs`, then create the session through `tmux.rs`
-(plus the status hint and return-key binding). The record is written first, so
-a crash leaves a restorable record; if the session cannot be created the record
-is removed. A later Prime identity save is best-effort and reported as a
-warning. A status change is computed only in `worker.rs`; the dashboard and MCP
-read the same records.
+A spawn flows through `worker::spawn`: ask the harness driver (`harness.rs`) for
+its MCP wiring and launch plan, build the harness command from `config.rs`, add
+the sandbox wrapper if requested, persist the record through `registry.rs`, then
+create the session through `tmux.rs` (plus the status hint and return-key
+binding). The record is written first, so a crash leaves a restorable record; if
+the session cannot be created the record is removed. A later Prime identity save
+is best-effort and reported as a warning. A status change is computed only in
+`worker.rs`; the dashboard and MCP read the same records. Which source decides a
+worker is finished comes from `HarnessDriver::status_source`: tmux for every
+harness, the Prime daemon roster for Prime.
 
 ## Module map
 
@@ -51,10 +53,11 @@ around the function, not the file.
 | `src/worker.rs` | 2160 | spawn, spawn_team, restart, restore, kill, wait, refresh; **all** status transitions; launch env | changing how a worker starts, stops, resumes, or reports status |
 | `src/registry.rs` | 1340 | `Worker` record, JSON store, flock, tree order, legacy records | changing the record shape, listing, ordering, or persistence |
 | `src/tmux.rs` | 425 | every tmux call: exact targets, new session, capture, send, panes, liveness | changing how mx talks to tmux; never call tmux elsewhere |
-| `src/config.rs` | 1740 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding a harness, arg, placeholder, or config key |
+| `src/config.rs` | 1740 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding an arg, placeholder, or config key |
+| `src/harness.rs` | 380 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source | adding a built-in harness or changing what one of them needs at launch |
 | `src/tui.rs` + `src/term.rs` | 1740 + 440 | rendering, key handling, raw `/dev/tty`, ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
 | `src/mcp.rs` | 1030 | `mx mcp` stdio JSON-RPC server and the nine worker tools | changing a tool's schema, result shape, or dispatch |
-| `src/mcpconfig.rs` | 1440 | per-harness MCP wiring, `mx install`/`mx mcp install`, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering | changing how a harness receives mx tools or project notes |
+| `src/mcpconfig.rs` | 1420 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy.rs` | 400 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
 | `src/sandbox.rs` | 1010 | bubblewrap profile parsing and argv construction | changing isolation, mounts, network, or socket masking |
 | `src/inbox.rs` | 660 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor | changing worker reporting or cursor semantics |
@@ -66,12 +69,15 @@ around the function, not the file.
 
 Dependency shape: `util` and `term` are leaves; `tmux` depends only on `util`.
 `config` and `registry` each depend on `util` plus one peer (`mcpconfig` and
-`inbox`). `worker` is the lifecycle hub and pulls in config, registry, tmux,
-sandbox, prime, inbox, mcpconfig and policy. `main` is the composition root: it
-may import every module, no module should import `main`. A few intentional
-cross-edges exist (`config` <-> `mcpconfig` for the shared `TOOL_NAMES` used in
-generated briefs, `registry` -> `inbox` for `has_outbox` in the list JSON); do
-not add new cycles to the leaves.
+`inbox`). `harness` sits between `config` and the lifecycle: it depends on
+`mcpconfig`, `policy` and `util`, and is the only place a built-in harness name
+is compared. `worker` is the lifecycle hub and pulls in config, registry, tmux,
+sandbox, prime, inbox, mcpconfig, harness and policy. `main` is the composition
+root: it may import every module, no module should import `main`. A few
+intentional cross-edges exist (`config` <-> `mcpconfig` for the shared
+`TOOL_NAMES` used in generated briefs, `mcpconfig` -> `harness` for the driver
+dispatch, `registry` -> `inbox` for `has_outbox` in the list JSON); do not add
+new cycles to the leaves.
 
 ## Where to change what
 
@@ -81,7 +87,7 @@ not add new cycles to the leaves.
 | Change spawn/restart argv, env, launch flags | `src/worker.rs` | `src/config.rs` placeholders, `src/sandbox.rs` wrapper | fake tmux log assertions |
 | Change a worker record or `list --json` | `src/registry.rs` | `src/main.rs` JSON output, `src/mcp.rs` tool result | `tests/integration.rs` JSON shape |
 | Change tmux behavior | `src/tmux.rs` | - | command tests |
-| Add a harness or built-in args | `src/config.rs` | `src/mcpconfig.rs` wiring, `mx doctor` | config tests |
+| Add a harness or built-in args | `src/config.rs` for the launch command, `src/harness.rs` for the driver (args, wiring, install, status source) | `mx doctor`, `docs/agent-tools.md` | config + harness tests |
 | Add/modify an MCP tool | `src/mcp.rs` | `src/policy.rs`, `src/mcpconfig.rs`, both `tools/*.ts` if native | policy + MCP tests |
 | Change the dashboard | `src/tui.rs`, `src/term.rs` | `src/main.rs` loop | tui injection test |
 | Change sandbox profiles | `src/sandbox.rs` | `mx sandbox --help` text | sandbox tests |
@@ -109,6 +115,13 @@ not add new cycles to the leaves.
 - **Placeholders are single-pass**: `{task} {name} {dir} {root} {session}
   {orchestrator} {parent} {brief} {objective} {prime_session_file}
   {prime_session_id} {home}`. Unknown placeholders stay literal.
+- **A built-in harness is one `HarnessKind` arm plus one `HarnessDriver`**
+  (`src/harness.rs`). Lifecycle code asks the driver (`spawn_plan`,
+  `setup_mcp`, `install`, `status_source`) instead of comparing names; the name
+  match lives only in `HarnessKind::from_name`, and matching happens at a word
+  boundary so a custom harness named `company` never inherits OMP behaviour.
+  The argv order is fixed: harness command and args, MCP args, spawn-plan args,
+  brief args, prompt (or `resume_args`, which replace the prompt).
 - **No machine-specific absolute paths in tracked files.** Use `MX_BIN`,
   `<lab-dir>`, or a sentinel such as `__MX_BIN__`.
 - **OMP receives the brief only through `MX_BRIEF`**; `brief_args` stays `[]`

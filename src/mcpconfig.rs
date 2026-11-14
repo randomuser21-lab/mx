@@ -13,7 +13,7 @@ pub fn mx_binary() -> PathBuf {
 /// the declaration gets the absolute path; the guard inside mxBinary() must
 /// keep its sentinel, otherwise the comparison always matches and falls back
 /// to PATH.
-fn omp_extension_body(mx: &str) -> String {
+pub(crate) fn omp_extension_body(mx: &str) -> String {
     let body = include_str!("../tools/mx-omp.ts").replacen(
         "__MX_BIN__",
         &mx.replace('\\', "\\\\").replace('"', "\\\""),
@@ -27,7 +27,7 @@ fn omp_extension_body(mx: &str) -> String {
 /// upgraded binary never keeps advertising a stale tool schema. The hash is
 /// computed from the template alone, so the marker does not depend on where
 /// the binary happens to live.
-fn extension_fingerprint() -> String {
+pub(crate) fn extension_fingerprint() -> String {
     format!(
         "// mx-extension-schema: {:016x}",
         crate::util::fnv1a(include_str!("../tools/mx-omp.ts"))
@@ -35,7 +35,7 @@ fn extension_fingerprint() -> String {
 }
 
 /// `$CODEX_HOME`, or `~/.codex` when it is unset.
-fn codex_home() -> Result<PathBuf, String> {
+pub(crate) fn codex_home() -> Result<PathBuf, String> {
     let home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
@@ -47,7 +47,7 @@ fn codex_home() -> Result<PathBuf, String> {
 
 /// Name of the per-worker Codex profile layer, or `None` for an install or
 /// preview call that has no worker identity.
-fn codex_profile_name(worker: &str, root: &Path) -> Option<String> {
+pub(crate) fn codex_profile_name(worker: &str, root: &Path) -> Option<String> {
     if worker.trim().is_empty() {
         return None;
     }
@@ -171,7 +171,7 @@ pub fn instructions_body() -> String {
     out
 }
 
-fn enabled_tools_toml(policy: &crate::policy::ToolPolicy) -> String {
+pub(crate) fn enabled_tools_toml(policy: &crate::policy::ToolPolicy) -> String {
     // `navigate` is a policy name for CLI verbs, not an MCP tool: the harness
     // allowlist must stay the nine tools the server actually serves.
     let names: Vec<String> = TOOL_NAMES
@@ -223,6 +223,8 @@ pub fn setup(root: &Path, harness: &str) -> Result<McpSetup, String> {
     )
 }
 
+/// Prepare the MCP wiring for one worker session of `harness`.
+///
 /// `worker` is the session's own name; `parent` is the worker that spawned it.
 /// They must stay distinct: `message_parent` targets the parent, `spawn_worker`
 /// records this worker as the parent of its children.
@@ -236,194 +238,197 @@ pub fn setup_in(
     harness: &str,
     worker: &str,
     parent: &str,
-    _dir: &Path,
+    dir: &Path,
     socket: &str,
     policy: &crate::policy::ToolPolicy,
 ) -> Result<McpSetup, String> {
-    let kind = harness_kind(harness);
-    let harness = kind.as_str();
-    // Every harness with a validated integration gets the native mx tools here.
-    if !matches!(harness, "omp" | "codex" | "pi" | "claude" | "prime") {
-        return Ok(McpSetup {
-            args: vec![],
-            files: vec![],
-        });
+    // One dispatch point. A harness mx does not know gets the empty default
+    // rather than a guessed integration.
+    crate::harness::HarnessKind::from_name(harness)
+        .driver()
+        .setup_mcp(&crate::harness::HarnessCtx::new(
+            root, worker, parent, dir, socket, policy,
+        ))
+}
+
+/// Claude Code reads MCP servers from `--mcp-config`, and
+/// `--strict-mcp-config` keeps a worker's toolset deterministic: no project
+/// `.mcp.json` approval prompt can stall a fresh session. Identity travels in
+/// argv because an MCP child's environment is not part of Claude's documented
+/// contract.
+pub(crate) fn claude_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
+    let mx_s = ctx.mx();
+    let file = crate::util::project_state_dir(ctx.root)
+        .join("mcp")
+        .join(format!(
+            "claude-{}.json",
+            crate::util::slugify(&session_key(ctx.worker, ctx.root))
+        ));
+    if let Some(parent_dir) = file.parent() {
+        crate::util::ensure_dir(parent_dir)
+            .map_err(|e| format!("cannot create {}: {}", parent_dir.display(), e))?;
     }
-    let mx = mx_binary();
-    let mx_s = mx.display().to_string();
-    match harness {
-        "claude" => {
-            // Claude Code reads MCP servers from `--mcp-config`, and
-            // `--strict-mcp-config` keeps a worker's toolset deterministic: no
-            // project `.mcp.json` approval prompt can stall a fresh session.
-            // Identity travels in argv because an MCP child's environment is
-            // not part of Claude's documented contract.
-            let file = crate::util::project_state_dir(root)
-                .join("mcp")
-                .join(format!(
-                    "claude-{}.json",
-                    crate::util::slugify(&session_key(worker, root))
-                ));
-            if let Some(parent_dir) = file.parent() {
-                crate::util::ensure_dir(parent_dir)
-                    .map_err(|e| format!("cannot create {}: {}", parent_dir.display(), e))?;
-            }
-            atomic_write(
-                &file,
-                &claude_mcp_json(&mx_s, root, worker, parent, socket),
-            )
-                .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
-            Ok(McpSetup {
-                args: vec![
-                    // `=` form: both flags are variadic, so a separate value
-                    // makes Claude swallow the task prompt as another entry.
-                    format!("--mcp-config={}", file.display()),
-                    "--strict-mcp-config".into(),
-                    "--allowedTools=mcp__mx__*".into(),
-                ],
-                files: vec![file],
-            })
-        }
-        "prime" => {
-            // Prime Agent reads `mcpServers` from its *user-level* settings only:
-            // project settings are loaded but `mcp_servers` is nulled there so a
-            // checkout cannot select a process. The worker identity therefore
-            // rides in `env` references that Prime resolves against the worker's
-            // own environment when it spawns the server.
-            let file = prime_settings_path()?;
-            if let Some(parent_dir) = file.parent() {
-                crate::util::ensure_dir(parent_dir)
-                    .map_err(|e| format!("cannot create {}: {}", parent_dir.display(), e))?;
-            }
-            let existing = std::fs::read_to_string(&file).unwrap_or_default();
-            let body = merge_prime_settings(&existing, &mx_s)
-                .map_err(|e| format!("cannot update {}: {}", file.display(), e))?;
-            atomic_write(&file, &body)
-                .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
-            Ok(McpSetup {
-                args: vec![],
-                files: vec![file],
-            })
-        }
-        "codex" => {
-            // The mx server must run as a child of this worker's session so it
-            // inherits MX_AGENT and records the right parent. That requires a
-            // per-invocation config, which makes Codex run embedded: say so
-            // explicitly with --no-daemon to avoid the shared-server warning.
-            // A worker also gets a private profile layer. It carries the
-            // project trust entry that suppresses Codex's "Trust this
-            // folder?" prompt: no launch flag disables that prompt, and a `-c`
-            // override was not enough. The file is written by the launch path
-            // (worker::spawn), so install and inspection never touch the
-            // user's CODEX_HOME.
-            let profile = codex_profile_name(worker, root);
-            let profile_args = match profile {
-                Some(name) => vec!["--profile".into(), name],
-                None => vec![],
-            };
-            let socket_arg = if socket.trim().is_empty() {
-                String::new()
-            } else {
-                format!(",\"--socket\",{}", toml_string(socket))
-            };
-            let args = format!(
-                // No `env` table: MCP servers must inherit the worker's
-                // environment so MX_AGENT (the parent) survives. Declaring env
-                // replaces it, which silently flattened the tree.
-                // `default_tools_approval_mode = "approve"` only matters when
-                // the worker runs with an approval policy that can prompt. A
-                // worker launched with `-a never` (mx's default) never asks.
-                "mcp_servers.mx={{command={},args=[\"mcp\"{},\"--self\",{}{}],startup_timeout_sec=10,tool_timeout_sec={},enabled_tools={},default_tools_approval_mode=\"approve\"}}",
-                toml_string(&mx_s),
-                socket_arg,
-                toml_string(worker),
-                if parent.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(",\"--parent\",{}", toml_string(parent))
-                },
-                TOOL_TIMEOUT_SEC,
-                enabled_tools_toml(policy),
-            );
-            Ok(McpSetup {
-                args: [
-                    vec!["--no-daemon".into()],
-                    profile_args,
-                    vec![
-                        "-c".into(),
-                        args,
-                        "-c".into(),
-                        "approval_policy=\"never\"".into(),
-                    ],
-                ]
-                .concat(),
-                files: vec![],
-            })
-        }
-        "omp" => {
-            // OMP loads a native TypeScript extension in-process: exact tool
-            // names and no JSON-RPC bridge. The extension declares the mx
-            // tools' approval policies itself.
-            // Always pass -e: OMP only discovers .omp/extensions from its cwd,
-            // and a worker may run in a different directory. OMP already
-            // deduplicates extension paths by realpath.
-            let installed = root.join(".omp").join("extensions").join("mx-omp.ts");
-            // A copy written by an older mx keeps advertising the tool schema
-            // of that binary: an upgrade would leave workers without the new
-            // arguments (sandbox, mx_tools) forever. Refresh a stale copy in
-            // place; when the project is read-only the spawn still proceeds
-            // with the private copy below, and "mx install omp" is the repair.
-            if installed.exists() {
-                let fresh = std::fs::read_to_string(&installed)
-                    .map(|text| text.contains(&extension_fingerprint()))
-                    .unwrap_or(false);
-                let usable = fresh || atomic_write(&installed, &omp_extension_body(&mx_s)).is_ok();
-                if usable {
-                    return Ok(McpSetup {
-                        args: vec!["-e".into(), installed.display().to_string()],
-                        files: vec![installed],
-                    });
-                }
-            }
-            let dir = crate::util::project_state_dir(root).join("omp");
-            crate::util::ensure_dir(&dir)
-                .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
-            let file = dir.join("mx-omp.ts");
-            atomic_write(&file, &omp_extension_body(&mx_s))
-            .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
-            Ok(McpSetup {
-                args: vec!["-e".into(), file.display().to_string()],
-                files: vec![file],
-            })
-        }
-        "pi" => {
-            // Pi discovers `.pi/mcp.json` in a trusted project and also lets an
-            // extension register a server for the current session. The project
-            // file makes `pi mcp list` work; the explicitly loaded extension
-            // carries this worker's own --self/--parent and still works when Pi
-            // runs from a subdirectory or before the project is trusted.
-            let dir = crate::util::project_state_dir(root).join("pi");
-            crate::util::ensure_dir(&dir)
-                .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
-            let file = dir.join("mx-pi.ts");
-            write_pi_extension(&file, &mx_s)?;
-            let mcp_file = write_pi_mcp_config(root, &mx_s)?;
-            Ok(McpSetup {
-                args: vec!["-e".into(), file.display().to_string()],
-                files: vec![file, mcp_file],
-            })
-        }
-        _ => Ok(McpSetup {
-            args: vec![],
-            files: vec![],
-        }),
+    atomic_write(
+        &file,
+        &claude_mcp_json(&mx_s, ctx.root, ctx.worker, ctx.parent, ctx.socket),
+    )
+    .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+    Ok(McpSetup {
+        args: vec![
+            // `=` form: both flags are variadic, so a separate value makes
+            // Claude swallow the task prompt as another entry.
+            format!("--mcp-config={}", file.display()),
+            "--strict-mcp-config".into(),
+            "--allowedTools=mcp__mx__*".into(),
+        ],
+        files: vec![file],
+    })
+}
+
+/// Prime Agent reads `mcpServers` from its *user-level* settings only: project
+/// settings are loaded but `mcp_servers` is nulled there so a checkout cannot
+/// select a process. The worker identity therefore rides in `env` references
+/// that Prime resolves against the worker's own environment when it spawns the
+/// server.
+pub(crate) fn prime_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
+    let mx_s = ctx.mx();
+    let file = prime_settings_path()?;
+    if let Some(parent_dir) = file.parent() {
+        crate::util::ensure_dir(parent_dir)
+            .map_err(|e| format!("cannot create {}: {}", parent_dir.display(), e))?;
     }
+    let existing = std::fs::read_to_string(&file).unwrap_or_default();
+    let body = merge_prime_settings(&existing, &mx_s)
+        .map_err(|e| format!("cannot update {}: {}", file.display(), e))?;
+    atomic_write(&file, &body)
+        .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+    Ok(McpSetup {
+        args: vec![],
+        files: vec![file],
+    })
+}
+
+/// The mx server must run as a child of this worker's session so it inherits
+/// MX_AGENT and records the right parent. That requires a per-invocation
+/// config, which makes Codex run embedded: say so explicitly with `--no-daemon`
+/// to avoid the shared-server warning. A worker also gets a private profile
+/// layer carrying the project trust entry that suppresses Codex's "Trust this
+/// folder?" prompt: no launch flag disables that prompt, and a `-c` override was
+/// not enough. The file is written by the launch path (worker::spawn), so
+/// install and inspection never touch the user's CODEX_HOME.
+pub(crate) fn codex_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
+    let mx_s = ctx.mx();
+    let profile = codex_profile_name(ctx.worker, ctx.root);
+    let profile_args = match profile {
+        Some(name) => vec!["--profile".into(), name],
+        None => vec![],
+    };
+    let socket_arg = if ctx.socket.trim().is_empty() {
+        String::new()
+    } else {
+        format!(",\"--socket\",{}", toml_string(ctx.socket))
+    };
+    let args = format!(
+        // No `env` table: MCP servers must inherit the worker's environment so
+        // MX_AGENT (the parent) survives. Declaring env replaces it, which
+        // silently flattened the tree.
+        // `default_tools_approval_mode = "approve"` only matters when the worker
+        // runs with an approval policy that can prompt. A worker launched with
+        // `-a never` (mx's default) never asks.
+        "mcp_servers.mx={{command={},args=[\"mcp\"{},\"--self\",{}{}],startup_timeout_sec=10,tool_timeout_sec={},enabled_tools={},default_tools_approval_mode=\"approve\"}}",
+        toml_string(&mx_s),
+        socket_arg,
+        toml_string(ctx.worker),
+        if ctx.parent.trim().is_empty() {
+            String::new()
+        } else {
+            format!(",\"--parent\",{}", toml_string(ctx.parent))
+        },
+        TOOL_TIMEOUT_SEC,
+        enabled_tools_toml(ctx.policy),
+    );
+    Ok(McpSetup {
+        args: [
+            vec!["--no-daemon".into()],
+            profile_args,
+            vec![
+                "-c".into(),
+                args,
+                "-c".into(),
+                "approval_policy=\"never\"".into(),
+            ],
+        ]
+        .concat(),
+        files: vec![],
+    })
+}
+
+/// OMP loads a native TypeScript extension in-process: exact tool names and no
+/// JSON-RPC bridge. The extension declares the mx tools' approval policies
+/// itself.
+///
+/// Always pass -e: OMP only discovers .omp/extensions from its cwd, and a worker
+/// may run in a different directory. OMP already deduplicates extension paths by
+/// realpath.
+pub(crate) fn omp_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
+    let mx_s = ctx.mx();
+    let installed = ctx
+        .root
+        .join(".omp")
+        .join("extensions")
+        .join("mx-omp.ts");
+    // A copy written by an older mx keeps advertising the tool schema of that
+    // binary: an upgrade would leave workers without the new arguments (sandbox,
+    // mx_tools) forever. Refresh a stale copy in place; when the project is
+    // read-only the spawn still proceeds with the private copy below, and "mx
+    // install omp" is the repair.
+    if installed.exists() {
+        let fresh = std::fs::read_to_string(&installed)
+            .map(|text| text.contains(&extension_fingerprint()))
+            .unwrap_or(false);
+        let usable = fresh || atomic_write(&installed, &omp_extension_body(&mx_s)).is_ok();
+        if usable {
+            return Ok(McpSetup {
+                args: vec!["-e".into(), installed.display().to_string()],
+                files: vec![installed],
+            });
+        }
+    }
+    let dir = crate::util::project_state_dir(ctx.root).join("omp");
+    crate::util::ensure_dir(&dir)
+        .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let file = dir.join("mx-omp.ts");
+    atomic_write(&file, &omp_extension_body(&mx_s))
+        .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+    Ok(McpSetup {
+        args: vec!["-e".into(), file.display().to_string()],
+        files: vec![file],
+    })
+}
+
+/// Pi discovers `.pi/mcp.json` in a trusted project and also lets an extension
+/// register a server for the current session. The project file makes
+/// `pi mcp list` work; the explicitly loaded extension carries this worker's own
+/// --self/--parent and still works when Pi runs from a subdirectory or before
+/// the project is trusted.
+pub(crate) fn pi_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
+    let mx_s = ctx.mx();
+    let dir = crate::util::project_state_dir(ctx.root).join("pi");
+    crate::util::ensure_dir(&dir)
+        .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let file = dir.join("mx-pi.ts");
+    write_pi_extension(&file, &mx_s)?;
+    let mcp_file = write_pi_mcp_config(ctx.root, &mx_s)?;
+    Ok(McpSetup {
+        args: vec!["-e".into(), file.display().to_string()],
+        files: vec![file, mcp_file],
+    })
 }
 
 /// Path Pi reads for project-scoped MCP servers, relative to the project root.
 const PI_MCP_FILE: &str = ".pi/mcp.json";
 
-fn write_pi_extension(path: &Path, mx: &str) -> Result<(), String> {
+pub(crate) fn write_pi_extension(path: &Path, mx: &str) -> Result<(), String> {
     // Pi loads this file with -e; the placeholder only needs JavaScript
     // string escaping, not shell quoting.
     let body = include_str!("../tools/mx-pi.ts").replacen(
@@ -465,7 +470,7 @@ fn pi_mcp_entry(mx: &str, root: &Path) -> Json {
 /// Add or refresh the `mx` entry in the project `.pi/mcp.json`, keeping every
 /// other server and top-level key. The file is user-owned, so invalid JSON is
 /// reported instead of replaced.
-fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, String> {
+pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, String> {
     let path = root.join(PI_MCP_FILE);
     if let Some(dir) = path.parent() {
         crate::util::ensure_dir(dir)
@@ -544,31 +549,7 @@ fn json_pretty(value: &Json, depth: usize) -> String {
     }
 }
 
-pub(crate) fn harness_kind(name: &str) -> String {
-    let lower = name.to_ascii_lowercase();
-    // Exact names first. A substring match turned a custom harness such as
-    // `company` into `omp` and gave it OMP flags, and made any wrapper
-    // whose name merely mentioned a built-in inherit its integration.
-    if matches!(lower.as_str(), "claude" | "codex" | "prime" | "omp" | "pi") {
-        return lower;
-    }
-    // Configured aliases such as `prime-fast` or `prime-agent` are named
-    // after the built-in they wrap. Match only at a word boundary so
-    // `company` stays a custom harness.
-    for known in ["claude", "codex", "prime", "omp", "pi"] {
-        if lower == known
-            || lower.starts_with(&format!("{}-", known))
-            || lower.starts_with(&format!("{}_", known))
-            || lower.ends_with(&format!("-{}", known))
-            || lower.ends_with(&format!("_{}", known))
-        {
-            return known.to_string();
-        }
-    }
-    lower
-}
-
-fn session_key(worker: &str, root: &Path) -> String {
+pub(crate) fn session_key(worker: &str, root: &Path) -> String {
     if worker.trim().is_empty() {
         format!(
             "project-{}",
@@ -606,7 +587,7 @@ fn identity_args(root: &Path, worker: &str, parent: &str, socket: &str) -> Vec<S
 /// The per-worker Claude Code MCP file. `--strict-mcp-config` limits the
 /// session to this server, so each worker gets its own identity instead of
 /// inheriting whichever project `.mcp.json` happens to be checked in.
-fn claude_mcp_json(mx: &str, root: &Path, worker: &str, parent: &str, socket: &str) -> String {
+pub(crate) fn claude_mcp_json(mx: &str, root: &Path, worker: &str, parent: &str, socket: &str) -> String {
     let args = identity_args(root, worker, parent, socket);
     merge_mcp_servers_json("", mx, &args, root, Some(TOOL_TIMEOUT_SEC * 1000))
         .expect("an empty document is always valid")
@@ -616,7 +597,7 @@ fn claude_mcp_json(mx: &str, root: &Path, worker: &str, parent: &str, socket: &s
 ///
 /// Existing servers are preserved: a project may already declare others, and
 /// `--strict-mcp-config` only limits which files are read, not their contents.
-fn merge_mcp_servers_json(
+pub(crate) fn merge_mcp_servers_json(
     existing: &str,
     mx: &str,
     args: &[String],
@@ -668,7 +649,7 @@ fn merge_mcp_servers_json(
 
 /// Prime's user-level settings file: `$PRIME_AGENT_CODING_AGENT_DIR/settings.json`,
 /// else `$PI_CODING_AGENT_DIR/settings.json`, else `~/.prime/agent/settings.json`.
-fn prime_settings_path() -> Result<PathBuf, String> {
+pub(crate) fn prime_settings_path() -> Result<PathBuf, String> {
     let agent_dir = prime_agent_dir_from(
         std::env::var_os("PRIME_AGENT_CODING_AGENT_DIR"),
         std::env::var_os("PI_CODING_AGENT_DIR"),
@@ -702,7 +683,7 @@ fn prime_agent_dir_from(
 /// entry is global because Prime ignores project-scoped `mcpServers`, so it
 /// must not pin `--root` or `cwd`: a pinned root sent a worker's siblings in
 /// another project to the wrong registry.
-fn merge_prime_settings(existing: &str, mx: &str) -> Result<String, String> {
+pub(crate) fn merge_prime_settings(existing: &str, mx: &str) -> Result<String, String> {
     let mut value = if existing.trim().is_empty() {
         Json::Object(Vec::new())
     } else {
@@ -781,7 +762,7 @@ fn merge_prime_settings(existing: &str, mx: &str) -> Result<String, String> {
     Ok(body)
 }
 
-fn toml_string(s: &str) -> String {
+pub(crate) fn toml_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -801,7 +782,19 @@ pub fn install(root: &Path, cfg: &Config) -> Vec<(String, Result<McpSetup, Strin
 /// extension under its project extension directory. All are idempotent; the
 /// per-worker launch wiring stays authoritative.
 pub fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, String> {
-    match harness_kind(harness).as_str() {
+    let kind = crate::harness::HarnessKind::from_name(harness);
+    kind.driver().install(harness, root)
+}
+
+/// The body of `mx install <harness>`, shared by every driver arm. `name` is
+/// the configured name so an alias keeps its own spelling in messages; `kind`
+/// selects the integration.
+pub(crate) fn install_for(
+    root: &Path,
+    name: &str,
+    kind: crate::harness::HarnessKind,
+) -> Result<Vec<PathBuf>, String> {
+    match kind.as_str() {
         "claude" => {
             let file = root.join(".mcp.json");
             let mx = mx_binary().display().to_string();
@@ -898,9 +891,9 @@ pub fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, 
             files.push(write_instructions(root, "AGENTS.md")?);
             Ok(files)
         }
-        other => Err(format!(
+        _ => Err(format!(
             "`mx install {}` is not supported yet (claude, codex, prime, pi and omp only)",
-            other
+            name.to_ascii_lowercase()
         )),
     }
 }
@@ -1249,18 +1242,6 @@ mod tests {
     }
 
     #[test]
-    fn harness_aliases_match_builtins_without_swallowing_custom_names() {
-        assert_eq!(harness_kind("prime-agent"), "prime");
-        assert_eq!(harness_kind("prime-fast"), "prime");
-        assert_eq!(harness_kind("codex-fast"), "codex");
-        assert_eq!(harness_kind("fast-codex"), "codex");
-        // A custom harness must stay custom: substring matching turned this
-        // into OMP and handed it OMP session flags.
-        assert_eq!(harness_kind("company"), "company");
-        assert_eq!(harness_kind("pilot"), "pilot");
-    }
-
-    #[test]
     fn instructions_are_merged_once() {
         let root = std::env::temp_dir().join(format!("mx-instr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1321,7 +1302,7 @@ mod tests {
 ///
 /// TOML binds a key to the last opened table: writing the key at EOF put it
 /// under `[mcp_servers.mx]`, where Codex ignored it.
-fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) -> String {
+pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) -> String {
     // Keep the file's structure intact: root keys stay before the first table,
     // comments stay where they are, and only the mx table plus any
     // developer_instructions line are replaced.

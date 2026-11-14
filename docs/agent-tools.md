@@ -170,8 +170,8 @@ configuration is not required and worker identity is exact.
 | `pi` | Project entry in `.pi/mcp.json` plus `-e <state>/pi/mx-pi.ts`, which registers the server with `exposure: "direct"` and a 130 s timeout. | `--self NAME [--parent P]` from `MX_AGENT`/`MX_PARENT` in the loaded extension |
 | `omp` | In-process TypeScript extension passed with `-e` - the tracked `.omp/extensions/mx-omp.ts` when present and current, otherwise a private copy under `.multiplexeur/omp/`. Tools are native (no JSON-RPC), registered only if `MX_TOOLS` permits them. | `MX_AGENT`/`MX_WORKER`/`MX_PARENT` in `process.env` |
 
-Any other configured harness gets no mx wiring (`setup_in` returns no args and no
-files); its agent can still use the CLI.
+Any other configured harness gets no mx wiring (`harness.rs` returns no args and
+no files through the driver defaults); its agent can still use the CLI.
 
 Prime reaches the tools through its own MCP call surface, which the brief spells
 out as `await mcp.call_tool("mx", name, args)`. OMP additionally appends a
@@ -386,7 +386,7 @@ report; `mx worker status done` remains refused for it.
   `mx worker capture`, `mx doctor` and `mx sandbox test` are the supported
   checks (`docs/sharp-edges.md` says what `mx sandbox test` verifies).
 - Custom harnesses configured in `[harnesses.*]` receive no native tools until
-  `mcpconfig::setup_in` learns them; they keep the CLI.
+  `src/harness.rs` learns them; they keep the CLI.
 
 ## Quick reference
 
@@ -411,7 +411,8 @@ report; `mx worker status done` remains refused for it.
 
 | Concern | File |
 |---|---|
-| Tool names, instructions text, per-harness wiring | `src/mcpconfig.rs` |
+| Harness identity, per-harness drivers, status source | `src/harness.rs` |
+| Tool names, instructions text, per-harness wiring bodies | `src/mcpconfig.rs` |
 | Tool schemas, dispatch, result text | `src/mcp.rs` |
 | Policy parsing, inheritance subset check, CLI mapping | `src/policy.rs`, `src/worker.rs`, `src/main.rs` |
 | Shared objective document and slug | `src/objective.rs`, `src/main.rs` `cmd_objective` |
