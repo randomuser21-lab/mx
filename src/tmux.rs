@@ -1,5 +1,6 @@
 use std::env;
 use std::process::{Command as Process, Output, Stdio};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
 pub struct Tmux {
@@ -290,6 +291,15 @@ impl Tmux {
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
+        }
+        // A harness TUI that reads the text and the Enter in the same batch
+        // can drop the Enter: the message stays parked in the composer while
+        // mx reports success. Measured on codex 0.169: back-to-back text and
+        // Enter lost 1 send in 6, and 5 of 13 sends parked over one session;
+        // a gap of 50 ms or more never failed. Keep the two in separate
+        // reads instead of letting the harness coalesce them.
+        if !text.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
         }
         let out = self.run(["send-keys", "-t", &target, "Enter"])?;
         if !out.status.success() {
