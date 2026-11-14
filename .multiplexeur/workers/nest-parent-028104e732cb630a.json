@@ -1,0 +1,18 @@
+{
+  "name": "nest-parent",
+  "harness": "omp",
+  "task": "End-to-end mx test. Step 1: use the spawn_worker tool twice, creating two codex workers: `nest-a` with task \"write /tmp/mx-lab/a.txt containing exactly A-DONE and then confirm with cat\", and `nest-b` with task \"write /tmp/mx-lab/b.txt containing exactly B-DONE and then confirm with cat\". Step 2: use wait_workers to wait for both. Step 3: use read_worker on each one and report their status and the last 5 lines of each. Then stop.",
+  "dir": "/home/user/multiplexeur",
+  "session": "mx-nest-parent",
+  "created": 1794642346,
+  "updated": 1794642346,
+  "status": "running",
+  "orchestrator": "mx-probe-send",
+  "parent": "",
+  "depth": 0,
+  "socket": "mx-multiplexeur-7ac2973d",
+  "prime_session_file": null,
+  "prime_session_id": null,
+  "sandbox": "",
+  "mx_tools": null
+}

@@ -1,0 +1,18 @@
+{
+  "name": "agent-b6aeec",
+  "harness": "codex",
+  "task": "Run the shell command 'sleep 25' once, then reply with exactly SLOW-DONE and stop.",
+  "dir": "/home/user/multiplexeur",
+  "session": "mx-agent-b6aeec",
+  "created": 1794642595,
+  "updated": 1794642690,
+  "status": "running",
+  "orchestrator": "mx-nest-b",
+  "parent": "",
+  "depth": 0,
+  "socket": "mx-multiplexeur-7ac2973d",
+  "prime_session_file": null,
+  "prime_session_id": null,
+  "sandbox": "",
+  "mx_tools": null
+}
