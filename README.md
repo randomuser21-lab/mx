@@ -32,9 +32,9 @@ and the harness binary you want to use.
 
 `mx --version` prints the build identity. It is composed at compile time by
 `build.rs` from the Cargo version plus the git commit count and short hash
-(`mx 0.1.0+13.e9d2e458`), so it changes with every commit; a checkout without
-git falls back to the plain Cargo version. The MCP `serverInfo` reports the
-same string, and a build from a dirty worktree is marked `.dirty`.
+(for example `mx 0.1.0+15.c9fb147d`), so it changes with every commit; a
+checkout without git falls back to the plain Cargo version. The MCP
+`serverInfo` reports the same string, and uncommitted changes add `.dirty`.
 
 ## Use
 

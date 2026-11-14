@@ -43,9 +43,9 @@ env -u MX_AGENT -u MX_WORKER -u MX_TOOLS -u MX_PARENT -u MX_PROJECT \
     cargo test --offline
 ```
 
-  The suite currently reports 104 unit tests plus 50 integration tests, all
+  The suite currently reports 105 unit tests plus 50 integration tests, all
   passing (the integration harness scrubs every MX_* variable, so it is safe
-  to run from inside a worker now; older notes about 6 failing tests are gone).
+  to run from inside a worker).
 - The integration suite never needs tmux or a real harness: `Project::new`
   (tests/integration.rs:40) prepends a fake tmux sh script to PATH and asserts
   on the logged argv. `python3` and `sh` must be on PATH.
@@ -75,8 +75,6 @@ env -u MX_AGENT -u MX_WORKER -u MX_TOOLS -u MX_PARENT -u MX_PROJECT \
 - `tools/mx-omp.ts`, `tools/mx-pi.ts` - extension templates, embedded in the
   binary with include_str!.
 - `docs/prime-sessions.md` - Prime session identity and resume reference.
-- `docs/explore/` - the ten verified per-module exploration reports from the
-  initial audit (CLI, worker, registry, tmux, TUI, MCP, Prime, tests, docs, term).
 
 ## State, config, identity
 
@@ -109,7 +107,8 @@ env -u MX_AGENT -u MX_WORKER -u MX_TOOLS -u MX_PARENT -u MX_PROJECT \
   MX_TOOLS in their session environment.
 - `mx --version` and the MCP `serverInfo` report `MX_VERSION`, composed by
   build.rs from the Cargo version plus the git commit count and short hash
-  (`0.1.0+13.e9d2e458.dirty`); without git it is the bare Cargo version.
+  (for example `0.1.0+15.c9fb147d`, with a `.dirty` suffix on an unclean
+  tree); without git it is the bare Cargo version.
 
 ## Verified sharp edges
 
