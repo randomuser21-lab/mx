@@ -2136,3 +2136,84 @@ fn inbox_reads_a_killed_worker_and_forget_drops_the_cursor() {
     assert!(!ok);
     assert!(err.contains("unknown worker"), "{err}");
 }
+
+/// The native extensions read their own children through a dedicated verb, so
+/// a message_children-only policy does not need list_workers.
+#[test]
+fn worker_children_returns_only_direct_children() {
+    let p = Project::new("children");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let lead = [("MX_AGENT", "lead")];
+    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "child", "--task", "y"], &lead);
+    assert!(ok, "{err}");
+    let child = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
+    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "grand", "--task", "z"], &child);
+    assert!(ok, "{err}");
+    let (ok, json, err) = p.run_env(&["worker", "children", "--json"], &lead);
+    assert!(ok, "{err}");
+    assert!(json.contains("\"name\":\"child\""), "{json}");
+    assert!(!json.contains("\"name\":\"grand\""), "{json}");
+    let (ok, _, err) = p.run_env(&["worker", "children"], &[("MX_AGENT", "child")]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "restricted", "--task", "w", "--mx-tools", "message_parent"],
+        &lead,
+    );
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(&["worker", "children"], &[("MX_AGENT", "restricted")]);
+    assert!(!ok);
+    assert!(err.contains("message_children"), "{err}");
+}
+
+/// An empty allowlist must survive serialization, the env channel and a
+/// restart: the record keeps `[]` and the CLI gate denies every tool.
+#[test]
+fn mx_tools_none_is_an_explicit_empty_policy() {
+    let p = Project::new("policy-none");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "quiet", "--task", "x", "--mx-tools", "none",
+    ]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"mx_tools\":[]"), "{json}");
+    assert!(p.logged().contains("MX_TOOLS none"), "{}", p.logged());
+
+    let env = [("MX_AGENT", "quiet")];
+    let (ok, _, err) = p.run_env(&["worker", "list"], &env);
+    assert!(!ok);
+    assert!(err.contains("allowed: none"), "{err}");
+
+    let (ok, _, err) = p.run(&["worker", "restart", "quiet"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"mx_tools\":[]"), "{json}");
+}
+
+/// The launch wiring must pin the tmux socket for Claude (inside its generated
+/// MCP file) and Codex (inline in `-c`), so a non-default `--socket` works.
+#[test]
+fn mcp_wiring_pins_the_worker_tmux_socket() {
+    let p = Project::new("mcp-socket");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "sock", "--task", "x"]);
+    assert!(ok, "{err}");
+    let mcp_dir = p.dir.join(".multiplexeur/mcp");
+    let file = fs::read_dir(&mcp_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+        .expect("claude mcp config");
+    let text = fs::read_to_string(file).unwrap();
+    assert!(text.contains("\"--socket\""), "{text}");
+
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "sock-codex", "--harness", "codex", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let log = p.logged();
+    assert!(log.contains("--socket"), "codex wiring lacks the socket:\n{log}");
+}

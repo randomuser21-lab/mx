@@ -124,13 +124,23 @@ impl Server {
                 } else {
                     LATEST_PROTOCOL_VERSION
                 };
+                let mut instructions = crate::mcpconfig::instructions_body();
+                if !self.policy.is_unrestricted() {
+                    // The body names every tool. A restricted worker must also
+                    // be told which subset it actually has, or the model will
+                    // keep calling tools that tools/list already hid.
+                    instructions.push_str(&format!(
+                        "\nThis worker may call only these mx tools: {}.\n",
+                        self.policy.describe()
+                    ));
+                }
                 Some(success(
                     id,
                     &format!(
                         "{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"mx\",\"version\":{}}},\"instructions\":{}}}",
                         registry::json_string(protocol),
                         registry::json_string(crate::util::version()),
-                        registry::json_string(&crate::mcpconfig::instructions_body()),
+                        registry::json_string(&instructions),
                     ),
                 ))
             }
@@ -297,13 +307,12 @@ impl Server {
                         a.status_label()
                     ));
                 };
-                Ok(format!(
-                    "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\n\n{}",
-                    a.name,
-                    a.harness,
+                Ok(worker_text(
+                    &a.name,
+                    &a.harness,
                     a.status_label(),
-                    a.task,
-                    output
+                    &a.task,
+                    &output,
                 ))
             }
             "message_worker" => {
@@ -362,6 +371,10 @@ impl Server {
                 let mut failed = Vec::new();
                 for child in children {
                     if !self.tmux.session_live(&child.session) {
+                        // A dead child is a delivery failure, not something to
+                        // skip silently: a broadcast to nobody must not look
+                        // like a success.
+                        failed.push(format!("{}: not running", child.name));
                         continue;
                     }
                     match worker::send(&self.root, &self.tmux, &child.name, &message) {
@@ -369,7 +382,7 @@ impl Server {
                         Err(e) => failed.push(format!("{}: {}", child.name, e)),
                     }
                 }
-                Ok(format!(
+                let report = format!(
                     "Sent to: {}. Failed: {}.",
                     if sent.is_empty() {
                         "none".to_string()
@@ -381,7 +394,11 @@ impl Server {
                     } else {
                         failed.join("; ")
                     }
-                ))
+                );
+                if sent.is_empty() {
+                    return Err(report);
+                }
+                Ok(report)
             }
             "set_worker_status" => {
                 let name = string_arg(args, "name")?;
@@ -418,6 +435,21 @@ impl Server {
 
 fn find(root: &Path, name: &str) -> Result<registry::Worker, String> {
     registry::find(root, name)?.ok_or_else(|| format!("unknown agent `{}`", name))
+}
+
+/// Format a worker report with record fields treated as untrusted display
+/// data. The captured pane is sanitized by the caller; `task` is free text from
+/// a record and could otherwise carry terminal escapes into a client.
+fn worker_text(name: &str, harness: &str, status: &str, task: &str, output: &str) -> String {
+    use crate::util::display_safe;
+    format!(
+        "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\n\n{}",
+        display_safe(name, false),
+        display_safe(harness, false),
+        status,
+        display_safe(task, false),
+        output
+    )
 }
 
 fn string_arg(args: Option<&Vec<(String, Value)>>, key: &str) -> Result<String, String> {
@@ -482,16 +514,25 @@ fn tool_result(text: &str, is_error: bool) -> String {
 /// `MX_TOOLS` covers harnesses that cannot pass their record name through.
 fn policy_for(root: &Path, agent: &str) -> crate::policy::ToolPolicy {
     if !agent.trim().is_empty() {
-        if let Ok(Some(worker)) = registry::find(root, agent) {
-            if let Some(names) = worker.mx_tools {
-                return crate::policy::ToolPolicy::from_names(names);
+        match registry::find(root, agent) {
+            Ok(Some(worker)) => {
+                return match worker.mx_tools {
+                    Some(names) => crate::policy::ToolPolicy::from_names(names),
+                    None => crate::policy::ToolPolicy::all(),
+                }
             }
-            return crate::policy::ToolPolicy::all();
+            // A record that exists but cannot be read must not widen the
+            // policy: failing open made a corrupt registry grant every tool.
+            Err(_) => return crate::policy::ToolPolicy::from_names(Vec::<String>::new()),
+            // No record: a standalone `mx mcp` or an orchestrator session.
+            Ok(None) => {}
         }
     }
     let from_env = std::env::var("MX_TOOLS").unwrap_or_default();
+    // A malformed policy is tampering or corruption, never a reason to grant
+    // every tool. Unset/empty still means the historical unrestricted default.
     crate::policy::ToolPolicy::parse_optional(&from_env)
-        .unwrap_or_else(|_| crate::policy::ToolPolicy::all())
+        .unwrap_or_else(|_| crate::policy::ToolPolicy::from_names(Vec::<String>::new()))
 }
 
 fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
@@ -501,7 +542,7 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
         // Every argument the dispatcher accepts must appear here. A schema
         // that hid sandbox and mx_tools told agents the feature was missing
         // and sent them into mx's source tree to check.
-        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness. For an OMP worker, a restart resumes its conversation unless you pass --fresh.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp)"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, or a comma-separated list such as message_parent,read_worker. A child can only narrow its parent policy."}},"required":["name","task"]}}"#,
+        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness. For an OMP worker, a restart resumes its conversation unless you pass --fresh.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp)"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, none, or a comma-separated list such as message_parent,read_worker. A child can only narrow its parent policy."}},"required":["name","task"]}}"#,
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{}}}"#,
         r#"{"name":"read_worker","description":"Read the current terminal output of an mx worker.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}"#,
@@ -725,6 +766,59 @@ mod tests {
             .unwrap();
         assert!(Value::parse(&response).is_ok());
         assert!(response.contains("calling_agent"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restricted_policy_filters_tools_and_explains_the_policy() {
+        let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+        server.policy = crate::policy::ToolPolicy::parse("message_parent").unwrap();
+        let list = server
+            .handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+            .unwrap();
+        assert!(list.contains("message_parent"), "{list}");
+        assert!(!list.contains("spawn_worker"), "{list}");
+        let init = server
+            .handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}")
+            .unwrap();
+        assert!(
+            init.contains("may call only these mx tools: message_parent"),
+            "{init}"
+        );
+    }
+
+    #[test]
+    fn worker_text_sanitizes_record_fields() {
+        let text = worker_text("w", "claude", "done", "task \u{1b}[31mred", "pane");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains("Task: task red"), "{text}");
+    }
+
+    #[test]
+    fn message_children_counts_dead_children_as_failures() {
+        let root = std::env::temp_dir().join(format!("mx-mcpchildren-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".multiplexeur/workers")).unwrap();
+        std::fs::write(
+            root.join(".multiplexeur/workers/child.json"),
+            "{\"name\":\"child\",\"session\":\"mx-no-such-child-session\",\"parent\":\"lead\",\"task\":\"t\",\"status\":\"running\"}",
+        )
+        .unwrap();
+        let mut server = Server {
+            root: root.clone(),
+            cfg: Config::default(),
+            tmux: Tmux::new(&format!("mx-test-none-{}", std::process::id())),
+            agent: "lead".to_string(),
+            parent: String::new(),
+            policy: crate::policy::ToolPolicy::all(),
+        };
+        let response = server
+            .handle_line(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"message_children\",\"arguments\":{\"message\":\"hi\"}}}",
+            )
+            .unwrap();
+        assert!(response.contains("\"isError\":true"), "{response}");
+        assert!(response.contains("child: not running"), "{response}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

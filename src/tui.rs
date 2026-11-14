@@ -594,7 +594,13 @@ fn draw_preview(buf: &mut String, app: &App, x: usize, y: usize, width: usize, h
                 &agent
                     .mx_tools
                     .as_ref()
-                    .map(|names| names.join(","))
+                    .map(|names| {
+                        if names.is_empty() {
+                            "none".to_string()
+                        } else {
+                            names.join(",")
+                        }
+                    })
                     .unwrap_or_else(|| "all".to_string()),
             );
             place(buf, row, x, limits.finish(""));
@@ -770,7 +776,7 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
                 vx,
                 field_w,
                 focused,
-                "all, parent-only, or a list",
+                "all, parent-only, none, or a list",
             ),
         }
     }

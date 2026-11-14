@@ -34,7 +34,7 @@ Usage:
   mx init                    create .multiplexeur/config.toml
   mx worker list [--json]    list workers and their sessions
   mx worker spawn --name NAME [--harness H] [--task TEXT] [-d DIR]
-                    [--sandbox PROFILE] [--mx-tools all|parent-only|LIST]
+                    [--sandbox PROFILE] [--mx-tools all|parent-only|none|LIST]
   mx worker open NAME       jump into a worker session
   mx worker send NAME TEXT  send a prompt to a worker
   mx worker capture NAME    read a worker terminal
@@ -84,6 +84,7 @@ const WORKER_HELP: &str = r#"mx worker — manage workers in their own tmux sess
 
 Usage:
   mx worker list [--json]                    list workers and their sessions
+  mx worker children [--json]                list this worker's children
   mx worker spawn ...                        start a worker (see below)
   mx worker open NAME                        attach to a worker's session
   mx worker send NAME TEXT                   type a message into a worker
@@ -105,7 +106,7 @@ const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker in its own
 
 Usage:
   mx worker spawn --name NAME [--harness HARNESS] [--task TEXT] [-d DIR]
-                  [--sandbox PROFILE] [--mx-tools all|parent-only|LIST] [--open]
+                  [--sandbox PROFILE] [--mx-tools all|parent-only|none|LIST] [--open]
 
 Options:
   --name, -n NAME      worker name, unique in this project (max 48 characters)
@@ -118,7 +119,7 @@ Options:
   --sandbox, -S NAME   run inside a [sandboxes.NAME] profile; see
                        "mx sandbox --help". "none" disables it for this worker.
   --mx-tools SPEC      which mx tools the worker may call: all, parent-only,
-                       or a comma-separated list such as
+                       none, or a comma-separated list such as
                        message_parent,read_worker. A child can only narrow
                        its parent's policy, never widen it.
   --open               attach to the new session after starting it
@@ -142,6 +143,16 @@ Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
 prime_session_file, prime_session_id, sandbox and mx_tools.
+"#;
+
+const WORKER_CHILDREN_HELP: &str = r#"mx worker children — list this worker's direct children
+
+Usage:
+  mx worker children [--json]
+
+Prints the workers whose parent is this session (MX_AGENT, or MX_WORKER).
+--json prints the same records as `mx worker list --json`. This is the read
+behind the message_children tool, and it is gated as message_children.
 "#;
 
 const WORKER_OPEN_HELP: &str = r#"mx worker open NAME — attach to the worker's tmux session
@@ -219,7 +230,8 @@ Usage:
 Restarts the worker's harness in the same session. An OMP worker resumes its
 last conversation and a Prime worker resumes its session file; --fresh starts
 a new conversation instead. Omitted options keep the recorded sandbox and tool
-policy; "none" and "all" lift them.
+policy; `--sandbox none` and `--mx-tools all` lift them, while
+`--mx-tools none` gives the worker no mx tools at all.
 "#;
 
 const WORKER_KILL_HELP: &str = r#"mx worker kill NAME [--forget] — close a worker's session
@@ -360,6 +372,7 @@ fn command_help(path: &[&str]) -> Option<String> {
     let page = match (first, second) {
         ("worker" | "workers", Some("spawn" | "new" | "start")) => WORKER_SPAWN_HELP,
         ("worker" | "workers", Some("list" | "ls")) => WORKER_LIST_HELP,
+        ("worker" | "workers", Some("children")) => WORKER_CHILDREN_HELP,
         ("worker" | "workers", Some("open" | "attach" | "go")) => WORKER_OPEN_HELP,
         ("worker" | "workers", Some("send" | "message")) => WORKER_SEND_HELP,
         ("worker" | "workers", Some("capture" | "tail" | "read")) => WORKER_CAPTURE_HELP,
@@ -509,6 +522,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                         | "capture"
                         | "read"
                         | "tail"
+                        | "children"
                         | "inbox"
                         | "status"
                         | "wait"
@@ -601,6 +615,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             enforce_worker_policy(&root, sub, sub_args)?;
             match sub.as_str() {
                 "list" | "ls" => cmd_list(&root, &tmux, sub_args),
+                "children" => cmd_children(&root, &tmux, sub_args),
                 "spawn" | "new" | "start" => cmd_spawn(&root, &cfg, &tmux, sub_args),
                 "open" | "attach" | "go" => cmd_open(&root, &tmux, sub_args),
                 "send" | "message" => cmd_send(&root, &tmux, sub_args),
@@ -1098,6 +1113,42 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// List the direct children of the calling worker. The native extensions use
+/// this instead of `mx worker list`, so a `message_children`-only policy does
+/// not need the broader `list_workers` capability.
+fn cmd_children(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    let json = args.iter().any(|a| a == "--json");
+    let me = std::env::var("MX_AGENT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_default();
+    if me.trim().is_empty() {
+        return Err(
+            "mx worker children needs MX_AGENT or MX_WORKER; run it from inside a worker"
+                .to_string(),
+        );
+    }
+    let mut children: Vec<Worker> = registry::list(root)?
+        .into_iter()
+        .filter(|w| w.parent == me)
+        .collect();
+    refresh_tmux_statuses(tmux, &mut children);
+    if json {
+        let items: Vec<String> = children.iter().map(registry::to_json_line).collect();
+        println!("[{}]", items.join(","));
+        return Ok(0);
+    }
+    if children.is_empty() {
+        println!("No children.");
+        return Ok(0);
+    }
+    for a in &children {
+        println!("{:<22} {:<9} {}", a.name, a.status_label(), a.session);
+    }
+    Ok(0)
+}
+
 fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     // A restricted worker drives mx through the CLI as well as through MCP.
     // Refuse the command here so the policy is not just a prompt hint.
@@ -1140,7 +1191,7 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
             "--mx-tools" => {
                 mx_tools = Some(
                     args.get(i + 1)
-                        .ok_or("--mx-tools needs `all`, `parent-only` or a list")?
+                        .ok_or("--mx-tools needs `all`, `parent-only`, `none` or a list")?
                         .clone(),
                 );
                 i += 2;
@@ -1586,14 +1637,14 @@ fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Resul
             "--mx-tools" => {
                 mx_tools = Some(
                     args.get(i + 1)
-                        .ok_or("--mx-tools needs `all`, `parent-only` or a list")?
+                        .ok_or("--mx-tools needs `all`, `parent-only`, `none` or a list")?
                         .clone(),
                 );
                 i += 2;
             }
             other if other.starts_with('-') => {
                 return Err(format!(
-                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh] [--sandbox NAME|none] [--mx-tools all|parent-only|LIST]",
+                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh] [--sandbox NAME|none] [--mx-tools all|parent-only|none|LIST]",
                     other
                 ))
             }

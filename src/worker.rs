@@ -243,7 +243,7 @@ pub fn spawn(
                 return Err(format!(
                     "tool policy `{}` widens what this worker's parent allows (allowed: {})",
                     spec.trim(),
-                    inherited_tools.spec()
+                    inherited_tools.describe()
                 ));
             }
             requested
@@ -279,7 +279,15 @@ pub fn spawn(
     } else {
         String::new()
     };
-    let mcp = crate::mcpconfig::setup_in(root, &harness.name, name, &parent, &dir, &mx_tools)?;
+    let mcp = crate::mcpconfig::setup_in(
+        root,
+        &harness.name,
+        name,
+        &parent,
+        &dir,
+        &tmux.socket,
+        &mx_tools,
+    )?;
     // OMP otherwise stores every conversation of a project in one directory,
     // and --continue would resume whichever worker last wrote there. A
     // dedicated directory isolates this worker from its siblings. It also
@@ -813,9 +821,14 @@ fn respawn_record(
             } else {
                 None
             },
-            // Restart and restore keep the recorded restrictions.
+            // Restart and restore keep the recorded restrictions. Go through
+            // `spec()` so an empty allowlist becomes `none` instead of the
+            // empty string, which every consumer reads as unrestricted.
             sandbox: Some(old.sandbox.clone()),
-            mx_tools: old.mx_tools.as_ref().map(|names| names.join(",")),
+            mx_tools: old
+                .mx_tools
+                .as_ref()
+                .map(|names| crate::policy::ToolPolicy::from_names(names.iter().cloned()).spec()),
         },
     );
     match result {

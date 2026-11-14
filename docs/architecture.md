@@ -163,7 +163,7 @@ Workers live in the tmux server, not in the `mx` process:
 runs it with the dashboard.
 
 Sandbox profiles (`[sandboxes.NAME]`, bubblewrap) and tool policies
-(`--mx-tools all|parent-only|LIST`) are documented by the CLI:
+(`--mx-tools all|parent-only|none|LIST`) are documented by the CLI:
 `mx sandbox --help` and `mx worker spawn --help`. A worker can narrow a child's
 policy but never widen it. Prime's session model is in
 `docs/prime-sessions.md`.
@@ -204,6 +204,8 @@ map. Do not open a 2000-line file whole to find one function.
 
 - `docs/dev-workflow.md` - worktree loop, local binary, no global install,
   exploration budget, cleanup.
+- `docs/agent-tools.md` - every tool and capability a worker and its children
+  have: the eight mx tools, per-harness wiring, identity env, tool policy.
 - `docs/sharp-edges.md` - verified gotchas: CLI parsing, tmux matching, slugs,
   placeholders, OMP, Prime.
 - `docs/prime-sessions.md` - Prime session identity, discovery, resume.

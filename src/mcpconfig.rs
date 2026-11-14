@@ -215,6 +215,7 @@ pub fn setup(root: &Path, harness: &str) -> Result<McpSetup, String> {
         "",
         "",
         root,
+        "",
         &crate::policy::ToolPolicy::all(),
     )
 }
@@ -224,13 +225,16 @@ pub fn setup(root: &Path, harness: &str) -> Result<McpSetup, String> {
 /// records this worker as the parent of its children.
 ///
 /// `dir` is the worker's working directory. It is kept for harnesses that
-/// resolve configuration relative to where they start.
+/// resolve configuration relative to where they start. `socket` is the tmux
+/// socket the worker lives on; harnesses that do not document environment
+/// inheritance get it in argv so nested calls cannot drift to another server.
 pub fn setup_in(
     root: &Path,
     harness: &str,
     worker: &str,
     parent: &str,
     _dir: &Path,
+    socket: &str,
     policy: &crate::policy::ToolPolicy,
 ) -> Result<McpSetup, String> {
     let kind = harness_kind(harness);
@@ -261,7 +265,10 @@ pub fn setup_in(
                 crate::util::ensure_dir(parent_dir)
                     .map_err(|e| format!("cannot create {}: {}", parent_dir.display(), e))?;
             }
-            atomic_write(&file, &claude_mcp_json(&mx_s, root, worker, parent))
+            atomic_write(
+                &file,
+                &claude_mcp_json(&mx_s, root, worker, parent, socket),
+            )
                 .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
             Ok(McpSetup {
                 args: vec![
@@ -311,6 +318,11 @@ pub fn setup_in(
                 Some(name) => vec!["--profile".into(), name],
                 None => vec![],
             };
+            let socket_arg = if socket.trim().is_empty() {
+                String::new()
+            } else {
+                format!(",\"--socket\",{}", toml_string(socket))
+            };
             let args = format!(
                 // No `env` table: MCP servers must inherit the worker's
                 // environment so MX_AGENT (the parent) survives. Declaring env
@@ -318,8 +330,9 @@ pub fn setup_in(
                 // `default_tools_approval_mode = "approve"` only matters when
                 // the worker runs with an approval policy that can prompt. A
                 // worker launched with `-a never` (mx's default) never asks.
-                "mcp_servers.mx={{command={},args=[\"mcp\",\"--self\",{}{}],startup_timeout_sec=10,tool_timeout_sec={},enabled_tools={},default_tools_approval_mode=\"approve\"}}",
+                "mcp_servers.mx={{command={},args=[\"mcp\"{},\"--self\",{}{}],startup_timeout_sec=10,tool_timeout_sec={},enabled_tools={},default_tools_approval_mode=\"approve\"}}",
                 toml_string(&mx_s),
+                socket_arg,
                 toml_string(worker),
                 if parent.trim().is_empty() {
                     String::new()
@@ -566,12 +579,16 @@ fn session_key(worker: &str, root: &Path) -> String {
 /// Arguments that tell `mx mcp` which worker it belongs to. A blank worker
 /// means the entry was installed outside a worker: there is no identity to
 /// report, so `--self` is omitted rather than passed empty.
-fn identity_args(root: &Path, worker: &str, parent: &str) -> Vec<String> {
+fn identity_args(root: &Path, worker: &str, parent: &str, socket: &str) -> Vec<String> {
     let mut args = vec![
         "mcp".to_string(),
         "--root".to_string(),
         root.display().to_string(),
     ];
+    if !socket.trim().is_empty() {
+        args.push("--socket".to_string());
+        args.push(socket.to_string());
+    }
     if !worker.trim().is_empty() {
         args.push("--self".to_string());
         args.push(worker.to_string());
@@ -586,8 +603,8 @@ fn identity_args(root: &Path, worker: &str, parent: &str) -> Vec<String> {
 /// The per-worker Claude Code MCP file. `--strict-mcp-config` limits the
 /// session to this server, so each worker gets its own identity instead of
 /// inheriting whichever project `.mcp.json` happens to be checked in.
-fn claude_mcp_json(mx: &str, root: &Path, worker: &str, parent: &str) -> String {
-    let args = identity_args(root, worker, parent);
+fn claude_mcp_json(mx: &str, root: &Path, worker: &str, parent: &str, socket: &str) -> String {
+    let args = identity_args(root, worker, parent, socket);
     merge_mcp_servers_json("", mx, &args, root, Some(TOOL_TIMEOUT_SEC * 1000))
         .expect("an empty document is always valid")
 }
@@ -734,6 +751,16 @@ fn merge_prime_settings(existing: &str, mx: &str) -> Result<String, String> {
                 (
                     "MX_PROJECT".into(),
                     Json::Object(vec![("env".into(), Json::String("MX_PROJECT".into()))]),
+                ),
+                // Prime forwards only a short allowlist to stdio children.
+                // Without this, a worker on a non-default socket would send
+                // list/capture/spawn to the default tmux server.
+                (
+                    "MX_TMUX_SOCKET".into(),
+                    Json::Object(vec![(
+                        "env".into(),
+                        Json::String("MX_TMUX_SOCKET".into()),
+                    )]),
                 ),
             ]),
         ),
@@ -889,7 +916,7 @@ mod tests {
     #[test]
     fn claude_gets_a_per_worker_config_and_strict_tools() {
         let root = temp_root("mcpc");
-        let setup = setup_in(&root, "claude", "reviewer", "parent", &root, &crate::policy::ToolPolicy::all()).unwrap();
+        let setup = setup_in(&root, "claude", "reviewer", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
         let joined = setup.args.join(" ");
         // Without --strict-mcp-config a project .mcp.json approval prompt can
         // stall a fresh worker before its first turn.
@@ -966,7 +993,7 @@ mod tests {
             .find(|(k, _)| k == "env")
             .and_then(|(_, v)| v.as_object())
             .unwrap();
-        for name in ["MX_AGENT", "MX_PARENT", "MX_PROJECT"] {
+        for name in ["MX_AGENT", "MX_PARENT", "MX_PROJECT", "MX_TMUX_SOCKET"] {
             let reference = env
                 .iter()
                 .find(|(k, _)| k == name)
@@ -1046,7 +1073,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mx-mcppworker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let setup = setup_in(&root, "pi", "child", "parent", &root, &crate::policy::ToolPolicy::all()).unwrap();
+        let setup = setup_in(&root, "pi", "child", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
         assert_eq!(setup.args.first().map(String::as_str), Some("-e"));
         assert_eq!(setup.files.len(), 2);
         let ext = std::fs::read_to_string(&setup.files[0]).unwrap();
@@ -1131,7 +1158,7 @@ mod tests {
     #[test]
     fn codex_setup_passes_identity_timeout_and_shared_tools() {
         let root = std::env::temp_dir().join(format!("mx-mcpid-{}", std::process::id()));
-        let parented = setup_in(&root, "codex", "child", "parent", &root, &crate::policy::ToolPolicy::all()).unwrap();
+        let parented = setup_in(&root, "codex", "child", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
         let joined = parented.args.join(" ");
         assert!(joined.contains("\"--self\",\"child\""), "{joined}");
         assert!(joined.contains("\"--parent\",\"parent\""), "{joined}");
@@ -1198,7 +1225,7 @@ mod tests {
     #[test]
     fn codex_setup_uses_the_profile_and_never_writes_it() {
         let root = std::env::temp_dir().join("prof-setup");
-        let setup = setup_in(&root, "codex", "child", "parent", &root, &crate::policy::ToolPolicy::all()).unwrap();
+        let setup = setup_in(&root, "codex", "child", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
         let joined = setup.args.join(" ");
         assert!(joined.contains("--profile mx-child"), "{joined}");
         assert!(
@@ -1243,6 +1270,45 @@ mod tests {
         assert_eq!(text.matches(INSTRUCTIONS_BEGIN).count(), 1);
         assert!(text.contains("spawn_worker"));
         assert!(text.contains("wait_workers"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_pins_the_worker_tmux_socket() {
+        let root = temp_root("mcpsock");
+        let setup = setup_in(
+            &root,
+            "claude",
+            "child",
+            "parent",
+            &root,
+            "mx-socket",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
+        // Claude's argv carries the config file, not the server args: the
+        // socket must be inside the generated mcpServers entry.
+        let text = std::fs::read_to_string(&setup.files[0]).unwrap();
+        assert!(text.contains("\"--socket\""), "{text}");
+        assert!(text.contains("mx-socket"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_pins_the_worker_tmux_socket() {
+        let root = temp_root("mcpsockx");
+        let setup = setup_in(
+            &root,
+            "codex",
+            "child",
+            "parent",
+            &root,
+            "mx-socket",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
+        let joined = setup.args.join(" ");
+        assert!(joined.contains("\"--socket\",\"mx-socket\""), "{joined}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

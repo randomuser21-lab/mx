@@ -1,0 +1,293 @@
+# Agent tools: what a worker can use
+
+This page lists every capability an agent started by mx has, both as a parent
+(an agent launched by the orchestrator) and as a child (an agent that agent
+spawns). The tools are the same set; only the reachable workers, the recorded
+tree position and the optional `--mx-tools` policy differ.
+
+Three layers stack in every harness started by `mx worker spawn`:
+
+1. **The harness's own tools.** Untouched. Claude's subagents, Codex's shell,
+   Pi's and OMP's built-in tools all still work. mx workers are an *extra*
+   capability, not a replacement.
+2. **The eight native mx tools** (`spawn_worker`, `wait_workers`,
+   `list_workers`, `read_worker`, `message_worker`, `message_parent`,
+   `message_children`, `set_worker_status`), delivered per harness as MCP
+   tools or, for OMP, as in-process tools.
+3. **The `mx` CLI**, which the harness can also run from a shell. A restricted
+   worker is gated there too, so it cannot route around the tool policy.
+
+The declaration of record is `TOOL_NAMES` in `src/mcpconfig.rs`; the tool
+schemas are in `src/mcp.rs`; the policy is in `src/policy.rs`.
+
+## The eight tools
+
+Every tool returns text (MCP wraps it in one `text` content block). Business
+errors come back as `isError: true` results, not JSON-RPC errors; a malformed
+request is a JSON-RPC `-32602` instead.
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `sandbox`, `mx_tools` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
+| `wait_workers` | `names` (string array, optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
+| `list_workers` | none | Every worker in the project as JSON, with refreshed statuses. |
+| `read_worker` | `name` | The last 80 lines of a worker's terminal, sanitized. |
+| `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. |
+| `message_parent` | `message` | Message the worker that spawned this session, without knowing its name. |
+| `message_children` | `message` | One message to every *direct* child of this session. |
+| `set_worker_status` | `name`, `status` | Set `running`, `waiting`, `done`, `error`, `paused` or `killed`. |
+
+### spawn_worker
+
+- `name` is unique per project, at most 48 characters, and becomes the tmux
+  session name and the dashboard label.
+- `task` must be non-empty. An empty task is rejected rather than spawning a
+  harness that sits waiting for input.
+- `harness` defaults to `general.default_harness` (built-ins: `claude`,
+  `codex`, `prime`, `pi`, `omp`; `mx config` lists configured ones).
+- `directory` defaults to the project root; `sandbox` selects a
+  `[sandboxes.NAME]` profile (or `none`), otherwise `general.default_sandbox`
+  applies.
+- `mx_tools` narrows the child's policy (`all`, `parent-only`, `none`, or a
+  comma-separated list). It may only be a subset of the caller's policy.
+- The MCP server always records the caller as the parent, so a grandchild
+  appears under the worker that actually spawned it.
+- Nesting is bounded by `general.max_depth` (default 4, `0` disables spawning
+  from inside an agent). Exceeding it fails with "agent nesting limit reached".
+
+### wait_workers
+
+A worker counts as finished when its status is `done`, `error` or `killed`, or
+when its captured output has been stable for six seconds - a harness that
+answered keeps its pane alive, so status alone would make callers poll forever.
+The result is `finished: <names>. pending: <names>. statuses: <name=status,...>`,
+with `(idle)` marking workers that settled on output rather than status.
+An unknown requested name is an error, not a silent timeout. `timeout_seconds`
+is clamped to 1-120, matching the schema and Codex's 130 s tool timeout.
+
+### list_workers
+
+Returns `{"calling_agent": ..., "parent": ..., "workers": [...]}` where each
+worker carries the same fields as `mx worker list --json`: `name`, `harness`,
+`task`, `dir`, `session`, `created`, `updated`, `status`, `orchestrator`,
+`parent`, `depth`, `socket`, `prime_session_file`, `prime_session_id`,
+`sandbox`, `mx_tools` (plus `has_outbox`). Statuses are refreshed before the
+listing, using the same code as the CLI, so a Prime worker reports the state of
+its daemon session rather than a stale record.
+
+### read_worker
+
+Returns `Worker:`, `Harness:`, `Status:`, `Task:` and then the terminal output.
+`remain-on-exit` keeps the pane after the harness exits, so this still works on
+a finished worker and returns its final answer. Text passes through
+`util::sanitize_terminal_text` before display.
+
+### message_worker / message_parent / message_children
+
+All three go through `worker::send`: one locked `send_text` + status write, so
+a concurrent kill cannot be resurrected. Empty messages are rejected. A target
+whose session is not live (`session_live`, not the weaker `has_session`) is
+refused. `message_parent` errors with "this worker has no parent" for a worker
+spawned by the orchestrator. `message_children` reports a dead child as
+`name: not running` in the `Failed:` list and fails the call when nothing was
+delivered; it returns `No children to message.` only when the worker has no
+direct children at all.
+
+### set_worker_status
+
+Only the six persistable statuses are accepted; `exited` is synthesized by
+refresh. A worker usually reports itself with `mx worker status done`, which
+resolves its own name from `MX_AGENT`/`MX_WORKER`. Note that the tool is not
+scoped to the caller: any worker whose policy allows it can set another
+worker's status. Narrow the policy when that matters.
+
+## How each harness receives the tools
+
+`mx worker spawn` wires the server per launch, so the user's global harness
+configuration is not required and worker identity is exact.
+
+| Harness | Delivery | Identity |
+|---|---|---|
+| `claude` | Per-worker JSON at `.multiplexeur/mcp/claude-<slug>.json`, launched with `--mcp-config=<file> --strict-mcp-config --allowedTools=mcp__mx__*`. Tools are called `mcp__mx__spawn_worker`, etc. | `mx mcp --root R --self NAME [--parent P]` in the entry's args |
+| `codex` | `-c mcp_servers.mx={...}` on the invocation, with `startup_timeout_sec=10`, `tool_timeout_sec=130`, `enabled_tools=[...]` filtered by the policy and `default_tools_approval_mode="approve"`. Runs embedded (`--no-daemon`) with `approval_policy="never"` and a private `mx-<slug>` profile carrying the project trust entry. | `--self NAME [--parent P]` in the server args, plus the inherited worker environment |
+| `prime` | Entry in Prime's user-level `settings.json` (`$PRIME_AGENT_CODING_AGENT_DIR`, else `$PI_CODING_AGENT_DIR`, else `~/.prime/agent/settings.json`). No pinned `--root` or `cwd`: the entry is global. | `env` references (`{"MX_AGENT": {"env": "MX_AGENT"}}`, including `MX_TMUX_SOCKET`) resolved by Prime in the worker's environment |
+| `pi` | Project entry in `.pi/mcp.json` plus `-e <state>/pi/mx-pi.ts`, which registers the server with `exposure: "direct"` and a 130 s timeout. | `--self NAME [--parent P]` from `MX_AGENT`/`MX_PARENT` in the loaded extension |
+| `omp` | In-process TypeScript extension passed with `-e` - the tracked `.omp/extensions/mx-omp.ts` when present and current, otherwise a private copy under `.multiplexeur/omp/`. Tools are native (no JSON-RPC), registered only if `MX_TOOLS` permits them. | `MX_AGENT`/`MX_WORKER`/`MX_PARENT` in `process.env` |
+
+Any other configured harness gets no mx wiring (`setup_in` returns no args and no
+files); its agent can still use the CLI.
+
+Prime reaches the tools through its own MCP call surface, which the brief spells
+out as `await mcp.call_tool("mx", name, args)`. OMP additionally appends a
+one-line reminder of the tool names, plus `MX_BRIEF`, to the system prompt in
+`before_agent_start`, so the tools are known even when the project has no
+`AGENTS.md`. For the other harnesses the same reminder lives in MCP's
+`initialize.instructions` (restricted workers also get a line naming the tools
+their policy allows), in the `<!-- mx:begin -->` block that
+`mx install <harness>` writes to `AGENTS.md`/`CLAUDE.md`, and in the
+spawn-time brief. `mx mcp install` only prepares server wiring; it does not
+write instructions.
+
+## Identity and environment
+
+Every worker is started with:
+
+| Variable | Value |
+|---|---|
+| `MX_AGENT` | this worker's name (harness-facing identity) |
+| `MX_WORKER` | same name; stable fallback when a harness subagent drops `MX_AGENT` |
+| `MX_AGENT_SESSION` | this worker's tmux session |
+| `MX_PARENT` | the worker that spawned it (empty at depth 0) |
+| `MX_DEPTH` | 0 for orchestrator-spawned workers, parent depth + 1 |
+| `MX_ORCHESTRATOR` | the orchestrator session to return to |
+| `MX_PROJECT` | project root |
+| `MX_TOOLS` | the tool policy (`all` or a comma-separated list) |
+| `MX_BIN` | the absolute path of the mx binary that spawned it |
+| `MX_TMUX_SOCKET` | the project's tmux socket, so nested calls stay on it |
+| `MX_BRIEF` | the spawn brief, consumed by the OMP extension |
+
+`MX_AGENT`/`MX_WORKER` and `MX_PARENT` are read by the MCP server, the native
+extensions and the CLI gate, so a harness that loses part of its environment
+still behaves consistently.
+
+## Tool policy (`--mx-tools`)
+
+- `all` (default) - every mx tool, and every gated CLI verb.
+- `parent-only` - exactly `message_parent`. This preset cannot run
+  `mx worker status done`, so `wait_workers` settles such a worker on output
+  stability instead of a status change.
+- `none` - no mx tools. It is the explicit empty allowlist and is also what a
+  record containing only retired tool names round-trips to.
+- a list - `message_parent,read_worker` and so on; unknown names are rejected
+  with the known set.
+
+Rules:
+
+- **Inheritance.** A worker spawned by another inherits that parent's recorded
+  policy; a worker spawned by the orchestrator starts unrestricted.
+- **Narrowing only.** `spawn_worker --mx-tools` must be a subset of the
+  caller's policy, otherwise: "tool policy `...` widens what this worker's
+  parent allows (allowed: ...)". A child can never gain a tool its parent
+  lacked.
+- **Restart keeps it.** `mx worker restart` and `mx restore` reuse the recorded
+  policy unless an option is given; `--sandbox none` lifts the sandbox,
+  `--mx-tools all` lifts the policy, and `--mx-tools none` removes every tool.
+- **Enforced in four places.** `tools/list` hides disallowed tools; `call_tool`
+  refuses them by name; the CLI gate refuses the equivalent `mx worker`
+  verbs; the OMP extension filters at registration time. A record that names a
+  tool this mx no longer defines simply allows nothing under that name; the
+  policy serializes as `none`, so the extension registers nothing either.
+
+### Trust model
+
+The policy is stored in the worker's record under `.multiplexeur/workers/`, and
+the sandbox keeps `.multiplexeur` writable so a worker can update its own status
+and inbox cursor. A worker that can edit its record can also clear `mx_tools`,
+and the CLI gate trusts the record. Treat `--mx-tools` as a cooperative
+guardrail for well-behaved agents, not as a security boundary against a hostile
+worker. When a worker must not be able to change its own policy, enforce that
+outside mx: run it under an OS account that cannot write the project state
+directory, or mount `.multiplexeur` read-only for it.
+
+### CLI gate
+
+A worker with a restricted record that runs `mx worker <sub>` is mapped to the
+tool it performs:
+
+| CLI | Tool |
+|---|---|
+| `mx worker list` | `list_workers` |
+| `mx worker children` | `message_children` |
+| `mx worker capture`, `tail`, `read` | `read_worker` |
+| `mx worker inbox` | `read_worker` |
+| `mx worker status` | `set_worker_status` |
+| `mx worker wait` | `wait_workers` |
+| `mx worker spawn`, `new`, `start` | `spawn_worker` |
+| `mx worker send`, `message` | `message_parent` when the target is `MX_PARENT`, else `message_worker` |
+
+Any other `mx worker` subcommand is refused for a restricted worker, as are the
+legacy top-level spellings (`mx list`, `mx capture`, ...). An unrestricted
+worker, a record without a policy, and the orchestrator are never gated.
+`mx back`, `mx doctor`, `mx init`, `mx sandbox`, `mx config` and `mx mcp` are
+not part of the gate.
+
+## Parent and children
+
+- **Same toolset by default.** A parent and every child it spawns get the eight
+  tools and the CLI. "Parent" is only a position in the tree, recorded as
+  `MX_PARENT` and in the child's `parent` field.
+- **The tree follows the caller.** `spawn_worker` sets the caller as parent, and
+  a child's `spawn_worker` sets *that* child as the parent of its own children,
+  so `depth` and the dashboard tree stay correct at any depth.
+- **Reporting direction.** `message_parent` works from any depth; there is
+  deliberately no `back_to_orchestrator` tool (it was removed so agents report
+  to their actual parent).
+- **Broadcast is one level.** `message_children` reaches direct children only.
+- **Depth limit.** `general.max_depth` (default 4) bounds nesting regardless of
+  which harness asks; `0` disables spawning from inside an agent.
+- **Lifecycle is shared.** `mx worker kill NAME` closes the worker and its
+  children; killing through MCP is not exposed. A parent that exits does not
+  stop its children - tmux owns them.
+- **Status is shared.** Children appear in the parent's `list_workers` with
+  `parent`, `depth` and their own tool policy, and `wait_workers` waits on them
+  the same way.
+
+## Reading a worker's report
+
+Two channels exist:
+
+- `read_worker` / `mx worker capture` - the terminal, including the final answer
+  after the harness exits.
+- `mx worker inbox [NAME]` - structured reports. A sandboxed worker appends one
+  JSON value per line to `<dir>/sandbox/<name>/OUTBOX.jsonl`; the inbox returns
+  complete new lines and stores its cursor in
+  `.multiplexeur/workers/<stem>.inbox.cursor`. `--all`, `--json`, `--since` and
+  `--reset` are available. The inbox is gated as `read_worker`; there is no
+  MCP tool for it, and `has_outbox` in the list JSON says whether a worker has
+  one.
+
+The brief tells every worker to finish with `mx worker status done`, which is
+what makes `wait_workers` return without waiting for the idle timeout. A
+`parent-only` worker cannot run that command; it settles on output stability.
+
+## Not available
+
+- No MCP tool for `kill`, `restart`, `open`, `inbox`, `doctor`, `restore` or
+  `back`; those stay CLI verbs (and are gated as above where they map to a
+  tool).
+- `back_to_orchestrator` is deliberately absent from the tool list; the MCP
+  test suite asserts it stays out.
+- `mx worker log`/`logs`, `mx worker rm --purge`, `mx sandbox test`,
+  `--deadline`/`--warn-at` and `mx worker spawn --brief` are documented as not
+  implemented; `mx worker capture` and a real spawn plus `mx doctor` are the
+  supported checks.
+- Custom harnesses configured in `[harnesses.*]` receive no native tools until
+  `mcpconfig::setup_in` learns them; they keep the CLI.
+
+## Quick reference
+
+| Capability | Parent (orchestrator-spawned) | Child (default policy) |
+|---|---|---|
+| Spawn its own workers | yes, until `max_depth` | yes, until `max_depth` |
+| Restrict a child's tools | yes | yes, only narrower than its own |
+| Wait for workers | yes, all or by name | yes, all or by name |
+| List / read any worker | yes | yes, unless narrowed |
+| Message a specific worker | yes | yes, unless narrowed |
+| Message its parent | no (no parent) | yes |
+| Message its own children | yes | yes |
+| Set any worker's status | yes | yes, unless narrowed |
+| Read its own inbox | via `mx worker inbox` | via `mx worker inbox` |
+| Return to the orchestrator | `mx back` | `mx back` |
+| Native tool wiring | Claude, Codex, Prime, Pi, OMP | same harness as requested at spawn |
+
+## Source map
+
+| Concern | File |
+|---|---|
+| Tool names, instructions text, per-harness wiring | `src/mcpconfig.rs` |
+| Tool schemas, dispatch, result text | `src/mcp.rs` |
+| Policy parsing, inheritance subset check, CLI mapping | `src/policy.rs`, `src/worker.rs`, `src/main.rs` |
+| Launch environment, depth limit, parent inference | `src/worker.rs` |
+| Native OMP/Pi tools | `tools/mx-omp.ts`, `tools/mx-pi.ts` |
+| Inbox/outbox | `src/inbox.rs` |
+| Contract tests | `src/mcp.rs` (`#[cfg(test)]`), `tests/integration.rs` |
