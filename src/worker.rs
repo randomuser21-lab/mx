@@ -279,22 +279,27 @@ pub fn spawn(
         None => inherited_tools,
     };
     let brief_text = if cfg.general.brief {
-        let base = crate::config::brief(&Vars {
-            name,
-            task: &task,
-            dir: dir.to_str().unwrap_or(""),
-            session: &session,
-            orchestrator: &orchestrator,
-            parent: &parent,
-            root: root.to_str().unwrap_or(""),
-            brief: "",
-            mcp_args: &[],
-            prime_session_file: "",
-            prime_session_id: "",
-            home: "",
-            uid: "",
-            runtime: "",
-        });
+        let base = crate::config::brief(
+            &Vars {
+                name,
+                task: &task,
+                dir: dir.to_str().unwrap_or(""),
+                session: &session,
+                orchestrator: &orchestrator,
+                parent: &parent,
+                root: root.to_str().unwrap_or(""),
+                brief: "",
+                mcp_args: &[],
+                prime_session_file: "",
+                prime_session_id: "",
+                home: "",
+                uid: "",
+                runtime: "",
+            },
+            // The worker's own policy: a restricted worker must not read an
+            // inventory of tools its next call is refused.
+            &mx_tools,
+        );
         if cfg.general.brief_extra.trim().is_empty() {
             base
         } else {

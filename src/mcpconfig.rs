@@ -180,26 +180,63 @@ pub fn capability_cli_lines() -> Vec<String> {
 /// How to call the tools, and how to reach this text: only for surfaces whose
 /// reader may actually see every tool name.
 pub fn capability_tool_lines() -> Vec<String> {
-    vec![
-        "- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(),
-        format!("  {}.", TOOL_NAMES.join(", ")),
-        "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),
-        "- Wait for workers with the `wait_workers` tool, not by polling `list_workers`".to_string(),
-        "  in a loop.".to_string(),
-        "- mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and".to_string(),
-        "  `mx worker --help` print the exact options. A flag that is not".to_string(),
-        "  implemented is refused with `not implemented yet`, and `mx sandbox --help`".to_string(),
-        "  lists that surface's missing pieces.".to_string(),
-    ]
+    capability_tool_lines_for(&crate::policy::ToolPolicy::all())
 }
 
-/// The complete canonical text: [`CAPABILITY_TITLE`], the rule, then how to act
-/// on it, in that order so a truncated reader keeps the decision.
-pub fn capability_lines() -> Vec<String> {
+/// The same section narrowed to `policy`.
+///
+/// A restricted worker must not read an inventory it cannot use: `tools/list`
+/// serves only the allowed subset and every call to a hidden tool is refused, so
+/// naming the full eight is an invitation to burn its context on refusals. The
+/// `wait_workers` advice is dropped for the same reason, and the Prime note only
+/// applies to a reader that has the MCP tools at all.
+pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
+    let allowed = tool_inventory(policy);
+    let mut lines = vec!["- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(), allowed];
+    if policy.is_unrestricted() {
+        lines.push(
+            "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),
+        );
+    }
+    if policy.allows("wait_workers") {
+        lines.push(
+            "- Wait for workers with the `wait_workers` tool, not by polling `list_workers`".to_string(),
+        );
+        lines.push("  in a loop.".to_string());
+    }
+    lines.push(
+        "- mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and".to_string(),
+    );
+    lines.push("  `mx worker --help` print the exact options. `mx sandbox --help` also".to_string());
+    lines.push("  lists what that surface does not implement yet, so read it before".to_string());
+    lines.push("  working around a missing feature.".to_string());
+    lines
+}
+
+/// What this policy may actually call, as the second line of the inventory
+/// bullet. `navigate` is a policy name for CLI verbs, not a tool.
+fn tool_inventory(policy: &crate::policy::ToolPolicy) -> String {
+    let names: Vec<&str> = policy
+        .names()
+        .into_iter()
+        .filter(|name| *name != crate::policy::NAVIGATE)
+        .collect();
+    if names.is_empty() {
+        return "  none.".to_string();
+    }
+    format!("  {}.", names.join(", "))
+}
+
+/// The complete canonical text for `policy`. The shell form is dropped for a
+/// worker the CLI gate refuses to let spawn: telling a `parent-only` worker to
+/// run `mx worker spawn` is advice its next command rejects.
+pub fn capability_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
     let mut lines = vec![CAPABILITY_TITLE.to_string()];
     lines.extend(capability_rule_lines());
-    lines.extend(capability_cli_lines());
-    lines.extend(capability_tool_lines());
+    if policy.allows("spawn_worker") {
+        lines.extend(capability_cli_lines());
+    }
+    lines.extend(capability_tool_lines_for(policy));
     lines
 }
 
@@ -1417,6 +1454,51 @@ mod tests {
         assert!(prompt_note().contains("wait_workers"));
     }
 
+    fn brief_for(policy: &crate::policy::ToolPolicy) -> String {
+        let vars = crate::config::Vars {
+            name: "n",
+            task: "t",
+            dir: "/tmp",
+            session: "mx-n",
+            orchestrator: "main",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
+            home: "",
+            uid: "",
+            runtime: "",
+        };
+        crate::config::brief(&vars, policy)
+    }
+
+    /// A restricted worker must not read an inventory it cannot call: the brief
+    /// is rendered against the worker's own policy, because naming a tool every
+    /// call refuses is what makes a model keep retrying a hidden one.
+    #[test]
+    fn the_brief_names_only_the_tools_the_worker_may_call() {
+        let parent_only = brief_for(&crate::policy::ToolPolicy::parse("parent-only").unwrap());
+        assert!(parent_only.contains("message_parent."), "{parent_only}");
+        for hidden in crate::mcpconfig::TOOL_NAMES {
+            if *hidden == "message_parent" {
+                continue;
+            }
+            assert!(
+                !parent_only.contains(hidden),
+                "parent-only brief mentions {hidden}"
+            );
+        }
+        // And it drops the CLI form the gate refuses.
+        assert!(!parent_only.contains("mx worker spawn --name"), "{parent_only}");
+        // The unrestricted brief is the canonical one, unchanged.
+        assert!(brief_for(&crate::policy::ToolPolicy::all()).contains("spawn_worker, wait_workers"));
+        // An empty allowlist reads as a sentence, not a colon with nothing after.
+        let none = brief_for(&crate::policy::ToolPolicy::from_names(Vec::<String>::new()));
+        assert!(none.contains("  none."), "{none}");
+    }
+
     /// Codex takes the note as a one-line `developer_instructions = "..."` TOML
     /// value and `toml_string` does not escape newlines, so a line break would
     /// write a config Codex refuses to parse.
@@ -1468,7 +1550,7 @@ mod tests {
             runtime: "",
         };
         for (surface, text) in [
-            ("brief", crate::config::brief(&vars)),
+            ("brief", crate::config::brief(&vars, &crate::policy::ToolPolicy::all())),
             ("codex note", prompt_note()),
             ("spawn_worker description", crate::mcp::spawn_worker_description()),
             ("omp extension", omp_extension_body("mx")),
@@ -1490,7 +1572,7 @@ mod tests {
         // remain available" without a criterion). `contains(&rule)` cannot
         // notice a surface that states both, so ban the old sentences outright.
         for (surface, text) in [
-            ("brief", crate::config::brief(&vars)),
+            ("brief", crate::config::brief(&vars, &crate::policy::ToolPolicy::all())),
             ("codex note", prompt_note()),
             ("spawn_worker description", crate::mcp::spawn_worker_description()),
             ("omp extension", omp_extension_body("mx")),

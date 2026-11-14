@@ -1255,10 +1255,11 @@ Configuration: .multiplexeur/config.toml
 /// The brief passed to every harness started by mx. Most harnesses receive it
 /// through `brief_args`; OMP receives it through `MX_BRIEF`. It introduces mx
 /// workers as an additional capability; built-in subagents remain available.
-/// The capability section comes from [`crate::mcpconfig::capability_lines`], so
-/// the system prompt, the project context file and the Codex note cannot drift
-/// apart again.
-pub fn brief(vars: &Vars) -> String {
+/// The capability section comes from [`crate::mcpconfig::capability_lines_for`],
+/// so the system prompt, the project context file and the Codex note cannot
+/// drift apart again, and `policy` is the worker's own: a restricted worker
+/// reads an inventory it can actually call.
+pub fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
     let parent = if vars.parent.is_empty() {
         "none (root)"
     } else {
@@ -1273,7 +1274,7 @@ pub fn brief(vars: &Vars) -> String {
         format!("You are mx worker {} working in {}.", vars.name, vars.dir),
         String::new(),
     ];
-    lines.extend(crate::mcpconfig::capability_lines());
+    lines.extend(crate::mcpconfig::capability_lines_for(policy));
     lines.extend([
         "- When your own task is finished, set your status to done and stop.".to_string(),
         String::new(),
@@ -1610,7 +1611,7 @@ mod tests {
             uid: "",
             runtime: "",
         };
-        let brief_text = brief(&vars);
+        let brief_text = brief(&vars, &crate::policy::ToolPolicy::all());
         let instructions = orchestrator_instructions();
         for name in crate::mcpconfig::TOOL_NAMES {
             assert!(brief_text.contains(name), "{} missing from brief", name);

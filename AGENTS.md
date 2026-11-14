@@ -23,9 +23,9 @@ harness.
 - Wait for workers with the `wait_workers` tool, not by polling `list_workers`
   in a loop.
 - mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and
-  `mx worker --help` print the exact options. A flag that is not
-  implemented is refused with `not implemented yet`, and `mx sandbox --help`
-  lists that surface's missing pieces.
+  `mx worker --help` print the exact options. `mx sandbox --help` also
+  lists what that surface does not implement yet, so read it before
+  working around a missing feature.
 - Each worker records its parent, so the dashboard shows the tree.
 <!-- mx:end -->
 

@@ -1,4 +1,4 @@
-// mx-extension-schema: e75b869a8ef0693f
+// mx-extension-schema: 8b2d57e3265161e9
 /**
  * Native OMP extension: exposes mx workers as first-class tools.
  *
@@ -393,26 +393,23 @@ export default function mxExtension(pi: ExtensionAPI) {
   // The rule ("when is a worker better than a built-in subagent") is not
   // repeated here: mx's brief already states it in full, and in a standalone
   // session the project context file written by `mx install` does. Writing a
-  // third copy in TypeScript is what let the wording drift apart. What only
-  // this extension knows is the *effective* tool subset, because a restricted
-  // worker registers fewer tools than the brief's inventory names.
+  // third copy in TypeScript is what let the wording drift apart.
+  //
+  // When the brief is present it is the whole note: it already names this
+  // worker and the tools its policy allows, because mx renders it against the
+  // policy it just wrote into the record. Adding a subset line on top was the
+  // same fact twice in one context window. The fallback below is for a session
+  // mx did not start, where nothing else has stated either.
   pi.on("before_agent_start", async event => {
+    const brief = (process.env.MX_BRIEF || "").trim();
+    if (brief) return { systemPrompt: [...event.systemPrompt, brief] };
     const identity = worker ? ` This session is mx worker ${worker}.` : "";
     const names = registered.join(", ") || "none";
-    const brief = (process.env.MX_BRIEF || "").trim();
-    const note = brief
-      ? `Your registered mx tools in this session: ${names}.${identity}`
-      : // No brief and no project context: stay short, but still state the
-        // structural rule. The help pages list flags, they do not answer when
-        // a worker beats a built-in subagent.
-        `You have the mx worker tools: ${names}. A worker is a separate tmux ` +
-        `session with its own harness and context window that keeps running ` +
-        `after this turn; use one when the work must outlive the turn or the ` +
-        `user should watch or steer it.${identity}`;
-    return {
-      systemPrompt: brief
-        ? [...event.systemPrompt, note, brief]
-        : [...event.systemPrompt, note],
-    };
+    const note =
+      `You have the mx worker tools: ${names}. A worker is a separate tmux ` +
+      `session with its own harness and context window that keeps running ` +
+      `after this turn; use one when the work must outlive the turn or the ` +
+      `user should watch or steer it.${identity}`;
+    return { systemPrompt: [...event.systemPrompt, note] };
   });
 }
