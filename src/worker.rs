@@ -68,6 +68,41 @@ pub fn session_name(cfg: &Config, slug: &str) -> String {
     format!("{}{}", cfg.general.session_prefix, slug)
 }
 
+/// Resolve the tmux server a worker actually lives on. Only `open` used to do
+/// this, so kill/restart/restore/send/wait looked on the current project
+/// server and reported pre-migration workers as gone.
+pub fn tmux_for(worker: &Worker) -> Tmux {
+    Tmux::for_record(&worker.socket)
+}
+
+/// Statuses that must not be overwritten by a refresh or counted as pending.
+pub fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "killed" | "done" | "error" | "paused")
+}
+
+/// Terminal statuses plus the synthesized `exited` state.
+pub fn is_finished_status(status: &str) -> bool {
+    is_terminal_status(status) || status == "exited"
+}
+
+fn inherited_tools(root: &Path, parent: &str) -> Result<crate::policy::ToolPolicy, String> {
+    if parent.is_empty() {
+        return Ok(crate::policy::ToolPolicy::all());
+    }
+    Ok(crate::registry::find(root, parent)?
+        .and_then(|record| record.mx_tools)
+        .map(crate::policy::ToolPolicy::from_names)
+        .unwrap_or_else(crate::policy::ToolPolicy::all))
+}
+
+fn policy_for_record(worker: &Worker) -> crate::policy::ToolPolicy {
+    worker
+        .mx_tools
+        .as_ref()
+        .map(|names| crate::policy::ToolPolicy::from_names(names.iter().cloned()))
+        .unwrap_or_else(crate::policy::ToolPolicy::all)
+}
+
 /// Session slugs must stay unique after truncation, otherwise two distinct
 /// agent names silently map to the same tmux session.
 pub fn session_slug(name: &str, max: usize) -> String {
@@ -123,7 +158,7 @@ pub fn spawn(
     }
     // Serialise the check-then-create sequence: two concurrent spawns of the
     // same name would otherwise both pass the duplicate check.
-    let _lock = crate::registry::lock(root)?;
+    let lock = crate::registry::lock(root)?;
     if crate::registry::find(root, name)?.is_some() {
         return Err(format!("worker `{}` already exists", name));
     }
@@ -228,14 +263,7 @@ pub fn spawn(
     }
     // A worker may only narrow the tool policy it inherits. An orchestrator
     // has no parent record, so it starts unrestricted.
-    let inherited_tools = if parent.is_empty() {
-        crate::policy::ToolPolicy::all()
-    } else {
-        crate::registry::find(root, &parent)?
-            .and_then(|record| record.mx_tools)
-            .map(|names| crate::policy::ToolPolicy::from_names(names))
-            .unwrap_or_else(crate::policy::ToolPolicy::all)
-    };
+    let inherited_tools = inherited_tools(root, &parent)?;
     let mx_tools = match request.mx_tools.as_deref() {
         Some(spec) => {
             let requested = crate::policy::ToolPolicy::parse(spec)?;
@@ -397,8 +425,45 @@ pub fn spawn(
         // policy, even when a harness passes its own environment through.
         ("MX_TOOLS".to_string(), mx_tools.spec()),
     ];
-    tmux.new_session(&session, dir.to_str().unwrap_or(""), &command, &envs)
-        .map_err(|e| format!("cannot create tmux session: {}", e))?;
+    let now = crate::util::now_secs();
+    // A freshly restarted harness needs the user (or a new prompt); the old
+    // `done` status must not survive the restart.
+    let status = if task.is_empty() {
+        "waiting"
+    } else {
+        "running"
+    };
+    let agent = Worker {
+        name: name.to_string(),
+        harness: harness.name.clone(),
+        task,
+        dir: dir.clone(),
+        session: session.clone(),
+        created: request.created.unwrap_or(now),
+        updated: now,
+        status: status.to_string(),
+        orchestrator: orchestrator.clone(),
+        parent,
+        depth,
+        socket: tmux.socket.clone(),
+        prime_session_file,
+        prime_session_id,
+        sandbox: sandbox_name,
+        mx_tools: if mx_tools.is_unrestricted() {
+            None
+        } else {
+            Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
+        },
+    };
+    // Write the record before creating the session: a crash between the two
+    // leaves a restorable record instead of a tmux session mx cannot see.
+    if let Err(e) = crate::registry::save(root, &agent) {
+        return Err(format!("cannot save agent state: {}", e));
+    }
+    if let Err(e) = tmux.new_session(&session, dir.to_str().unwrap_or(""), &command, &envs) {
+        let _ = crate::registry::remove(root, &agent.name);
+        return Err(format!("cannot create tmux session: {}", e));
+    }
 
     let mut warnings = Vec::new();
     if cfg.general.status_hint {
@@ -420,51 +485,51 @@ pub fn spawn(
             warnings.push(format!("could not bind tmux return key: {}", e));
         }
     }
-    let now = crate::util::now_secs();
-    // A freshly restarted harness needs the user (or a new prompt); the old
-    // `done` status must not survive the restart.
-    let status = if task.is_empty() {
-        "waiting"
-    } else {
-        "running"
-    };
-    let agent = Worker {
-        name: name.to_string(),
-        harness: harness.name.clone(),
-        task,
-        dir,
-        session,
-        created: request.created.unwrap_or(now),
-        updated: now,
-        status: status.to_string(),
-        orchestrator,
-        parent,
-        depth,
-        socket: tmux.socket.clone(),
-        prime_session_file,
-        prime_session_id,
-        sandbox: sandbox_name,
-        mx_tools: if mx_tools.is_unrestricted() {
-            None
-        } else {
-            Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
-        },
-    };
-    if let Err(e) = crate::registry::save(root, &agent) {
-        let _ = tmux.kill_session(&agent.session);
-        return Err(format!("cannot save agent state: {}", e));
-    }
+    // Prime discovery polls the daemon for up to ten seconds. Do not hold the
+    // registry flock while waiting for it.
+    drop(lock);
     if is_prime && agent.prime_session_id.is_none() {
         let (identity, warning) = discover_prime_identity(root, cfg, harness, &agent);
         if let Some(warning) = warning {
             warnings.push(warning);
         }
         if let Some((session_file, session_id)) = identity {
-            let mut agent = agent;
-            agent.prime_session_file = Some(session_file);
-            agent.prime_session_id = Some(session_id);
-            crate::registry::save(root, &agent)?;
-            return Ok(Spawned { agent, warnings });
+            let mut updated = agent.clone();
+            updated.prime_session_file = Some(session_file);
+            updated.prime_session_id = Some(session_id);
+            // The lock was released for discovery, so a concurrent kill may
+            // have removed the record. Merge into the live record instead of
+            // resurrecting it, and never assign this spawn's identity to a
+            // different incarnation that reused the name.
+            let _lock = crate::registry::lock(root)?;
+            match crate::registry::find(root, &updated.name)? {
+                Some(mut current)
+                    if current.created == updated.created
+                        && current.session == updated.session
+                        && !is_terminal_status(&current.status) =>
+                {
+                    if current.prime_session_id.is_some() {
+                        return Ok(Spawned { agent: current, warnings });
+                    }
+                    current.prime_session_file = updated.prime_session_file;
+                    current.prime_session_id = updated.prime_session_id;
+                    match crate::registry::save(root, &current) {
+                        Ok(()) => return Ok(Spawned { agent: current, warnings }),
+                        Err(e) => warnings.push(format!(
+                            "could not persist Prime session identity for `{}`: {}",
+                            current.name, e
+                        )),
+                    }
+                }
+                Some(_) => warnings.push(format!(
+                    "`{}` was replaced before its Prime identity could be recorded",
+                    updated.name
+                )),
+                None => warnings.push(format!(
+                    "`{}` was removed before its Prime identity could be recorded",
+                    updated.name
+                )),
+            }
         }
     }
     Ok(Spawned { agent, warnings })
@@ -577,11 +642,32 @@ pub fn adopt_prime_identities(
             session_file,
         } = snapshot.discover(worker, worker.updated, &claimed)
         {
+            // Read-modify-write under the registry lock. Saving the stale
+            // slice entry could resurrect a record removed by kill --forget or
+            // overwrite a concurrent status/task update.
+            let _lock = match crate::registry::lock(root) {
+                Ok(lock) => lock,
+                Err(_) => continue,
+            };
+            let Ok(Some(mut current)) = crate::registry::find(root, &worker.name) else {
+                continue;
+            };
+            // Another refresh may have adopted an identity while this one was
+            // deciding; never overwrite a durable identity.
+            if current.prime_session_id.is_some() {
+                worker.prime_session_file = current.prime_session_file.clone();
+                worker.prime_session_id = current.prime_session_id.clone();
+                continue;
+            }
+            current.prime_session_file = Some(session_file.clone());
+            current.prime_session_id = Some(session_id.clone());
+            if crate::registry::save(root, &current).is_err() {
+                continue;
+            }
             worker.prime_session_file = Some(session_file.clone());
             worker.prime_session_id = Some(session_id.clone());
             claimed.insert(session_id);
             claimed.insert(session_file.to_string_lossy().to_string());
-            let _ = crate::registry::save(root, worker);
         }
     }
     let _ = cfg;
@@ -601,17 +687,18 @@ pub fn restart(
 pub fn restart_with(
     root: &Path,
     cfg: &Config,
-    tmux: &Tmux,
+    _tmux: &Tmux,
     name: &str,
     fresh: bool,
     sandbox: Option<String>,
     mx_tools: Option<String>,
 ) -> Result<Worker, String> {
-    let _lock = crate::registry::lock(root)?;
-    let mut old = crate::registry::find(root, name)?
+    let lock = crate::registry::lock(root)?;
+    let original = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", name))?;
+    let mut candidate = original.clone();
     if let Some(sandbox) = sandbox {
-        old.sandbox = if sandbox.trim() == "none" {
+        candidate.sandbox = if sandbox.trim() == "none" {
             String::new()
         } else {
             sandbox
@@ -619,16 +706,85 @@ pub fn restart_with(
     }
     if let Some(spec) = mx_tools {
         let policy = crate::policy::ToolPolicy::parse(&spec)?;
-        old.mx_tools = if policy.is_unrestricted() {
+        candidate.mx_tools = if policy.is_unrestricted() {
             None
         } else {
             Some(policy.names().iter().map(|n| n.to_string()).collect())
         };
     }
-    if tmux.has_session(&old.session) {
-        tmux.kill_session(&old.session)?;
+    // Validate everything that can fail before stopping a live harness. A
+    // failed restart must leave the worker running and its record untouched.
+    if !candidate.dir.is_dir() {
+        return Err(format!(
+            "working directory no longer exists: {}",
+            candidate.dir.display()
+        ));
     }
-    respawn_record(root, cfg, tmux, &old, true, fresh)
+    if cfg.harness(&candidate.harness).is_none() {
+        return Err(format!(
+            "harness `{}` is no longer configured; edit .multiplexeur/config.toml",
+            candidate.harness
+        ));
+    }
+    if !candidate.sandbox.trim().is_empty() && candidate.sandbox.trim() != "none" {
+        if cfg.sandbox(candidate.sandbox.trim()).is_none() {
+            return Err(format!(
+                "unknown sandbox `{}` (available: {})",
+                candidate.sandbox.trim(),
+                if cfg.sandboxes.is_empty() {
+                    "none configured; add [sandboxes.NAME] to .multiplexeur/config.toml"
+                        .to_string()
+                } else {
+                    cfg.sandboxes
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ));
+        }
+    }
+    let inherited = inherited_tools(root, &candidate.parent)?;
+    let requested = policy_for_record(&candidate);
+    if !requested.is_subset_of(&inherited) {
+        return Err(format!(
+            "tool policy `{}` widens what this worker's parent allows (allowed: {})",
+            requested.spec(),
+            inherited.describe()
+        ));
+    }
+    let target = tmux_for(&candidate);
+    match target.session_state(&candidate.session) {
+        Ok(true) => target.kill_session(&candidate.session)?,
+        Ok(false) => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot check tmux session `{}`: {}",
+                candidate.session, e
+            ))
+        }
+    }
+    // Do not hold the flock through respawn's Prime discovery. The expected
+    // record comparison makes the gap safe against a concurrent spawn.
+    drop(lock);
+    let result = respawn_record(
+        root,
+        cfg,
+        &target,
+        &candidate,
+        true,
+        fresh,
+        Some(&original),
+    );
+    if result.is_err() {
+        // Never persist a sandbox/policy change from a restart that failed,
+        // and never overwrite a record another process created in the gap.
+        let _lock = crate::registry::lock(root)?;
+        if crate::registry::find(root, &original.name)?.is_none() {
+            let _ = crate::registry::save(root, &original);
+        }
+    }
+    result
 }
 
 /// Directory holding one worker's OMP conversations, keyed by its tmux session
@@ -660,25 +816,49 @@ pub fn is_prime(harness: &str) -> bool {
 pub fn refresh_statuses(
     root: &Path,
     cfg: Option<&Config>,
-    tmux: &Tmux,
+    _tmux: &Tmux,
     workers: &mut [Worker],
 ) -> Option<String> {
     use std::collections::{HashMap, HashSet};
-    // One snapshot, indexed once: scanning both vectors for every worker was
-    // O(N^2) on each two-second tick.
-    let panes = tmux.panes();
-    let mut sessions: HashSet<String> = HashSet::new();
-    let mut dead: HashMap<String, bool> = HashMap::new();
-    for (session, pane) in panes {
-        sessions.insert(session.clone());
-        // A session is dead only when every pane is dead.
-        let entry = dead.entry(session).or_insert(true);
-        *entry = *entry && pane.dead;
+    // Query each recorded server once. A record with an empty socket is the
+    // pre-migration shared server, not whatever socket this process resolved.
+    let mut sockets: Vec<String> = workers.iter().map(|w| tmux_for(w).socket).collect();
+    sockets.sort();
+    sockets.dedup();
+    let mut panes_by_socket: HashMap<String, Vec<(String, crate::tmux::PaneInfo)>> =
+        HashMap::new();
+    let mut unavailable: HashSet<String> = HashSet::new();
+    let mut tmux_warning = None;
+    for socket in sockets {
+        match Tmux::new(&socket).panes_state() {
+            Ok(panes) => {
+                panes_by_socket.insert(socket, panes);
+            }
+            Err(e) => {
+                unavailable.insert(socket.clone());
+                if tmux_warning.is_none() {
+                    tmux_warning = Some(format!("tmux sessions on `{}` unavailable: {}", socket, e));
+                }
+            }
+        }
+    }
+    // (socket, session) -> present / live. A session is live when at least one
+    // pane is alive; remain-on-exit keeps the session after the harness exits.
+    let mut present: HashSet<(String, String)> = HashSet::new();
+    let mut live: HashSet<(String, String)> = HashSet::new();
+    for (socket, panes) in &panes_by_socket {
+        for (session, pane) in panes {
+            let key = (socket.clone(), session.clone());
+            present.insert(key.clone());
+            if !pane.dead {
+                live.insert(key);
+            }
+        }
     }
     // One snapshot per harness: an alias may point at a different daemon
     // than the built-in Prime one, so a single roster reads the wrong one.
     let mut prime_snapshots: HashMap<String, crate::prime::Snapshot> = HashMap::new();
-    let mut warning = None;
+    let mut warning = tmux_warning;
     if let Some(cfg) = cfg {
         let mut harnesses: Vec<String> = workers
             .iter()
@@ -699,11 +879,15 @@ pub fn refresh_statuses(
         adopt_prime_identities(root, cfg, workers, &prime_snapshots);
     }
     for worker in workers.iter_mut() {
-        let pane_live = sessions.contains(&worker.session)
-            && !dead.get(&worker.session).copied().unwrap_or(false);
-        if is_prime(&worker.harness)
-            && !matches!(worker.status.as_str(), "killed" | "done" | "error")
-        {
+        let socket = tmux_for(worker).socket;
+        if unavailable.contains(&socket) {
+            // An unreachable tmux server is unknown, not exited.
+            continue;
+        }
+        let key = (socket, worker.session.clone());
+        let pane_live = live.contains(&key);
+        let session_present = present.contains(&key);
+        if is_prime(&worker.harness) && !is_terminal_status(&worker.status) {
             if let Some(snapshot) = prime_snapshots
                 .get(&worker.harness)
                 .filter(|snapshot| snapshot.error.is_none())
@@ -716,20 +900,14 @@ pub fn refresh_statuses(
                 }
             }
         }
-        if !sessions.contains(&worker.session) {
-            if !matches!(
-                worker.status.as_str(),
-                "killed" | "done" | "error" | "paused"
-            ) {
+        if !session_present {
+            if !is_terminal_status(&worker.status) {
                 worker.status = "exited".to_string();
             }
             continue;
         }
-        if dead.get(&worker.session).copied().unwrap_or(false) {
-            if !matches!(
-                worker.status.as_str(),
-                "killed" | "done" | "error" | "paused"
-            ) {
+        if !pane_live {
+            if !is_terminal_status(&worker.status) {
                 worker.status = "exited".to_string();
             }
         } else if worker.status == "exited" {
@@ -765,10 +943,27 @@ fn respawn_record(
     old: &Worker,
     resume: bool,
     fresh: bool,
+    expected: Option<&Worker>,
 ) -> Result<Worker, String> {
-    // `remove` then `spawn` must not interleave with another registry writer;
-    // restart already holds this lock, so the acquisition is reentrant.
-    let _lock = crate::registry::lock(root)?;
+    // Hold the lock for the expected-record check and the removal. `spawn`
+    // re-checks duplicates itself, so the lock can be released before its
+    // Prime discovery rather than blocking every writer for up to ten seconds.
+    let lock = crate::registry::lock(root)?;
+    // Restore passes the snapshot it listed. If another process changed or
+    // forgot the record in the meantime, do not resurrect the stale copy.
+    // Compare the full record: `updated` has one-second granularity, so a
+    // concurrent forget+spawn in the same second could otherwise look equal.
+    if let Some(expected) = expected {
+        let unchanged = crate::registry::find(root, &old.name)?.is_some_and(|current| {
+            crate::registry::to_json(&current) == crate::registry::to_json(expected)
+        });
+        if !unchanged {
+            return Err(format!(
+                "worker `{}` changed while restoring; left it alone",
+                old.name
+            ));
+        }
+    }
     // Validate everything before removing the record. Failing afterwards would
     // leave the user with neither a process nor usable metadata.
     if !old.dir.is_dir() {
@@ -791,6 +986,7 @@ fn respawn_record(
             .is_some_and(|file| file.is_file());
     // spawn refuses duplicate records, so free the slot first.
     crate::registry::remove(root, &old.name)?;
+    drop(lock);
     let result = spawn(
         root,
         cfg,
@@ -825,25 +1021,41 @@ fn respawn_record(
             // `spec()` so an empty allowlist becomes `none` instead of the
             // empty string, which every consumer reads as unrestricted.
             sandbox: Some(old.sandbox.clone()),
-            mx_tools: old
-                .mx_tools
-                .as_ref()
-                .map(|names| crate::policy::ToolPolicy::from_names(names.iter().cloned()).spec()),
+            mx_tools: Some(match old.mx_tools.as_ref() {
+                Some(names) => crate::policy::ToolPolicy::from_names(names.iter().cloned()).spec(),
+                // `None` means unrestricted. Passing `None` here would mean
+                // "inherit from the parent" and silently narrow a worker.
+                None => "all".to_string(),
+            }),
         },
     );
     match result {
         Ok(mut spawned) => {
             // Resume deliberately sends no prompt, but the record must keep
             // the original task so the dashboard and `list --json` remain
-            // useful after the restart.
+            // useful after the restart. Re-read under the lock: a concurrent
+            // kill --forget must not be undone by this metadata fixup.
             if spawned.agent.task != old.task {
-                spawned.agent.task = old.task.clone();
-                crate::registry::save(root, &spawned.agent)?;
+                let _lock = crate::registry::lock(root)?;
+                if let Some(mut current) = crate::registry::find(root, &spawned.agent.name)? {
+                    if current.created == spawned.agent.created
+                        && current.session == spawned.agent.session
+                        && !is_terminal_status(&current.status)
+                    {
+                        current.task = old.task.clone();
+                        crate::registry::save(root, &current)?;
+                        spawned.agent.task = old.task.clone();
+                    }
+                }
             }
             Ok(spawned.agent)
         }
         Err(e) => {
-            let _ = crate::registry::save(root, old);
+            // Restore the old record only if the slot is still free. A
+            // concurrent spawn in the gap owns the name now.
+            if crate::registry::find(root, &old.name)?.is_none() {
+                let _ = crate::registry::save(root, old);
+            }
             Err(e)
         }
     }
@@ -856,21 +1068,58 @@ pub struct Restored {
 
 /// Recreate every worker whose tmux session vanished, parents first, so a
 /// reboot can be recovered from the state directory alone.
-pub fn restore(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<Vec<Restored>, String> {
-    let mut workers = crate::registry::list(root)?;
-    workers.sort_by_key(|w| w.depth);
+pub fn restore(root: &Path, cfg: &Config, _tmux: &Tmux) -> Result<Vec<Restored>, String> {
+    // `list` is already in tree order, so parents still come before children.
+    // Sorting by the stored depth broke that for legacy records (depth 0).
+    let workers = crate::registry::list(root)?;
     let mut out = Vec::new();
     for worker in workers {
-        if tmux.has_session(&worker.session) {
+        if matches!(worker.status.as_str(), "killed" | "done" | "paused") {
             continue;
         }
-        if matches!(worker.status.as_str(), "killed" | "done") {
+        let handle = tmux_for(&worker);
+        match handle.session_state(&worker.session) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                out.push(Restored {
+                    name: worker.name,
+                    result: Err(format!(
+                        "cannot check tmux session `{}`: {}",
+                        worker.session, e
+                    )),
+                });
+                continue;
+            }
+        }
+        // Re-read under the lock: a record that changed or was forgotten
+        // while this loop was running must not be respawned from a stale copy.
+        let current = {
+            let _lock = crate::registry::lock(root)?;
+            match crate::registry::find(root, &worker.name)? {
+                Some(current)
+                    if crate::registry::to_json(&current) == crate::registry::to_json(&worker) =>
+                {
+                    current
+                }
+                _ => continue,
+            }
+        };
+        if matches!(current.status.as_str(), "killed" | "done" | "paused") {
             continue;
         }
-        let result = respawn_record(root, cfg, tmux, &worker, true, false)
-            .map(|w| format!("{} ({})", w.name, w.session));
+        let result = respawn_record(
+            root,
+            cfg,
+            &handle,
+            &current,
+            true,
+            false,
+            Some(&current),
+        )
+        .map(|w| format!("{} ({})", w.name, w.session));
         out.push(Restored {
-            name: worker.name,
+            name: current.name,
             result,
         });
     }
@@ -886,6 +1135,14 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
         // A corrupt state file makes the worker invisible. `--forget` must
         // still be able to clean it up by its derived filename.
         None if forget => {
+            // A crash can leave a tmux session without a record. Close the
+            // session name spawn would have derived on this server.
+            if let Ok(cfg) = Config::load(root) {
+                let session = session_name(&cfg, &session_slug(name.trim(), 36));
+                if let Ok(true) = tmux.session_state(&session) {
+                    let _ = tmux.kill_session(&session);
+                }
+            }
             crate::registry::remove(root, name)?;
             // Also clean the cursor: the record this worker owned is gone.
             crate::inbox::remove_cursor(root, name)?;
@@ -898,7 +1155,6 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
     // reporting to a worker that no longer exists.
     let mut subtree = descendants(root, name)?;
     subtree.push(target);
-    subtree.sort_by_key(|w| std::cmp::Reverse(w.depth));
     // Resolve the Prime roster once for the whole subtree. A shared daemon is
     // queried freshly: kill must not act on an active id cached two seconds
     // ago, especially after a resume changed that id.
@@ -956,14 +1212,28 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
                 })?;
             }
         }
-        if tmux.has_session(&worker.session) {
-            tmux.kill_session(&worker.session)?;
+        let handle = tmux_for(&worker);
+        match handle.session_state(&worker.session) {
+            Ok(true) => handle.kill_session(&worker.session)?,
+            Ok(false) => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot check tmux session `{}`: {}",
+                    worker.session, e
+                ))
+            }
         }
         if forget {
             crate::registry::remove(root, &worker.name)?;
             // The record is gone, so its inbox cursor would be an orphan:
             // a later worker reusing the name must start from a clean slate.
             crate::inbox::remove_cursor(root, &worker.name)?;
+            if is_omp(&worker.harness) {
+                // Keep the transcript on plain kill so restart can resume it,
+                // but a forgotten worker must not leak a conversation into a
+                // future worker that reuses the session name.
+                let _ = std::fs::remove_dir_all(omp_session_dir(root, &worker.session));
+            }
         } else {
             let mut worker = worker;
             worker.status = "killed".to_string();
@@ -976,23 +1246,26 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
 
 /// All workers below `name`, deepest first, based on the `parent` links.
 pub fn descendants(root: &Path, name: &str) -> Result<Vec<Worker>, String> {
-    let all = crate::registry::list(root)?;
-    let mut found: Vec<Worker> = Vec::new();
-    let mut frontier = vec![name.to_string()];
-    let mut guard = 0;
-    while let Some(parent) = frontier.pop() {
-        guard += 1;
-        if guard > 1000 {
-            break;
-        }
-        for worker in &all {
-            if worker.parent == parent && !found.iter().any(|w| w.name == worker.name) {
-                frontier.push(worker.name.clone());
-                found.push(worker.clone());
+    fn walk(
+        all: &[Worker],
+        parent: &str,
+        seen: &mut std::collections::HashSet<String>,
+        out: &mut Vec<Worker>,
+    ) {
+        for worker in all.iter().filter(|w| w.parent == parent) {
+            if !seen.insert(worker.name.clone()) {
+                continue;
             }
+            walk(all, &worker.name, seen, out);
+            out.push(worker.clone());
         }
     }
-    found.sort_by_key(|w| std::cmp::Reverse(w.depth));
+    let all = crate::registry::list(root)?;
+    let mut seen = std::collections::HashSet::new();
+    // Seed the target so a hand-edited parent cycle cannot add it twice.
+    seen.insert(name.to_string());
+    let mut found = Vec::new();
+    walk(&all, name, &mut seen, &mut found);
     Ok(found)
 }
 
@@ -1003,12 +1276,14 @@ pub fn descendants(root: &Path, name: &str) -> Result<Vec<Worker>, String> {
 /// its own; stable terminal output is treated as finished after a short delay.
 pub fn wait(
     root: &Path,
-    tmux: &Tmux,
+    _tmux: &Tmux,
     names: Option<Vec<String>>,
     timeout_secs: u64,
 ) -> Result<String, String> {
     use std::collections::{HashMap, HashSet};
     let timeout = timeout_secs.clamp(1, 120);
+    // An empty list means "all workers", matching the CLI and the tool schema.
+    let names = names.filter(|n| !n.is_empty());
     let selected = |w: &Worker| names.as_ref().map(|n| n.contains(&w.name)).unwrap_or(true);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
@@ -1050,7 +1325,10 @@ pub fn wait(
     }
     let mut last_prime_state: HashMap<String, (String, std::time::Instant)> = HashMap::new();
     loop {
-        let workers = crate::registry::list(root)?;
+        let mut workers = crate::registry::list(root)?;
+        // Keep the final summary and the pending set on the same statuses the
+        // dashboard and `list` show; a dead pane must not read "running".
+        let _ = refresh_statuses(root, prime_cfg.as_ref(), _tmux, &mut workers);
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &w.name == name));
             if !unknown.is_empty()
@@ -1075,19 +1353,34 @@ pub fn wait(
                 }
             }
         }
-        let mut alive = HashSet::new();
-        for (session, pane) in tmux.panes() {
-            if !pane.dead {
-                alive.insert(session);
+        // One pane snapshot per recorded socket. A transport failure is an
+        // error, not an empty world that finishes every worker.
+        let mut handles: HashMap<String, Tmux> = HashMap::new();
+        for w in workers.iter().filter(|w| selected(w)) {
+            let socket = tmux_for(w).socket;
+            handles
+                .entry(socket.clone())
+                .or_insert_with(|| Tmux::new(&socket));
+        }
+        let mut alive: HashSet<(String, String)> = HashSet::new();
+        for (socket, handle) in &handles {
+            let panes = handle
+                .panes_state()
+                .map_err(|e| format!("cannot list tmux panes on socket `{}`: {}", socket, e))?;
+            for (session, pane) in panes {
+                if !pane.dead {
+                    alive.insert((socket.clone(), session));
+                }
             }
         }
         let pending: Vec<String> = workers
             .iter()
             .filter(|w| selected(w))
             .filter(|w| {
-                if matches!(w.status.as_str(), "done" | "killed" | "error") {
+                if is_finished_status(&w.status) {
                     return false;
                 }
+                let key = (tmux_for(w).socket, w.session.clone());
                 if is_prime(&w.harness) && crate::prime::has_identity(w) {
                     // A Prime session outlives its client pane. Follow the
                     // daemon row; a saved/archived session is not pending. If
@@ -1095,16 +1388,21 @@ pub fn wait(
                     // declaring the worker finished.
                     return match prime_snapshots.get(&w.harness).and_then(|s| s.as_ref()) {
                         Some(snapshot) if snapshot.error.is_none() => snapshot.row_for(w).is_some(),
-                        _ => alive.contains(&w.session),
+                        _ => alive.contains(&key),
                     };
                 }
-                alive.contains(&w.session)
+                alive.contains(&key)
             })
             .map(|w| w.name.clone())
             .collect();
         let mut settled = Vec::new();
         let now = std::time::Instant::now();
         for w in workers.iter().filter(|w| pending.contains(&w.name)) {
+            let key = (tmux_for(w).socket, w.session.clone());
+            let handle = handles
+                .get(&key.0)
+                .cloned()
+                .unwrap_or_else(|| tmux_for(w));
             if is_prime(&w.harness) && crate::prime::has_identity(w) {
                 let Some(row) = prime_snapshots
                     .get(&w.harness)
@@ -1118,7 +1416,7 @@ pub fn wait(
                     row.activity, row.is_streaming, row.attached_clients
                 );
                 let idle = matches!(
-                    crate::prime::status_for_row(row, alive.contains(&w.session)),
+                    crate::prime::status_for_row(row, alive.contains(&key)),
                     crate::prime::PrimeStatus::Waiting | crate::prime::PrimeStatus::Paused
                 );
                 match last_prime_state.get(&w.name) {
@@ -1133,10 +1431,14 @@ pub fn wait(
                 }
                 continue;
             }
-            let hash = tmux
+            // A failed capture is unknown output, not a stable empty pane.
+            let Some(hash) = handle
                 .capture(&w.session, 40)
+                .ok()
                 .map(|t| crate::util::fnv1a(&crate::util::sanitize_terminal_text(&t)))
-                .unwrap_or(0);
+            else {
+                continue;
+            };
             match last_hash.get(&w.name) {
                 Some((h, since)) if *h == hash => {
                     if now.duration_since(*since) >= std::time::Duration::from_secs(6) {
@@ -1161,6 +1463,12 @@ pub fn wait(
             if !unknown.is_empty() {
                 return Err(format!("unknown worker `{}`", unknown.join(", ")));
             }
+            let finished: Vec<String> = workers
+                .iter()
+                .filter(|w| selected(w))
+                .filter(|w| is_finished_status(&w.status) || settled.contains(&w.name))
+                .map(|w| w.name.clone())
+                .collect();
             let summary: Vec<String> = workers
                 .iter()
                 .filter(|w| selected(w))
@@ -1175,10 +1483,10 @@ pub fn wait(
                 .collect();
             return Ok(format!(
                 "finished: {}. pending: {}. statuses: {}",
-                if settled.is_empty() {
+                if finished.is_empty() {
                     "none".to_string()
                 } else {
-                    settled.join(", ")
+                    finished.join(", ")
                 },
                 if still_working.is_empty() {
                     "none".to_string()
@@ -1215,17 +1523,18 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
 /// Both the CLI `send` and the MCP `message_worker` tool call this: doing
 /// `find` + `send_text` + `save` by hand could resurrect a record that a
 /// concurrent kill removed in between.
-pub fn send(root: &Path, tmux: &Tmux, name: &str, text: &str) -> Result<Worker, String> {
+pub fn send(root: &Path, _tmux: &Tmux, name: &str, text: &str) -> Result<Worker, String> {
     if text.trim().is_empty() {
         return Err("message cannot be empty".to_string());
     }
     let _lock = crate::registry::lock(root)?;
     let mut agent = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", name))?;
-    if !tmux.session_live(&agent.session) {
+    let target = tmux_for(&agent);
+    if !target.session_live(&agent.session) {
         return Err(format!("worker `{}` is not running", agent.name));
     }
-    tmux.send_text(&agent.session, text)?;
+    target.send_text(&agent.session, text)?;
     agent.status = "running".to_string();
     agent.updated = crate::util::now_secs();
     crate::registry::save(root, &agent)?;

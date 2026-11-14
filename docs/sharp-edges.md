@@ -26,6 +26,9 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `session_live`.
 - `mx worker kill` closes the whole descendant subtree, deepest first; records stay as
   killed until `--forget`.
+- The tmux socket recorded on the worker is the lifecycle target, not the socket
+  the current command resolved. An empty recorded socket means the shared
+  `default` server, so pre-migration workers stay killable and restartable.
 - `spawn_worker` records the calling worker as the new record's parent; that link is
   what the dashboard tree, `depth` and `MX_PARENT` are drawn from.
 - `mx worker wait` treats six seconds of unchanged output as finished and clamps

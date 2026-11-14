@@ -298,8 +298,9 @@ impl Server {
                 );
                 // has_session is true for a dead pane too (remain-on-exit),
                 // and capturing that pane returns the harness final output.
-                let output = if self.tmux.has_session(&a.session) {
-                    crate::util::sanitize_terminal_text(&self.tmux.capture(&a.session, 80)?)
+                let target = crate::worker::tmux_for(&a);
+                let output = if target.has_session(&a.session) {
+                    crate::util::sanitize_terminal_text(&target.capture(&a.session, 80)?)
                 } else {
                     return Err(format!(
                         "worker `{}` has no session (status: {})",
@@ -326,7 +327,7 @@ impl Server {
                 let a = find(&self.root, &name)?;
                 // has_session stays true for a dead pane (remain-on-exit),
                 // which sent keys into a harness that was already gone.
-                if !self.tmux.session_live(&a.session) {
+                if !crate::worker::tmux_for(&a).session_live(&a.session) {
                     return Err(format!("agent `{}` is not running", name));
                 }
                 // Same locked send the CLI uses: send_text + status write
@@ -345,7 +346,7 @@ impl Server {
                 }
                 let parent = self.parent.clone();
                 let a = find(&self.root, &parent)?;
-                if !self.tmux.session_live(&a.session) {
+                if !crate::worker::tmux_for(&a).session_live(&a.session) {
                     return Err(format!("parent `{}` is not running", parent));
                 }
                 worker::send(&self.root, &self.tmux, &parent, &message)?;
@@ -370,7 +371,7 @@ impl Server {
                 let mut sent = Vec::new();
                 let mut failed = Vec::new();
                 for child in children {
-                    if !self.tmux.session_live(&child.session) {
+                    if !crate::worker::tmux_for(&child).session_live(&child.session) {
                         // A dead child is a delivery failure, not something to
                         // skip silently: a broadcast to nobody must not look
                         // like a success.

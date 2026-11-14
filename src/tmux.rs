@@ -24,6 +24,16 @@ impl Tmux {
         }
     }
 
+    /// The server a worker record refers to. An empty socket is the
+    /// pre-migration shared server, not the project's current server.
+    pub fn for_record(socket: &str) -> Self {
+        if socket.trim().is_empty() {
+            Tmux::new("default")
+        } else {
+            Tmux::new(socket)
+        }
+    }
+
     fn base(&self) -> Process {
         let mut cmd = Process::new("tmux");
         if !self.socket.is_empty() {
@@ -350,12 +360,22 @@ impl Tmux {
         sessions
     }
 
-    pub fn panes(&self) -> Vec<(String, PaneInfo)> {
+    /// Pane snapshot with transport failures preserved. Collapsing a missing
+    /// tmux binary or a broken socket into "no sessions" made callers mark
+    /// live workers as exited.
+    pub fn panes_state(&self) -> Result<Vec<(String, PaneInfo)>, String> {
         let format = "#{session_name}\t#{pane_dead}";
-        let out = match self.run(["list-panes", "-a", "-F", format]) {
-            Ok(o) if o.status.success() => o,
-            _ => return Vec::new(),
-        };
+        let out = self.run(["list-panes", "-a", "-F", format])?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let lower = err.to_lowercase();
+            // A server that is not running has no sessions; that is a real
+            // empty snapshot. Any other failure is an unknown state.
+            if lower.contains("no server running") || lower.contains("no sessions") {
+                return Ok(Vec::new());
+            }
+            return Err(err.trim().to_string());
+        }
         let mut panes = Vec::new();
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let mut parts = line.split('\t');
@@ -370,7 +390,7 @@ impl Tmux {
                 },
             ));
         }
-        panes
+        Ok(panes)
     }
 
     pub fn current_session(&self) -> Option<String> {

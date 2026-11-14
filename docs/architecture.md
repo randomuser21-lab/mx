@@ -32,11 +32,13 @@ argv
 ```
 
 A spawn flows through `worker::spawn`: wire MCP (`mcpconfig.rs`), build the
-harness command from `config.rs`, add the sandbox wrapper if requested, create
-the session through `tmux.rs` (plus the status hint and return-key binding),
-then persist the record through `registry.rs`. If the save fails, the new session
-is killed. A status change is computed only in `worker.rs`; the dashboard and
-MCP read the same records.
+harness command from `config.rs`, add the sandbox wrapper if requested, persist
+the record through `registry.rs`, then create the session through `tmux.rs`
+(plus the status hint and return-key binding). The record is written first, so
+a crash leaves a restorable record; if the session cannot be created the record
+is removed. A later Prime identity save is best-effort and reported as a
+warning. A status change is computed only in `worker.rs`; the dashboard and MCP
+read the same records.
 
 ## Module map
 
@@ -159,8 +161,11 @@ Workers live in the tmux server, not in the `mx` process:
 | reboot | gone | yes |
 
 `mx restore` recreates workers whose session vanished, parents first; it skips
-`done`/`killed` records and leaves live sessions alone. `general.restore_on_start`
-runs it with the dashboard.
+`done`/`killed`/`paused` records and leaves live sessions alone.
+`general.restore_on_start` runs it with the dashboard. Every lifecycle verb
+resolves the tmux socket recorded on the worker (`socket` empty means the
+pre-migration shared server), so older sessions stay killable and restartable
+after the move to per-project servers.
 
 Sandbox profiles (`[sandboxes.NAME]`, bubblewrap) and tool policies
 (`--mx-tools all|parent-only|none|LIST`) are documented by the CLI:

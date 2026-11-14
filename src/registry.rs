@@ -163,10 +163,12 @@ pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
     if legacy.exists() {
         dirs.push(legacy);
     }
-    // Deterministic precedence: the canonical file in workers/ wins, then the
-    // most recently updated copy. Without this, read_dir order could make a
-    // stale duplicate overwrite the good record on the next save.
-    let mut by_name: std::collections::HashMap<String, (u8, u64, Worker)> =
+    // Deterministic precedence: a record in workers/ wins over the legacy
+    // agents/ directory, then the canonical filename within that directory,
+    // then the most recently updated copy. The directory rank must be part of
+    // the key: `canonical` is relative to each directory, so a legacy record
+    // stored under its canonical name used to tie with the workers/ copy.
+    let mut by_name: std::collections::HashMap<String, (u8, u8, u64, Worker)> =
         std::collections::HashMap::new();
     for (index, dir) in dirs.iter().enumerate() {
         if !dir.exists() {
@@ -186,21 +188,22 @@ pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
             let Ok(worker) = read_worker(&path) else {
                 continue;
             };
+            let dir_rank = if index == 0 { 1u8 } else { 0u8 };
             let canonical = if path == dir.join(format!("{}.json", file_stem(&worker.name))) {
                 1u8
             } else {
                 0u8
             };
-            let rank = (canonical, worker.updated);
+            let rank = (dir_rank, canonical, worker.updated);
             match by_name.get(&worker.name) {
-                Some((c, u, _)) if (*c, *u) >= rank => {}
+                Some((d, c, u, _)) if (*d, *c, *u) >= rank => {}
                 _ => {
-                    by_name.insert(worker.name.clone(), (rank.0, rank.1, worker));
+                    by_name.insert(worker.name.clone(), (rank.0, rank.1, rank.2, worker));
                 }
             }
         }
     }
-    let mut workers: Vec<Worker> = by_name.into_values().map(|(_, _, w)| w).collect();
+    let mut workers: Vec<Worker> = by_name.into_values().map(|(_, _, _, w)| w).collect();
     workers.sort_by(|a, b| (a.created, &a.name).cmp(&(b.created, &b.name)));
     // `find` and `list` both consume this order; tree order keeps children
     // next to their parent in the dashboard.
@@ -1149,5 +1152,48 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["lead", "tests", "review", "other"]);
         assert_eq!(order[2].1, 2);
+    }
+
+    #[test]
+    fn workers_directory_wins_over_a_legacy_duplicate() {
+        let root = std::env::temp_dir().join(format!("mx-regprec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_state(&root).unwrap();
+        let worker = Worker {
+            name: "dup".into(),
+            harness: "claude".into(),
+            task: "x".into(),
+            dir: PathBuf::from("/tmp"),
+            session: "mx-dup".into(),
+            created: 1,
+            updated: 1,
+            status: "running".into(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
+        };
+        save(&root, &worker).unwrap();
+        // A legacy copy with the same canonical filename and a much newer
+        // timestamp must not shadow the workers/ record.
+        let legacy = legacy_agents_dir(&root);
+        std::fs::create_dir_all(&legacy).unwrap();
+        let mut stale = worker.clone();
+        stale.updated = worker.updated + 100;
+        std::fs::write(
+            legacy.join(format!("{}.json", file_stem(&worker.name))),
+            to_json(&stale),
+        )
+        .unwrap();
+        let listed = list(&root).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].updated, 1);
+        let found = find(&root, "dup").unwrap().unwrap();
+        assert_eq!(found.updated, 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

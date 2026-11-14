@@ -142,7 +142,7 @@ Usage:
 Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
-prime_session_file, prime_session_id, sandbox and mx_tools.
+prime_session_file, prime_session_id, sandbox, mx_tools and has_outbox.
 "#;
 
 const WORKER_CHILDREN_HELP: &str = r#"mx worker children — list this worker's direct children
@@ -230,8 +230,10 @@ Usage:
 Restarts the worker's harness in the same session. An OMP worker resumes its
 last conversation and a Prime worker resumes its session file; --fresh starts
 a new conversation instead. Omitted options keep the recorded sandbox and tool
-policy; `--sandbox none` and `--mx-tools all` lift them, while
-`--mx-tools none` gives the worker no mx tools at all.
+policy; `--sandbox none` lifts the sandbox and `--mx-tools all` restores an
+unrestricted policy where the parent allows it. A child can never widen its
+parent's policy, so a request that would do so fails before the worker is
+stopped. `--mx-tools none` gives the worker no mx tools at all.
 "#;
 
 const WORKER_KILL_HELP: &str = r#"mx worker kill NAME [--forget] — close a worker's session
@@ -1344,7 +1346,7 @@ fn cmd_send(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn cmd_capture(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let name = args.first().ok_or("mx capture needs an agent name")?;
     let mut lines = 80usize;
     let json = args.iter().any(|a| a == "--json");
@@ -1355,13 +1357,14 @@ fn cmd_capture(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String>
             .ok_or("--lines needs a number")?;
     }
     let agent = find_agent(root, name)?;
+    let target = worker::tmux_for(&agent);
     // remain-on-exit keeps the pane after the harness exits, and that final
     // output is exactly what an orchestrator wants to read. Refusing here
     // made the CLI disagree with the MCP `read_worker` tool.
-    if !tmux.has_session(&agent.session) {
+    if !target.has_session(&agent.session) {
         return Err(format!("worker `{}` has no session", agent.name));
     }
-    let raw = tmux.capture(&agent.session, lines)?;
+    let raw = target.capture(&agent.session, lines)?;
     let mut clean = sanitize_terminal_text(&raw);
     if !json {
         clean = trim_blank_edges(&clean);
@@ -1857,11 +1860,7 @@ fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {
 /// Use the socket the worker was created on. After the move to one server per
 /// project, older workers still live on the shared default server.
 fn worker_tmux(agent: &Worker, _current: &Tmux) -> Tmux {
-    if agent.socket.is_empty() {
-        Tmux::new("default")
-    } else {
-        Tmux::new(&agent.socket)
-    }
+    worker::tmux_for(agent)
 }
 
 fn enter_agent(agent: &Worker, _cfg: &Config, tmux: &Tmux) -> Result<i32, String> {
@@ -1994,13 +1993,15 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 if app.selected >= app.workers.len() && !app.workers.is_empty() {
                     app.selected = app.workers.len() - 1;
                 }
-                let target = app.workers.get(app.selected).map(|a| a.session.clone());
-                if let Some(session) = target {
+                let target = app.workers.get(app.selected).cloned();
+                if let Some(selected_worker) = target {
+                    let session = selected_worker.session.clone();
+                    let preview_tmux = worker::tmux_for(&selected_worker);
                     if last_preview.elapsed() >= Duration::from_millis(1500)
                         || app.preview_for != session
                     {
-                        if tmux.has_session(&session) {
-                            match tmux.capture(&session, 60) {
+                        if preview_tmux.has_session(&session) {
+                            match preview_tmux.capture(&session, 60) {
                                 Ok(raw) => {
                                     app.preview = sanitize_terminal_text(&raw)
                                         .lines()

@@ -52,12 +52,12 @@ impl Project {
         let fake = dir.join("tmux");
         let script = format!(
             r#"#!/bin/sh
-if [ "$1" = "-L" ]; then shift 2; fi
+if [ "$1" = "-L" ]; then echo "$2" >> {sockets}; shift 2; fi
 echo "$@" >> {log}
 echo "tmux $*" >> {timeline}
 case "$1" in
   -V) echo "tmux 3.8"; exit 0 ;;
-  has-session) target="${{3#=}}"; grep -qx "$target" {state}; exit $? ;;
+  has-session) if [ -n "$MX_FAKE_TMUX_FAIL" ]; then echo "error connecting to server" >&2; exit 1; fi; target="${{3#=}}"; if grep -qx "$target" {state}; then exit 0; else echo "can't find session: $target" >&2; exit 1; fi ;;
   new-session) name=""; prev=""; for a in "$@"; do if [ "$prev" = "-s" ]; then name="$a"; fi; prev="$a"; done; echo "$name" >> {state}; exit 0 ;;
   list-sessions) cat {state} 2>/dev/null; exit 0 ;;
   list-panes) case "$*" in *#{{pane_dead}}*) sed 's/$/	0/' {state} ;; *) exit 0 ;; esac ;;
@@ -72,6 +72,7 @@ esac
 "#,
             log = shell_quote(&logs.display().to_string()),
             timeline = shell_quote(&timeline.display().to_string()),
+            sockets = shell_quote(&dir.join("sockets").display().to_string()),
             state = shell_quote(&dir.join("sessions").display().to_string()),
             stamps = shell_quote(&dir.join("stamps.log").display().to_string()),
         );
@@ -116,6 +117,12 @@ esac
 
     fn logged(&self) -> String {
         fs::read_to_string(&self.logs).unwrap_or_default()
+    }
+
+    /// Socket names passed through `tmux -L`; empty entries mean the default
+    /// server. Lets tests prove which server a lifecycle command targeted.
+    fn socket_log(&self) -> String {
+        fs::read_to_string(self.dir.join("sockets")).unwrap_or_default()
     }
 
     /// Like `run_env`, for the tests that need a custom environment
@@ -2216,4 +2223,144 @@ fn mcp_wiring_pins_the_worker_tmux_socket() {
     assert!(ok, "{err}");
     let log = p.logged();
     assert!(log.contains("--socket"), "codex wiring lacks the socket:\n{log}");
+}
+
+/// Lifecycle verbs must follow the socket stored on the worker, not the socket
+/// the current command resolved. A pre-migration record has an empty socket
+/// (the shared default server); a test record uses `legacy`.
+#[test]
+fn lifecycle_commands_target_the_recorded_socket() {
+    let p = Project::new("record-socket");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "old", "--task", "x"],
+        &[("MX_TMUX_SOCKET", "legacy")],
+    );
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"socket\":\"legacy\""), "{json}");
+
+    fs::write(p.dir.join("sockets"), "").unwrap();
+    let (ok, _, err) = p.run(&["worker", "restart", "old"]);
+    assert!(ok, "{err}");
+    let sockets = p.socket_log();
+    assert!(!sockets.trim().is_empty(), "restart never called tmux");
+    assert!(
+        sockets.lines().all(|s| s == "legacy"),
+        "restart used the wrong socket: {sockets}"
+    );
+
+    fs::write(p.dir.join("sockets"), "").unwrap();
+    let (ok, _, err) = p.run(&["worker", "kill", "old"]);
+    assert!(ok, "{err}");
+    let sockets = p.socket_log();
+    assert!(!sockets.trim().is_empty(), "kill never called tmux");
+    assert!(
+        sockets.lines().all(|s| s == "legacy"),
+        "kill used the wrong socket: {sockets}"
+    );
+}
+
+/// A tmux transport failure is not proof that the session is gone. Marking the
+/// record killed made the lie permanent because refresh preserves `killed`.
+#[test]
+fn kill_reports_a_tmux_failure_instead_of_marking_the_worker_killed() {
+    let p = Project::new("kill-tmux-fail");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alive", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "kill", "alive"],
+        &[("MX_FAKE_TMUX_FAIL", "1")],
+    );
+    assert!(!ok, "kill hid the tmux failure");
+    assert!(err.contains("cannot check tmux session"), "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"running\""), "{json}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(sessions.contains("mx-alive"), "{sessions}");
+}
+
+/// A restart whose new sandbox does not exist must fail before stopping the
+/// running harness, and it must not write the bad profile into the record.
+#[test]
+fn failed_restart_validates_before_stopping_and_keeps_the_record() {
+    let p = Project::new("restart-validate");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "keep", "--task", "x"]);
+    assert!(ok, "{err}");
+    let before = p.logged();
+    let (ok, _, err) = p.run(&["worker", "restart", "keep", "--sandbox", "typo"]);
+    assert!(!ok);
+    assert!(err.contains("unknown sandbox"), "{err}");
+    assert_eq!(before, p.logged(), "a failed restart touched tmux");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"name\":\"keep\""), "{json}");
+    assert!(!json.contains("typo"), "{json}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(sessions.contains("mx-keep"), "{sessions}");
+}
+
+#[test]
+fn restore_skips_a_paused_worker() {
+    let p = Project::new("restore-paused");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "pausedw", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "status", "pausedw", "paused"]);
+    assert!(ok, "{err}");
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let (ok, out, err) = p.run(&["restore"]);
+    assert!(ok, "{err}\n{out}");
+    assert!(!out.contains("pausedw"), "{out}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(!sessions.contains("mx-pausedw"), "{sessions}");
+}
+
+/// A vanished session is finished, not a quiet success with a `running` label.
+#[test]
+fn wait_reports_an_exited_worker_as_finished() {
+    let p = Project::new("wait-exited");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "gone", "--task", "x"]);
+    assert!(ok, "{err}");
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let (ok, out, err) = p.run(&["worker", "wait", "gone", "--timeout", "2"]);
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("gone=exited"), "{out}");
+    assert!(out.contains("finished: gone"), "{out}");
+    assert!(!out.contains("gone=running"), "{out}");
+}
+
+#[test]
+fn forget_removes_the_omp_session_directory() {
+    let p = Project::new("omp-forget");
+    write_omp_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alpha", "--task", "x"]);
+    assert!(ok, "{err}");
+    let dir = p.dir.join(".multiplexeur/omp/sessions/mx-alpha");
+    assert!(dir.is_dir(), "OMP session directory was not created");
+    let (ok, _, err) = p.run(&["worker", "kill", "alpha", "--forget"]);
+    assert!(ok, "{err}");
+    assert!(!dir.exists(), "OMP session directory survived --forget");
+}
+
+/// A crash between session creation and the record write leaves an untracked
+/// session. `kill --forget NAME` should still close the derived session.
+#[test]
+fn forget_closes_an_untracked_session_with_no_record() {
+    let p = Project::new("forget-untracked");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "orphan", "--task", "x"]);
+    assert!(ok, "{err}");
+    let workers = p.dir.join(".multiplexeur/workers");
+    for entry in fs::read_dir(&workers).unwrap().flatten() {
+        if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let (ok, _, err) = p.run(&["worker", "kill", "orphan", "--forget"]);
+    assert!(ok, "{err}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(!sessions.contains("mx-orphan"), "{sessions}");
 }
