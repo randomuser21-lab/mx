@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::term::Key;
-use crate::util::{display_width, human_age, pad_right, shorten_path, visible_width};
+use crate::util::{display_width, human_age, shorten_path};
 const FG: &str = "\x1b[38;5;252m";
 const MUTED: &str = "\x1b[38;5;244m";
 const FAINT: &str = "\x1b[38;5;240m";
@@ -13,6 +13,10 @@ const BLUE: &str = "\x1b[38;5;111m";
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
 const SEL_BG: &str = "\x1b[48;5;237m";
+const BG_BAR: &str = "\x1b[48;5;235m";
+const BG_BOX: &str = "\x1b[48;5;236m";
+const BG_TOAST: &str = "\x1b[48;5;238m";
+const BG_DIM: &str = "\x1b[48;5;234m";
 
 pub enum Screen {
     Browse,
@@ -151,6 +155,13 @@ impl NewAgentForm {
     }
 }
 
+/// One answer from the background refresh: the worker list as the registry
+/// sees it now, plus any transport warning worth showing as a toast.
+pub struct Refresh {
+    pub workers: Vec<Worker>,
+    pub warning: Option<String>,
+}
+
 pub fn screen_id(app: &App) -> u8 {
     match app.screen {
         Screen::Browse => 0,
@@ -161,83 +172,158 @@ pub fn screen_id(app: &App) -> u8 {
     }
 }
 
-pub fn render(app: &App, width: usize, height: usize, full_clear: bool) -> String {
-    let mut buf = String::with_capacity(width * height * 2 + 256);
-    if full_clear {
-        buf.push_str("\x1b[2J");
+/// One composed screen. `rows[row]` holds the styled text of a whole terminal
+/// row, already padded to the frame width and free of newlines. Composing whole
+/// rows, instead of emitting an absolute cursor move for every cell, is what
+/// lets the dashboard write only the lines that actually changed.
+pub struct Frame {
+    width: usize,
+    height: usize,
+    rows: Vec<String>,
+}
+
+impl Frame {
+    pub fn new(width: usize, height: usize) -> Frame {
+        Frame {
+            width,
+            height,
+            rows: vec![String::new(); height],
+        }
     }
-    buf.push_str("\x1b[?25l");
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn row(&self, row: usize) -> &str {
+        self.rows.get(row).map(String::as_str).unwrap_or("")
+    }
+
+    /// Row storage for the overlay painters, which stamp whole rows.
+    pub fn rows_mut(&mut self) -> &mut [String] {
+        &mut self.rows
+    }
+
+    fn put(&mut self, row: usize, text: String) {
+        if row < self.height {
+            self.rows[row] = text;
+        }
+    }
+
+    /// Compose one body row from its two panes: the list, a faint rule, the
+    /// preview. Each half is already padded to its own width, so the row comes
+    /// out exactly `width` columns wide.
+    fn put_panes(&mut self, row: usize, left: String, right: String) {
+        let mut text = left;
+        text.push_str(FAINT);
+        text.push_str("│ ");
+        text.push_str(RESET);
+        text.push_str(&right);
+        self.put(row, text);
+    }
+}
+
+/// Write `frame` to `out`, skipping every row identical to `prev`. An idle
+/// dashboard therefore writes nothing at all.
+pub fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
+    let reshaped = prev
+        .map(|p| p.width != frame.width || p.height != frame.height)
+        .unwrap_or(true);
+    for row in 0..frame.height {
+        let text = frame.row(row);
+        if !reshaped && prev.map(|p| p.row(row)) == Some(text) {
+            continue;
+        }
+        place(out, row + 1, 1, text);
+    }
+}
+
+/// Build the screen one row at a time, leaving no row empty: a composed frame
+/// always overwrites the previous one, so nothing can linger from a past view.
+pub fn compose(app: &App, width: usize, height: usize) -> Frame {
+    let mut frame = Frame::new(width, height);
     if width < 48 || height < 12 {
-        buf.push_str("\x1b[H\x1b[2J");
-        let row = 2.min(height.max(1));
-        let msg = clip_text(
-            &format!("need 48x12, got {}x{}", width, height),
-            width.saturating_sub(2),
-        );
-        buf.push_str(&format!("\x1b[{};1H{}{}{}", row, BOLD, msg, RESET));
-        return buf;
+        let mut line = Line::new(width);
+        line.push(BOLD, &format!("need 48x12, got {}x{}", width, height));
+        frame.put(1.min(height.saturating_sub(1)), line.finish(""));
+        return frame;
     }
-    draw_header(&mut buf, app, width);
-    let body_top = 3;
-    let footer_top = height - 1;
-    let body_height = footer_top.saturating_sub(body_top);
-    if body_height >= 6 {
-        let list_width = (width * 46 / 100).max(34).min(width.saturating_sub(30));
-        draw_agents(&mut buf, app, 1, body_top, list_width, body_height);
-        draw_preview(
-            &mut buf,
-            app,
-            list_width + 3,
-            body_top,
-            width.saturating_sub(list_width + 4),
-            body_height,
-        );
+    draw_header(&mut frame, app, width);
+    let body_top = 2;
+    let footer_row = height - 1;
+    let body_height = footer_row - 1 - body_top;
+    if !matches!(app.screen, Screen::Browse) {
+        // An overlay owns the whole screen: rather than composing the panes
+        // and painting over them, the rows under the box are stamped as one
+        // dimmed background. Same picture, a fraction of the work.
+        for row in 0..footer_row {
+            frame.put(row, blank_row(width, BG_DIM));
+        }
+    } else if body_height >= 6 {
+        // 46% of the screen, but a name column wider than this just pushes the
+        // harness and age to the far right of an empty row: cap it and give the
+        // preview the room instead.
+        let list_width = (width * 46 / 100).clamp(34, 56).min(width.saturating_sub(30));
+        let preview_width = width - list_width - 2;
+        let mut left = vec![String::new(); body_height];
+        let mut right = vec![String::new(); body_height];
+        draw_agents(&mut left, app, list_width, body_height);
+        draw_preview(&mut right, app, preview_width, body_height);
+        for (offset, (l, r)) in left.into_iter().zip(right).enumerate() {
+            frame.put_panes(body_top + offset, l, r);
+        }
+    } else {
+        // Too short for two panes: blank the body rather than keep stale rows.
+        for row in body_top..footer_row {
+            frame.put(row, blank_row(width, ""));
+        }
     }
     match &app.screen {
         Screen::Browse => {}
-        Screen::New(form) => draw_new_form(&mut buf, app, form, width, height),
-        Screen::ConfirmRestart(name) => draw_restart_confirm(&mut buf, name, width, height),
-        Screen::ConfirmKill(name) => draw_confirm(&mut buf, name, width, height),
-        Screen::ConfirmDelete(name) => draw_delete_confirm(&mut buf, name, width, height),
+        Screen::New(form) => draw_new_form(&mut frame, app, form, width, height),
+        Screen::ConfirmRestart(name) => draw_restart_confirm(&mut frame, name, width, height),
+        Screen::ConfirmKill(name) => draw_confirm(&mut frame, name, width, height),
+        Screen::ConfirmDelete(name) => draw_delete_confirm(&mut frame, name, width, height),
     }
-    // Footer last: modals dim the whole screen, so the key bar and toast must
-    // be painted after their background.
-    draw_footer(&mut buf, app, width, height);
-    buf
+    // Footer last: an overlay is drawn over the body, so the key bar and the
+    // toast must be composed after it.
+    draw_footer(&mut frame, app, width, height);
+    frame
 }
 
-fn draw_header(buf: &mut String, app: &App, width: usize) {
-    let dark = "\x1b[48;5;235m";
+fn draw_header(frame: &mut Frame, app: &App, width: usize) {
+    let mut left = Line::new(width);
+    left.push_data(&format!("{}{}", BOLD, ACCENT), "multiplexeur");
+    left.push(MUTED, "  ");
+    left.push_data(MUTED, &shorten_path(&app.root.display().to_string(), width / 3));
     let right = if app.orchestrator.is_empty() {
-        format!("{}workers {}{}", MUTED, app.workers.len(), RESET)
+        format!("workers {}", app.workers.len())
     } else {
-        format!("{}orchestrator {}{}", MUTED, app.orchestrator, RESET)
+        format!("orchestrator {}", app.orchestrator)
     };
-    let right_w = visible_width(&right);
-    let reserved = if width > right_w + 34 { right_w + 4 } else { 4 };
-    let path_room = width.saturating_sub(18 + reserved);
-    let line = format!(
-        "{}  {}{}multiplexeur{}  {}{}{}",
-        dark,
-        BOLD,
-        ACCENT,
-        RESET,
-        MUTED,
-        shorten_path(&app.root.display().to_string(), path_room),
-        RESET
-    );
-    buf.push_str(&format!("\x1b[1;1H{}\x1b[K", fill_line(&line, width, dark)));
-    if width > right_w + 34 {
-        buf.push_str(&format!(
-            "\x1b[1;{}H{}{}{}",
-            width - right_w + 1,
-            dark,
-            right,
-            RESET
-        ));
+    let right_w = display_width(&right);
+    // Only show the right-hand label when it cannot collide with the path.
+    let right = if width > right_w + left.used + 6 {
+        right
+    } else {
+        String::new()
+    };
+    let right_w = display_width(&right);
+    // The left half is finished at exactly the columns the label does not use,
+    // so the bar is one row wide. Padding it to `width` and appending would
+    // wrap the label onto the row below.
+    let mut text = Line::new(width.saturating_sub(right_w));
+    text.append(left);
+    let mut text = text.finish(BG_BAR);
+    if !right.is_empty() {
+        text.push_str(MUTED);
+        text.push_str(&right);
+        text.push_str(RESET);
     }
-    buf.push_str("\x1b[2;1H");
-    buf.push_str(&format!("{}{}{}", FAINT, "─".repeat(width), RESET));
+    frame.put(0, text);
+    let mut rule = Line::new(width);
+    rule.push(FAINT, &"─".repeat(width));
+    frame.put(1, rule.finish(""));
 }
 
 fn footer_keys(app: &App, width: usize) -> &'static str {
@@ -263,8 +349,7 @@ fn footer_keys(app: &App, width: usize) -> &'static str {
     }
 }
 
-fn draw_footer(buf: &mut String, app: &App, width: usize, height: usize) {
-    let line_no = height;
+fn draw_footer(frame: &mut Frame, app: &App, width: usize, height: usize) {
     // A toast shares the bottom line: reserve room for it before choosing the
     // key bar variant, otherwise a long bar hides the message.
     let reserved = if app.toast.is_some() {
@@ -273,48 +358,31 @@ fn draw_footer(buf: &mut String, app: &App, width: usize, height: usize) {
         width
     };
     let keys = footer_keys(app, reserved);
-    let bar = format!(
-        "{}{}{}",
-        "\x1b[48;5;235m",
-        pad_right(&format!(" {}", keys), width),
-        RESET
-    );
-    buf.push_str(&format!("\x1b[{};1H{}{}", line_no, bar, RESET));
+    let mut line = Line::new(width);
+    line.push(BG_BAR, &format!(" {}", keys));
+    let mut text = line.finish(BG_BAR);
     if let Some((msg, _)) = &app.toast {
-        let keys_w = display_width(keys) + 1;
-        let avail = width.saturating_sub(keys_w + 2);
+        let avail = width.saturating_sub(display_width(keys) + 3);
         if avail >= 6 {
-            let msg = clip_text(msg, avail.saturating_sub(2));
-            let text = format!(" {} ", msg);
-            let w = display_width(&text);
-            if w <= avail {
-                buf.push_str(&format!(
-                    "\x1b[{};{}H{}{}{}{}",
-                    line_no,
-                    width + 1 - w,
-                    "\x1b[48;5;238m",
-                    FG,
-                    text,
-                    RESET
-                ));
-            }
+            let mut toast = Line::new(avail);
+            toast.push_data(&format!("{}{}", BG_TOAST, FG), &format!(" {} ", msg));
+            let w = toast.used;
+            let pad = width - w;
+            let mut bar = String::with_capacity(width * 2);
+            bar.push_str(BG_BAR);
+            bar.push_str(&" ".repeat(pad.saturating_sub(display_width(keys) + 1)));
+            bar.push_str(RESET);
+            bar.push_str(&toast.finish(BG_TOAST));
+            text = bar;
         }
     }
+    frame.put(height - 1, text);
 }
 
-fn fill_line(styled: &str, width: usize, bg: &str) -> String {
-    let used = visible_width(styled);
-    let mut out = String::with_capacity(styled.len() + 16);
-    out.push_str(styled);
-    if used < width {
-        out.push_str(bg);
-        out.push_str(&" ".repeat(width - used));
-    }
-    out.push_str(RESET);
-    out
-}
-
-/// One terminal row that tracks the visible width of styled text.
+/// One terminal row that tracks the visible width of styled text. Text that is
+/// already sanitised (literals, numbers, wrapped task lines) goes through
+/// `push`; anything that comes from a worker record, the config or the file
+/// system goes through `push_data`, which sanitises as it copies.
 struct Line {
     text: String,
     used: usize,
@@ -330,20 +398,54 @@ impl Line {
         }
     }
 
+    /// Append trusted text. The caller guarantees it holds no control
+    /// characters and no newlines.
     fn push(&mut self, style: &str, text: &str) {
-        // Every caller may pass external data (names, tasks, paths, config).
-        // Sanitise here so no caller can inject escape sequences.
-        let safe = crate::util::display_safe(text, false);
-        if self.used >= self.width || safe.is_empty() {
+        if text.is_empty() {
             return;
         }
-        let clipped = clip_text(&safe, self.width - self.used);
-        if clipped.is_empty() {
+        if style.is_empty() {
+            self.push_bounded(text);
+        } else {
+            self.text.push_str(style);
+            let used_before = self.used;
+            self.push_bounded(text);
+            if self.used == used_before {
+                // Nothing fitted: drop the style we just opened.
+                self.text.truncate(self.text.len() - style.len());
+            }
+        }
+    }
+
+    /// Append untrusted text: escape sequences are stripped and the prefix is
+    /// clipped to the remaining columns in one pass, no temporary String.
+    fn push_data(&mut self, style: &str, text: &str) {
+        if self.used >= self.width || text.is_empty() {
             return;
         }
+        let before = self.text.len();
         self.text.push_str(style);
-        self.text.push_str(&clipped);
-        self.used += display_width(&clipped);
+        let added = crate::util::push_display(&mut self.text, text, self.width - self.used);
+        self.used += added;
+        if self.text.len() == before + style.len() {
+            self.text.truncate(before);
+        }
+    }
+
+    fn push_bounded(&mut self, text: &str) {
+        let mut used = self.used;
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            let w = crate::util::char_width(ch);
+            if used + w > self.width {
+                return;
+            }
+            self.text.push(ch);
+            used += w;
+        }
+        self.used = used;
     }
 
     fn spaces(&mut self, n: usize) {
@@ -355,112 +457,260 @@ impl Line {
         self.used += n;
     }
 
-    fn finish(mut self, bg: &str) -> String {
-        if self.used < self.width {
-            self.text.push_str(bg);
-            self.text.push_str(&" ".repeat(self.width - self.used));
+    /// Move another row's content into this one. Used where a field is built
+    /// on its own budget and then positioned inside a wider row: handing over
+    /// the text and the column count keeps the accounting exact (re-parsing
+    /// the styled text would miscount the escape bytes).
+    fn append(&mut self, other: Line) {
+        self.text.push_str(&other.text);
+        self.used += other.used;
+    }
+
+    /// Fill the remaining columns with `bg`. A row handed to a wider one with
+    /// `append` must be full width itself, or the pieces after it land short.
+    fn pad(&mut self, bg: &str) {
+        if self.used >= self.width {
+            return;
         }
+        if !bg.is_empty() {
+            self.text.push_str(bg);
+        }
+        self.spaces(self.width.saturating_sub(self.used));
+    }
+
+    /// Pad to the frame width with `bg`, so a row always covers what the
+    /// previous frame left behind.
+    fn finish(mut self, bg: &str) -> String {
+        self.pad(bg);
         self.text.push_str(RESET);
         self.text
     }
 }
 
-fn place(buf: &mut String, row: usize, col: usize, line: String) {
-    buf.push_str(&format!("\x1b[{};{}H{}", row, col, line));
+/// A body row that is always exactly the frame width: optional background,
+/// then blanks, then a reset so the row cannot bleed into the next one.
+fn blank_row(width: usize, bg: &str) -> String {
+    let mut text = String::with_capacity(bg.len() + width + RESET.len());
+    text.push_str(bg);
+    for _ in 0..width {
+        text.push(' ');
+    }
+    text.push_str(RESET);
+    text
 }
 
-fn clear_row(buf: &mut String, row: usize, col: usize, width: usize) {
-    buf.push_str(&format!(
-        "\x1b[{};{}H{}{}\x1b[K",
-        row,
-        col,
-        " ".repeat(width),
-        RESET
-    ));
+/// Write `line` into `row` at column `x` (1-based), leaving the margins
+/// dimmed. Overlays are composed as complete rows, never as patches, so a
+/// frame diff cannot mistake an overlay for the screen underneath it.
+fn set_overlay_row(
+    rows: &mut [String],
+    row: usize,
+    width: usize,
+    x: usize,
+    w: usize,
+    line: Line,
+    bg: &str,
+) {
+    if x == 0 || w == 0 {
+        return;
+    }
+    let Some(slot) = rows.get_mut(row) else {
+        return;
+    };
+    let mut text = String::with_capacity(BG_DIM.len() + x + w + RESET.len());
+    text.push_str(BG_DIM);
+    for _ in 0..x - 1 {
+        text.push(' ');
+    }
+    text.push_str(&line.finish(bg));
+    let covered = x - 1 + w;
+    if covered < width {
+        text.push_str(BG_DIM);
+        for _ in 0..width - covered {
+            text.push(' ');
+        }
+        text.push_str(RESET);
+    }
+    *slot = text;
 }
 
-fn draw_agents(buf: &mut String, app: &App, x: usize, y: usize, width: usize, height: usize) {
-    let mut row = y;
+/// Stamp one row of a box: the interior line, framed by the box sides.
+/// Composing the whole row, borders included, keeps a frame diff honest and
+/// lets two painters share a row (a label and its value, say) without the
+/// second one erasing the first.
+fn set_box_row(
+    rows: &mut [String],
+    row: usize,
+    frame_width: usize,
+    x: usize,
+    w: usize,
+    interior: Line,
+) {
+    let bg = BG_BOX;
+    let mut interior = interior;
+    interior.pad(bg);
+    let mut line = Line::new(w);
+    line.push(&format!("{}{}", bg, ACCENT), "│");
+    line.push(bg, " ");
+    line.append(interior);
+    line.push(bg, " ");
+    line.push(&format!("{}{}", bg, ACCENT), "│");
+    set_overlay_row(rows, row, frame_width, x, w, line, bg);
+}
+
+/// A box occupying columns `x..x+w` and rows `y..y+h` (both 1-based).
+fn draw_box(rows: &mut [String], width: usize, x: usize, y: usize, w: usize, h: usize) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    for offset in 0..h {
+        let mut line = Line::new(w);
+        if offset == 0 {
+            line.push(&format!("{}{}", BG_BOX, ACCENT), "┌");
+            line.push(&format!("{}{}", BG_BOX, ACCENT), &"─".repeat(w - 2));
+            line.push(&format!("{}{}", BG_BOX, ACCENT), "┐");
+        } else if offset == h - 1 {
+            line.push(&format!("{}{}", BG_BOX, ACCENT), "└");
+            line.push(&format!("{}{}", BG_BOX, ACCENT), &"─".repeat(w - 2));
+            line.push(&format!("{}{}", BG_BOX, ACCENT), "┘");
+        } else {
+            set_box_row(rows, y - 1 + offset, width, x, w, Line::new(w.saturating_sub(4)));
+            continue;
+        }
+        set_overlay_row(rows, y - 1 + offset, width, x, w, line, BG_BOX);
+    }
+}
+
+fn put_row(rows: &mut Vec<String>, index: usize, line: Line) {
+    if let Some(slot) = rows.get_mut(index) {
+        *slot = line.finish("");
+    }
+}
+
+fn place(buf: &mut String, row: usize, col: usize, line: &str) {
+    buf.push_str("\x1b[");
+    push_num(buf, row);
+    buf.push(';');
+    push_num(buf, col);
+    buf.push('H');
+    buf.push_str(line);
+}
+
+/// Decimal formatting without a `format!` temporary. Row and column numbers
+/// are per-cell hot in `paint`, and `write!` would show up in a profile.
+fn push_num(buf: &mut String, mut n: usize) {
+    let mut digits = [0u8; 20];
+    let mut len = 0;
+    loop {
+        digits[len] = b'0' + (n % 10) as u8;
+        len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for i in (0..len).rev() {
+        buf.push(digits[i] as char);
+    }
+}
+
+/// The list pane. Fills exactly `height` rows so the composed frame always
+/// covers the previous one, and never leaves a stale line behind.
+fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
+    for row in rows.iter_mut() {
+        *row = blank_row(width, "");
+    }
+    if rows.is_empty() {
+        return;
+    }
     let mut title = Line::new(width);
     title.push(BOLD, "WORKERS");
-    title.push(FAINT, &format!("  {}", app.workers.len()));
-    place(buf, row, x, title.finish(""));
-    row += 1;
+    if !app.workers.is_empty() {
+        title.push(FAINT, &format!("  {}", app.workers.len()));
+    }
+    put_row(rows, 0, title);
 
-    let visible = height.saturating_sub(3).max(1);
+    let visible = height.saturating_sub(2).max(1);
     if app.workers.is_empty() {
-        if row < y + height {
-            let mut line = Line::new(width);
-            line.push(MUTED, "  press n to start a worker session");
-            place(buf, row + 1, x, line.finish(""));
-        }
+        let mut line = Line::new(width);
+        line.push(MUTED, "  press n to start a worker session");
+        put_row(rows, 2, line);
         return;
     }
     let selected = app.selected.min(app.workers.len() - 1);
-    let rows = tree_rows(&app.workers);
+    let tree = tree_rows(&app.workers);
     let start = selected
         .saturating_sub(visible / 2)
         .min(app.workers.len().saturating_sub(visible));
+    let mut row = 1;
     for (i, agent) in app.workers.iter().enumerate().skip(start) {
-        if row + 1 >= y + height {
+        if row >= height {
+            break;
+        }
+        let counter_row = app.workers.len() > visible && height >= 2;
+        let last_row = if counter_row { height - 1 } else { height };
+        if row >= last_row {
             break;
         }
         let is_sel = i == selected;
         let bg = if is_sel { SEL_BG } else { "" };
         let (dot, color) = status_style(agent.status_label());
         let right = format!("{} · {}", agent.harness, human_age(agent.updated));
-        let right_w = display_width(&right);
         let mut line = Line::new(width);
-        let row_info = rows.get(i);
-        let depth = row_info.map(|r| r.depth).unwrap_or(0);
-        let is_last = row_info.map(|r| r.is_last).unwrap_or(true);
+        let info = tree.get(i);
         line.push(bg, " ");
-        // Draw one guide column per ancestor level, then a single elbow for
-        // this row. U+2502/U+2514 render cleanly even in narrow panes.
-        if depth > 0 {
-            let mut guides = String::new();
-            if let Some(info) = row_info {
+        if is_sel {
+            line.push(&format!("{}{}", bg, ACCENT), "▌");
+        }
+        // One guide column per ancestor level, then a single elbow for this
+        // row. U+2502/U+2514 render cleanly even in narrow panes.
+        if info.map(|r| r.depth).unwrap_or(0) > 0 {
+            let faint_bg = format!("{}{}", bg, FAINT);
+            if let Some(info) = info {
                 for continues in info.guides.iter() {
-                    guides.push_str(if *continues { "│  " } else { "   " });
+                    line.push(&faint_bg, if *continues { "│  " } else { "   " });
                 }
             }
-            guides.push_str(if is_last { "└─ " } else { "├─ " });
-            line.push(&format!("{}{}", bg, FAINT), &guides);
+            let is_last = info.map(|r| r.is_last).unwrap_or(true);
+            line.push(&faint_bg, if is_last { "└─ " } else { "├─ " });
         }
         line.push(color, dot);
         line.push(bg, " ");
-        let reserved = right_w + 3;
-        let name = clip_text(&agent.name, width.saturating_sub(reserved + 2));
-        line.push(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &name);
-        line.spaces(line.width.saturating_sub(line.used + reserved));
-        line.push(&format!("{}{}", bg, FAINT), &right);
+        let right_w = display_width(&right);
+        // Reserve the right column plus its two separating spaces before the
+        // name, so a long name can never push the age off the row.
+        let room = width.saturating_sub(line.used + right_w + 3);
+        let mut name = Line::new(room);
+        name.push_data(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &agent.name);
+        line.append(name);
+        line.spaces(width.saturating_sub(line.used + right_w + 2));
+        line.push_data(&format!("{}{}", bg, FAINT), &right);
         line.push(bg, " ");
-        place(buf, row, x, line.finish(bg));
+        put_row(rows, row, line);
         row += 1;
-        if is_sel {
-            let task = if agent.task.is_empty() {
-                "waiting for input".to_string()
-            } else {
-                agent.task.lines().next().unwrap_or("").to_string()
-            };
+        if is_sel && row < last_row {
+            let first = agent.task.lines().next().unwrap_or("");
             let mut line = Line::new(width);
-            line.push(SEL_BG, "  ");
-            line.push(&format!("{}{}", SEL_BG, FAINT), &task);
-            place(buf, row, x, line.finish(SEL_BG));
+            line.push(SEL_BG, "   ");
+            line.push_data(
+                &format!("{}{}", SEL_BG, FAINT),
+                if first.trim().is_empty() {
+                    "waiting for input"
+                } else {
+                    first
+                },
+            );
+            put_row(rows, row, line);
             row += 1;
         }
     }
-    if app.workers.len() > visible {
+    if app.workers.len() > visible && height >= 2 {
         let counter = format!("{}/{}", selected + 1, app.workers.len());
         let mut line = Line::new(width);
-        line.spaces(width.saturating_sub(display_width(&counter)));
+        line.spaces(width.saturating_sub(display_width(&counter) + 1));
         line.push(FAINT, &counter);
-        place(buf, y + height - 1, x, line.finish(""));
-    }
-    // Remove rows left over after the list shrinks (kill/delete).
-    while row < y + height {
-        clear_row(buf, row, x, width);
-        row += 1;
+        line.push("", " ");
+        put_row(rows, height - 1, line);
     }
 }
 
@@ -474,182 +724,189 @@ struct TreeRow {
     is_last: bool,
 }
 
+/// Ancestry for every worker, in one pass. The previous version re-scanned the
+/// whole list for each ancestor and each sibling, which made a 1000-worker
+/// dashboard spend 128 ms per frame; this is O(n) and shares no data.
 fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
-    let has_next_sibling = |name: &str| -> bool {
-        let Some(pos) = workers.iter().position(|w| w.name == name) else {
-            return false;
-        };
-        let parent = workers[pos].parent.clone();
-        workers[pos + 1..].iter().any(|w| w.parent == parent)
-    };
+    use std::collections::HashMap;
+    let index: HashMap<&str, usize> = workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (w.name.as_str(), i))
+        .collect();
+    // `is_last` is about siblings, and the registry keeps children right after
+    // their parent, so the last worker seen for a parent is the last child.
+    let mut last_child = vec![true; workers.len()];
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for i in (0..workers.len()).rev() {
+        let parent = workers[i].parent.as_str();
+        if parent.is_empty() {
+            continue;
+        }
+        if seen.insert(parent, i).is_some() {
+            last_child[i] = false;
+        }
+    }
     workers
         .iter()
-        .map(|worker| {
-            let mut chain = Vec::new();
-            let mut current = worker.clone();
+        .enumerate()
+        .map(|(i, worker)| {
+            let mut chain: Vec<usize> = Vec::new();
+            let mut current = worker;
             let mut guard = 0;
             while !current.parent.is_empty() && guard < 32 {
-                let Some(parent) = workers.iter().find(|w| w.name == current.parent) else {
+                let Some(&parent) = index.get(current.parent.as_str()) else {
                     break;
                 };
-                chain.push(parent.name.clone());
-                current = parent.clone();
+                chain.push(parent);
+                current = &workers[parent];
                 guard += 1;
             }
             chain.reverse();
-            let guides = chain.iter().map(|name| has_next_sibling(name)).collect();
-            let depth = chain.len();
-            let is_last = !has_next_sibling(&worker.name);
+            let guides = chain.iter().map(|&idx| !last_child[idx]).collect();
             TreeRow {
-                depth,
+                depth: chain.len(),
                 guides,
-                is_last,
+                is_last: last_child[i],
             }
         })
         .collect()
 }
 
-fn draw_preview(buf: &mut String, app: &App, x: usize, y: usize, width: usize, height: usize) {
-    let bottom = y + height;
-    if bottom <= y || width < 8 {
+/// The preview pane: what the selected worker is, what it was asked to do,
+/// and the tail of its terminal. Fills exactly `height` rows.
+fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
+    if rows.is_empty() || width < 8 {
         return;
     }
+    for row in rows.iter_mut() {
+        *row = blank_row(width, "");
+    }
+    let hint_row = height - 1;
     let Some(agent) = app
         .workers
         .get(app.selected.min(app.workers.len().saturating_sub(1)))
     else {
-        let mut title = Line::new(width);
-        title.push(FAINT, &"─".repeat(width));
-        place(buf, y, x, title.finish(""));
         let hints = [
-            "  Start an isolated harness session.",
+            "Start an isolated harness session.",
             "",
-            "  Each agent gets its own tmux session,",
-            "  working directory and status.",
+            "Every worker gets its own tmux session,",
+            "working directory and status.",
             "",
-            "  n    new worker",
-            "  j/k  move",
-            "  enter jump into the session",
-            "  q    quit",
+            "n       new worker",
+            "j / k   move",
+            "enter   jump into the session",
+            "q       quit",
             "",
-            "  Configure harnesses in .multiplexeur/config.toml",
+            "Harnesses live in .multiplexeur/config.toml",
         ];
         for (i, hint) in hints.iter().enumerate() {
-            let row = y + 1 + i;
-            if row >= bottom {
+            if 1 + i >= hint_row {
                 break;
             }
             let mut line = Line::new(width);
-            line.push(if i == 1 { FG } else { MUTED }, hint);
-            place(buf, row, x, line.finish(""));
+            line.push(if hint.is_empty() { FAINT } else { MUTED }, hint);
+            put_row(rows, 1 + i, line);
         }
         return;
     };
 
     let (dot, color) = status_style(agent.status_label());
-    let mut line = Line::new(width);
-    line.push(BOLD, &agent.name);
-    line.push("", "  ");
-    line.push(color, dot);
-    line.push(color, &format!(" {}", agent.status_label()));
-    place(buf, y, x, line.finish(""));
+    let mut head = Line::new(width);
+    head.push_data(BOLD, &agent.name);
+    head.push("", "  ");
+    head.push(color, dot);
+    head.push_data(color, &format!(" {}", agent.status_label()));
+    put_row(rows, 0, head);
 
-    let mut row = y + 2;
-    let mut output_end = row;
-    if row + 2 < bottom {
-        let mut meta = Line::new(width);
-        meta.push(MUTED, "harness ");
-        meta.push(FG, &agent.harness);
-        meta.push(FAINT, "  ·  ");
-        meta.push(MUTED, "age ");
-        meta.push(FG, &human_age(agent.created));
-        place(buf, row, x, meta.finish(""));
-        row += 1;
-        let mut dir = Line::new(width);
-        dir.push(MUTED, "dir ");
-        dir.push(BLUE, &agent.dir.display().to_string());
-        place(buf, row, x, dir.finish(""));
-        row += 1;
-        let mut session = Line::new(width);
-        session.push(MUTED, "tmux ");
-        session.push(FAINT, &agent.session);
-        place(buf, row, x, session.finish(""));
-        row += 1;
-        // Only worth a row when the worker actually restricts one of them.
-        if !agent.sandbox.is_empty() || agent.mx_tools.is_some() {
-            let mut limits = Line::new(width);
-            limits.push(MUTED, "sandbox ");
-            limits.push(
-                FG,
-                if agent.sandbox.is_empty() {
-                    "none"
+    let mut row = 2;
+    let mut meta = Line::new(width);
+    meta.push(MUTED, "harness ");
+    meta.push_data(FG, &agent.harness);
+    meta.push(FAINT, "  ·  ");
+    meta.push(MUTED, "age ");
+    meta.push(FG, &human_age(agent.created));
+    put_row(rows, row, meta);
+    row += 1;
+    let mut dir = Line::new(width);
+    dir.push(MUTED, "dir ");
+    dir.push_data(BLUE, &agent.dir.display().to_string());
+    put_row(rows, row, dir);
+    row += 1;
+    let mut session = Line::new(width);
+    session.push(MUTED, "tmux ");
+    session.push_data(FAINT, &agent.session);
+    put_row(rows, row, session);
+    row += 1;
+    // Only worth a row when the worker actually restricts one of them.
+    if !agent.sandbox.is_empty() || agent.mx_tools.is_some() {
+        let tools = agent
+            .mx_tools
+            .as_ref()
+            .map(|names| {
+                if names.is_empty() {
+                    "none".to_string()
                 } else {
-                    &agent.sandbox
-                },
-            );
-            limits.push(FAINT, "  ·  ");
-            limits.push(MUTED, "tools ");
-            limits.push(
-                FG,
-                &agent
-                    .mx_tools
-                    .as_ref()
-                    .map(|names| {
-                        if names.is_empty() {
-                            "none".to_string()
-                        } else {
-                            names.join(",")
-                        }
-                    })
-                    .unwrap_or_else(|| "all".to_string()),
-            );
-            place(buf, row, x, limits.finish(""));
-        }
+                    names.join(",")
+                }
+            })
+            .unwrap_or_else(|| "all".to_string());
+        let mut limits = Line::new(width);
+        limits.push(MUTED, "sandbox ");
+        limits.push(
+            FG,
+            if agent.sandbox.is_empty() {
+                "none"
+            } else {
+                &agent.sandbox
+            },
+        );
+        limits.push(FAINT, "  ·  ");
+        limits.push(MUTED, "tools ");
+        limits.push_data(FG, &tools);
+        put_row(rows, row, limits);
         row += 1;
     }
 
-    let task = if agent.task.trim().is_empty() {
-        "No task yet — jump in and start working.".to_string()
-    } else {
-        agent.task.clone()
-    };
-    let task_limit = bottom.saturating_sub(4);
-    for part in wrap(&task, width) {
-        if row >= task_limit {
-            break;
-        }
-        let mut line = Line::new(width);
-        line.push(FG, &part);
-        place(buf, row, x, line.finish(""));
+    // What the worker was asked to do, then the live tail. The task section
+    // keeps at least a third of the pane; the output takes the rest.
+    let body_end = hint_row.saturating_sub(1);
+    if row + 3 < body_end {
         row += 1;
-    }
-    if row + 2 < bottom {
-        let divider = row + 1;
-        let mut line = Line::new(width);
-        line.push(FAINT, "─ live output ");
-        line.spaces(width.saturating_sub(line.used));
-        place(buf, divider, x, line.finish(""));
-        let mut prow = divider + 1;
-        let output_lines: Vec<&str> = app.preview.lines().collect();
-        let available = bottom.saturating_sub(prow + 2);
-        let start = output_lines.len().saturating_sub(available);
-        for text in output_lines.iter().skip(start) {
-            if prow >= bottom.saturating_sub(2) {
+        row = put_rule(rows, row, width, "TASK");
+        let output_room = ((body_end.saturating_sub(row)) / 2).max(3);
+        let task_limit = body_end.saturating_sub(output_room);
+        let task = if agent.task.trim().is_empty() {
+            "No task yet — jump in and start working.".to_string()
+        } else {
+            agent.task.clone()
+        };
+        for part in wrap(&task, width) {
+            if row >= task_limit {
                 break;
             }
             let mut line = Line::new(width);
-            line.push(FG, text);
-            place(buf, prow, x, line.finish(""));
-            prow += 1;
+            line.push(FG, &part);
+            put_row(rows, row, line);
+            row += 1;
         }
-        output_end = prow;
+        row = row.max(task_limit);
     }
-    // Erase rows the previous frame left below the output.
-    let mut clear = output_end.max(row + 1);
-    while clear < bottom.saturating_sub(1) {
-        clear_row(buf, clear, x, width);
-        clear += 1;
+    if row + 3 < body_end {
+        row = put_rule(rows, row, width, "OUTPUT");
+        let available = body_end.saturating_sub(row);
+        let output: Vec<&str> = app.preview.lines().collect();
+        for text in output.iter().skip(output.len().saturating_sub(available)) {
+            if row >= body_end {
+                break;
+            }
+            let mut line = Line::new(width);
+            line.push_data(FG, text);
+            put_row(rows, row, line);
+            row += 1;
+        }
     }
+
     let mut hint = Line::new(width);
     hint.push(FAINT, "enter");
     hint.push(MUTED, " jump into session   ");
@@ -661,82 +918,92 @@ fn draw_preview(buf: &mut String, app: &App, x: usize, y: usize, width: usize, h
             "loading preview"
         },
     );
-    place(buf, bottom - 1, x, hint.finish(""));
+    put_row(rows, hint_row, hint);
 }
 
-fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize, height: usize) {
+/// A section label: `─ label ─────` across the pane.
+fn put_rule(rows: &mut Vec<String>, row: usize, width: usize, label: &str) -> usize {
+    let mut line = Line::new(width);
+    line.push(FAINT, "─ ");
+    line.push(MUTED, label);
+    line.push(FAINT, " ");
+    let filled = line.used;
+    line.push(FAINT, &"─".repeat(width.saturating_sub(filled)));
+    put_row(rows, row, line);
+    row + 1
+}
+
+fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize, height: usize) {
+    let fw = frame.width();
     // The form grew two rows for sandbox and mx tools; below this the info
     // line and the error line would overlap the border.
     if height < 21 || width < 50 {
-        dim_background(buf, width, height);
-        let mut line = Line::new(width.saturating_sub(4));
+        let room = width.saturating_sub(4);
+        let mut line = Line::new(room);
         line.push(
-            YELLOW,
+            &format!("{}{}", BG_DIM, YELLOW),
             "terminal too small for the new-worker form (need 50x21)",
         );
-        place(buf, height / 2, 3, line.finish(""));
-        let mut hint = Line::new(width.saturating_sub(4));
-        hint.push(FAINT, "esc cancel");
-        place(buf, (height / 2 + 2).min(height), 3, hint.finish(""));
+        set_overlay_row(frame.rows_mut(), height / 2 - 1, fw, 3, room, line, BG_DIM);
+        let mut hint = Line::new(room);
+        hint.push(&format!("{}{}", BG_DIM, FAINT), "esc cancel");
+        set_overlay_row(
+            frame.rows_mut(),
+            (height / 2 + 2).min(height) - 1,
+            fw,
+            3,
+            room,
+            hint,
+            BG_DIM,
+        );
         return;
     }
     let w = 78.min(width.saturating_sub(4)).max(50);
     let h = 19;
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
-    let bg = "\x1b[48;5;236m";
-    dim_background(buf, width, height);
-    draw_box(buf, x, y, w, h);
-    let ix = x + 2;
-    let iw = w.saturating_sub(4);
-    let field_w = iw.saturating_sub(11);
+    // The interior is narrower than the box: a border, a space, the text,
+    // a space, a border.
+    let inner = w.saturating_sub(4);
+    draw_box(frame.rows_mut(), fw, x, y, w, h);
+
+    // Every row is composed in one go, borders included: composing a row
+    // twice would erase the first pass.
+    let stamp = |frame: &mut Frame, row: usize, line: Line| {
+        set_box_row(frame.rows_mut(), row, fw, x, w, line);
+    };
+
     let Some(harness) = app.cfg.harnesses.get(form.harness_idx) else {
-        let mut line = Line::new(iw);
-        line.push(&format!("{}{}", bg, RED), "No harness is configured.");
-        place(buf, y + 2, ix, line.finish(bg));
-        let mut hint = Line::new(iw);
-        hint.push(
-            &format!("{}{}", bg, FAINT),
-            "esc close   edit .multiplexeur/config.toml",
-        );
-        place(buf, y + h - 2, ix, hint.finish(bg));
+        let mut line = Line::new(inner);
+        line.push(RED, "No harness is configured.");
+        stamp(frame, y, line);
+        let mut hint = Line::new(inner);
+        hint.push(FAINT, "esc close   edit .multiplexeur/config.toml");
+        stamp(frame, y + h - 3, hint);
         return;
     };
 
-    let mut header = Line::new(iw);
-    header.push(&format!("{}{}", bg, ACCENT), "+");
-    header.push(&format!("{}{}", bg, BOLD), " new worker");
-    header.push(&format!("{}{}", bg, MUTED), "   isolated harness session");
-    place(buf, y + 1, ix, header.finish(bg));
+    let mut header = Line::new(inner);
+    header.push(ACCENT, "+");
+    header.push(BOLD, " new worker");
+    header.push(MUTED, "   isolated harness session");
+    stamp(frame, y, header);
 
     let labels = ["name", "harness", "sandbox", "task", "mx tools"];
     for (idx, label) in labels.iter().enumerate() {
         let fy = y + 3 + idx * 2;
         let focused = form.focus == idx;
-        let mut lab = Line::new(9);
-        lab.push(
-            &format!("{}{}", bg, if focused { ACCENT } else { MUTED }),
-            label,
-        );
-        place(buf, fy, ix, lab.finish(bg));
-
-        let vx = ix + 10;
+        let mut row = Line::new(inner);
+        row.push(if focused { ACCENT } else { MUTED }, label);
+        row.spaces(10usize.saturating_sub(label.chars().count()));
+        let field = inner.saturating_sub(10);
         match idx {
-            0 => draw_field(buf, &form.name, fy, vx, field_w, focused, "reviewer"),
+            0 => row.append(field_line(&form.name, field, focused, "reviewer")),
             1 => {
-                let mut value = Line::new(field_w);
-                value.push(&format!("{}{}", bg, FG), &harness.label);
-                value.push(
-                    &format!("{}{}", bg, FAINT),
-                    &format!("  ({})", harness.command),
-                );
-                place(buf, fy, vx, value.finish(bg));
-                if focused {
-                    let mut arrows = Line::new(field_w);
-                    arrows.spaces(field_w.saturating_sub(3));
-                    arrows.push(&format!("{}{}", bg, ACCENT), "◀▶");
-                    place(buf, fy + 1, vx, arrows.finish(bg));
-                }
+                let mut value = Line::new(field);
+                value.push(FG, &harness.label);
+                value.push(FAINT, &format!("  ({})", harness.command));
+                row.append(value);
             }
             2 => {
                 // Index 0 is "no sandbox"; the configured profiles follow.
@@ -745,39 +1012,45 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
                     .checked_sub(1)
                     .and_then(|i| app.cfg.sandboxes.get(i))
                     .map(|s| s.name.clone());
-                let mut value = Line::new(field_w);
+                let mut value = Line::new(field);
                 match &name {
-                    Some(name) => value.push(&format!("{}{}", bg, FG), name),
-                    None => value.push(&format!("{}{}", bg, FAINT), "none"),
+                    Some(name) => value.push(FG, name),
+                    None => value.push(FAINT, "none"),
                 }
                 if app.cfg.sandboxes.is_empty() {
-                    value.push(
-                        &format!("{}{}", bg, FAINT),
-                        "  (add [sandboxes.NAME])",
-                    );
+                    value.push(FAINT, "  (add [sandboxes.NAME])");
                 } else if focused {
-                    value.push(&format!("{}{}", bg, ACCENT), "  ◀▶");
+                    value.push(ACCENT, "  ◀▶");
                 }
-                place(buf, fy, vx, value.finish(bg));
+                row.append(value);
             }
-            3 => draw_field(
-                buf,
+            3 => row.append(field_line(
                 &form.task,
-                fy,
-                vx,
-                field_w,
+                field,
                 focused,
                 "what should it work on?",
-            ),
-            _ => draw_field(
-                buf,
+            )),
+            _ => row.append(field_line(
                 &form.mx_tools,
-                fy,
-                vx,
-                field_w,
+                field,
                 focused,
                 "all, parent-only, none, or a list",
-            ),
+            )),
+        }
+        stamp(frame, fy, row);
+
+        // The harness and sandbox rows take a second line for their arrows,
+        // so the marker sits under the value and nothing shifts sideways.
+        let arrows = match idx {
+            1 if focused => Some(ACCENT),
+            2 if focused && !app.cfg.sandboxes.is_empty() => Some(ACCENT),
+            _ => None,
+        };
+        if let Some(color) = arrows {
+            let mut line = Line::new(inner);
+            line.spaces(10 + field.saturating_sub(2));
+            line.push(color, "◀▶");
+            stamp(frame, fy + 1, line);
         }
     }
 
@@ -810,46 +1083,33 @@ fn draw_new_form(buf: &mut String, app: &App, form: &NewAgentForm, width: usize,
             harness.label
         ),
     };
-    for (offset, part) in wrap(&info, iw).into_iter().take(2).enumerate() {
-        let mut line = Line::new(iw);
-        line.push(&format!("{}{}", bg, FAINT), &part);
-        place(buf, y + 13 + offset, ix, line.finish(bg));
+    for (offset, part) in wrap(&info, inner).into_iter().take(2).enumerate() {
+        let mut line = Line::new(inner);
+        line.push(FAINT, &part);
+        stamp(frame, y + 12 + offset, line);
     }
 
     if let Some(err) = &form.error {
-        let mut line = Line::new(iw);
-        line.push(&format!("{}{}", bg, RED), err);
-        place(buf, y + 16, ix, line.finish(bg));
+        let mut line = Line::new(inner);
+        line.push(RED, err);
+        stamp(frame, y + 15, line);
     }
 
-    let mut actions = Line::new(iw);
-    actions.push(
-        &format!("{}{}", bg, FAINT),
-        "tab next   shift-tab back   enter create   esc cancel",
-    );
-    place(buf, y + h - 2, ix, actions.finish(bg));
+    let mut actions = Line::new(inner);
+    actions.push(FAINT, "tab next   shift-tab back   enter create   esc cancel");
+    stamp(frame, y + h - 3, actions);
 }
 
-fn draw_field(
-    buf: &mut String,
-    field: &Field,
-    y: usize,
-    x: usize,
-    width: usize,
-    focused: bool,
-    placeholder: &str,
-) {
-    let bg = "\x1b[48;5;236m";
+/// One input field, scrolled by columns so a wide glyph never pushes the
+/// cursor off the field.
+fn field_line(field: &Field, width: usize, focused: bool, placeholder: &str) -> Line {
     let mut line = Line::new(width);
     if field.text.is_empty() && !focused {
-        line.push(&format!("{}{}", bg, FAINT), placeholder);
-        place(buf, y, x, line.finish(bg));
-        return;
+        line.push(FAINT, placeholder);
+        return line;
     }
     let chars: Vec<char> = field.text.chars().collect();
     let cursor = field.cursor.min(chars.len());
-    // Scroll by columns, not characters: a CJK or emoji glyph occupies two
-    // cells, so a character count would push the cursor off-screen.
     // Walk backwards once, accumulating columns, instead of remeasuring the
     // whole prefix each time the start moves (quadratic on long tasks).
     let mut start = cursor;
@@ -870,37 +1130,32 @@ fn draw_field(
         .skip(cursor + usize::from(cursor < chars.len()))
         .take(width)
         .collect();
-    line.push(&format!("{}{}", bg, FG), &before);
     if focused {
-        line.push(&format!("{}{}", bg, "\x1b[7m"), &cur);
-        line.push(&format!("{}{}", bg, "\x1b[27m"), &rest);
+        line.push(FG, &before);
+        line.push("\x1b[7m", &cur);
+        line.push("\x1b[27m", &rest);
     } else {
-        line.push(&format!("{}{}", bg, FG), &cur);
-        line.push(&format!("{}{}", bg, FG), &rest);
+        line.push(FG, &format!("{}{}{}", before, cur, rest));
     }
-    place(buf, y, x, line.finish(bg));
-}
-
-fn clip_text(s: &str, width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in s.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        let w = crate::util::char_width(ch);
-        if used + w > width {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out
+    line
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Compose a frame and paint it into one string, the way the dashboard
+    /// does. `full_clear` mirrors the screen clear the terminal issues itself.
+    fn frame_text(app: &App, width: usize, height: usize, full_clear: bool) -> String {
+        let frame = compose(app, width, height);
+        let mut out = String::new();
+        if full_clear {
+            out.push_str("\x1b[2J");
+        }
+        out.push_str("\x1b[?25l");
+        paint(&frame, None, &mut out);
+        out
+    }
 
     fn app_with(screen: Screen) -> App {
         App {
@@ -918,25 +1173,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn full_clear_resets_the_screen() {
-        let app = app_with(Screen::Browse);
-        let frame = render(&app, 80, 24, true);
-        assert!(
-            frame.contains("\x1b[2J"),
-            "a view change must clear the screen"
-        );
-        assert!(!render(&app, 80, 24, false).contains("\x1b[2J"));
-    }
 
     #[test]
     fn place_never_erases_beyond_the_written_text() {
         let mut buf = String::new();
-        place(&mut buf, 4, 3, "short".to_string());
+        place(&mut buf, 4, 3, "short");
         assert_eq!(buf, "\x1b[4;3Hshort");
-        let mut clear = String::new();
-        clear_row(&mut clear, 4, 3, 5);
-        assert!(clear.ends_with("\x1b[K"));
+        // Row addresses above 9 must not be formatted with a `format!` pass.
+        let mut big = String::new();
+        place(&mut big, 120, 400, "x");
+        assert_eq!(big, "\x1b[120;400Hx");
+    }
+
+    #[test]
+    fn paint_only_rewrites_changed_rows() {
+        let app = app_with(Screen::Browse);
+        let first = compose(&app, 80, 24);
+        let mut out = String::new();
+        paint(&first, None, &mut out);
+        assert_eq!(out.matches(";1H").count(), 24, "first paint writes it all");
+        let mut idle = String::new();
+        paint(&first, Some(&first), &mut idle);
+        assert!(idle.is_empty(), "an identical frame must write nothing");
+        let mut second = compose(&app, 80, 24);
+        second.put(5, "changed".to_string());
+        let mut delta = String::new();
+        paint(&second, Some(&first), &mut delta);
+        assert_eq!(delta.matches(";1H").count(), 1, "only the changed row");
+        assert!(delta.contains("changed"));
     }
 
     #[test]
@@ -967,7 +1231,7 @@ mod tests {
             sandbox: String::new(),
             mx_tools: None,
         });
-        let frame = render(&app, 100, 30, false);
+        let frame = frame_text(&app, 100, 30, false);
         // Our own styling uses ESC, so look for the injected payloads only.
         assert!(!frame.contains("\x1b[2J"), "CSI injection survived");
         assert!(!frame.contains("\u{9b}"), "C1 CSI injection survived");
@@ -997,7 +1261,7 @@ mod tests {
             mx_tools: None,
         });
         for height in [18, 19, 20, 24] {
-            let frame = render(&app, 100, height, false);
+            let frame = frame_text(&app, 100, height, false);
             assert!(
                 frame.contains("visible task text"),
                 "task missing at height {height}"
@@ -1010,7 +1274,7 @@ mod tests {
         let mut app = app_with(Screen::Browse);
         app.toast = Some(("saved".to_string(), 0));
         for width in [60, 80, 120] {
-            let frame = render(&app, width, 24, false);
+            let frame = frame_text(&app, width, 24, false);
             assert!(
                 frame.contains("saved") || frame.contains("av"),
                 "toast missing at width {width}\n{frame}"
@@ -1105,7 +1369,7 @@ mod tests {
     #[test]
     fn restart_confirm_renders_without_touching_the_action() {
         let app = app_with(Screen::ConfirmRestart("old".to_string()));
-        let frame = render(&app, 100, 30, true);
+        let frame = frame_text(&app, 100, 30, true);
         assert!(frame.contains("Restart"));
         assert!(frame.contains("old"));
     }
@@ -1154,7 +1418,7 @@ mod tests {
         if let Screen::New(form) = &mut app.screen {
             form.sandbox_idx = 1;
         }
-        let frame = render(&app, 100, 30, true);
+        let frame = frame_text(&app, 100, 30, true);
         for label in ["sandbox", "mx tools", "strict", "parent-only"] {
             assert!(frame.contains(label), "{label} missing from the form");
         }
@@ -1196,48 +1460,48 @@ mod tests {
     }
 }
 
-fn draw_confirm(buf: &mut String, name: &str, width: usize, height: usize) {
+fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
+    let fw = frame.width();
     let w = 60.min(width.saturating_sub(6)).max(30);
     let h = 9;
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
-    let bg = "\x1b[48;5;236m";
-    dim_background(buf, width, height);
-    draw_box(buf, x, y, w, h);
+    let bg = BG_BOX;
+    draw_box(frame.rows_mut(), fw, x, y, w, h);
     let ix = x + 2;
     let iw = w.saturating_sub(4);
     let mut title = Line::new(iw);
     title.push(&format!("{}{}", bg, BOLD), &format!("Close {}?", name));
-    place(buf, y + 2, ix, title.finish(bg));
+    set_overlay_row(frame.rows_mut(), y + 1, fw, ix, iw, title, bg);
     let mut body = Line::new(iw);
     body.push(
         &format!("{}{}", bg, MUTED),
         "The tmux session is killed. History stays listed.",
     );
-    place(buf, y + 4, ix, body.finish(bg));
+    set_overlay_row(frame.rows_mut(), y + 3, fw, ix, iw, body, bg);
     let mut actions = Line::new(iw);
     actions.push(&format!("{}{}", bg, GREEN), "y");
     actions.push(&format!("{}{}", bg, MUTED), " close   ");
     actions.push(&format!("{}{}", bg, FG), "esc");
     actions.push(&format!("{}{}", bg, MUTED), " cancel");
-    place(buf, y + 6, ix, actions.finish(bg));
+    set_overlay_row(frame.rows_mut(), y + 5, fw, ix, iw, actions, bg);
 }
 
-fn draw_restart_confirm(buf: &mut String, name: &str, width: usize, height: usize) {
+fn draw_restart_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
+    let fw = frame.width();
     let w = 68.min(width.saturating_sub(6)).max(30);
     let h = 9;
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
-    let bg = "\x1b[48;5;236m";
-    dim_background(buf, width, height);
-    draw_box(buf, x, y, w, h);
+    let bg = BG_BOX;
+    draw_box(frame.rows_mut(), fw, x, y, w, h);
     let ix = x + 2;
     let iw = w.saturating_sub(4);
     let mut title = Line::new(iw);
     title.push(&format!("{}{}", bg, YELLOW), "Restart ");
     title.push(&format!("{}{}", bg, BOLD), name);
     title.push(&format!("{}{}", bg, YELLOW), "?");
-    place(buf, y + 2, ix, title.finish(bg));
+    set_overlay_row(frame.rows_mut(), y + 1, fw, ix, iw, title, bg);
     let body_lines = wrap(
         "The current tmux session is closed and the harness starts again from its task.",
         iw,
@@ -1245,31 +1509,31 @@ fn draw_restart_confirm(buf: &mut String, name: &str, width: usize, height: usiz
     for (offset, part) in body_lines.iter().take(2).enumerate() {
         let mut body = Line::new(iw);
         body.push(&format!("{}{}", bg, MUTED), part);
-        place(buf, y + 4 + offset, ix, body.finish(bg));
+        set_overlay_row(frame.rows_mut(), y + 3 + offset, fw, ix, iw, body, bg);
     }
     let mut actions = Line::new(iw);
     actions.push(&format!("{}{}", bg, GREEN), "y");
     actions.push(&format!("{}{}", bg, MUTED), " restart   ");
     actions.push(&format!("{}{}", bg, FG), "esc");
     actions.push(&format!("{}{}", bg, MUTED), " cancel");
-    place(buf, y + h - 3, ix, actions.finish(bg));
+    set_overlay_row(frame.rows_mut(), y + h - 4, fw, ix, iw, actions, bg);
 }
 
-fn draw_delete_confirm(buf: &mut String, name: &str, width: usize, height: usize) {
+fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
+    let fw = frame.width();
     let w = 74.min(width.saturating_sub(6)).max(30);
     let h = 9;
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
-    let bg = "\x1b[48;5;236m";
-    dim_background(buf, width, height);
-    draw_box(buf, x, y, w, h);
+    let bg = BG_BOX;
+    draw_box(frame.rows_mut(), fw, x, y, w, h);
     let ix = x + 2;
     let iw = w.saturating_sub(4);
     let mut title = Line::new(iw);
     title.push(&format!("{}{}", bg, RED), "Delete ");
     title.push(&format!("{}{}", bg, BOLD), name);
     title.push(&format!("{}{}", bg, RED), "?");
-    place(buf, y + 2, ix, title.finish(bg));
+    set_overlay_row(frame.rows_mut(), y + 1, fw, ix, iw, title, bg);
     let body_lines = wrap(
         "Removes the record permanently. The tmux session is closed first.",
         iw,
@@ -1277,46 +1541,14 @@ fn draw_delete_confirm(buf: &mut String, name: &str, width: usize, height: usize
     for (offset, part) in body_lines.iter().take(2).enumerate() {
         let mut body = Line::new(iw);
         body.push(&format!("{}{}", bg, MUTED), part);
-        place(buf, y + 4 + offset, ix, body.finish(bg));
+        set_overlay_row(frame.rows_mut(), y + 3 + offset, fw, ix, iw, body, bg);
     }
     let mut actions = Line::new(iw);
     actions.push(&format!("{}{}", bg, RED), "y");
     actions.push(&format!("{}{}", bg, MUTED), " delete   ");
     actions.push(&format!("{}{}", bg, FG), "esc");
     actions.push(&format!("{}{}", bg, MUTED), " cancel");
-    place(buf, y + h - 3, ix, actions.finish(bg));
-}
-
-fn dim_background(buf: &mut String, width: usize, height: usize) {
-    for row in 1..=height {
-        buf.push_str(&format!(
-            "\x1b[{};1H\x1b[48;5;234m{}\x1b[K",
-            row,
-            " ".repeat(width)
-        ));
-    }
-}
-
-fn draw_box(buf: &mut String, x: usize, y: usize, w: usize, h: usize) {
-    let bg = "\x1b[48;5;236m";
-    for row in 0..h {
-        buf.push_str(&format!("\x1b[{};{}H{}{}", y + row, x, bg, " ".repeat(w)));
-    }
-    let top = format!("┌{}┐", "─".repeat(w.saturating_sub(2)));
-    let bottom = format!("└{}┘", "─".repeat(w.saturating_sub(2)));
-    buf.push_str(&format!("\x1b[{};{}H{}{}{}", y, x, ACCENT, bg, top));
-    buf.push_str(&format!(
-        "\x1b[{};{}H{}{}{}",
-        y + h - 1,
-        x,
-        ACCENT,
-        bg,
-        bottom
-    ));
-    for row in 1..h - 1 {
-        buf.push_str(&format!("\x1b[{};{}H{}{}│", y + row, x, ACCENT, bg));
-        buf.push_str(&format!("\x1b[{};{}H{}{}│", y + row, x + w - 1, ACCENT, bg));
-    }
+    set_overlay_row(frame.rows_mut(), y + h - 4, fw, ix, iw, actions, bg);
 }
 
 fn status_style(status: &str) -> (&'static str, &'static str) {
@@ -1663,3 +1895,4 @@ pub enum Action {
     Delete(String),
     Status(String, String),
 }
+

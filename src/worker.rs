@@ -835,17 +835,9 @@ pub fn refresh_statuses(
     use std::collections::{HashMap, HashSet};
     // Sandboxed workers report through a writable channel because their
     // records are read-only. Merge those reports before computing anything.
-    crate::registry::apply_status_channels(root);
-    if let Ok(fresh) = crate::registry::list(root) {
-        // The caller may hold a snapshot taken before the merge; use the
-        // merged records so a self-reported `done` is visible immediately.
-        for worker in workers.iter_mut() {
-            if let Some(merged) = fresh.iter().find(|w| w.name == worker.name) {
-                worker.status = merged.status.clone();
-                worker.updated = merged.updated;
-            }
-        }
-    }
+    // The caller already holds the records, so merging in place avoids a
+    // second full registry parse on every refresh.
+    crate::registry::merge_status_channels_into(root, workers);
     // Query each recorded server once. A record with an empty socket is the
     // pre-migration shared server, not whatever socket this process resolved.
     let mut sockets: Vec<String> = workers.iter().map(|w| tmux_for(w).socket).collect();
@@ -902,7 +894,11 @@ pub fn refresh_statuses(
             }
             prime_snapshots.insert(name, snapshot);
         }
-        adopt_prime_identities(root, cfg, workers, &prime_snapshots);
+        // Nothing to adopt without a roster, and that call re-lists the whole
+        // registry: skip it for projects with no Prime worker at all.
+        if !prime_snapshots.is_empty() {
+            adopt_prime_identities(root, cfg, workers, &prime_snapshots);
+        }
     }
     for worker in workers.iter_mut() {
         let socket = tmux_for(worker).socket;
