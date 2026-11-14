@@ -311,24 +311,29 @@ pub fn spawn(
         crate::objective::read(root, &objective_slug).unwrap_or_default()
     };
     let brief_text = if cfg.general.brief {
-        let base = crate::config::brief(&Vars {
-            name,
-            task: &task,
-            dir: dir.to_str().unwrap_or(""),
-            session: &session,
-            orchestrator: &orchestrator,
-            parent: &parent,
-            root: root.to_str().unwrap_or(""),
-            brief: "",
-            mcp_args: &[],
-            prime_session_file: "",
-            prime_session_id: "",
-            home: "",
-            uid: "",
-            runtime: "",
-            objective: &objective_slug,
-            objective_text: &objective_doc,
-        });
+        let base = crate::config::brief(
+            &Vars {
+                name,
+                task: &task,
+                dir: dir.to_str().unwrap_or(""),
+                session: &session,
+                orchestrator: &orchestrator,
+                parent: &parent,
+                root: root.to_str().unwrap_or(""),
+                brief: "",
+                mcp_args: &[],
+                prime_session_file: "",
+                prime_session_id: "",
+                home: "",
+                uid: "",
+                runtime: "",
+                objective: &objective_slug,
+                objective_text: &objective_doc,
+            },
+            // The worker's own policy: a restricted worker must not read an
+            // inventory of tools its next call is refused.
+            &mx_tools,
+        );
         if cfg.general.brief_extra.trim().is_empty() {
             base
         } else {

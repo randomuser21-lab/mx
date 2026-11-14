@@ -9,29 +9,60 @@ pub fn mx_binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mx"))
 }
 
-/// The OMP extension text with the binary path baked in. `replacen(1)`: only
-/// the declaration gets the absolute path; the guard inside mxBinary() must
-/// keep its sentinel, otherwise the comparison always matches and falls back
-/// to PATH.
-fn omp_extension_body(mx: &str) -> String {
-    let body = include_str!("../tools/mx-omp.ts").replacen(
-        "__MX_BIN__",
-        &mx.replace('\\', "\\\\").replace('"', "\\\""),
+/// The declaration `omp_extension_body` rewrites. A file still carrying it was
+/// written before the rule existed (or by a template copy) and must not be
+/// treated as current: the fingerprint covers the template *and* the rule, so a
+/// body that kept the sentinel would advertise the fallback description while
+/// looking up to date.
+const OMP_RULE_DECLARATION: &str = "= \"__MX_CAPABILITY_RULE__\";";
+
+/// Escape a value for the inside of a JavaScript double-quoted string.
+fn js_string_literal(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The extension text with the canonical rule injected and the binary path left
+/// as its sentinel. This is what the repository commits: it carries the rule a
+/// model reads while deciding, and it survives a spawn without mx rewriting the
+/// tracked file with a machine-specific path.
+fn omp_extension_rule_body() -> String {
+    include_str!("../tools/mx-omp.ts").replacen(
+        "__MX_CAPABILITY_RULE__",
+        &js_string_literal(&crate::mcpconfig::capability_rule_paragraph()),
         1,
-    );
+    )
+}
+
+/// The OMP extension text with the binary path and the canonical capability
+/// rule baked in. `replacen(1)`: only the declaration gets the value; the
+/// guard inside the next line must keep its sentinel, otherwise the comparison
+/// always matches and the fallback never fires.
+fn omp_extension_body(mx: &str) -> String {
+    let body = omp_extension_rule_body().replacen("__MX_BIN__", &js_string_literal(mx), 1);
     format!("{}\n{}", extension_fingerprint(), body)
 }
 
 /// Marker identifying the extension text this binary would write. A copy
 /// without it comes from an older mx and is refreshed before use, so an
-/// upgraded binary never keeps advertising a stale tool schema. The hash is
-/// computed from the template alone, so the marker does not depend on where
+/// upgraded binary never keeps advertising a stale tool schema. The hash
+/// covers the template and the injected capability rule — the two things that
+/// change the text — and nothing else, so the marker does not depend on where
 /// the binary happens to live.
 fn extension_fingerprint() -> String {
-    format!(
-        "// mx-extension-schema: {:016x}",
-        crate::util::fnv1a(include_str!("../tools/mx-omp.ts"))
-    )
+    let seeded = format!(
+        "{}\u{0}{}",
+        include_str!("../tools/mx-omp.ts"),
+        crate::mcpconfig::capability_rule_paragraph()
+    );
+    format!("// mx-extension-schema: {:016x}", crate::util::fnv1a(&seeded))
+}
+
+/// True when the installed copy is the text this binary would write. A file
+/// that kept `OMP_RULE_DECLARATION` is rejected even if its header matches:
+/// the header alone does not prove the rule was injected, and a copy without it
+/// silences the `spawn_worker` description.
+fn omp_extension_is_current(text: &str) -> bool {
+    text.contains(&extension_fingerprint()) && !text.contains(OMP_RULE_DECLARATION)
 }
 
 /// `$CODEX_HOME`, or `~/.codex` when it is unset.
@@ -114,15 +145,135 @@ pub const WAIT_WORKERS_MAX_SEC: u64 = 120;
 /// Codex's per-call timeout must outlive the longest `wait_workers` request.
 pub const TOOL_TIMEOUT_SEC: u64 = 130;
 
-/// Instructions the harness reads as a project context file. MCP only exposes
-/// the tools; without this text the model does not know they exist when the
-/// harness is started outside mx.
-/// One-line reminder injected into the harness system prompt.
+/// Opening line of the canonical capability text.
+pub const CAPABILITY_TITLE: &str =
+    "mx workers (an extra capability, alongside your normal subagents):";
+
+/// The rule itself, naming no tools and no CLI syntax: a surface where the
+/// tools are already in hand (an MCP tool description) states the decision and
+/// nothing else, and one that must respect a restricted tool policy can render
+/// this part verbatim without advertising tools the worker cannot call.
+pub fn capability_rule_lines() -> Vec<String> {
+    vec![
+        "- A subagent is your harness's own helper: the harness runs it for a task".to_string(),
+        "  and hands you the result. Use one for exploration, search, mechanical".to_string(),
+        "  edits and fan-out.".to_string(),
+        "- A worker is an isolated tmux session with its own harness, context window and".to_string(),
+        "  terminal: it keeps running after your turn, mx tracks it and the user can".to_string(),
+        "  watch or steer it in the dashboard, and `--harness` can run a different".to_string(),
+        "  harness. Use one when the work must outlive this turn, when the user should".to_string(),
+        "  watch or steer it, or when it needs its own context window.".to_string(),
+    ]
+}
+
+/// How to start a worker from a shell, for a reader that may not have the mx
+/// tools wired at all.
+pub fn capability_cli_lines() -> Vec<String> {
+    vec![
+        "- Start one with:".to_string(),
+        "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
+        "- HARNESS is claude, codex, prime, pi or omp; NAME is a short role name.".to_string(),
+        "- Add `--sandbox PROFILE` to run it inside bubblewrap, and `--mx-tools".to_string(),
+        "  parent-only` to let it answer you and nothing else.".to_string(),
+    ]
+}
+
+/// How to call the tools, and how to reach this text: only for surfaces whose
+/// reader may actually see every tool name.
+pub fn capability_tool_lines() -> Vec<String> {
+    capability_tool_lines_for(&crate::policy::ToolPolicy::all())
+}
+
+/// The same section narrowed to `policy`.
+///
+/// A restricted worker must not read an inventory it cannot use: `tools/list`
+/// serves only the allowed subset and every call to a hidden tool is refused, so
+/// naming the full eight is an invitation to burn its context on refusals. The
+/// `wait_workers` advice is dropped for the same reason, and the Prime note only
+/// applies to a reader that has the MCP tools at all.
+pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
+    let allowed = tool_inventory(policy);
+    let mut lines = vec!["- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(), allowed];
+    if policy.is_unrestricted() {
+        lines.push(
+            "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),
+        );
+    }
+    if policy.allows("wait_workers") {
+        lines.push(
+            "- Wait for workers with the `wait_workers` tool, not by polling `list_workers`".to_string(),
+        );
+        lines.push("  in a loop.".to_string());
+    }
+    lines.push(
+        "- mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and".to_string(),
+    );
+    lines.push("  `mx worker --help` print the exact options. `mx sandbox --help` also".to_string());
+    lines.push("  lists what that surface does not implement yet, so read it before".to_string());
+    lines.push("  working around a missing feature.".to_string());
+    lines
+}
+
+/// What this policy may actually call, as the second line of the inventory
+/// bullet. `navigate` is a policy name for CLI verbs, not a tool.
+fn tool_inventory(policy: &crate::policy::ToolPolicy) -> String {
+    let names: Vec<&str> = policy
+        .names()
+        .into_iter()
+        .filter(|name| *name != crate::policy::NAVIGATE)
+        .collect();
+    if names.is_empty() {
+        return "  none.".to_string();
+    }
+    format!("  {}.", names.join(", "))
+}
+
+/// The complete canonical text for `policy`. The shell form is dropped for a
+/// worker the CLI gate refuses to let spawn: telling a `parent-only` worker to
+/// run `mx worker spawn` is advice its next command rejects.
+pub fn capability_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
+    let mut lines = vec![CAPABILITY_TITLE.to_string()];
+    lines.extend(capability_rule_lines());
+    if policy.allows("spawn_worker") {
+        lines.extend(capability_cli_lines());
+    }
+    lines.extend(capability_tool_lines_for(policy));
+    lines
+}
+
+/// Flatten bullet lines into one paragraph: a bullet loses its marker and a
+/// wrapped line loses its indent, so a single-line surface (a tool description,
+/// a TOML value) reads as prose instead of a mangled list.
+fn paragraph_of(lines: &[String]) -> String {
+    let mut out = String::new();
+    for raw in lines {
+        let text = raw.trim();
+        let text = text.strip_prefix("- ").unwrap_or(text);
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(text);
+    }
+    out
+}
+
+/// Just the rule, as one paragraph. A surface that takes a single line (an MCP
+/// tool description, a TOML value) still has to state the decision, because
+/// that is the text a model reads while it is choosing.
+pub fn capability_rule_paragraph() -> String {
+    paragraph_of(&capability_rule_lines())
+}
+
+/// One-line reminder for a harness that takes a single string and has no
+/// project context file of its own (Codex `developer_instructions`). The
+/// canonical title is dropped because this text already opens with the same
+/// information, and the value must stay on one line: `toml_string` does not
+/// escape newlines. The shell form is left out: the harness reading this has
+/// the tools themselves.
 pub fn prompt_note() -> String {
-    format!(
-        "You have the mx worker tools: {}. Use spawn_worker when work should run in its own persistent tmux session with a separate harness; use wait_workers instead of polling list_workers. Built-in subagents remain available for quick in-process tasks. The mx interface documents itself: run mx worker spawn --help and mx sandbox --help for the exact options.",
-        TOOL_NAMES.join(", ")
-    )
+    let mut lines = capability_rule_lines();
+    lines.extend(capability_tool_lines());
+    format!("You have the mx worker tools. {}", paragraph_of(&lines))
 }
 
 pub fn instructions_text() -> String {
@@ -146,28 +297,28 @@ pub fn tool_names_missing_from_instructions() -> Vec<&'static str> {
         .collect()
 }
 
-/// Instruction prose for MCP's `initialize` result, without the file markers.
+/// Instruction prose for the project context file, without the file markers.
+/// It renders the canonical parts so a worker told how to choose between a
+/// worker and a subagent does not read two different answers: the system
+/// prompt (the brief) and this file say the same thing.
 pub fn instructions_body() -> String {
     let mut out = String::new();
     out.push_str("## mx workers\n\n");
-    out.push_str(
-        "This project uses `mx` to run workers: isolated tmux sessions, each with its own\n",
-    );
-    out.push_str("harness. The native tools are ");
-    out.push_str(&TOOL_NAMES.join(", "));
-    out.push_str(".\n\n");
-    out.push_str("- Use `spawn_worker` for parallel work that should keep running in its own\n");
-    out.push_str(
-        "  session. Your built-in subagents still work and remain appropriate for quick\n",
-    );
-    out.push_str("  in-process tasks.\n");
-    out.push_str("- Use `wait_workers` to wait for them, then `list_workers` and\n");
-    out.push_str("  `read_worker` to inspect them.\n");
+    out.push_str("This project uses `mx` to run workers: isolated tmux sessions, each with its own\n");
+    out.push_str("harness.\n\n");
+    for line in capability_rule_lines() {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for line in capability_cli_lines() {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for line in capability_tool_lines() {
+        out.push_str(&line);
+        out.push('\n');
+    }
     out.push_str("- Each worker records its parent, so the dashboard shows the tree.\n");
-    out.push_str("- mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and\n");
-    out.push_str("  `mx worker --help` print the exact options and say which capabilities are\n");
-    out.push_str("  not implemented yet. Check them before working around a missing feature.\n");
-    out.push_str("- If the tools are unavailable, use the CLI: `mx worker spawn --name NAME --task \"...\"`.\n");
     out
 }
 
@@ -375,7 +526,7 @@ pub fn setup_in(
             // with the private copy below, and "mx install omp" is the repair.
             if installed.exists() {
                 let fresh = std::fs::read_to_string(&installed)
-                    .map(|text| text.contains(&extension_fingerprint()))
+                    .map(|text| omp_extension_is_current(&text))
                     .unwrap_or(false);
                 let usable = fresh || atomic_write(&installed, &omp_extension_body(&mx_s)).is_ok();
                 if usable {
@@ -1071,6 +1222,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A copy that kept the rule sentinel advertised the fallback description
+    /// while carrying a current-looking header whenever the hash covered only
+    /// the template. The header alone must never be enough.
+    #[test]
+    fn a_sentinel_bearing_extension_is_never_current() {
+        let injected = format!("{}\n{}", extension_fingerprint(), omp_extension_rule_body());
+        assert!(
+            !injected.contains(OMP_RULE_DECLARATION),
+            "the injected body must not keep the declaration sentinel"
+        );
+        assert!(omp_extension_is_current(&injected));
+        // Same header, rule never injected: what a template-only hash accepted.
+        let sentinel = format!(
+            "{}\n{}",
+            extension_fingerprint(),
+            include_str!("../tools/mx-omp.ts")
+        );
+        assert!(
+            !omp_extension_is_current(&sentinel),
+            "a body that kept {OMP_RULE_DECLARATION} must be refreshed"
+        );
+        assert!(!omp_extension_is_current("// generated by an older mx\n"));
+        // `replacen(..., 1)` fills the FIRST occurrence. If the guard ever moved
+        // above the declaration the guard would be filled instead, leaving
+        // `capabilityRule` as the literal sentinel and the extension dead on
+        // startup — and every assertion above would still pass.
+        let template = include_str!("../tools/mx-omp.ts");
+        let declaration = template.find(OMP_RULE_DECLARATION).expect("declaration gone");
+        let guard = template
+            .find("=== \"__MX_CAPABILITY_RULE__\"")
+            .expect("guard gone");
+        assert!(
+            declaration < guard,
+            "the rule declaration must come first: the guard now shadows the sentinel"
+        );
+        // And the generated body really lost it.
+        let body = omp_extension_body("mx");
+        assert!(
+            !body.contains(OMP_RULE_DECLARATION),
+            "the generated extension still carries the rule sentinel"
+        );
+        assert_eq!(
+            body.matches(&capability_rule_paragraph()).count(),
+            1,
+            "the canonical rule must appear exactly once in the generated extension"
+        );
+    }
+
+    /// The committed copy is what the project's own OMP sessions load, so it
+    /// has to carry the rule: a sentinel there means every model reading the
+    /// `spawn_worker` description gets the fallback instead of the decision.
+    #[test]
+    fn the_committed_extension_carries_the_rule() {
+        let tracked = include_str!("../.omp/extensions/mx-omp.ts");
+        assert!(!tracked.contains(OMP_RULE_DECLARATION), "the committed extension kept the sentinel");
+        assert!(
+            tracked.contains(&capability_rule_paragraph()),
+            "the committed extension lacks the canonical rule"
+        );
+    }
+
     #[test]
     fn pi_setup_loads_extension_and_project_mcp_file() {
         let root = std::env::temp_dir().join(format!("mx-mcppworker-{}", std::process::id()));
@@ -1243,6 +1455,175 @@ mod tests {
         assert!(prompt_note().contains("wait_workers"));
     }
 
+    fn brief_for(policy: &crate::policy::ToolPolicy) -> String {
+        let vars = crate::config::Vars {
+            name: "n",
+            task: "t",
+            dir: "/tmp",
+            session: "mx-n",
+            orchestrator: "main",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
+            home: "",
+            uid: "",
+            runtime: "",
+            objective: "",
+            objective_text: "",
+        };
+        crate::config::brief(&vars, policy)
+    }
+
+    /// A restricted worker must not read an inventory it cannot call: the brief
+    /// is rendered against the worker's own policy, because naming a tool every
+    /// call refuses is what makes a model keep retrying a hidden one.
+    #[test]
+    fn the_brief_names_only_the_tools_the_worker_may_call() {
+        let parent_only = brief_for(&crate::policy::ToolPolicy::parse("parent-only").unwrap());
+        assert!(parent_only.contains("message_parent."), "{parent_only}");
+        for hidden in crate::mcpconfig::TOOL_NAMES {
+            if *hidden == "message_parent" {
+                continue;
+            }
+            assert!(
+                !parent_only.contains(hidden),
+                "parent-only brief mentions {hidden}"
+            );
+        }
+        // And it drops the CLI form the gate refuses.
+        assert!(!parent_only.contains("mx worker spawn --name"), "{parent_only}");
+        // The unrestricted brief is the canonical one, unchanged.
+        let all = brief_for(&crate::policy::ToolPolicy::all());
+        for tool in crate::mcpconfig::TOOL_NAMES {
+            assert!(all.contains(tool), "the unrestricted brief omits {tool}");
+        }
+        // An empty allowlist reads as a sentence, not a colon with nothing after.
+        let none = brief_for(&crate::policy::ToolPolicy::from_names(Vec::<String>::new()));
+        assert!(none.contains("  none."), "{none}");
+    }
+
+    /// Codex takes the note as a one-line `developer_instructions = "..."` TOML
+    /// value and `toml_string` does not escape newlines, so a line break would
+    /// write a config Codex refuses to parse.
+    #[test]
+    fn codex_note_stays_on_one_line() {
+        let note = prompt_note();
+        assert!(!note.contains('\n'), "{note}");
+        assert!(!note.contains('\r'), "{note}");
+    }
+
+    /// The decision rule is the one thing every surface must state identically:
+    /// the brief, the Codex note, the MCP `spawn_worker` description and the
+    /// rule injected into the OMP extension. Wording them separately is what
+    /// let them contradict each other.
+    #[test]
+    fn every_surface_states_the_same_rule() {
+        // Lists keep their wrapping and bullet markers; single-line surfaces
+        // flatten them. Compare the flattened form of each.
+        fn flatten(text: &str) -> String {
+            let mut out = String::new();
+            for raw in text.lines() {
+                let line = raw.trim();
+                let line = line.strip_prefix("- ").unwrap_or(line);
+                if line.is_empty() {
+                    continue;
+                }
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(line);
+            }
+            out
+        }
+        let rule = capability_rule_paragraph();
+        let vars = crate::config::Vars {
+            name: "n",
+            task: "t",
+            dir: "/tmp",
+            session: "mx-n",
+            orchestrator: "main",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
+            home: "",
+            uid: "",
+            runtime: "",
+            objective: "",
+            objective_text: "",
+        };
+        for (surface, text) in [
+            ("brief", crate::config::brief(&vars, &crate::policy::ToolPolicy::all())),
+            ("codex note", prompt_note()),
+            ("spawn_worker description", crate::mcp::spawn_worker_description()),
+            ("omp extension", omp_extension_body("mx")),
+            ("project block", instructions_body()),
+        ] {
+            assert!(
+                flatten(&text).contains(&rule),
+                "{surface} does not state the canonical rule"
+            );
+        }
+        // And the parts are disjoint: the CLI form must not appear inside the
+        // rule, or a single-line surface would carry shell syntax it cannot use.
+        assert!(!rule.contains("mx worker spawn"), "{rule}");
+        assert!(
+            !rule.contains("mx worker --help"),
+            "the rule must state the decision, not point at the help pages: {rule}"
+        );
+        // The retired wording said the opposite of the rule ("built-in subagents
+        // remain available" without a criterion). `contains(&rule)` cannot
+        // notice a surface that states both, so ban the old sentences outright.
+        for (surface, text) in [
+            ("brief", crate::config::brief(&vars, &crate::policy::ToolPolicy::all())),
+            ("codex note", prompt_note()),
+            ("spawn_worker description", crate::mcp::spawn_worker_description()),
+            ("omp extension", omp_extension_body("mx")),
+            ("project block", instructions_body()),
+        ] {
+            for retired in [
+                "built-in subagents",
+                "Built-in subagents",
+                "still work normally",
+                "Complements built-in subagents",
+                "shares your context",
+                "describe when to use one",
+            ] {
+                assert!(
+                    !text.contains(retired),
+                    "{surface} still carries the retired wording `{retired}`"
+                );
+            }
+        }
+    }
+
+    /// The project's own copies are generated from this module. Without these
+    /// guards a wording change updates the Rust source and silently leaves the
+    /// committed `AGENTS.md` block and `.omp/extensions/mx-omp.ts` stating the
+    /// old rule, which is exactly the drift this consolidation removes.
+    #[test]
+    fn tracked_generated_files_match_their_source() {
+        let tracked = include_str!("../.omp/extensions/mx-omp.ts");
+        // The tracked copy is generated WITH the rule and WITHOUT the binary
+        // path: it must state the rule a model reads while deciding, and an
+        // absolute path would make every spawn rewrite a tracked file.
+        let expected = format!("{}\n{}", extension_fingerprint(), omp_extension_rule_body());
+        assert_eq!(
+            tracked, expected,
+            "run `mx install omp` in a scratch root; keep the header line, restore \
+             __MX_BIN__, and leave the injected rule in place"
+        );
+        assert!(
+            include_str!("../AGENTS.md").contains(&instructions_text()),
+            "regenerate the <!-- mx:begin --> block in AGENTS.md (mx install <harness>)"
+        );
+    }
+
     #[test]
     fn codex_timeout_outlives_wait_workers() {
         assert!(TOOL_TIMEOUT_SEC > WAIT_WORKERS_MAX_SEC);
@@ -1397,6 +1778,25 @@ fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) -> String {
 #[cfg(test)]
 mod codex_rewrite_tests {
     use super::*;
+
+    /// The exact note mx ships, through the exact serializer, back through the
+    /// exact string parser the config loader uses. `codex_note_stays_on_one_line`
+    /// only proves the note has no newline; this proves a Codex session actually
+    /// reads back the rule rather than a truncated or mis-escaped string.
+    #[test]
+    fn the_shipped_note_survives_the_codex_round_trip() {
+        let note = prompt_note();
+        let out = rewrite_codex_config("model = \"x\"\n", "\n[mcp_servers.mx]\ncommand = \"mx\"\n", &note);
+        let line = out
+            .lines()
+            .find_map(|l| l.strip_prefix("developer_instructions = "))
+            .expect("the note line is gone");
+        assert_eq!(
+            crate::config::unquote(line).unwrap(),
+            note,
+            "the Codex note does not survive its own TOML quoting"
+        );
+    }
 
     #[test]
     fn developer_instructions_stay_at_root() {
