@@ -1,68 +1,156 @@
 # Architecture
 
-## Module map and data flow
+mx is a dependency-free Rust binary (~13.4k lines across `src/`, plus a ~2.1k-line
+integration suite) that starts and supervises coding harnesses in tmux and
+renders a dashboard above them. This page is the map: read the flow, then only
+the module your task names. You should not need to read a source file end to
+end to find where a change belongs.
 
-`src/main.rs` parses argv and dispatches to one of: the static help pages, a CLI
-subcommand, the MCP server (`mx mcp`), or the dashboard event loop. The dashboard
-loop is `render -> draw -> read_input -> handle_key` against `/dev/tty`
-(`src/tui.rs` + `src/term.rs`); opening a worker suspends the terminal and runs
-`tmux attach`.
+## 30-second model
 
-Worker lifecycle verbs live in `src/worker.rs` and are the only code that computes a
-status transition. They read and write records through `src/registry.rs`, which owns
-the JSON store, the flock, and the tree order. Every tmux call goes through
-`src/tmux.rs`. `src/config.rs` loads the layered config and builds harness commands.
+- A **worker** is a detached tmux session plus one JSON record.
+- **tmux is the supervisor.** `mx` is a short-lived client; quitting the
+  dashboard leaves sessions running. There is no mx daemon (Prime has its own).
+- **By default, one project root = one registry = one tmux socket.** A linked
+  git worktree is its own root and therefore its own dashboard world.
+- **CLI text is the interface.** The static help pages in `src/main.rs` are
+  authoritative and answer before config loading.
+- **Tests pin the wire format.** `tests/integration.rs` drives a fake tmux script
+  and asserts on the argv log. Changing a command line is changing a contract.
 
-The MCP server (`src/mcp.rs`) is a line-framed stdio JSON-RPC server exposing eight
-worker tools. `src/mcpconfig.rs` wires those tools into each harness's own config
-(`mx install`) and writes the shared instructions block into AGENTS.md / CLAUDE.md.
-`src/prime.rs` bridges the Prime Agent daemon; `src/sandbox.rs` builds bubblewrap
-profiles; `src/policy.rs` is the mx-tools allowlist; `src/inbox.rs` reads the JSONL
-outbox a sandboxed worker writes and persists its cursor; `src/util.rs` holds the
-stateless helpers. `tools/mx-omp.ts` and `tools/mx-pi.ts` are extension templates
-embedded in the binary with `include_str!`.
+```text
+argv
+  -> parse globals (--root, --socket)
+  -> resolve root: --root > MX_PROJECT > nearest .git / .multiplexeur
+  -> load config: compiled defaults < global < project
+  -> dispatch
+       |-- static help page                        (src/main.rs)
+       |-- worker / registry / tmux verbs          (src/worker.rs et al.)
+       |-- mx mcp: stdio JSON-RPC tools            (src/mcp.rs)
+       |-- mx install / mx mcp install: wiring      (src/mcpconfig.rs)
+       `-- dashboard: render -> key -> tmux attach (src/tui.rs + src/term.rs)
+```
+
+A spawn flows through `worker::spawn`: wire MCP (`mcpconfig.rs`), build the
+harness command from `config.rs`, add the sandbox wrapper if requested, create
+the session through `tmux.rs` (plus the status hint and return-key binding),
+then persist the record through `registry.rs`. If the save fails, the new session
+is killed. A status change is computed only in `worker.rs`; the dashboard and
+MCP read the same records.
+
+## Module map
+
+Line counts are approximate and only to warn you about file size. Read a window
+around the function, not the file.
+
+| Module | ~Lines | Owns | Read when |
+|---|---:|---|---|
+| `src/main.rs` | 2160 | argv, global options, dispatch, static help pages, dashboard event loop, `mx install`/`restore` commands | adding/changing a command, flag, help text, or top-level flow |
+| `src/worker.rs` | 1290 | spawn, restart, restore, kill, wait, refresh; **all** status transitions; launch env | changing how a worker starts, stops, resumes, or reports status |
+| `src/registry.rs` | 1150 | `Worker` record, JSON store, flock, tree order, legacy records | changing the record shape, listing, ordering, or persistence |
+| `src/tmux.rs` | 405 | every tmux call: exact targets, new session, capture, send, panes, liveness | changing how mx talks to tmux; never call tmux elsewhere |
+| `src/config.rs` | 1530 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding a harness, arg, placeholder, or config key |
+| `src/tui.rs` + `src/term.rs` | 1660 + 440 | rendering, key handling, raw `/dev/tty`, ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
+| `src/mcp.rs` | 730 | `mx mcp` stdio JSON-RPC server and the eight worker tools | changing a tool's schema, result shape, or dispatch |
+| `src/mcpconfig.rs` | 1370 | per-harness MCP wiring, `mx install`/`mx mcp install`, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering | changing how a harness receives mx tools or project notes |
+| `src/policy.rs` | 230 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
+| `src/sandbox.rs` | 510 | bubblewrap profile parsing and argv construction | changing isolation, mounts, network, or socket masking |
+| `src/inbox.rs` | 590 | sandboxed worker `OUTBOX.jsonl` reader and persisted cursor | changing worker reporting or cursor semantics |
+| `src/prime.rs` | 790 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
+| `src/util.rs` | 560 | slug, fnv1a, atomic write, shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
+| `tests/integration.rs` | 2140 | fake tmux `PATH` shim, argv/JSON contract, end-to-end command tests | changing any argv, env var, launch flag, or JSON shape |
+| `tools/mx-omp.ts`, `tools/mx-pi.ts` | - | extension templates embedded with `include_str!` | changing native OMP/Pi tools; keep `__MX_BIN__` semantics |
+
+Dependency shape: `util` and `term` are leaves; `tmux` depends only on `util`.
+`config` and `registry` each depend on `util` plus one peer (`mcpconfig` and
+`inbox`). `worker` is the lifecycle hub and pulls in config, registry, tmux,
+sandbox, prime, inbox, mcpconfig and policy. `main` is the composition root: it
+may import every module, no module should import `main`. A few intentional
+cross-edges exist (`config` <-> `mcpconfig` for the shared `TOOL_NAMES` used in
+generated briefs, `registry` -> `inbox` for `has_outbox` in the list JSON); do
+not add new cycles to the leaves.
+
+## Where to change what
+
+| Task | Start | Then | Pinned by |
+|---|---|---|---|
+| Add or change a CLI command/flag | `src/main.rs` static help + parser + dispatch | the module that executes it | `tests/integration.rs` command tests |
+| Change spawn/restart argv, env, launch flags | `src/worker.rs` | `src/config.rs` placeholders, `src/sandbox.rs` wrapper | fake tmux log assertions |
+| Change a worker record or `list --json` | `src/registry.rs` | `src/main.rs` JSON output, `src/mcp.rs` tool result | `tests/integration.rs` JSON shape |
+| Change tmux behavior | `src/tmux.rs` | - | command tests |
+| Add a harness or built-in args | `src/config.rs` | `src/mcpconfig.rs` wiring, `mx doctor` | config tests |
+| Add/modify an MCP tool | `src/mcp.rs` | `src/policy.rs`, `src/mcpconfig.rs`, both `tools/*.ts` if native | policy + MCP tests |
+| Change the dashboard | `src/tui.rs`, `src/term.rs` | `src/main.rs` loop | tui injection test |
+| Change sandbox profiles | `src/sandbox.rs` | `mx sandbox --help` text | sandbox tests |
+| Change worker inbox | `src/inbox.rs` | `src/registry.rs` `has_outbox` field | inbox tests |
+| Change Prime | `src/prime.rs` | `docs/prime-sessions.md` | prime tests |
+| Change install/wiring | `src/mcpconfig.rs` | help text; never test against real global config (`mx install`, `mx mcp install`) | mcpconfig tests |
+
+## Invariants
+
+- **Zero third-party dependencies.** `Cargo.toml` lists none. Do not add one for
+  a helper that belongs in `util.rs`.
+- **Static help is the interface.** A missing flag is answered by `src/main.rs`
+  help text, not by guessing from the parser. Update both together.
+- **Status transitions live only in `worker.rs`.** Persistable statuses:
+  `running`, `waiting`, `done`, `error`, `paused`, `killed`; `exited` is
+  synthesized by refresh when the session is gone or every pane is dead.
+- **Every tmux call goes through `tmux.rs`**, and targets use exact matching
+  (`=name`, `=name:`). `has_session` is true for a dead pane; `session_live`
+  means a live harness.
+- **`tests/integration.rs` is the contract** for argv, env vars, launch flags and
+  JSON. Change the test with the behavior in the same commit.
+- **Sanitize before display.** Text from a worker record or config passes through
+  `util::sanitize_terminal_text` / `display_safe`.
+- **Placeholders are single-pass**: `{task} {name} {dir} {root} {session}
+  {orchestrator} {parent} {brief} {prime_session_file} {prime_session_id}
+  {home}`. Unknown placeholders stay literal.
+- **No machine-specific absolute paths in tracked files.** Use `MX_BIN`,
+  `<lab-dir>`, or a sentinel such as `__MX_BIN__`.
+- **OMP receives the brief only through `MX_BRIEF`**; `brief_args` stays `[]`
+  (the legacy vector is cleared at load).
 
 ## State, config, identity
 
-- Worker records live in `<root>/.multiplexeur/workers/<slug>-<16-hex-fnv1a>.json`, one
-  JSON object per worker, written atomically under an flock on
+- Worker records: `<root>/.multiplexeur/workers/<slug>-<16hex-fnv1a>.json`, one
+  JSON object each, written atomically under an flock on
   `.multiplexeur/workers.lock`. The filename is derived but not authoritative:
-  listing also matches by content, and legacy records under `.multiplexeur/agents/` are
-  still read. In this repository the records are tracked in git (`.gitignore` covers
-  only `agents/`, `mcp/`, `omp/` and `ORCHESTRATOR.md`).
-- `mx worker list --json` and MCP `list_workers` share the same one-line record shape;
-  change the two surfaces together.
-- Persistable statuses: running, waiting, done, error, paused, killed. `exited` is
-  synthesized by refresh when the session is gone or every pane is dead; a plain
-  listing does not write it back (Prime identity adoption is the one write a refresh
-  can perform).
-- Session names are `session_prefix` plus the first 36 slug characters, with a
-  `-<4 hex>` suffix appended when the slug was truncated or when slugify could only fall
-  back to `agent` (so two names that slugify alike still get distinct sessions).
+  listing also matches by content, and legacy records under
+  `.multiplexeur/agents/` are still read.
+- Worker records are local runtime state, not source. `.gitignore` covers the
+  generated `agents/`, `mcp/`, `omp/` and `ORCHESTRATOR.md`; `workers/` and
+  `workers.lock` are not ignored, so keep them out of commits explicitly. This
+  repository ships without a `.multiplexeur/` directory, and `mx init` creates
+  the optional project config when needed.
+- `mx worker list --json` and MCP `list_workers` share one record shape. Change
+  both surfaces together.
 - Config layering is per key: compiled defaults < global
-  `$XDG_CONFIG_HOME/multiplexeur/config.toml` < project `<root>/.multiplexeur/config.toml`.
-  `args = []` in a project file overrides non-empty built-in args.
+  `$XDG_CONFIG_HOME/multiplexeur/config.toml` < project
+  `<root>/.multiplexeur/config.toml`. `args = []` in a project file overrides
+  non-empty built-in args.
 - Root resolution: `--root` > `MX_PROJECT` > walk up to the nearest
-  `.multiplexeur/config.toml`, `.git` or `.multiplexeur`. Socket: `--socket` >
-  `general.socket` > `MX_TMUX_SOCKET` > `mx-<dir>-<hash8>`.
-- Workers receive MX_AGENT, MX_WORKER, MX_AGENT_SESSION, MX_ORCHESTRATOR, MX_PROJECT,
-  MX_PARENT, MX_DEPTH, MX_BRIEF, MX_BIN, MX_TMUX_SOCKET and MX_TOOLS in their session
-  environment.
-- `mx --version` and the MCP `serverInfo` report `MX_VERSION`, composed by `build.rs` from
-  the Cargo version plus the git commit count and short hash
-  (for example `0.1.0+15.c9fb147d`, with a `.dirty` suffix on an unclean
-  tree); without git it is the bare Cargo version.
+  `.multiplexeur/config.toml`, `.git` or `.multiplexeur`.
+- Socket resolution: `--socket` > `general.socket` > `MX_TMUX_SOCKET` >
+  `mx-<dir>-<hash8>`. By default, one tmux server per project root.
+- Session names: `session_prefix` plus the first 36 slug characters, with a
+  `-<4 hex>` suffix when the slug was truncated or slugify fell back to `agent`.
+- Workers receive `MX_AGENT`, `MX_WORKER`, `MX_AGENT_SESSION`, `MX_ORCHESTRATOR`,
+  `MX_PROJECT`, `MX_PARENT`, `MX_DEPTH`, `MX_BRIEF`, `MX_BIN`,
+  `MX_TMUX_SOCKET` and `MX_TOOLS`.
+- `mx --version` and MCP `serverInfo` report `MX_VERSION`, composed by `build.rs`
+  from the Cargo version plus the git commit count and short hash, with
+  `.dirty` on an unclean tree. A worktree build therefore identifies its branch
+  commit, which is how you tell it apart from the installed binary.
 
 ## Sessions and isolation
 
-Each worker is a detached tmux session named `<session_prefix><slug>`, started in the
-chosen directory with the MX_* environment above. `MX_PARENT` is the mx agent that
-created it and is what draws the dashboard tree. The command runs through the tmux
-server's shell, so the harness gets a real terminal; `remain-on-exit` keeps the final
-output visible, and `mx worker restart` replaces it.
+Each worker is a detached tmux session named `<session_prefix><slug>`, started in
+the chosen directory with the MX_* environment above. `MX_PARENT` records the mx
+agent that created it and draws the dashboard tree. The command runs through the
+tmux server's shell, so the harness gets a real terminal. `remain-on-exit` keeps
+the final output visible; `mx worker restart` replaces the session.
 
-Workers live in the tmux server, not in the `mx` process. Quitting the dashboard with
-`q` leaves every worker running; only the dashboard disappears.
+Workers live in the tmux server, not in the `mx` process:
 
 | Event | Session | Record on disk |
 |---|---|---|
@@ -70,7 +158,53 @@ Workers live in the tmux server, not in the `mx` process. Quitting the dashboard
 | close the terminal | keeps running | yes |
 | reboot | gone | yes |
 
-Isolation profiles (`[sandboxes.NAME]`, bubblewrap) and tool policies
-(`--mx-tools all|parent-only|LIST`) are documented in README.md. A worker can narrow a
-child's policy but never widen it. See `docs/prime-sessions.md` for the Prime session
-model.
+`mx restore` recreates workers whose session vanished, parents first; it skips
+`done`/`killed` records and leaves live sessions alone. `general.restore_on_start`
+runs it with the dashboard.
+
+Sandbox profiles (`[sandboxes.NAME]`, bubblewrap) and tool policies
+(`--mx-tools all|parent-only|LIST`) are documented by the CLI:
+`mx sandbox --help` and `mx worker spawn --help`. A worker can narrow a child's
+policy but never widen it. Prime's session model is in
+`docs/prime-sessions.md`.
+
+## Testing
+
+`cargo test --offline` is the gate (~14s). It needs `python3` and `sh` on PATH,
+but no tmux and no real harness.
+
+- Unit tests live beside the code (`#[cfg(test)]` in the module).
+- `tests/integration.rs` prepends a fake `tmux` script to PATH and asserts on
+  the argv it logged. That log is the contract for spawn/restart/kill/send,
+  sandbox wrapping, MCP wiring, installs and JSON output.
+- Dashboard tests include a terminal-injection test; keep it green when touching
+  `tui.rs` or `util::sanitize_terminal_text`.
+
+Run a focused test first, then the full suite:
+
+```sh
+cargo test --offline --test integration <filter>
+cargo test --offline
+```
+
+## Reading strategy
+
+For a typical task, read `AGENTS.md`, then this page's task router, then the
+named module around the relevant function:
+
+```sh
+rg -n "fn spawn|struct SpawnRequest|const WORKER_SPAWN_HELP" src/
+```
+
+Read `target/`, `.git/`, home-directory harness configs and sibling checkouts
+only when the task is explicitly about them; they are not part of the source
+map. Do not open a 2000-line file whole to find one function.
+
+## Documentation map
+
+- `docs/dev-workflow.md` - worktree loop, local binary, no global install,
+  exploration budget, cleanup.
+- `docs/sharp-edges.md` - verified gotchas: CLI parsing, tmux matching, slugs,
+  placeholders, OMP, Prime.
+- `docs/prime-sessions.md` - Prime session identity, discovery, resume.
+- `docs/architecture.md` - this map.

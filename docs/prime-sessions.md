@@ -17,7 +17,7 @@ The upstream repository is the harness documentation today. The Prime
 Intellect documentation site covers training, inference, and the platform API;
 `https://docs.primeintellect.ai/prime-agent` returns 404, as do the
 `prime-agent` paths on `primeintellect.ai` and `app.primeintellect.ai`. The harness's own
-documentation is `README.md` and the per-crate `README.md` files in the
+documentation is Prime Agent's `README.md` and the per-crate `README.md` files in the
 repository, especially `crates/pa-daemon/README.md` (session supervision) and
 `crates/pa-cli/README.md` (CLI and daemon client).
 
