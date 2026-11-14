@@ -29,7 +29,7 @@ const STATUS_TOOL: &str = "set_worker_status";
 pub const STATUS_SELF: &str = "set_worker_status:self";
 
 /// Names accepted by `--mx-tools` in canonical order. `TOOL_NAMES` stays the
-/// eight MCP tools so `tools/list` and per-harness wiring do not advertise a
+/// nine MCP tools so `tools/list` and per-harness wiring do not advertise a
 /// tool the server cannot serve.
 pub fn known_tools() -> Vec<&'static str> {
     TOOL_NAMES

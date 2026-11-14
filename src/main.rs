@@ -482,9 +482,14 @@ Usage:
   mx mcp          run the MCP server on stdio (harnesses start this themselves)
   mx mcp install  prepare the MCP wiring for every configured harness
 
-The tools are spawn_worker, wait_workers, list_workers, read_worker,
-message_worker, message_parent, message_children and set_worker_status.
-spawn_worker accepts name, task, harness, directory, sandbox and mx_tools.
+The tools are spawn_worker, spawn_team, wait_workers, list_workers,
+read_worker, message_worker, message_parent, message_children and
+set_worker_status.
+spawn_worker accepts name, task, harness, directory, sandbox, mx_tools and
+objective. spawn_team accepts the same spec-level arguments plus a workers array
+and starts the whole team in one call. read_worker takes inbox: true to read a
+worker's reports instead of its terminal, and wait_workers takes an objective or
+a parent to join a whole group.
 "#;
 
 const DASHBOARD_HELP: &str = r#"mx — the worker dashboard

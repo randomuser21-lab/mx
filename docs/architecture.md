@@ -47,21 +47,21 @@ around the function, not the file.
 
 | Module | ~Lines | Owns | Read when |
 |---|---:|---|---|
-| `src/main.rs` | 2160 | argv, global options, dispatch, static help pages, dashboard event loop, `mx install`/`restore` commands | adding/changing a command, flag, help text, or top-level flow |
-| `src/worker.rs` | 1290 | spawn, restart, restore, kill, wait, refresh; **all** status transitions; launch env | changing how a worker starts, stops, resumes, or reports status |
-| `src/registry.rs` | 1150 | `Worker` record, JSON store, flock, tree order, legacy records | changing the record shape, listing, ordering, or persistence |
-| `src/tmux.rs` | 405 | every tmux call: exact targets, new session, capture, send, panes, liveness | changing how mx talks to tmux; never call tmux elsewhere |
-| `src/config.rs` | 1530 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding a harness, arg, placeholder, or config key |
-| `src/tui.rs` + `src/term.rs` | 1660 + 440 | rendering, key handling, raw `/dev/tty`, ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
-| `src/mcp.rs` | 730 | `mx mcp` stdio JSON-RPC server and the nine worker tools | changing a tool's schema, result shape, or dispatch |
-| `src/mcpconfig.rs` | 1370 | per-harness MCP wiring, `mx install`/`mx mcp install`, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering | changing how a harness receives mx tools or project notes |
-| `src/policy.rs` | 230 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
-| `src/sandbox.rs` | 510 | bubblewrap profile parsing and argv construction | changing isolation, mounts, network, or socket masking |
-| `src/inbox.rs` | 640 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor | changing worker reporting or cursor semantics |
-| `src/objective.rs` | 190 | shared objective document: slug, `.multiplexeur/objectives/<slug>.md`, brief text | changing how a team shares one goal |
+| `src/main.rs` | 3270 | argv, global options, dispatch, static help pages, dashboard event loop, `mx install`/`restore` commands | adding/changing a command, flag, help text, or top-level flow |
+| `src/worker.rs` | 2160 | spawn, spawn_team, restart, restore, kill, wait, refresh; **all** status transitions; launch env | changing how a worker starts, stops, resumes, or reports status |
+| `src/registry.rs` | 1340 | `Worker` record, JSON store, flock, tree order, legacy records | changing the record shape, listing, ordering, or persistence |
+| `src/tmux.rs` | 425 | every tmux call: exact targets, new session, capture, send, panes, liveness | changing how mx talks to tmux; never call tmux elsewhere |
+| `src/config.rs` | 1740 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding a harness, arg, placeholder, or config key |
+| `src/tui.rs` + `src/term.rs` | 1740 + 440 | rendering, key handling, raw `/dev/tty`, ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
+| `src/mcp.rs` | 1030 | `mx mcp` stdio JSON-RPC server and the nine worker tools | changing a tool's schema, result shape, or dispatch |
+| `src/mcpconfig.rs` | 1440 | per-harness MCP wiring, `mx install`/`mx mcp install`, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering | changing how a harness receives mx tools or project notes |
+| `src/policy.rs` | 400 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
+| `src/sandbox.rs` | 1010 | bubblewrap profile parsing and argv construction | changing isolation, mounts, network, or socket masking |
+| `src/inbox.rs` | 660 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor | changing worker reporting or cursor semantics |
+| `src/objective.rs` | 155 | shared objective document: slug, `.multiplexeur/objectives/<slug>.md`, brief text | changing how a team shares one goal |
 | `src/prime.rs` | 790 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
 | `src/util.rs` | 560 | slug, fnv1a, atomic write, shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
-| `tests/integration.rs` | 2140 | fake tmux `PATH` shim, argv/JSON contract, end-to-end command tests | changing any argv, env var, launch flag, or JSON shape |
+| `tests/integration.rs` | 3620 | fake tmux `PATH` shim, argv/JSON contract, end-to-end command tests | changing any argv, env var, launch flag, or JSON shape |
 | `tools/mx-omp.ts`, `tools/mx-pi.ts` | - | extension templates embedded with `include_str!` | changing native OMP/Pi tools; keep `__MX_BIN__` semantics |
 
 Dependency shape: `util` and `term` are leaves; `tmux` depends only on `util`.
@@ -107,8 +107,8 @@ not add new cycles to the leaves.
 - **Sanitize before display.** Text from a worker record or config passes through
   `util::sanitize_terminal_text` / `display_safe`.
 - **Placeholders are single-pass**: `{task} {name} {dir} {root} {session}
-  {orchestrator} {parent} {brief} {prime_session_file} {prime_session_id}
-  {home}`. Unknown placeholders stay literal.
+  {orchestrator} {parent} {brief} {objective} {prime_session_file}
+  {prime_session_id} {home}`. Unknown placeholders stay literal.
 - **No machine-specific absolute paths in tracked files.** Use `MX_BIN`,
   `<lab-dir>`, or a sentinel such as `__MX_BIN__`.
 - **OMP receives the brief only through `MX_BRIEF`**; `brief_args` stays `[]`
