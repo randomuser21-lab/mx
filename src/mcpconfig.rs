@@ -286,7 +286,7 @@ pub fn setup_in(
                     .map_err(|e| format!("cannot create {}: {}", parent_dir.display(), e))?;
             }
             let existing = std::fs::read_to_string(&file).unwrap_or_default();
-            let body = merge_prime_settings(&existing, &mx_s, root)
+            let body = merge_prime_settings(&existing, &mx_s)
                 .map_err(|e| format!("cannot update {}: {}", file.display(), e))?;
             atomic_write(&file, &body)
                 .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
@@ -676,11 +676,13 @@ fn prime_agent_dir_from(
 ///
 /// The model reaches the tools through `await mcp.call_tool("mx", ...)`.
 /// Prime passes only a short allowlist of environment variables to a stdio
-/// child, so the worker identity arrives through `env` references
-/// (`{"MX_AGENT": {"env": "MX_AGENT"}}`): Prime copies each referenced
-/// variable from its own environment, which is the worker's. The entry is
-/// global because Prime ignores project-scoped `mcpServers`.
-fn merge_prime_settings(existing: &str, mx: &str, root: &Path) -> Result<String, String> {
+/// child, so the worker identity and its project arrive through `env`
+/// references (`{"MX_AGENT": {"env": "MX_AGENT"}}`): Prime copies each
+/// referenced variable from its own environment, which is the worker's. The
+/// entry is global because Prime ignores project-scoped `mcpServers`, so it
+/// must not pin `--root` or `cwd`: a pinned root sent a worker's siblings in
+/// another project to the wrong registry.
+fn merge_prime_settings(existing: &str, mx: &str) -> Result<String, String> {
     let mut value = if existing.trim().is_empty() {
         Json::Object(Vec::new())
     } else {
@@ -713,15 +715,11 @@ fn merge_prime_settings(existing: &str, mx: &str, root: &Path) -> Result<String,
     let entry = Json::Object(vec![
         ("type".into(), Json::String("stdio".into())),
         ("command".into(), Json::String(mx.to_string())),
-        (
-            "args".into(),
-            Json::Array(vec![
-                Json::String("mcp".into()),
-                Json::String("--root".into()),
-                Json::String(root.display().to_string()),
-            ]),
-        ),
-        ("cwd".into(), Json::String(root.display().to_string())),
+        // No `--root`/`cwd`: this is a user-level file shared by every project.
+        // MX_PROJECT is copied from the worker's own environment, so an
+        // mx-spawned worker resolves its project; a standalone Prime falls back
+        // to the process working directory.
+        ("args".into(), Json::Array(vec![Json::String("mcp".into())])),
         (
             "env".into(),
             Json::Object(vec![
@@ -732,6 +730,10 @@ fn merge_prime_settings(existing: &str, mx: &str, root: &Path) -> Result<String,
                 (
                     "MX_PARENT".into(),
                     Json::Object(vec![("env".into(), Json::String("MX_PARENT".into()))]),
+                ),
+                (
+                    "MX_PROJECT".into(),
+                    Json::Object(vec![("env".into(), Json::String("MX_PROJECT".into()))]),
                 ),
             ]),
         ),
@@ -803,7 +805,7 @@ pub fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, 
             })?;
             let existing = std::fs::read_to_string(&file).unwrap_or_default();
             let mx = mx_binary().display().to_string();
-            let body = merge_prime_settings(&existing, &mx, root)?;
+            let body = merge_prime_settings(&existing, &mx)?;
             atomic_write(&file, &body)
                 .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
             let mut files = vec![file];
@@ -814,14 +816,17 @@ pub fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, 
             let home = codex_home()?;
             let config = home.join("config.toml");
             let mx = mx_binary().display().to_string();
-            let root_s = root.display().to_string();
             let block = format!(
                 // `approve` is inert under an `approval_policy = "never"`
                 // worker; it still guards a globally installed server running
                 // with an interactive policy.
-                "\n[mcp_servers.mx]\ncommand = {}\nargs = [\"mcp\", \"--root\", {}]\nstartup_timeout_sec = 10\ntool_timeout_sec = {}\nenabled_tools = {}\ndefault_tools_approval_mode = \"approve\"\n",
+                // No `--root`: this file is the *global* Codex config, so a
+                // pinned root sent every Codex session on the machine — in any
+                // project — to the registry of the directory where mx install
+                // first ran. Codex gives the stdio child its own working
+                // directory, and `mx mcp` then walks up to the nearest project.
+                "\n[mcp_servers.mx]\ncommand = {}\nargs = [\"mcp\"]\nstartup_timeout_sec = 10\ntool_timeout_sec = {}\nenabled_tools = {}\ndefault_tools_approval_mode = \"approve\"\n",
                 toml_string(&mx),
-                toml_string(&root_s),
                 TOOL_TIMEOUT_SEC,
                 enabled_tools_toml(&crate::policy::ToolPolicy::all()),
             );
@@ -925,11 +930,9 @@ mod tests {
 
     #[test]
     fn prime_merges_settings_without_losing_user_values() {
-        let root = temp_root("mcpp");
         let text = merge_prime_settings(
             r#"{"defaultProvider":"groq","compaction":{"thresholdPercent":0.75},"mcpServers":{"other":{"type":"stdio","command":"/bin/true","args":[]}}}"#,
             "/opt/mx",
-            &root,
         )
         .unwrap();
         // Pretty output must stay valid JSON, including the preserved float.
@@ -939,8 +942,13 @@ mod tests {
         assert!(text.contains("0.75"), "{text}");
         assert!(text.contains("\"other\""), "{text}");
         assert!(text.contains("\"mx\""), "{text}");
+        // The user-level entry must stay project-agnostic: a pinned root sent
+        // every Prime worker on the machine to one project's registry.
+        assert!(!text.contains("--root"), "{text}");
+        assert!(!text.contains("\"cwd\""), "{text}");
         // Prime only forwards a short allowlist to stdio children, so identity
-        // travels as env references resolved from the worker's environment.
+        // and the project travel as env references resolved from the worker's
+        // own environment.
         let parsed = Json::parse(&text).unwrap();
         let servers = parsed
             .as_object()
@@ -958,7 +966,7 @@ mod tests {
             .find(|(k, _)| k == "env")
             .and_then(|(_, v)| v.as_object())
             .unwrap();
-        for name in ["MX_AGENT", "MX_PARENT"] {
+        for name in ["MX_AGENT", "MX_PARENT", "MX_PROJECT"] {
             let reference = env
                 .iter()
                 .find(|(k, _)| k == name)
@@ -968,7 +976,6 @@ mod tests {
             assert_eq!(reference[0].0, "env", "{text}");
             assert_eq!(reference[0].1.as_str(), Some(name), "{text}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1011,11 +1018,11 @@ mod tests {
 
     #[test]
     fn prime_setup_accepts_an_empty_mcp_servers_table() {
-        let root = temp_root("mcppe");
-        let text = merge_prime_settings(r#"{"mcpServers":{}}"#, "/opt/mx", &root).unwrap();
+        let text = merge_prime_settings(r#"{"mcpServers":{}}"#, "/opt/mx").unwrap();
         assert!(text.contains("\"mx\""), "{text}");
-        assert!(text.contains("--root"), "{text}");
-        let _ = std::fs::remove_dir_all(&root);
+        // No pinned root or cwd: the entry is global and project-agnostic.
+        assert!(!text.contains("--root"), "{text}");
+        assert!(!text.contains("\"cwd\""), "{text}");
     }
 
     #[test]
