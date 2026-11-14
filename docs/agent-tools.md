@@ -121,15 +121,33 @@ Any other configured harness gets no mx wiring (`setup_in` returns no args and n
 files); its agent can still use the CLI.
 
 Prime reaches the tools through its own MCP call surface, which the brief spells
-out as `await mcp.call_tool("mx", name, args)`. OMP additionally appends a
-one-line reminder of the tool names, plus `MX_BRIEF`, to the system prompt in
-`before_agent_start`, so the tools are known even when the project has no
-`AGENTS.md`. For the other harnesses the same reminder lives in MCP's
-`initialize.instructions` (restricted workers also get a line naming the tools
-their policy allows), in the `<!-- mx:begin -->` block that
-`mx install <harness>` writes to `AGENTS.md`/`CLAUDE.md`, and in the
-spawn-time brief. `mx mcp install` only prepares server wiring; it does not
-write instructions.
+out as `await mcp.call_tool("mx", name, args)`. OMP additionally appends the
+*effective* tool subset (its own registration, so a restricted worker sees only
+what it can call) plus `MX_BRIEF` to the system prompt in `before_agent_start`,
+so the tools are known even when the project has no `AGENTS.md`.
+
+The canonical capability text - when a worker beats a built-in subagent, how to
+start one, how to call the tools - lives once, in `src/mcpconfig.rs`
+(`capability_rule_lines` / `capability_cli_lines` / `capability_tool_lines` and
+the flattened `capability_rule_paragraph`). Each surface renders the parts it
+can carry, so none of them can drift:
+
+| Surface | What it carries |
+|---|---|
+| The spawn-time brief (system prompt, `MX_BRIEF`) | everything: title, rule, CLI form, tool inventory |
+| `AGENTS.md`/`CLAUDE.md` `<!-- mx:begin -->` block written by `mx install` | everything, for a harness started outside mx |
+| Codex `developer_instructions` | the rule and tool inventory, flattened to one line (`toml_string` cannot escape newlines) |
+| MCP `initialize.instructions` | only the tool list, or for a restricted worker only its allowed subset: the prose is already in the brief above it |
+| `spawn_worker` tool description (MCP and OMP) | the flattened rule, because that is the text a model reads while deciding |
+| OMP `before_agent_start` | only the effective tool subset; the rule arrives in `MX_BRIEF` |
+
+A copy of the extension that still carries the `__MX_CAPABILITY_RULE__` sentinel
+is treated as stale and refreshed: the header alone does not prove the rule was
+injected, and without it the `spawn_worker` description falls back to a short
+sentence. The committed `.omp/extensions/mx-omp.ts` therefore holds the injected
+rule with the binary path left as its sentinel.
+
+`mx mcp install` only prepares server wiring; it does not write instructions.
 
 ## Identity and environment
 

@@ -958,7 +958,7 @@ fn parse_string(value: &str) -> Result<String, String> {
     unquote(v)
 }
 
-fn unquote(v: &str) -> Result<String, String> {
+pub(crate) fn unquote(v: &str) -> Result<String, String> {
     let v = v.trim();
     if v.starts_with('"') || v.starts_with('\'') {
         let quote = v.chars().next().unwrap();
@@ -1255,6 +1255,9 @@ Configuration: .multiplexeur/config.toml
 /// The brief passed to every harness started by mx. Most harnesses receive it
 /// through `brief_args`; OMP receives it through `MX_BRIEF`. It introduces mx
 /// workers as an additional capability; built-in subagents remain available.
+/// The capability section comes from [`crate::mcpconfig::capability_lines`], so
+/// the system prompt, the project context file and the Codex note cannot drift
+/// apart again.
 pub fn brief(vars: &Vars) -> String {
     let parent = if vars.parent.is_empty() {
         "none (root)"
@@ -1266,27 +1269,12 @@ pub fn brief(vars: &Vars) -> String {
     } else {
         vars.orchestrator
     };
-    [
+    let mut lines = vec![
         format!("You are mx worker {} working in {}.", vars.name, vars.dir),
         String::new(),
-        "mx workers (an extra capability, alongside your normal subagents):".to_string(),
-        "- A worker is an isolated tmux session with its own harness, visible in".to_string(),
-        "  the mx dashboard and able to keep running after this turn.".to_string(),
-        "- Start one with:".to_string(),
-        "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
-        "- HARNESS is claude, codex, prime, pi or omp; NAME is a short role name.".to_string(),
-        "- Add `--sandbox PROFILE` to run it inside bubblewrap, and".to_string(),
-        "  `--mx-tools parent-only` to let it answer you and nothing else.".to_string(),
-        "- The interface is documented by mx itself: `mx worker spawn --help`,".to_string(),
-        "  `mx sandbox --help` and `mx worker --help` print the exact options, and".to_string(),
-        "  say plainly which capabilities are not implemented yet.".to_string(),
-        "- Wait for them with the `wait_workers` tool instead of polling `list_workers` in a loop."
-            .to_string(),
-        "- Native mx tools are wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(),
-        format!("  {}.", crate::mcpconfig::TOOL_NAMES.join(", ")),
-        "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),
-        "- Your built-in subagents and task tool still work normally. Use them for".to_string(),
-        "  quick in-process work, and mx workers when you want a separate session.".to_string(),
+    ];
+    lines.extend(crate::mcpconfig::capability_lines());
+    lines.extend([
         "- When your own task is finished, set your status to done and stop.".to_string(),
         String::new(),
         format!(
@@ -1298,8 +1286,8 @@ pub fn brief(vars: &Vars) -> String {
             "Parent: {}. Orchestrator session: {}.",
             parent, orchestrator
         ),
-    ]
-    .join("\n")
+    ]);
+    lines.join("\n")
 }
 
 #[cfg(test)]

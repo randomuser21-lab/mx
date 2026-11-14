@@ -2,18 +2,31 @@
 ## mx workers
 
 This project uses `mx` to run workers: isolated tmux sessions, each with its own
-harness. The native tools are spawn_worker, wait_workers, list_workers, read_worker, message_worker, message_parent, message_children, set_worker_status.
+harness.
 
-- Use `spawn_worker` for parallel work that should keep running in its own
-  session. Your built-in subagents still work and remain appropriate for quick
-  in-process tasks.
-- Use `wait_workers` to wait for them, then `list_workers` and
-  `read_worker` to inspect them.
-- Each worker records its parent, so the dashboard shows the tree.
+- A subagent is your harness's own helper: the harness runs it for a task
+  and hands you the result. Use one for exploration, search, mechanical
+  edits and fan-out.
+- A worker is an isolated tmux session with its own harness, context window and
+  terminal: it keeps running after your turn, mx tracks it and the user can
+  watch or steer it in the dashboard, and `--harness` can run a different
+  harness. Use one when the work must outlive this turn, when the user should
+  watch or steer it, or when it needs its own context window.
+- Start one with:
+    mx worker spawn --name NAME --harness HARNESS --task "..."
+- HARNESS is claude, codex, prime, pi or omp; NAME is a short role name.
+- Add `--sandbox PROFILE` to run it inside bubblewrap, and `--mx-tools
+  parent-only` to let it answer you and nothing else.
+- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi and OMP:
+  spawn_worker, wait_workers, list_workers, read_worker, message_worker, message_parent, message_children, set_worker_status.
+- Prime Agent reaches them through `await mcp.call_tool("mx", name, args)`.
+- Wait for workers with the `wait_workers` tool, not by polling `list_workers`
+  in a loop.
 - mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and
-  `mx worker --help` print the exact options and say which capabilities are
-  not implemented yet. Check them before working around a missing feature.
-- If the tools are unavailable, use the CLI: `mx worker spawn --name NAME --task "..."`.
+  `mx worker --help` print the exact options. A flag that is not
+  implemented is refused with `not implemented yet`, and `mx sandbox --help`
+  lists that surface's missing pieces.
+- Each worker records its parent, so the dashboard shows the tree.
 <!-- mx:end -->
 
 # multiplexeur

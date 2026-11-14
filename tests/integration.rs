@@ -1285,6 +1285,17 @@ fn omp_extension_carries_the_brief_and_headless_approvals() {
         "runMx must keep stderr out of successful JSON output"
     );
     assert_eq!(source.matches("approval: { tier:").count(), 5);
+    // The prompt must list what this session registered. A hand-written
+    // inventory here named tools the worker's policy refuses (and would drift
+    // from `TOOL_NAMES` the moment one is added).
+    assert!(
+        source.contains("registered.join(\", \")"),
+        "the before_agent_start note must list the tools this session registered"
+    );
+    assert!(
+        !source.contains("message_children, set_worker_status\""),
+        "the extension must not carry its own tool inventory"
+    );
     for tool in [
         "spawn_worker",
         "message_worker",
