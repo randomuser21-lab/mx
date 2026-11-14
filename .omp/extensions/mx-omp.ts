@@ -1,4 +1,4 @@
-// mx-extension-schema: aa9117d6d71cb8cb
+// mx-extension-schema: 4e0a6a0b933095a1
 /**
  * Native OMP extension: exposes mx workers as first-class tools.
  *
@@ -9,8 +9,6 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 // mx rewrites the placeholder below with the absolute path of the binary when
 // installing the extension, so it works even when mx is not on PATH.
-// Keep the sentinel: the copy resolves `mx` from MX_BIN or PATH, so it never
-// bakes a machine-specific install path into a committed file.
 const MX_BIN = "__MX_BIN__";
 // mx may also rewrite the worker name below when it installs one extension per
 // worker. The sentinel means "not installed for a specific worker".
@@ -78,11 +76,15 @@ export default function mxExtension(pi: ExtensionAPI) {
   // `MX_TOOLS` carries the worker's policy. Registering a tool the policy
   // forbids would leak it into the model's tool list even though mx would
   // refuse the call, so the extension filters at registration time.
-  const allowed = (process.env.MX_TOOLS || "")
+  const policySpec = process.env.MX_TOOLS;
+  const allowed = (policySpec ?? "")
     .split(",")
     .map(name => name.trim())
     .filter(Boolean);
-  const unrestricted = allowed.length === 0 || allowed.includes("all");
+  // Unset means a standalone install with no mx policy. `none` is an explicit
+  // empty allowlist and must register nothing; an empty value is also treated
+  // as deny-all now that worker.rs serializes an empty policy as `none`.
+  const unrestricted = policySpec === undefined || allowed.includes("all");
   const permits = (name: string) => unrestricted || allowed.includes(name);
   const registerTool = (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => {
     if (permits(tool.name)) pi.registerTool(tool);
@@ -116,7 +118,7 @@ export default function mxExtension(pi: ExtensionAPI) {
         .string()
         .optional()
         .describe(
-          "Which mx tools the worker may call: all, parent-only, or a comma-separated " +
+          "Which mx tools the worker may call: all, parent-only, none, or a comma-separated " +
             "list. A child can only narrow its parent policy.",
         ),
     }),
@@ -257,7 +259,7 @@ export default function mxExtension(pi: ExtensionAPI) {
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
       const children = await runMx(
-        [...rootArgs(), "worker", "list", "--json"],
+        [...rootArgs(), "worker", "children", "--json"],
         ctx.cwd || base,
         signal,
       );
@@ -269,7 +271,10 @@ export default function mxExtension(pi: ExtensionAPI) {
         const raw = JSON.parse(children.output);
         rows = Array.isArray(raw) ? (raw as Row[]) : ((raw.workers ?? []) as Row[]);
       } catch {
-        return { content: [{ type: "text", text: "cannot list workers" }], isError: true };
+        return {
+          content: [{ type: "text", text: children.output || "cannot list workers" }],
+          isError: true,
+        };
       }
       const me = workerName();
       if (!me) {
@@ -317,13 +322,15 @@ export default function mxExtension(pi: ExtensionAPI) {
       "Use this instead of calling list_workers in a loop.",
     parameters: z.object({
       names: z.array(z.string()).optional(),
-      timeout_seconds: z.number().optional(),
+      timeout_seconds: z.number().int().min(1).max(120).optional(),
     }),
     approval: "read",
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
       const args = [...rootArgs(), "worker", "wait"];
-      if (params.timeout_seconds) args.push("--timeout", String(params.timeout_seconds));
+      if (params.timeout_seconds !== undefined) {
+        args.push("--timeout", String(params.timeout_seconds));
+      }
       if (params.names?.length) args.push(...params.names);
       const r = await runMx(args, ctx.cwd || base, signal);
       return {
@@ -364,7 +371,7 @@ export default function mxExtension(pi: ExtensionAPI) {
     const names = unrestricted
       ? "spawn_worker, wait_workers, list_workers, read_worker, message_worker, " +
         "message_parent, message_children, set_worker_status"
-      : allowed.join(", ");
+      : allowed.join(", ") || "none";
     const note =
       `You have the mx worker tools: ${names}. ` +
       "Use spawn_worker when work should run in its own persistent tmux " +
