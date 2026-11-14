@@ -268,6 +268,7 @@ pub fn tool_for_command<'a>(
         "submit-result" | "submit_result" | "submit" => Some("message_parent"),
         "wait" => Some("wait_workers"),
         "spawn" | "new" | "start" => Some("spawn_worker"),
+        "spawn-team" | "spawn_team" | "team" => Some("spawn_team"),
         // `mx back` and `mx worker open` move the attached tmux client. A
         // worker allowed to run them can take over the orchestrator's
         // terminal, so they are one navigation capability.

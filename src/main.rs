@@ -37,6 +37,7 @@ Usage:
   mx worker spawn --name NAME [--harness H] [--task TEXT] [-d DIR]
                     [--sandbox PROFILE] [--mx-tools all|parent-only|none|LIST]
                     [--objective NAME] [--open]
+  mx worker spawn-team --file SPEC.json  start a whole team from one spec
   mx worker open NAME       jump into a worker session
   mx worker send NAME TEXT  send a prompt to a worker
   mx worker capture NAME    read a worker terminal
@@ -47,7 +48,7 @@ Usage:
   mx worker submit-result [--ok|--fail] [--summary TEXT]
                              record a result and set the status
   mx objective list|show|write|rm  the shared goal a team answers to
-  mx worker wait [NAME...]  wait for workers to finish
+  mx worker wait [NAME...] [--objective NAME]  wait until they finish
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
                              restart; OMP resumes unless --fresh
   mx worker kill NAME [--forget]  close it; --forget deletes the record
@@ -91,8 +92,9 @@ const WORKER_HELP: &str = r#"mx worker — manage workers in their own tmux sess
 
 Usage:
   mx worker list [--json]                    list workers and their sessions
-  mx worker children [--json]                list this worker's children
+  mx worker children [--json] [--depth N]     list this worker's children
   mx worker spawn ...                        start a worker (see below)
+  mx worker spawn-team --file SPEC.json      start a whole team from one spec
   mx worker open NAME                        attach to a worker's session
   mx worker send NAME TEXT                   type a message into a worker
   mx worker capture NAME [--lines N] [--json]
@@ -100,7 +102,8 @@ Usage:
   mx worker inbox [NAME] [--all] [--json]    read what workers reported
   mx worker status NAME STATE                running|waiting|done|error|paused|killed
   mx worker submit-result [--ok|--fail] ...  record a result and set the status
-  mx worker wait [NAME...] [--timeout SEC]   wait for workers to finish
+  mx worker wait [NAME...] [--objective NAME] [--parent NAME]
+                                             wait for workers to finish
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
                                              restart; OMP and Prime resume
   mx worker kill NAME [--forget]             close it; --forget drops the record
@@ -152,6 +155,55 @@ Afterwards:
   mx worker wait auth      block until it finishes
 "#;
 
+const WORKER_SPAWN_TEAM_HELP: &str = r#"mx worker spawn-team — start several workers from one spec
+
+Usage:
+  mx worker spawn-team --file SPEC.json [--open]
+  mx worker spawn-team SPEC.json
+
+The spec is the same object the MCP `spawn_team` tool accepts, so a team an
+agent describes can be replayed by hand and a team written by hand can be
+handed to an agent unchanged:
+
+  {
+    "objective": "de-risk-mx",
+    "directory": "/path/to/tree",
+    "sandbox": "strict",
+    "mx_tools": "parent-only",
+    "workers": [
+      {"name": "spawn-audit", "task": "Audit the spawn path", "harness": "omp"},
+      {"name": "protocol", "task": "Check the report channel", "mx_tools": "none"}
+    ]
+  }
+
+Only "workers" is required; each member needs a "name" and a "task". A member
+that names no harness gets general.default_harness. A member may set its own
+"mx_tools", which must be narrower than the team's.
+
+Every member is checked before the first tmux session starts, so a bad name, a
+repeated name, two names that map to the same session, an unknown harness or a
+Prime member fails the whole call and starts nothing. tmux sessions cannot be
+rolled back, so a failure after that point leaves the earlier members running;
+the report names exactly which ones.
+
+The report is one JSON object on stdout:
+
+  {"created":[{"name":…,"session":…,"harness":…}],
+   "failed":[{"name":…,"error":…}],
+   "warnings":[{"name":…,"warning":…}]}
+
+Exit status is 0 when at least one member started, 1 when none did.
+
+Options:
+  --file, -f PATH      path to the JSON spec
+  --open               attach to the first created session
+
+Afterwards:
+  mx worker list --objective de-risk-mx     the team and its statuses
+  mx worker wait --objective de-risk-mx     block until the team is done
+  mx objective show de-risk-mx              the goal they started from
+"#;
+
 const WORKER_LIST_HELP: &str = r#"mx worker list — list workers in this project
 
 Usage:
@@ -164,12 +216,15 @@ prime_session_file, prime_session_id, sandbox, mx_tools, has_outbox and
 objective. --objective keeps only the workers of that team.
 "#;
 
-const WORKER_CHILDREN_HELP: &str = r#"mx worker children — list this worker's direct children
+const WORKER_CHILDREN_HELP: &str = r#"mx worker children — list the workers below this one
 
 Usage:
-  mx worker children [--json]
+  mx worker children [--json] [--depth N]
 
 Prints the workers whose parent is this session (MX_AGENT, or MX_WORKER).
+--depth N walks N parent hops down, so --depth 2 includes grandchildren;
+1 is the direct children and the default.
+
 --json prints the same records as `mx worker list --json`. This is the read
 behind the message_children tool, and it is gated as message_children.
 "#;
@@ -280,15 +335,29 @@ The line is JSON: {"kind":"result","ok":true,"status":"done","summary":...,
 From inside a worker the name is optional: MX_AGENT (or MX_WORKER) is used.
 "#;
 
-const WORKER_WAIT_HELP: &str = r#"mx worker wait [NAME...] [--timeout SEC] — wait until workers finish
+const WORKER_WAIT_HELP: &str = r#"mx worker wait [NAME...] [--objective NAME] [--parent NAME]
+                [--idle|--no-idle] [--timeout SEC] — wait until workers finish
 
 Usage:
-  mx worker wait [NAME...] [--timeout SEC]
+  mx worker wait [NAME...] [--objective NAME] [--parent NAME] [--timeout SEC]
 
 Waits for the named workers (all workers when none are named) until they stop
 changing: a worker counts as finished when its status is done/error/killed, or
 when its terminal output has been idle for six seconds. SEC defaults to 45 and
 is capped at 120.
+
+  --objective, -O NAME   wait for every worker of that objective, resolved on
+                         each check, so a member spawned while you wait joins
+                         the watch
+  --parent NAME          wait for the direct children of that worker; an empty
+                         string waits for the root workers
+  --idle / --no-idle     allow or forbid the six-second idle rule
+
+A scoped wait (--objective or --parent) starts with --no-idle: an idle worker
+of a wave is usually one that is thinking, and reporting a wave as done while
+half of it is still working is the mistake the rule causes. Pass --idle to get
+the old behaviour back. A scope that matches no worker at all is an error, not
+a quiet success.
 "#;
 
 const WORKER_RESTART_HELP: &str = r#"mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC]
@@ -456,6 +525,9 @@ fn command_help(path: &[&str]) -> Option<String> {
     let second = path.get(1).copied();
     let page = match (first, second) {
         ("worker" | "workers", Some("spawn" | "new" | "start")) => WORKER_SPAWN_HELP,
+        ("worker" | "workers", Some("spawn-team" | "spawn_team" | "team")) => {
+            WORKER_SPAWN_TEAM_HELP
+        }
         ("worker" | "workers", Some("list" | "ls")) => WORKER_LIST_HELP,
         ("worker" | "workers", Some("children")) => WORKER_CHILDREN_HELP,
         ("worker" | "workers", Some("open" | "attach" | "go")) => WORKER_OPEN_HELP,
@@ -709,6 +781,9 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "list" | "ls" => cmd_list(&root, &tmux, sub_args),
                 "children" => cmd_children(&root, &tmux, sub_args),
                 "spawn" | "new" | "start" => cmd_spawn(&root, &cfg, &tmux, sub_args),
+                "spawn-team" | "spawn_team" | "team" => {
+                    cmd_spawn_team(&root, &cfg, &tmux, sub_args)
+                }
                 "open" | "attach" | "go" => cmd_open(&root, &tmux, sub_args),
                 "send" | "message" => cmd_send(&root, &tmux, sub_args),
                 "capture" | "tail" | "read" => cmd_capture(&root, &tmux, sub_args),
@@ -1239,25 +1314,69 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
 /// this instead of `mx worker list`, so a `message_children`-only policy does
 /// not need the broader `list_workers` capability.
 fn cmd_children(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
-    let json = args.iter().any(|a| a == "--json");
-    let me = std::env::var("MX_AGENT")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("MX_WORKER")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .unwrap_or_default();
+    let mut json = false;
+    let mut depth: u64 = 1;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--depth" | "-D" => {
+                let raw = args.get(i + 1).ok_or("--depth needs a number")?;
+                depth = raw.parse().map_err(|_| {
+                    format!(
+                        "invalid depth `{}`\n\n  usage: mx worker children [--json] [--depth N]",
+                        raw
+                    )
+                })?;
+                if depth == 0 {
+                    return Err("--depth must be at least 1".to_string());
+                }
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                "unknown children option `{}`\n\n  usage: mx worker children [--json] [--depth N]",
+                other
+            ))
+            }
+        }
+    }
+    let me = worker::infer_parent(None);
     if me.trim().is_empty() {
         return Err(
             "mx worker children needs MX_AGENT or MX_WORKER; run it from inside a worker"
                 .to_string(),
         );
     }
-    let mut children: Vec<Worker> = registry::list(root)?
-        .into_iter()
-        .filter(|w| w.parent == me)
+    let all = registry::list(root)?;
+    let mut children: Vec<Worker> = all
+        .iter()
+        .filter(|w| {
+            // depth 1 means the direct children, which is what this command
+            // reported before it had a knob. Distinguishing that case keeps
+            // the old answer exact even if the parent links contain a loop.
+            if depth == 1 {
+                return w.parent == me;
+            }
+            let mut current = w.name.clone();
+            for _ in 0..depth {
+                let Some(worker) = all.iter().find(|a| a.name == current) else {
+                    return false;
+                };
+                if worker.parent == me {
+                    return true;
+                }
+                if worker.parent.is_empty() {
+                    return false;
+                }
+                current = worker.parent.clone();
+            }
+            false
+        })
+        .cloned()
         .collect();
     refresh_tmux_statuses(root, tmux, &mut children);
     if json {
@@ -1406,6 +1525,99 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
     );
     if open {
         enter_agent(&spawned.agent, cfg, tmux)?;
+    }
+    Ok(0)
+}
+
+/// Start several workers from one JSON specification.
+///
+/// The file is the same shape the MCP `spawn_team` tool takes, so a spec a
+/// harness writes can be replayed by hand, and a spec debugged by hand can be
+/// handed to a harness unchanged.
+fn cmd_spawn_team(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    enforce_worker_policy_for(
+        root,
+        "spawn-team",
+        args,
+        std::env::var("MX_PARENT").ok().as_deref(),
+    )?;
+    let mut file = None;
+    let mut open = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--open" => {
+                open = true;
+                i += 1;
+            }
+            "--file" | "-f" => {
+                file = Some(
+                    args.get(i + 1)
+                        .ok_or("--file needs a path to a JSON team spec")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown spawn-team option `{}`\n\n  usage: mx worker spawn-team --file SPEC.json [--open]\n  run `mx worker spawn-team --help` for the spec shape",
+                    other
+                ))
+            }
+            other => {
+                if file.is_some() {
+                    return Err("mx worker spawn-team takes one spec file".to_string());
+                }
+                file = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let path = file.ok_or(
+        "mx worker spawn-team needs a spec file: mx worker spawn-team --file team.json\n\n  run `mx worker spawn-team --help` for the spec shape",
+    )?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {}", path, e))?;
+    let spec = registry::Json::parse(&text)
+        .map_err(|e| format!("{}: {}", path, e))?;
+    let spec = worker::team_spec_from_json(&spec, &cfg.general.default_harness)
+        .map_err(|e| format!("{}: {}", path, e))?;
+    let parent = std::env::var("MX_PARENT")
+        .ok()
+        .filter(|p| !p.trim().is_empty());
+    // An absent parent means "infer it from the environment", which is what
+    // `worker::infer_parent` does for a single spawn. A team must behave the
+    // same way, or a harness-driven team would be rooted while its
+    // individually spawned workers are not.
+    let parent = match parent {
+        Some(name) => Some(name),
+        None => {
+            let inferred = worker::infer_parent(None);
+            if inferred.is_empty() {
+                None
+            } else {
+                Some(inferred)
+            }
+        }
+    };
+    let requests = spec.requests(parent, &cfg.general.default_harness);
+    let team = worker::spawn_team(root, cfg, tmux, requests)?;
+    println!("{}", team.to_json());
+    for spawned in &team.created {
+        for warning in &spawned.warnings {
+            eprintln!("warning: {}: {}", spawned.agent.name, warning);
+        }
+    }
+    if open {
+        if let Some(first) = team.created.first() {
+            enter_agent(&first.agent, cfg, tmux)?;
+        }
+    }
+    // A batch where nothing started is a failure even though the report was
+    // produced: an orchestrator parsing the exit code must not read a
+    // team of zero as success.
+    if team.created.is_empty() {
+        return Ok(1);
     }
     Ok(0)
 }
@@ -2101,6 +2313,9 @@ fn cmd_back(cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
 fn cmd_wait(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let mut timeout = 45u64;
     let mut names = Vec::new();
+    let mut objective = String::new();
+    let mut parent = None;
+    let mut idle_settle = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -2111,14 +2326,57 @@ fn cmd_wait(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
                     .ok_or("--timeout needs seconds")?;
                 i += 2;
             }
+            "--objective" | "-O" => {
+                objective = args
+                    .get(i + 1)
+                    .ok_or("--objective needs a name; see `mx objective list`")?
+                    .clone();
+                i += 2;
+            }
+            "--parent" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or("--parent needs a worker name, or an empty string for the roots")?
+                    .clone();
+                parent = Some(value);
+                i += 2;
+            }
+            "--idle" => {
+                idle_settle = Some(true);
+                i += 1;
+            }
+            "--no-idle" => {
+                idle_settle = Some(false);
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown wait option `{}`\n\n  usage: mx worker wait [NAME...] [--objective NAME] [--parent NAME]\n     [--idle|--no-idle] [--timeout SEC]",
+                    other
+                ));
+            }
             other => {
                 names.push(other.to_string());
                 i += 1;
             }
         }
     }
+    // A scoped wait defaults to the strict rule: only a reported status ends
+    // it. A false idle join would report a whole wave as done.
+    let scoped = !objective.trim().is_empty() || parent.is_some();
+    let idle_settle = idle_settle.unwrap_or(!scoped);
     let names = if names.is_empty() { None } else { Some(names) };
-    let report = worker::wait(root, tmux, names, timeout)?;
+    let report = worker::wait(
+        root,
+        tmux,
+        &worker::WaitRequest {
+            names,
+            objective,
+            parent,
+            idle_settle,
+            timeout_secs: timeout,
+        },
+    )?;
     println!("{}", report);
     Ok(0)
 }

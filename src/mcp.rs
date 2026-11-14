@@ -265,8 +265,57 @@ impl Server {
                     }
                 ))
             }
+            "spawn_team" => {
+                let workers = array_arg(args, "workers")?;
+                let mut object = Vec::new();
+                if let Some(value) = args.and_then(|a| obj_get(a, "objective")) {
+                    object.push(("objective".to_string(), value.clone()));
+                }
+                if let Some(value) = args.and_then(|a| obj_get(a, "directory")) {
+                    object.push(("directory".to_string(), value.clone()));
+                }
+                if let Some(value) = args.and_then(|a| obj_get(a, "sandbox")) {
+                    object.push(("sandbox".to_string(), value.clone()));
+                }
+                if let Some(value) = args.and_then(|a| obj_get(a, "mx_tools")) {
+                    object.push(("mx_tools".to_string(), value.clone()));
+                }
+                if let Some(value) = args.and_then(|a| obj_get(a, "harness")) {
+                    object.push(("harness".to_string(), value.clone()));
+                }
+                object.push(("workers".to_string(), Value::Array(workers.clone())));
+                // One parser for both surfaces: the CLI reads the same shape
+                // from a file, so a spec that works here works there.
+                let spec = worker::team_spec_from_json(
+                    &Value::Object(object),
+                    &self.cfg.general.default_harness,
+                )?;
+                let parent = if self.agent.is_empty() {
+                    None
+                } else {
+                    Some(self.agent.clone())
+                };
+                let requests = spec.requests(parent, &self.cfg.general.default_harness);
+                let team = worker::spawn_team(&self.root, &self.cfg, &self.tmux, requests)?;
+                Ok(team.to_json())
+            }
             "list_workers" => {
+                let objective = optional_string_arg(args, "objective")?;
+                let parent = optional_string_arg(args, "parent")?;
                 let mut workers = registry::list(&self.root)?;
+                // Filtering happens before the status refresh: a team of
+                // thirty workers must not pay thirty tmux probes to answer a
+                // question about four of them.
+                if let Some(name) = objective.as_deref() {
+                    let slug = crate::objective::slug(name);
+                    workers.retain(|w| w.objective == slug);
+                }
+                if let Some(name) = parent.as_deref() {
+                    // An empty string selects the root workers, whose parent
+                    // field is empty. No sentinel name, so a worker really
+                    // called "root" stays addressable.
+                    workers.retain(|w| w.parent == name);
+                }
                 // Same status calculation as `mx worker list --json`. A
                 // tmux-only copy reported a Prime worker as exited when its
                 // daemon session was still working.
@@ -406,10 +455,24 @@ impl Server {
                     return Err("this session is not a worker".to_string());
                 }
                 let me = self.agent.clone();
-                let children: Vec<_> = crate::registry::list(&self.root)?
-                    .into_iter()
-                    .filter(|w| w.parent == me)
-                    .collect();
+                // depth 1 is the direct children, which is what a broadcast
+                // meant before there was a knob; a deeper value reaches a
+                // subtree, which is how a team leader addresses its squad
+                // without messaging each descendant by name.
+                let depth = match args.and_then(|a| obj_get(a, "depth")) {
+                    None | Some(Value::Null) => 1,
+                    Some(value) => value
+                        .as_u64()
+                        .ok_or("argument `depth` must be an integer")?,
+                };
+                if depth == 0 {
+                    return Err("argument `depth` must be at least 1".to_string());
+                }
+                // One implementation for both surfaces: `mx worker children
+                // --depth N` and this tool must agree on who is below the
+                // caller, or a leader addresses a different squad than the
+                // one it listed.
+                let children = crate::worker::subtree(&self.root, &me, depth)?;
                 if children.is_empty() {
                     return Ok("No children to message.".to_string());
                 }
@@ -480,7 +543,27 @@ impl Server {
                             .ok_or("argument `names` must be a string array")?,
                     ),
                 };
-                crate::worker::wait(&self.root, &self.tmux, names, timeout)
+                let objective = optional_string_arg(args, "objective")?.unwrap_or_default();
+                let parent = optional_string_arg(args, "parent")?;
+                // A scoped wait never settles on idle output on its own: a
+                // wave join that reads quiet as done reports a whole team
+                // finished when only the quiet half stopped talking.
+                let scoped = !objective.trim().is_empty() || parent.is_some();
+                let idle_settle = match args.and_then(|a| obj_get(a, "idle_settle")) {
+                    Some(Value::Null) | None => !scoped,
+                    Some(v) => v.as_bool().ok_or("argument `idle_settle` must be a boolean")?,
+                };
+                crate::worker::wait(
+                    &self.root,
+                    &self.tmux,
+                    &crate::worker::WaitRequest {
+                        names,
+                        objective,
+                        parent,
+                        idle_settle,
+                        timeout_secs: timeout,
+                    },
+                )
             }
             other => Err(format!("unknown tool `{}`", other)),
         }
@@ -527,6 +610,20 @@ fn optional_string_arg(
 
 fn obj_get<'a>(obj: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
     obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+/// Required array argument. Returns the elements so a caller can turn each
+/// one into its own object; `Value` has no generic array accessor because
+/// every existing caller wanted strings.
+fn array_arg<'a>(
+    args: Option<&'a Vec<(String, Value)>>,
+    key: &str,
+) -> Result<&'a Vec<Value>, String> {
+    match args.and_then(|a| obj_get(a, key)) {
+        None | Some(Value::Null) => Err(format!("argument `{}` is required", key)),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => Err(format!("argument `{}` must be an array", key)),
+    }
 }
 
 pub use crate::registry::Json as Value;
@@ -593,12 +690,13 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
         // that hid sandbox and mx_tools told agents the feature was missing
         // and sent them into mx's source tree to check.
         r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness. For an OMP worker, a restart resumes its conversation unless you pass --fresh.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp)"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, none, or a comma-separated list such as message_parent,read_worker. set_worker_status:self limits the status tool to the caller's own record; navigate allows mx back and mx worker open. A child can only narrow its parent policy."},"objective":{"type":"string","description":"Shared objective this worker belongs to: the text of .multiplexeur/objectives/NAME.md is folded into its brief, and list_workers can filter on it. Write one with `mx objective write NAME TEXT`."}},"required":["name","task"]}}"#,
-        r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
-        r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{}}}"#,
+        r#"{"name":"spawn_team","description":"Start several workers at once for one objective: one call, one batch, one report naming which members were created and which were not. Use it instead of calling spawn_worker in a loop when the work is a fan-out. Every member is checked before the first session starts, so a bad name, a duplicate, an unknown harness or a Prime worker fails the whole call; a failure after that point leaves the earlier members running and says so in `failed`.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Shared objective for the whole team: the text of .multiplexeur/objectives/NAME.md is folded into every member's brief. Write one with `mx objective write NAME TEXT`."},"directory":{"type":"string","description":"Working directory shared by every member (default: the project root)"},"sandbox":{"type":"string","description":"Sandbox profile for every member, or none"},"mx_tools":{"type":"string","description":"mx tool policy for every member; a member may override it with its own narrower value"},"harness":{"type":"string","description":"Harness for every member that names none (default: general.default_harness)"},"workers":{"type":"array","description":"One entry per worker","items":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, unique inside the team"},"task":{"type":"string","description":"What this member must do"},"harness":{"type":"string","description":"Harness name (default: general.default_harness)"},"mx_tools":{"type":"string","description":"Narrower mx tool policy for this member only"}},"required":["name","task"]}}},"required":["workers"]}}"#,
+        r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop. names picks workers explicitly; objective/parent select a whole team and never settle on idle output on their own, so a wave is reported done only when its members really reported.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"},"description":"Worker names to wait for; omit to wait for every worker"},"objective":{"type":"string","description":"Wait for every worker of this objective, resolved on each check so a worker spawned mid-wait joins"},"parent":{"type":"string","description":"Wait for the direct children of this worker name; an empty string waits for the root workers"},"idle_settle":{"type":"boolean","description":"Treat stable terminal output as finished after a few seconds. Defaults to true for an explicit list or no selector, false for a scoped (objective/parent) wait."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
+        r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Keep only the workers of this shared objective"},"parent":{"type":"string","description":"Keep only the workers whose parent is this worker; use an empty string for the root workers"}}}}"#,
         r#"{"name":"read_worker","description":"Read an mx worker: its current terminal output, or with inbox:true the structured result lines it appended to its outbox (each line returned exactly once).","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Worker name"},"inbox":{"type":"boolean","description":"Read the worker's OUTBOX.jsonl reports instead of its terminal"},"since":{"type":"string","description":"Optional inbox cursor from an earlier read; replays from there without advancing the stored position"}},"required":["name"]}}"#,
         r#"{"name":"message_worker","description":"Send a message to a running mx worker session.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"message":{"type":"string"}},"required":["name","message"]}}"#,
         r#"{"name":"message_parent","description":"Send a message to the worker that spawned this session. Use it to report progress or ask a question without knowing the parent name.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
-        r#"{"name":"message_children","description":"Send one message to all direct child workers of this session.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
+        r#"{"name":"message_children","description":"Send one message to the workers below this session: its direct children by default, or its whole subtree with depth.","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"depth":{"type":"integer","minimum":1,"description":"How many parent hops down to address; 1 is the direct children (default)"}},"required":["message"]}}"#,
         r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error, paused or killed.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused","killed"]}},"required":["name","status"]}}"#,
     ];
     debug_assert_eq!(tools.len(), crate::mcpconfig::TOOL_NAMES.len());
@@ -676,6 +774,7 @@ mod tests {
             "directory",
             "sandbox",
             "mx_tools",
+            "objective",
         ] {
             assert!(
                 obj_get(props.as_object().unwrap(), key).is_some(),
@@ -717,6 +816,52 @@ mod tests {
             obj_get(timeout, "maximum").and_then(Value::as_u64),
             Some(crate::mcpconfig::WAIT_WORKERS_MAX_SEC)
         );
+        for key in ["objective", "parent", "idle_settle"] {
+            assert!(
+                obj_get(
+                    obj_get(schema(&list, "wait_workers").as_object().unwrap(), "properties")
+                        .and_then(Value::as_object)
+                        .unwrap(),
+                    key
+                )
+                .is_some(),
+                "wait_workers schema lacks `{}`",
+                key
+            );
+        }
+        let team_props = obj_get(
+            schema(&list, "spawn_team").as_object().unwrap(),
+            "properties",
+        )
+        .and_then(Value::as_object)
+        .unwrap();
+        for key in [
+            "objective",
+            "directory",
+            "sandbox",
+            "mx_tools",
+            "harness",
+            "workers",
+        ] {
+            assert!(
+                obj_get(team_props, key).is_some(),
+                "spawn_team schema lacks `{}`",
+                key
+            );
+        }
+        let read_props = obj_get(
+            schema(&list, "read_worker").as_object().unwrap(),
+            "properties",
+        )
+        .and_then(Value::as_object)
+        .unwrap();
+        for key in ["name", "inbox", "since"] {
+            assert!(
+                obj_get(read_props, key).is_some(),
+                "read_worker schema lacks `{}`",
+                key
+            );
+        }
     }
 
     #[test]

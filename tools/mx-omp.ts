@@ -5,6 +5,7 @@
  * Scheduled: a `start` beside it, or `omp -e mx-omp` after installation.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { tmpdir } from "node:os";
 
 // mx rewrites the placeholder below with the absolute path of the binary when
 // installing the extension, so it works even when mx is not on PATH.
@@ -158,18 +159,94 @@ export default function mxExtension(pi: ExtensionAPI) {
   });
 
   registerTool({
+    name: "spawn_team",
+    label: "Spawn an mx team",
+    description:
+      "Start several mx workers from one specification: one call, one batch, " +
+      "one report naming which members started and which did not. Use it " +
+      "instead of calling spawn_worker in a loop when the work is a fan-out. " +
+      "Write the spec to a JSON file and pass it with --file.",
+    parameters: z.object({
+      objective: z
+        .string()
+        .optional()
+        .describe("Shared objective the whole team answers to; see mx objective --help"),
+      directory: z.string().optional().describe("Working directory for every member"),
+      sandbox: z.string().optional().describe("Sandbox profile for every member, or none"),
+      mx_tools: z.string().optional().describe("mx tool policy for every member"),
+      workers: z
+        .array(
+          z.object({
+            name: z.string().describe("Short role-based name, unique in the team"),
+            task: z.string().describe("What this member must do"),
+            harness: z.string().optional().describe("Harness name"),
+            mx_tools: z.string().optional().describe("Narrower policy for this member"),
+          }),
+        )
+        .describe("One entry per worker; at least one"),
+    }),
+    approval: { tier: "exec", policy: "allow" },
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const spec = {
+        ...(params.objective !== undefined ? { objective: params.objective } : {}),
+        ...(params.directory !== undefined ? { directory: params.directory } : {}),
+        ...(params.sandbox !== undefined ? { sandbox: params.sandbox } : {}),
+        ...(params.mx_tools !== undefined ? { mx_tools: params.mx_tools } : {}),
+        workers: params.workers,
+      };
+      // The CLI takes a spec file, and the file is the interface: a spec a
+      // harness writes is one an operator can read, keep and replay by hand.
+      // The extension writes it outside the project so a team spawn leaves
+      // no residue, and removes it whichever way mx exits.
+      const file = `${tmpdir()}/mx-team-${process.pid}-${Date.now()}.json`;
+      try {
+        await Bun.write(file, JSON.stringify(spec, null, 2));
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: `cannot write ${file}: ${String(error)}` }],
+          isError: true,
+        };
+      }
+      let result: { code: number; output: string; stderr: string };
+      try {
+        result = await runMx(
+          [...rootArgs(), "worker", "spawn-team", "--file", file],
+          ctx.cwd || base,
+          signal,
+        );
+      } finally {
+        try {
+          await Bun.file(file).delete();
+        } catch {
+          // A leftover temp spec is harmless; failing the tool because the
+          // cleanup failed would hide the real report.
+        }
+      }
+      return {
+        content: [{ type: "text", text: result.output || "no team started" }],
+        isError: result.code !== 0,
+      };
+    },
+  });
+
+  registerTool({
     name: "list_workers",
     label: "List mx workers",
     description: "List mx workers with status, harness and parent, as JSON.",
-    parameters: z.object({}),
+    parameters: z.object({
+      objective: z.string().optional().describe("Keep only the workers of this objective"),
+      parent: z
+        .string()
+        .optional()
+        .describe("Keep only the workers whose parent is this name; empty string for roots"),
+    }),
     approval: "read",
     loadMode: "essential",
-    async execute(_id, _params, signal, _onUpdate, ctx) {
-      const result = await runMx(
-        [...rootArgs(), "worker", "list", "--json"],
-        ctx.cwd || base,
-        signal,
-      );
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const args = [...rootArgs(), "worker", "list", "--json"];
+      if (params.objective) args.push("--objective", params.objective);
+      const result = await runMx(args, ctx.cwd || base, signal);
       return {
         content: [{ type: "text", text: result.output }],
         isError: result.code !== 0,
@@ -180,16 +257,25 @@ export default function mxExtension(pi: ExtensionAPI) {
   registerTool({
     name: "read_worker",
     label: "Read mx worker",
-    description: "Read the current terminal output of an mx worker.",
-    parameters: z.object({ name: z.string().describe("Worker name") }),
+    description:
+      "Read an mx worker: its terminal output, or with inbox: true the " +
+      "structured result lines it appended to its outbox (each line read once).",
+    parameters: z.object({
+      name: z.string().describe("Worker name"),
+      inbox: z.boolean().optional().describe("Read OUTBOX.jsonl reports instead of the terminal"),
+      since: z
+        .string()
+        .optional()
+        .describe("Inbox cursor from an earlier read; replays without moving the stored position"),
+    }),
     approval: "read",
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const result = await runMx(
-        [...rootArgs(), "worker", "capture", params.name],
-        ctx.cwd || base,
-        signal,
-      );
+      const args = params.inbox
+        ? [...rootArgs(), "worker", "inbox", params.name, "--json"]
+        : [...rootArgs(), "worker", "capture", params.name];
+      if (params.inbox && params.since) args.push("--since", params.since);
+      const result = await runMx(args, ctx.cwd || base, signal);
       return {
         content: [{ type: "text", text: result.output }],
         isError: result.code !== 0,
@@ -252,16 +338,26 @@ export default function mxExtension(pi: ExtensionAPI) {
   registerTool({
     name: "message_children",
     label: "Message child workers",
-    description: "Send one message to all direct child workers of this session.",
-    parameters: z.object({ message: z.string() }),
+    description:
+      "Send one message to the workers below this session: its direct children " +
+      "by default, or its whole subtree with depth.",
+    parameters: z.object({
+      message: z.string(),
+      depth: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .describe("How many parent hops down to address; 1 is the direct children"),
+    }),
     approval: { tier: "exec", policy: "allow" },
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const children = await runMx(
-        [...rootArgs(), "worker", "children", "--json"],
-        ctx.cwd || base,
-        signal,
-      );
+      const childArgs = [...rootArgs(), "worker", "children", "--json"];
+      if (params.depth !== undefined && params.depth > 1) {
+        childArgs.push("--depth", String(params.depth));
+      }
+      const children = await runMx(childArgs, ctx.cwd || base, signal);
       // The CLI prints a bare array and the MCP tool wraps it in
       // `{workers: [...]}`; accept both instead of silently seeing none.
       type Row = { name: string; parent?: string };
@@ -289,7 +385,13 @@ export default function mxExtension(pi: ExtensionAPI) {
           isError: true,
         };
       }
-      const kids = rows.filter(w => w.parent === me).map(w => w.name);
+      // The CLI already selected the subtree when --depth was passed; the
+      // parent filter would then throw its answer away and message only the
+      // direct children again.
+      const kids =
+        params.depth !== undefined && params.depth > 1
+          ? rows.map(w => w.name)
+          : rows.filter(w => w.parent === me).map(w => w.name);
       if (kids.length === 0) {
         return { content: [{ type: "text", text: "no children" }] };
       }
@@ -317,10 +419,17 @@ export default function mxExtension(pi: ExtensionAPI) {
     name: "wait_workers",
     label: "Wait for mx workers",
     description:
-      "Wait for workers to finish, server-side, up to timeout_seconds. " +
-      "Use this instead of calling list_workers in a loop.",
+      "Wait for workers to finish, server-side, up to timeout_seconds. Use " +
+      "this instead of calling list_workers in a loop. names picks workers " +
+      "explicitly; objective or parent waits for a whole team.",
     parameters: z.object({
       names: z.array(z.string()).optional(),
+      objective: z.string().optional().describe("Wait for every worker of this objective"),
+      parent: z.string().optional().describe("Wait for the children of this worker"),
+      idle_settle: z
+        .boolean()
+        .optional()
+        .describe("Treat stable output as finished; default false for a scoped wait"),
       timeout_seconds: z.number().int().min(1).max(120).optional(),
     }),
     approval: "read",
@@ -329,6 +438,11 @@ export default function mxExtension(pi: ExtensionAPI) {
       const args = [...rootArgs(), "worker", "wait"];
       if (params.timeout_seconds !== undefined) {
         args.push("--timeout", String(params.timeout_seconds));
+      }
+      if (params.objective) args.push("--objective", params.objective);
+      if (params.parent !== undefined) args.push("--parent", params.parent);
+      if (params.idle_settle !== undefined) {
+        args.push(params.idle_settle ? "--idle" : "--no-idle");
       }
       if (params.names?.length) args.push(...params.names);
       const r = await runMx(args, ctx.cwd || base, signal);
@@ -368,8 +482,8 @@ export default function mxExtension(pi: ExtensionAPI) {
   pi.on("before_agent_start", async event => {
     const identity = worker ? ` This session is mx worker ${worker}.` : "";
     const names = unrestricted
-      ? "spawn_worker, wait_workers, list_workers, read_worker, message_worker, " +
-        "message_parent, message_children, set_worker_status"
+      ? "spawn_worker, spawn_team, wait_workers, list_workers, read_worker, " +
+        "message_worker, message_parent, message_children, set_worker_status"
       : allowed.join(", ") || "none";
     const note =
       `You have the mx worker tools: ${names}. ` +

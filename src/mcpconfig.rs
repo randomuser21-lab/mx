@@ -99,6 +99,7 @@ const INSTRUCTIONS_END: &str = "<!-- mx:end -->";
 /// `enabled_tools` blocks and the instructions all derive from this list.
 pub const TOOL_NAMES: &[&str] = &[
     "spawn_worker",
+    "spawn_team",
     "wait_workers",
     "list_workers",
     "read_worker",

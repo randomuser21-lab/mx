@@ -53,7 +53,7 @@ around the function, not the file.
 | `src/tmux.rs` | 405 | every tmux call: exact targets, new session, capture, send, panes, liveness | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/config.rs` | 1530 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding a harness, arg, placeholder, or config key |
 | `src/tui.rs` + `src/term.rs` | 1660 + 440 | rendering, key handling, raw `/dev/tty`, ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
-| `src/mcp.rs` | 730 | `mx mcp` stdio JSON-RPC server and the eight worker tools | changing a tool's schema, result shape, or dispatch |
+| `src/mcp.rs` | 730 | `mx mcp` stdio JSON-RPC server and the nine worker tools | changing a tool's schema, result shape, or dispatch |
 | `src/mcpconfig.rs` | 1370 | per-harness MCP wiring, `mx install`/`mx mcp install`, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering | changing how a harness receives mx tools or project notes |
 | `src/policy.rs` | 230 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
 | `src/sandbox.rs` | 510 | bubblewrap profile parsing and argv construction | changing isolation, mounts, network, or socket masking |
@@ -218,7 +218,7 @@ map. Do not open a 2000-line file whole to find one function.
 - `docs/dev-workflow.md` - worktree loop, local binary, no global install,
   exploration budget, cleanup.
 - `docs/agent-tools.md` - every tool and capability a worker and its children
-  have: the eight mx tools, per-harness wiring, identity env, tool policy.
+  have: the nine mx tools, per-harness wiring, identity env, tool policy.
 - `docs/sharp-edges.md` - verified gotchas: CLI parsing, tmux matching, slugs,
   placeholders, OMP, Prime.
 - `docs/prime-sessions.md` - Prime session identity, discovery, resume.

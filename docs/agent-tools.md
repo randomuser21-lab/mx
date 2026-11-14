@@ -10,7 +10,7 @@ Three layers stack in every harness started by `mx worker spawn`:
 1. **The harness's own tools.** Untouched. Claude's subagents, Codex's shell,
    Pi's and OMP's built-in tools all still work. mx workers are an *extra*
    capability, not a replacement.
-2. **The eight native mx tools** (`spawn_worker`, `wait_workers`,
+2. **The nine native mx tools** (`spawn_worker`, `spawn_team`, `wait_workers`,
    `list_workers`, `read_worker`, `message_worker`, `message_parent`,
    `message_children`, `set_worker_status`), delivered per harness as MCP
    tools or, for OMP, as in-process tools.
@@ -20,7 +20,7 @@ Three layers stack in every harness started by `mx worker spawn`:
 The declaration of record is `TOOL_NAMES` in `src/mcpconfig.rs`; the tool
 schemas are in `src/mcp.rs`; the policy is in `src/policy.rs`.
 
-## The eight tools
+## The nine tools
 
 Every tool returns text (MCP wraps it in one `text` content block). Business
 errors come back as `isError: true` results, not JSON-RPC errors; a malformed
@@ -29,12 +29,13 @@ request is a JSON-RPC `-32602` instead.
 | Tool | Arguments | What it does |
 |---|---|---|
 | `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `sandbox`, `mx_tools`, `objective` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
-| `wait_workers` | `names` (string array, optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
-| `list_workers` | none | Every worker in the project as JSON, with refreshed statuses. |
+| `spawn_team` | `workers` (required array of `{name, task, harness?, mx_tools?}`); `objective`, `directory`, `sandbox`, `mx_tools` (optional) | Start a whole team in one call: every member shares the parent, the directory, the objective and the default tool policy. Returns `{"created": [...], "failed": [...]}`; see below for the partial-failure contract. |
+| `wait_workers` | `names` (string array, optional), `objective`, `parent`, `idle_settle` (optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
+| `list_workers` | `objective`, `parent` (optional) | Every worker in the project as JSON, with refreshed statuses. Either filter narrows the list before the status probe, so a big team does not pay for the members you did not ask about. |
 | `read_worker` | `name` (required); `inbox`, `since` (optional) | The last 80 lines of a worker's terminal, sanitized. With `inbox: true`, the result lines it appended to its outbox since the stored cursor - each returned once. |
 | `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. |
 | `message_parent` | `message` | Message the worker that spawned this session, without knowing its name. |
-| `message_children` | `message` | One message to every *direct* child of this session. |
+| `message_children` | `message`, `depth` (optional, default 1) | One message to the children of this session: its direct children, or with `depth` N every worker N parent hops below it. |
 | `set_worker_status` | `name`, `status` | Set `running`, `waiting`, `done`, `error`, `paused` or `killed`. |
 
 ### spawn_worker
@@ -59,6 +60,31 @@ request is a JSON-RPC `-32602` instead.
 - Nesting is bounded by `general.max_depth` (default 4, `0` disables spawning
   from inside an agent). Exceeding it fails with "agent nesting limit reached".
 
+### spawn_team
+
+One call, one team. The members are validated *before* any tmux session is
+created: an invalid or duplicate name, an empty task, an unknown harness, a
+Prime harness (it cannot share the batch lock: its spawn holds the registry
+flock for up to ten seconds of daemon discovery), a member that would widen the
+caller's tool policy, two names that map to one session, or a member that
+already exists all fail the call with nothing started.
+
+A failure *after* that point is reported, not undone - a tmux session cannot be
+rolled back, so the report is the contract:
+
+```json
+{"created":[{"name":"a","session":"mx-a","harness":"omp"}],
+ "failed":[{"name":"b","error":"worker `b` already exists"}],
+ "warnings":[{"name":"a","warning":"could not bind tmux return key: ..."}]}
+```
+
+`created` members are live and running. An orchestrator retries exactly the
+failed members; `exit status 1` from the CLI means nothing at all started.
+A team is at most 12 members (`worker::MAX_TEAM`); split a bigger job into
+waves. The CLI side is `mx worker spawn-team --file SPEC.json`, and the spec
+file is the interface - the OMP extension writes it in a temp dir and removes
+it afterwards.
+
 ### wait_workers
 
 A worker counts as finished when its status is `done`, `error` or `killed`, or
@@ -68,6 +94,15 @@ The result is `finished: <names>. pending: <names>. statuses: <name=status,...>`
 with `(idle)` marking workers that settled on output rather than status.
 An unknown requested name is an error, not a silent timeout. `timeout_seconds`
 is clamped to 1-120, matching the schema and Codex's 130 s tool timeout.
+
+`names` is an explicit list. `objective` and `parent` are *selectors*, resolved
+against the registry on every check, so a worker spawned while you wait joins
+the watch instead of being missed. A scoped wait (objective or parent) turns
+the six-second idle rule **off**: an idle worker of a wave is usually one that
+is thinking, and reporting a wave as done while half of it is still working is
+the mistake the rule causes. Pass `idle_settle: true` to get it back, or
+`--idle` on the CLI. A scope that matches no worker at all is an error rather
+than a quiet success.
 
 ### list_workers
 
@@ -239,6 +274,7 @@ tool it performs:
 | `mx worker status` | `set_worker_status` |
 | `mx worker wait` | `wait_workers` |
 | `mx worker spawn`, `new`, `start` | `spawn_worker` |
+| `mx worker spawn-team`, `team` | `spawn_team` |
 | `mx worker send`, `message` | `message_parent` when the target is `MX_PARENT`, else `message_worker` |
 | `mx back`, `mx home` | `navigate` |
 | `mx worker open`, `attach`, `go` | `navigate` |
@@ -256,7 +292,7 @@ target other than the caller is refused after the tool check.
 
 ## Parent and children
 
-- **Same toolset by default.** A parent and every child it spawns get the eight
+- **Same toolset by default.** A parent and every child it spawns get the nine
   tools and the CLI. "Parent" is only a position in the tree, recorded as
   `MX_PARENT` and in the child's `parent` field.
 - **The tree follows the caller.** `spawn_worker` sets the caller as parent, and
@@ -265,7 +301,9 @@ target other than the caller is refused after the tool check.
 - **Reporting direction.** `message_parent` works from any depth; there is
   deliberately no `back_to_orchestrator` tool (it was removed so agents report
   to their actual parent).
-- **Broadcast is one level.** `message_children` reaches direct children only.
+- **Broadcast is one level by default.** `message_children` reaches direct
+  children; `depth: 2` (or `mx worker children --depth 2`) reaches grandchildren
+  through the same upward `parent` walk, cycle-safe at any depth.
 - **Depth limit.** `general.max_depth` (default 4) bounds nesting regardless of
   which harness asks; `0` disables spawning from inside an agent.
 - **Lifecycle is shared.** `mx worker kill NAME` closes the worker and its

@@ -125,13 +125,12 @@ pub fn session_slug(name: &str, max: usize) -> String {
     }
 }
 
-pub fn spawn(
-    root: &Path,
-    cfg: &Config,
-    tmux: &Tmux,
-    request: SpawnRequest,
-) -> Result<Spawned, String> {
-    let name = request.name.trim();
+/// Reject a worker name that cannot become a record and a tmux session.
+///
+/// Split out of `spawn` so a team can be checked in full before any of it is
+/// created: a name that fails here must fail before the first tmux session
+/// exists, because a session cannot be rolled back.
+pub fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("agent name cannot be empty".to_string());
     }
@@ -147,6 +146,38 @@ pub fn spawn(
             bad.escape_default()
         ));
     }
+    Ok(())
+}
+
+/// Work out the parent of a worker that did not name one explicitly.
+///
+/// `Some("")` is an explicit root: restore and restart pass the saved parent
+/// verbatim, and falling back to the environment there turned a root record
+/// into a child of the restoring worker, creating a cycle. Only an absent
+/// parent means "infer it from the environment".
+pub fn infer_parent(requested: Option<&str>) -> String {
+    match requested {
+        Some(p) => p.trim().to_string(),
+        // MX_AGENT is the harness-facing identity and can disappear inside a
+        // harness subagent. MX_WORKER is set by mx for exactly that case and
+        // remains stable, so a grandchild stays under the worker that
+        // actually spawned it instead of being reparented to the root.
+        None => env::var("MX_AGENT")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| env::var("MX_WORKER").ok().filter(|p| !p.trim().is_empty()))
+            .unwrap_or_default(),
+    }
+}
+
+pub fn spawn(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    request: SpawnRequest,
+) -> Result<Spawned, String> {
+    let name = request.name.trim();
+    check_name(name)?;
     let slug = session_slug(name, 36);
     let session = session_name(cfg, &slug);
     if !session
@@ -229,22 +260,7 @@ pub fn spawn(
         .orchestrator
         .filter(|o| !o.trim().is_empty())
         .unwrap_or_else(|| orchestrator_session(root, cfg, tmux));
-    // `Some("")` is an explicit root: restore and restart pass the saved
-    // parent verbatim, and falling back to the environment there turned a
-    // root record into a child of the restoring worker, creating a cycle.
-    // Only an absent parent means "infer it from the environment".
-    let parent = match request.parent {
-        Some(p) => p.trim().to_string(),
-        // MX_AGENT is the harness-facing identity and can disappear inside a
-        // harness subagent. MX_WORKER is set by mx for exactly that case and
-        // remains stable, so a grandchild stays under the worker that
-        // actually spawned it instead of being reparented to the root.
-        None => env::var("MX_AGENT")
-            .ok()
-            .filter(|p| !p.trim().is_empty())
-            .or_else(|| env::var("MX_WORKER").ok().filter(|p| !p.trim().is_empty()))
-            .unwrap_or_default(),
-    };
+    let parent = infer_parent(request.parent.as_deref());
     let parent = if parent == name {
         String::new()
     } else {
@@ -571,6 +587,407 @@ pub fn spawn(
         }
     }
     Ok(Spawned { agent, warnings })
+}
+
+/// One team spawn: the workers created, and the ones that failed.
+pub struct TeamSpawned {
+    pub created: Vec<Spawned>,
+    pub failed: Vec<(String, String)>,
+}
+
+impl TeamSpawned {
+    /// The report both surfaces return: the MCP tool and `mx worker
+    /// spawn-team` must answer the same thing, or a caller cannot switch
+    /// between them without re-reading its own parsing code.
+    pub fn to_json(&self) -> String {
+        let created: Vec<String> = self
+            .created
+            .iter()
+            .map(|spawned| {
+                format!(
+                    "{{\"name\":{},\"session\":{},\"harness\":{}}}",
+                    crate::registry::json_string(&spawned.agent.name),
+                    crate::registry::json_string(&spawned.agent.session),
+                    crate::registry::json_string(&spawned.agent.harness)
+                )
+            })
+            .collect();
+        let failed: Vec<String> = self
+            .failed
+            .iter()
+            .map(|(name, error)| {
+                format!(
+                    "{{\"name\":{},\"error\":{}}}",
+                    crate::registry::json_string(name),
+                    crate::registry::json_string(error)
+                )
+            })
+            .collect();
+        // Warnings were invisible before: a team reported as created even
+        // when every member failed to get its return key bound.
+        let warnings: Vec<String> = self
+            .created
+            .iter()
+            .flat_map(|spawned| {
+                spawned.warnings.iter().map(|warning| {
+                    format!(
+                        "{{\"name\":{},\"warning\":{}}}",
+                        crate::registry::json_string(&spawned.agent.name),
+                        crate::registry::json_string(warning)
+                    )
+                })
+            })
+            .collect();
+        format!(
+            "{{\"created\":[{}],\"failed\":[{}],\"warnings\":[{}]}}",
+            created.join(","),
+            failed.join(","),
+            warnings.join(",")
+        )
+    }
+}
+
+/// One member of a team specification, before it becomes a `SpawnRequest`.
+pub struct TeamMember {
+    pub name: String,
+    pub task: String,
+    pub harness: Option<String>,
+    pub mx_tools: Option<String>,
+}
+
+/// A parsed `spawn_team` specification: the fields shared by every member,
+/// plus one entry per worker. Parsing lives here rather than in each caller
+/// so the MCP tool and the CLI accept exactly the same shape.
+pub struct TeamSpec {
+    pub objective: String,
+    pub directory: Option<PathBuf>,
+    pub sandbox: Option<String>,
+    pub mx_tools: Option<String>,
+    /// Harness for every member that names none. A team usually runs one
+    /// harness, and repeating it in twelve members is how a spec drifts.
+    pub harness: Option<String>,
+    pub members: Vec<TeamMember>,
+}
+
+impl TeamSpec {
+    /// Turn the specification into spawn requests for one parent.
+    pub fn requests(self, parent: Option<String>, default_harness: &str) -> Vec<SpawnRequest> {
+        self.members
+            .into_iter()
+            .map(|member| SpawnRequest {
+                name: member.name,
+                harness: member
+                    .harness
+                    .or_else(|| self.harness.clone())
+                    .unwrap_or_else(|| default_harness.to_string()),
+                task: member.task,
+                dir: self.directory.clone(),
+                resume: false,
+                fresh: false,
+                created: None,
+                orchestrator: None,
+                parent: parent.clone(),
+                prime_session_file: None,
+                prime_session_id: None,
+                sandbox: self.sandbox.clone(),
+                // A member may narrow the team policy; a member that names
+                // none inherits the team's.
+                mx_tools: member.mx_tools.or_else(|| self.mx_tools.clone()),
+                objective: self.objective.clone(),
+            })
+            .collect()
+    }
+}
+
+/// Read a team specification from the JSON shape both surfaces accept:
+/// `{"objective":…,"directory":…,"sandbox":…,"mx_tools":…,"workers":[…]}`
+/// where each worker is `{"name":…,"task":…,"harness":…,"mx_tools":…}`.
+pub fn team_spec_from_json(
+    spec: &crate::registry::Json,
+    default_harness: &str,
+) -> Result<TeamSpec, String> {
+    let object = spec
+        .as_object()
+        .ok_or("the team spec must be a JSON object")?;
+    let field = |key: &str| object.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let text = |key: &str| match field(key) {
+        None | Some(crate::registry::Json::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| format!("`{}` must be a string", key)),
+    };
+    let members_json = match field("workers") {
+        Some(crate::registry::Json::Array(items)) => items,
+        _ => return Err("the team spec needs a `workers` array".to_string()),
+    };
+    if members_json.is_empty() {
+        return Err("the team spec needs at least one worker".to_string());
+    }
+    let mut members = Vec::new();
+    for (i, item) in members_json.iter().enumerate() {
+        let member = item
+            .as_object()
+            .ok_or_else(|| format!("`workers[{}]` must be an object", i))?;
+        let pick = |key: &str| member.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        let name = pick("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("`workers[{}].name` is required", i))?;
+        let task = pick("task")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("`workers[{}].task` is required", i))?;
+        let optional = |key: &str| match pick(key) {
+            None | Some(crate::registry::Json::Null) => Ok(None),
+            Some(value) => value
+                .as_str()
+                .map(|s| Some(s.to_string()))
+                .ok_or_else(|| format!("`workers[{}].{}` must be a string", i, key)),
+        };
+        members.push(TeamMember {
+            name: name.to_string(),
+            task: task.to_string(),
+            harness: optional("harness")?,
+            mx_tools: optional("mx_tools")?,
+        });
+    }
+    // Referenced so an unused default harness is still a compile-time part of
+    // the contract: `TeamSpec::requests` fills the gap, and every member that
+    // named none must end up with one.
+    let _ = default_harness;
+    Ok(TeamSpec {
+        objective: text("objective")?.unwrap_or_default(),
+        directory: text("directory")?.map(PathBuf::from),
+        sandbox: text("sandbox")?,
+        mx_tools: text("mx_tools")?,
+        harness: text("harness")?,
+        members,
+    })
+}
+
+/// Spawn several workers for one objective in a single call.
+///
+/// Everything that can be checked without touching tmux is checked first, for
+/// every member, before the first session exists: a tmux session cannot be
+/// rolled back, so a batch that fails halfway leaves live workers behind. The
+/// return value says exactly which of them were created, and the caller
+/// decides whether a partial team is useful.
+pub fn spawn_team(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    requests: Vec<SpawnRequest>,
+) -> Result<TeamSpawned, String> {
+    if requests.is_empty() {
+        return Err("a team needs at least one worker".to_string());
+    }
+    if requests.len() > MAX_TEAM {
+        return Err(format!(
+            "a team is at most {} workers; split it or spawn the rest with spawn_worker",
+            MAX_TEAM
+        ));
+    }
+    for (i, request) in requests.iter().enumerate() {
+        let name = request.name.trim().to_string();
+        check_name(&name)
+            .map_err(|e| format!("worker {} (`{}`) is invalid: {}", i + 1, name, e))?;
+        if requests[..i].iter().any(|r| r.name.trim() == name) {
+            return Err(format!(
+                "worker {} repeats the name `{}`; names must be unique inside a team",
+                i + 1,
+                name
+            ));
+        }
+        if requests[i].task.trim().is_empty() {
+            return Err(format!(
+                "worker {} (`{}`) has no task; a team member with nothing to do \
+                 cannot report anything back",
+                i + 1,
+                name
+            ));
+        }
+        if cfg.harness(&request.harness).is_none() {
+            return Err(format!(
+                "worker {} (`{}`) names unknown harness `{}` (available: {})",
+                i + 1,
+                name,
+                request.harness,
+                cfg.harnesses
+                    .iter()
+                    .map(|h| h.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        // Prime spawns drop the registry lock while they poll the daemon, so
+        // they cannot be part of a batch that promises one coordinated
+        // creation. One at a time is slower but honest.
+        if is_prime(&request.harness) {
+            return Err(format!(
+                "worker {} (`{}`) uses the Prime harness, which cannot be part of a \
+                 team: spawn it on its own with spawn_worker",
+                i + 1,
+                name
+            ));
+        }
+    }
+    let dir = requests[0]
+        .dir
+        .clone()
+        .unwrap_or_else(|| root.to_path_buf());
+    if !dir.is_dir() {
+        return Err(format!(
+            "working directory does not exist: {}",
+            dir.display()
+        ));
+    }
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve working directory: {}", e))?;
+    if requests
+        .iter()
+        .any(|r| r.dir.as_ref().is_some_and(|d| d != &dir))
+    {
+        return Err("every member of a team must run in the same directory".to_string());
+    }
+    // One lock for the whole batch. `registry::lock` is reentrant on this
+    // thread, so the nested `spawn` calls below take the same file lock
+    // instead of deadlocking on it.
+    let lock = crate::registry::lock(root)?;
+    let existing = crate::registry::list(root)?;
+    let sessions: Vec<String> = requests
+        .iter()
+        .map(|r| session_name(cfg, &session_slug(r.name.trim(), 36)))
+        .collect();
+    for (i, session) in sessions.iter().enumerate() {
+        if let Some(occupant) = existing.iter().find(|a| &a.session == session) {
+            return Err(format!(
+                "worker {} (`{}`) maps to session `{}`, already used by `{}`",
+                i + 1,
+                requests[i].name.trim(),
+                session,
+                occupant.name
+            ));
+        }
+        if sessions[..i].contains(session) {
+            return Err(format!(
+                "workers {} and {} both map to session `{}`; choose more distinctive names",
+                sessions[..i]
+                    .iter()
+                    .position(|s| s == session)
+                    .map(|p| p + 1)
+                    .unwrap_or(0),
+                i + 1,
+                session
+            ));
+        }
+    }
+    for (i, request) in requests.iter().enumerate() {
+        let name = request.name.trim();
+        if existing.iter().any(|a| a.name == name) {
+            return Err(format!("worker `{}` already exists", name));
+        }
+        let tmux_session = &sessions[i];
+        if tmux.has_session(tmux_session) {
+            return Err(format!(
+                "tmux session `{}` already exists but is not tracked; close it or choose another name",
+                tmux_session
+            ));
+        }
+    }
+    // The policy is inherited once: every member has the same parent, so the
+    // same ceiling applies, and a member may only narrow it.
+    let parent = requests[0].parent.clone().unwrap_or_default();
+    let inherited = inherited_tools(root, &parent)?;
+    let depth = if parent.is_empty() {
+        0
+    } else {
+        depth_of(root, &parent)? + 1
+    };
+    if depth > cfg.general.max_depth {
+        return Err(format!(
+            "agent nesting limit reached (max_depth = {}); ask the orchestrator to spawn this team",
+            cfg.general.max_depth
+        ));
+    }
+    for request in &requests {
+        if let Some(spec) = request.mx_tools.as_deref() {
+            let requested = crate::policy::ToolPolicy::parse(spec)
+                .map_err(|e| format!("worker `{}`: {}", request.name.trim(), e))?;
+            if !requested.is_subset_of(&inherited) {
+                return Err(format!(
+                    "worker `{}`: tool policy `{}` widens what its parent allows (allowed: {})",
+                    request.name.trim(),
+                    spec.trim(),
+                    inherited.describe()
+                ));
+            }
+        }
+    }
+    drop(lock);
+    let mut created = Vec::new();
+    let mut failed = Vec::new();
+    for request in requests {
+        let name = request.name.trim().to_string();
+        match spawn(root, cfg, tmux, request) {
+            Ok(spawned) => created.push(spawned),
+            // A failure after the pre-flight is a real one (the harness
+            // binary vanished, tmux refused the session). The workers already
+            // created stay: closing them would throw away work the caller
+            // paid for, and the report names exactly what happened.
+            Err(e) => failed.push((name, e)),
+        }
+    }
+    Ok(TeamSpawned { created, failed })
+}
+
+/// Upper bound on one `spawn_team` call. A batch is a fan-out, not a fleet:
+/// past this the caller wants a script, not one tool call whose failure mode
+/// is a partial team.
+pub const MAX_TEAM: usize = 12;
+
+/// True when `name` sits in the subtree of `ancestor` at most `depth` parent
+/// hops below it. Walks upward so a cycle can only cost `depth` steps.
+fn within(all: &[Worker], ancestor: &str, name: &str, depth: u64) -> bool {
+    let mut current = name.to_string();
+    for _ in 0..depth {
+        let Some(worker) = all.iter().find(|w| w.name == current) else {
+            return false;
+        };
+        if worker.parent == ancestor {
+            return true;
+        }
+        if worker.parent.is_empty() {
+            return false;
+        }
+        current = worker.parent.clone();
+    }
+    false
+}
+
+/// The workers below `ancestor`, at most `depth` parent hops down.
+///
+/// depth 1 is the direct children. A larger value reaches a subtree, which is
+/// what lets a team leader address its squad with one broadcast. Both the MCP
+/// `message_children` tool and `mx worker children --depth` read this, so the
+/// two surfaces cannot disagree about who is in the subtree.
+pub fn subtree(root: &Path, ancestor: &str, depth: u64) -> Result<Vec<Worker>, String> {
+    if ancestor.trim().is_empty() || depth == 0 {
+        return Ok(Vec::new());
+    }
+    let all = crate::registry::list(root)?;
+    // The direct-children case is answered exactly, without a walk: a record
+    // whose parent link points back into itself must still appear once.
+    if depth == 1 {
+        return Ok(all
+            .into_iter()
+            .filter(|w| w.parent == ancestor)
+            .collect());
+    }
+    Ok(all
+        .iter()
+        .filter(|w| within(&all, ancestor, &w.name, depth))
+        .cloned()
+        .collect())
 }
 
 /// Poll the shared Prime daemon for the session this worker just created.
@@ -1316,22 +1733,71 @@ pub fn descendants(root: &Path, name: &str) -> Result<Vec<Worker>, String> {
     Ok(found)
 }
 
+/// Who `wait` is watching, and how it decides a watcher is done.
+///
+/// `names` is an explicit list; `objective` and `parent` are selectors that
+/// resolve against the live registry, so a worker spawned by someone else
+/// while we wait joins the watch instead of being missed. `idle_settle` keeps
+/// the output-stability heuristic: a harness that answered keeps its pane
+/// alive, so its status never clears on its own and stable terminal output is
+/// treated as finished after a short delay. A scoped wait (by objective or
+/// parent) turns it off, because a false join there reports a whole wave as
+/// done when only its quieter half went idle.
+#[derive(Debug, Clone)]
+pub struct WaitRequest {
+    pub names: Option<Vec<String>>,
+    pub objective: String,
+    pub parent: Option<String>,
+    pub idle_settle: bool,
+    pub timeout_secs: u64,
+}
+
+impl Default for WaitRequest {
+    fn default() -> WaitRequest {
+        WaitRequest {
+            names: None,
+            objective: String::new(),
+            parent: None,
+            idle_settle: true,
+            timeout_secs: 45,
+        }
+    }
+}
+
 /// Wait for workers to finish. Shared by the MCP tool and `mx worker wait`,
 /// so both surfaces behave identically.
-///
-/// A harness that answered keeps its pane alive, so its status never clears on
-/// its own; stable terminal output is treated as finished after a short delay.
-pub fn wait(
-    root: &Path,
-    _tmux: &Tmux,
-    names: Option<Vec<String>>,
-    timeout_secs: u64,
-) -> Result<String, String> {
+pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, String> {
     use std::collections::{HashMap, HashSet};
-    let timeout = timeout_secs.clamp(1, 120);
+    let timeout = request.timeout_secs.clamp(1, 120);
     // An empty list means "all workers", matching the CLI and the tool schema.
-    let names = names.filter(|n| !n.is_empty());
-    let selected = |w: &Worker| names.as_ref().map(|n| n.contains(&w.name)).unwrap_or(true);
+    let names = request.names.clone().filter(|n| !n.is_empty());
+    // A scoped wait: the selector resolves on every iteration, so a member
+    // spawned while we wait is picked up rather than silently ignored.
+    let objective = crate::objective::slug(&request.objective);
+    let objective = if request.objective.trim().is_empty() {
+        None
+    } else {
+        Some(objective)
+    };
+    let parent = request.parent.clone();
+    let scoped = objective.is_some() || parent.is_some();
+    let idle_settle = request.idle_settle;
+    // Borrowed, not moved: the same fields are read again in the final
+    // report and in the no-match error, and cloning them per iteration to
+    // satisfy the closure would be waste.
+    let selected = |w: &Worker| {
+        if let Some(slug) = objective.as_ref() {
+            if &w.objective != slug {
+                return false;
+            }
+        }
+        if let Some(parent) = parent.as_ref() {
+            if &w.parent != parent {
+                return false;
+            }
+        }
+        names.as_ref().map(|n| n.contains(&w.name)).unwrap_or(true)
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
     // Waiting on a name that does not exist is a caller mistake, not a
@@ -1460,7 +1926,9 @@ pub fn wait(
                 );
                 match last_prime_state.get(&w.name) {
                     Some((previous, since)) if *previous == state && idle => {
-                        if now.duration_since(*since) >= std::time::Duration::from_secs(6) {
+                        if idle_settle
+                            && now.duration_since(*since) >= std::time::Duration::from_secs(6)
+                        {
                             settled.push(w.name.clone());
                         }
                     }
@@ -1480,7 +1948,7 @@ pub fn wait(
             };
             match last_hash.get(&w.name) {
                 Some((h, since)) if *h == hash => {
-                    if now.duration_since(*since) >= std::time::Duration::from_secs(6) {
+                    if idle_settle && now.duration_since(*since) >= std::time::Duration::from_secs(6) {
                         settled.push(w.name.clone());
                     }
                 }
@@ -1520,6 +1988,27 @@ pub fn wait(
                     format!("{}{}={}", w.name, note, w.status_label())
                 })
                 .collect();
+            if scoped && workers.iter().all(|w| !selected(w)) {
+                // A scope that matches nothing and will never match reads
+                // like a clean join; say so instead.
+                return Err(format!(
+                    "no worker matches {}",
+                    match (request.objective.trim().is_empty(), parent.as_ref()) {
+                        (false, Some(parent)) => format!(
+                            "objective `{}` and parent `{}`",
+                            crate::objective::slug(&request.objective),
+                            parent
+                        ),
+                        (false, None) => format!(
+                            "objective `{}`",
+                            crate::objective::slug(&request.objective)
+                        ),
+                        (true, Some(parent)) => format!("parent `{}`", parent),
+                        (true, None) => "the selector".to_string(),
+                    }
+                    .as_str()
+                ));
+            }
             return Ok(format!(
                 "finished: {}. pending: {}. statuses: {}",
                 if finished.is_empty() {
