@@ -75,6 +75,8 @@ env -u MX_AGENT -u MX_WORKER -u MX_TOOLS -u MX_PARENT -u MX_PROJECT \
 - `tools/mx-omp.ts`, `tools/mx-pi.ts` - extension templates, embedded in the
   binary with include_str!.
 - `docs/prime-sessions.md` - Prime session identity and resume reference.
+- `docs/explore/` - the ten verified per-module exploration reports from the
+  initial audit (CLI, worker, registry, tmux, TUI, MCP, Prime, tests, docs, term).
 
 ## State, config, identity
 

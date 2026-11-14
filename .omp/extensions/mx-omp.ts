@@ -9,7 +9,9 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 // mx rewrites the placeholder below with the absolute path of the binary when
 // installing the extension, so it works even when mx is not on PATH.
-const MX_BIN = "/home/user/.local/bin/mx";
+// Keep the sentinel: the copy resolves `mx` from MX_BIN or PATH, so it never
+// bakes a machine-specific install path into a committed file.
+const MX_BIN = "__MX_BIN__";
 // mx may also rewrite the worker name below when it installs one extension per
 // worker. The sentinel means "not installed for a specific worker".
 const MX_WORKER = "__MX_WORKER__";

@@ -72,11 +72,12 @@ pub fn wrap(
         }
         args.push("--unshare-net".to_string());
     }
-    args.push("--dev".to_string());
-    args.push("/dev".to_string());
-    args.push("--proc".to_string());
-    args.push("/proc".to_string());
-
+    // `bwrap` applies its mounts in argument order, and `--ro-bind / /`
+    // recurses into every directory. The fresh /dev and /proc therefore have
+    // to come last: mounted first, they are replaced by the host's, and the
+    // sandbox sees a /dev that denies every device (bwrap drops CAP_MKNOD, so
+    // even `/dev/null` answers EACCES) and a /proc that still shows every host
+    // pid despite `--unshare-pid`.
     let mut writable: Vec<PathBuf> = Vec::new();
     for path in profile.read_only.iter() {
         let path = expand_path(path, vars)?;
@@ -114,6 +115,10 @@ pub fn wrap(
         args.push(path.display().to_string());
         args.push(path.display().to_string());
     }
+    args.push("--dev".to_string());
+    args.push("/dev".to_string());
+    args.push("--proc".to_string());
+    args.push("/proc".to_string());
     args.push("--chdir".to_string());
     args.push(vars.dir.to_string());
     for extra in &profile.extra_args {
@@ -274,6 +279,23 @@ mod tests {
             command,
             "bwrap --die-with-parent --dev -- /bin/sh -c 'claude '\\''fix it'\\'''"
         );
+    }
+
+    #[test]
+    fn fresh_dev_and_proc_mount_after_the_recursive_root_bind() {
+        // bwrap applies mounts in argument order. Mounted before
+        // `--ro-bind / /`, the fresh /dev and /proc were overwritten by the
+        // host's copies, so the sandbox lost its devices and pid namespace.
+        let cfg = config_with(vec!["/"], vec!["{dir}"], true);
+        let v = vars("/tmp", "/tmp");
+        let resolved = wrap(Path::new("/tmp"), &cfg, "strict", &v, None)
+            .unwrap()
+            .expect("a profile is configured");
+        let ro = resolved.args.iter().position(|a| a == "--ro-bind").unwrap();
+        let dev = resolved.args.iter().position(|a| a == "--dev").unwrap();
+        let proc_mount = resolved.args.iter().position(|a| a == "--proc").unwrap();
+        assert!(ro < dev && ro < proc_mount, "{:?}", resolved.args);
+        assert!(dev < proc_mount, "{:?}", resolved.args);
     }
 }
 

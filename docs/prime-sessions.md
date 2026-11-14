@@ -6,11 +6,10 @@ sources actually do, the gaps that existed, and how `mx` now handles them. The
 implementation described below is in `src/prime.rs`, `src/worker.rs`,
 `src/registry.rs`, `src/config.rs` and `src/main.rs`.
 
-Research base: `prime-agent` 0.10.3-beta.17 installed at
-`/home/user/.local/share/prime-agent/prime-agent`, the upstream repository
+Research base: the installed `prime-agent` build (0.10.3-beta.17), the upstream repository
 [`PrimeIntellect-ai/prime-agent`](https://github.com/PrimeIntellect-ai/prime-agent)
 at `main` (12 November 2026), and probes against an isolated agent directory
-under `/tmp/pa-lab-mx`. Every claim marked *probe* was reproduced there; the
+under a throwaway lab dir. Every claim marked *probe* was reproduced there; the
 commands are summarized in [Verified, unverified, and
 version-dependent](#verified-unverified-and-version-dependent).
 
@@ -70,7 +69,7 @@ file content.
 ```text
 <agent-dir>/sessions/01a1d1a4-bf7b-76ac-beb0-05463bc29971.jsonl
 {"type":"session","version":3,"id":"01a1d1a4-bf7b-76ac-beb0-05463bc29971",
- "timestamp":"2026-11-12T21:23:17.499Z","cwd":"/tmp/pa-lab-mx/proj","rlmDepth":0}
+ "timestamp":"2026-11-12T21:23:17.499Z","cwd":"<lab-dir>/proj","rlmDepth":0}
 {"type":"model_change",...,"provider":"amazon-bedrock","modelId":"amazon.nova-2-lite-v1:0"}
 {"type":"session_state",...,"state":{"status":"active"}}
 {"type":"session_state",...,"state":{"status":"archived"}}   # after stop
@@ -173,8 +172,8 @@ $ prime-agent status --json
 ... "sessionCount": 1, "hasTrackedWorkers": true
 $ prime-agent sessions --json
 ... "attachedClients": 0, "workerPid": 1995419, "lifecycle": "live"
-$ ps -ef | grep pa-lab-mx
-prime-agent --mode daemon --daemon-socket /tmp/pa-lab-mx/daemon.sock
+$ ps -ef | grep prime-agent
+prime-agent --mode daemon --daemon-socket <lab-dir>/daemon.sock
 prime-agent worker
 ```
 
@@ -409,9 +408,9 @@ not part of this acceptance test; it remains pane-bound.
 ### Verified by probe
 
 Environment: `prime-agent` 0.10.3-beta.17, isolated
-`PRIME_AGENT_CODING_AGENT_DIR=/tmp/pa-lab-mx/agent`,
-`PRIME_AGENT_SESSION_DIR=/tmp/pa-lab-mx/sessions`,
-`PRIME_AGENT_DAEMON_SOCKET=/tmp/pa-lab-mx/daemon.sock`, a private tmux socket,
+`PRIME_AGENT_CODING_AGENT_DIR=<lab-dir>/agent`,
+`PRIME_AGENT_SESSION_DIR=<lab-dir>/sessions`,
+`PRIME_AGENT_DAEMON_SOCKET=<lab-dir>/daemon.sock`, a private tmux socket,
 and the upstream `PRIME_AGENT_FAUX_SCRIPT` seam for the daemonless headless
 smoke test. The interactive TUI itself used the installation's default model
 because the isolated faux model is not available to the daemon's model
