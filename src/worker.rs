@@ -191,7 +191,7 @@ pub fn spawn(
     let orchestrator = request
         .orchestrator
         .filter(|o| !o.trim().is_empty())
-        .unwrap_or_else(|| orchestrator_session(cfg, tmux));
+        .unwrap_or_else(|| orchestrator_session(root, cfg, tmux));
     // `Some("")` is an explicit root: restore and restart pass the saved
     // parent verbatim, and falling back to the environment there turned a
     // root record into a child of the restoring worker, creating a cycle.
@@ -264,6 +264,8 @@ pub fn spawn(
             prime_session_file: "",
             prime_session_id: "",
             home: "",
+            uid: "",
+            runtime: "",
         });
         if cfg.general.brief_extra.trim().is_empty() {
             base
@@ -327,6 +329,8 @@ pub fn spawn(
         home: &crate::util::home_dir()
             .map(|h| h.display().to_string())
             .unwrap_or_default(),
+        uid: &crate::sandbox::uid().to_string(),
+        runtime: &crate::sandbox::runtime_dir(),
     };
     let command = if prime_resume {
         harness.build_resume_command(&vars)
@@ -1210,24 +1214,11 @@ pub fn send(root: &Path, tmux: &Tmux, name: &str, text: &str) -> Result<Worker, 
     Ok(agent)
 }
 
-pub fn orchestrator_session(cfg: &Config, tmux: &Tmux) -> String {
+pub fn orchestrator_session(root: &Path, cfg: &Config, tmux: &Tmux) -> String {
     if !cfg.general.orchestrator_session.trim().is_empty() {
         return cfg.general.orchestrator_session.trim().to_string();
     }
-    // An agent's env carries the orchestrator it was started from. It is more
-    // reliable than the current tmux client session, which is whatever the
-    // user happens to be looking at (often the dashboard).
-    if let Ok(v) = env::var("MX_ORCHESTRATOR") {
-        if !v.trim().is_empty() {
-            return v.trim().to_string();
-        }
-    }
-    if let Some(current) = tmux.current_session() {
-        if !current.trim().is_empty() {
-            return current;
-        }
-    }
-    String::new()
+    orchestrator_from_env_or_tmux(root, tmux)
 }
 
 pub fn orchestrator_session_for_tui(tmux: &Tmux, root: &Path) -> String {
@@ -1236,17 +1227,28 @@ pub fn orchestrator_session_for_tui(tmux: &Tmux, root: &Path) -> String {
             return cfg.general.orchestrator_session.trim().to_string();
         }
     }
+    orchestrator_from_env_or_tmux(root, tmux)
+}
+
+/// The fallbacks both a spawn and the dashboard share.
+fn orchestrator_from_env_or_tmux(root: &Path, tmux: &Tmux) -> String {
+    // An agent's env carries the orchestrator it was started from. It is more
+    // reliable than the current tmux client session, which is whatever the
+    // user happens to be looking at (often the dashboard).
     if let Ok(v) = env::var("MX_ORCHESTRATOR") {
         if !v.trim().is_empty() {
             return v.trim().to_string();
         }
     }
+    // `display-message -p '#S'` without an attached client returns the most
+    // recently created session: the first worker, from the second spawn on.
+    // Recording that as the orchestrator made every later worker a child of
+    // its sibling, so only a session mx does not manage may answer here.
     if crate::tmux::inside_tmux() {
         let current = tmux.current_session().unwrap_or_default();
         if !current.is_empty() && !is_agent_session(root, &current) {
             return current;
         }
-        return unmanaged_session(tmux, root);
     }
     // Outside tmux, `display-message` has no client. With a single session,
     // that session is the obvious home; with several, ask the config instead

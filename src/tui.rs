@@ -1133,6 +1133,11 @@ mod tests {
             read_only: vec!["/".into()],
             writable: vec!["{dir}".into()],
             network: true,
+            devices: true,
+            unshare_user: false,
+            unshare_cgroup: false,
+            mask_sockets: true,
+            protect_repo: true,
             extra_args: vec![],
         });
         let mut app = app_with(Screen::New(NewAgentForm::new(&cfg)));
@@ -1157,6 +1162,11 @@ mod tests {
             read_only: vec!["/".into()],
             writable: vec!["{dir}".into()],
             network: true,
+            devices: true,
+            unshare_user: false,
+            unshare_cgroup: false,
+            mask_sockets: true,
+            protect_repo: true,
             extra_args: vec![],
         });
         let mut app = app_with(Screen::New(NewAgentForm::new(&cfg)));

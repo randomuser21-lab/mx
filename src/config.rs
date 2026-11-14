@@ -52,6 +52,25 @@ pub struct Sandbox {
     pub writable: Vec<String>,
     /// `true` keeps the host network.
     pub network: bool,
+    /// Mount `bwrap`'s private `/dev` and a fresh `/proc` (default `true`).
+    /// Turning it off is only for wrappers that are not bubblewrap.
+    pub devices: bool,
+    /// Give the sandbox its own user namespace and forbid nested ones
+    /// (`--unshare-user --disable-userns`). A sandboxed process can otherwise
+    /// create a user namespace inside the sandbox, where its capabilities
+    /// apply to the sandbox's own namespaces, and escape through them.
+    pub unshare_user: bool,
+    /// Unshare the cgroup namespace (`--unshare-cgroup-try`). Ignored by a
+    /// wrapper that does not know the flag.
+    pub unshare_cgroup: bool,
+    /// Mask the host sockets that hand out privileges: the systemd/D-Bus user
+    /// bus (which runs commands on the host through `systemd-run --user`) and
+    /// container daemons such as Docker. On by default.
+    pub mask_sockets: bool,
+    /// Keep `.git/config`, `.git/hooks` and the environment files inside the
+    /// writable directories read-only, so a worker cannot graft a hook or a
+    /// config onto the next command the user runs on the host. On by default.
+    pub protect_repo: bool,
     /// Extra wrapper arguments, appended after the generated mounts.
     pub extra_args: Vec<String>,
 }
@@ -85,6 +104,11 @@ struct SandboxLayer {
     read_only: Option<Vec<String>>,
     writable: Option<Vec<String>>,
     network: Option<bool>,
+    devices: Option<bool>,
+    unshare_user: Option<bool>,
+    unshare_cgroup: Option<bool>,
+    mask_sockets: Option<bool>,
+    protect_repo: Option<bool>,
     extra_args: Option<Vec<String>>,
 }
 
@@ -289,6 +313,21 @@ impl Config {
                 if let Some(v) = s.network {
                     existing.network = v;
                 }
+                if let Some(v) = s.devices {
+                    existing.devices = v;
+                }
+                if let Some(v) = s.unshare_user {
+                    existing.unshare_user = v;
+                }
+                if let Some(v) = s.unshare_cgroup {
+                    existing.unshare_cgroup = v;
+                }
+                if let Some(v) = s.mask_sockets {
+                    existing.mask_sockets = v;
+                }
+                if let Some(v) = s.protect_repo {
+                    existing.protect_repo = v;
+                }
                 if let Some(v) = s.extra_args {
                     existing.extra_args = v;
                 }
@@ -299,6 +338,11 @@ impl Config {
                     read_only: s.read_only.unwrap_or_else(|| vec!["/".to_string()]),
                     writable: s.writable.unwrap_or_default(),
                     network: s.network.unwrap_or(true),
+                    devices: s.devices.unwrap_or(true),
+                    unshare_user: s.unshare_user.unwrap_or(false),
+                    unshare_cgroup: s.unshare_cgroup.unwrap_or(false),
+                    mask_sockets: s.mask_sockets.unwrap_or(true),
+                    protect_repo: s.protect_repo.unwrap_or(true),
                     extra_args: s.extra_args.unwrap_or_default(),
                 });
             }
@@ -427,6 +471,11 @@ pub struct Vars<'a> {
     pub prime_session_id: &'a str,
     /// User home directory, so sandbox profiles can use `{home}`.
     pub home: &'a str,
+    /// Effective uid, so sandbox profiles can use `{uid}`.
+    pub uid: &'a str,
+    /// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), so sandbox profiles can
+    /// mask the sockets that live there with `{runtime}`.
+    pub runtime: &'a str,
 }
 
 pub fn expand(template: &str, vars: &Vars) -> String {
@@ -454,6 +503,8 @@ pub fn expand(template: &str, vars: &Vars) -> String {
             "prime_session_file" => Some(vars.prime_session_file),
             "prime_session_id" => Some(vars.prime_session_id),
             "home" => Some(vars.home),
+            "uid" => Some(vars.uid),
+            "runtime" => Some(vars.runtime),
             _ => None,
         };
         match value {
@@ -663,6 +714,31 @@ fn apply_value(
                         parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
                     )
                 }
+                "devices" => {
+                    s.devices = Some(
+                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "unshare_user" => {
+                    s.unshare_user = Some(
+                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "unshare_cgroup" => {
+                    s.unshare_cgroup = Some(
+                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "mask_sockets" => {
+                    s.mask_sockets = Some(
+                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "protect_repo" => {
+                    s.protect_repo = Some(
+                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
                 "extra_args" => {
                     s.extra_args = Some(
                         parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
@@ -670,7 +746,7 @@ fn apply_value(
                 }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, extra_args)",
+                        "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, devices, unshare_user, unshare_cgroup, mask_sockets, protect_repo, extra_args)",
                         line_no, other, name
                     ))
                 }
@@ -1167,6 +1243,8 @@ mod tests {
             prime_session_file: "",
             prime_session_id: "",
             home: "",
+            uid: "",
+            runtime: "",
         };
         let cmd = h.build_command(&vars);
         assert_eq!(cmd, "claude 'fix it'\\''s $HOME `now`'");
@@ -1189,6 +1267,8 @@ mod tests {
             prime_session_file: "",
             prime_session_id: "",
             home: "",
+            uid: "",
+            runtime: "",
         };
         assert_eq!(h.build_command(&vars), "pi");
     }
@@ -1208,6 +1288,8 @@ mod tests {
             prime_session_file: "",
             prime_session_id: "",
             home: "",
+            uid: "",
+            runtime: "",
         };
         assert_eq!(expand("{task}", &vars), "document {dir} and {name}");
         assert_eq!(
@@ -1231,6 +1313,8 @@ mod tests {
             prime_session_file: "",
             prime_session_id: "",
             home: "",
+            uid: "",
+            runtime: "",
         };
         assert_eq!(expand("a {unknown} b {name}", &vars), "a {unknown} b r");
         assert_eq!(expand("unterminated {name", &vars), "unterminated {name");
@@ -1260,6 +1344,8 @@ mod tests {
             prime_session_file: "",
             prime_session_id: "",
             home: "",
+            uid: "",
+            runtime: "",
         };
         assert_eq!(h.build_command(&vars), "'/opt/My Tools/agent'");
     }
@@ -1356,6 +1442,8 @@ mod tests {
             prime_session_file: "",
             prime_session_id: "",
             home: "/home/u",
+            uid: "",
+            runtime: "",
         };
         assert_eq!(expand("{home}/.codex", &vars), "/home/u/.codex");
         // A task that mentions {home} must stay literal.
@@ -1377,6 +1465,8 @@ mod tests {
             prime_session_file: "",
             prime_session_id: "",
             home: "",
+            uid: "",
+            runtime: "",
         };
         let brief_text = brief(&vars);
         let instructions = orchestrator_instructions();

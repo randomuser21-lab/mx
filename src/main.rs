@@ -224,15 +224,38 @@ or apply it to every worker with general.default_sandbox. "mx worker spawn
   read_only = ["/"]
   writable = ["{dir}", "{home}/.codex"]
   network = true
+  devices = true
+  unshare_user = false
+  unshare_cgroup = false
+  mask_sockets = true
+  protect_repo = true
   extra_args = []
 
 mx always mounts the worker's directory, .multiplexeur and the tmux socket
 read-write; list the harness state directories a worker needs in writable.
-Placeholders: {dir}, {root}, {home}, {session}, {name}. A profile with
-network = false is checked before tmux starts, so a host that forbids network
-namespaces fails the launch with an explicit message instead of running
-unsandboxed. "mx doctor" reports the wrapper binary and the network probe for
-every profile.
+Placeholders: {dir}, {root}, {home}, {session}, {name}, {uid}, {runtime}.
+A profile with network = false is checked before tmux starts, so a host that
+forbids network namespaces fails the launch with an explicit message instead
+of running unsandboxed. "mx doctor" reports the wrapper binary and the network
+probe for every profile.
+
+Two protections are on by default. mask_sockets mounts over the host sockets
+that hand out privileges (the systemd/D-Bus user bus, docker, podman,
+containerd, the system bus): "systemd-run --user" otherwise runs a command on
+the host, outside the sandbox. protect_repo keeps .git/config, .git/hooks, a
+worktree's .git file and .env files read-only inside every writable directory,
+so a worker cannot leave a hook or a config for the next command the user runs
+there. Masking only touches paths that exist: bubblewrap creates a missing
+mount point and leaves it behind on the host.
+
+devices mounts bubblewrap's private /dev and a private /proc after the
+recursive read-only bind (mounts are applied in order; mounted earlier they
+are replaced by the host's). unshare_user adds --unshare-user
+--disable-userns so a worker cannot build a user namespace inside the
+sandbox; it is off by default because it also stops bubblewrap itself from
+running inside the sandbox, and some harnesses wrap their own commands.
+unshare_cgroup adds --unshare-cgroup-try. --new-session stays off: it closes
+TIOCSTI but also removes /dev/tty, which harnesses need.
 
 Not implemented yet: mx sandbox test, --deadline/--warn-at, mx worker inbox,
 mx worker spawn --brief, and purging a worker's files (mx worker rm --purge).

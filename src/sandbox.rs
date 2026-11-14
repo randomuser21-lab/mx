@@ -72,12 +72,27 @@ pub fn wrap(
         }
         args.push("--unshare-net".to_string());
     }
+    if profile.unshare_user {
+        // Without this, a sandboxed process can create a user namespace of
+        // its own, where the capabilities it gains apply to the namespaces
+        // around it, and escape through them. --disable-userns refuses
+        // nested user namespaces and is only accepted together with
+        // --unshare-user.
+        args.push("--unshare-user".to_string());
+        args.push("--disable-userns".to_string());
+    }
+    if profile.unshare_cgroup {
+        // Best effort: a host without cgroup namespaces is not a reason to
+        // refuse to start the worker.
+        args.push("--unshare-cgroup-try".to_string());
+    }
     // `bwrap` applies its mounts in argument order, and `--ro-bind / /`
-    // recurses into every directory. The fresh /dev and /proc therefore have
-    // to come last: mounted first, they are replaced by the host's, and the
-    // sandbox sees a /dev that denies every device (bwrap drops CAP_MKNOD, so
-    // even `/dev/null` answers EACCES) and a /proc that still shows every host
-    // pid despite `--unshare-pid`.
+    // recurses into every directory. Everything that narrows the recursive
+    // bind therefore has to come after it: the fresh /dev and /proc (mounted
+    // first, they were replaced by the host's, so the sandbox saw a /dev
+    // where even `/dev/null` answered EACCES and a /proc that still showed
+    // every host pid despite `--unshare-pid`), the socket masks and the
+    // write protection below.
     let mut writable: Vec<PathBuf> = Vec::new();
     for path in profile.read_only.iter() {
         let path = expand_path(path, vars)?;
@@ -100,9 +115,9 @@ pub fn wrap(
     if let Some(dir) = socket_dir {
         push_unique(&mut writable, dir.to_path_buf());
     }
-    for path in writable {
+    for path in &writable {
         if !path.exists() {
-            crate::util::ensure_dir(&path).map_err(|e| {
+            crate::util::ensure_dir(path).map_err(|e| {
                 format!(
                     "sandbox `{}` needs a writable directory but {} cannot be created: {}",
                     profile.name,
@@ -114,6 +129,16 @@ pub fn wrap(
         args.push("--bind".to_string());
         args.push(path.display().to_string());
         args.push(path.display().to_string());
+    }
+    if profile.mask_sockets {
+        for path in socket_masks(vars) {
+            push_mask(&mut args, &path);
+        }
+    }
+    if profile.protect_repo {
+        for path in protect_paths(&writable) {
+            push_self_bind(&mut args, &path);
+        }
     }
     args.push("--dev".to_string());
     args.push("/dev".to_string());
@@ -155,6 +180,16 @@ pub fn network_isolation_available(binary: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`) so a profile can mask the
+/// sockets that live there with `{runtime}`. Empty when the session did not
+/// set it, and an empty placeholder fails loudly instead of masking nothing.
+pub fn runtime_dir() -> String {
+    std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_default()
+}
+
 /// Directory holding the tmux socket. `bwrap` cannot create the socket file on
 /// a read-only `/tmp`, so the directory has to stay writable for the harness
 /// and its MCP children.
@@ -169,8 +204,99 @@ pub fn socket_dir(_cfg: &Config, _tmux: &crate::tmux::Tmux) -> Option<PathBuf> {
     Some(base.join(format!("tmux-{}", uid())))
 }
 
+/// Host sockets that hand out privileges over the sandbox. The systemd/D-Bus
+/// user bus runs commands on the host (`systemd-run --user` is a documented
+/// sandbox escape), and a container daemon socket is a root shell for whoever
+/// can reach it. Only paths that exist are masked, for the reason below.
+fn socket_masks(vars: &Vars) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !vars.runtime.is_empty() {
+        candidates.push(PathBuf::from(vars.runtime).join("bus"));
+        candidates.push(PathBuf::from(vars.runtime).join("systemd"));
+    }
+    candidates.push(PathBuf::from("/run/docker.sock"));
+    candidates.push(PathBuf::from("/var/run/docker.sock"));
+    candidates.push(PathBuf::from("/run/podman"));
+    candidates.push(PathBuf::from("/run/containerd"));
+    candidates.push(PathBuf::from("/run/dbus/system_bus_socket"));
+    candidates.push(PathBuf::from("/run/snapd.socket"));
+    let mut masks: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        // /var/run is a symlink to /run on most systems, so two spellings can
+        // name one socket. A path that does not resolve does not exist.
+        let Ok(real) = candidate.canonicalize() else {
+            continue;
+        };
+        if !seen.iter().any(|s| s == &real) {
+            seen.push(real);
+            masks.push(candidate);
+        }
+    }
+    masks
+}
+
+/// Mount over `path` so nothing inside the sandbox can use it: a directory is
+/// replaced by an empty tmpfs, anything else by /dev/null. Missing paths are
+/// never masked: bubblewrap would create the mount point -- and leave a
+/// device node behind in the directory on the host.
+fn push_mask(args: &mut Vec<String>, path: &Path) {
+    if path.is_dir() {
+        args.push("--tmpfs".to_string());
+    } else {
+        args.push("--ro-bind".to_string());
+        args.push("/dev/null".to_string());
+    }
+    args.push(path.display().to_string());
+}
+
+/// Mount `path` read-only over itself: the harness keeps reading it, and
+/// cannot leave a modified copy behind.
+fn push_self_bind(args: &mut Vec<String>, path: &Path) {
+    args.push("--ro-bind".to_string());
+    args.push(path.display().to_string());
+    args.push(path.display().to_string());
+}
+
+/// Files inside a writable directory that a worker must not be able to
+/// rewrite: a hook or a git config is how somebody runs their own code on the
+/// host the next time the user commits or fetches there, and an env file
+/// smuggles flags or secrets into the next tool that reads it. The walk stops
+/// at the top level of each writable directory, which is the repository the
+/// user would run the next command in.
+fn protect_paths(writable: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in writable {
+        let git = dir.join(".git");
+        if git.is_dir() {
+            let hooks = git.join("hooks");
+            if hooks.is_dir() {
+                push_unique(&mut out, hooks);
+            }
+            let config = git.join("config");
+            if config.is_file() {
+                push_unique(&mut out, config);
+            }
+        } else if git.is_file() {
+            // A worktree or submodule keeps `gitdir: ...` in a .git file;
+            // rewriting it points git at a repository the worker controls.
+            push_unique(&mut out, git);
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == ".env" || name.starts_with(".env.") || name == ".mcp.json" {
+                    push_unique(&mut out, entry.path());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Effective uid, read from /proc so mx needs no libc dependency.
-fn uid() -> u32 {
+pub fn uid() -> u32 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|text| {
@@ -229,6 +355,8 @@ mod tests {
             prime_session_file: "",
             prime_session_id: "",
             home: "/home/tester",
+            uid: "1000",
+            runtime: "/run/user/1000",
         }
     }
 
@@ -240,6 +368,11 @@ mod tests {
             read_only: read_only.into_iter().map(str::to_string).collect(),
             writable: writable.into_iter().map(str::to_string).collect(),
             network,
+            devices: true,
+            unshare_user: true,
+            unshare_cgroup: true,
+            mask_sockets: false,
+            protect_repo: false,
             extra_args: vec!["--clearenv".into()],
         });
         cfg
@@ -296,6 +429,78 @@ mod tests {
         let proc_mount = resolved.args.iter().position(|a| a == "--proc").unwrap();
         assert!(ro < dev && ro < proc_mount, "{:?}", resolved.args);
         assert!(dev < proc_mount, "{:?}", resolved.args);
+    }
+
+    #[test]
+    fn nested_namespaces_come_from_the_profile() {
+        let cfg = config_with(vec!["/"], vec!["{dir}"], true);
+        let v = vars("/tmp", "/tmp");
+        let resolved = wrap(Path::new("/tmp"), &cfg, "strict", &v, None)
+            .unwrap()
+            .expect("a profile is configured");
+        assert!(resolved.args.contains(&"--unshare-user".to_string()));
+        assert!(resolved.args.contains(&"--disable-userns".to_string()));
+        assert!(resolved.args.contains(&"--unshare-cgroup-try".to_string()));
+    }
+
+    #[test]
+    fn a_socket_mask_only_covers_an_existing_path() {
+        // bubblewrap creates a missing mount point, so masking a path that
+        // does not exist would leave a stray device node behind in the
+        // worker's directory on the host.
+        let dir = std::env::temp_dir().join(format!("mx-mask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::util::ensure_dir(&dir).unwrap();
+        let socket = dir.join("bus");
+        assert!(!socket.exists());
+        let mut v0 = vars("x", "x");
+        v0.runtime = "";
+        let mut args = Vec::new();
+        for path in socket_masks(&v0) {
+            // Whatever the host has, only existing paths may be masked.
+            assert!(path.exists(), "{} does not exist", path.display());
+            push_mask(&mut args, &path);
+        }
+        // With an empty runtime there is no `bus` to mask, and masking a
+        // missing path is what leaves a stray device node on the host.
+        assert!(!args.iter().any(|a| a.ends_with("bus")), "{args:?}");
+        std::fs::write(&socket, b"x").unwrap();
+        let mut v = vars("x", "x");
+        v.runtime = dir.to_str().unwrap();
+        let mut args = Vec::new();
+        for path in socket_masks(&v) {
+            push_mask(&mut args, &path);
+        }
+        assert!(args.contains(&"--ro-bind".to_string()), "{args:?}");
+        assert!(args.contains(&socket.display().to_string()), "{args:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protection_keeps_hooks_and_env_files_read_only() {
+        let dir = std::env::temp_dir().join(format!("mx-protect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::util::ensure_dir(&dir.join(".git/hooks")).unwrap();
+        std::fs::write(dir.join(".git/config"), b"[core]\n").unwrap();
+        std::fs::write(dir.join(".env"), b"SECRET=x\n").unwrap();
+        std::fs::write(dir.join("notes.md"), b"# notes\n").unwrap();
+        let protected = protect_paths(&[dir.clone()]);
+        assert!(protected.contains(&dir.join(".git/hooks")), "{protected:?}");
+        assert!(protected.contains(&dir.join(".git/config")), "{protected:?}");
+        assert!(protected.contains(&dir.join(".env")), "{protected:?}");
+        assert!(!protected.contains(&dir.join("notes.md")), "{protected:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worktree_git_file_is_protected() {
+        let dir = std::env::temp_dir().join(format!("mx-worktree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::util::ensure_dir(&dir).unwrap();
+        std::fs::write(dir.join(".git"), b"gitdir: /elsewhere\n").unwrap();
+        let protected = protect_paths(&[dir.clone()]);
+        assert!(protected.contains(&dir.join(".git")), "{protected:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

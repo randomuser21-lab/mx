@@ -156,6 +156,11 @@ command = "bwrap"
 read_only = ["/"]                # the whole system stays readable
 writable = ["{dir}", "{home}/.codex", "{home}/.claude"]
 network = true                    # false needs working --unshare-net
+devices = true                    # fresh /dev and a private /proc
+unshare_user = false              # --unshare-user --disable-userns
+unshare_cgroup = false            # --unshare-cgroup-try
+mask_sockets = true               # mask the D-Bus, docker and podman sockets
+protect_repo = true               # .git/config, .git/hooks and .env stay read-only
 extra_args = []
 ```
 
@@ -168,7 +173,33 @@ directory read-write; without them the harness starts and then fails on its
 first write, or cannot reach `mx`. Harness state directories such as
 `{home}/.codex` belong in `writable`, because a harness writes its own config
 and sessions there. Available placeholders in paths are `{dir}`, `{root}`,
-`{home}`, `{session}` and `{name}`.
+`{home}`, `{session}`, `{name}`, `{uid}` and `{runtime}` (`XDG_RUNTIME_DIR`,
+usually `/run/user/<uid>`, for profiles that mask sockets themselves).
+
+Two protections are on by default, and both were measured against real escape
+attempts. `mask_sockets` mounts over the host sockets that hand out privileges:
+the systemd/D-Bus user bus (`systemd-run --user` runs a command on the host, so
+it is a complete escape from bubblewrap alone), the Docker and Podman sockets,
+containerd and the system bus. A directory is replaced by an empty `tmpfs`, a
+socket by `/dev/null`, and only paths that exist are touched — bubblewrap would
+otherwise create the mount point and leave a stray file behind on the host.
+`protect_repo` mounts `.git/config`, `.git/hooks`, a worktree's `.git` file and
+`.env` files read-only over themselves inside every writable directory: a
+worker keeps reading them, and cannot leave a hook or a config behind for the
+next command the user runs there.
+
+`devices` mounts bubblewrap's private `/dev` and a private `/proc`; both land
+after the recursive `--ro-bind / /` because mounts are applied in order, and a
+`/dev` mounted first loses its devices (even `/dev/null` answers EACCES) while
+a `/proc` mounted first still shows every host pid. `unshare_user` adds
+`--unshare-user --disable-userns`, which stops a worker from creating a user
+namespace of its own; it is off by default because it also stops bubblewrap
+from starting inside the sandbox, and several harnesses wrap their own
+commands (a measured `nested-bwrap:FAIL: bwrap: Creating new namespace failed:
+nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)`).
+`unshare_cgroup` adds `--unshare-cgroup-try`.
+Note that `--new-session` is deliberately not used: it closes the TIOCSTI
+keystroke injection but also takes away `/dev/tty`, which harnesses need.
 
 `--sandbox none`, or no flag and no `general.default_sandbox`, launches
 without a wrapper. A profile that asks for `network = false` is checked
