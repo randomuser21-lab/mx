@@ -28,7 +28,7 @@ request is a JSON-RPC `-32602` instead.
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `sandbox`, `mx_tools` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
+| `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `sandbox`, `mx_tools`, `objective` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
 | `wait_workers` | `names` (string array, optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
 | `list_workers` | none | Every worker in the project as JSON, with refreshed statuses. |
 | `read_worker` | `name` (required); `inbox`, `since` (optional) | The last 80 lines of a worker's terminal, sanitized. With `inbox: true`, the result lines it appended to its outbox since the stored cursor - each returned once. |
@@ -50,6 +50,10 @@ request is a JSON-RPC `-32602` instead.
   applies.
 - `mx_tools` narrows the child's policy (`all`, `parent-only`, `none`, or a
   comma-separated list). It may only be a subset of the caller's policy.
+- `objective` names the shared goal this worker belongs to. The slug is
+  recorded on the worker and the text of `.multiplexeur/objectives/NAME.md` is
+  folded into its brief, so a whole team starts from one document instead of a
+  task string repeated by hand. See "Shared objective" below.
 - The MCP server always records the caller as the parent, so a grandchild
   appears under the worker that actually spawned it.
 - Nesting is bounded by `general.max_depth` (default 4, `0` disables spawning
@@ -71,7 +75,7 @@ Returns `{"calling_agent": ..., "parent": ..., "workers": [...]}` where each
 worker carries the same fields as `mx worker list --json`: `name`, `harness`,
 `task`, `dir`, `session`, `created`, `updated`, `status`, `orchestrator`,
 `parent`, `depth`, `socket`, `prime_session_file`, `prime_session_id`,
-`sandbox`, `mx_tools` (plus `has_outbox`). Statuses are refreshed before the
+`sandbox`, `mx_tools`, `has_outbox` and `objective`. Statuses are refreshed before the
 listing, using the same code as the CLI, so a Prime worker reports the state of
 its daemon session rather than a stale record.
 
@@ -242,6 +246,10 @@ tool it performs:
 Any other `mx worker` subcommand is refused for a restricted worker, as are the
 legacy top-level spellings (`mx list`, `mx capture`, ...). An unrestricted
 worker, a record without a policy, and the orchestrator are never gated.
+`mx objective` is not part of the worker tool surface at all: the shared goal
+document belongs to the orchestrator, so a restricted worker is refused even if
+it holds `spawn_worker` - rewriting the objective mid-flight would move the goal
+under a team that already read it.
 `mx doctor`, `mx init`, `mx sandbox`, `mx config` and `mx mcp` are not part of
 the gate. Under `set_worker_status:self`, a `status` invocation that names a
 target other than the caller is refused after the tool check.
@@ -266,6 +274,31 @@ target other than the caller is refused after the tool check.
 - **Status is shared.** Children appear in the parent's `list_workers` with
   `parent`, `depth` and their own tool policy, and `wait_workers` waits on them
   the same way.
+
+## Shared objective
+
+One document, one slug, many workers:
+
+- `mx objective write NAME TEXT` (or `--stdin`, `--force` to replace) stores
+  `.multiplexeur/objectives/<slug>.md`. `mx objective list [--json]` shows the
+  documents and how many workers share each; `show` prints one; `rm` deletes it
+  and leaves the workers that carry the slug alone. The slug is
+  `util::truncate_slug(name, 40)`, so `De-risk mx` and `de_risk/mx` are the same
+  objective and `--objective` accepts either spelling.
+- `mx worker spawn --objective NAME` (or `spawn_worker`'s `objective`) records
+  the slug on the worker and folds the document into its brief, truncated at
+  2000 characters with an explicit marker when longer. A worker with no slug
+  carries `"objective":""`.
+- The document is read at spawn time, never watched. Rewriting it does not reach
+  a team that is already running; write the objective first, then spawn.
+- An objective that was never written is still recorded: the brief says the
+  document does not exist yet, `mx objective list` reports the slug under
+  "workers with no document", and the worker still shares the slug so a later
+  `mx worker list --objective NAME` finds it.
+- The file lives inside `.multiplexeur`, which a sandbox mounts read-only, so a
+  sandboxed worker can read the goal but cannot rewrite it.
+- `mx worker list --objective NAME` filters by slug. `mx worker restart`
+  preserves a worker's objective.
 
 ## Reading a worker's report
 
@@ -330,6 +363,8 @@ report; `mx worker status done` remains refused for it.
 | Message its own children | yes | yes |
 | Set any worker's status | yes | yes, unless narrowed |
 | Read its own inbox | via `mx worker inbox` | via `mx worker inbox` |
+| Share a written objective | `mx worker spawn --objective NAME` | not scriptable; the parent passes the goal in the task |
+| Write the objective document | `mx objective write NAME TEXT` | no (`mx objective` is orchestrator-only) |
 | Report a result | `mx worker submit-result` (`message_parent`) | `mx worker submit-result` |
 | Return to the orchestrator | `mx back` | `mx back` |
 | Native tool wiring | Claude, Codex, Prime, Pi, OMP | same harness as requested at spawn |
@@ -341,6 +376,7 @@ report; `mx worker status done` remains refused for it.
 | Tool names, instructions text, per-harness wiring | `src/mcpconfig.rs` |
 | Tool schemas, dispatch, result text | `src/mcp.rs` |
 | Policy parsing, inheritance subset check, CLI mapping | `src/policy.rs`, `src/worker.rs`, `src/main.rs` |
+| Shared objective document and slug | `src/objective.rs`, `src/main.rs` `cmd_objective` |
 | Launch environment, depth limit, parent inference | `src/worker.rs` |
 | Native OMP/Pi tools | `tools/mx-omp.ts`, `tools/mx-pi.ts` |
 | Inbox/outbox | `src/inbox.rs` |

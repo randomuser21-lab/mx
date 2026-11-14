@@ -32,6 +32,10 @@ pub struct Worker {
     /// mx tools this worker may use. `None` (key absent) means every tool, so
     /// records written before the policy existed keep working.
     pub mx_tools: Option<Vec<String>>,
+    /// Slug of the shared objective this worker was spawned for. Empty means
+    /// it answers to nobody but its parent. A slug, not a path: the text lives
+    /// in `.multiplexeur/objectives/<slug>.md` and is read at spawn time.
+    pub objective: String,
 }
 
 impl Worker {
@@ -427,6 +431,7 @@ fn read_worker(path: &Path) -> Result<Worker, String> {
         prime_session_id,
         sandbox,
         mx_tools,
+        objective: field("objective").unwrap_or("").to_string(),
     })
 }
 
@@ -436,7 +441,7 @@ fn read_worker(path: &Path) -> Result<Worker, String> {
 pub fn to_json_line(w: &Worker) -> String {
     let mut out = String::from("{");
     let optional = |value: Option<String>| value.unwrap_or_else(|| "null".to_string());
-    let fields: [(&str, String); 17] = [
+    let fields: [(&str, String); 18] = [
         ("name", json_string(&w.name)),
         ("harness", json_string(&w.harness)),
         ("task", json_string(&w.task)),
@@ -478,6 +483,9 @@ pub fn to_json_line(w: &Worker) -> String {
         // Lets `mx worker inbox --all` and its consumers see which workers
         // have an outbox without probing the filesystem per record.
         ("has_outbox", crate::inbox::has_outbox(w).to_string()),
+        // Appended last: `mx worker list --json` and the MCP `list_workers`
+        // tool share this array, so an existing field must never move.
+        ("objective", json_string(&w.objective)),
     ];
     for (i, (k, v)) in fields.iter().enumerate() {
         if i > 0 {
@@ -510,7 +518,8 @@ pub fn to_json(worker: &Worker) -> String {
             "  \"prime_session_file\": {},\n",
             "  \"prime_session_id\": {},\n",
             "  \"sandbox\": {},\n",
-            "  \"mx_tools\": {}\n",
+            "  \"mx_tools\": {},\n",
+            "  \"objective\": {}\n",
             "}}\n"
         ),
         json_string(&worker.name),
@@ -548,6 +557,7 @@ pub fn to_json(worker: &Worker) -> String {
                 )
             })
             .unwrap_or_else(|| "null".to_string()),
+        json_string(&worker.objective),
     )
 }
 
@@ -1008,6 +1018,7 @@ mod tests {
             prime_session_id: None,
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         };
         let text = to_json(&worker);
         let parsed = Json::parse(&text).unwrap();
@@ -1077,6 +1088,7 @@ mod tests {
             prime_session_id: Some("01a1d1a4-bf7b-76ac-beb0-05463bc29971".into()),
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         };
         save(&root, &worker).unwrap();
         let loaded = find(&root, "prime").unwrap().unwrap();
@@ -1161,6 +1173,7 @@ mod tests {
             prime_session_id: None,
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         };
         save(&root, &worker).unwrap();
         drop(outer);
@@ -1197,6 +1210,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "strict".into(),
             mx_tools: Some(vec!["message_parent".into()]),
+            objective: String::new(),
         };
         save(&root, &worker).unwrap();
         write_status_channel(&root, "sandboxed", "done").unwrap();
@@ -1232,6 +1246,7 @@ mod tests {
             prime_session_id: None,
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         };
         std::thread::scope(|scope| {
             for t in 0..4 {
@@ -1266,6 +1281,7 @@ mod tests {
             prime_session_id: None,
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         };
         let agents = vec![
             make("lead", ""),
@@ -1304,6 +1320,7 @@ mod tests {
             prime_session_id: None,
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         };
         save(&root, &worker).unwrap();
         // A legacy copy with the same canonical filename and a much newer

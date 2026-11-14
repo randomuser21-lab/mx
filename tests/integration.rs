@@ -785,9 +785,19 @@ fn help_is_specific_and_survives_a_bare_project() {
         "--sandbox, -S NAME",
         "--mx-tools SPEC",
         "--harness, -H NAME",
+        "--objective, -O NAME",
     ] {
         assert!(out.contains(needle), "{needle} missing from:\n{out}");
     }
+    // `mx objective` is a top-level command with its own page, and it answers
+    // before any config is loaded like every other static page.
+    let (ok, out, _) = p.run(&["objective", "--help"]);
+    assert!(ok);
+    assert!(out.contains("mx objective write NAME"), "{out}");
+    assert!(out.contains(".multiplexeur/objectives/<slug>.md"), "{out}");
+    let (ok, out, _) = p.run(&["objective", "write", "--help"]);
+    assert!(ok);
+    assert!(out.contains("--force"), "{out}");
     let (ok, out, _) = p.run(&["sandbox", "--help"]);
     assert!(ok);
     assert!(out.contains("[sandboxes.NAME]"), "{out}");
@@ -806,6 +816,9 @@ fn help_is_specific_and_survives_a_bare_project() {
     let (ok, out, _) = p.run(&["worker", "inbox", "--help"]);
     assert!(ok);
     assert!(out.contains("--since CURSOR"), "{out}");
+    let (ok, out, _) = p.run(&["worker", "submit-result", "--help"]);
+    assert!(ok);
+    assert!(out.contains("--blocked TEXT"), "{out}");
     let (ok, _, err) = p.run(&["worker", "rm", "--purge", "x"]);
     assert!(!ok);
     assert!(err.contains("not implemented yet"), "{err}");
@@ -2859,7 +2872,10 @@ fn submit_result_writes_a_line_then_the_status() {
     assert!(line.contains("\"ok\":true"), "{line}");
     assert!(line.contains("\"status\":\"done\""), "{line}");
     assert!(line.contains("\"summary\":\"wrote the parser\""), "{line}");
-    assert!(line.contains("\"files\":[\"src/a.rs\",\"src/b.rs\"]"), "{line}");
+    assert!(
+        line.contains("\"files\":[\"src/a.rs\",\"src/b.rs\"]"),
+        "{line}"
+    );
     assert!(line.ends_with("}"), "{line}");
     // The record follows the line, and the status is terminal, so a waiting
     // parent returns.
@@ -2899,7 +2915,10 @@ fn submit_result_failure_is_recorded_as_error() {
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
     assert!(
-        json.split("\"name\":\"stuck\"").nth(1).unwrap().contains("\"status\":\"error\""),
+        json.split("\"name\":\"stuck\"")
+            .nth(1)
+            .unwrap()
+            .contains("\"status\":\"error\""),
         "{json}"
     );
 }
@@ -2927,7 +2946,10 @@ fn submit_result_infers_the_agent_and_folds_stdin_to_one_line() {
     assert!(out.contains("child done"), "{out}");
     let text = fs::read_to_string(p.dir.join("sandbox/child/OUTBOX.jsonl")).unwrap();
     assert_eq!(text.lines().count(), 1, "{text}");
-    assert!(text.contains("\"summary\":\"first line second line\""), "{text}");
+    assert!(
+        text.contains("\"summary\":\"first line second line\""),
+        "{text}"
+    );
     // Without a name and without an identity there is nothing to report for.
     let (ok, _, err) = p.run(&["worker", "submit-result", "--summary", "x"]);
     assert!(!ok);
@@ -2969,16 +2991,16 @@ fn a_parent_only_worker_can_report_but_cannot_set_a_status() {
     let (ok, _, err) = p.run_env(&["worker", "status", "done"], &env);
     assert!(!ok);
     assert!(err.contains("set_worker_status"), "{err}");
-    let (ok, out, err) = p.run_env(
-        &["worker", "submit-result", "--summary", "answered"],
-        &env,
-    );
+    let (ok, out, err) = p.run_env(&["worker", "submit-result", "--summary", "answered"], &env);
     assert!(ok, "{err}");
     assert!(out.contains("quiet done"), "{out}");
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
     assert!(
-        json.split("\"name\":\"quiet\"").nth(1).unwrap().contains("\"status\":\"done\""),
+        json.split("\"name\":\"quiet\"")
+            .nth(1)
+            .unwrap()
+            .contains("\"status\":\"done\""),
         "{json}"
     );
 }
@@ -3066,16 +3088,191 @@ fn setting_a_status_on_the_host_clears_a_stale_channel() {
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = p.dir.join(".multiplexeur/status").join(format!("{stem}.status"));
+    let channel = p
+        .dir
+        .join(".multiplexeur/status")
+        .join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     fs::write(&channel, "waiting\n1\n").unwrap();
     let (ok, _, err) = p.run(&["worker", "status", "quiet", "done"]);
     assert!(ok, "{err}");
-    assert!(!channel.exists(), "the channel must be consumed by the write");
+    assert!(
+        !channel.exists(),
+        "the channel must be consumed by the write"
+    );
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
     assert!(
-        json.split("\"name\":\"quiet\"").nth(1).unwrap().contains("\"status\":\"done\""),
+        json.split("\"name\":\"quiet\"")
+            .nth(1)
+            .unwrap()
+            .contains("\"status\":\"done\""),
         "{json}"
     );
+}
+
+/// The objective is one document a whole team shares: the slug lands on the
+/// record, the text reaches the worker's brief, and `--objective` accepts any
+/// spelling of the same name.
+#[test]
+fn spawn_records_the_objective_and_passes_it_in_the_brief() {
+    let p = Project::new("objective-brief");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "objective",
+        "write",
+        "De-risk mx",
+        "Goal: simplify worker communication.",
+        "Acceptance: cargo test green.",
+    ]);
+    assert!(ok, "{err}");
+    assert!(p
+        .dir
+        .join(".multiplexeur/objectives/de-risk-mx.md")
+        .is_file());
+
+    // A second write refuses to clobber, and --force replaces.
+    let (ok, _, err) = p.run(&["objective", "write", "de-risk-mx", "nope"]);
+    assert!(!ok);
+    assert!(err.contains("--force"), "{err}");
+    let (ok, _, err) = p.run(&[
+        "objective",
+        "write",
+        "de-risk-mx",
+        "Goal: the replacement.",
+        "--force",
+    ]);
+    assert!(ok, "{err}");
+    let (ok, shown, err) = p.run(&["objective", "show", "de-risk-mx"]);
+    assert!(ok, "{err}");
+    assert!(shown.contains("Goal: the replacement."), "{shown}");
+
+    // The spelling of --objective does not matter: both fold to one slug.
+    for (i, spelling) in ["de-risk-mx", "De-risk mx"].iter().enumerate() {
+        let (ok, _, err) = p.run(&[
+            "worker",
+            "spawn",
+            "--name",
+            format!("team-{}", i).as_str(),
+            "--task",
+            "work",
+            "--objective",
+            spelling,
+        ]);
+        assert!(ok, "{err}");
+    }
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"objective\":\"de-risk-mx\""), "{json}");
+    assert!(!json.contains("\"objective\":\"\""), "{json}");
+
+    // The brief the harness received carries the shared text.
+    let logged = p.logged();
+    assert!(
+        logged.contains("You share the objective `de-risk-mx`"),
+        "{logged}"
+    );
+    assert!(logged.contains("Goal: the replacement."), "{logged}");
+
+    // A worker without --objective keeps an empty slug and an unbranded brief.
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "loner", "--task", "work"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    let loner = json.split("\"name\":\"loner\"").nth(1).unwrap();
+    assert!(loner.contains("\"objective\":\"\""), "{json}");
+
+    // Filtering by objective keeps exactly its team.
+    let (_, filtered, _) = p.run(&["worker", "list", "--objective", "De-risk mx", "--json"]);
+    assert!(filtered.contains("\"name\":\"team-0\""), "{filtered}");
+    assert!(filtered.contains("\"name\":\"team-1\""), "{filtered}");
+    assert!(!filtered.contains("\"name\":\"loner\""), "{filtered}");
+}
+
+/// An objective nobody wrote down still binds its workers: the record carries
+/// the slug, and the brief says the document is missing instead of failing the
+/// spawn. `mx objective list` names those workers so the count is honest.
+#[test]
+fn an_unwritten_objective_is_recorded_and_reported() {
+    let p = Project::new("objective-missing");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "ghost",
+        "--task",
+        "work",
+        "--objective",
+        "never-written",
+    ]);
+    assert!(ok, "{err}");
+    assert!(p.logged().contains("not written yet"), "{}", p.logged());
+    let (ok, listed, err) = p.run(&["objective", "list"]);
+    assert!(ok, "{err}");
+    assert!(
+        listed.contains("workers with no document: never-written"),
+        "{listed}"
+    );
+    // show names the path it looked for instead of pretending it exists.
+    let (ok, _, err) = p.run(&["objective", "show", "never-written"]);
+    assert!(!ok);
+    assert!(err.contains("no objective named"), "{err}");
+}
+
+/// `mx objective write --stdin` takes the text from a pipe, and `rm` removes
+/// the document while the workers that carry the slug keep running.
+#[test]
+fn objective_write_reads_stdin_and_rm_keeps_workers() {
+    let p = Project::new("objective-stdin");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run_stdin(
+        &["objective", "write", "piped", "--stdin"],
+        "line one\nline two\n",
+        &[],
+    );
+    assert!(ok, "{err}");
+    let (ok, shown, err) = p.run(&["objective", "show", "piped"]);
+    assert!(ok, "{err}");
+    assert!(shown.contains("line two"), "{shown}");
+    let (ok, _, err) = p.run(&["objective", "rm", "piped"]);
+    assert!(ok, "{err}");
+    assert!(!p.dir.join(".multiplexeur/objectives/piped.md").is_file());
+    let (ok, _, err) = p.run(&["objective", "rm", "piped"]);
+    assert!(!ok);
+    assert!(err.contains("no objective named"), "{err}");
+}
+
+/// The shared objective belongs to the orchestrator. A restricted worker holds
+/// `spawn_worker` in this test and still cannot rewrite the document its team
+/// read: a goal that moves under the workers is worse than no goal.
+#[test]
+fn a_restricted_worker_cannot_write_the_shared_objective() {
+    let p = Project::new("objective-locked");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "writer", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "locked",
+        "--task",
+        "y",
+        "--mx-tools",
+        "spawn_worker,message_parent",
+    ]);
+    assert!(ok, "{err}");
+    // The orchestrator (no caller identity) may write it.
+    let (ok, out, err) = p.run(&["objective", "write", "shared", "the goal"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("shared"), "{out}");
+    let env = [("MX_AGENT", "locked"), ("MX_PARENT", "writer")];
+    let (ok, _, err) = p.run_env(&["objective", "write", "shared", "moved"], &env);
+    assert!(!ok, "a restricted worker rewrote the objective");
+    assert!(err.contains("not allowed: mx objective write"), "{err}");
+    let (ok, _, err) = p.run_env(&["objective", "rm", "shared"], &env);
+    assert!(!ok, "{err}");
+    // The document is untouched and still readable by the worker.
+    let (ok, shown, err) = p.run_env(&["objective", "show", "shared"], &env);
+    assert!(ok, "{err}");
+    assert!(shown.contains("the goal"), "{shown}");
 }

@@ -796,6 +796,8 @@ mod tests {
             home: "/home/tester",
             uid: "1000",
             runtime: "/run/user/1000",
+            objective: "",
+            objective_text: "",
         }
     }
 

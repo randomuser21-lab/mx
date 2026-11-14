@@ -966,6 +966,7 @@ mod tests {
             prime_session_id: None,
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         });
         let frame = render(&app, 100, 30, false);
         // Our own styling uses ESC, so look for the injected payloads only.
@@ -995,6 +996,7 @@ mod tests {
             prime_session_id: None,
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         });
         for height in [18, 19, 20, 24] {
             let frame = render(&app, 100, height, false);
@@ -1043,6 +1045,7 @@ mod tests {
             prime_session_id: None,
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);
@@ -1082,6 +1085,7 @@ mod tests {
             prime_session_id: None,
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);

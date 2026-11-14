@@ -513,6 +513,12 @@ pub struct Vars<'a> {
     /// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), so sandbox profiles can
     /// mask the sockets that live there with `{runtime}`.
     pub runtime: &'a str,
+    /// Shared objective slug, empty when the worker belongs to no objective.
+    /// `brief` is a pure function, so the file is read by the caller and the
+    /// two halves are passed in here.
+    pub objective: &'a str,
+    /// The objective document, already truncated. Empty when absent.
+    pub objective_text: &'a str,
 }
 
 pub fn expand(template: &str, vars: &Vars) -> String {
@@ -542,6 +548,7 @@ pub fn expand(template: &str, vars: &Vars) -> String {
             "home" => Some(vars.home),
             "uid" => Some(vars.uid),
             "runtime" => Some(vars.runtime),
+            "objective" => Some(vars.objective),
             _ => None,
         };
         match value {
@@ -1252,6 +1259,35 @@ Configuration: .multiplexeur/config.toml
     )
 }
 
+/// The objective lines of a brief, as one element of the brief array. Empty
+/// string when the worker belongs to no objective, so the brief keeps its
+/// shape without a dangling heading.
+fn objective_block(vars: &Vars) -> String {
+    if vars.objective.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "- You share the objective `{}` with every other worker spawned for it.",
+        vars.objective
+    );
+    if vars.objective_text.is_empty() {
+        out.push_str(&format!(
+            "\n  Its document is {}/.multiplexeur/objectives/{}.md (not written yet).",
+            vars.root, vars.objective
+        ));
+        return out;
+    }
+    out.push_str(&format!(
+        "\n  Objective `{}` ({}/.multiplexeur/objectives/{}.md):",
+        vars.objective, vars.root, vars.objective
+    ));
+    for line in vars.objective_text.lines() {
+        out.push_str("\n  | ");
+        out.push_str(line);
+    }
+    out
+}
+
 /// The brief passed to every harness started by mx. Most harnesses receive it
 /// through `brief_args`; OMP receives it through `MX_BRIEF`. It introduces mx
 /// workers as an additional capability; built-in subagents remain available.
@@ -1283,13 +1319,13 @@ pub fn brief(vars: &Vars) -> String {
         "- Wait for them with the `wait_workers` tool instead of polling `list_workers` in a loop."
             .to_string(),
         "- Finish by reporting a result your parent can read back:".to_string(),
-        "    mx worker submit-result --summary \"what you did\" [--files a,b] [--fail]"
-            .to_string(),
+        "    mx worker submit-result --summary \"what you did\" [--files a,b] [--fail]".to_string(),
         "  It appends one structured line to your outbox and sets your status, so".to_string(),
         "  your parent stops waiting for you and gets your answer. `mx worker status".to_string(),
         "  done` sets the status alone; use it when there is no result to report.".to_string(),
         "  Your parent reads the line with `mx worker inbox NAME`, or the".to_string(),
         "  `read_worker` tool with inbox:true - one read, then it is consumed.".to_string(),
+        objective_block(vars),
         "- Native mx tools are wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(),
         format!("  {}.", crate::mcpconfig::TOOL_NAMES.join(", ")),
         "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),
@@ -1365,6 +1401,8 @@ mod tests {
             home: "",
             uid: "",
             runtime: "",
+            objective: "",
+            objective_text: "",
         };
         let cmd = h.build_command(&vars);
         assert_eq!(cmd, "claude 'fix it'\\''s $HOME `now`'");
@@ -1389,6 +1427,8 @@ mod tests {
             home: "",
             uid: "",
             runtime: "",
+            objective: "",
+            objective_text: "",
         };
         assert_eq!(h.build_command(&vars), "pi");
     }
@@ -1410,6 +1450,8 @@ mod tests {
             home: "",
             uid: "",
             runtime: "",
+            objective: "",
+            objective_text: "",
         };
         assert_eq!(expand("{task}", &vars), "document {dir} and {name}");
         assert_eq!(
@@ -1435,6 +1477,8 @@ mod tests {
             home: "",
             uid: "",
             runtime: "",
+            objective: "",
+            objective_text: "",
         };
         assert_eq!(expand("a {unknown} b {name}", &vars), "a {unknown} b r");
         assert_eq!(expand("unterminated {name", &vars), "unterminated {name");
@@ -1466,6 +1510,8 @@ mod tests {
             home: "",
             uid: "",
             runtime: "",
+            objective: "",
+            objective_text: "",
         };
         assert_eq!(h.build_command(&vars), "'/opt/My Tools/agent'");
     }
@@ -1606,6 +1652,8 @@ mod tests {
             home: "/home/u",
             uid: "",
             runtime: "",
+            objective: "",
+            objective_text: "",
         };
         assert_eq!(expand("{home}/.codex", &vars), "/home/u/.codex");
         // A task that mentions {home} must stay literal.
@@ -1629,6 +1677,8 @@ mod tests {
             home: "",
             uid: "",
             runtime: "",
+            objective: "",
+            objective_text: "",
         };
         let brief_text = brief(&vars);
         let instructions = orchestrator_instructions();

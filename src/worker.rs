@@ -31,6 +31,8 @@ pub struct SpawnRequest {
     /// Requested mx tool policy. `None` means "inherit from the parent"; for
     /// an orchestrator that resolves to every tool.
     pub mx_tools: Option<String>,
+    /// Shared objective slug this worker belongs to. Empty means none.
+    pub objective: String,
 }
 
 pub struct Spawned {
@@ -278,6 +280,20 @@ pub fn spawn(
         }
         None => inherited_tools,
     };
+    // The objective is a slug in the record and a document in the brief. Read
+    // it once here: `config::brief` is a pure function, and the file may not
+    // exist yet when a parent names an objective it has not written down.
+    let objective_slug = crate::objective::slug(&request.objective);
+    let objective_slug = if request.objective.trim().is_empty() {
+        String::new()
+    } else {
+        objective_slug
+    };
+    let objective_doc = if objective_slug.is_empty() {
+        String::new()
+    } else {
+        crate::objective::read(root, &objective_slug).unwrap_or_default()
+    };
     let brief_text = if cfg.general.brief {
         let base = crate::config::brief(&Vars {
             name,
@@ -294,6 +310,8 @@ pub fn spawn(
             home: "",
             uid: "",
             runtime: "",
+            objective: &objective_slug,
+            objective_text: &objective_doc,
         });
         if cfg.general.brief_extra.trim().is_empty() {
             base
@@ -367,6 +385,8 @@ pub fn spawn(
             .unwrap_or_default(),
         uid: &crate::sandbox::uid().to_string(),
         runtime: &crate::sandbox::runtime_dir(),
+        objective: &objective_slug,
+        objective_text: &objective_doc,
     };
     let command = if prime_resume {
         harness.build_resume_command(&vars)
@@ -457,6 +477,7 @@ pub fn spawn(
         } else {
             Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
         },
+        objective: objective_slug.clone(),
     };
     // Write the record before creating the session: a crash between the two
     // leaves a restorable record instead of a tmux session mx cannot see.
@@ -1052,6 +1073,7 @@ fn respawn_record(
                 // "inherit from the parent" and silently narrow a worker.
                 None => "all".to_string(),
             }),
+            objective: old.objective.clone(),
         },
     );
     match result {

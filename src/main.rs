@@ -2,6 +2,7 @@ mod config;
 mod inbox;
 mod mcp;
 mod mcpconfig;
+mod objective;
 mod policy;
 mod prime;
 mod registry;
@@ -35,6 +36,7 @@ Usage:
   mx worker list [--json]    list workers and their sessions
   mx worker spawn --name NAME [--harness H] [--task TEXT] [-d DIR]
                     [--sandbox PROFILE] [--mx-tools all|parent-only|none|LIST]
+                    [--objective NAME] [--open]
   mx worker open NAME       jump into a worker session
   mx worker send NAME TEXT  send a prompt to a worker
   mx worker capture NAME    read a worker terminal
@@ -42,6 +44,9 @@ Usage:
                              read what workers wrote to their OUTBOX.jsonl
   mx worker status NAME STATE  running|waiting|done|error|paused|killed
   mx worker status done     (from a worker: uses MX_AGENT)
+  mx worker submit-result [--ok|--fail] [--summary TEXT]
+                             record a result and set the status
+  mx objective list|show|write|rm  the shared goal a team answers to
   mx worker wait [NAME...]  wait for workers to finish
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
                              restart; OMP resumes unless --fresh
@@ -65,6 +70,8 @@ Examples:
   mx worker spawn --name tests --harness codex --task "Add tests for parser.rs"
   mx worker spawn --name audit --sandbox strict --mx-tools parent-only \
       --task "Read the config and report to me"
+  mx objective write de-risk-mx "Harden the spawn path" --force
+  mx worker spawn --name api --objective de-risk-mx --task "Audit spawn"
   mx worker open auth
 
 Sandbox profiles live in [sandboxes.NAME]; see `mx init`. `--mx-tools`
@@ -108,7 +115,8 @@ const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker in its own
 
 Usage:
   mx worker spawn --name NAME [--harness HARNESS] [--task TEXT] [-d DIR]
-                  [--sandbox PROFILE] [--mx-tools all|parent-only|none|LIST] [--open]
+                  [--sandbox PROFILE] [--mx-tools all|parent-only|none|LIST]
+                  [--objective NAME] [--open]
 
 Options:
   --name, -n NAME      worker name, unique in this project (max 48 characters)
@@ -126,11 +134,17 @@ Options:
                        allows a worker to report only its own status, and
                        `navigate` allows `mx back` / `mx worker open`. A child
                        can only narrow its parent's policy, never widen it.
+  --objective, -O NAME shared objective this worker belongs to. The slug goes
+                       on the record and the text of
+                       .multiplexeur/objectives/NAME.md is folded into the
+                       brief, so a whole team starts from the same goal.
+                       "mx objective --help" writes and lists them.
   --open               attach to the new session after starting it
 
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
   mx worker spawn --name audit --sandbox strict --mx-tools parent-only --task "Read the config"
+  mx worker spawn --name api --objective de-risk-mx --task "Harden the spawn path"
 
 Afterwards:
   mx worker list --json    machine-readable state
@@ -141,12 +155,13 @@ Afterwards:
 const WORKER_LIST_HELP: &str = r#"mx worker list — list workers in this project
 
 Usage:
-  mx worker list [--json]
+  mx worker list [--json] [--objective NAME]
 
 Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
-prime_session_file, prime_session_id, sandbox, mx_tools and has_outbox.
+prime_session_file, prime_session_id, sandbox, mx_tools, has_outbox and
+objective. --objective keeps only the workers of that team.
 "#;
 
 const WORKER_CHILDREN_HELP: &str = r#"mx worker children — list this worker's direct children
@@ -217,6 +232,25 @@ A worker reports completion with: mx worker status done
 This sets a status and nothing else. To report a result your parent can read
 back, use `mx worker submit-result` instead: it records the status and appends
 one structured line to your outbox.
+"#;
+
+const OBJECTIVE_HELP: &str = r#"mx objective — the shared goal a set of workers answers to
+
+Usage:
+  mx objective list [--json]         list objectives and how many workers share them
+  mx objective show NAME             print one objective's document
+  mx objective write NAME [TEXT...]  create or replace it (--stdin to pipe, --force)
+  mx objective rm NAME               delete the document (workers keep the slug)
+
+An objective is a slug plus one Markdown file:
+  .multiplexeur/objectives/<slug>.md
+
+`mx worker spawn --objective NAME` records the slug on the worker and folds the
+document into its brief, so every worker of a team starts from the same text
+instead of from a task string repeated by hand. The file is written by the
+orchestrator and read at spawn time: rewriting it does not change a team that is
+already running. The slug is lowercased, non-alphanumerics become dashes, and
+`--objective` accepts any spelling of the same name.
 "#;
 
 const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — report a result to your parent
@@ -437,6 +471,7 @@ fn command_help(path: &[&str]) -> Option<String> {
         ("worker" | "workers", Some("kill" | "rm" | "delete")) => WORKER_KILL_HELP,
         ("worker" | "workers", _) => WORKER_HELP,
         ("sandbox", _) => SANDBOX_HELP,
+        ("objective", _) => OBJECTIVE_HELP,
         ("spawn" | "new", _) => WORKER_SPAWN_HELP,
         ("list" | "ls", _) => WORKER_LIST_HELP,
         ("open" | "attach" | "go", _) => WORKER_OPEN_HELP,
@@ -652,6 +687,14 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         // sandbox is dispatched before the config loads: its page must be
         // readable while a profile is the thing that is broken.
         "sandbox" => unreachable!("sandbox is handled before config loading"),
+        // The objective document is shared state: rewriting it mid-flight
+        // would move the goal under a team that already read it. It belongs
+        // to the orchestrator, so a restricted worker is refused outright
+        // instead of being mapped onto a tool it happens to hold.
+        "objective" | "objectives" => {
+            enforce_objective_policy(&root, tail)?;
+            cmd_objective(&root, tail)
+        }
         "worker" | "workers" => {
             // Help was already answered above: mx worker --help prints the
             // worker overview and mx worker spawn --help prints that
@@ -1127,7 +1170,28 @@ fn cmd_config(root: &Path, cfg: &Config) -> Result<i32, String> {
 
 fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let json = args.iter().any(|a| a == "--json");
+    let mut objective = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            "--objective" | "-O" => {
+                objective = Some(args.get(i + 1).ok_or("--objective needs a name")?.clone());
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                "unknown list option `{}`\n\n  usage: mx worker list [--json] [--objective NAME]",
+                other
+            ))
+            }
+        }
+    }
     let mut workers = registry::list(root)?;
+    if let Some(name) = objective.as_deref() {
+        let slug = crate::objective::slug(name);
+        workers.retain(|w| w.objective == slug);
+    }
     // Only Prime consumers need the config at this point; a project without
     // Prime workers must keep listing even if the file has become invalid.
     let cfg = if workers.iter().any(|w| worker::is_prime(&w.harness)) {
@@ -1226,6 +1290,7 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
     let mut dir = None;
     let mut sandbox = None;
     let mut mx_tools = None;
+    let mut objective = String::new();
     let mut open = false;
     let mut i = 0;
     while i < args.len() {
@@ -1260,6 +1325,13 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
                         .ok_or("--mx-tools needs `all`, `parent-only`, `none` or a list")?
                         .clone(),
                 );
+                i += 2;
+            }
+            "--objective" | "-O" => {
+                objective = args
+                    .get(i + 1)
+                    .ok_or("--objective needs a name; see `mx objective list`")?
+                    .clone();
                 i += 2;
             }
             "--open" => {
@@ -1322,6 +1394,7 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
             prime_session_id: None,
             sandbox,
             mx_tools,
+            objective,
         },
     )?;
     for warning in &spawned.warnings {
@@ -1400,6 +1473,40 @@ fn caller_from_pane(root: &Path) -> Option<String> {
 /// policy keep the historical unrestricted behaviour. A restricted worker is
 /// checked against its record, never its `MX_TOOLS`, and a pane whose record
 /// was deleted is restricted to nothing.
+/// Gate `mx objective`. Reading the shared goal is always allowed: the
+/// document is world-readable inside `.multiplexeur` and the brief already
+/// carries its text, so `list` and `show` hand a worker nothing it cannot
+/// already see. Writing is the orchestrator's alone - rewriting the document
+/// mid-flight would move the goal under a team that already read it - so a
+/// restricted worker is refused outright instead of being mapped onto a tool
+/// it happens to hold.
+fn enforce_objective_policy(root: &Path, args: &[String]) -> Result<(), String> {
+    let read_only = matches!(
+        args.first().map(String::as_str),
+        None | Some("list" | "ls" | "show" | "cat")
+    );
+    if read_only {
+        return Ok(());
+    }
+    let Some(agent) = caller_name(root) else {
+        return Ok(());
+    };
+    let Some(record) = registry::find(root, &agent)? else {
+        return Ok(());
+    };
+    let Some(names) = record.mx_tools else {
+        return Ok(());
+    };
+    let policy = crate::policy::ToolPolicy::from_names(names);
+    if policy.is_unrestricted() {
+        return Ok(());
+    }
+    Err(format!(
+        "worker is restricted to: {} (not allowed: mx objective write; ask your parent to write it)",
+        policy.describe()
+    ))
+}
+
 fn enforce_worker_policy_for(
     root: &Path,
     sub: &str,
@@ -1790,8 +1897,8 @@ fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
             )
         }
     };
-    let worker = registry::find(root, &name)?
-        .ok_or_else(|| format!("unknown worker `{}`", name))?;
+    let worker =
+        registry::find(root, &name)?.ok_or_else(|| format!("unknown worker `{}`", name))?;
     let summary = summary.unwrap_or_default();
     let blocked = blocked.unwrap_or_default();
     // The line format has no room for a newline: a second line would be read
@@ -1807,6 +1914,161 @@ fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
     let agent = worker::set_status(root, &name, if ok { "done" } else { "error" })?;
     println!("{} {} {}", agent.name, agent.status, path.display());
     Ok(0)
+}
+
+/// The shared objective document a team of workers answers to. Written by the
+/// orchestrator, read at spawn time: `mx worker spawn --objective NAME` records
+/// the slug and folds the text into the brief of every worker that carries it.
+fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print!("{}", OBJECTIVE_HELP);
+        return Ok(0);
+    };
+    let rest = &args[1..];
+    match sub {
+        "list" | "ls" => {
+            let json = rest.iter().any(|a| a == "--json");
+            let workers = registry::list(root)?;
+            let entries = crate::objective::list(root);
+            if json {
+                let items: Vec<String> = entries
+                    .iter()
+                    .map(|(slug, path)| {
+                        let count = workers.iter().filter(|w| &w.objective == slug).count();
+                        format!(
+                            "{{\"objective\":{},\"workers\":{},\"path\":{}}}",
+                            registry::json_string(slug),
+                            count,
+                            registry::json_string(&path.display().to_string())
+                        )
+                    })
+                    .collect();
+                println!("[{}]", items.join(","));
+                return Ok(0);
+            }
+            // A worker may carry an objective whose document was never
+            // written, or was removed later. Naming them keeps the count from
+            // silently disagreeing with `mx worker list`.
+            let mut orphans: Vec<&str> = workers
+                .iter()
+                .filter(|w| !w.objective.is_empty() && !entries.iter().any(|(s, _)| s == &w.objective))
+                .map(|w| w.objective.as_str())
+                .collect();
+            orphans.sort();
+            orphans.dedup();
+            if entries.is_empty() && orphans.is_empty() {
+                println!(
+                    "No objectives yet. Create one with `mx objective write NAME \"goal\"`, then\nspawn a team with `mx worker spawn --objective NAME ...`."
+                );
+                return Ok(0);
+            }
+            if !entries.is_empty() {
+                println!("{:<28} {:<8} {}", "OBJECTIVE", "WORKERS", "FILE");
+                for (slug, path) in &entries {
+                    let count = workers.iter().filter(|w| &w.objective == slug).count();
+                    println!(
+                        "{:<28} {:<8} {}",
+                        slug,
+                        count,
+                        shorten_path(&path.display().to_string(), 60)
+                    );
+                }
+            }
+            if !orphans.is_empty() {
+                println!();
+                println!("workers with no document: {}", orphans.join(", "));
+            }
+            Ok(0)
+        }
+        "show" | "cat" => {
+            let name = rest
+                .first()
+                .ok_or("mx objective show needs a name; see `mx objective list`")?;
+            let slug = crate::objective::slug(name);
+            match crate::objective::read(root, &slug) {
+                Some(text) if !text.is_empty() => {
+                    println!("{}", text);
+                    Ok(0)
+                }
+                Some(_) => {
+                    println!("{}: the document is empty", slug);
+                    Ok(0)
+                }
+                None => Err(format!(
+                    "no objective named `{}` ({}); see `mx objective list`",
+                    slug,
+                    crate::objective::path(root, &slug).display()
+                )),
+            }
+        }
+        "write" | "new" | "set" => {
+            let mut stdin = false;
+            let mut force = false;
+            let mut name = None;
+            let mut words = Vec::new();
+            for arg in rest {
+                match arg.as_str() {
+                    "--stdin" => stdin = true,
+                    "--force" | "-f" => force = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "unknown objective option `{}`\n\n  usage: mx objective write NAME [TEXT...] [--stdin] [--force]",
+                            other
+                        ))
+                    }
+                    other => {
+                        if name.is_none() {
+                            name = Some(other.to_string());
+                        } else {
+                            words.push(other.to_string());
+                        }
+                    }
+                }
+            }
+            let name = name.ok_or("mx objective write needs a name")?;
+            let slug = crate::objective::slug(&name);
+            let mut text = if stdin {
+                let mut buffer = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer)
+                    .map_err(|e| format!("cannot read stdin: {}", e))?;
+                buffer
+            } else {
+                words.join(" ")
+            };
+            if text.trim().is_empty() {
+                return Err(
+                    "the objective text is empty; pass it as an argument or with --stdin".to_string(),
+                );
+            }
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            let existing = crate::objective::path(root, &slug);
+            if existing.is_file() && !force {
+                return Err(format!(
+                    "objective `{}` already exists ({}); pass --force to replace it",
+                    slug,
+                    existing.display()
+                ));
+            }
+            let path = crate::objective::write(root, &slug, &text)?;
+            println!("{} {}", slug, path.display());
+            Ok(0)
+        }
+        "rm" | "remove" | "delete" => {
+            let name = rest
+                .first()
+                .ok_or("mx objective rm needs a name; see `mx objective list`")?;
+            let slug = crate::objective::slug(name);
+            crate::objective::remove(root, &slug)?;
+            println!("removed {}", slug);
+            Ok(0)
+        }
+        other => Err(format!(
+            "unknown objective subcommand `{}`\n\n  mx objective list|show|write|rm\n  mx objective --help explains the file",
+            other
+        )),
+    }
 }
 
 /// Anything that has to fit on one JSONL line cannot carry a line break.
@@ -2095,6 +2357,7 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
             prime_session_id: None,
             sandbox: Some(profile.to_string()),
             mx_tools: Some("none".to_string()),
+            objective: String::new(),
         },
     ) {
         Ok(spawned) => spawned,
@@ -2677,6 +2940,7 @@ fn handle_action(
                     prime_session_id: None,
                     sandbox,
                     mx_tools,
+                    objective: String::new(),
                 },
             ) {
                 Ok(spawned) => {

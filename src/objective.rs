@@ -1,0 +1,155 @@
+//! The one document a set of workers shares.
+//!
+//! An objective is a slug plus a file: `.multiplexeur/objectives/<slug>.md`
+//! holds the goal and the acceptance criteria, and every worker spawned with
+//! `--objective <slug>` gets its text in its brief and carries the slug in its
+//! record. The file is written by the orchestrator, never by mx at spawn time,
+//! so a team that is already running cannot have its shared goal rewritten
+//! under it; re-running `mx objective write` is what changes it.
+//!
+//! `.multiplexeur` is read-only inside a sandbox, so the file is readable from
+//! a sandboxed worker (and the brief reproduces it in full anyway).
+
+use crate::util::{atomic_write, ensure_dir, project_state_dir, truncate_slug};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Cap on the text folded into a worker's brief. The brief travels as an
+/// argument and an environment variable, so a runaway objective must not be
+/// able to push a spawn past the argv limit.
+pub const MAX_BRIEF_CHARS: usize = 2000;
+
+/// Directory holding one Markdown file per objective.
+pub fn dir(root: &Path) -> PathBuf {
+    project_state_dir(root).join("objectives")
+}
+
+/// Filesystem form of an objective name: `De-risk mx` and `de-risk-mx` are the
+/// same objective, so `--objective` accepts either and both land here.
+pub fn slug(name: &str) -> String {
+    truncate_slug(name, 40)
+}
+
+pub fn path(root: &Path, slug: &str) -> PathBuf {
+    dir(root).join(format!("{}.md", slug))
+}
+
+/// Write (or replace) an objective. Returns the path it wrote.
+pub fn write(root: &Path, slug: &str, text: &str) -> Result<PathBuf, String> {
+    if slug.trim().is_empty() {
+        return Err("an objective needs a name".to_string());
+    }
+    let dir = dir(root);
+    ensure_dir(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let path = path(root, slug);
+    atomic_write(&path, text).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    Ok(path)
+}
+
+/// The objective text, truncated to `MAX_BRIEF_CHARS`. `None` when the file
+/// does not exist, which is not an error: a parent may name an objective it
+/// has not written down yet, and the worker still belongs to that objective.
+pub fn read(root: &Path, slug: &str) -> Option<String> {
+    if slug.trim().is_empty() {
+        return None;
+    }
+    let text = fs::read_to_string(path(root, slug)).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(String::new());
+    }
+    if text.chars().count() <= MAX_BRIEF_CHARS {
+        return Some(text.to_string());
+    }
+    let mut cut = text.chars().take(MAX_BRIEF_CHARS).collect::<String>();
+    cut.push_str("\n[...truncated by mx; read the file in full]");
+    Some(cut)
+}
+
+/// Every objective in the project, as (slug, path), sorted by slug.
+pub fn list(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(dir(root)) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            out.push((stem.to_string(), path));
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn remove(root: &Path, slug: &str) -> Result<(), String> {
+    let path = path(root, slug);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("no objective named `{}`", slug))
+        }
+        Err(e) => Err(format!("cannot remove {}: {}", path.display(), e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mx-objective-{}-{}-{}",
+            tag,
+            std::process::id(),
+            crate::util::now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn slug_folds_a_free_form_name() {
+        assert_eq!(slug("De-risk mx"), "de-risk-mx");
+        assert_eq!(slug("de_risk/mx"), "de-risk-mx");
+        assert_eq!(slug(""), "agent");
+    }
+
+    #[test]
+    fn write_then_read_round_trips_and_survives_a_missing_file() {
+        let root = temp("round");
+        assert_eq!(read(&root, "ship-it"), None);
+        let path = write(&root, "ship-it", "goal: ship it\naccept: tests green\n").unwrap();
+        assert!(path.ends_with("objectives/ship-it.md"));
+        assert_eq!(
+            read(&root, "ship-it").unwrap(),
+            "goal: ship it\naccept: tests green"
+        );
+        // An empty objective is present but has no text.
+        write(&root, "blank", "   \n").unwrap();
+        assert_eq!(read(&root, "blank").unwrap(), "");
+        // Re-writing replaces, and the file is the only state.
+        write(&root, "ship-it", "goal: ship it twice\n").unwrap();
+        assert_eq!(read(&root, "ship-it").unwrap(), "goal: ship it twice");
+        assert_eq!(list(&root).len(), 2);
+        remove(&root, "ship-it").unwrap();
+        assert_eq!(read(&root, "ship-it"), None);
+        assert!(remove(&root, "ship-it").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_huge_objective_is_truncated_in_the_brief_not_dropped() {
+        let root = temp("huge");
+        let text = "x".repeat(MAX_BRIEF_CHARS + 50);
+        write(&root, "big", &text).unwrap();
+        let read_back = read(&root, "big").unwrap();
+        assert!(read_back.starts_with(&"x".repeat(100)));
+        assert!(read_back.ends_with("[...truncated by mx; read the file in full]"));
+        assert!(read_back.chars().count() < text.chars().count());
+        let _ = fs::remove_dir_all(&root);
+    }
+}

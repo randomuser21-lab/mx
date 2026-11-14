@@ -436,6 +436,7 @@ mod tests {
             prime_session_id: None,
             sandbox: String::new(),
             mx_tools: None,
+            objective: String::new(),
         }
     }
 
