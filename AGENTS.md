@@ -28,7 +28,7 @@ dependencies. This file is the agent guide: keep it short, put detail in `docs/`
 
 ```sh
 cargo build --offline                 # target/debug/mx for the dev loop
-cargo test --offline                  # 105 unit + 50 integration, ~13s; needs python3 + sh on PATH
+cargo test --offline                  # 118 unit + 63 integration, ~14s; needs python3 + sh on PATH
 cargo build --release --offline       # fat LTO: ~25s even incremental; use for install only
 install -m 755 target/release/mx ~/.local/bin/mx
 ```
@@ -70,8 +70,9 @@ session. `mx` with no arguments opens the dashboard and needs `/dev/tty`;
   wiring, `mx install`, shared TOOL_NAMES, the instructions block written into
   AGENTS.md / CLAUDE.md.
 - `src/prime.rs` - Prime Agent daemon bridge; `src/sandbox.rs` - bubblewrap profiles;
-  `src/policy.rs` - the mx-tools allowlist; `src/util.rs` - slug, fnv1a, atomic_write,
-  shell_quote, sanitize, width helpers.
+  `src/policy.rs` - the mx-tools allowlist; `src/inbox.rs` - the worker outbox reader
+  and its cursor; `src/util.rs` - slug, fnv1a, atomic_write, shell_quote, sanitize,
+  width helpers.
 - `tools/mx-omp.ts` and `tools/mx-pi.ts` - extension templates, embedded via include_str!.
 - `docs/architecture.md` - module map, state/config/identity, what survives a reboot.
 - `docs/sharp-edges.md` - the verified gotchas (env vars, tmux matching, statuses, Prime).

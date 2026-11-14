@@ -17,9 +17,10 @@ The MCP server (`src/mcp.rs`) is a line-framed stdio JSON-RPC server exposing ei
 worker tools. `src/mcpconfig.rs` wires those tools into each harness's own config
 (`mx install`) and writes the shared instructions block into AGENTS.md / CLAUDE.md.
 `src/prime.rs` bridges the Prime Agent daemon; `src/sandbox.rs` builds bubblewrap
-profiles; `src/policy.rs` is the mx-tools allowlist; `src/util.rs` holds the stateless
-helpers. `tools/mx-omp.ts` and `tools/mx-pi.ts` are extension templates embedded in
-the binary with `include_str!`.
+profiles; `src/policy.rs` is the mx-tools allowlist; `src/inbox.rs` reads the JSONL
+outbox a sandboxed worker writes and persists its cursor; `src/util.rs` holds the
+stateless helpers. `tools/mx-omp.ts` and `tools/mx-pi.ts` are extension templates
+embedded in the binary with `include_str!`.
 
 ## State, config, identity
 
@@ -29,8 +30,8 @@ the binary with `include_str!`.
   listing also matches by content, and legacy records under `.multiplexeur/agents/` are
   still read. In this repository the records are tracked in git (`.gitignore` covers
   only `agents/`, `mcp/`, `omp/` and `ORCHESTRATOR.md`).
-- `mx worker list --json` and MCP `list_workers` share the same 16-key one-line record
-  shape; change the two surfaces together.
+- `mx worker list --json` and MCP `list_workers` share the same one-line record shape;
+  change the two surfaces together.
 - Persistable statuses: running, waiting, done, error, paused, killed. `exited` is
   synthesized by refresh when the session is gone or every pane is dead; a plain
   listing does not write it back (Prime identity adoption is the one write a refresh

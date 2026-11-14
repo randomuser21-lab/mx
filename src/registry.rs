@@ -266,7 +266,9 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn file_stem(name: &str) -> String {
+/// Derived file name (without extension) for a worker record. Also used for
+/// the inbox cursor file so both share the same name mapping.
+pub fn file_stem(name: &str) -> String {
     let slug = crate::util::truncate_slug(name, 40);
     let hash = crate::util::fnv1a(name);
     // Full 64-bit hash: 32 bits were too easy to collide on for long names.
@@ -349,7 +351,7 @@ fn read_worker(path: &Path) -> Result<Worker, String> {
 pub fn to_json_line(w: &Worker) -> String {
     let mut out = String::from("{");
     let optional = |value: Option<String>| value.unwrap_or_else(|| "null".to_string());
-    let fields: [(&str, String); 16] = [
+    let fields: [(&str, String); 17] = [
         ("name", json_string(&w.name)),
         ("harness", json_string(&w.harness)),
         ("task", json_string(&w.task)),
@@ -381,6 +383,9 @@ pub fn to_json_line(w: &Worker) -> String {
                 names.iter().map(|n| json_string(n)).collect::<Vec<_>>().join(",")
             )
         }))),
+        // Lets `mx worker inbox --all` and its consumers see which workers
+        // have an outbox without probing the filesystem per record.
+        ("has_outbox", crate::inbox::has_outbox(w).to_string()),
     ];
     for (i, (k, v)) in fields.iter().enumerate() {
         if i > 0 {
