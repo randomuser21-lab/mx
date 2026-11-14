@@ -1903,11 +1903,15 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
         return unlaunched(e.to_string());
     }
     let channel = registry::status_channel(root, &name);
+    let state = project_state_dir(root);
     let mut script = String::new();
     script.push_str("echo mxprobe-start; ");
     script.push_str("echo mxprobe-uid=$(id -u); ");
     script.push_str("if ( : > ./mxprobe-write ) 2>/dev/null; then echo mxprobe-cwd=yes; else echo mxprobe-cwd=no; fi; ");
-    script.push_str("if ( : > .multiplexeur/mxprobe-nope ) 2>/dev/null; then echo mxprobe-state=writable; else echo mxprobe-state=readonly; fi; ");
+    script.push_str(&format!(
+        "if ( : > {} ) 2>/dev/null; then echo mxprobe-state=writable; else echo mxprobe-state=readonly; fi; ",
+        crate::util::shell_quote(&state.join("mxprobe-nope").display().to_string())
+    ));
     script.push_str(&format!(
         r#"if ( echo done; date +%s ) > "{}" 2>/dev/null; then echo mxprobe-channel=yes; else echo mxprobe-channel=no; fi; "#,
         channel.display()
@@ -1961,6 +1965,9 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
     }
     let channel_text = std::fs::read_to_string(&channel).unwrap_or_default();
     let channel_ok = channel_text.lines().next().map(str::trim) == Some("done");
+    // A writable `.multiplexeur` is the failure this check looks for; never
+    // leave the probe file behind when the profile is misconfigured.
+    let _ = std::fs::remove_file(state.join("mxprobe-nope"));
     let uid = output
         .lines()
         .find(|line| line.contains("mxprobe-uid="))
