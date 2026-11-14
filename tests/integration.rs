@@ -2830,3 +2830,252 @@ fn forget_closes_an_untracked_session_with_no_record() {
     let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
     assert!(!sessions.contains("mx-orphan"), "{sessions}");
 }
+
+/// `submit-result` is the one command that both records a status and leaves a
+/// report behind: the line first, in the outbox, then the status. A parent that
+/// waits on the status and then reads must always find the line.
+#[test]
+fn submit_result_writes_a_line_then_the_status() {
+    let p = Project::new("submit-result");
+    write_config(&p.dir);
+    spawn_one(&p, "reporter");
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "submit-result",
+        "reporter",
+        "--summary",
+        "wrote the parser",
+        "--files",
+        "src/a.rs, src/b.rs",
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("reporter done"), "{out}");
+    let outbox = p.dir.join("sandbox/reporter/OUTBOX.jsonl");
+    assert!(out.contains(outbox.to_str().unwrap()), "{out}");
+    let text = fs::read_to_string(&outbox).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let line = text.trim_end();
+    assert!(line.starts_with("{\"kind\":\"result\","), "{line}");
+    assert!(line.contains("\"ok\":true"), "{line}");
+    assert!(line.contains("\"status\":\"done\""), "{line}");
+    assert!(line.contains("\"summary\":\"wrote the parser\""), "{line}");
+    assert!(line.contains("\"files\":[\"src/a.rs\",\"src/b.rs\"]"), "{line}");
+    assert!(line.ends_with("}"), "{line}");
+    // The record follows the line, and the status is terminal, so a waiting
+    // parent returns.
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    let reporter = json.split("\"name\":\"reporter\"").nth(1).unwrap();
+    assert!(reporter.contains("\"status\":\"done\""), "{json}");
+    assert!(reporter.contains("\"has_outbox\":true"), "{json}");
+}
+
+/// A failed task must not read as a success: `--fail` sets the error status and
+/// says so on the line.
+#[test]
+fn submit_result_failure_is_recorded_as_error() {
+    let p = Project::new("submit-fail");
+    write_config(&p.dir);
+    spawn_one(&p, "stuck");
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "submit-result",
+        "stuck",
+        "--fail",
+        "--summary",
+        "tests red",
+        "--blocked",
+        "needs a decision on the schema",
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("stuck error"), "{out}");
+    let line = fs::read_to_string(p.dir.join("sandbox/stuck/OUTBOX.jsonl")).unwrap();
+    assert!(line.contains("\"ok\":false"), "{line}");
+    assert!(line.contains("\"status\":\"error\""), "{line}");
+    assert!(
+        line.contains("\"blocked\":\"needs a decision on the schema\""),
+        "{line}"
+    );
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        json.split("\"name\":\"stuck\"").nth(1).unwrap().contains("\"status\":\"error\""),
+        "{json}"
+    );
+}
+
+/// Inside a worker the name is implicit, and `--stdin` lets a long report in
+/// without ever writing a second line: the reader splits on newlines.
+#[test]
+fn submit_result_infers_the_agent_and_folds_stdin_to_one_line() {
+    let p = Project::new("submit-stdin");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "child", "--task", "y"],
+        &[("MX_AGENT", "lead")],
+    );
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
+    let (ok, out, err) = p.run_stdin(
+        &["worker", "submit-result", "--stdin"],
+        "first line\nsecond line\n",
+        &env,
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("child done"), "{out}");
+    let text = fs::read_to_string(p.dir.join("sandbox/child/OUTBOX.jsonl")).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("\"summary\":\"first line second line\""), "{text}");
+    // Without a name and without an identity there is nothing to report for.
+    let (ok, _, err) = p.run(&["worker", "submit-result", "--summary", "x"]);
+    assert!(!ok);
+    assert!(err.contains("MX_AGENT"), "{err}");
+    // --stdin and --summary are two answers to the same question.
+    let (ok, _, err) = p.run_env(
+        &["worker", "submit-result", "--summary", "x", "--stdin"],
+        &env,
+    );
+    assert!(!ok);
+    assert!(err.contains("--stdin"), "{err}");
+    let (ok, _, err) = p.run_env(&["worker", "submit-result", "--nope"], &env);
+    assert!(!ok);
+    assert!(err.contains("usage: mx worker submit-result"), "{err}");
+}
+
+/// The whole point of the mapping: a `parent-only` worker holds exactly
+/// `message_parent`, so reporting is the one thing it must be able to do.
+/// `mx worker status` stays refused — that is why the brief no longer tells a
+/// restricted worker to finish with it.
+#[test]
+fn a_parent_only_worker_can_report_but_cannot_set_a_status() {
+    let p = Project::new("submit-parent-only");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "quiet",
+        "--task",
+        "y",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "quiet"), ("MX_PARENT", "lead")];
+    let (ok, _, err) = p.run_env(&["worker", "status", "done"], &env);
+    assert!(!ok);
+    assert!(err.contains("set_worker_status"), "{err}");
+    let (ok, out, err) = p.run_env(
+        &["worker", "submit-result", "--summary", "answered"],
+        &env,
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("quiet done"), "{out}");
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        json.split("\"name\":\"quiet\"").nth(1).unwrap().contains("\"status\":\"done\""),
+        "{json}"
+    );
+}
+
+/// The report travels back through the same cursor as any other outbox line, so
+/// the parent's second read is empty rather than a duplicate.
+#[test]
+fn a_result_is_read_back_exactly_once() {
+    let p = Project::new("submit-readback");
+    write_config(&p.dir);
+    spawn_one(&p, "reporter");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "submit-result",
+        "reporter",
+        "--summary",
+        "done deal",
+    ]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["worker", "inbox", "reporter", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+    assert!(out.contains("done deal"), "{out}");
+    let (ok, out, err) = p.run(&["worker", "inbox", "reporter", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 0, "{out}");
+
+    // The MCP tool is the same read: `read_worker` with inbox:true.
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "submit-result",
+        "reporter",
+        "--summary",
+        "second report",
+    ]);
+    assert!(ok, "{err}");
+    let request = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
+        "\"name\":\"read_worker\",\"arguments\":{\"name\":\"reporter\",\"inbox\":true}}}\n"
+    );
+    let out = mcp_call(&p, &[], request);
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("second report"), "{out}");
+    assert!(out.contains("Outbox:"), "{out}");
+    let out = mcp_call(&p, &[], request);
+    assert!(out.contains("Cursor: "), "{out}");
+    assert!(out.contains("\\n\\n[]"), "second read must be empty: {out}");
+}
+
+/// A worker with no outbox is an empty read, and a terminal read still works
+/// on the same worker: `inbox` is a mode, not a replacement.
+#[test]
+fn read_worker_inbox_without_an_outbox_is_empty_not_an_error() {
+    let p = Project::new("submit-no-outbox");
+    write_config(&p.dir);
+    spawn_one(&p, "silent");
+    let request = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
+        "\"name\":\"read_worker\",\"arguments\":{\"name\":\"silent\",\"inbox\":true}}}\n"
+    );
+    let out = mcp_call(&p, &[], request);
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("Cursor: null"), "{out}");
+    assert!(out.contains("\\n\\n[]"), "{out}");
+    let request = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
+        "\"name\":\"read_worker\",\"arguments\":{\"name\":\"silent\"}}}\n"
+    );
+    let out = mcp_call(&p, &[], request);
+    assert!(out.contains("hello from fake pane"), "{out}");
+}
+
+/// A status a worker reported from inside a sandbox must not survive the host
+/// setting one afterwards. The channel is consumed by the next refresh, and it
+/// carries an older timestamp than the record it would overwrite.
+#[test]
+fn setting_a_status_on_the_host_clears_a_stale_channel() {
+    let p = Project::new("status-stale");
+    write_config(&p.dir);
+    spawn_one(&p, "quiet");
+    let record = fs::read_dir(p.dir.join(".multiplexeur/workers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .unwrap();
+    let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
+    let channel = p.dir.join(".multiplexeur/status").join(format!("{stem}.status"));
+    fs::create_dir_all(channel.parent().unwrap()).unwrap();
+    fs::write(&channel, "waiting\n1\n").unwrap();
+    let (ok, _, err) = p.run(&["worker", "status", "quiet", "done"]);
+    assert!(ok, "{err}");
+    assert!(!channel.exists(), "the channel must be consumed by the write");
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        json.split("\"name\":\"quiet\"").nth(1).unwrap().contains("\"status\":\"done\""),
+        "{json}"
+    );
+}

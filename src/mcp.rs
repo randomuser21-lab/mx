@@ -300,6 +300,45 @@ impl Server {
                     &self.tmux,
                     std::slice::from_mut(&mut a),
                 );
+                // `inbox: true` reads the structured reports a worker
+                // appended to its OUTBOX.jsonl instead of its terminal. Only
+                // complete new lines come back, and the cursor advances, so a
+                // parent that calls this twice cannot see the same report
+                // twice. A worker with no outbox is an empty read, not an
+                // error: it simply never reported.
+                let inbox_flag = args
+                    .and_then(|a| obj_get(a, "inbox"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if inbox_flag {
+                    let since = optional_string_arg(args, "since")?
+                        .map(|text| crate::inbox::Cursor::decode(&text))
+                        .transpose()?;
+                    let options = crate::inbox::Options {
+                        since,
+                        reset: false,
+                        // An explicit cursor is a replay: it must not move the
+                        // stored position, or the parent would skip reports.
+                        persist: since.is_none(),
+                    };
+                    let outcome = crate::inbox::read(&self.root, &a, &options)?;
+                    for warning in &outcome.warnings {
+                        eprintln!("warning: {}", warning);
+                    }
+                    return Ok(format!(
+                        "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\nOutbox: {}\nCursor: {}\n\n{}",
+                        crate::util::display_safe(&a.name, false),
+                        crate::util::display_safe(&a.harness, false),
+                        a.status_label(),
+                        crate::util::display_safe(&a.task, false),
+                        crate::util::display_safe(&outcome.path.display().to_string(), false),
+                        outcome
+                            .cursor
+                            .clone()
+                            .unwrap_or_else(|| "null".to_string()),
+                        outcome.lines_json()
+                    ));
+                }
                 // has_session is true for a dead pane too (remain-on-exit),
                 // and capturing that pane returns the harness final output.
                 let target = crate::worker::tmux_for(&a);
@@ -554,7 +593,7 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
         r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness. For an OMP worker, a restart resumes its conversation unless you pass --fresh.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp)"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, none, or a comma-separated list such as message_parent,read_worker. set_worker_status:self limits the status tool to the caller's own record; navigate allows mx back and mx worker open. A child can only narrow its parent policy."}},"required":["name","task"]}}"#,
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{}}}"#,
-        r#"{"name":"read_worker","description":"Read the current terminal output of an mx worker.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}"#,
+        r#"{"name":"read_worker","description":"Read an mx worker: its current terminal output, or with inbox:true the structured result lines it appended to its outbox (each line returned exactly once).","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Worker name"},"inbox":{"type":"boolean","description":"Read the worker's OUTBOX.jsonl reports instead of its terminal"},"since":{"type":"string","description":"Optional inbox cursor from an earlier read; replays from there without advancing the stored position"}},"required":["name"]}}"#,
         r#"{"name":"message_worker","description":"Send a message to a running mx worker session.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"message":{"type":"string"}},"required":["name","message"]}}"#,
         r#"{"name":"message_parent","description":"Send a message to the worker that spawned this session. Use it to report progress or ask a question without knowing the parent name.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
         r#"{"name":"message_children","description":"Send one message to all direct child workers of this session.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,

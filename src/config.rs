@@ -1282,6 +1282,14 @@ pub fn brief(vars: &Vars) -> String {
         "  say plainly which capabilities are not implemented yet.".to_string(),
         "- Wait for them with the `wait_workers` tool instead of polling `list_workers` in a loop."
             .to_string(),
+        "- Finish by reporting a result your parent can read back:".to_string(),
+        "    mx worker submit-result --summary \"what you did\" [--files a,b] [--fail]"
+            .to_string(),
+        "  It appends one structured line to your outbox and sets your status, so".to_string(),
+        "  your parent stops waiting for you and gets your answer. `mx worker status".to_string(),
+        "  done` sets the status alone; use it when there is no result to report.".to_string(),
+        "  Your parent reads the line with `mx worker inbox NAME`, or the".to_string(),
+        "  `read_worker` tool with inbox:true - one read, then it is consumed.".to_string(),
         "- Native mx tools are wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(),
         format!("  {}.", crate::mcpconfig::TOOL_NAMES.join(", ")),
         "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),

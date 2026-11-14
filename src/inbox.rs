@@ -6,12 +6,14 @@
 //! appended from inside the sandbox. `mx worker inbox` returns the complete
 //! lines that appeared since the last read and remembers where it stopped in
 //! `.multiplexeur/workers/<stem>.inbox.cursor`, so a crash or a restart never
-//! loses or duplicates a message it already returned. The outbox itself is
-//! only ever read: mx never writes, truncates or deletes it.
+//! loses or duplicates a message it already returned. The outbox is
+//! append-only: `mx worker submit-result` adds one line, and nothing here ever
+//! truncates or deletes the file, because the cursor is what records how much
+//! of it has been read.
 use crate::registry::{self, Json, Worker};
-use crate::util::atomic_write;
+use crate::util::{atomic_write, ensure_dir};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Byte position and line number after the last complete line returned.
@@ -144,6 +146,66 @@ pub fn outbox_path(worker: &Worker) -> PathBuf {
 /// `has_outbox` by `mx worker list --json` and the MCP `list_workers` tool.
 pub fn has_outbox(worker: &Worker) -> bool {
     outbox_path(worker).is_file()
+}
+
+/// One structured result, as `mx worker submit-result` writes it.
+pub struct ResultLine<'a> {
+    pub ok: bool,
+    /// `done` when the task succeeded, `error` when it failed.
+    pub status: &'a str,
+    pub summary: &'a str,
+    pub files: &'a [String],
+    pub blocked: &'a str,
+}
+
+/// The `{"kind":"result",...}` line a worker appends when it finishes.
+///
+/// Every field is always written, even empty: a parent parses this, and a key
+/// that disappears when it is empty turns a read into a presence check.
+pub fn result_line(result: &ResultLine) -> String {
+    let files = result
+        .files
+        .iter()
+        .map(|f| registry::json_string(f))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"kind\":\"result\",\"ok\":{},\"status\":{},\"summary\":{},\"files\":[{}],\"blocked\":{},\"at\":{}}}",
+        result.ok,
+        registry::json_string(result.status),
+        registry::json_string(result.summary),
+        files,
+        registry::json_string(result.blocked),
+        crate::util::now_secs()
+    )
+}
+
+/// Append one line to a worker's outbox, creating the directory a sandbox
+/// makes writable so a fresh worker can report without a harness running.
+///
+/// The outbox is append-only. A rewrite would invisible-shift every byte the
+/// stored cursor points at, so nothing here opens the file for anything but
+/// `append`.
+pub fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String> {
+    if line.trim().is_empty() {
+        return Err("refusing to append an empty outbox line".to_string());
+    }
+    // The reader splits on '\n' and trims a trailing '\r': an embedded one
+    // would silently split one report into two.
+    if line.contains('\n') || line.contains('\r') {
+        return Err("an outbox line cannot contain a newline".to_string());
+    }
+    let path = outbox_path(worker);
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+    writeln!(file, "{}", line).map_err(|e| format!("cannot append to {}: {}", path.display(), e))?;
+    Ok(path)
 }
 
 /// `<root>/.multiplexeur/workers/<stem>.inbox.cursor`.

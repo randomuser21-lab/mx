@@ -90,7 +90,9 @@ Usage:
   mx worker send NAME TEXT                   type a message into a worker
   mx worker capture NAME [--lines N] [--json]
                                              read a worker's terminal
+  mx worker inbox [NAME] [--all] [--json]    read what workers reported
   mx worker status NAME STATE                running|waiting|done|error|paused|killed
+  mx worker submit-result [--ok|--fail] ...  record a result and set the status
   mx worker wait [NAME...] [--timeout SEC]   wait for workers to finish
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
                                              restart; OMP and Prime resume
@@ -211,6 +213,37 @@ Usage:
   mx worker status STATE           from inside a worker: uses MX_AGENT/MX_WORKER
 
 A worker reports completion with: mx worker status done
+
+This sets a status and nothing else. To report a result your parent can read
+back, use `mx worker submit-result` instead: it records the status and appends
+one structured line to your outbox.
+"#;
+
+const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — report a result to your parent
+
+Usage:
+  mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B]
+                          [--blocked TEXT] [--stdin]
+  mx worker submit-result NAME ...        report about another worker
+
+Appends one line to the worker's outbox
+(<dir>/sandbox/<name>/OUTBOX.jsonl) and sets the status: `--ok` (the default)
+sets `done`, `--fail` sets `error`. The parent reads it with
+`mx worker inbox NAME` (or the `read_worker` tool with `inbox: true`), which
+returns each line exactly once.
+
+Options:
+  --ok, --fail         whether the work succeeded (default: --ok)
+  --summary TEXT       what you did, in one line
+  --files A,B          files you changed, comma separated
+  --blocked TEXT       what stopped you, if anything
+  --stdin              read --summary from standard input (multiline allowed)
+
+The line is JSON: {"kind":"result","ok":true,"status":"done","summary":...,
+"files":[...],"blocked":"","at":<epoch>}. A newline inside it is rejected, so
+--stdin collapses line breaks into spaces.
+
+From inside a worker the name is optional: MX_AGENT (or MX_WORKER) is used.
 "#;
 
 const WORKER_WAIT_HELP: &str = r#"mx worker wait [NAME...] [--timeout SEC] — wait until workers finish
@@ -396,6 +429,9 @@ fn command_help(path: &[&str]) -> Option<String> {
         ("worker" | "workers", Some("capture" | "tail" | "read")) => WORKER_CAPTURE_HELP,
         ("worker" | "workers", Some("inbox")) => WORKER_INBOX_HELP,
         ("worker" | "workers", Some("status")) => WORKER_STATUS_HELP,
+        ("worker" | "workers", Some("submit-result" | "submit_result" | "submit")) => {
+            WORKER_SUBMIT_HELP
+        }
         ("worker" | "workers", Some("wait")) => WORKER_WAIT_HELP,
         ("worker" | "workers", Some("restart")) => WORKER_RESTART_HELP,
         ("worker" | "workers", Some("kill" | "rm" | "delete")) => WORKER_KILL_HELP,
@@ -635,6 +671,9 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "capture" | "tail" | "read" => cmd_capture(&root, &tmux, sub_args),
                 "inbox" => cmd_inbox(&root, sub_args),
                 "status" => cmd_status(&root, sub_args),
+                "submit-result" | "submit_result" | "submit" => {
+                    cmd_submit_result(&root, sub_args)
+                }
                 "restart" => cmd_restart(&root, &cfg, &tmux, sub_args),
                 "wait" => cmd_wait(&root, &tmux, sub_args),
                 "kill" | "rm" | "delete" => cmd_kill(&root, &tmux, sub_args),
@@ -1662,6 +1701,117 @@ fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     let agent = worker::set_status(root, &name, &status)?;
     println!("{} {}", agent.name, agent.status);
     Ok(0)
+}
+
+/// `mx worker submit-result`: record a structured result and set the status.
+///
+/// Two writes, in this order: the outbox line first, then the status. A
+/// status without a line would make `wait_workers` return a worker whose
+/// result a parent can never read.
+fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut name: Option<String> = None;
+    let mut ok = true;
+    let mut summary: Option<String> = None;
+    let mut files: Vec<String> = Vec::new();
+    let mut blocked: Option<String> = None;
+    let mut from_stdin = false;
+    let env_agent = env::var("MX_AGENT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()));
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ok" => {
+                ok = true;
+                i += 1;
+            }
+            "--fail" | "--error" => {
+                ok = false;
+                i += 1;
+            }
+            "--stdin" => {
+                from_stdin = true;
+                i += 1;
+            }
+            "--summary" => {
+                summary = Some(
+                    args.get(i + 1)
+                        .ok_or("--summary needs text")?
+                        .to_string(),
+                );
+                i += 2;
+            }
+            "--files" => {
+                let value = args.get(i + 1).ok_or("--files needs a list")?;
+                files = value
+                    .split(',')
+                    .map(|f| f.trim())
+                    .filter(|f| !f.is_empty())
+                    .map(|f| f.to_string())
+                    .collect();
+                i += 2;
+            }
+            "--blocked" => {
+                blocked = Some(args.get(i + 1).ok_or("--blocked needs text")?.to_string());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown submit-result option `{}`\n\nusage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--stdin] [NAME]",
+                    other
+                ))
+            }
+            other => {
+                if name.is_some() {
+                    return Err("mx worker submit-result takes one worker name".to_string());
+                }
+                name = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if from_stdin && summary.is_some() {
+        return Err("--stdin and --summary both give the summary; use one".to_string());
+    }
+    if from_stdin {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .map_err(|e| format!("cannot read stdin: {}", e))?;
+        summary = Some(text.trim().to_string());
+    }
+    let name = match (name, env_agent) {
+        (Some(name), _) => name,
+        (None, Some(agent)) => agent,
+        (None, None) => {
+            return Err(
+                "mx worker submit-result needs a worker name, or MX_AGENT/MX_WORKER when called from inside a worker"
+                    .to_string(),
+            )
+        }
+    };
+    let worker = registry::find(root, &name)?
+        .ok_or_else(|| format!("unknown worker `{}`", name))?;
+    let summary = summary.unwrap_or_default();
+    let blocked = blocked.unwrap_or_default();
+    // The line format has no room for a newline: a second line would be read
+    // as a second report. Multi-line summaries (--stdin) are folded to spaces.
+    let line = inbox::result_line(&inbox::ResultLine {
+        ok,
+        status: if ok { "done" } else { "error" },
+        summary: &fold_lines(&summary),
+        files: &files,
+        blocked: &fold_lines(&blocked),
+    });
+    let path = inbox::append_line(&worker, &line)?;
+    let agent = worker::set_status(root, &name, if ok { "done" } else { "error" })?;
+    println!("{} {} {}", agent.name, agent.status, path.display());
+    Ok(0)
+}
+
+/// Anything that has to fit on one JSONL line cannot carry a line break.
+fn fold_lines(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn cmd_back(cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {

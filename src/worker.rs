@@ -1536,7 +1536,14 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
         Ok(agent)
     })();
     match outcome {
-        Ok(agent) => Ok(agent),
+        Ok(agent) => {
+            // A channel left over from an earlier sandboxed self-report would
+            // otherwise be merged back on the next refresh: apply_status_channels
+            // rewrites the record whenever the channel's status differs, and it
+            // carries the old timestamp. The record just written wins.
+            let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
+            Ok(agent)
+        }
         Err(first) => {
             // Inside a sandbox `.multiplexeur` is read-only, so even the
             // registry lock cannot be taken. Leave the self-report in this

@@ -260,6 +260,12 @@ pub fn tool_for_command<'a>(
         // the same capability as `capture`.
         "inbox" => Some("read_worker"),
         "status" => Some("set_worker_status"),
+        // A worker's own result report is a message to its parent, and the
+        // parent reads it back with `read_worker`. Mapping it to
+        // message_parent is what lets a `parent-only` worker finish: it holds
+        // exactly message_parent, and without this arm it could only ever
+        // settle on the idle timeout.
+        "submit-result" | "submit_result" | "submit" => Some("message_parent"),
         "wait" => Some("wait_workers"),
         "spawn" | "new" | "start" => Some("spawn_worker"),
         // `mx back` and `mx worker open` move the attached tmux client. A

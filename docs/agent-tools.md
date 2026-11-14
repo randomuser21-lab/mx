@@ -31,7 +31,7 @@ request is a JSON-RPC `-32602` instead.
 | `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `sandbox`, `mx_tools` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
 | `wait_workers` | `names` (string array, optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
 | `list_workers` | none | Every worker in the project as JSON, with refreshed statuses. |
-| `read_worker` | `name` | The last 80 lines of a worker's terminal, sanitized. |
+| `read_worker` | `name` (required); `inbox`, `since` (optional) | The last 80 lines of a worker's terminal, sanitized. With `inbox: true`, the result lines it appended to its outbox since the stored cursor - each returned once. |
 | `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. |
 | `message_parent` | `message` | Message the worker that spawned this session, without knowing its name. |
 | `message_children` | `message` | One message to every *direct* child of this session. |
@@ -82,6 +82,16 @@ Returns `Worker:`, `Harness:`, `Status:`, `Task:` and then the terminal output.
 a finished worker and returns its final answer. Text passes through
 `util::sanitize_terminal_text` before display.
 
+With `inbox: true` it reads the worker's report channel instead: the header is
+`Worker:`, `Harness:`, `Status:`, `Task:`, `Outbox:`, `Cursor:`, then a JSON
+array of `{"line":N,"json":VALUE}` entries. Only complete new lines come back
+(no half-written line while a worker is mid-append), malformed lines are
+reported with `"json":null` rather than dropped, and a worker with no outbox is
+an empty array with a null cursor, not an error. The stored cursor advances, so
+a second read returns only what is new; the optional `since` argument replays
+from an explicit cursor without moving the stored position. Gated as
+`read_worker`, same as the terminal read and the `mx worker inbox` CLI verb.
+
 ### message_worker / message_parent / message_children
 
 All three go through `worker::send`: one locked `send_text` + status write, so
@@ -96,9 +106,13 @@ direct children at all.
 ### set_worker_status
 
 Only the six persistable statuses are accepted; `exited` is synthesized by
-refresh. A worker usually reports itself with `mx worker status done`, which
-resolves its own name from the tmux pane first and `MX_AGENT`/`MX_WORKER`
-second. `set_worker_status` keeps the historical any-target behaviour; the
+refresh. A worker reports itself with `mx worker submit-result` (status and a
+readable result line) or, when there is nothing to report,
+`mx worker status done`; both resolve the worker's own name from the tmux pane
+first and `MX_AGENT`/`MX_WORKER` second. On the host side a successful write
+also deletes the worker's status channel, so a sandboxed self-report that was
+never merged cannot overwrite the newer record. `set_worker_status` keeps the
+historical any-target behaviour; the
 policy value `set_worker_status:self` narrows it so the caller may only change
 its own record. Both the MCP tool and the CLI refuse another target with
 `tool set_worker_status:self does not allow setting another worker's status`.
@@ -156,9 +170,10 @@ still behaves consistently.
 ## Tool policy (`--mx-tools`)
 
 - `all` (default) - every mx tool, and every gated CLI verb.
-- `parent-only` - exactly `message_parent`. This preset cannot run
-  `mx worker status done`, so `wait_workers` settles such a worker on output
-  stability instead of a status change.
+- `parent-only` - exactly `message_parent`. It cannot run
+  `mx worker status done` (`set_worker_status` is not in the preset), but it
+  can run `mx worker submit-result`, which is gated as `message_parent`; that
+  is how such a worker reports instead of settling on the idle timeout.
 - `none` - no mx tools. It is the explicit empty allowlist and is also what a
   record containing only retired tool names round-trips to.
 - a list - `message_parent,read_worker` and so on; unknown names are rejected
@@ -216,6 +231,7 @@ tool it performs:
 | `mx worker children` | `message_children` |
 | `mx worker capture`, `tail`, `read` | `read_worker` |
 | `mx worker inbox` | `read_worker` |
+| `mx worker submit-result` | `message_parent` |
 | `mx worker status` | `set_worker_status` |
 | `mx worker wait` | `wait_workers` |
 | `mx worker spawn`, `new`, `start` | `spawn_worker` |
@@ -253,27 +269,45 @@ target other than the caller is refused after the tool check.
 
 ## Reading a worker's report
 
-Two channels exist:
+A worker finishes by reporting a result, not just by stopping:
+
+- `mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B]
+  [--blocked TEXT] [--stdin] [NAME]` - the one command that leaves a report
+  behind. It appends a single JSON line to the worker's outbox and then sets
+  the status: `--ok` (the default) means `done`, `--fail` means `error`. The
+  line is
+  `{"kind":"result","ok":true,"status":"done","summary":…,"files":[…],"blocked":…,"at":<epoch>}`.
+  A newline inside a line would split one report into two, so `--stdin` folds
+  line breaks to spaces and an embedded newline is rejected. The name is
+  optional inside a worker, where `MX_AGENT`/`MX_WORKER` supplies it.
+- `mx worker status NAME STATE` sets a status and nothing else. It stays the
+  right command when there is no result to report, but a parent that only sees
+  a status has to read the terminal to learn anything.
+
+Two channels read a report back:
 
 - `read_worker` / `mx worker capture` - the terminal, including the final answer
   after the harness exits.
-- `mx worker inbox [NAME]` - structured reports. A sandboxed worker appends one
-  JSON value per line to `<dir>/sandbox/<name>/OUTBOX.jsonl`; the inbox returns
-  complete new lines and stores its cursor in
-  `.multiplexeur/workers/<stem>.inbox.cursor`. `--all`, `--json`, `--since` and
-  `--reset` are available. The inbox is gated as `read_worker`; there is no
-  MCP tool for it, and `has_outbox` in the list JSON says whether a worker has
-  one.
+- `read_worker` with `inbox: true`, or `mx worker inbox [NAME]` - the outbox.
+  A worker appends one JSON value per line to
+  `<dir>/sandbox/<name>/OUTBOX.jsonl`; the inbox returns complete new lines and
+  stores its cursor in `.multiplexeur/workers/<stem>.inbox.cursor`, so the same
+  line is returned exactly once. `--all`, `--json`, `--since` and `--reset` are
+  available on the CLI, and `since` on the MCP argument replays without moving
+  the stored position. Both are gated as `read_worker`, and `has_outbox` in the
+  list JSON says whether a worker has one at all.
 
-The brief tells every worker to finish with `mx worker status done`, which is
-what makes `wait_workers` return without waiting for the idle timeout. A
-`parent-only` worker cannot run that command; it settles on output stability.
+The brief tells every worker to finish with `mx worker submit-result`, which is
+what makes `wait_workers` return without waiting for the idle timeout. Because
+reporting is mapped to `message_parent`, a `parent-only` worker can still
+report; `mx worker status done` remains refused for it.
 
 ## Not available
 
-- No MCP tool for `kill`, `restart`, `open`, `inbox`, `doctor`, `restore` or
-  `back`; those stay CLI verbs. `back` and `open` are gated as the CLI-only
-  `navigate` capability.
+- No MCP tool for `kill`, `restart`, `open`, `doctor`, `restore` or `back`;
+  those stay CLI verbs. The inbox is readable through `read_worker` with
+  `inbox: true` rather than a tool of its own. `back` and `open` are gated as
+  the CLI-only `navigate` capability.
 - `back_to_orchestrator` is deliberately absent from the tool list; the MCP
   test suite asserts it stays out.
 - `mx worker log`/`logs`, `mx worker rm --purge`, `--deadline`/`--warn-at`
@@ -296,6 +330,7 @@ what makes `wait_workers` return without waiting for the idle timeout. A
 | Message its own children | yes | yes |
 | Set any worker's status | yes | yes, unless narrowed |
 | Read its own inbox | via `mx worker inbox` | via `mx worker inbox` |
+| Report a result | `mx worker submit-result` (`message_parent`) | `mx worker submit-result` |
 | Return to the orchestrator | `mx back` | `mx back` |
 | Native tool wiring | Claude, Codex, Prime, Pi, OMP | same harness as requested at spawn |
 

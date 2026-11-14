@@ -57,7 +57,7 @@ around the function, not the file.
 | `src/mcpconfig.rs` | 1370 | per-harness MCP wiring, `mx install`/`mx mcp install`, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering | changing how a harness receives mx tools or project notes |
 | `src/policy.rs` | 230 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
 | `src/sandbox.rs` | 510 | bubblewrap profile parsing and argv construction | changing isolation, mounts, network, or socket masking |
-| `src/inbox.rs` | 590 | sandboxed worker `OUTBOX.jsonl` reader and persisted cursor | changing worker reporting or cursor semantics |
+| `src/inbox.rs` | 640 | worker `OUTBOX.jsonl` reader, writer of result lines, persisted cursor | changing worker reporting or cursor semantics |
 | `src/prime.rs` | 790 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
 | `src/util.rs` | 560 | slug, fnv1a, atomic write, shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
 | `tests/integration.rs` | 2140 | fake tmux `PATH` shim, argv/JSON contract, end-to-end command tests | changing any argv, env var, launch flag, or JSON shape |
@@ -84,7 +84,7 @@ not add new cycles to the leaves.
 | Add/modify an MCP tool | `src/mcp.rs` | `src/policy.rs`, `src/mcpconfig.rs`, both `tools/*.ts` if native | policy + MCP tests |
 | Change the dashboard | `src/tui.rs`, `src/term.rs` | `src/main.rs` loop | tui injection test |
 | Change sandbox profiles | `src/sandbox.rs` | `mx sandbox --help` text | sandbox tests |
-| Change worker inbox | `src/inbox.rs` | `src/registry.rs` `has_outbox` field | inbox tests |
+| Change worker inbox or a result report | `src/inbox.rs` | `src/main.rs` `submit-result`, `src/registry.rs` `has_outbox` field | inbox and submit-result tests |
 | Change Prime | `src/prime.rs` | `docs/prime-sessions.md` | prime tests |
 | Change install/wiring | `src/mcpconfig.rs` | help text; never test against real global config (`mx install`, `mx mcp install`) | mcpconfig tests |
 
