@@ -62,6 +62,10 @@ case "$1" in
   list-sessions) cat {state} 2>/dev/null; exit 0 ;;
   list-panes) case "$*" in *#{{pane_dead}}*) sed 's/$/	0/' {state} ;; *) exit 0 ;; esac ;;
   capture-pane) printf 'hello from fake pane\n'; exit 0 ;;
+  # No attached client: real tmux answers '#S' with the most recently created
+  # session, which is the previous worker from the second spawn on.
+  display-message) case "$*" in *#S*) tail -n 1 {state} 2>/dev/null ;; esac; exit 0 ;;
+  send-keys|paste-buffer) printf '%s %s\n' "$(date +%s%N)" "$*" >> {stamps}; exit 0 ;;
   kill-session) name="${{3#=}}"; grep -v "^$name$" {state} > {state}.tmp 2>/dev/null; mv {state}.tmp {state} 2>/dev/null; exit 0 ;;
   *) exit 0 ;;
 esac
@@ -69,6 +73,7 @@ esac
             log = shell_quote(&logs.display().to_string()),
             timeline = shell_quote(&timeline.display().to_string()),
             state = shell_quote(&dir.join("sessions").display().to_string()),
+            stamps = shell_quote(&dir.join("stamps.log").display().to_string()),
         );
         fs::write(&fake, script).unwrap();
         let mut perms = fs::metadata(&fake).unwrap().permissions();
@@ -654,6 +659,82 @@ fn spawn_list_capture_and_kill() {
     assert!(ok, "{err}");
     let (_, out, _) = p.run(&["list"]);
     assert!(out.contains("killed"));
+}
+
+/// Without an attached client, `tmux display-message -p '#S'` answers with the
+/// most recently created session. Orchestrator resolution used that answer
+/// verbatim, so the second worker of a project became the child of the first:
+/// a live probe recorded p2b with orchestrator "mx-p2a". Only a session mx
+/// does not manage may answer for the orchestrator.
+#[test]
+fn spawn_never_records_a_worker_as_orchestrator() {
+    let p = Project::new("orchestrator");
+    write_config(&p.dir);
+    // The user's own session, which mx does not manage.
+    fs::write(p.dir.join("sessions"), "work\n").unwrap();
+    let tmux_env = [("TMUX", "/tmp/tmux-1000/default,1,0")];
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "lead", "--task", "x"],
+        &tmux_env,
+    );
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "second", "--task", "y"],
+        &tmux_env,
+    );
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"orchestrator\":\"work\""), "{json}");
+    assert!(!json.contains("\"orchestrator\":\"mx-lead\""), "{json}");
+    assert!(!json.contains("\"orchestrator\":\"mx-second\""), "{json}");
+}
+
+/// `mx worker send` reports success once tmux accepted the bytes, but a
+/// harness TUI reads the text and the Enter in the same batch and drops the
+/// Enter: the message parks in the composer while mx exits 0. Measured on
+/// codex 0.169: one send in six lost back-to-back, five of thirteen in one
+/// session. The regression guard is the gap between the text and the Enter.
+#[test]
+fn send_keeps_text_and_enter_in_separate_reads() {
+    let p = Project::new("send-gap");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let stamps = |dir: &Path| -> Vec<String> {
+        fs::read_to_string(dir.join("stamps.log"))
+            .unwrap()
+            .lines()
+            .map(|l| l.to_string())
+            .collect()
+    };
+    let gap_ms = |a: &str, b: &str| -> u128 {
+        let at = |line: &str| line.split_whitespace().next().unwrap().parse::<u128>().unwrap();
+        (at(b) - at(a)) / 1_000_000
+    };
+
+    let (ok, _, err) = p.run(&["worker", "send", "lead", "ping"]);
+    assert!(ok, "{err}");
+    let log = p.logged();
+    assert!(log.contains("send-keys -t =mx-lead: -l -- ping"), "{log}");
+    let lines = stamps(&p.dir);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("ping"), "{lines:?}");
+    assert!(lines[1].ends_with("Enter"), "{lines:?}");
+    let gap = gap_ms(&lines[0], &lines[1]);
+    assert!(gap >= 50, "text and Enter hit the pane {gap} ms apart: {lines:?}");
+
+    // The multiline path pastes a bracketed block; the submitting Enter must
+    // stay a separate read there too, or the block parks unsent.
+    let (ok, _, err) = p.run(&["worker", "send", "lead", "one\ntwo"]);
+    assert!(ok, "{err}");
+    let log = p.logged();
+    assert!(log.contains("paste-buffer -d -p -b"), "{log}");
+    let lines = stamps(&p.dir);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[2].contains("paste-buffer"), "{lines:?}");
+    assert!(lines[3].ends_with("Enter"), "{lines:?}");
+    let gap = gap_ms(&lines[2], &lines[3]);
+    assert!(gap >= 50, "paste and Enter hit the pane {gap} ms apart: {lines:?}");
 }
 
 #[test]
