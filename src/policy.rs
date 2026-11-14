@@ -4,6 +4,11 @@
 //! before this feature) or a concrete set of tool names. Workers can only
 //! narrow the policy they inherit: a child may never gain a tool its parent
 //! could not use.
+//!
+//! Two policy values are not MCP tools: `navigate` gates the CLI verbs that
+//! move the attached tmux client (`mx back`, `mx worker open`), and
+//! `set_worker_status:self` is the same tool narrowed to the caller's own
+//! record.
 use std::collections::BTreeSet;
 
 use crate::mcpconfig::TOOL_NAMES;
@@ -12,15 +17,47 @@ use crate::mcpconfig::TOOL_NAMES;
 /// else.
 pub const PARENT_ONLY: &[&str] = &["message_parent"];
 
+/// Tool name for `mx back` / `mx worker open`. It has no MCP schema: it is a
+/// policy name for a terminal-navigation verb.
+pub const NAVIGATE: &str = "navigate";
+
+/// The default form of `set_worker_status`.
+const STATUS_TOOL: &str = "set_worker_status";
+
+/// `set_worker_status:self` allows the tool only when the target is the
+/// caller's own record.
+pub const STATUS_SELF: &str = "set_worker_status:self";
+
+/// Names accepted by `--mx-tools` in canonical order. `TOOL_NAMES` stays the
+/// eight MCP tools so `tools/list` and per-harness wiring do not advertise a
+/// tool the server cannot serve.
+pub fn known_tools() -> Vec<&'static str> {
+    TOOL_NAMES
+        .iter()
+        .copied()
+        .chain(std::iter::once(NAVIGATE))
+        .collect()
+}
+
+fn is_known_tool(name: &str) -> bool {
+    TOOL_NAMES.contains(&name) || name == NAVIGATE
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolPolicy {
     /// `None` means every mx tool is allowed.
     allowed: Option<BTreeSet<String>>,
+    /// The `set_worker_status:self` form: the tool is allowed, but only for
+    /// the caller's own worker name.
+    status_self_only: bool,
 }
 
 impl ToolPolicy {
     pub fn all() -> Self {
-        ToolPolicy { allowed: None }
+        ToolPolicy {
+            allowed: None,
+            status_self_only: false,
+        }
     }
 
     /// Parse the value of `--mx-tools`: `all`, `parent-only`, `none`, or a
@@ -40,16 +77,40 @@ impl ToolPolicy {
             _ => {}
         }
         let mut names = BTreeSet::new();
+        let mut status_self_only = false;
+        let mut plain_status = false;
         for raw in spec.split(',') {
             let name = raw.trim();
             if name.is_empty() {
                 return Err(format!("empty tool name in `{}`", spec));
             }
-            if !TOOL_NAMES.contains(&name) {
+            if name == STATUS_SELF {
+                if plain_status {
+                    return Err(
+                        "`set_worker_status` and `set_worker_status:self` cannot be combined; the :self form is already narrower"
+                            .to_string(),
+                    );
+                }
+                names.insert(STATUS_TOOL.to_string());
+                status_self_only = true;
+                continue;
+            }
+            if name == STATUS_TOOL {
+                if status_self_only {
+                    return Err(
+                        "`set_worker_status` and `set_worker_status:self` cannot be combined; the :self form is already narrower"
+                            .to_string(),
+                    );
+                }
+                plain_status = true;
+                names.insert(name.to_string());
+                continue;
+            }
+            if !is_known_tool(name) {
                 return Err(format!(
                     "unknown mx tool `{}` (known: {})",
                     name,
-                    TOOL_NAMES.join(", ")
+                    known_tools().join(", ")
                 ));
             }
             names.insert(name.to_string());
@@ -59,6 +120,7 @@ impl ToolPolicy {
         }
         Ok(ToolPolicy {
             allowed: Some(names),
+            status_self_only,
         })
     }
 
@@ -67,6 +129,7 @@ impl ToolPolicy {
     /// predate the field. `none` is the explicit empty allowlist, so a policy
     /// that names only retired tools round-trips as "no tools" instead of
     /// collapsing into the unrestricted default.
+    #[cfg(test)]
     pub fn parse_optional(spec: &str) -> Result<ToolPolicy, String> {
         if spec.trim().is_empty() || spec.trim() == "all" {
             return Ok(ToolPolicy::all());
@@ -82,19 +145,31 @@ impl ToolPolicy {
         // Records are hand-editable and can carry a tool from an older mx.
         // Keeping an unknown name made `allows()` true for a tool that no
         // longer exists, so filter against the declared set here.
+        let mut allowed = BTreeSet::new();
+        let mut status_self_only = false;
+        for raw in names {
+            let name = raw.into();
+            if name == STATUS_SELF {
+                allowed.insert(STATUS_TOOL.to_string());
+                status_self_only = true;
+            } else if is_known_tool(&name) {
+                allowed.insert(name);
+            }
+        }
         ToolPolicy {
-            allowed: Some(
-                names
-                    .into_iter()
-                    .map(Into::into)
-                    .filter(|name: &String| TOOL_NAMES.contains(&name.as_str()))
-                    .collect(),
-            ),
+            allowed: Some(allowed),
+            status_self_only,
         }
     }
 
     pub fn is_unrestricted(&self) -> bool {
         self.allowed.is_none()
+    }
+
+    /// True for the `set_worker_status:self` form. The CLI gate and the MCP
+    /// tool then reject a target other than the caller.
+    pub fn status_self_only(&self) -> bool {
+        self.status_self_only
     }
 
     pub fn allows(&self, tool: &str) -> bool {
@@ -104,13 +179,22 @@ impl ToolPolicy {
         }
     }
 
-    /// Allowed tools in the canonical declaration order.
+    /// Allowed tools in the canonical declaration order. The `:self` form is
+    /// serialized as its own name so a record round-trips without losing the
+    /// narrower scope.
     pub fn names(&self) -> Vec<&'static str> {
-        TOOL_NAMES
-            .iter()
-            .copied()
-            .filter(|name| self.allows(name))
-            .collect()
+        let mut out = Vec::new();
+        for name in TOOL_NAMES.iter().chain(std::iter::once(&NAVIGATE)) {
+            if !self.allows(name) {
+                continue;
+            }
+            if *name == STATUS_TOOL && self.status_self_only {
+                out.push(STATUS_SELF);
+            } else {
+                out.push(*name);
+            }
+        }
+        out
     }
 
     /// Canonical value for the registry and `MX_TOOLS`.
@@ -120,13 +204,29 @@ impl ToolPolicy {
             // Keep the empty allowlist distinct from the unrestricted default:
             // every env consumer reads "" as "all".
             Some(names) if names.is_empty() => "none".to_string(),
-            Some(names) => names.iter().cloned().collect::<Vec<_>>().join(","),
+            Some(_) => self.names().join(","),
         }
     }
 
     /// `True` when every tool this policy allows is also allowed by `parent`.
     pub fn is_subset_of(&self, parent: &ToolPolicy) -> bool {
-        self.names().iter().all(|name| parent.allows(name))
+        match &self.allowed {
+            None => parent.is_unrestricted(),
+            Some(names) => {
+                // `:self` is narrower than the plain tool, never wider.
+                if self.status_self_only && !parent.status_self_only && !parent.is_unrestricted() {
+                    // The parent must at least allow the plain tool.
+                    return names.iter().all(|name| parent.allows(name));
+                }
+                // A plain `set_worker_status` is wider than the parent's
+                // `:self` form, even though both name the same tool.
+                if !self.status_self_only && parent.status_self_only && names.contains(STATUS_TOOL)
+                {
+                    return false;
+                }
+                names.iter().all(|name| parent.allows(name))
+            }
+        }
     }
 
     /// Human-readable allowlist for error messages: "all", the allowed tool
@@ -137,14 +237,14 @@ impl ToolPolicy {
         match &self.allowed {
             None => "all".to_string(),
             Some(names) if names.is_empty() => "none".to_string(),
-            Some(names) => names.iter().cloned().collect::<Vec<_>>().join(", "),
+            Some(_) => self.names().join(", "),
         }
     }
-
 }
 
-/// Map an `mx worker` invocation to the mx tool it performs. `None` means the
-/// command is terminal navigation and stays available.
+/// Map an `mx worker` invocation (or a top-level navigation verb) to the mx
+/// tool it performs. `None` means the command is not part of the gated tool
+/// surface and a restricted worker may not run it.
 pub fn tool_for_command<'a>(
     subcommand: &str,
     target: Option<&'a str>,
@@ -162,6 +262,10 @@ pub fn tool_for_command<'a>(
         "status" => Some("set_worker_status"),
         "wait" => Some("wait_workers"),
         "spawn" | "new" | "start" => Some("spawn_worker"),
+        // `mx back` and `mx worker open` move the attached tmux client. A
+        // worker allowed to run them can take over the orchestrator's
+        // terminal, so they are one navigation capability.
+        "back" | "home" | "open" | "attach" | "go" => Some(NAVIGATE),
         "send" | "message" => match (target, parent) {
             (Some(target), Some(parent)) if target == parent => Some("message_parent"),
             _ => Some("message_worker"),
@@ -250,6 +354,41 @@ mod tests {
             tool_for_command("send", Some("peer"), Some("lead")),
             Some("message_worker")
         );
-        assert_eq!(tool_for_command("open", None, None), None);
+        assert_eq!(tool_for_command("open", None, None), Some(NAVIGATE));
+        assert_eq!(tool_for_command("back", None, None), Some(NAVIGATE));
+    }
+
+    #[test]
+    fn navigate_is_a_policy_name_but_not_an_mcp_tool() {
+        let policy = ToolPolicy::parse("set_worker_status,navigate").unwrap();
+        assert!(policy.allows(NAVIGATE));
+        assert_eq!(policy.names(), vec!["set_worker_status", "navigate"]);
+        assert_eq!(policy.spec(), "set_worker_status,navigate");
+        assert!(!crate::mcpconfig::TOOL_NAMES.contains(&NAVIGATE));
+    }
+
+    #[test]
+    fn status_self_only_round_trips_and_cannot_be_combined() {
+        let policy = ToolPolicy::parse("set_worker_status:self").unwrap();
+        assert!(policy.allows("set_worker_status"));
+        assert!(policy.status_self_only());
+        assert_eq!(policy.names(), vec![STATUS_SELF]);
+        assert_eq!(policy.spec(), STATUS_SELF);
+        assert!(policy.is_subset_of(&ToolPolicy::all()));
+        assert_eq!(
+            ToolPolicy::from_names([STATUS_SELF]),
+            ToolPolicy::parse(STATUS_SELF).unwrap()
+        );
+        assert!(ToolPolicy::parse("set_worker_status,set_worker_status:self").is_err());
+        assert!(ToolPolicy::parse("set_worker_status:self,set_worker_status").is_err());
+        assert!(ToolPolicy::parse("set_worker_status:self,read_worker").is_ok());
+    }
+
+    #[test]
+    fn status_self_only_is_narrower_than_the_plain_tool() {
+        let parent = ToolPolicy::parse("set_worker_status").unwrap();
+        let child = ToolPolicy::parse("set_worker_status:self").unwrap();
+        assert!(child.is_subset_of(&parent));
+        assert!(!parent.is_subset_of(&child));
     }
 }

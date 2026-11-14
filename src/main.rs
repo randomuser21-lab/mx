@@ -12,7 +12,7 @@ mod tui;
 mod util;
 mod worker;
 
-use crate::config::Config;
+use crate::config::{Config, NetworkMode};
 use crate::registry::Worker;
 use crate::term::{KeyParser, Terminal};
 use crate::tmux::Tmux;
@@ -120,8 +120,10 @@ Options:
                        "mx sandbox --help". "none" disables it for this worker.
   --mx-tools SPEC      which mx tools the worker may call: all, parent-only,
                        none, or a comma-separated list such as
-                       message_parent,read_worker. A child can only narrow
-                       its parent's policy, never widen it.
+                       message_parent,read_worker. `set_worker_status:self`
+                       allows a worker to report only its own status, and
+                       `navigate` allows `mx back` / `mx worker open`. A child
+                       can only narrow its parent's policy, never widen it.
   --open               attach to the new session after starting it
 
 Examples:
@@ -261,6 +263,8 @@ or apply it to every worker with general.default_sandbox. "mx worker spawn
   read_only = ["/"]
   writable = ["{dir}", "{home}/.codex"]
   network = true
+  # network = "filtered"     # own namespace + egress allowlist
+  # allow_domains = ["pypi.org", "files.pythonhosted.org"]
   devices = true
   unshare_user = false
   unshare_cgroup = false
@@ -268,13 +272,21 @@ or apply it to every worker with general.default_sandbox. "mx worker spawn
   protect_repo = true
   extra_args = []
 
-mx always mounts the worker's directory, .multiplexeur and the tmux socket
-read-write; list the harness state directories a worker needs in writable.
+mx always mounts the worker's directory and the tmux socket read-write, and
+.multiplexeur read-only; list the harness state directories a worker needs in
+writable. A worker's record (and its mx_tools policy) therefore cannot be
+edited from inside the sandbox. The only writable exception is the caller's
+own status channel, used by `mx worker status done`; the host merges it.
 Placeholders: {dir}, {root}, {home}, {session}, {name}, {uid}, {runtime}.
 A profile with network = false is checked before tmux starts, so a host that
 forbids network namespaces fails the launch with an explicit message instead
-of running unsandboxed. "mx doctor" reports the wrapper binary and the network
-probe for every profile.
+of running unsandboxed. network = "filtered" gives the worker its own
+namespace plus a veth pair and an nftables table that allow TCP:443 only to
+the resolved addresses of allow_domains, plus DNS to the host resolver; a
+connection to loopback, RFC1918 or link-local space is dropped. An empty
+allow_domains behaves exactly like network = false. The filter needs `ip`,
+`nft` and CAP_NET_ADMIN and is removed when the worker is killed.
+mx doctor reports the wrapper binary and the network probe for every profile.
 
 Two protections are on by default. mask_sockets mounts over the host sockets
 that hand out privileges (the systemd/D-Bus user bus, docker, podman,
@@ -419,9 +431,7 @@ fn command_path(args: &[String]) -> Vec<&str> {
 fn unimplemented_worker_hint(sub: &str) -> &'static str {
     match sub {
         "log" | "logs" => "\n\n  not implemented; use mx worker capture NAME --lines N",
-        "purge" | "rm-files" => {
-            "\n\n  not implemented; mx worker kill only closes the session"
-        }
+        "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
         "test" => "\n\n  not implemented; mx sandbox --help describes what exists",
         _ => "",
     }
@@ -685,7 +695,13 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             enforce_worker_policy(&root, "kill", tail)?;
             cmd_kill(&root, &tmux, tail)
         }
-        "back" | "home" => cmd_back(&cfg, &tmux, tail),
+        "back" | "home" => {
+            // `mx back` attaches the caller to the orchestrator session. A
+            // worker that can call it can take over the orchestrator's
+            // terminal, so it is gated as the `navigate` capability.
+            enforce_worker_policy(&root, "back", tail)?;
+            cmd_back(&cfg, &tmux, tail)
+        }
         // Handled before config loading so a broken config can be diagnosed.
         "doctor" => unreachable!("doctor is dispatched before config loading"),
         "mcp" => {
@@ -1123,7 +1139,11 @@ fn cmd_children(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String
     let me = std::env::var("MX_AGENT")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("MX_WORKER")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
         .unwrap_or_default();
     if me.trim().is_empty() {
         return Err(
@@ -1157,7 +1177,7 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
     enforce_worker_policy_for(
         root,
         "spawn",
-        args.first().map(String::as_str),
+        args,
         std::env::var("MX_PARENT").ok().as_deref(),
     )?;
     let mut name = None;
@@ -1187,7 +1207,11 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
                 i += 2;
             }
             "--sandbox" | "-S" => {
-                sandbox = Some(args.get(i + 1).ok_or("--sandbox needs a profile name")?.clone());
+                sandbox = Some(
+                    args.get(i + 1)
+                        .ok_or("--sandbox needs a profile name")?
+                        .clone(),
+                );
                 i += 2;
             }
             "--mx-tools" => {
@@ -1276,53 +1300,122 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
 /// Apply this worker's mx tool policy to a `mx worker` subcommand.
 fn enforce_worker_policy(root: &Path, sub: &str, args: &[String]) -> Result<(), String> {
     let parent = std::env::var("MX_PARENT").ok();
-    enforce_worker_policy_for(root, sub, args.first().map(String::as_str), parent.as_deref())
+    enforce_worker_policy_for(root, sub, args, parent.as_deref())
 }
 
-/// The orchestrator (no `MX_AGENT`) is never restricted, and records without
-/// a policy keep the historical unrestricted behaviour.
-fn enforce_worker_policy_for(
-    root: &Path,
-    sub: &str,
-    target: Option<&str>,
-    parent: Option<&str>,
-) -> Result<(), String> {
+/// The worker driving this CLI process.
+///
+/// The tmux pane wins over the environment: a sandboxed worker that unsets
+/// MX_AGENT/MX_WORKER is still the session its pane belongs to, and the tmux
+/// server answers that lookup. A pane that does not belong to a recorded
+/// worker (the orchestrator's own shell, a plain terminal) is not a worker
+/// identity, so the environment remains the fallback for harnesses that run
+/// mx without a pane.
+fn caller_name(root: &Path) -> Option<String> {
+    if let Some(name) = caller_from_pane(root) {
+        return Some(name);
+    }
     // MX_AGENT can disappear inside a harness subagent; MX_WORKER is the
-    // stable fallback mx sets for exactly that case (worker.rs and mcp.rs
-    // both read it). Reading only MX_AGENT let a restricted worker whose
-    // subagent lost it list, capture, kill and set status through the CLI.
-    let agent = env::var("MX_AGENT")
+    // stable fallback mx sets for exactly that case.
+    env::var("MX_AGENT")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()))
-        .unwrap_or_default();
-    if agent.trim().is_empty() {
+}
+
+fn caller_from_pane(root: &Path) -> Option<String> {
+    let socket = env::var("MX_TMUX_SOCKET")
+        .ok()
+        .filter(|v| !v.trim().is_empty())?;
+    let pane = env::var("TMUX_PANE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())?;
+    let out = std::process::Command::new("tmux")
+        .args([
+            "-L",
+            socket.trim(),
+            "display-message",
+            "-p",
+            "-t",
+            pane.trim(),
+            "#{session_name}",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let session = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if session.is_empty() {
+        return None;
+    }
+    registry::list(root)
+        .ok()?
+        .into_iter()
+        .find(|w| w.session == session)
+        .map(|w| w.name)
+}
+
+/// The orchestrator (no identity) is never restricted, and records without a
+/// policy keep the historical unrestricted behaviour. A restricted worker is
+/// checked against its record, never its `MX_TOOLS`, and a pane whose record
+/// was deleted is restricted to nothing.
+fn enforce_worker_policy_for(
+    root: &Path,
+    sub: &str,
+    args: &[String],
+    parent: Option<&str>,
+) -> Result<(), String> {
+    let Some(agent) = caller_name(root) else {
+        return Ok(());
+    };
+    let policy = match registry::find(root, &agent)? {
+        Some(record) => record
+            .mx_tools
+            .map(crate::policy::ToolPolicy::from_names)
+            .unwrap_or_else(crate::policy::ToolPolicy::all),
+        None => crate::policy::ToolPolicy::from_names(Vec::<String>::new()),
+    };
+    if policy.is_unrestricted() {
         return Ok(());
     }
-    let Some(record) = registry::find(root, &agent)? else {
-        return Ok(());
+    let tool = crate::policy::tool_for_command(sub, args.first().map(String::as_str), parent);
+    let Some(tool) = tool else {
+        return Err(format!(
+            "worker is restricted to: {} (not allowed: mx worker {})",
+            policy.describe(),
+            sub
+        ));
     };
-    let Some(names) = record.mx_tools else {
-        return Ok(());
-    };
-    let policy = crate::policy::ToolPolicy::from_names(names);
-    // `mx back` and `mx worker open` are terminal navigation, not a tool, but
-    // a restricted worker should not reach a sibling's session either.
-    let tool = crate::policy::tool_for_command(sub, target, parent);
-    match tool {
-        Some(tool) if policy.allows(tool) => Ok(()),
-        Some(tool) => Err(format!(
-            "worker `{}` may not use `{}` (allowed: {})",
-            agent,
-            tool,
-            policy.describe()
-        )),
-        None => Err(format!(
-            "worker `{}` may not run `mx worker {}` (allowed: {})",
-            agent,
-            sub,
-            policy.describe()
-        )),
+    if !policy.allows(tool) {
+        return Err(format!(
+            "worker is restricted to: {} (not allowed: {})",
+            policy.describe(),
+            tool
+        ));
+    }
+    if tool == "set_worker_status" && policy.status_self_only() {
+        // `mx worker status NAME STATE` targets NAME; a one-word form is a
+        // state for the caller. Under the socket identity, unsetting the
+        // environment does not change who the caller is.
+        let target = status_target(args).unwrap_or(agent.as_str());
+        if target != agent {
+            return Err(
+                "tool set_worker_status:self does not allow setting another worker's status"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn status_target<'a>(args: &'a [String]) -> Option<&'a str> {
+    const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
+    match (args.first(), args.get(1)) {
+        (Some(name), Some(_)) => Some(name.as_str()),
+        (Some(single), None) if STATES.contains(&single.as_str()) => None,
+        (Some(name), None) => Some(name.as_str()),
+        _ => None,
     }
 }
 
@@ -1776,11 +1869,7 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
     }
     for sandbox in &cfg.sandboxes {
         match which(&sandbox.command) {
-            Some(path) => println!(
-                "sandbox     {:<8} ok  {}",
-                sandbox.name,
-                path.display()
-            ),
+            Some(path) => println!("sandbox     {:<8} ok  {}", sandbox.name, path.display()),
             None => {
                 println!(
                     "sandbox     {:<8} missing  {}",
@@ -1789,18 +1878,56 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
                 problems += 1;
             }
         }
-        if !sandbox.network {
-            if crate::sandbox::network_isolation_available(&sandbox.command) {
+        match sandbox.network {
+            NetworkMode::Shared => {}
+            NetworkMode::Isolated => {
+                if crate::sandbox::network_isolation_available(&sandbox.command) {
+                    println!(
+                        "sandbox     {:<8} network isolation available",
+                        sandbox.name
+                    );
+                } else {
+                    println!(
+                        "sandbox     {:<8} network isolation unavailable; this profile will fail to start",
+                        sandbox.name
+                    );
+                    problems += 1;
+                }
+            }
+            NetworkMode::Filtered if sandbox.allow_domains.is_empty() => {
+                // An empty allowlist is `network = false`.
+                if crate::sandbox::network_isolation_available(&sandbox.command) {
+                    println!(
+                        "sandbox     {:<8} network isolation available (empty allowlist)",
+                        sandbox.name
+                    );
+                } else {
+                    println!(
+                        "sandbox     {:<8} network isolation unavailable; this profile will fail to start",
+                        sandbox.name
+                    );
+                    problems += 1;
+                }
+            }
+            NetworkMode::Filtered => {
                 println!(
-                    "sandbox     {:<8} network isolation available",
-                    sandbox.name
+                    "sandbox     {:<8} filtered network: {} allowlisted domain(s)",
+                    sandbox.name,
+                    sandbox.allow_domains.len()
                 );
-            } else {
-                println!(
-                    "sandbox     {:<8} network isolation unavailable; this profile will fail to start",
-                    sandbox.name
-                );
-                problems += 1;
+                match crate::sandbox::filter_probe() {
+                    Ok(()) => println!(
+                        "sandbox     {:<8} filter available (ip + nft, CAP_NET_ADMIN)",
+                        sandbox.name
+                    ),
+                    Err(e) => {
+                        println!(
+                            "sandbox     {:<8} filter unavailable: {}; this profile will fail to start",
+                            sandbox.name, e
+                        );
+                        problems += 1;
+                    }
+                }
             }
         }
     }

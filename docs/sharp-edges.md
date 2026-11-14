@@ -15,7 +15,12 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - `mx worker kill --forget NAME` and `mx worker kill NAME --forget` both work (the flag
   is no longer read as the name).
 - The legacy aliases (`mx list/open/send/capture/status/kill`) go through the same
-  mx-tools gate as `mx worker ...`; the gate reads MX_WORKER when MX_AGENT is gone.
+  mx-tools gate as `mx worker ...`; `mx back` is gated as `navigate`. The caller is
+  identified by its tmux pane (`MX_TMUX_SOCKET` plus `TMUX_PANE`) before the
+  environment, so unsetting MX_AGENT/MX_WORKER does not lift the gate.
+- `MX_TOOLS` is not authoritative: the MCP server and the CLI gate read the policy
+  from the host-side worker record. Inside a sandbox `.multiplexeur` is read-only,
+  with one writable status channel per worker.
 
 ## tmux and sessions
 

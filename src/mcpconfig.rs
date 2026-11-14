@@ -171,9 +171,11 @@ pub fn instructions_body() -> String {
 }
 
 fn enabled_tools_toml(policy: &crate::policy::ToolPolicy) -> String {
-    let names: Vec<String> = policy
-        .names()
+    // `navigate` is a policy name for CLI verbs, not an MCP tool: the harness
+    // allowlist must stay the eight tools the server actually serves.
+    let names: Vec<String> = TOOL_NAMES
         .iter()
+        .filter(|name| policy.allows(name))
         .map(|name| format!("\"{}\"", name))
         .collect();
     format!("[{}]", names.join(","))

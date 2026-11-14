@@ -1,9 +1,10 @@
 //! Bubblewrap profiles for workers.
 //!
-//! A profile names the paths a worker may read and write, plus whether it
-//! keeps the host network. `mx` adds the mounts a worker genuinely needs
-//! (its cwd, the project state directory and the tmux socket) so a sandboxed
-//! worker can still use the dashboard, its MCP wiring and nested mx calls.
+//! A profile names the paths a worker may read and write, plus how it reaches
+//! the network. `mx` adds the mounts a worker genuinely needs (its cwd, the
+//! read-only project state directory and the tmux socket), so a sandboxed
+//! worker can still use the dashboard, its MCP wiring and nested mx calls
+//! without being able to rewrite its record or its tool policy.
 use crate::config::{expand, Config, Vars};
 use crate::util::{home_dir, shell_quote, which};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,9 @@ use std::path::{Path, PathBuf};
 pub struct Resolved {
     pub name: String,
     pub args: Vec<String>,
+    /// `Some` when the sandbox joins a prepared network namespace through
+    /// `ip netns exec`; `args` are then the wrapper's arguments only.
+    pub netns: Option<String>,
 }
 
 /// Build the wrapper prefix for a worker, or `None` when no sandbox applies.
@@ -60,7 +64,10 @@ pub fn wrap(
     args.push("--unshare-pid".to_string());
     args.push("--unshare-ipc".to_string());
     args.push("--unshare-uts".to_string());
-    if !profile.network {
+    // `network = "filtered"` with an empty allowlist has nothing to allow,
+    // so it behaves exactly like `network = false`.
+    let filtered = profile.network.is_filtered() && !profile.allow_domains.is_empty();
+    if profile.network.is_isolated() || (profile.network.is_filtered() && !filtered) {
         // `--unshare-net` is rejected outright on hosts that forbid it (for
         // example a container without CAP_SYS_ADMIN). Starting the harness
         // anyway would quietly run it unsandboxed, so fail here instead.
@@ -109,9 +116,10 @@ pub fn wrap(
     // starts and then fails on its first write.
     push_unique(
         &mut writable,
-        PathBuf::from(vars.dir).canonicalize().unwrap_or_else(|_| PathBuf::from(vars.dir)),
+        PathBuf::from(vars.dir)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(vars.dir)),
     );
-    push_unique(&mut writable, crate::util::project_state_dir(root));
     if let Some(dir) = socket_dir {
         push_unique(&mut writable, dir.to_path_buf());
     }
@@ -130,6 +138,38 @@ pub fn wrap(
         args.push(path.display().to_string());
         args.push(path.display().to_string());
     }
+    // `.multiplexeur` is read-only even when a writable directory above it
+    // (the worker's own cwd) would otherwise expose it. A worker that could
+    // rewrite its record could clear `mx_tools` and leave its policy.
+    let state = crate::util::project_state_dir(root);
+    crate::util::ensure_dir(&state).map_err(|e| {
+        format!(
+            "sandbox `{}` needs {} but it cannot be created: {}",
+            profile.name,
+            state.display(),
+            e
+        )
+    })?;
+    push_self_bind(&mut args, &state);
+    // The one exception is the caller's own status channel: a self-report
+    // only, never the policy. Worker records stay unwritable.
+    let channel = crate::registry::status_channel(root, vars.name);
+    if let Some(parent) = channel.parent() {
+        crate::util::ensure_dir(parent).map_err(|e| {
+            format!(
+                "sandbox `{}` cannot create the status channel {}: {}",
+                profile.name,
+                channel.display(),
+                e
+            )
+        })?;
+    }
+    if !channel.exists() {
+        let _ = std::fs::write(&channel, b"");
+    }
+    args.push("--bind".to_string());
+    args.push(channel.display().to_string());
+    args.push(channel.display().to_string());
     if profile.mask_sockets {
         for path in socket_masks(vars) {
             push_mask(&mut args, &path);
@@ -149,9 +189,23 @@ pub fn wrap(
     for extra in &profile.extra_args {
         args.push(expand(extra, vars));
     }
+    // Set the filter up last: every earlier failure leaves the host untouched.
+    let filtering = if filtered {
+        Some(filter::setup(root, profile, vars)?)
+    } else {
+        None
+    };
+    if let Some(plan) = &filtering {
+        // The allowlisted names resolve without DNS; connections are still
+        // filtered by destination address.
+        args.push("--ro-bind".to_string());
+        args.push(plan.hosts.display().to_string());
+        args.push("/etc/hosts".to_string());
+    }
     Ok(Some(Resolved {
         name: profile.name.clone(),
         args,
+        netns: filtering.map(|plan| plan.netns),
     }))
 }
 
@@ -160,6 +214,24 @@ pub fn wrap(
 pub fn wrap_command(binary: &str, args: &[String], command: &str) -> String {
     let mut parts = Vec::with_capacity(args.len() + 4);
     parts.push(shell_quote(binary));
+    for arg in args {
+        parts.push(shell_quote(arg));
+    }
+    parts.push("--".to_string());
+    parts.push("/bin/sh".to_string());
+    parts.push("-c".to_string());
+    parts.push(shell_quote(command));
+    parts.join(" ")
+}
+
+/// Wrap the already quoted harness command in a prepared network namespace.
+/// `ip netns exec` keeps the veth route and the per-sandbox nftables rules
+/// `filter::setup` installed; bubblewrap must not unshare the network again.
+pub fn wrap_netns_command(netns: &str, binary: &str, args: &[String], command: &str) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 8);
+    for part in ["ip", "netns", "exec", netns, binary] {
+        parts.push(shell_quote(part));
+    }
     for arg in args {
         parts.push(shell_quote(arg));
     }
@@ -317,7 +389,8 @@ fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
 fn expand_path(template: &str, vars: &Vars) -> Result<PathBuf, String> {
     let template = if template.contains("{home}") {
         let home = home_dir().ok_or_else(|| {
-            "HOME is not set; replace `{home}` with an absolute path in the sandbox profile".to_string()
+            "HOME is not set; replace `{home}` with an absolute path in the sandbox profile"
+                .to_string()
         })?;
         template.replace("{home}", &home.display().to_string())
     } else {
@@ -335,6 +408,372 @@ fn expand_path(template: &str, vars: &Vars) -> Result<PathBuf, String> {
     };
     Ok(path)
 }
+
+/// Host-side network filter for `network = "filtered"`.
+///
+/// Each sandbox gets one network namespace, a veth pair to a host-side
+/// masquerade, and one nftables table inside the namespace that allows TCP:443
+/// to the addresses `allow_domains` resolved to. Loopback, RFC1918 and
+/// link-local destinations are dropped, so an allowlisted name cannot be used
+/// as a tunnel to a host service. Everything is per sandbox; teardown removes
+/// the namespace, the links and the host table.
+mod filter {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    pub struct Plan {
+        pub netns: String,
+        pub hosts: PathBuf,
+    }
+
+    fn hash(root: &Path, session: &str) -> u32 {
+        crate::util::fnv1a(&format!("{}:{}", root.display(), session)) as u32
+    }
+
+    fn netns_name(root: &Path, session: &str) -> String {
+        format!("mxf{:08x}", hash(root, session))
+    }
+
+    fn host_link(root: &Path, session: &str) -> String {
+        format!("mxh{:08x}", hash(root, session))
+    }
+
+    fn peer_link(root: &Path, session: &str) -> String {
+        format!("mxp{:08x}", hash(root, session))
+    }
+
+    fn table(root: &Path, session: &str) -> String {
+        format!("mx{:08x}", hash(root, session))
+    }
+
+    fn files_dir(root: &Path) -> PathBuf {
+        crate::util::project_state_dir(root).join("netfilter")
+    }
+
+    /// Create the namespace and its rules. Any failure tears down what was
+    /// already created and reports the command that failed; a half-installed
+    /// filter must never let the harness start unfiltered.
+    pub fn setup(
+        root: &Path,
+        profile: &crate::config::Sandbox,
+        vars: &Vars,
+    ) -> Result<Plan, String> {
+        let ip = which("ip").ok_or_else(|| {
+            format!(
+                "sandbox `{}` wants network = \"filtered\", but `ip` is not on PATH",
+                profile.name
+            )
+        })?;
+        let nft = which("nft").ok_or_else(|| {
+            format!(
+                "sandbox `{}` wants network = \"filtered\", but `nft` is not on PATH",
+                profile.name
+            )
+        })?;
+        let dir = files_dir(root);
+        crate::util::ensure_dir(&dir)
+            .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+        let netns = netns_name(root, vars.session);
+        let plan = Plan {
+            hosts: dir.join(format!("{}.hosts", netns)),
+            netns,
+        };
+        if let Err(e) = install(root, profile, vars, &ip, &nft, &dir, &plan) {
+            teardown_network(root, vars.session);
+            return Err(e);
+        }
+        Ok(plan)
+    }
+
+    fn install(
+        root: &Path,
+        profile: &crate::config::Sandbox,
+        vars: &Vars,
+        ip: &Path,
+        nft: &Path,
+        dir: &Path,
+        plan: &Plan,
+    ) -> Result<(), String> {
+        let base = hash(root, vars.session);
+        let third = ((base >> 16) & 0xff) as u8;
+        let block = ((base >> 8) & 0xfc) as u8;
+        let host_ip = format!("100.64.{}.{}", third, block + 1);
+        let peer_ip = format!("100.64.{}.{}", third, block + 2);
+        let subnet = format!("100.64.{}.{}/30", third, block);
+        let host = host_link(root, vars.session);
+        let peer = peer_link(root, vars.session);
+        let mut resolved: Vec<(String, String)> = Vec::new();
+        for domain in &profile.allow_domains {
+            for address in resolve_ipv4(domain) {
+                if !resolved.iter().any(|(d, a)| d == domain && a == &address) {
+                    resolved.push((domain.clone(), address));
+                }
+            }
+        }
+        let mut hosts = String::from("127.0.0.1 localhost\n::1 localhost\n");
+        for (domain, address) in &resolved {
+            hosts.push_str(&format!("{} {}\n", address, domain));
+        }
+        fs::write(&plan.hosts, hosts)
+            .map_err(|e| format!("cannot write {}: {}", plan.hosts.display(), e))?;
+
+        let mut addresses: Vec<String> = Vec::new();
+        for (_, address) in &resolved {
+            if !addresses.contains(address) {
+                addresses.push(address.clone());
+            }
+        }
+        let resolvers = host_resolvers();
+        let mut rules = String::new();
+        rules.push_str(&format!(
+            "table inet {} {{\n  chain output {{\n    type filter hook output priority 0; policy drop;\n",
+            table(root, vars.session)
+        ));
+        rules.push_str("    oifname \"lo\" accept\n    ct state established,related accept\n");
+        rules.push_str("    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop\n");
+        if !resolvers.is_empty() {
+            let set = resolvers.join(", ");
+            rules.push_str(&format!(
+                "    udp dport 53 ip daddr {{ {} }} accept\n    tcp dport 53 ip daddr {{ {} }} accept\n",
+                set, set
+            ));
+        }
+        if !addresses.is_empty() {
+            rules.push_str(&format!(
+                "    tcp dport 443 ip daddr {{ {} }} accept\n",
+                addresses.join(", ")
+            ));
+        }
+        rules.push_str("  }\n}\n");
+        let rules_path = dir.join(format!("{}.nft", plan.netns));
+        fs::write(&rules_path, rules)
+            .map_err(|e| format!("cannot write {}: {}", rules_path.display(), e))?;
+        let nat = format!(
+            "table ip {}_nat {{\n  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    ip saddr {} masquerade\n  }}\n}}\n",
+            table(root, vars.session),
+            subnet
+        );
+        let nat_path = dir.join(format!("{}.nat.nft", plan.netns));
+        fs::write(&nat_path, nat)
+            .map_err(|e| format!("cannot write {}: {}", nat_path.display(), e))?;
+
+        let forwarded = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
+        if forwarded.trim() == "0" {
+            fs::write("/proc/sys/net/ipv4/ip_forward", "1").map_err(|e| {
+                format!(
+                    "sandbox `{}` wants network = \"filtered\", but IPv4 forwarding is off and cannot be enabled: {}",
+                    profile.name, e
+                )
+            })?;
+        }
+
+        run(ip, &["netns", "add", plan.netns.as_str()])?;
+        run(
+            ip,
+            &[
+                "link",
+                "add",
+                host.as_str(),
+                "type",
+                "veth",
+                "peer",
+                "name",
+                peer.as_str(),
+            ],
+        )?;
+        run(
+            ip,
+            &["link", "set", peer.as_str(), "netns", plan.netns.as_str()],
+        )?;
+        run(
+            ip,
+            &[
+                "addr",
+                "add",
+                &format!("{}/30", host_ip),
+                "dev",
+                host.as_str(),
+            ],
+        )?;
+        run(ip, &["link", "set", host.as_str(), "up"])?;
+        run(
+            ip,
+            &[
+                "netns",
+                "exec",
+                plan.netns.as_str(),
+                "ip",
+                "addr",
+                "add",
+                &format!("{}/30", peer_ip),
+                "dev",
+                peer.as_str(),
+            ],
+        )?;
+        run(
+            ip,
+            &[
+                "netns",
+                "exec",
+                plan.netns.as_str(),
+                "ip",
+                "link",
+                "set",
+                peer.as_str(),
+                "up",
+            ],
+        )?;
+        run(
+            ip,
+            &[
+                "netns",
+                "exec",
+                plan.netns.as_str(),
+                "ip",
+                "link",
+                "set",
+                "lo",
+                "up",
+            ],
+        )?;
+        run(
+            ip,
+            &[
+                "netns",
+                "exec",
+                plan.netns.as_str(),
+                "ip",
+                "route",
+                "add",
+                "default",
+                "via",
+                &host_ip,
+            ],
+        )?;
+        run(nft, &["-f", nat_path.to_str().unwrap_or("")])?;
+        run(
+            ip,
+            &[
+                "netns",
+                "exec",
+                plan.netns.as_str(),
+                nft.to_str().unwrap_or("nft"),
+                "-f",
+                rules_path.to_str().unwrap_or(""),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn resolve_ipv4(domain: &str) -> Vec<String> {
+        let Ok(out) = Command::new("getent").args(["ahosts", domain]).output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut addresses = Vec::new();
+        for line in text.lines() {
+            let Some(first) = line.split_whitespace().next() else {
+                continue;
+            };
+            if first.parse::<std::net::Ipv4Addr>().is_ok()
+                && !addresses.contains(&first.to_string())
+            {
+                addresses.push(first.to_string());
+            }
+        }
+        addresses
+    }
+
+    /// Nameservers a sandbox may query. A loopback resolver belongs to the
+    /// host namespace, so inside the sandbox it would point at the sandbox's
+    /// own loopback; those entries are skipped.
+    fn host_resolvers() -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(text) = fs::read_to_string("/etc/resolv.conf") {
+            for line in text.lines() {
+                let Some(rest) = line.trim().strip_prefix("nameserver") else {
+                    continue;
+                };
+                let Some(address) = rest.split_whitespace().next() else {
+                    continue;
+                };
+                if address.parse::<std::net::Ipv4Addr>().is_ok()
+                    && !address.starts_with("127.")
+                    && !out.iter().any(|a: &String| a == address)
+                {
+                    out.push(address.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn run(binary: &Path, args: &[&str]) -> Result<(), String> {
+        let out = Command::new(binary)
+            .args(args)
+            .output()
+            .map_err(|e| format!("cannot run {}: {}", binary.display(), e))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "network = \"filtered\" needs CAP_NET_ADMIN; `{} {}` failed: {}",
+            binary.display(),
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+
+    /// Remove one sandbox's namespace, links and host table. Best effort: the
+    /// namespace may already be gone after a reboot.
+    pub fn teardown_network(root: &Path, session: &str) {
+        let netns = netns_name(root, session);
+        let dir = files_dir(root);
+        // A shared or isolated profile never wrote the marker file, so skip
+        // the subprocesses entirely; only a filtered sandbox has state here.
+        if !dir.join(format!("{}.hosts", netns)).exists() {
+            return;
+        }
+        if let Some(ip) = which("ip") {
+            let _ = Command::new(&ip).args(["netns", "del", &netns]).output();
+            let _ = Command::new(&ip)
+                .args(["link", "del", &host_link(root, session)])
+                .output();
+        }
+        if let Some(nft) = which("nft") {
+            let _ = Command::new(&nft)
+                .args([
+                    "delete",
+                    "table",
+                    "ip",
+                    &format!("{}_nat", table(root, session)),
+                ])
+                .output();
+        }
+        for suffix in ["nft", "nat.nft", "hosts"] {
+            let _ = fs::remove_file(dir.join(format!("{}.{}", netns, suffix)));
+        }
+    }
+
+    /// Probe the host once, without leaving anything behind: `mx doctor` uses
+    /// this to say whether a filtered profile can start at all.
+    pub fn filter_probe() -> Result<(), String> {
+        let ip = which("ip").ok_or("`ip` is not on PATH")?;
+        if which("nft").is_none() {
+            return Err("`nft` is not on PATH".to_string());
+        }
+        let name = format!("mxprobe{}", std::process::id() % 100_000);
+        run(&ip, &["netns", "add", &name])?;
+        let _ = run(&ip, &["netns", "del", &name]);
+        Ok(())
+    }
+}
+
+pub use filter::{filter_probe, teardown_network};
 
 #[cfg(test)]
 mod tests {
@@ -360,7 +799,11 @@ mod tests {
         }
     }
 
-    fn config_with(read_only: Vec<&str>, writable: Vec<&str>, network: bool) -> Config {
+    fn config_with(
+        read_only: Vec<&str>,
+        writable: Vec<&str>,
+        network: crate::config::NetworkMode,
+    ) -> Config {
         let mut cfg = Config::default();
         cfg.sandboxes.push(crate::config::Sandbox {
             name: "strict".into(),
@@ -368,6 +811,7 @@ mod tests {
             read_only: read_only.into_iter().map(str::to_string).collect(),
             writable: writable.into_iter().map(str::to_string).collect(),
             network,
+            allow_domains: Vec::new(),
             devices: true,
             unshare_user: true,
             unshare_cgroup: true,
@@ -382,7 +826,9 @@ mod tests {
     fn empty_and_none_disable_the_sandbox() {
         let cfg = Config::default();
         let v = vars("/tmp", "/tmp");
-        assert!(wrap(Path::new("/tmp"), &cfg, "", &v, None).unwrap().is_none());
+        assert!(wrap(Path::new("/tmp"), &cfg, "", &v, None)
+            .unwrap()
+            .is_none());
         assert!(wrap(Path::new("/tmp"), &cfg, "none", &v, None)
             .unwrap()
             .is_none());
@@ -390,7 +836,7 @@ mod tests {
 
     #[test]
     fn unknown_profile_lists_the_configured_ones() {
-        let cfg = config_with(vec!["/"], vec!["{dir}"], true);
+        let cfg = config_with(vec!["/"], vec!["{dir}"], crate::config::NetworkMode::Shared);
         let v = vars("/tmp", "/tmp");
         let err = wrap(Path::new("/tmp"), &cfg, "missing", &v, None).unwrap_err();
         assert!(err.contains("strict"), "{err}");
@@ -398,10 +844,64 @@ mod tests {
 
     #[test]
     fn empty_read_only_paths_fail_before_tmux() {
-        let cfg = config_with(vec![], vec!["{dir}"], true);
+        let cfg = config_with(vec![], vec!["{dir}"], crate::config::NetworkMode::Shared);
         let v = vars("/tmp", "/tmp");
         let err = wrap(Path::new("/tmp"), &cfg, "strict", &v, None).unwrap_err();
         assert!(err.contains("read_only"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_filtered_allowlist_is_network_isolation() {
+        let mut cfg = config_with(
+            vec!["/"],
+            vec!["{dir}"],
+            crate::config::NetworkMode::Filtered,
+        );
+        cfg.sandboxes[0].allow_domains.clear();
+        let v = vars("/tmp", "/tmp");
+        let resolved = wrap(Path::new("/tmp"), &cfg, "strict", &v, None)
+            .unwrap()
+            .expect("a profile is configured");
+        assert!(resolved.args.contains(&"--unshare-net".to_string()));
+        assert!(resolved.netns.is_none());
+    }
+
+    #[test]
+    fn the_state_directory_is_never_writable() {
+        let cfg = config_with(vec!["/"], vec!["{dir}"], crate::config::NetworkMode::Shared);
+        let v = vars("/tmp", "/tmp");
+        let resolved = wrap(Path::new("/tmp"), &cfg, "strict", &v, None)
+            .unwrap()
+            .expect("a profile is configured");
+        let state = crate::util::project_state_dir(Path::new("/tmp"));
+        let mut i = 0;
+        let mut rw_state = false;
+        while i + 2 < resolved.args.len() {
+            if resolved.args[i] == "--bind" && resolved.args[i + 1] == state.display().to_string() {
+                rw_state = true;
+            }
+            i += 1;
+        }
+        assert!(!rw_state, "{:?}", resolved.args);
+        assert!(resolved
+            .args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == state.display().to_string()));
+    }
+
+    #[test]
+    fn a_netns_prefix_quotes_every_argument() {
+        let command = wrap_netns_command(
+            "mxf1",
+            "bwrap",
+            &["--die-with-parent".to_string()],
+            "echo hi",
+        );
+        assert!(
+            command.starts_with("ip netns exec mxf1 bwrap --die-with-parent"),
+            "{command}"
+        );
+        assert!(command.ends_with("-- /bin/sh -c 'echo hi'"), "{command}");
     }
 
     #[test]
@@ -419,7 +919,7 @@ mod tests {
         // bwrap applies mounts in argument order. Mounted before
         // `--ro-bind / /`, the fresh /dev and /proc were overwritten by the
         // host's copies, so the sandbox lost its devices and pid namespace.
-        let cfg = config_with(vec!["/"], vec!["{dir}"], true);
+        let cfg = config_with(vec!["/"], vec!["{dir}"], crate::config::NetworkMode::Shared);
         let v = vars("/tmp", "/tmp");
         let resolved = wrap(Path::new("/tmp"), &cfg, "strict", &v, None)
             .unwrap()
@@ -433,7 +933,7 @@ mod tests {
 
     #[test]
     fn nested_namespaces_come_from_the_profile() {
-        let cfg = config_with(vec!["/"], vec!["{dir}"], true);
+        let cfg = config_with(vec!["/"], vec!["{dir}"], crate::config::NetworkMode::Shared);
         let v = vars("/tmp", "/tmp");
         let resolved = wrap(Path::new("/tmp"), &cfg, "strict", &v, None)
             .unwrap()
@@ -486,7 +986,10 @@ mod tests {
         std::fs::write(dir.join("notes.md"), b"# notes\n").unwrap();
         let protected = protect_paths(&[dir.clone()]);
         assert!(protected.contains(&dir.join(".git/hooks")), "{protected:?}");
-        assert!(protected.contains(&dir.join(".git/config")), "{protected:?}");
+        assert!(
+            protected.contains(&dir.join(".git/config")),
+            "{protected:?}"
+        );
         assert!(protected.contains(&dir.join(".env")), "{protected:?}");
         assert!(!protected.contains(&dir.join("notes.md")), "{protected:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -503,4 +1006,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

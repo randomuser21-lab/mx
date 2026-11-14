@@ -25,6 +25,7 @@ fn scrub_worker_env(command: &mut Command) {
         "MX_TOOLS",
         "MX_WORKER",
         "TMUX",
+        "TMUX_PANE",
     ] {
         command.env_remove(key);
     }
@@ -64,7 +65,7 @@ case "$1" in
   capture-pane) printf 'hello from fake pane\n'; exit 0 ;;
   # No attached client: real tmux answers '#S' with the most recently created
   # session, which is the previous worker from the second spawn on.
-  display-message) case "$*" in *#S*) tail -n 1 {state} 2>/dev/null ;; esac; exit 0 ;;
+  display-message) case "$*" in *#{{session_name}}*) tail -n 1 {state} 2>/dev/null ;; *#S*) tail -n 1 {state} 2>/dev/null ;; esac; exit 0 ;;
   send-keys|paste-buffer) printf '%s %s\n' "$(date +%s%N)" "$*" >> {stamps}; exit 0 ;;
   kill-session) name="${{3#=}}"; grep -v "^$name$" {state} > {state}.tmp 2>/dev/null; mv {state}.tmp {state} 2>/dev/null; exit 0 ;;
   *) exit 0 ;;
@@ -98,12 +99,12 @@ esac
             std::env::var("PATH").unwrap_or_default()
         );
         let mut command = Command::new(mx());
-        command
-            .args(args)
-            .current_dir(&self.dir)
-            .env("PATH", path);
+        command.args(args).current_dir(&self.dir).env("PATH", path);
         scrub_worker_env(&mut command);
-        command.env("PRIME_AGENT_CODING_AGENT_DIR", self.dir.join("prime-agent-dir"));
+        command.env(
+            "PRIME_AGENT_CODING_AGENT_DIR",
+            self.dir.join("prime-agent-dir"),
+        );
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -136,10 +137,7 @@ esac
             std::env::var("PATH").unwrap_or_default()
         );
         let mut command = StdCommand::new(mx());
-        command
-            .args(args)
-            .current_dir(&self.dir)
-            .env("PATH", path);
+        command.args(args).current_dir(&self.dir).env("PATH", path);
         scrub_worker_env(&mut command);
         for (key, value) in envs {
             command.env(key, value);
@@ -154,7 +152,12 @@ esac
 
     /// Run mx and feed one line to its stdin. The MCP server is line-framed,
     /// so this exercises the real dispatch instead of a stubbed tool call.
-    fn run_stdin(&self, args: &[&str], input: &str, envs: &[(&str, &str)]) -> (bool, String, String) {
+    fn run_stdin(
+        &self,
+        args: &[&str],
+        input: &str,
+        envs: &[(&str, &str)],
+    ) -> (bool, String, String) {
         use std::io::Write;
         let path = format!(
             "{}:{}",
@@ -166,7 +169,10 @@ esac
             .args(args)
             .current_dir(&self.dir)
             .env("PATH", path)
-            .env("PRIME_AGENT_CODING_AGENT_DIR", self.dir.join("prime-agent-dir"))
+            .env(
+                "PRIME_AGENT_CODING_AGENT_DIR",
+                self.dir.join("prime-agent-dir"),
+            )
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -433,7 +439,13 @@ fn spawn_records_sandbox_and_tool_policy() {
 
     // Explicit release restores the unrestricted behaviour.
     let (ok, _, err) = p.run(&[
-        "worker", "restart", "audit", "--sandbox", "none", "--mx-tools", "all",
+        "worker",
+        "restart",
+        "audit",
+        "--sandbox",
+        "none",
+        "--mx-tools",
+        "all",
     ]);
     assert!(ok, "{err}");
     let command = respawn_commands(&p.logged()).pop().unwrap();
@@ -448,12 +460,26 @@ fn unknown_sandbox_and_tool_name_are_rejected() {
     let p = Project::new("limits-bad");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "a", "--task", "x", "--sandbox", "nope",
+        "worker",
+        "spawn",
+        "--name",
+        "a",
+        "--task",
+        "x",
+        "--sandbox",
+        "nope",
     ]);
     assert!(!ok);
     assert!(err.contains("unknown sandbox"), "{err}");
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "b", "--task", "x", "--mx-tools", "bogus",
+        "worker",
+        "spawn",
+        "--name",
+        "b",
+        "--task",
+        "x",
+        "--mx-tools",
+        "bogus",
     ]);
     assert!(!ok);
     assert!(err.contains("unknown mx tool"), "{err}");
@@ -466,7 +492,14 @@ fn restricted_worker_cannot_use_other_mx_commands() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "child", "--task", "y", "--mx-tools", "parent-only",
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "y",
+        "--mx-tools",
+        "parent-only",
     ]);
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
@@ -486,7 +519,16 @@ fn restricted_worker_cannot_use_other_mx_commands() {
     assert!(err.contains("read_worker"), "{err}");
     // A parent-only worker cannot spawn at all, so it cannot widen anything.
     let (ok, _, err) = p.run_env(
-        &["worker", "spawn", "--name", "grand", "--task", "z", "--mx-tools", "all"],
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "grand",
+            "--task",
+            "z",
+            "--mx-tools",
+            "all",
+        ],
         &env,
     );
     assert!(!ok);
@@ -522,16 +564,22 @@ fn a_child_may_narrow_but_never_widen_its_parent_policy() {
     let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
     // Not in the parent's allowed set.
     let (ok, _, err) = p.run_env(
-        &["worker", "spawn", "--name", "grand", "--task", "z", "--mx-tools", "all"],
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "grand",
+            "--task",
+            "z",
+            "--mx-tools",
+            "all",
+        ],
         &env,
     );
     assert!(!ok);
     assert!(err.contains("widens"), "{err}");
     // A narrower request succeeds and inherits the parent's restriction.
-    let (ok, _, err) = p.run_env(
-        &["worker", "spawn", "--name", "grand", "--task", "z"],
-        &env,
-    );
+    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "grand", "--task", "z"], &env);
     assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(
@@ -548,10 +596,18 @@ fn mcp_hides_and_refuses_tools_outside_the_policy() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "child", "--task", "y", "--mx-tools", "parent-only",
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "y",
+        "--mx-tools",
+        "parent-only",
     ]);
     assert!(ok, "{err}");
-    let env = [("MX_AGENT", "child")];
+    // MX_TOOLS is tamperable inside the sandbox; the record wins.
+    let env = [("MX_AGENT", "child"), ("MX_TOOLS", "all")];
     let listed = mcp_call(
         &p,
         &env,
@@ -565,7 +621,10 @@ fn mcp_hides_and_refuses_tools_outside_the_policy() {
         &env,
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}\n",
     );
-    assert!(refused.contains("not available to this worker"), "{refused}");
+    assert!(
+        refused.contains("not available to this worker"),
+        "{refused}"
+    );
     assert!(refused.contains("message_parent"), "{refused}");
 }
 
@@ -605,7 +664,11 @@ fn help_is_specific_and_survives_a_bare_project() {
     // No config, no init: help is static text and must answer anyway.
     let (ok, out, err) = p.run(&["worker", "spawn", "--help"]);
     assert!(ok, "{err}");
-    for needle in ["--sandbox, -S NAME", "--mx-tools SPEC", "--harness, -H NAME"] {
+    for needle in [
+        "--sandbox, -S NAME",
+        "--mx-tools SPEC",
+        "--harness, -H NAME",
+    ] {
         assert!(out.contains(needle), "{needle} missing from:\n{out}");
     }
     let (ok, out, _) = p.run(&["sandbox", "--help"]);
@@ -729,7 +792,13 @@ fn send_keeps_text_and_enter_in_separate_reads() {
             .collect()
     };
     let gap_ms = |a: &str, b: &str| -> u128 {
-        let at = |line: &str| line.split_whitespace().next().unwrap().parse::<u128>().unwrap();
+        let at = |line: &str| {
+            line.split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<u128>()
+                .unwrap()
+        };
         (at(b) - at(a)) / 1_000_000
     };
 
@@ -742,7 +811,10 @@ fn send_keeps_text_and_enter_in_separate_reads() {
     assert!(lines[0].contains("ping"), "{lines:?}");
     assert!(lines[1].ends_with("Enter"), "{lines:?}");
     let gap = gap_ms(&lines[0], &lines[1]);
-    assert!(gap >= 50, "text and Enter hit the pane {gap} ms apart: {lines:?}");
+    assert!(
+        gap >= 50,
+        "text and Enter hit the pane {gap} ms apart: {lines:?}"
+    );
 
     // The multiline path pastes a bracketed block; the submitting Enter must
     // stay a separate read there too, or the block parks unsent.
@@ -755,7 +827,10 @@ fn send_keeps_text_and_enter_in_separate_reads() {
     assert!(lines[2].contains("paste-buffer"), "{lines:?}");
     assert!(lines[3].ends_with("Enter"), "{lines:?}");
     let gap = gap_ms(&lines[2], &lines[3]);
-    assert!(gap >= 50, "paste and Enter hit the pane {gap} ms apart: {lines:?}");
+    assert!(
+        gap >= 50,
+        "paste and Enter hit the pane {gap} ms apart: {lines:?}"
+    );
 }
 
 #[test]
@@ -1069,7 +1144,10 @@ fn spawn_refreshes_a_stale_omp_extension() {
     let _ = p.run(&["worker", "spawn", "--name", "fresh", "--task", "x"]);
     let text = fs::read_to_string(&ext).unwrap();
     assert!(text.contains("mx-extension-schema"), "{text}");
-    assert!(text.contains("mx_tools"), "the refreshed extension lacks mx_tools");
+    assert!(
+        text.contains("mx_tools"),
+        "the refreshed extension lacks mx_tools"
+    );
     assert!(!text.contains("const stale = 1"), "{text}");
     // A second spawn over the current copy is stable: no duplicate header.
     let _ = p.run(&["worker", "spawn", "--name", "fresh2", "--task", "x"]);
@@ -1115,7 +1193,10 @@ fn install_codex_writes_config_once() {
     write_config(&p.dir);
     let home = p.dir.join("codex-home");
     fs::create_dir_all(&home).unwrap();
-    let (ok, _, err) = p.run_extra(&["install", "codex"], &[("CODEX_HOME", home.to_str().unwrap())]);
+    let (ok, _, err) = p.run_extra(
+        &["install", "codex"],
+        &[("CODEX_HOME", home.to_str().unwrap())],
+    );
     assert!(ok, "{err}");
     let config = fs::read_to_string(home.join("config.toml")).unwrap();
     assert_eq!(config.matches("[mcp_servers.mx]").count(), 1);
@@ -1129,7 +1210,10 @@ fn install_codex_writes_config_once() {
         "the global mx entry must stay project-agnostic:\n{config}"
     );
     // Re-running must not duplicate the table.
-    let (ok, _, err) = p.run_extra(&["install", "codex"], &[("CODEX_HOME", home.to_str().unwrap())]);
+    let (ok, _, err) = p.run_extra(
+        &["install", "codex"],
+        &[("CODEX_HOME", home.to_str().unwrap())],
+    );
     assert!(ok, "{err}");
     let config = fs::read_to_string(home.join("config.toml")).unwrap();
     assert_eq!(config.matches("[mcp_servers.mx]").count(), 1);
@@ -1526,7 +1610,7 @@ args = []
 prompt = "{task}"
 brief_args = []
 resume_args = ["--resume", "{prime_session_file}"]
- "#
+ "#,
     )
     .unwrap();
     let created = now_rfc3339();
@@ -1535,9 +1619,16 @@ resume_args = ["--resume", "{prime_session_file}"]
         prime_session("alias-1", &p.dir, &created, "idle")
     );
     p.with_prime(&sessions, &sessions);
-    let (ok, out, err) = p.run(
-        &["worker", "spawn", "--name", "fast", "--harness", "prime-fast", "--task", "x"],
-    );
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "fast",
+        "--harness",
+        "prime-fast",
+        "--task",
+        "x",
+    ]);
     assert!(ok, "{err}\n{out}");
     // A Prime session outlives its client pane. Without the pane, only the
     // daemon roster can say the worker is still alive; reading the built-in
@@ -1680,15 +1771,15 @@ fn kill_flag_before_the_name_still_forgets() {
     assert!(ok, "{err}");
     let (_, out, _) = p.run(&["worker", "list", "--json"]);
     assert!(!out.contains("\"name\":\"ghost\""), "{out}");
-    assert!(!p
-        .dir
-        .join(".multiplexeur/workers")
-        .read_dir()
-        .unwrap()
-        .any(|e| e
-            .ok()
-            .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("ghost")))
-            .unwrap_or(false)),
+    assert!(
+        !p.dir
+            .join(".multiplexeur/workers")
+            .read_dir()
+            .unwrap()
+            .any(|e| e
+                .ok()
+                .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("ghost")))
+                .unwrap_or(false)),
         "the record file survived"
     );
 }
@@ -1702,7 +1793,14 @@ fn legacy_aliases_respect_the_worker_policy() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "child", "--task", "y", "--mx-tools", "parent-only",
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "y",
+        "--mx-tools",
+        "parent-only",
     ]);
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
@@ -1711,7 +1809,209 @@ fn legacy_aliases_respect_the_worker_policy() {
     assert!(err.contains("list_workers"), "{err}");
     let (ok, _, err) = p.run_env(&["kill", "lead"], &env);
     assert!(!ok, "mx kill must not bypass the policy");
-    assert!(err.contains("may not"), "{err}");
+    assert!(err.contains("not allowed"), "{err}");
+}
+
+/// F2: the tmux pane identifies the caller, so unsetting MX_AGENT/MX_WORKER
+/// does not turn a restricted worker into the orchestrator.
+#[test]
+fn the_tmux_pane_keeps_a_restricted_worker_identified() {
+    let p = Project::new("policy-pane");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "x",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    // The fake tmux answers the pane lookup with the last created session,
+    // which is `child`; no MX_AGENT or MX_WORKER is present in this env.
+    let env = [("MX_TMUX_SOCKET", "mx-test"), ("TMUX_PANE", "%0")];
+    let (ok, _, err) = p.run_env(&["worker", "list"], &env);
+    assert!(!ok, "the pane must identify the restricted worker");
+    assert!(err.contains("list_workers"), "{err}");
+}
+
+/// F3: `mx back` and `mx worker open` are one `navigate` capability.
+#[test]
+fn back_and_open_require_the_navigate_tool() {
+    let p = Project::new("policy-navigate");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "y",
+        "--mx-tools",
+        "set_worker_status",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child")];
+    let (ok, _, err) = p.run_env(&["back", "mx-lead"], &env);
+    assert!(!ok, "mx back must be gated");
+    assert!(err.contains("navigate"), "{err}");
+    let (ok, _, err) = p.run_env(&["worker", "open", "lead"], &env);
+    assert!(!ok, "mx worker open must be gated");
+    assert!(err.contains("navigate"), "{err}");
+    // The orchestrator is not gated.
+    let (ok, _, err) = p.run(&["back", "mx-lead"]);
+    assert!(ok, "{err}");
+    // `navigate` composes with the other policy names.
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "nav",
+        "--task",
+        "z",
+        "--mx-tools",
+        "set_worker_status,navigate",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "nav")];
+    let (ok, _, err) = p.run_env(&["back", "mx-lead"], &env);
+    assert!(ok, "{err}");
+}
+
+/// F4: `set_worker_status:self` is enforced for both the CLI and MCP.
+#[test]
+fn set_worker_status_self_is_enforced_on_both_surfaces() {
+    let p = Project::new("policy-self");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "y",
+        "--mx-tools",
+        "set_worker_status:self",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child")];
+    let (ok, _, err) = p.run_env(&["worker", "status", "done"], &env);
+    assert!(ok, "a worker may still report itself: {err}");
+    let (ok, _, err) = p.run_env(&["worker", "status", "lead", "done"], &env);
+    assert!(!ok, "another target must be refused");
+    assert!(
+        err.contains("does not allow setting another worker's status"),
+        "{err}"
+    );
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(
+        json.contains("\"mx_tools\":[\"set_worker_status:self\"]"),
+        "{json}"
+    );
+
+    let listed = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+    );
+    assert!(listed.contains("set_worker_status"), "{listed}");
+    assert!(!listed.contains("list_workers"), "{listed}");
+    assert_eq!(
+        listed.matches("\"inputSchema\"").count(),
+        1,
+        "tools/list must expose exactly the allowed tool: {listed}"
+    );
+    let self_ok = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"child\",\"status\":\"waiting\"}}}\n",
+    );
+    assert!(self_ok.contains("\"isError\":false"), "{self_ok}");
+    let refused = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"lead\",\"status\":\"done\"}}}\n",
+    );
+    assert!(
+        refused.contains("does not allow setting another worker's status"),
+        "{refused}"
+    );
+    assert!(refused.contains("\"isError\":true"), "{refused}");
+
+    // The plain form keeps the historical any-target behaviour.
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "wide",
+        "--task",
+        "w",
+        "--mx-tools",
+        "set_worker_status",
+    ]);
+    assert!(ok, "{err}");
+    let wide = [("MX_AGENT", "wide")];
+    let (ok, _, err) = p.run_env(&["worker", "status", "lead", "done"], &wide);
+    assert!(ok, "the plain policy still allows another target: {err}");
+
+    // The two spellings cannot be combined.
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "both",
+        "--task",
+        "x",
+        "--mx-tools",
+        "set_worker_status,set_worker_status:self",
+    ]);
+    assert!(!ok);
+    assert!(err.contains("cannot be combined"), "{err}");
+}
+
+/// F2: the MCP policy comes from the host-side record, never MX_TOOLS, and a
+/// record deleted while the worker still runs denies every tool.
+#[test]
+fn mcp_policy_survives_a_bogus_mx_tools_and_a_deleted_record() {
+    let p = Project::new("policy-record");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "y",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child"), ("MX_TOOLS", "all")];
+    let listed = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+    );
+    assert!(listed.contains("message_parent"), "{listed}");
+    assert!(
+        !listed.contains("list_workers"),
+        "MX_TOOLS must not widen the record policy: {listed}"
+    );
+
+    let (ok, _, err) = p.run(&["worker", "kill", "child", "--forget"]);
+    assert!(ok, "{err}");
+    let emptied = mcp_call(
+        &p,
+        &[("MX_AGENT", "child")],
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+    );
+    assert!(emptied.contains("\"tools\":[]"), "{emptied}");
 }
 
 /// Silently reporting nothing pending hid a typo for the whole timeout.
@@ -1731,11 +2031,7 @@ fn wait_rejects_an_unknown_worker_name() {
 fn root_equals_form_is_accepted() {
     let p = Project::new("root-eq");
     write_config(&p.dir);
-    let (ok, _, err) = p.run(&[
-        &format!("--root={}", p.dir.display()),
-        "worker",
-        "list",
-    ]);
+    let (ok, _, err) = p.run(&[&format!("--root={}", p.dir.display()), "worker", "list"]);
     assert!(ok, "{err}");
 }
 
@@ -1780,7 +2076,14 @@ fn kill_accepts_a_worker_name_that_starts_with_dashes() {
 fn task_text_containing_the_root_flag_stays_payload() {
     let p = Project::new("task-root");
     write_config(&p.dir);
-    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "t1", "--task", "--root=/tmp/other"]);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "t1",
+        "--task",
+        "--root=/tmp/other",
+    ]);
     assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(json.contains("\"--root=/tmp/other\""), "{json}");
@@ -1800,7 +2103,11 @@ fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
     let (ok, _, err) = p.run(&["worker", "wait", "typo", "--timeout", "30"]);
     assert!(!ok);
     assert!(err.contains("unknown worker"), "{err}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(15), "typo took {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "typo took {:?}",
+        started.elapsed()
+    );
     // A worker spawned while the wait is running is accepted.
     let dir = p.dir.clone();
     let handle = std::thread::spawn(move || {
@@ -1838,7 +2145,10 @@ fn orchestrator_prompt_has_a_help_page() {
     assert!(out.contains("orchestrator-prompt"), "{out}");
     let (ok, out, err) = p.run(&["orchestrator-prompt", "--help"]);
     assert!(ok, "{err}");
-    assert!(out.contains("Usage:") && out.contains("orchestrator-prompt"), "{out}");
+    assert!(
+        out.contains("Usage:") && out.contains("orchestrator-prompt"),
+        "{out}"
+    );
 }
 
 /// Append raw bytes to a worker's outbox, creating `sandbox/<name>/` the way
@@ -1877,7 +2187,10 @@ fn inbox_reads_appends_once_and_persists_the_cursor() {
     assert!(out.contains("\"name\":\"reporter\""), "{out}");
     assert!(out.contains("\"skipped\":0"), "{out}");
     assert!(out.contains("\"json\":{\"kind\":\"done\"}"), "{out}");
-    assert!(out.contains("\"cursor\":\""), "cursor must be encoded: {out}");
+    assert!(
+        out.contains("\"cursor\":\""),
+        "cursor must be encoded: {out}"
+    );
     // The cursor file lives beside the worker records.
     let cursors: Vec<_> = fs::read_dir(p.dir.join(".multiplexeur/workers"))
         .unwrap()
@@ -1925,7 +2238,10 @@ fn inbox_reports_malformed_json_instead_of_failing() {
     assert!(ok, "{err}");
     assert!(out.contains("\"skipped\":1"), "{out}");
     assert!(out.contains("\"line\":1,\"json\":null"), "{out}");
-    assert!(out.contains("\"line\":2,\"json\":{\"kind\":\"ok\"}"), "{out}");
+    assert!(
+        out.contains("\"line\":2,\"json\":{\"kind\":\"ok\"}"),
+        "{out}"
+    );
     // Human output names the problem instead of dropping the line.
     let (ok, out, err) = p.run(&["worker", "inbox", "sloppy"]);
     assert!(ok, "{err}");
@@ -1975,11 +2291,7 @@ fn inbox_resets_after_truncation_with_a_warning() {
     let p = Project::new("inbox-trunc");
     write_config(&p.dir);
     spawn_one(&p, "cycler");
-    outbox_append(
-        &p,
-        "cycler",
-        "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n",
-    );
+    outbox_append(&p, "cycler", "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n");
     let (ok, out, err) = p.run(&["worker", "inbox", "cycler", "--json"]);
     assert!(ok, "{err}");
     assert_eq!(out.matches("\"line\":").count(), 3, "{out}");
@@ -1992,7 +2304,10 @@ fn inbox_resets_after_truncation_with_a_warning() {
     assert!(ok, "{err}");
     assert!(err.contains("truncated, cursor reset"), "{err}");
     assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
-    assert!(out.contains("\"line\":1,\"json\":{\"fresh\":true}"), "{out}");
+    assert!(
+        out.contains("\"line\":1,\"json\":{\"fresh\":true}"),
+        "{out}"
+    );
 }
 
 /// --reset replays the file from the beginning for exactly this call, then
@@ -2058,7 +2373,12 @@ fn inbox_since_replays_without_moving_the_cursor() {
     assert!(!ok);
     assert!(err.contains("base64") || err.contains("invalid"), "{err}");
     let (ok, _, err) = p.run(&[
-        "worker", "inbox", "sourced", "--since", "eyJvZmZzZXQiOjAsImxpbmUiOjB9", "--all",
+        "worker",
+        "inbox",
+        "sourced",
+        "--since",
+        "eyJvZmZzZXQiOjAsImxpbmUiOjB9",
+        "--all",
     ]);
     assert!(!ok);
     assert!(err.contains("--all"), "{err}");
@@ -2153,10 +2473,16 @@ fn worker_children_returns_only_direct_children() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
     let lead = [("MX_AGENT", "lead")];
-    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "child", "--task", "y"], &lead);
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "child", "--task", "y"],
+        &lead,
+    );
     assert!(ok, "{err}");
     let child = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
-    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "grand", "--task", "z"], &child);
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "grand", "--task", "z"],
+        &child,
+    );
     assert!(ok, "{err}");
     let (ok, json, err) = p.run_env(&["worker", "children", "--json"], &lead);
     assert!(ok, "{err}");
@@ -2165,7 +2491,16 @@ fn worker_children_returns_only_direct_children() {
     let (ok, _, err) = p.run_env(&["worker", "children"], &[("MX_AGENT", "child")]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run_env(
-        &["worker", "spawn", "--name", "restricted", "--task", "w", "--mx-tools", "message_parent"],
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "restricted",
+            "--task",
+            "w",
+            "--mx-tools",
+            "message_parent",
+        ],
         &lead,
     );
     assert!(ok, "{err}");
@@ -2181,7 +2516,14 @@ fn mx_tools_none_is_an_explicit_empty_policy() {
     let p = Project::new("policy-none");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "quiet", "--task", "x", "--mx-tools", "none",
+        "worker",
+        "spawn",
+        "--name",
+        "quiet",
+        "--task",
+        "x",
+        "--mx-tools",
+        "none",
     ]);
     assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
@@ -2191,7 +2533,7 @@ fn mx_tools_none_is_an_explicit_empty_policy() {
     let env = [("MX_AGENT", "quiet")];
     let (ok, _, err) = p.run_env(&["worker", "list"], &env);
     assert!(!ok);
-    assert!(err.contains("allowed: none"), "{err}");
+    assert!(err.contains("restricted to: none"), "{err}");
 
     let (ok, _, err) = p.run(&["worker", "restart", "quiet"]);
     assert!(ok, "{err}");
@@ -2218,11 +2560,21 @@ fn mcp_wiring_pins_the_worker_tmux_socket() {
     assert!(text.contains("\"--socket\""), "{text}");
 
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "sock-codex", "--harness", "codex", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "sock-codex",
+        "--harness",
+        "codex",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let log = p.logged();
-    assert!(log.contains("--socket"), "codex wiring lacks the socket:\n{log}");
+    assert!(
+        log.contains("--socket"),
+        "codex wiring lacks the socket:\n{log}"
+    );
 }
 
 /// Lifecycle verbs must follow the socket stored on the worker, not the socket
@@ -2269,10 +2621,7 @@ fn kill_reports_a_tmux_failure_instead_of_marking_the_worker_killed() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alive", "--task", "x"]);
     assert!(ok, "{err}");
-    let (ok, _, err) = p.run_env(
-        &["worker", "kill", "alive"],
-        &[("MX_FAKE_TMUX_FAIL", "1")],
-    );
+    let (ok, _, err) = p.run_env(&["worker", "kill", "alive"], &[("MX_FAKE_TMUX_FAIL", "1")]);
     assert!(!ok, "kill hid the tmux failure");
     assert!(err.contains("cannot check tmux session"), "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);

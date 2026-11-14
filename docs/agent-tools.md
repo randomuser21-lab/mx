@@ -97,9 +97,12 @@ direct children at all.
 
 Only the six persistable statuses are accepted; `exited` is synthesized by
 refresh. A worker usually reports itself with `mx worker status done`, which
-resolves its own name from `MX_AGENT`/`MX_WORKER`. Note that the tool is not
-scoped to the caller: any worker whose policy allows it can set another
-worker's status. Narrow the policy when that matters.
+resolves its own name from the tmux pane first and `MX_AGENT`/`MX_WORKER`
+second. `set_worker_status` keeps the historical any-target behaviour; the
+policy value `set_worker_status:self` narrows it so the caller may only change
+its own record. Both the MCP tool and the CLI refuse another target with
+`tool set_worker_status:self does not allow setting another worker's status`.
+The two spellings cannot be combined in one policy.
 
 ## How each harness receives the tools
 
@@ -141,7 +144,7 @@ Every worker is started with:
 | `MX_DEPTH` | 0 for orchestrator-spawned workers, parent depth + 1 |
 | `MX_ORCHESTRATOR` | the orchestrator session to return to |
 | `MX_PROJECT` | project root |
-| `MX_TOOLS` | the tool policy (`all` or a comma-separated list) |
+| `MX_TOOLS` | the tool policy (`all` or a comma-separated list); informational - the MCP server and CLI gate read the record |
 | `MX_BIN` | the absolute path of the mx binary that spawned it |
 | `MX_TMUX_SOCKET` | the project's tmux socket, so nested calls stay on it |
 | `MX_BRIEF` | the spawn brief, consumed by the OMP extension |
@@ -160,6 +163,12 @@ still behaves consistently.
   record containing only retired tool names round-trips to.
 - a list - `message_parent,read_worker` and so on; unknown names are rejected
   with the known set.
+- `set_worker_status:self` - the status tool, narrowed to the caller's own
+  record. It combines with other names: `set_worker_status:self,read_worker`.
+  `set_worker_status` (any target) and `set_worker_status:self` are mutually
+  exclusive in one policy.
+- `navigate` - `mx back` and `mx worker open`/`attach`/`go`. It is a CLI-only
+  capability, not an MCP tool, so it never appears in `tools/list`.
 
 Rules:
 
@@ -172,22 +181,29 @@ Rules:
 - **Restart keeps it.** `mx worker restart` and `mx restore` reuse the recorded
   policy unless an option is given; `--sandbox none` lifts the sandbox,
   `--mx-tools all` lifts the policy, and `--mx-tools none` removes every tool.
-- **Enforced in four places.** `tools/list` hides disallowed tools; `call_tool`
-  refuses them by name; the CLI gate refuses the equivalent `mx worker`
-  verbs; the OMP extension filters at registration time. A record that names a
-  tool this mx no longer defines simply allows nothing under that name; the
-  policy serializes as `none`, so the extension registers nothing either.
+- **Enforced in five places.** `tools/list` hides disallowed tools; `call_tool`
+  refuses them by name; the CLI gate refuses the equivalent `mx worker` verbs
+  and `mx back`; the OMP extension filters at registration time; and a sandbox
+  mounts `.multiplexeur` read-only. A record that names a tool this mx no
+  longer defines simply allows nothing under that name; the policy serializes
+  as `none`, so the extension registers nothing either.
 
 ### Trust model
 
 The policy is stored in the worker's record under `.multiplexeur/workers/`, and
-the sandbox keeps `.multiplexeur` writable so a worker can update its own status
-and inbox cursor. A worker that can edit its record can also clear `mx_tools`,
-and the CLI gate trusts the record. Treat `--mx-tools` as a cooperative
-guardrail for well-behaved agents, not as a security boundary against a hostile
-worker. When a worker must not be able to change its own policy, enforce that
-outside mx: run it under an OS account that cannot write the project state
-directory, or mount `.multiplexeur` read-only for it.
+the record is the host-side authority. The MCP server reads it at connection
+setup instead of `MX_TOOLS`, so unsetting the environment does not widen the
+policy. The CLI gate identifies the caller by its tmux pane (`MX_TMUX_SOCKET`
+plus `TMUX_PANE`) and reads the same record; `MX_AGENT`/`MX_WORKER` are only a
+fallback for harnesses that run mx without a pane. Inside a sandbox
+`.multiplexeur` is mounted read-only, so the record, and with it `mx_tools`,
+cannot be rewritten. The one writable exception is the worker's own status
+channel (`.multiplexeur/status/<stem>.status`), which carries a status report
+only; the host merges it into the record. A worker whose record was deleted
+while it still runs is restricted to no tools until it is killed.
+
+`bwrap` is still the boundary: this policy protects the tool surface, not a
+worker that escapes the sandbox.
 
 ### CLI gate
 
@@ -204,12 +220,15 @@ tool it performs:
 | `mx worker wait` | `wait_workers` |
 | `mx worker spawn`, `new`, `start` | `spawn_worker` |
 | `mx worker send`, `message` | `message_parent` when the target is `MX_PARENT`, else `message_worker` |
+| `mx back`, `mx home` | `navigate` |
+| `mx worker open`, `attach`, `go` | `navigate` |
 
 Any other `mx worker` subcommand is refused for a restricted worker, as are the
 legacy top-level spellings (`mx list`, `mx capture`, ...). An unrestricted
 worker, a record without a policy, and the orchestrator are never gated.
-`mx back`, `mx doctor`, `mx init`, `mx sandbox`, `mx config` and `mx mcp` are
-not part of the gate.
+`mx doctor`, `mx init`, `mx sandbox`, `mx config` and `mx mcp` are not part of
+the gate. Under `set_worker_status:self`, a `status` invocation that names a
+target other than the caller is refused after the tool check.
 
 ## Parent and children
 
@@ -253,8 +272,8 @@ what makes `wait_workers` return without waiting for the idle timeout. A
 ## Not available
 
 - No MCP tool for `kill`, `restart`, `open`, `inbox`, `doctor`, `restore` or
-  `back`; those stay CLI verbs (and are gated as above where they map to a
-  tool).
+  `back`; those stay CLI verbs. `back` and `open` are gated as the CLI-only
+  `navigate` capability.
 - `back_to_orchestrator` is deliberately absent from the tool list; the MCP
   test suite asserts it stays out.
 - `mx worker log`/`logs`, `mx worker rm --purge`, `mx sandbox test`,

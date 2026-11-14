@@ -38,7 +38,11 @@ impl Server {
         let agent = std::env::var("MX_AGENT")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| std::env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("MX_WORKER")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
             .unwrap_or_default();
         let parent = std::env::var("MX_PARENT").unwrap_or_default();
         let policy = policy_for(&root, &agent);
@@ -198,7 +202,7 @@ impl Server {
         // or script that calls a hidden tool by name must be refused.
         if !self.policy.allows(name) {
             return Err(format!(
-                "tool `{}` is not available to this worker (allowed: {})",
+                "tool {} is not available to this worker (allowed: {})",
                 name,
                 self.policy.describe()
             ));
@@ -403,6 +407,14 @@ impl Server {
             }
             "set_worker_status" => {
                 let name = string_arg(args, "name")?;
+                // `:self` is enforced against the identity the server was
+                // started with, not against a value the worker can send.
+                if self.policy.status_self_only() && name != self.agent {
+                    return Err(
+                        "tool set_worker_status:self does not allow setting another worker's status"
+                            .to_string(),
+                    );
+                }
                 let status = string_arg(args, "status")?;
                 if !WORKER_STATUSES.contains(&status.as_str()) {
                     return Err(format!(
@@ -511,29 +523,25 @@ fn tool_result(text: &str, is_error: bool) -> String {
     )
 }
 
-/// Resolve this server's policy: the worker record is authoritative, and
-/// `MX_TOOLS` covers harnesses that cannot pass their record name through.
+/// Resolve this server's policy from the worker record on the host.
+///
+/// `MX_TOOLS` in the worker's environment is deliberately not consulted for
+/// a named worker: a sandboxed worker can unset it, so trusting it would make
+/// the policy a suggestion. The record is the host-side authority. An
+/// unnamed server is the orchestrator's own `mx mcp` and is unrestricted.
 fn policy_for(root: &Path, agent: &str) -> crate::policy::ToolPolicy {
-    if !agent.trim().is_empty() {
-        match registry::find(root, agent) {
-            Ok(Some(worker)) => {
-                return match worker.mx_tools {
-                    Some(names) => crate::policy::ToolPolicy::from_names(names),
-                    None => crate::policy::ToolPolicy::all(),
-                }
-            }
-            // A record that exists but cannot be read must not widen the
-            // policy: failing open made a corrupt registry grant every tool.
-            Err(_) => return crate::policy::ToolPolicy::from_names(Vec::<String>::new()),
-            // No record: a standalone `mx mcp` or an orchestrator session.
-            Ok(None) => {}
-        }
+    if agent.trim().is_empty() {
+        return crate::policy::ToolPolicy::all();
     }
-    let from_env = std::env::var("MX_TOOLS").unwrap_or_default();
-    // A malformed policy is tampering or corruption, never a reason to grant
-    // every tool. Unset/empty still means the historical unrestricted default.
-    crate::policy::ToolPolicy::parse_optional(&from_env)
-        .unwrap_or_else(|_| crate::policy::ToolPolicy::from_names(Vec::<String>::new()))
+    match registry::find(root, agent) {
+        Ok(Some(worker)) => match worker.mx_tools {
+            Some(names) => crate::policy::ToolPolicy::from_names(names),
+            None => crate::policy::ToolPolicy::all(),
+        },
+        // A record that exists but cannot be read must not widen the policy,
+        // and a record deleted while the worker still runs denies everything.
+        Err(_) | Ok(None) => crate::policy::ToolPolicy::from_names(Vec::<String>::new()),
+    }
 }
 
 fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
@@ -543,7 +551,7 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
         // Every argument the dispatcher accepts must appear here. A schema
         // that hid sandbox and mx_tools told agents the feature was missing
         // and sent them into mx's source tree to check.
-        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness. For an OMP worker, a restart resumes its conversation unless you pass --fresh.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp)"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, none, or a comma-separated list such as message_parent,read_worker. A child can only narrow its parent policy."}},"required":["name","task"]}}"#,
+        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness. For an OMP worker, a restart resumes its conversation unless you pass --fresh.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp)"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, none, or a comma-separated list such as message_parent,read_worker. set_worker_status:self limits the status tool to the caller's own record; navigate allows mx back and mx worker open. A child can only narrow its parent policy."}},"required":["name","task"]}}"#,
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{}}}"#,
         r#"{"name":"read_worker","description":"Read the current terminal output of an mx worker.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}"#,
@@ -620,7 +628,14 @@ mod tests {
         // hid sandbox and mx_tools told agents the feature did not exist.
         let spawn = schema(&list, "spawn_worker").as_object().unwrap();
         let props = obj_get(spawn, "properties").unwrap();
-        for key in ["name", "task", "harness", "directory", "sandbox", "mx_tools"] {
+        for key in [
+            "name",
+            "task",
+            "harness",
+            "directory",
+            "sandbox",
+            "mx_tools",
+        ] {
             assert!(
                 obj_get(props.as_object().unwrap(), key).is_some(),
                 "spawn_worker schema lacks `{}`",
@@ -822,5 +837,4 @@ mod tests {
         assert!(response.contains("child: not running"), "{response}");
         let _ = std::fs::remove_dir_all(&root);
     }
-
 }

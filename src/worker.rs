@@ -381,20 +381,19 @@ pub fn spawn(
         .map(str::to_string)
         .unwrap_or_else(|| cfg.general.default_sandbox.clone());
     let socket_dir = crate::sandbox::socket_dir(cfg, tmux);
-    let wrapped = crate::sandbox::wrap(
-        root,
-        cfg,
-        &sandbox_name,
-        &vars,
-        socket_dir.as_deref(),
-    )?;
+    let wrapped = crate::sandbox::wrap(root, cfg, &sandbox_name, &vars, socket_dir.as_deref())?;
     let command = match &wrapped {
         Some(profile) => {
             let binary = cfg
                 .sandbox(&profile.name)
                 .map(|s| s.command.clone())
                 .unwrap_or_else(|| "bwrap".to_string());
-            crate::sandbox::wrap_command(&binary, &profile.args, &command)
+            match profile.netns.as_deref() {
+                Some(netns) => {
+                    crate::sandbox::wrap_netns_command(netns, &binary, &profile.args, &command)
+                }
+                None => crate::sandbox::wrap_command(&binary, &profile.args, &command),
+            }
         }
         None => command,
     };
@@ -455,13 +454,22 @@ pub fn spawn(
             Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
         },
     };
+    // A leftover self-report from an earlier worker with this name must not
+    // be merged into the new record.
+    let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
     // Write the record before creating the session: a crash between the two
     // leaves a restorable record instead of a tmux session mx cannot see.
     if let Err(e) = crate::registry::save(root, &agent) {
+        if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
+            crate::sandbox::teardown_network(root, &session);
+        }
         return Err(format!("cannot save agent state: {}", e));
     }
     if let Err(e) = tmux.new_session(&session, dir.to_str().unwrap_or(""), &command, &envs) {
         let _ = crate::registry::remove(root, &agent.name);
+        if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
+            crate::sandbox::teardown_network(root, &session);
+        }
         return Err(format!("cannot create tmux session: {}", e));
     }
 
@@ -509,12 +517,20 @@ pub fn spawn(
                         && !is_terminal_status(&current.status) =>
                 {
                     if current.prime_session_id.is_some() {
-                        return Ok(Spawned { agent: current, warnings });
+                        return Ok(Spawned {
+                            agent: current,
+                            warnings,
+                        });
                     }
                     current.prime_session_file = updated.prime_session_file;
                     current.prime_session_id = updated.prime_session_id;
                     match crate::registry::save(root, &current) {
-                        Ok(()) => return Ok(Spawned { agent: current, warnings }),
+                        Ok(()) => {
+                            return Ok(Spawned {
+                                agent: current,
+                                warnings,
+                            })
+                        }
                         Err(e) => warnings.push(format!(
                             "could not persist Prime session identity for `{}`: {}",
                             current.name, e
@@ -732,8 +748,7 @@ pub fn restart_with(
                 "unknown sandbox `{}` (available: {})",
                 candidate.sandbox.trim(),
                 if cfg.sandboxes.is_empty() {
-                    "none configured; add [sandboxes.NAME] to .multiplexeur/config.toml"
-                        .to_string()
+                    "none configured; add [sandboxes.NAME] to .multiplexeur/config.toml".to_string()
                 } else {
                     cfg.sandboxes
                         .iter()
@@ -764,18 +779,15 @@ pub fn restart_with(
             ))
         }
     }
+    if !candidate.sandbox.trim().is_empty() {
+        // The respawn creates a fresh namespace; the old one must go first or
+        // `ip netns add` fails with EEXIST.
+        crate::sandbox::teardown_network(root, &candidate.session);
+    }
     // Do not hold the flock through respawn's Prime discovery. The expected
     // record comparison makes the gap safe against a concurrent spawn.
     drop(lock);
-    let result = respawn_record(
-        root,
-        cfg,
-        &target,
-        &candidate,
-        true,
-        fresh,
-        Some(&original),
-    );
+    let result = respawn_record(root, cfg, &target, &candidate, true, fresh, Some(&original));
     if result.is_err() {
         // Never persist a sandbox/policy change from a restart that failed,
         // and never overwrite a record another process created in the gap.
@@ -820,13 +832,25 @@ pub fn refresh_statuses(
     workers: &mut [Worker],
 ) -> Option<String> {
     use std::collections::{HashMap, HashSet};
+    // Sandboxed workers report through a writable channel because their
+    // records are read-only. Merge those reports before computing anything.
+    crate::registry::apply_status_channels(root);
+    if let Ok(fresh) = crate::registry::list(root) {
+        // The caller may hold a snapshot taken before the merge; use the
+        // merged records so a self-reported `done` is visible immediately.
+        for worker in workers.iter_mut() {
+            if let Some(merged) = fresh.iter().find(|w| w.name == worker.name) {
+                worker.status = merged.status.clone();
+                worker.updated = merged.updated;
+            }
+        }
+    }
     // Query each recorded server once. A record with an empty socket is the
     // pre-migration shared server, not whatever socket this process resolved.
     let mut sockets: Vec<String> = workers.iter().map(|w| tmux_for(w).socket).collect();
     sockets.sort();
     sockets.dedup();
-    let mut panes_by_socket: HashMap<String, Vec<(String, crate::tmux::PaneInfo)>> =
-        HashMap::new();
+    let mut panes_by_socket: HashMap<String, Vec<(String, crate::tmux::PaneInfo)>> = HashMap::new();
     let mut unavailable: HashSet<String> = HashSet::new();
     let mut tmux_warning = None;
     for socket in sockets {
@@ -837,7 +861,8 @@ pub fn refresh_statuses(
             Err(e) => {
                 unavailable.insert(socket.clone());
                 if tmux_warning.is_none() {
-                    tmux_warning = Some(format!("tmux sessions on `{}` unavailable: {}", socket, e));
+                    tmux_warning =
+                        Some(format!("tmux sessions on `{}` unavailable: {}", socket, e));
                 }
             }
         }
@@ -916,7 +941,6 @@ pub fn refresh_statuses(
     }
     warning
 }
-
 
 /// Load the Prime roster for a worker's own harness. Two aliases can point
 /// at two different daemons, so a single snapshot for the whole project
@@ -1108,16 +1132,8 @@ pub fn restore(root: &Path, cfg: &Config, _tmux: &Tmux) -> Result<Vec<Restored>,
         if matches!(current.status.as_str(), "killed" | "done" | "paused") {
             continue;
         }
-        let result = respawn_record(
-            root,
-            cfg,
-            &handle,
-            &current,
-            true,
-            false,
-            Some(&current),
-        )
-        .map(|w| format!("{} ({})", w.name, w.session));
+        let result = respawn_record(root, cfg, &handle, &current, true, false, Some(&current))
+            .map(|w| format!("{} ({})", w.name, w.session));
         out.push(Restored {
             name: current.name,
             result,
@@ -1164,8 +1180,10 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
     // One fresh snapshot per distinct harness: alias `prime-fast` may point
     // at a different daemon than the built-in `prime`, so selecting the
     // first Prime-like record stopped the wrong installation.
-    let mut prime: std::collections::HashMap<String, (crate::config::Harness, crate::prime::Snapshot)> =
-        std::collections::HashMap::new();
+    let mut prime: std::collections::HashMap<
+        String,
+        (crate::config::Harness, crate::prime::Snapshot),
+    > = std::collections::HashMap::new();
     if needs_prime {
         let cfg = Config::load(root)?;
         for worker in subtree
@@ -1176,10 +1194,7 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
                 continue;
             }
             let harness = cfg.harness(&worker.harness).ok_or_else(|| {
-                format!(
-                    "Prime harness `{}` is no longer configured",
-                    worker.harness
-                )
+                format!("Prime harness `{}` is no longer configured", worker.harness)
             })?;
             let snapshot = crate::prime::load(harness);
             prime.insert(worker.harness.clone(), (harness.clone(), snapshot));
@@ -1223,6 +1238,15 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
                 ))
             }
         }
+        if !worker.sandbox.trim().is_empty() {
+            // A filtered sandbox owns a namespace, a veth pair and a host
+            // table. Removing the session is the moment they stop earning
+            // their keep; teardown is a no-op for an isolated/shared profile.
+            crate::sandbox::teardown_network(root, &worker.session);
+        }
+        // A status report that raced the kill must not resurrect a live
+        // status on the next refresh.
+        let _ = std::fs::remove_file(crate::registry::status_channel(root, &worker.name));
         if forget {
             crate::registry::remove(root, &worker.name)?;
             // The record is gone, so its inbox cursor would be an orphan:
@@ -1331,9 +1355,7 @@ pub fn wait(
         let _ = refresh_statuses(root, prime_cfg.as_ref(), _tmux, &mut workers);
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &w.name == name));
-            if !unknown.is_empty()
-                && started.elapsed() >= std::time::Duration::from_secs(2)
-            {
+            if !unknown.is_empty() && started.elapsed() >= std::time::Duration::from_secs(2) {
                 return Err(format!("unknown worker `{}`", unknown.join(", ")));
             }
         }
@@ -1342,14 +1364,11 @@ pub fn wait(
             .any(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w));
         if has_prime {
             if let Some(cfg) = prime_cfg.as_ref() {
-                for w in workers
-                    .iter()
-                    .filter(|w| is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w))
-                {
-                    prime_snapshots.insert(
-                        w.harness.clone(),
-                        prime_snapshot(cfg, &w.harness, false),
-                    );
+                for w in workers.iter().filter(|w| {
+                    is_prime(&w.harness) && selected(w) && crate::prime::has_identity(w)
+                }) {
+                    prime_snapshots
+                        .insert(w.harness.clone(), prime_snapshot(cfg, &w.harness, false));
                 }
             }
         }
@@ -1399,10 +1418,7 @@ pub fn wait(
         let now = std::time::Instant::now();
         for w in workers.iter().filter(|w| pending.contains(&w.name)) {
             let key = (tmux_for(w).socket, w.session.clone());
-            let handle = handles
-                .get(&key.0)
-                .cloned()
-                .unwrap_or_else(|| tmux_for(w));
+            let handle = handles.get(&key.0).cloned().unwrap_or_else(|| tmux_for(w));
             if is_prime(&w.harness) && crate::prime::has_identity(w) {
                 let Some(row) = prime_snapshots
                     .get(&w.harness)
@@ -1509,13 +1525,30 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
             ALLOWED.join(", ")
         ));
     }
-    let _lock = crate::registry::lock(root)?;
-    let mut agent = crate::registry::find(root, name)?
-        .ok_or_else(|| format!("agent `{}` does not exist", name))?;
-    agent.status = status.to_string();
-    agent.updated = crate::util::now_secs();
-    crate::registry::save(root, &agent)?;
-    Ok(agent)
+    let outcome = (|| -> Result<Worker, String> {
+        let _lock = crate::registry::lock(root)?;
+        let mut agent = crate::registry::find(root, name)?
+            .ok_or_else(|| format!("agent `{}` does not exist", name))?;
+        agent.status = status.to_string();
+        agent.updated = crate::util::now_secs();
+        crate::registry::save(root, &agent)?;
+        Ok(agent)
+    })();
+    match outcome {
+        Ok(agent) => Ok(agent),
+        Err(first) => {
+            // Inside a sandbox `.multiplexeur` is read-only, so even the
+            // registry lock cannot be taken. Leave the self-report in this
+            // worker's channel; the host merges it on the next refresh. Only
+            // the caller's own status can be reported this way: no other
+            // channel file is writable in the sandbox.
+            crate::registry::write_status_channel(root, name, status).map_err(|_| first.clone())?;
+            let mut agent = crate::registry::find(root, name)?.ok_or(first)?;
+            agent.status = status.to_string();
+            agent.updated = crate::util::now_secs();
+            Ok(agent)
+        }
+    }
 }
 
 /// Send a prompt to a worker and mark it running as one locked sequence.

@@ -269,6 +269,88 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Per-worker file a sandboxed worker may write to report its own status.
+/// Worker records (and the `mx_tools` policy inside them) are mounted
+/// read-only inside a sandbox, so a self-report travels through this channel
+/// and the host merges it into the record.
+pub fn status_channel(root: &Path, name: &str) -> PathBuf {
+    project_state_dir(root)
+        .join("status")
+        .join(format!("{}.status", file_stem(name)))
+}
+
+/// Write a status channel. Called only when the record itself cannot be
+/// written, which inside a sandbox is every status write.
+pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(), String> {
+    let path = status_channel(root, name);
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+    }
+    fs::write(&path, format!("{}\n{}\n", status, now_secs()))
+        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+/// Merge status channels into the records. Every host-side surface (list,
+/// wait, dashboard, MCP) calls this through `refresh_statuses`, so a worker's
+/// `mx worker status done` reaches `wait_workers` quickly even though the
+/// sandbox could not touch the record. Best effort: a process running inside
+/// the sandbox cannot take the lock, and leaves the channel for the host.
+pub fn apply_status_channels(root: &Path) {
+    let dir = project_state_dir(root).join("status");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("status") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut lines = text.lines();
+        let Some(status) = lines.next().map(str::trim) else {
+            continue;
+        };
+        if !matches!(
+            status,
+            "running" | "waiting" | "done" | "error" | "paused" | "killed"
+        ) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(workers) = list(root) else {
+            continue;
+        };
+        let Some(worker) = workers.into_iter().find(|w| file_stem(&w.name) == stem) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let updated = lines
+            .next()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(now_secs);
+        let Ok(_lock) = lock(root) else {
+            continue;
+        };
+        let Ok(Some(mut current)) = find(root, &worker.name) else {
+            continue;
+        };
+        if status != current.status || updated > current.updated {
+            current.status = status.to_string();
+            current.updated = updated.max(current.updated);
+            if save(root, &current).is_ok() {
+                let _ = fs::remove_file(&path);
+            }
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Derived file name (without extension) for a worker record. Also used for
 /// the inbox cursor file so both share the same name mapping.
 pub fn file_stem(name: &str) -> String {
@@ -380,12 +462,19 @@ pub fn to_json_line(w: &Worker) -> String {
             optional(w.prime_session_id.as_ref().map(|s| json_string(s))),
         ),
         ("sandbox", json_string(&w.sandbox)),
-        ("mx_tools", optional(w.mx_tools.as_ref().map(|names| {
-            format!(
-                "[{}]",
-                names.iter().map(|n| json_string(n)).collect::<Vec<_>>().join(",")
-            )
-        }))),
+        (
+            "mx_tools",
+            optional(w.mx_tools.as_ref().map(|names| {
+                format!(
+                    "[{}]",
+                    names
+                        .iter()
+                        .map(|n| json_string(n))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })),
+        ),
         // Lets `mx worker inbox --all` and its consumers see which workers
         // have an outbox without probing the filesystem per record.
         ("has_outbox", crate::inbox::has_outbox(w).to_string()),
@@ -1080,6 +1169,45 @@ mod tests {
         let again = lock(&root).unwrap();
         drop(again);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_status_channel_is_merged_without_touching_the_policy() {
+        let root = std::env::temp_dir().join(format!(
+            "mx-status-{}-{}",
+            std::process::id(),
+            crate::util::now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        ensure_state(&root).unwrap();
+        let worker = Worker {
+            name: "sandboxed".into(),
+            harness: "claude".into(),
+            task: "x".into(),
+            dir: PathBuf::from("/tmp"),
+            session: "mx-sandboxed".into(),
+            created: 1,
+            updated: 1,
+            status: "running".into(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: "strict".into(),
+            mx_tools: Some(vec!["message_parent".into()]),
+        };
+        save(&root, &worker).unwrap();
+        write_status_channel(&root, "sandboxed", "done").unwrap();
+        apply_status_channels(&root);
+        let merged = find(&root, "sandboxed").unwrap().unwrap();
+        assert_eq!(merged.status, "done");
+        // The channel carries a status only: the policy in the record is not
+        // something the sandbox can rewrite.
+        assert_eq!(merged.mx_tools, Some(vec!["message_parent".into()]));
+        assert!(!status_channel(&root, "sandboxed").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -138,7 +138,9 @@ not add new cycles to the leaves.
   `-<4 hex>` suffix when the slug was truncated or slugify fell back to `agent`.
 - Workers receive `MX_AGENT`, `MX_WORKER`, `MX_AGENT_SESSION`, `MX_ORCHESTRATOR`,
   `MX_PROJECT`, `MX_PARENT`, `MX_DEPTH`, `MX_BRIEF`, `MX_BIN`,
-  `MX_TMUX_SOCKET` and `MX_TOOLS`.
+  `MX_TMUX_SOCKET` and `MX_TOOLS`. The environment is informational for the
+tool policy: the MCP server and the CLI gate use the worker record, and the
+CLI identifies the caller by its tmux pane first.
 - `mx --version` and MCP `serverInfo` report `MX_VERSION`, composed by `build.rs`
   from the Cargo version plus the git commit count and short hash, with
   `.dirty` on an unclean tree. A worktree build therefore identifies its branch
@@ -170,8 +172,12 @@ after the move to per-project servers.
 Sandbox profiles (`[sandboxes.NAME]`, bubblewrap) and tool policies
 (`--mx-tools all|parent-only|none|LIST`) are documented by the CLI:
 `mx sandbox --help` and `mx worker spawn --help`. A worker can narrow a child's
-policy but never widen it. Prime's session model is in
-`docs/prime-sessions.md`.
+policy but never widen it. `network = "filtered"` adds a per-sandbox network
+namespace, veth pair and nftables table that allow TCP:443 only to the
+resolved `allow_domains`; the table and namespace are removed with the worker.
+Inside a sandbox `.multiplexeur` is read-only (records and policies included),
+except the worker's own status channel, which the host merges into the record.
+Prime's session model is in `docs/prime-sessions.md`.
 
 ## Testing
 

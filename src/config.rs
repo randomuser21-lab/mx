@@ -39,6 +39,29 @@ pub struct General {
     pub default_sandbox: String,
 }
 
+/// How a sandbox reaches the network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkMode {
+    /// Keep the host network namespace, as `network = true` always did.
+    #[default]
+    Shared,
+    /// Own network namespace with no route out, as `network = false` did.
+    Isolated,
+    /// Own network namespace connected through a per-sandbox filter that
+    /// allows TCP:443 to the resolved addresses in `allow_domains`.
+    Filtered,
+}
+
+impl NetworkMode {
+    pub fn is_isolated(self) -> bool {
+        matches!(self, NetworkMode::Isolated)
+    }
+
+    pub fn is_filtered(self) -> bool {
+        matches!(self, NetworkMode::Filtered)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Sandbox {
     pub name: String,
@@ -50,8 +73,11 @@ pub struct Sandbox {
     /// Paths mounted read-write. `{dir}`, `{root}`, `{home}`, `{session}` and
     /// `{name}` are expanded.
     pub writable: Vec<String>,
-    /// `true` keeps the host network.
-    pub network: bool,
+    /// `true`, `false` or `"filtered"`; see [`NetworkMode`].
+    pub network: NetworkMode,
+    /// Host names allowed outbound when `network = "filtered"`. The filter is
+    /// IP + TCP:443, so these are resolved when the worker starts.
+    pub allow_domains: Vec<String>,
     /// Mount `bwrap`'s private `/dev` and a fresh `/proc` (default `true`).
     /// Turning it off is only for wrappers that are not bubblewrap.
     pub devices: bool,
@@ -103,7 +129,8 @@ struct SandboxLayer {
     command: Option<String>,
     read_only: Option<Vec<String>>,
     writable: Option<Vec<String>>,
-    network: Option<bool>,
+    network: Option<NetworkMode>,
+    allow_domains: Option<Vec<String>>,
     devices: Option<bool>,
     unshare_user: Option<bool>,
     unshare_cgroup: Option<bool>,
@@ -313,6 +340,9 @@ impl Config {
                 if let Some(v) = s.network {
                     existing.network = v;
                 }
+                if let Some(v) = s.allow_domains {
+                    existing.allow_domains = v;
+                }
                 if let Some(v) = s.devices {
                     existing.devices = v;
                 }
@@ -337,7 +367,8 @@ impl Config {
                     name: s.name,
                     read_only: s.read_only.unwrap_or_else(|| vec!["/".to_string()]),
                     writable: s.writable.unwrap_or_default(),
-                    network: s.network.unwrap_or(true),
+                    network: s.network.unwrap_or_default(),
+                    allow_domains: s.allow_domains.unwrap_or_default(),
                     devices: s.devices.unwrap_or(true),
                     unshare_user: s.unshare_user.unwrap_or(false),
                     unshare_cgroup: s.unshare_cgroup.unwrap_or(false),
@@ -363,6 +394,12 @@ impl Config {
             if s.read_only.is_empty() {
                 return Err(format!(
                     "sandbox `{}` needs at least one read-only path (usually \"/\")",
+                    s.name
+                ));
+            }
+            if !s.allow_domains.is_empty() && !s.network.is_filtered() {
+                return Err(format!(
+                    "sandbox `{}` has allow_domains but network is not \"filtered\"",
                     s.name
                 ));
             }
@@ -711,8 +748,19 @@ fn apply_value(
                 }
                 "network" => {
                     s.network = Some(
-                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                        parse_network(value).map_err(|e| format!("line {}: {}", line_no, e))?,
                     )
+                }
+                "allow_domains" => {
+                    let domains = parse_array(value)
+                        .map_err(|e| format!("line {}: {}", line_no, e))?;
+                    // A typo in a host name must fail here, with its line,
+                    // rather than producing a filter that allows nothing.
+                    for domain in &domains {
+                        validate_domain(domain)
+                            .map_err(|e| format!("line {}: {}", line_no, e))?;
+                    }
+                    s.allow_domains = Some(domains);
                 }
                 "devices" => {
                     s.devices = Some(
@@ -746,7 +794,7 @@ fn apply_value(
                 }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, devices, unshare_user, unshare_cgroup, mask_sockets, protect_repo, extra_args)",
+                        "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, allow_domains, devices, unshare_user, unshare_cgroup, mask_sockets, protect_repo, extra_args)",
                         line_no, other, name
                     ))
                 }
@@ -793,9 +841,9 @@ fn apply_value(
         }
         Section::Ignored => {
             return Err(format!(
-                "line {}: unknown section (expected [general], [harnesses.NAME] or [sandboxes.NAME])",
-                line_no
-            ))
+            "line {}: unknown section (expected [general], [harnesses.NAME] or [sandboxes.NAME])",
+            line_no
+        ))
         }
     }
     Ok(())
@@ -965,6 +1013,61 @@ fn parse_bool(value: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_network(value: &str) -> Result<NetworkMode, String> {
+    match value.trim() {
+        "true" => Ok(NetworkMode::Shared),
+        "false" => Ok(NetworkMode::Isolated),
+        "\"filtered\"" | "'filtered'" | "filtered" => Ok(NetworkMode::Filtered),
+        other => Err(format!(
+            "expected true, false or \"filtered\", got `{}`",
+            other
+        )),
+    }
+}
+
+/// A host name the filter can resolve. Reject URLs, ports and wildcards here:
+/// accepting one would generate a rule for a name that never resolves, so the
+/// sandbox would silently reach nothing.
+fn validate_domain(domain: &str) -> Result<(), String> {
+    let fail = |why: &str| {
+        Err(format!(
+            "invalid domain `{}` in allow_domains: {}",
+            domain, why
+        ))
+    };
+    if domain.is_empty() {
+        return fail("empty name");
+    }
+    if domain.len() > 253 {
+        return fail("longer than 253 characters");
+    }
+    if domain != domain.trim() {
+        return fail("leading or trailing whitespace");
+    }
+    if domain.contains("://")
+        || domain.contains('/')
+        || domain.contains(':')
+        || domain.contains(' ')
+    {
+        return fail("expected a bare host name, not a URL or address:port");
+    }
+    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+        return fail("empty label");
+    }
+    for label in domain.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return fail("each label must be 1..63 characters");
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return fail("a label cannot start or end with '-'");
+        }
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return fail("only ASCII letters, digits, '-' and '.' are allowed");
+        }
+    }
+    Ok(())
+}
+
 fn parse_array(value: &str) -> Result<Vec<String>, String> {
     let v = value.trim();
     if !v.starts_with('[') || !v.ends_with(']') {
@@ -1073,11 +1176,20 @@ pub fn default_config_text() -> String {
         out.push('\n');
     }
     out.push_str("# A worker can run inside bubblewrap:\n");
-    out.push_str("#   mx worker spawn --name audit --sandbox strict --mx-tools parent-only --task \"...\"\n");
+    out.push_str(
+        "#   mx worker spawn --name audit --sandbox strict --mx-tools parent-only --task \"...\"\n",
+    );
+    out.push_str("# [sandboxes.research]\n");
+    out.push_str("# command = \"bwrap\"\n");
+    out.push_str("# read_only = [\"/\"]\n");
+    out.push_str("# network = \"filtered\"   # true, false, or filtered + allow_domains\n");
+    out.push_str("# allow_domains = [\"pypi.org\", \"files.pythonhosted.org\"]\n\n");
     out.push_str("# [sandboxes.strict]\n");
     out.push_str("# command = \"bwrap\"\n");
     out.push_str("# read_only = [\"/\"]\n");
-    out.push_str("# writable = [\"{dir}\"]   # harness state dirs go here too, e.g. \"{home}/.codex\"\n");
+    out.push_str(
+        "# writable = [\"{dir}\"]   # harness state dirs go here too, e.g. \"{home}/.codex\"\n",
+    );
     out.push_str("# network = true          # false needs working --unshare-net\n");
     out.push_str("# extra_args = []\n");
     out
@@ -1400,11 +1512,53 @@ mod tests {
         assert_eq!(cfg.general.default_sandbox, "strict");
         let strict = cfg.sandbox("strict").unwrap();
         assert_eq!(strict.command, "bwrap");
-        assert!(!strict.network);
+        assert_eq!(strict.network, NetworkMode::Isolated);
         assert_eq!(strict.writable.len(), 2);
         let loose = cfg.sandbox("loose").unwrap();
         assert_eq!(loose.read_only, vec!["/"]);
-        assert!(loose.network);
+        assert_eq!(loose.network, NetworkMode::Shared);
+    }
+
+    #[test]
+    fn filtered_network_parses_with_allow_domains() {
+        let layer = parse(
+            r#"
+            [sandboxes.research]
+            read_only = ["/"]
+            network = "filtered"
+            allow_domains = ["pypi.org", "api.binance.com", "export.arxiv.org"]
+            "#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        let research = cfg.sandbox("research").unwrap();
+        assert_eq!(research.network, NetworkMode::Filtered);
+        assert_eq!(
+            research.allow_domains,
+            vec!["pypi.org", "api.binance.com", "export.arxiv.org"]
+        );
+    }
+
+    #[test]
+    fn invalid_allow_domain_fails_with_its_line() {
+        let err = parse(
+            "[sandboxes.research]\nnetwork = \"filtered\"\nallow_domains = [\n  \"https://pypi.org/simple\",\n]\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 3"), "{err}");
+        assert!(err.contains("invalid domain"), "{err}");
+    }
+
+    #[test]
+    fn allow_domains_require_a_filtered_network() {
+        let layer = parse("[sandboxes.research]\nnetwork = true\nallow_domains = [\"pypi.org\"]\n")
+            .unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        let err = cfg.normalize().unwrap_err();
+        assert!(err.contains("network is not \"filtered\""), "{err}");
     }
 
     #[test]
