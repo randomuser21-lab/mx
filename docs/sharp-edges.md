@@ -1,0 +1,57 @@
+# Sharp edges
+
+Verified behaviours that are easy to get wrong. Each one cost real debugging time.
+
+## CLI
+
+- `-h`/`--help` is honoured only in the first two tokens of the command path:
+  `mx capture NAME -h` prints a help page, but `mx worker send NAME --help` sends
+  `"--help"` as payload.
+- Global `--root`/`--socket` are parsed before the command; after a safe-listed command
+  they are stripped from the tail. `--root=/dir` and `--socket=name` are accepted, and
+  `mx tui` is on the safe list. A `--root=/x` inside a `--task` stays payload.
+- Exit codes: 0 on success; errors print `mx: ...` on stderr and exit 1. `mx sandbox
+  test` exits 1 with guidance.
+- `mx worker kill --forget NAME` and `mx worker kill NAME --forget` both work (the flag
+  is no longer read as the name).
+- The legacy aliases (`mx list/open/send/capture/status/kill`) go through the same
+  mx-tools gate as `mx worker ...`; the gate reads MX_WORKER when MX_AGENT is gone.
+
+## tmux and sessions
+
+- tmux targets always use exact matching (`=name`, `=name:`), never prefixes:
+  a prefix would attach to a sibling whose name shares the stem.
+- `has_session` is true for a dead pane (`remain-on-exit` keeps output readable);
+  `session_live` means a live harness. Every message path and the CLI `send` require
+  `session_live`.
+- `mx worker kill` closes the whole descendant subtree, deepest first; records stay as
+  killed until `--forget`.
+- `spawn_worker` records the calling worker as the new record's parent; that link is
+  what the dashboard tree, `depth` and `MX_PARENT` are drawn from.
+- `mx worker wait` treats six seconds of unchanged output as finished and clamps
+  `--timeout` to 1..120s.
+
+## Text, slugs, records
+
+- `util::slugify` is ASCII-only (`日本語` becomes `agent`), so worker and tmux names must
+  stay Latin; filename and session-name derivation both rely on it.
+- Anything rendered from a record or config passes through
+  `util::sanitize_terminal_text` / `display_safe`; `clip` and `display_width` share one
+  cluster walk (emoji, ZWJ, flags).
+- Placeholders: `{name} {task} {dir} {root} {session} {orchestrator} {parent} {brief}
+  {prime_session_file} {prime_session_id} {home}`. Expansion is single-pass, and unknown
+  placeholders stay literal.
+- OMP receives the brief only through MX_BRIEF (`brief_args` stays `[]`; the legacy
+  vector is auto-cleared at load).
+- Editing `tools/mx-omp.ts` changes the extension fingerprint and refreshes installed
+  copies on spawn; keep the `__MX_BIN__` first-occurrence replacement semantics.
+
+## Prime Agent
+
+- mx persists `prime_session_file` / `prime_session_id`, resolves `activeSessionId` from the
+  daemon on demand, and never writes it to disk. It never calls `prime-agent shutdown`
+  and never deletes a transcript.
+- For Prime, `list`, `status` refreshes and `wait` follow the daemon rather than the pane:
+  an idle `wait` finishes after six seconds of stable daemon state.
+- If the session file is gone, restart or restore starts a fresh Prime session and
+  clears the stale identity.
