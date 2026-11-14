@@ -10,8 +10,18 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - Global `--root`/`--socket` are parsed before the command; after a safe-listed command
   they are stripped from the tail. `--root=/dir` and `--socket=name` are accepted, and
   `mx tui` is on the safe list. A `--root=/x` inside a `--task` stays payload.
-- Exit codes: 0 on success; errors print `mx: ...` on stderr and exit 1. `mx sandbox
-  test` exits 1 with guidance.
+- Exit codes: 0 on success; errors print `mx: ...` on stderr and exit 1. `mx worker
+  rm --purge` exits 1 with guidance.
+- `mx sandbox test [NAME] [--json]` starts a throwaway worker in every profile (or
+  NAME) and reports the launch, the worker directory, the read-only `.multiplexeur`
+  and the writable status channel, then removes the worker and its temp directory.
+  `mx doctor` validates the wrapper binary and the network probe; only this proves a
+  profile actually starts.
+- The status channel `.multiplexeur/status/<stem>.status` is created by
+  `sandbox::wrap` and bound read-write. `spawn` clears a leftover channel *before*
+  the sandbox resolves, never after: deleting it later removes the bind source and
+  every sandboxed launch dies inside bwrap. `mx worker list` and `mx worker children`
+  merge the channels with the project root, with or without a Prime worker.
 - `mx worker kill --forget NAME` and `mx worker kill NAME --forget` both work (the flag
   is no longer read as the name).
 - The legacy aliases (`mx list/open/send/capture/status/kill`) go through the same

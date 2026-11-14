@@ -455,6 +455,123 @@ fn spawn_records_sandbox_and_tool_policy() {
     assert!(json.contains("\"mx_tools\":null"), "{json}");
 }
 
+/// A sandboxed spawn must leave the status channel it binds on disk. The
+/// leftover-self-report cleanup used to run after the sandbox had created the
+/// channel, deleting the bind source and failing every sandboxed launch with
+/// "bwrap: Can't find source path .../status/<name>.status".
+#[test]
+fn sandboxed_spawn_leaves_the_bound_status_channel() {
+    let p = Project::new("status-bind");
+    write_config(&p.dir);
+    let cfg = fs::read_to_string(p.dir.join(".multiplexeur/config.toml")).unwrap();
+    fs::write(
+        p.dir.join(".multiplexeur/config.toml"),
+        format!("{cfg}\n[sandboxes.box]\ncommand = \"true\"\nread_only = [\"/\"]\n"),
+    )
+    .unwrap();
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "audit", "--task", "look", "--sandbox", "box",
+    ]);
+    assert!(ok, "{err}");
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    let status_dir = p.dir.join(".multiplexeur/status");
+    let channels: Vec<PathBuf> = fs::read_dir(&status_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(
+        channels.len(),
+        1,
+        "expected exactly one status channel in {}",
+        status_dir.display()
+    );
+    assert!(
+        command.contains(channels[0].to_str().unwrap()),
+        "the wrapper must bind the channel that exists: {command}"
+    );
+}
+
+/// mx worker list must merge a sandboxed worker's self-report even without a
+/// Prime worker: the no-config shortcut read the status channel from the
+/// current directory instead of the project root, so the report was invisible.
+#[test]
+fn list_merges_a_status_channel_without_prime_workers() {
+    let p = Project::new("status-merge");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "quiet", "--task", "x"]);
+    assert!(ok, "{err}");
+    let record = fs::read_dir(p.dir.join(".multiplexeur/workers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .unwrap();
+    let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
+    let channel = p.dir.join(".multiplexeur/status").join(format!("{stem}.status"));
+    fs::create_dir_all(channel.parent().unwrap()).unwrap();
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 5;
+    fs::write(&channel, format!("done\n{future}\n")).unwrap();
+    // Run from a directory that is not the project root: the no-config
+    // shortcut used to merge the channel relative to the current directory.
+    let mut command = Command::new(mx());
+    command
+        .args(["--root", p.dir.to_str().unwrap(), "worker", "list", "--json"])
+        .current_dir(std::env::temp_dir())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                p.dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+    scrub_worker_env(&mut command);
+    let out = command.output().unwrap();
+    let json = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(json.contains("\"status\":\"done\""), "{json}");
+    assert!(!channel.exists(), "the merged channel must be consumed");
+}
+
+/// mx sandbox test must exist, reject an unknown profile, and report a
+/// profile it cannot verify instead of passing it.
+#[test]
+fn sandbox_test_reports_profiles_and_unknown_names() {
+    let p = Project::new("sandbox-test");
+    write_config(&p.dir);
+    // No profiles yet: an empty sweep is not an error.
+    let (ok, out, err) = p.run(&["sandbox", "test"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("[sandboxes.NAME]"), "{out}");
+    // An unknown profile is a hard error, not a silent skip.
+    let (ok, _, err) = p.run(&["sandbox", "test", "nope"]);
+    assert!(!ok);
+    assert!(err.contains("unknown sandbox"), "{err}");
+    // A profile that resolves but cannot be verified must report a failure.
+    let cfg = fs::read_to_string(p.dir.join(".multiplexeur/config.toml")).unwrap();
+    fs::write(
+        p.dir.join(".multiplexeur/config.toml"),
+        format!("{cfg}\n[sandboxes.box]\ncommand = \"true\"\nread_only = [\"/\"]\n"),
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["sandbox", "test"]);
+    assert!(!ok, "an unverifiable profile must fail: {out} {err}");
+    assert!(out.contains("sandbox box"), "{out}");
+    assert!(out.contains("worker dir writable"), "{out}");
+    let (_, json, _) = p.run(&["sandbox", "test", "box", "--json"]);
+    assert!(json.contains("\"profile\":\"box\""), "{json}");
+    // The probe never survives a run: no record, no leftover session.
+    let (_, list, _) = p.run(&["worker", "list", "--json"]);
+    assert_eq!(list.trim(), "[]", "{list}");
+    // Help advertises the command instead of calling it missing.
+    let (_, help, _) = p.run(&["sandbox", "--help"]);
+    assert!(help.contains("mx sandbox test"), "{help}");
+}
+
 #[test]
 fn unknown_sandbox_and_tool_name_are_rejected() {
     let p = Project::new("limits-bad");

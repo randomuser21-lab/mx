@@ -381,6 +381,10 @@ pub fn spawn(
         .map(str::to_string)
         .unwrap_or_else(|| cfg.general.default_sandbox.clone());
     let socket_dir = crate::sandbox::socket_dir(cfg, tmux);
+    // Clear any leftover self-report before the sandbox resolves: a stale
+    // channel from an earlier worker with this name must not be merged into
+    // the new record, and sandbox::wrap recreates the channel it binds.
+    let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
     let wrapped = crate::sandbox::wrap(root, cfg, &sandbox_name, &vars, socket_dir.as_deref())?;
     let command = match &wrapped {
         Some(profile) => {
@@ -454,9 +458,6 @@ pub fn spawn(
             Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
         },
     };
-    // A leftover self-report from an earlier worker with this name must not
-    // be merged into the new record.
-    let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
     // Write the record before creating the session: a crash between the two
     // leaves a restorable record instead of a tmux session mx cannot see.
     if let Err(e) = crate::registry::save(root, &agent) {

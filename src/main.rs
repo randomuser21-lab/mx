@@ -258,6 +258,10 @@ Select one per launch:
 or apply it to every worker with general.default_sandbox. "mx worker spawn
 --sandbox none" launches a single worker without isolation.
 
+   mx sandbox test [NAME] [--json]   start a throwaway worker in every
+                                     profile (or NAME) and report what the
+                                     isolation actually does
+
   [sandboxes.strict]
   command = "bwrap"
   read_only = ["/"]
@@ -306,9 +310,9 @@ running inside the sandbox, and some harnesses wrap their own commands.
 unshare_cgroup adds --unshare-cgroup-try. --new-session stays off: it closes
 TIOCSTI but also removes /dev/tty, which harnesses need.
 
-Not implemented yet: mx sandbox test, --deadline/--warn-at, mx worker spawn --brief,
-and purging a worker's files (mx worker rm --purge).
-A real spawn plus "mx doctor" are the checks that exist today.
+Not implemented yet: --deadline/--warn-at, mx worker spawn --brief, and purging
+a worker's files (mx worker rm --purge).
+mx sandbox test and "mx doctor" are the checks that exist today.
 "#;
 
 const INIT_HELP: &str = r#"mx init — write .multiplexeur/config.toml and .multiplexeur/ORCHESTRATOR.md
@@ -432,7 +436,7 @@ fn unimplemented_worker_hint(sub: &str) -> &'static str {
     match sub {
         "log" | "logs" => "\n\n  not implemented; use mx worker capture NAME --lines N",
         "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
-        "test" => "\n\n  not implemented; mx sandbox --help describes what exists",
+        "test" => "\n\n  not implemented; check a profile with mx sandbox test PROFILE",
         _ => "",
     }
 }
@@ -589,10 +593,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             "install" => return cmd_install(&root, &rest[1..]),
             "sandbox" => {
                 if rest.get(1).is_some_and(|c| c == "test") {
-                    eprintln!(
-                        "mx: `mx sandbox test` is not implemented yet; spawn a throwaway worker with --sandbox PROFILE and read it back with `mx worker capture`"
-                    );
-                    return Ok(1);
+                    return cmd_sandbox_test(&root, socket_arg, &rest[2..]);
                 }
                 print!("{}", SANDBOX_HELP);
                 return Ok(0);
@@ -1100,7 +1101,7 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
             eprintln!("warning: {}", warning);
         }
     } else {
-        refresh_tmux_statuses(tmux, &mut workers);
+        refresh_tmux_statuses(root, tmux, &mut workers);
     }
     if json {
         // Reuse the registry serializer: a hand-written subset silently lost
@@ -1155,7 +1156,7 @@ fn cmd_children(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String
         .into_iter()
         .filter(|w| w.parent == me)
         .collect();
-    refresh_tmux_statuses(tmux, &mut children);
+    refresh_tmux_statuses(root, tmux, &mut children);
     if json {
         let items: Vec<String> = children.iter().map(registry::to_json_line).collect();
         println!("[{}]", items.join(","));
@@ -1800,6 +1801,259 @@ fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Harness name a sandbox probe uses: a fresh /bin/sh, never a configured one.
+const PROBE_HARNESS: &str = "mx-sandbox-probe";
+
+/// One named check a probe performed.
+struct SandboxCheck {
+    label: String,
+    ok: bool,
+    detail: String,
+}
+
+/// What a probe observed for a single profile.
+struct SandboxReport {
+    profile: String,
+    launched: bool,
+    detail: String,
+    output: String,
+    checks: Vec<SandboxCheck>,
+}
+
+impl SandboxReport {
+    fn ok(&self) -> bool {
+        self.launched && self.checks.iter().all(|check| check.ok)
+    }
+
+    fn human(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        if self.launched && self.ok() {
+            let _ = writeln!(out, "sandbox {}   ok", self.profile);
+        } else if self.launched {
+            let _ = writeln!(out, "sandbox {}   FAILED", self.profile);
+        } else {
+            let _ = writeln!(out, "sandbox {}   did not launch: {}", self.profile, self.detail);
+        }
+        for check in &self.checks {
+            let mark = if check.ok { "ok" } else { "failed" };
+            let _ = writeln!(out, "    {:<28} {} {}", check.label, mark, check.detail);
+        }
+        out
+    }
+
+    fn to_json_line(&self) -> String {
+        let checks: Vec<String> = self
+            .checks
+            .iter()
+            .map(|check| {
+                format!(
+                    r#"{{"name":{},"ok":{},"detail":{}}}"#,
+                    registry::json_string(&check.label),
+                    check.ok,
+                    registry::json_string(&check.detail)
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"profile":{},"launched":{},"ok":{},"detail":{},"checks":[{}],"output":{}}}"#,
+            registry::json_string(&self.profile),
+            self.launched,
+            self.ok(),
+            registry::json_string(&self.detail),
+            checks.join(","),
+            registry::json_string(&self.output)
+        )
+    }
+}
+
+/// Worker name for a profile probe: Latin, short, and safe to clean up.
+fn probe_worker_name(profile: &str) -> String {
+    let mut name = String::from("mx-sbprobe-");
+    for c in profile.chars() {
+        if name.chars().count() >= 44 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+            name.push(c);
+        } else {
+            name.push('.');
+        }
+    }
+    name
+}
+
+/// Launch a throwaway worker inside one profile and report what it isolates.
+/// mx doctor checks the wrapper binary and the network probe; only a real
+/// spawn proves the profile starts and that the mounts hold.
+fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> SandboxReport {
+    let unlaunched = |detail: String| SandboxReport {
+        profile: profile.to_string(),
+        launched: false,
+        detail,
+        output: String::new(),
+        checks: Vec::new(),
+    };
+    let name = probe_worker_name(profile);
+    // A previous run may have died between spawn and cleanup.
+    let _ = worker::kill(root, tmux, &name, true);
+    let dir = std::env::temp_dir().join(format!("mx-sandbox-test-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = ensure_dir(&dir) {
+        return unlaunched(e.to_string());
+    }
+    let channel = registry::status_channel(root, &name);
+    let mut script = String::new();
+    script.push_str("echo mxprobe-start; ");
+    script.push_str("echo mxprobe-uid=$(id -u); ");
+    script.push_str("if ( : > ./mxprobe-write ) 2>/dev/null; then echo mxprobe-cwd=yes; else echo mxprobe-cwd=no; fi; ");
+    script.push_str("if ( : > .multiplexeur/mxprobe-nope ) 2>/dev/null; then echo mxprobe-state=writable; else echo mxprobe-state=readonly; fi; ");
+    script.push_str(&format!(
+        r#"if ( echo done; date +%s ) > "{}" 2>/dev/null; then echo mxprobe-channel=yes; else echo mxprobe-channel=no; fi; "#,
+        channel.display()
+    ));
+    script.push_str("echo mxprobe-end; sleep 8");
+    let mut probe_cfg = cfg.clone();
+    probe_cfg.harnesses.push(crate::config::Harness {
+        name: PROBE_HARNESS.to_string(),
+        label: "Sandbox probe".to_string(),
+        command: "/bin/sh".to_string(),
+        args: vec!["-c".to_string()],
+        prompt: "{task}".to_string(),
+        brief_args: Vec::new(),
+        resume_args: Vec::new(),
+    });
+    let spawned = match worker::spawn(
+        root,
+        &probe_cfg,
+        tmux,
+        SpawnRequest {
+            name: name.clone(),
+            harness: PROBE_HARNESS.to_string(),
+            task: script,
+            dir: Some(dir.clone()),
+            resume: false,
+            fresh: true,
+            created: None,
+            orchestrator: None,
+            parent: None,
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: Some(profile.to_string()),
+            mx_tools: Some("none".to_string()),
+        },
+    ) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return unlaunched(e);
+        }
+    };
+    let mut output = String::new();
+    for _ in 0..15 {
+        if let Ok(raw) = worker::tmux_for(&spawned.agent).capture(&spawned.agent.session, 200) {
+            output = sanitize_terminal_text(&raw);
+            if output.contains("mxprobe-end") {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let channel_text = std::fs::read_to_string(&channel).unwrap_or_default();
+    let channel_ok = channel_text.lines().next().map(str::trim) == Some("done");
+    let uid = output
+        .lines()
+        .find(|line| line.contains("mxprobe-uid="))
+        .map(|line| line.trim().to_string())
+        .unwrap_or_else(|| "no probe output".to_string());
+    let checks = vec![
+        SandboxCheck {
+            label: "worker dir writable".to_string(),
+            ok: output.contains("mxprobe-cwd=yes"),
+            detail: String::new(),
+        },
+        SandboxCheck {
+            label: ".multiplexeur read-only".to_string(),
+            ok: output.contains("mxprobe-state=readonly"),
+            detail: String::new(),
+        },
+        SandboxCheck {
+            label: "status channel writable".to_string(),
+            ok: channel_ok,
+            detail: String::new(),
+        },
+    ];
+    let _ = worker::kill(root, tmux, &name, true);
+    let _ = std::fs::remove_dir_all(&dir);
+    SandboxReport {
+        profile: profile.to_string(),
+        launched: true,
+        detail: uid,
+        output,
+        checks,
+    }
+}
+
+/// mx sandbox test [NAME] [--json] — launch a throwaway worker in each profile
+/// (or a single NAME) and report what the isolation actually does. It is the
+/// command that catches a profile which resolves but cannot start.
+fn cmd_sandbox_test(root: &Path, socket_arg: Option<String>, args: &[String]) -> Result<i32, String> {
+    let json = args.iter().any(|a| a == "--json");
+    let requested = args.iter().find(|a| !a.starts_with("-")).map(|a| a.to_string());
+    let cfg = Config::load(root)?;
+    let tmux = Tmux::new(&socket_for(&cfg, root, socket_arg));
+    if !tmux.available() {
+        return Err("tmux is required but was not found in PATH".to_string());
+    }
+    let names: Vec<String> = match requested {
+        Some(name) => {
+            if cfg.sandbox(&name).is_none() {
+                let available: Vec<&str> = cfg.sandboxes.iter().map(|s| s.name.as_str()).collect();
+                let available = if available.is_empty() {
+                    "none configured".to_string()
+                } else {
+                    available.join(", ")
+                };
+                return Err(format!("unknown sandbox `{}` (available: {})", name, available));
+            }
+            vec![name]
+        }
+        None => {
+            let mut names: Vec<String> = cfg.sandboxes.iter().map(|s| s.name.clone()).collect();
+            names.sort();
+            names
+        }
+    };
+    if names.is_empty() {
+        if json {
+            println!("[]");
+        } else {
+            println!(
+                "no [sandboxes.NAME] profiles in {}",
+                project_config_path(root).display()
+            );
+        }
+        return Ok(0);
+    }
+    let reports: Vec<SandboxReport> = names
+        .iter()
+        .map(|name| probe_sandbox(root, &cfg, &tmux, name))
+        .collect();
+    if json {
+        let items: Vec<String> = reports.iter().map(SandboxReport::to_json_line).collect();
+        println!("[{}]", items.join(","));
+    } else {
+        for report in &reports {
+            print!("{}", report.human());
+        }
+    }
+    let failed = reports.iter().filter(|report| !report.ok()).count();
+    if failed > 0 {
+        eprintln!("mx: {} of {} sandbox profile(s) failed", failed, reports.len());
+    }
+    Ok(if failed == 0 { 0 } else { 1 })
+}
+
 fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
     let mut problems = 0;
     println!("project     {}", root.display());
@@ -2021,10 +2275,12 @@ fn refresh_statuses(
 }
 
 /// Status refresh without loading the config or querying Prime Agent. Used by
-/// `list` for projects that have no Prime worker, where a broken config must
-/// not hide the registry.
-fn refresh_tmux_statuses(tmux: &Tmux, workers: &mut [Worker]) {
-    worker::refresh_statuses(Path::new("."), None, tmux, workers);
+/// list for projects that have no Prime worker, where a broken config must
+/// not hide the registry. It still merges the sandbox status channels, so a
+/// sandboxed worker's self-report reaches the listing: that needs the real
+/// root, not the config, and used to read the wrong directory.
+fn refresh_tmux_statuses(root: &Path, tmux: &Tmux, workers: &mut [Worker]) {
+    worker::refresh_statuses(root, None, tmux, workers);
 }
 
 fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
