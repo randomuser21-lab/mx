@@ -115,10 +115,26 @@ repaint what did not change.
   blocks a keystroke.
 - **Tree order is linear.** `tree_rows` indexes parents in a `HashMap` once per
   frame instead of re-scanning the worker list per node.
+- **The allocator is told to behave.** Starting the helper thread would give
+  glibc a second malloc arena whose only tenant is the refresh thread's parse
+  scratch, so the dashboard calls `util::limit_malloc_arenas` (one arena)
+  before that thread exists and `util::release_free_memory` (`malloc_trim`)
+  after a refresh result is applied. Without them the resident set tracks the
+  largest registry ever parsed: with 1000 workers it sat 1.7 MB above the
+  single-threaded figure, and it now sits 2 MB below it.
 
 Numbers worth keeping: with 60 workers the dashboard spawns ~2 tmux calls per
 second (one `list-panes`, one `capture-pane`) and has no quadratic term in the
-worker count; `compose` stays flat (~3-4 ms) from 8 to 1000 workers.
+worker count; `compose` stays flat (~3-4 ms) from 8 to 1000 workers. Measured
+resident set and CPU, debug build, 150x40 pty, same project for both binaries:
+
+| workers | old RSS / CPU | new RSS / CPU |
+|---:|---:|---:|
+| 60 | 3676 kB / 2.6% | 3724 kB / 2.0% |
+| 1000 | 7296 kB / 66.5% | 5308 kB / 13.6% |
+
+With every tmux call delayed 200 ms, a keystroke still repaints within ~700 ms;
+the previous dashboard produced no frame at all within 6 s.
 
 ## Invariants
 

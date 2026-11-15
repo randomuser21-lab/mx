@@ -2353,6 +2353,11 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
     // to run inline, stalling input and painting while they did. A helper
     // thread owns them now: the dashboard asks for a refresh and keeps drawing
     // whatever it already has until the answer arrives.
+    //
+    // One arena, taken before that thread exists: the parse scratch is the only
+    // reason a second arena would ever hold pages, and limiting it here keeps
+    // the resident set at the single-threaded figure.
+    crate::util::limit_malloc_arenas();
     let (request_tx, request_rx) = std::sync::mpsc::channel::<()>();
     let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<tui::Refresh, String>>();
     let refresh_thread = {
@@ -2361,10 +2366,13 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         let tmux = tmux.clone();
         std::thread::spawn(move || {
             while request_rx.recv().is_ok() {
+                // The parse scratch for a large registry would otherwise stay
+                // resident in this thread's malloc arena between passes.
                 let outcome = registry::list(&root).map(|mut list| {
                     let warning = refresh_statuses(&root, &cfg, &tmux, &mut list);
                     tui::Refresh { workers: list, warning }
                 });
+                crate::util::release_free_memory();
                 if result_tx.send(outcome).is_err() {
                     break;
                 }
@@ -2402,6 +2410,7 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
             }
             // Collect an answer first: it is the newest worker list there is,
             // and applying it may itself need a repaint.
+            let mut applied = false;
             while let Ok(outcome) = result_rx.try_recv() {
                 refreshing = false;
                 match outcome {
@@ -2413,7 +2422,15 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                     }
                     Err(e) => app.toast = Some((e, now_secs())),
                 }
+                applied = true;
                 dirty = true;
+            }
+            // The list handed over by the refresh thread drops its predecessor
+            // here, so this is where the old records' pages land. Release them
+            // rather than letting the resident set track the largest list the
+            // dashboard ever held.
+            if applied {
+                crate::util::release_free_memory();
             }
             let refresh_due = last_refresh.elapsed() >= Duration::from_secs(2);
             let preview_due = last_preview.elapsed() >= Duration::from_millis(1500);
