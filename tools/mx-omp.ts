@@ -13,6 +13,14 @@ const MX_BIN = "__MX_BIN__";
 // mx may also rewrite the worker name below when it installs one extension per
 // worker. The sentinel means "not installed for a specific worker".
 const MX_WORKER = "__MX_WORKER__";
+// mx replaces the quoted literal below with the canonical rule from
+// src/mcpconfig.rs, so the tool description a model reads while deciding
+// between a worker and a built-in subagent cannot drift from the brief. A copy
+// loaded straight from tools/ keeps the sentinel and omits the sentence rather
+// than printing it.
+const MX_CAPABILITY_RULE = "__MX_CAPABILITY_RULE__";
+const capabilityRule =
+  MX_CAPABILITY_RULE === "__MX_CAPABILITY_RULE__" ? "" : MX_CAPABILITY_RULE;
 
 function mxBinary(): string {
   const fromEnv = process.env.MX_BIN;
@@ -85,18 +93,33 @@ export default function mxExtension(pi: ExtensionAPI) {
   // empty allowlist and must register nothing; an empty value is also treated
   // as deny-all now that worker.rs serializes an empty policy as `none`.
   const unrestricted = policySpec === undefined || allowed.includes("all");
-  const permits = (name: string) => unrestricted || allowed.includes(name);
+  // `navigate` is a CLI verb, not a tool, and `set_worker_status:self` is the
+  // same registration narrowed to the caller: mirror `policy.rs`, which stores
+  // the plain tool name and enforces the scope server-side.
+  const allowedTools = new Set(allowed.filter(name => name !== "navigate"));
+  if (allowed.includes("set_worker_status:self")) allowedTools.add("set_worker_status");
+  // What this session can really call: `navigate` and `set_worker_status:self`
+  // are policy names, not registrations, so the prompt must be built from what
+  // `registerTool` actually accepted.
+  const registered: string[] = [];
   const registerTool = (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => {
-    if (permits(tool.name)) pi.registerTool(tool);
+    if (!unrestricted && !allowedTools.has(tool.name)) return;
+    registered.push(tool.name);
+    pi.registerTool(tool);
   };
 
   registerTool({
     name: "spawn_worker",
     label: "Spawn mx worker",
-    description:
-      "Start an mx worker: an isolated tmux session running its own harness, " +
-      "separate from this process. Complements built-in subagents; use it for " +
-      "persistent work that should stay visible in the mx dashboard.",
+    description: capabilityRule
+      ? `Start an mx worker. ${capabilityRule}`
+      : // No injected rule (a copy loaded straight from tools/). State the
+        // structural rule itself: the help pages list flags, they do not
+        // answer when a worker beats a built-in subagent.
+        "Start an mx worker: an isolated tmux session with its own harness and " +
+        "context window that keeps running after your turn; use one when the " +
+        "work must outlive this turn or the user should watch or steer it. " +
+        "`mx worker spawn --help` lists the spawn options.",
     parameters: z.object({
       name: z.string().describe("Short unique name, for example auth-review"),
       harness: z
@@ -479,22 +502,27 @@ export default function mxExtension(pi: ExtensionAPI) {
 
   // Inject the mx capability into the system prompt itself, so the model knows
   // about these tools even when the project has no AGENTS.md or CLAUDE.md.
+  //
+  // The rule ("when is a worker better than a built-in subagent") is not
+  // repeated here: mx's brief already states it in full, and in a standalone
+  // session the project context file written by `mx install` does. Writing a
+  // third copy in TypeScript is what let the wording drift apart.
+  //
+  // When the brief is present it is the whole note: it already names this
+  // worker and the tools its policy allows, because mx renders it against the
+  // policy it just wrote into the record. Adding a subset line on top was the
+  // same fact twice in one context window. The fallback below is for a session
+  // mx did not start, where nothing else has stated either.
   pi.on("before_agent_start", async event => {
-    const identity = worker ? ` This session is mx worker ${worker}.` : "";
-    const names = unrestricted
-      ? "spawn_worker, spawn_team, wait_workers, list_workers, read_worker, " +
-        "message_worker, message_parent, message_children, set_worker_status"
-      : allowed.join(", ") || "none";
-    const note =
-      `You have the mx worker tools: ${names}. ` +
-      "Use spawn_worker when work should run in its own persistent tmux " +
-      "session with a separate harness; built-in subagents remain available " +
-      "for quick in-process tasks." + identity;
     const brief = (process.env.MX_BRIEF || "").trim();
-    return {
-      systemPrompt: brief
-        ? [...event.systemPrompt, note, brief]
-        : [...event.systemPrompt, note],
-    };
+    if (brief) return { systemPrompt: [...event.systemPrompt, brief] };
+    const identity = worker ? ` This session is mx worker ${worker}.` : "";
+    const names = registered.join(", ") || "none";
+    const note =
+      `You have the mx worker tools: ${names}. A worker is a separate tmux ` +
+      `session with its own harness and context window that keeps running ` +
+      `after this turn; use one when the work must outlive the turn or the ` +
+      `user should watch or steer it.${identity}`;
+    return { systemPrompt: [...event.systemPrompt, note] };
   });
 }

@@ -128,16 +128,36 @@ impl Server {
                 } else {
                     LATEST_PROTOCOL_VERSION
                 };
-                let mut instructions = crate::mcpconfig::instructions_body();
-                if !self.policy.is_unrestricted() {
-                    // The body names every tool. A restricted worker must also
-                    // be told which subset it actually has, or the model will
-                    // keep calling tools that tools/list already hid.
-                    instructions.push_str(&format!(
-                        "\nThis worker may call only these mx tools: {}.\n",
-                        self.policy.describe()
-                    ));
-                }
+                // Deliberately not `instructions_body()`. A harness launched by
+                // mx already carries the full capability text in its system
+                // prompt (the brief), and one launched outside mx reads the
+                // project file block. Repeating the prose here was the third
+                // copy in the same context window. Send only what neither of
+                // those can state: which of the advertised tools this process
+                // may actually call.
+                //
+                // The list is the effective policy, not `TOOL_NAMES`: a
+                // restricted worker gets exactly the names `tools/list` will
+                // serve, because naming a tool every call refuses is what made
+                // a model keep retrying a hidden one.
+                let available = self
+                    .policy
+                    .names()
+                    .into_iter()
+                    // `navigate` is a policy name for the CLI verbs, not an
+                    // MCP tool, so it must not appear in a tools sentence.
+                    .filter(|name| *name != crate::policy::NAVIGATE)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let instructions = if self.policy.is_unrestricted() {
+                    format!("The mx worker tools are available in this session: {available}.")
+                } else if available.is_empty() {
+                    // `describe()` says "none" for this case too; an empty
+                    // list after the colon read as a truncated sentence.
+                    "This worker may call no mx tools.".to_string()
+                } else {
+                    format!("This worker may call only these mx tools: {available}.")
+                };
                 Some(success(
                     id,
                     &format!(
@@ -682,14 +702,32 @@ fn policy_for(root: &Path, agent: &str) -> crate::policy::ToolPolicy {
     }
 }
 
+/// Description of `spawn_worker`, the tool a model reads while deciding between
+/// a worker and a built-in subagent. Composed from the canonical rule
+/// (`crate::mcpconfig`) rather than a hand-written paraphrase that could
+/// contradict the brief in the same context window.
+pub(crate) fn spawn_worker_description() -> String {
+    format!(
+        "Start an mx worker. {} For an OMP worker, a restart resumes its conversation unless you pass --fresh.",
+        crate::mcpconfig::capability_rule_paragraph()
+    )
+}
+
 fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
     // One line, no newlines: the stdio transport is line-delimited, so any
     // embedded newline makes the response unparseable for real clients.
+    let spawn_description = spawn_worker_description();
+    let spawn_schema = r#"{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp)"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, none, or a comma-separated list such as message_parent,read_worker. set_worker_status:self limits the status tool to the caller's own record; navigate allows mx back and mx worker open. A child can only narrow its parent policy."},"objective":{"type":"string","description":"Shared objective this worker belongs to: the text of .multiplexeur/objectives/NAME.md is folded into its brief, and list_workers can filter on it. Write one with `mx objective write NAME TEXT`."}},"required":["name","task"]}"#;
+    let spawn_worker = format!(
+        r#"{{"name":"spawn_worker","description":{},"inputSchema":{}}}"#,
+        registry::json_string(&spawn_description),
+        spawn_schema
+    );
     let tools = [
         // Every argument the dispatcher accepts must appear here. A schema
         // that hid sandbox and mx_tools told agents the feature was missing
         // and sent them into mx's source tree to check.
-        r#"{"name":"spawn_worker","description":"Create an mx worker: an isolated tmux session with its own harness. This complements your built-in subagents; use it when you want a persistent, separately visible session with a different harness. For an OMP worker, a restart resumes its conversation unless you pass --fresh.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp)"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, none, or a comma-separated list such as message_parent,read_worker. set_worker_status:self limits the status tool to the caller's own record; navigate allows mx back and mx worker open. A child can only narrow its parent policy."},"objective":{"type":"string","description":"Shared objective this worker belongs to: the text of .multiplexeur/objectives/NAME.md is folded into its brief, and list_workers can filter on it. Write one with `mx objective write NAME TEXT`."}},"required":["name","task"]}}"#,
+        spawn_worker.as_str(),
         r#"{"name":"spawn_team","description":"Start several workers at once for one objective: one call, one batch, one report naming which members were created and which were not. Use it instead of calling spawn_worker in a loop when the work is a fan-out. Every member is checked before the first session starts, so a bad name, a duplicate, an unknown harness or a Prime worker fails the whole call; a failure after that point leaves the earlier members running and says so in `failed`.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Shared objective for the whole team: the text of .multiplexeur/objectives/NAME.md is folded into every member's brief. Write one with `mx objective write NAME TEXT`."},"directory":{"type":"string","description":"Working directory shared by every member (default: the project root)"},"sandbox":{"type":"string","description":"Sandbox profile for every member, or none"},"mx_tools":{"type":"string","description":"mx tool policy for every member; a member may override it with its own narrower value"},"harness":{"type":"string","description":"Harness for every member that names none (default: general.default_harness)"},"workers":{"type":"array","description":"One entry per worker","items":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, unique inside the team"},"task":{"type":"string","description":"What this member must do"},"harness":{"type":"string","description":"Harness name (default: general.default_harness)"},"mx_tools":{"type":"string","description":"Narrower mx tool policy for this member only"}},"required":["name","task"]}}},"required":["workers"]}}"#,
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop. names picks workers explicitly; objective/parent select a whole team and never settle on idle output on their own, so a wave is reported done only when its members really reported.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"},"description":"Worker names to wait for; omit to wait for every worker"},"objective":{"type":"string","description":"Wait for every worker of this objective, resolved on each check so a worker spawned mid-wait joins"},"parent":{"type":"string","description":"Wait for the direct children of this worker name; an empty string waits for the root workers"},"idle_settle":{"type":"boolean","description":"Treat stable terminal output as finished after a few seconds. Defaults to true for an explicit list or no selector, false for a scoped (objective/parent) wait."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Keep only the workers of this shared objective"},"parent":{"type":"string","description":"Keep only the workers whose parent is this worker; use an empty string for the root workers"}}}}"#,
@@ -900,6 +938,15 @@ mod tests {
             assert!(response.contains("spawn_worker"));
             assert!(response.contains("wait_workers"));
             assert!(!response.contains("<!-- mx:"));
+            // Line-delimited framing: one response, one line, whatever the
+            // instructions say.
+            assert!(!response.contains('\n'), "{}", response);
+            let parsed = Value::parse(&response).unwrap();
+            let result = obj_get(parsed.as_object().unwrap(), "result").unwrap();
+            let instructions = obj_get(result.as_object().unwrap(), "instructions")
+                .and_then(Value::as_str)
+                .unwrap();
+            assert!(instructions.contains("spawn_worker"), "{}", instructions);
         }
         let unknown = server
             .handle_line(
@@ -910,6 +957,45 @@ mod tests {
             "\"protocolVersion\":\"{}\"",
             LATEST_PROTOCOL_VERSION
         )));
+    }
+
+    #[test]
+    fn instructions_name_exactly_the_tools_the_policy_allows() {
+        // The tool a model cannot see must not be named: `tools/list` serves
+        // the allowed subset, and every call to a hidden tool is refused.
+        for (spec, expected) in [
+            ("parent-only", "This worker may call only these mx tools: message_parent."),
+            ("none", "This worker may call no mx tools."),
+            (
+                // Canonical `TOOL_NAMES` order, not the order the flag listed.
+                "message_parent,read_worker",
+                "This worker may call only these mx tools: read_worker, message_parent.",
+            ),
+            (
+                // The narrowed form is what the record and `MX_TOOLS` carry,
+                // so it is what the model must be told.
+                "set_worker_status:self",
+                "This worker may call only these mx tools: set_worker_status:self.",
+            ),
+            (
+                // `navigate` is a CLI policy name, not an MCP tool.
+                "navigate",
+                "This worker may call no mx tools.",
+            ),
+        ] {
+            let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+            server.policy = crate::policy::ToolPolicy::parse(spec).unwrap();
+            let response = server
+                .handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+                .unwrap();
+            let parsed = Value::parse(&response).unwrap();
+            let result = obj_get(parsed.as_object().unwrap(), "result").unwrap();
+            let instructions = obj_get(result.as_object().unwrap(), "instructions")
+                .and_then(Value::as_str)
+                .unwrap();
+            assert_eq!(instructions, expected, "policy {}", spec);
+            assert!(!instructions.contains("spawn_worker"), "policy {}", spec);
+        }
     }
 
     #[test]
