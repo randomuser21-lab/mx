@@ -103,6 +103,9 @@ from the main checkout, after merge, on purpose.
 - Anything printed from a worker record or config passes through
   `util::sanitize_terminal_text` / `display_safe`; keep the tui.rs injection test
   green.
+- A diagnostic that only reaches stderr dies with the shell. Failures and
+  warnings go through `src/log.rs` (`log::error`, `log::warning`), which also
+  prints; `mx log` reads the trail back.
 - Commit or update `tests/integration.rs` when you change argv construction, JSON
   shapes, or launch flags: those inputs are pinned by the fake tmux log.
 - Never hardcode machine-specific absolute paths in tracked files (use `MX_BIN`,
@@ -130,6 +133,7 @@ from the main checkout, after merge, on purpose.
 | worker outbox reader and cursor | `src/inbox.rs` |
 | Prime Agent daemon bridge | `src/prime.rs` |
 | slugs, hashing, atomic writes, shell quoting, sanitizing, widths | `src/util.rs` |
+| project diagnostics log (`.multiplexeur/mx.log`) and `mx log` | `src/log.rs` |
 | extension templates embedded with `include_str!` | `tools/mx-omp.ts`, `tools/mx-pi.ts` |
 | the contract for argv and JSON | `tests/integration.rs` |
 

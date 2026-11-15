@@ -1,0 +1,248 @@
+//! The project's diagnostics log.
+//!
+//! mx is a short-lived CLI: when a command fails, the reason scrolls away with
+//! the shell and the next session starts blind. Every problem mx reports - an
+//! exit error, a warning, a dashboard action that failed - is appended to
+//! `.multiplexeur/mx.log`, one line per event, so a later session can read
+//! what actually happened instead of guessing.
+//!
+//! The log belongs to the project. It is written only when `.multiplexeur`
+//! already exists: a failing command must never create the state directory,
+//! because its presence is how `resolve_root` recognises a project root.
+
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Rotate to `mx.log.1` before the file grows past this.
+const MAX_BYTES: u64 = 1_048_576;
+/// A longer message is a pasted task or a whole pane capture: the first 2000
+/// characters carry the diagnosis, the rest only buries the file.
+const MAX_MESSAGE: usize = 2000;
+/// `cmd=` is the reproduction line; keep it to one screenful.
+const MAX_COMMAND: usize = 300;
+
+struct Context {
+    path: PathBuf,
+    command: String,
+}
+
+static CONTEXT: OnceLock<Option<Context>> = OnceLock::new();
+
+/// Point the log at `root`'s `.multiplexeur/mx.log`. Called once, right after
+/// the project root is resolved. A root without a state directory logs
+/// nowhere, on purpose: see the module comment.
+pub fn init(root: &Path) {
+    let state = crate::util::project_state_dir(root);
+    let context = if state.is_dir() {
+        Some(Context {
+            path: state.join("mx.log"),
+            command: command_line(),
+        })
+    } else {
+        None
+    };
+    // The root is resolved once per process; a second call is a no-op.
+    let _ = CONTEXT.set(context);
+}
+
+fn context() -> Option<&'static Context> {
+    CONTEXT.get().and_then(|c| c.as_ref())
+}
+
+/// The log file this root would use, if it has a state directory.
+pub fn candidate(root: &Path) -> Option<PathBuf> {
+    let state = crate::util::project_state_dir(root);
+    if state.is_dir() {
+        Some(state.join("mx.log"))
+    } else {
+        None
+    }
+}
+
+/// Append one event. Never fails and never panics: the log is a diagnostic
+/// aid, and a broken log must not turn a working command into a failing one.
+pub fn record(level: &str, scope: &str, message: &str) {
+    let Some(context) = context() else { return };
+    let mut line = String::with_capacity(160 + message.len());
+    line.push_str(&iso8601(crate::util::now_secs()));
+    line.push_str(" pid=");
+    line.push_str(&std::process::id().to_string());
+    line.push_str(" v=");
+    line.push_str(crate::util::version());
+    if level == "error" {
+        line.push_str(" cmd=");
+        line.push_str(&context.command);
+    }
+    line.push(' ');
+    line.push_str(level);
+    line.push(' ');
+    line.push_str(scope);
+    line.push(' ');
+    // One event per line: `display_safe` drops escapes and folds newlines, so
+    // a multi-line usage error cannot look like several events.
+    let mut text = crate::util::display_safe(message, false);
+    truncate(&mut text, MAX_MESSAGE);
+    line.push_str(&text);
+    line.push('\n');
+    append(&context.path, &line);
+}
+
+pub fn error(scope: &str, message: &str) {
+    record("error", scope, message);
+}
+
+pub fn warn(scope: &str, message: &str) {
+    record("warn", scope, message);
+}
+
+/// Report a warning the way mx always has (one sanitized stderr line) and log
+/// it: the user sees it now, the next session finds it later.
+pub fn warning(scope: &str, message: &str) {
+    let text = crate::util::display_safe(message, false);
+    warn(scope, &text);
+    eprintln!("warning: {}", text);
+}
+
+fn command_line() -> String {
+    let mut joined = std::env::args()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut clean = crate::util::display_safe(&joined, false);
+    truncate(&mut clean, MAX_COMMAND);
+    joined.clear();
+    clean
+}
+
+fn append(path: &Path, line: &str) {
+    append_limited(path, line, MAX_BYTES);
+}
+
+fn append_limited(path: &Path, line: &str, limit: u64) {
+    // Rotation keeps the log bounded without a daemon: the previous file is
+    // one rename away, and losing the oldest lines is the right trade for a
+    // diagnostics trail. No fsync: a log line is not worth stalling the
+    // failing path it records.
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= limit {
+            // "mx.log" -> "mx.log.1": append to the whole name rather than
+            // replacing the extension, which would land on "mx.log.1" only by
+            // coincidence of the stem.
+            let mut rotated = path.as_os_str().to_owned();
+            rotated.push(".1");
+            let _ = std::fs::rename(path, PathBuf::from(rotated));
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// The last `lines` entries, oldest first. The file is capped at
+/// [`MAX_BYTES`], so reading it whole is cheaper than seeking backwards.
+pub fn read_tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(path)?;
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    Ok(all[start..].iter().map(|line| line.to_string()).collect())
+}
+
+fn truncate(text: &mut String, max: usize) {
+    if text.chars().count() <= max {
+        return;
+    }
+    let cut = text.char_indices().nth(max).map(|(i, _)| i).unwrap_or(text.len());
+    text.truncate(cut);
+    text.push_str("...");
+}
+
+/// `2026-11-15T14:57:06Z` from a Unix timestamp. A dependency-free ISO-8601
+/// keeps the log sortable and readable; the civil-date walk is Howard
+/// Hinnant's `civil_from_days`.
+fn iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, month, day, hour, minute, second
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mx-log-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn iso8601_matches_known_epochs() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+        // A leap day, the classic off-by-one in hand-rolled date math.
+        assert_eq!(iso8601(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn append_rotates_at_the_limit() {
+        let dir = temp_dir("rotate");
+        let path = dir.join("mx.log");
+        append_limited(&path, "first\n", 6);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+        assert!(!dir.join("mx.log.1").exists());
+        // The file is now at the limit, so this append rotates it first.
+        append_limited(&path, "second\n", 6);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mx.log.1")).unwrap(),
+            "first\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second\n");
+    }
+
+    #[test]
+    fn read_tail_keeps_the_last_lines() {
+        let dir = temp_dir("tail");
+        let path = dir.join("mx.log");
+        append(&path, "one\n");
+        append(&path, "two\n");
+        append(&path, "three\n");
+        assert_eq!(read_tail(&path, 2).unwrap(), vec!["two", "three"]);
+        assert_eq!(read_tail(&path, 9).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn long_messages_are_clipped() {
+        let mut text = "a".repeat(MAX_MESSAGE + 5);
+        truncate(&mut text, MAX_MESSAGE);
+        assert_eq!(text.chars().count(), MAX_MESSAGE + 3);
+        assert!(text.ends_with("..."));
+    }
+
+    #[test]
+    fn candidate_needs_an_existing_state_dir() {
+        let dir = temp_dir("candidate");
+        assert!(candidate(&dir).is_none());
+        std::fs::create_dir_all(dir.join(".multiplexeur")).unwrap();
+        assert_eq!(
+            candidate(&dir).unwrap(),
+            dir.join(".multiplexeur").join("mx.log")
+        );
+    }
+}

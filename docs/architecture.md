@@ -64,6 +64,7 @@ around the function, not the file.
 | `src/objective.rs` | 155 | shared objective document: slug, `.multiplexeur/objectives/<slug>.md`, brief text | changing how a team shares one goal |
 | `src/prime.rs` | 790 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
 | `src/util.rs` | 921 | slug, fnv1a, atomic write, shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
+| `src/log.rs` | 240 | the project diagnostics log: `.multiplexeur/mx.log`, one line per event, 1 MiB rotation, `mx log` reader | adding a failure path that must survive the session, or changing the log format |
 | `tests/integration.rs` | 3620 | fake tmux `PATH` shim, argv/JSON contract, end-to-end command tests | changing any argv, env var, launch flag, or JSON shape |
 | `tools/mx-omp.ts`, `tools/mx-pi.ts` | - | extension templates embedded with `include_str!` | changing native OMP/Pi tools; keep `__MX_BIN__` semantics |
 
@@ -94,6 +95,7 @@ new cycles to the leaves.
 | Change worker inbox or a result report | `src/inbox.rs` | `src/main.rs` `submit-result`, `src/registry.rs` `has_outbox` field | inbox and submit-result tests |
 | Change the shared objective | `src/objective.rs` | `src/worker.rs` spawn/restart, `src/config.rs` `brief`/`Vars`, `src/main.rs` `cmd_objective` | objective tests |
 | Change Prime | `src/prime.rs` | `docs/prime-sessions.md` | prime tests |
+| Add a logged failure or warning | `src/log.rs` `error`/`warning` | the failing call site in `src/main.rs`, `src/mcp.rs`, `src/worker.rs` | the log integration test |
 | Change install/wiring | `src/mcpconfig.rs` | help text; never test against real global config (`mx install`, `mx mcp install`) | mcpconfig tests |
 
 ## The dashboard

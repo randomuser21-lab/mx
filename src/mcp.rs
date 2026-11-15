@@ -205,7 +205,13 @@ impl Server {
                 let result = self.call_tool(name, args);
                 Some(match result {
                     Ok(text) => success(id, &tool_result(&text, false)),
-                    Err(text) => success(id, &tool_result(&text, true)),
+                    Err(text) => {
+                        // A tool error reaches the harness as text, where it is
+                        // easy for a model to swallow. The log is where the
+                        // next session finds what actually went wrong.
+                        crate::log::error(&format!("mcp {}", name), &text);
+                        success(id, &tool_result(&text, true))
+                    }
                 })
             }
             "ping" => Some(success(id, "{}")),
@@ -394,7 +400,7 @@ impl Server {
                     };
                     let outcome = crate::inbox::read(&self.root, &a, &options)?;
                     for warning in &outcome.warnings {
-                        eprintln!("warning: {}", crate::util::display_safe(warning, false));
+                        crate::log::warning("mcp inbox", warning);
                     }
                     return Ok(format!(
                         "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\nOutbox: {}\nCursor: {}\n\n{}",

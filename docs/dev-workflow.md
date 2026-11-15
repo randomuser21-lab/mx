@@ -71,6 +71,10 @@ cargo build --offline
 `mx doctor` checks tmux, every configured harness, sandbox wrappers and the
 worker count. It is faster than debugging a spawn failure.
 
+When a command fails, `./target/debug/mx log` prints the tail of
+`.multiplexeur/mx.log`: every failed command, warning and MCP tool error,
+one line per event, with the `cmd=` that reproduced it.
+
 ### 4. Work from the local binary
 
 Every command you would run as `mx` becomes `./target/debug/mx`:

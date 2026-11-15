@@ -825,6 +825,54 @@ fn help_is_specific_and_survives_a_bare_project() {
 }
 
 #[test]
+fn failures_land_in_the_project_log_and_mx_log_reads_them() {
+    let p = Project::new("log");
+    write_config(&p.dir);
+    let log_path = p.dir.join(".multiplexeur/mx.log");
+    // A project that has not failed yet has no log; asking is not an error.
+    let (ok, out, err) = p.run(&["log"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("(empty)"), "{out}");
+    assert!(!log_path.exists());
+
+    // A command that fails must leave the reason behind, not just on stderr.
+    let (ok, _, err) = p.run(&["worker", "capture", "ghost"]);
+    assert!(!ok);
+    assert!(err.contains("unknown agent"), "{err}");
+    let logged = fs::read_to_string(&log_path).unwrap();
+    assert!(logged.contains(" error cli "), "{logged}");
+    assert!(logged.contains("unknown agent `ghost`"), "{logged}");
+    // The reproduction line is in the entry itself: a later session must not
+    // have to guess which command wrote it.
+    assert!(logged.contains("cmd=worker capture ghost"), "{logged}");
+    // Exactly one event per failure: a multi-line error must not forge more.
+    assert_eq!(logged.lines().count(), 1, "{logged}");
+
+    let (ok, out, err) = p.run(&["log", "--lines", "5"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("unknown agent `ghost`"), "{out}");
+
+    let (ok, out, _) = p.run(&["log", "--path"]);
+    assert!(ok);
+    assert_eq!(out.trim(), log_path.display().to_string());
+
+    let (ok, out, err) = p.run(&["log", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"path\""), "{out}");
+    assert!(out.contains("unknown agent"), "{out}");
+
+    // The log is a diagnostic, never a new failure mode: a root without a
+    // state directory must not create one just to record an error.
+    let bare = Project::new("log-bare");
+    let (ok, _, _) = bare.run(&["worker", "capture", "ghost"]);
+    assert!(!ok);
+    assert!(!bare.dir.join(".multiplexeur").exists());
+    let (ok, _, err) = bare.run(&["log"]);
+    assert!(!ok);
+    assert!(err.contains("run mx init"), "{err}");
+}
+
+#[test]
 fn spawn_list_capture_and_kill() {
     let p = Project::new("lifecycle");
     write_config(&p.dir);

@@ -1,6 +1,7 @@
 mod config;
 mod harness;
 mod inbox;
+mod log;
 mod mcp;
 mod mcpconfig;
 mod objective;
@@ -55,6 +56,7 @@ Usage:
   mx worker kill NAME [--forget]  close it; --forget deletes the record
   mx back                    return to the orchestrator session
   mx doctor                  check tmux, harness commands and config
+  mx log [--lines N]         read the project diagnostics log
   mx config                  show the project root, config files and harnesses
   mx mcp                     run the MCP server on stdio (used by harnesses)
   mx mcp install             prepare native MCP wiring for each harness
@@ -475,6 +477,25 @@ for Codex, the user-level settings.json for Prime, .pi/ for Pi and
 const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, sandbox wrappers and worker state
 "#;
 
+const LOG_HELP: &str = r#"mx log — read the project diagnostics log
+
+Usage:
+  mx log [--lines N] [--json] [--path]
+
+Every failure mx reports — a command that exits non-zero, a warning from a
+spawn or an inbox read, a dashboard action that did not stick, an MCP tool
+error — is appended to .multiplexeur/mx.log, one line per event:
+
+  2026-11-15T14:57:06Z pid=4242 v=0.1.0 cmd=worker spawn error spawn tmux ...
+
+The file rotates to mx.log.1 at 1 MiB, so the newest problems are always the
+ones present. The log is written only when .multiplexeur already exists.
+
+  --lines N (default 40)  how many trailing entries to print
+  --json                  {"path": ..., "lines": [...]}
+  --path                  print the log file path only
+"#;
+
 const CONFIG_HELP: &str = r#"mx config — show the project root, the config files and every harness
 
 Prints the project root, the project and global config.toml paths, the default
@@ -574,6 +595,7 @@ fn command_help(path: &[&str]) -> Option<String> {
         ("restart", _) => WORKER_RESTART_HELP,
         ("kill" | "rm" | "delete", _) => WORKER_KILL_HELP,
         ("init", _) => INIT_HELP,
+        ("log" | "logs", _) => LOG_HELP,
         ("install", _) => INSTALL_HELP,
         ("doctor", _) => DOCTOR_HELP,
         ("config", _) => CONFIG_HELP,
@@ -610,7 +632,6 @@ fn unknown_mcp_arg(tail: &[String]) -> Option<String> {
 /// as not-yet-implemented is what stops a source dive.
 fn unimplemented_worker_hint(sub: &str) -> &'static str {
     match sub {
-        "log" | "logs" => "\n\n  not implemented; use mx worker capture NAME --lines N",
         "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
         "test" => "\n\n  not implemented; check a profile with mx sandbox test PROFILE",
         _ => "",
@@ -640,7 +661,9 @@ fn main() {
             // The error can embed a worker name, a session, a socket or a file
             // path read from a record; keep the usage text's line breaks but
             // drop escapes so a poisoned record cannot type to the terminal.
-            eprintln!("mx: {}", util::display_safe(&err, true));
+            let text = util::display_safe(&err, true);
+            log::error("cli", &text);
+            eprintln!("mx: {}", text);
             std::process::exit(1);
         }
     }
@@ -649,6 +672,7 @@ fn main() {
 fn run(args: Vec<String>) -> Result<i32, String> {
     if args.is_empty() {
         let root = resolve_root(None)?;
+        log::init(&root);
         let cfg = Config::load(&root)?;
         let socket = socket_for(&cfg, &root, None);
         return run_tui(Some(root), Some(Tmux::new(&socket)));
@@ -760,6 +784,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         return Ok(0);
     }
     let root = resolve_root(root_arg.as_deref())?;
+    // Every diagnostic below - a failed command, a warning, a dashboard
+    // action that did not stick - lands in the project's log. Done here
+    // because the path needs the resolved root, and after resolve_root so a
+    // bad root is not logged into the wrong project.
+    log::init(&root);
     if rest.first().is_some_and(|c| c == "doctor") {
         return cmd_doctor(&root, socket_arg);
     }
@@ -769,6 +798,9 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     if let Some(command) = rest.first() {
         match command.as_str() {
             "init" => return cmd_init(&root),
+            // The log is what you read when the config is the broken thing,
+            // so it must answer before Config::load can fail.
+            "log" | "logs" => return cmd_log(&root, &rest[1..]),
             "install" => return cmd_install(&root, &rest[1..]),
             "sandbox" => {
                 if rest.get(1).is_some_and(|c| c == "test") {
@@ -1256,9 +1288,10 @@ mod install_tests {
 
     #[test]
     fn undocumented_capabilities_name_themselves_as_missing() {
-        // inbox graduated from a gap note to a real subcommand; the remaining
-        // gaps still name themselves.
-        assert!(unimplemented_worker_hint("log").contains("not implemented"));
+        // inbox and log graduated from gap notes to real subcommands; the
+        // remaining gaps still name themselves.
+        assert!(unimplemented_worker_hint("purge").contains("not implemented"));
+        assert!(unimplemented_worker_hint("log").is_empty());
         assert!(unimplemented_worker_hint("inbox").is_empty());
         // The generic path stays empty: an unknown word should read like a
         // typo, not like a feature promise.
@@ -1401,7 +1434,7 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     };
     if let Some(cfg) = cfg.as_ref() {
         if let Some(warning) = refresh_statuses(root, cfg, tmux, &mut workers) {
-            eprintln!("warning: {}", util::display_safe(&warning, false));
+            log::warning("status", &warning);
         }
     } else {
         refresh_tmux_statuses(root, tmux, &mut workers);
@@ -1650,7 +1683,7 @@ fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<
         },
     )?;
     for warning in &spawned.warnings {
-        eprintln!("warning: {}", util::display_safe(warning, false));
+        log::warning("spawn", warning);
     }
     println!(
         "{}  {}  {}",
@@ -1756,10 +1789,9 @@ fn cmd_spawn_team(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Re
     println!("{}", team.to_json());
     for spawned in &team.created {
         for warning in &spawned.warnings {
-            eprintln!(
-                "warning: {}: {}",
-                util::display_safe(&spawned.agent.name, false),
-                util::display_safe(warning, false)
+            log::warning(
+                &format!("spawn-team {}", util::display_safe(&spawned.agent.name, false)),
+                warning,
             );
         }
     }
@@ -2059,7 +2091,7 @@ fn cmd_inbox(root: &Path, args: &[String]) -> Result<i32, String> {
             }
             let outcome = inbox::read(root, &worker, &options)?;
             for warning in &outcome.warnings {
-                eprintln!("warning: {}", util::display_safe(warning, false));
+                log::warning("inbox", warning);
             }
             results.push((worker.name.clone(), outcome));
         }
@@ -2097,7 +2129,7 @@ fn cmd_inbox(root: &Path, args: &[String]) -> Result<i32, String> {
     })?;
     let outcome = inbox::read(root, &worker, &options)?;
     for warning in &outcome.warnings {
-        eprintln!("warning: {}", util::display_safe(warning, false));
+        log::warning("inbox", warning);
     }
     if json {
         println!(
@@ -2926,6 +2958,51 @@ fn cmd_sandbox_test(root: &Path, socket_arg: Option<String>, args: &[String]) ->
     Ok(if failed == 0 { 0 } else { 1 })
 }
 
+fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut lines = 40usize;
+    if let Some(pos) = args.iter().position(|a| a == "--lines" || a == "-n") {
+        lines = args
+            .get(pos + 1)
+            .and_then(|v| v.parse().ok())
+            .ok_or("--lines needs a number")?;
+    }
+    let json = args.iter().any(|a| a == "--json");
+    let only_path = args.iter().any(|a| a == "--path");
+    let Some(path) = log::candidate(root) else {
+        return Err(format!(
+            "no log: {} does not exist (run mx init)",
+            util::display_safe(&project_state_dir(root).display().to_string(), false)
+        ));
+    };
+    if only_path {
+        println!("{}", util::display_safe(&path.display().to_string(), false));
+        return Ok(0);
+    }
+    // A project that never hit a problem has no file yet; that is not an
+    // error, it is the answer.
+    let entries = log::read_tail(&path, lines).unwrap_or_default();
+    if json {
+        let items: Vec<String> = entries.iter().map(|l| registry::json_string(l)).collect();
+        println!(
+            "{{\"path\":{},\"lines\":[{}]}}",
+            registry::json_string(&path.display().to_string()),
+            items.join(",")
+        );
+        return Ok(0);
+    }
+    if entries.is_empty() {
+        println!(
+            "{}  (empty)",
+            util::display_safe(&path.display().to_string(), false)
+        );
+        return Ok(0);
+    }
+    for line in &entries {
+        println!("{}", util::display_safe(line, false));
+    }
+    Ok(0)
+}
+
 fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
     let mut problems = 0;
     println!(
@@ -3300,11 +3377,15 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 match outcome {
                     Ok(refresh) => {
                         if let Some(warning) = refresh.warning {
+                            log::warning("dashboard", &warning);
                             app.toast = Some((warning, now_secs()));
                         }
                         app.workers = refresh.workers;
                     }
-                    Err(e) => app.toast = Some((e, now_secs())),
+                    Err(e) => {
+                        log::error("dashboard refresh", &e);
+                        app.toast = Some((e, now_secs()));
+                    }
                 }
                 applied = true;
                 dirty = true;
@@ -3484,6 +3565,7 @@ fn handle_action(
             // next read turns it into commands.
             let _ = terminal.flush_pending();
             if let Err(e) = attached {
+                log::error("dashboard attach", &e);
                 app.toast = Some((format!("attach: {}", e), now_secs()));
             }
             Ok(ActionFlow::Continue)
@@ -3530,6 +3612,7 @@ fn handle_action(
                     app.toast = Some((message, now_secs()));
                 }
                 Err(e) => {
+                    log::error("dashboard spawn", &e);
                     if let Screen::New(form) = &mut app.screen {
                         form.error = Some(e);
                     }
@@ -3540,7 +3623,10 @@ fn handle_action(
         Action::Restart(name) => {
             match worker::restart(root, &app.cfg, tmux, &name, false) {
                 Ok(a) => app.toast = Some((format!("{} restarted", a.name), now_secs())),
-                Err(e) => app.toast = Some((e, now_secs())),
+                Err(e) => {
+                    log::error("dashboard restart", &e);
+                    app.toast = Some((e, now_secs()));
+                }
             }
             app.workers = registry::list(root)?;
             app.preview_for.clear();
@@ -3549,7 +3635,10 @@ fn handle_action(
         Action::Kill(name) => {
             match worker::kill(root, tmux, &name, false) {
                 Ok(()) => app.toast = Some((format!("{} closed", name), now_secs())),
-                Err(e) => app.toast = Some((e, now_secs())),
+                Err(e) => {
+                    log::error("dashboard kill", &e);
+                    app.toast = Some((e, now_secs()));
+                }
             }
             let mut list = registry::list(root)?;
             if let Some(warning) = refresh_statuses(root, &app.cfg, tmux, &mut list) {
@@ -3562,7 +3651,10 @@ fn handle_action(
         Action::Delete(name) => {
             match worker::kill(root, tmux, &name, true) {
                 Ok(()) => app.toast = Some((format!("{} deleted", name), now_secs())),
-                Err(e) => app.toast = Some((e, now_secs())),
+                Err(e) => {
+                    log::error("dashboard delete", &e);
+                    app.toast = Some((e, now_secs()));
+                }
             }
             let mut list = registry::list(root)?;
             if let Some(warning) = refresh_statuses(root, &app.cfg, tmux, &mut list) {
@@ -3578,7 +3670,10 @@ fn handle_action(
         Action::Status(name, status) => {
             match worker::set_status(root, &name, &status) {
                 Ok(_) => app.toast = Some((format!("{} {}", name, status), now_secs())),
-                Err(e) => app.toast = Some((e, now_secs())),
+                Err(e) => {
+                    log::error("dashboard status", &e);
+                    app.toast = Some((e, now_secs()));
+                }
             }
             app.workers = registry::list(root)?;
             Ok(ActionFlow::Continue)
