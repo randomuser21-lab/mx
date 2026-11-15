@@ -360,7 +360,12 @@ pub fn write_instructions(root: &Path, file_name: &str) -> Result<PathBuf, Strin
         existing.find(INSTRUCTIONS_END),
     ) {
         let end = end + INSTRUCTIONS_END.len();
-        format!("{}{}{}", &existing[..start], block, &existing[end..])
+        // The block already ends with one newline; the remainder's leading
+        // newlines are the old separator. Keeping them would add a blank line
+        // on every run, so rebuild the separator from scratch.
+        let rest = existing[end..].trim_start_matches('\n');
+        let separator = if rest.is_empty() { "" } else { "\n" };
+        format!("{}{}{}{}", &existing[..start], block, separator, rest)
     } else if existing.trim().is_empty() {
         block
     } else {
@@ -1772,6 +1777,42 @@ mod tests {
         assert_eq!(text.matches(INSTRUCTIONS_BEGIN).count(), 1);
         assert!(text.contains("spawn_worker"));
         assert!(text.contains("wait_workers"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instruction_splice_stays_idempotent() {
+        let root = std::env::temp_dir().join(format!("mx-instr-idem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("AGENTS.md");
+        // The shape AGENTS.md really has: the generated block, then project
+        // rules. Splitting the block off without rebuilding the separator made
+        // every run add one blank line here.
+        std::fs::write(
+            &path,
+            format!("{}\n\n# Existing project rules\n", instructions_text()),
+        )
+        .unwrap();
+        write_instructions(&root, "AGENTS.md").unwrap();
+        let first = std::fs::read(&path).unwrap();
+        write_instructions(&root, "AGENTS.md").unwrap();
+        let second = std::fs::read(&path).unwrap();
+        assert_eq!(
+            first, second,
+            "the second run changed the file:\n{}",
+            String::from_utf8_lossy(&second)
+        );
+        let text = String::from_utf8(second).unwrap();
+        assert_eq!(text.matches(INSTRUCTIONS_END).count(), 1);
+        assert!(
+            text.contains(&format!("{}\n\n# Existing project rules", INSTRUCTIONS_END)),
+            "expected exactly one blank line after the marker:\n{text}"
+        );
+        assert!(
+            !text.contains("\n\n\n"),
+            "found three consecutive newlines:\n{text}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
