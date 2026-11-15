@@ -183,6 +183,13 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Every composed row, top to bottom. The dashboard only ever needs the
+    /// diff, so this exists for the frame-level tests.
+    #[cfg(test)]
+    pub fn rows(&self) -> &[String] {
+        &self.rows
+    }
+
     pub fn new(width: usize, height: usize) -> Frame {
         Frame {
             width,
@@ -1424,6 +1431,48 @@ mod tests {
         }
     }
 
+    /// Every row of a box must carry its own sides. A dialog whose text rows
+    /// were stamped without them looked like a box with the middle punched
+    /// out, which is exactly what the missing sides looked like on screen.
+    #[test]
+    fn every_box_row_keeps_its_sides() {
+        let mut app = app_with(Screen::Browse);
+        app.workers.push(crate::registry::Worker {
+            name: "review".into(),
+            harness: "omp".into(),
+            task: "check the diff".into(),
+            dir: "/tmp/project".into(),
+            session: "mx-review".into(),
+            created: 1,
+            updated: 1,
+            status: "running".into(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
+        });
+        for screen in [
+            Screen::ConfirmKill("review".into()),
+            Screen::ConfirmRestart("review".into()),
+            Screen::ConfirmDelete("review".into()),
+        ] {
+            app.screen = screen;
+            let frame = compose(&app, 100, 30);
+            // The dialog is 9 rows tall, centred, and its sides are the only
+            // vertical bars on screen: the panes are not drawn under it.
+            let sides = frame
+                .rows()
+                .iter()
+                .filter(|row| row.matches('│').count() == 2)
+                .count();
+            assert_eq!(sides, 7, "six body rows plus the title row: {:?}", frame.rows());
+        }
+    }
+
     #[test]
     fn choosing_no_sandbox_is_an_explicit_none() {
         let mut cfg = Config::default();
@@ -1466,25 +1515,20 @@ fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
     let h = 9;
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
-    let bg = BG_BOX;
     draw_box(frame.rows_mut(), fw, x, y, w, h);
-    let ix = x + 2;
     let iw = w.saturating_sub(4);
     let mut title = Line::new(iw);
-    title.push(&format!("{}{}", bg, BOLD), &format!("Close {}?", name));
-    set_overlay_row(frame.rows_mut(), y + 1, fw, ix, iw, title, bg);
+    title.push(BOLD, &format!("Close {}?", name));
+    set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
     let mut body = Line::new(iw);
-    body.push(
-        &format!("{}{}", bg, MUTED),
-        "The tmux session is killed. History stays listed.",
-    );
-    set_overlay_row(frame.rows_mut(), y + 3, fw, ix, iw, body, bg);
+    body.push(MUTED, "The tmux session is killed. History stays listed.");
+    set_box_row(frame.rows_mut(), y + 3, fw, x, w, body);
     let mut actions = Line::new(iw);
-    actions.push(&format!("{}{}", bg, GREEN), "y");
-    actions.push(&format!("{}{}", bg, MUTED), " close   ");
-    actions.push(&format!("{}{}", bg, FG), "esc");
-    actions.push(&format!("{}{}", bg, MUTED), " cancel");
-    set_overlay_row(frame.rows_mut(), y + 5, fw, ix, iw, actions, bg);
+    actions.push(GREEN, "y");
+    actions.push(MUTED, " close   ");
+    actions.push(FG, "esc");
+    actions.push(MUTED, " cancel");
+    set_box_row(frame.rows_mut(), y + 5, fw, x, w, actions);
 }
 
 fn draw_restart_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
@@ -1493,30 +1537,28 @@ fn draw_restart_confirm(frame: &mut Frame, name: &str, width: usize, height: usi
     let h = 9;
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
-    let bg = BG_BOX;
     draw_box(frame.rows_mut(), fw, x, y, w, h);
-    let ix = x + 2;
     let iw = w.saturating_sub(4);
     let mut title = Line::new(iw);
-    title.push(&format!("{}{}", bg, YELLOW), "Restart ");
-    title.push(&format!("{}{}", bg, BOLD), name);
-    title.push(&format!("{}{}", bg, YELLOW), "?");
-    set_overlay_row(frame.rows_mut(), y + 1, fw, ix, iw, title, bg);
+    title.push(YELLOW, "Restart ");
+    title.push(BOLD, name);
+    title.push(YELLOW, "?");
+    set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
     let body_lines = wrap(
         "The current tmux session is closed and the harness starts again from its task.",
         iw,
     );
     for (offset, part) in body_lines.iter().take(2).enumerate() {
         let mut body = Line::new(iw);
-        body.push(&format!("{}{}", bg, MUTED), part);
-        set_overlay_row(frame.rows_mut(), y + 3 + offset, fw, ix, iw, body, bg);
+        body.push(MUTED, part);
+        set_box_row(frame.rows_mut(), y + 3 + offset, fw, x, w, body);
     }
     let mut actions = Line::new(iw);
-    actions.push(&format!("{}{}", bg, GREEN), "y");
-    actions.push(&format!("{}{}", bg, MUTED), " restart   ");
-    actions.push(&format!("{}{}", bg, FG), "esc");
-    actions.push(&format!("{}{}", bg, MUTED), " cancel");
-    set_overlay_row(frame.rows_mut(), y + h - 4, fw, ix, iw, actions, bg);
+    actions.push(GREEN, "y");
+    actions.push(MUTED, " restart   ");
+    actions.push(FG, "esc");
+    actions.push(MUTED, " cancel");
+    set_box_row(frame.rows_mut(), y + h - 4, fw, x, w, actions);
 }
 
 fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
@@ -1525,30 +1567,28 @@ fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, height: usiz
     let h = 9;
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
-    let bg = BG_BOX;
     draw_box(frame.rows_mut(), fw, x, y, w, h);
-    let ix = x + 2;
     let iw = w.saturating_sub(4);
     let mut title = Line::new(iw);
-    title.push(&format!("{}{}", bg, RED), "Delete ");
-    title.push(&format!("{}{}", bg, BOLD), name);
-    title.push(&format!("{}{}", bg, RED), "?");
-    set_overlay_row(frame.rows_mut(), y + 1, fw, ix, iw, title, bg);
+    title.push(RED, "Delete ");
+    title.push(BOLD, name);
+    title.push(RED, "?");
+    set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
     let body_lines = wrap(
         "Removes the record permanently. The tmux session is closed first.",
         iw,
     );
     for (offset, part) in body_lines.iter().take(2).enumerate() {
         let mut body = Line::new(iw);
-        body.push(&format!("{}{}", bg, MUTED), part);
-        set_overlay_row(frame.rows_mut(), y + 3 + offset, fw, ix, iw, body, bg);
+        body.push(MUTED, part);
+        set_box_row(frame.rows_mut(), y + 3 + offset, fw, x, w, body);
     }
     let mut actions = Line::new(iw);
-    actions.push(&format!("{}{}", bg, RED), "y");
-    actions.push(&format!("{}{}", bg, MUTED), " delete   ");
-    actions.push(&format!("{}{}", bg, FG), "esc");
-    actions.push(&format!("{}{}", bg, MUTED), " cancel");
-    set_overlay_row(frame.rows_mut(), y + h - 4, fw, ix, iw, actions, bg);
+    actions.push(RED, "y");
+    actions.push(MUTED, " delete   ");
+    actions.push(FG, "esc");
+    actions.push(MUTED, " cancel");
+    set_box_row(frame.rows_mut(), y + h - 4, fw, x, w, actions);
 }
 
 fn status_style(status: &str) -> (&'static str, &'static str) {
