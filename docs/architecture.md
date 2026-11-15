@@ -49,13 +49,13 @@ around the function, not the file.
 
 | Module | ~Lines | Owns | Read when |
 |---|---:|---|---|
-| `src/main.rs` | 3270 | argv, global options, dispatch, static help pages, dashboard event loop, `mx install`/`restore` commands | adding/changing a command, flag, help text, or top-level flow |
+| `src/main.rs` | 3270 | argv, global options, dispatch, static help pages, dashboard event loop + refresh thread, `mx install`/`restore` commands | adding/changing a command, flag, help text, or top-level flow |
 | `src/worker.rs` | 2160 | spawn, spawn_team, restart, restore, kill, wait, refresh; **all** status transitions; launch env | changing how a worker starts, stops, resumes, or reports status |
 | `src/registry.rs` | 1340 | `Worker` record, JSON store, flock, tree order, legacy records | changing the record shape, listing, ordering, or persistence |
 | `src/tmux.rs` | 425 | every tmux call: exact targets, new session, capture, send, panes, liveness | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/config.rs` | 1740 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding an arg, placeholder, or config key |
 | `src/harness.rs` | 380 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source | adding a built-in harness or changing what one of them needs at launch |
-| `src/tui.rs` + `src/term.rs` | 1740 + 440 | rendering, key handling, raw `/dev/tty`, ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
+| `src/tui.rs` + `src/term.rs` | 1898 + 645 | row-composed `Frame` + `paint` diffing, key handling, raw `/dev/tty` (ioctl size, `poll` wait), ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
 | `src/mcp.rs` | 1030 | `mx mcp` stdio JSON-RPC server and the nine worker tools | changing a tool's schema, result shape, or dispatch |
 | `src/mcpconfig.rs` | 1420 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy.rs` | 400 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
@@ -63,7 +63,7 @@ around the function, not the file.
 | `src/inbox.rs` | 660 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor | changing worker reporting or cursor semantics |
 | `src/objective.rs` | 155 | shared objective document: slug, `.multiplexeur/objectives/<slug>.md`, brief text | changing how a team shares one goal |
 | `src/prime.rs` | 790 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
-| `src/util.rs` | 560 | slug, fnv1a, atomic write, shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
+| `src/util.rs` | 921 | slug, fnv1a, atomic write, shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
 | `tests/integration.rs` | 3620 | fake tmux `PATH` shim, argv/JSON contract, end-to-end command tests | changing any argv, env var, launch flag, or JSON shape |
 | `tools/mx-omp.ts`, `tools/mx-pi.ts` | - | extension templates embedded with `include_str!` | changing native OMP/Pi tools; keep `__MX_BIN__` semantics |
 
@@ -89,12 +89,60 @@ new cycles to the leaves.
 | Change tmux behavior | `src/tmux.rs` | - | command tests |
 | Add a harness or built-in args | `src/config.rs` for the launch command, `src/harness.rs` for the driver (args, wiring, install, status source) | `mx doctor`, `docs/agent-tools.md` | config + harness tests |
 | Add/modify an MCP tool | `src/mcp.rs` | `src/policy.rs`, `src/mcpconfig.rs`, both `tools/*.ts` if native | policy + MCP tests |
-| Change the dashboard | `src/tui.rs`, `src/term.rs` | `src/main.rs` loop | tui injection test |
+| Change the dashboard | `src/tui.rs` (compose/paint), `src/term.rs` | `src/main.rs` loop and its refresh thread | tui injection + `paint_only_rewrites_changed_rows` |
 | Change sandbox profiles | `src/sandbox.rs` | `mx sandbox --help` text | sandbox tests |
 | Change worker inbox or a result report | `src/inbox.rs` | `src/main.rs` `submit-result`, `src/registry.rs` `has_outbox` field | inbox and submit-result tests |
 | Change the shared objective | `src/objective.rs` | `src/worker.rs` spawn/restart, `src/config.rs` `brief`/`Vars`, `src/main.rs` `cmd_objective` | objective tests |
 | Change Prime | `src/prime.rs` | `docs/prime-sessions.md` | prime tests |
 | Change install/wiring | `src/mcpconfig.rs` | help text; never test against real global config (`mx install`, `mx mcp install`) | mcpconfig tests |
+
+## The dashboard
+
+`mx` with no arguments is the one interactive surface, and it is deliberately
+boring about two things: it must not spawn processes per frame, and it must not
+repaint what did not change.
+
+- **Render is compose + diff.** `tui::compose(&app, w, h)` returns a
+  `tui::Frame`: one styled `String` per terminal row, built from `Line`
+  builders that sanitize untrusted text (`Line::push_data` →
+  `util::push_display`, which walks the string once and appends only what fits)
+  and truncate on the way in. `tui::paint(&frame, prev, &mut out)` then emits
+  only the rows whose text differs from the previous frame, as `\x1b[row;1H…`
+  absolute moves. An idle dashboard writes zero bytes.
+- **Overlays own the screen.** A modal composes a dimmed row for every line it
+  covers, so switching screens means `Terminal::clear_screen()` plus dropping
+  the cached frame — never diffing the browse picture against a dialog.
+- **No forks in the loop.** Window size comes from `TIOCGWINSZ` on the tty fd
+  and the loop parks in `poll(2)` (`Terminal::wait_readable`) rather than
+  polling with `stty`. `stty` is still used to save/restore termios (`-g`,
+  `raw -echo`), exactly twice per session.
+- **Refresh is off the critical path.** The registry scan plus tmux sweep
+  (`list` → `refresh_statuses` → panes/status channels) runs on one helper
+  thread fed by a channel; the loop drains results when they arrive and keeps
+  drawing the list it already has until then, so a slow tmux server never
+  blocks a keystroke.
+- **Tree order is linear.** `tree_rows` indexes parents in a `HashMap` once per
+  frame instead of re-scanning the worker list per node.
+- **The allocator is told to behave.** Starting the helper thread would give
+  glibc a second malloc arena whose only tenant is the refresh thread's parse
+  scratch, so the dashboard calls `util::limit_malloc_arenas` (one arena)
+  before that thread exists and `util::release_free_memory` (`malloc_trim`)
+  after a refresh result is applied. Without them the resident set tracks the
+  largest registry ever parsed: with 1000 workers it sat 1.7 MB above the
+  single-threaded figure, and it now sits 2 MB below it.
+
+Numbers worth keeping: with 60 workers the dashboard spawns ~2 tmux calls per
+second (one `list-panes`, one `capture-pane`) and has no quadratic term in the
+worker count; `compose` stays flat (~3-4 ms) from 8 to 1000 workers. Measured
+resident set and CPU, debug build, 150x40 pty, same project for both binaries:
+
+| workers | old RSS / CPU | new RSS / CPU |
+|---:|---:|---:|
+| 60 | 3676 kB / 2.6% | 3724 kB / 2.0% |
+| 1000 | 7296 kB / 66.5% | 5308 kB / 13.6% |
+
+With every tmux call delayed 200 ms, a keystroke still repaints within ~700 ms;
+the previous dashboard produced no frame at all within 6 s.
 
 ## Invariants
 
@@ -203,8 +251,11 @@ but no tmux and no real harness.
 - `tests/integration.rs` prepends a fake `tmux` script to PATH and asserts on
   the argv it logged. That log is the contract for spawn/restart/kill/send,
   sandbox wrapping, MCP wiring, installs and JSON output.
-- Dashboard tests include a terminal-injection test; keep it green when touching
-  `tui.rs` or `util::sanitize_terminal_text`.
+- Dashboard tests include a terminal-injection test and a paint-diff test; keep
+  both green when touching `tui.rs`, `src/term.rs` or
+  `util::sanitize_terminal_text`. `paint` must emit nothing for an unchanged
+  frame, and no composed row may ever contain a raw escape sequence from a
+  worker record.
 
 Run a focused test first, then the full suite:
 

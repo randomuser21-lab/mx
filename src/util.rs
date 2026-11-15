@@ -4,6 +4,52 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Hand freed heap pages back to the kernel.
+///
+/// The dashboard's refresh thread parses megabytes of registry JSON and drops
+/// it every couple of seconds. glibc keeps those pages in its per-thread
+/// arenas, so without this the resident set tracks the registry size instead of
+/// staying flat. `malloc_trim` only releases memory that is already free and
+/// takes no pointers, so it cannot disturb live allocations.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn release_free_memory() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: no pointers cross this boundary; the call only returns free
+    // arenas to the kernel.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn release_free_memory() {}
+
+/// Cap glibc's per-thread malloc arenas at one before any worker thread
+/// starts.
+///
+/// Each arena reserves address space and keeps its own free pages, so a
+/// two-thread dashboard pays for a second arena whose only purpose is to hold
+/// the refresh thread's parse scratch. One arena keeps the resident set at the
+/// single-threaded figure. Must run before the first extra thread allocates;
+/// calling it later changes nothing.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn limit_malloc_arenas() {
+    unsafe extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    // M_ARENA_MAX from glibc's malloc.h.
+    const M_ARENA_MAX: i32 = -8;
+    // SAFETY: `mallopt` only adjusts allocator tuning; no pointers cross.
+    unsafe {
+        mallopt(M_ARENA_MAX, 1);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn limit_malloc_arenas() {}
+
 pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -142,6 +188,15 @@ pub fn random_id() -> String {
 /// Remove ANSI escapes and control characters from a captured terminal pane.
 pub fn sanitize_terminal_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    sanitize_into(&mut out, input, false);
+    out
+}
+
+/// Shared walk behind the sanitizer and [`display_safe`]. `flatten_newlines`
+/// turns `\n` into a space; the sanitizer only ever emits `\n` as its sole
+/// surviving control character, so folding it here is equivalent to a second
+/// pass over the cleaned text.
+fn sanitize_into(out: &mut String, input: &str, flatten_newlines: bool) {
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -178,6 +233,7 @@ pub fn sanitize_terminal_text(input: &str) -> String {
                 }
                 _ => {}
             },
+            '\n' if flatten_newlines => out.push(' '),
             '\n' => out.push('\n'),
             '\t' => out.push_str("    "),
             '\r' => {}
@@ -187,7 +243,6 @@ pub fn sanitize_terminal_text(input: &str) -> String {
             _ => {}
         }
     }
-    out
 }
 
 /// Make any external string safe to place in the frame: strip ANSI/OSC and
@@ -196,17 +251,14 @@ pub fn sanitize_terminal_text(input: &str) -> String {
 /// Worker names, tasks and paths come from state files and config, so they
 /// must be treated as untrusted display data.
 pub fn display_safe(input: &str, keep_newlines: bool) -> String {
-    let cleaned = sanitize_terminal_text(input);
-    let mut out = String::with_capacity(cleaned.len());
-    for ch in cleaned.chars() {
-        match ch {
-            '\n' if keep_newlines => out.push('\n'),
-            '\n' => out.push(' '),
-            ch if ch.is_control() => {}
-            ch => out.push(ch),
-        }
-    }
+    let mut out = String::with_capacity(input.len());
+    display_safe_into(&mut out, input, keep_newlines);
     out
+}
+
+/// Append the [`display_safe`] form of `input` to `out`.
+pub fn display_safe_into(out: &mut String, input: &str, keep_newlines: bool) {
+    sanitize_into(out, input, !keep_newlines);
 }
 
 pub fn char_width(ch: char) -> usize {
@@ -283,98 +335,250 @@ pub fn char_width(ch: char) -> usize {
 }
 
 pub fn display_width(s: &str) -> usize {
-    let chars: Vec<char> = s.chars().collect();
+    let mut walk = ClusterWalk::new(s.chars());
     let mut width = 0;
-    let mut i = 0;
-    while i < chars.len() {
-        let (w, next) = cluster_at(&chars, i);
+    while let Some(w) = walk_cluster(&mut walk, |_| {}) {
         width += w;
-        i = next;
     }
     width
 }
 
-/// One rendered glyph starting at `chars[i]`: the base character plus the
-/// variation selectors, skin tones and ZWJ continuations a terminal folds
-/// into the same cell cluster. Returns the cluster's width in columns and
-/// the index just past it.
+/// Lookahead a cluster walk may need per step: the current character plus the
+/// one after it, which the ZWJ rule inspects before folding a join into the
+/// running cluster. Regional-indicator pairs and ZWJ continuations both need
+/// at most this many characters buffered at once.
+const CLUSTER_LOOKAHEAD: usize = 2;
+
+/// Streams `char`s and exposes a two-character peek/take window, so a cluster
+/// can be recognised one character at a time without collecting the whole
+/// string. Replaces the `Vec<char>` the measuring helpers used to build.
+struct ClusterWalk<I: Iterator<Item = char>> {
+    src: I,
+    buf: [char; CLUSTER_LOOKAHEAD],
+    len: usize,
+}
+
+impl<I: Iterator<Item = char>> ClusterWalk<I> {
+    fn new(src: I) -> Self {
+        ClusterWalk {
+            src,
+            buf: ['\0'; CLUSTER_LOOKAHEAD],
+            len: 0,
+        }
+    }
+
+    /// Refill the window from the source, up to [`CLUSTER_LOOKAHEAD`] chars.
+    fn fill(&mut self) {
+        while self.len < CLUSTER_LOOKAHEAD {
+            match self.src.next() {
+                Some(c) => {
+                    self.buf[self.len] = c;
+                    self.len += 1;
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// The character `offset` places ahead without consuming it.
+    fn peek(&mut self, offset: usize) -> Option<char> {
+        self.fill();
+        self.buf.get(offset).copied().filter(|_| offset < self.len)
+    }
+
+    /// The next character, consuming it.
+    fn take(&mut self) -> Option<char> {
+        self.fill();
+        if self.len == 0 {
+            return None;
+        }
+        let c = self.buf[0];
+        self.buf.copy_within(1..self.len, 0);
+        self.len -= 1;
+        Some(c)
+    }
+}
+
+/// Walk the next rendered cluster, handing each of its characters to `emit` as
+/// it is consumed, and return the cluster's width in columns (or `None` at end
+/// of input).
 ///
-/// `display_width` and `clip` must walk identical clusters, or clipped text
-/// is wider than the budget the caller clipped it against.
-fn cluster_at(chars: &[char], i: usize) -> (usize, usize) {
-    let cp = chars[i] as u32;
+/// The caller can decide to reject the cluster after the fact — for example
+/// when it overruns a column budget — by truncating whatever `emit` appended.
+/// Consuming as we go keeps the walk a single pass with no per-cluster buffer.
+fn walk_cluster<I: Iterator<Item = char>>(
+    walk: &mut ClusterWalk<I>,
+    mut emit: impl FnMut(char),
+) -> Option<usize> {
+    let base = walk.take()?;
+    emit(base);
+    let cp = base as u32;
     // Regional indicators pair into one flag glyph (2 columns total).
     if (0x1f1e6..=0x1f1ff).contains(&cp) {
-        let paired = i + 1 < chars.len() && (0x1f1e6..=0x1f1ff).contains(&(chars[i + 1] as u32));
-        return (2, i + if paired { 2 } else { 1 });
+        if let Some(second) = walk.peek(0) {
+            if (0x1f1e6..=0x1f1ff).contains(&(second as u32)) {
+                walk.take();
+                emit(second);
+            }
+        }
+        return Some(2);
     }
-    let mut w = char_width(chars[i]);
-    let mut j = i + 1;
+    let mut w = char_width(base);
     let mut joined = false;
-    while j < chars.len() {
-        let next = chars[j] as u32;
-        if next == 0xfe0f {
+    loop {
+        let Some(next) = walk.peek(0) else { break };
+        let n = next as u32;
+        if n == 0xfe0f {
             if w == 1 {
                 w = 2;
             }
-            j += 1;
-        } else if next == 0xfe0e {
-            j += 1;
-        } else if (0x1f3fb..=0x1f3ff).contains(&next) {
-            j += 1;
-        } else if next == 0x200d && j + 1 < chars.len() {
+        } else if n == 0xfe0e || (0x1f3fb..=0x1f3ff).contains(&n) {
+            // Zero-width variation selector or a skin-tone modifier: part of
+            // the cluster, but no extra columns.
+        } else if n == 0x200d {
             // A ZWJ joins the next glyph, so both count once. When the
-            // character after the ZWJ is a space or a control code - which
-            // is exactly what padding appends - swallowing it would report
-            // a column the terminal never draws, and `pad_right` overflowed
-            // its budget by one cell.
-            let after = chars[j + 1];
-            if after.is_whitespace() || after.is_control() {
-                break;
+            // character after the ZWJ is a space or a control code - which is
+            // exactly what padding appends - swallowing it would report a
+            // column the terminal never draws, and `pad_right` overflowed its
+            // budget by one cell.
+            match walk.peek(1) {
+                Some(after) if !after.is_whitespace() && !after.is_control() => {
+                    walk.take();
+                    emit(next);
+                    let joined_char = walk.take().expect("peeked above");
+                    emit(joined_char);
+                    joined = true;
+                    continue;
+                }
+                _ => break,
             }
-            j += 2;
-            joined = true;
         } else {
             break;
         }
+        walk.take();
+        emit(next);
     }
     if joined {
         w = w.max(2);
     }
-    (w, j)
-}
-
-pub fn visible_width(s: &str) -> usize {
-    // Route through the same sanitizer the renderer uses: stripping only
-    // CSI left OSC titles and other escape strings counted as visible cells.
-    display_width(&sanitize_terminal_text(s))
+    Some(w)
 }
 
 pub fn clip(s: &str, max_width: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
-    let mut used = 0;
-    let mut i = 0;
-    while i < chars.len() {
-        let (w, j) = cluster_at(&chars, i);
-        if used + w > max_width {
-            break;
-        }
-        out.extend(chars[i..j].iter());
-        used += w;
-        i = j;
-    }
+    clip_into(&mut out, s, max_width);
     out
 }
 
-pub fn pad_right(s: &str, width: usize) -> String {
-    let clipped = clip(s, width);
-    let mut out = clipped.clone();
-    let used = display_width(&clipped);
-    if used < width {
-        out.push_str(&" ".repeat(width - used));
+/// Append the largest prefix of `s` that fits `max_width` columns to `out`,
+/// returning the number of columns appended. The destination is reused rather
+/// than allocated, and the walk matches [`display_width`] cluster for cluster
+/// so the result is never wider than the budget.
+pub fn clip_into(out: &mut String, s: &str, max_width: usize) -> usize {
+    let mut walk = ClusterWalk::new(s.chars());
+    let mut used = 0;
+    // Mark where each cluster begins so a cluster that would overrun the
+    // budget can be undone by truncating just its characters.
+    let mut start = out.len();
+    while let Some(w) = walk_cluster(&mut walk, |c| out.push(c)) {
+        if used + w > max_width {
+            out.truncate(start);
+            break;
+        }
+        used += w;
+        start = out.len();
     }
-    out
+    used
+}
+
+/// Sanitize `input` (strip CSI/OSC/DCS and control characters, expand a tab to
+/// four spaces, flatten `\n` to a space) and append the largest prefix that
+/// fits `max_width` display columns to `out`. Returns the columns actually
+/// appended. One cluster walk, no intermediate allocation.
+pub fn push_display(out: &mut String, input: &str, max_width: usize) -> usize {
+    let mut walk = ClusterWalk::new(SanitizedChars::new(input));
+    let mut used = 0;
+    // As with `clip_into`, a cluster that overruns the budget is undone by
+    // truncating back to the last accepted boundary.
+    let mut start = out.len();
+    while let Some(w) = walk_cluster(&mut walk, |c| out.push(c)) {
+        if used + w > max_width {
+            out.truncate(start);
+            break;
+        }
+        used += w;
+        start = out.len();
+    }
+    used
+}
+
+/// Streams the [`display_safe`]-equivalent form of an input without an
+/// intermediate allocation: escape sequences are skipped, `\t` expands to four
+/// spaces and `\n` becomes a space, with all other control characters dropped.
+///
+/// Pairing this iterator with [`ClusterWalk`] gives `push_display` exactly the
+/// character stream `display_safe` would have produced, so its clusters — and
+/// therefore its column counts — match [`clip`] on the sanitized text.
+struct SanitizedChars<'a> {
+    src: std::iter::Peekable<std::str::Chars<'a>>,
+    /// Spaces still owed by a tab expansion.
+    ready_len: usize,
+}
+
+impl<'a> SanitizedChars<'a> {
+    fn new(input: &'a str) -> Self {
+        SanitizedChars {
+            src: input.chars().peekable(),
+            ready_len: 0,
+        }
+    }
+
+    fn skip_string(&mut self) {
+        while let Some(c) = self.src.next() {
+            if c == '\x07' {
+                break;
+            }
+            if c == '\x1b' && self.src.peek() == Some(&'\\') {
+                self.src.next();
+                break;
+            }
+        }
+    }
+}
+
+impl Iterator for SanitizedChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if self.ready_len > 0 {
+            self.ready_len -= 1;
+            return Some(' ');
+        }
+        while let Some(ch) = self.src.next() {
+            match ch {
+                '\x1b' => match self.src.next() {
+                    Some('[') => {
+                        for c in self.src.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']' | 'P' | '^' | '_' | 'X') => self.skip_string(),
+                    _ => {}
+                },
+                '\n' => return Some(' '),
+                '\t' => {
+                    self.ready_len = 3;
+                    return Some(' ');
+                }
+                '\r' => {}
+                c if !c.is_control() => return Some(c),
+                _ => {}
+            }
+        }
+        None
+    }
 }
 
 pub fn human_age(created: u64) -> String {
@@ -396,21 +600,27 @@ pub fn shorten_path(path: &str, max: usize) -> String {
         return clip(path, max);
     }
     // Build the tail with a column budget, not a character count: wide glyphs
-    // would otherwise overflow the reserved space.
+    // would otherwise overflow the reserved space. Walk backwards to the byte
+    // boundary the tail may start at, then slice once — no char buffer.
     let budget = max.saturating_sub(3);
-    let mut tail = String::new();
     let mut used = 0;
-    for ch in path.chars().rev() {
+    let mut start = path.len();
+    for (idx, ch) in path.char_indices().rev() {
         let w = char_width(ch);
         if used + w > budget {
             break;
         }
-        tail.insert(0, ch);
         used += w;
+        start = idx;
     }
     // Hard-clip the final string: the three dots plus the tail must never
-    // exceed the requested column budget.
-    clip(&format!("...{}", tail), max)
+    // exceed the requested column budget (a variation selector can make the
+    // cluster wider than the sum of its `char_width`s, so the budget above is
+    // not by itself the guarantee).
+    let mut out = String::with_capacity(3 + (path.len() - start));
+    out.push_str("...");
+    out.push_str(&path[start..]);
+    clip(&out, max)
 }
 
 pub fn which(command: &str) -> Option<PathBuf> {
@@ -538,12 +748,6 @@ mod tests {
     }
 
     #[test]
-    fn visible_width_ignores_escape_strings() {
-        assert_eq!(visible_width("\x1b]0;title\x07hello"), 5);
-        assert_eq!(visible_width("\x1b[31mred\x1b[0m"), 3);
-    }
-
-    #[test]
     fn clip_keeps_clusters_whole() {
         let clipped = clip("👨‍👩", 2);
         assert!(display_width(&clipped) <= 2, "{clipped:?}");
@@ -556,5 +760,208 @@ mod tests {
     #[test]
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    /// Trickier inputs than production sees: emoji ZWJ families, flag pairs,
+    /// CJK, combining marks, variation selectors, skin tones and mixtures.
+    const TRICKY: &[&str] = &[
+        "",
+        "hello",
+        "abcdef",
+        "日本語",
+        "aあbい",
+        "e\u{0301}clair",
+        "👨\u{200d}👩\u{200d}👧\u{200d}👦",
+        "👨\u{200d}👩",
+        "👨\u{200d}",
+        "👨\u{200d} ",
+        "🇫🇷",
+        "🇫🇷🇩🇪🇪🇸",
+        "🇫",
+        "🇫\u{200d}🇷",
+        "a🇫🇷b",
+        "✈\u{fe0f}",
+        "✈\u{fe0e}",
+        "✈",
+        "☺\u{fe0f}x",
+        "👍\u{1f3fb}",
+        "👍🏽!",
+        "👩\u{1f3fb}\u{200d}🚀",
+        "❤\u{fe0f}\u{200d}🔥",
+        "\u{200b}zero\u{200c}width",
+        "mixed 日本 👨\u{200d}👩 abc",
+        "a\u{0301}\u{fe0f}b",
+        "tab\there",
+        "line\nbreak",
+        "\x1b[31mred\x1b[0m",
+        "\x1b]0;title\x07hello",
+        "界",
+        "🏳\u{fe0f}\u{200d}🌈",
+        "👁\u{200d}🗨",
+    ];
+
+    /// Slow reference: the original `Vec<char>` cluster walk, kept here so the
+    /// incremental streaming walk is checked against the semantics it
+    /// replaced. Returns the cluster width and chars consumed at `chars[i]`.
+    fn reference_cluster(chars: &[char], i: usize) -> (usize, usize) {
+        let cp = chars[i] as u32;
+        if (0x1f1e6..=0x1f1ff).contains(&cp) {
+            let paired =
+                chars.len() > i + 1 && (0x1f1e6..=0x1f1ff).contains(&(chars[i + 1] as u32));
+            return (2, if paired { 2 } else { 1 });
+        }
+        let mut w = char_width(chars[i]);
+        let mut j = i + 1;
+        let mut joined = false;
+        while j < chars.len() {
+            let next = chars[j] as u32;
+            if next == 0xfe0f {
+                if w == 1 {
+                    w = 2;
+                }
+                j += 1;
+            } else if next == 0xfe0e {
+                j += 1;
+            } else if (0x1f3fb..=0x1f3ff).contains(&next) {
+                j += 1;
+            } else if next == 0x200d && j + 1 < chars.len() {
+                let after = chars[j + 1];
+                if after.is_whitespace() || after.is_control() {
+                    break;
+                }
+                j += 2;
+                joined = true;
+            } else {
+                break;
+            }
+        }
+        if joined {
+            w = w.max(2);
+        }
+        (w, j - i)
+    }
+
+    fn reference_display_width(s: &str) -> usize {
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        let mut width = 0;
+        while i < chars.len() {
+            let (w, n) = reference_cluster(&chars, i);
+            width += w;
+            i += n;
+        }
+        width
+    }
+
+    fn reference_clip(s: &str, max_width: usize) -> String {
+        let chars: Vec<char> = s.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        let mut used = 0;
+        while i < chars.len() {
+            let (w, n) = reference_cluster(&chars, i);
+            if used + w > max_width {
+                break;
+            }
+            out.extend(&chars[i..i + n]);
+            used += w;
+            i += n;
+        }
+        out
+    }
+
+    #[test]
+    fn incremental_walk_matches_the_reference() {
+        for s in TRICKY {
+            assert_eq!(
+                display_width(s),
+                reference_display_width(s),
+                "display_width mismatch for {s:?}"
+            );
+            for budget in 0..=(reference_display_width(s) + 2) {
+                let got = clip(s, budget);
+                let want = reference_clip(s, budget);
+                assert_eq!(got, want, "clip({s:?}, {budget})");
+                assert!(
+                    display_width(&got) <= budget,
+                    "clip({s:?}, {budget}) produced {got:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clip_into_respects_the_budget_and_reports_columns() {
+        for s in TRICKY {
+            for budget in 0..=(display_width(s) + 2) {
+                let mut out = String::from("KEEP");
+                let used = clip_into(&mut out, s, budget);
+                let appended = &out[4..];
+                assert_eq!(
+                    used,
+                    display_width(appended),
+                    "clip_into({s:?}, {budget}) column count"
+                );
+                assert!(
+                    used <= budget,
+                    "clip_into({s:?}, {budget}) exceeded the budget"
+                );
+                assert_eq!(appended, reference_clip(s, budget), "clip_into({s:?}, {budget})");
+                assert!(out.starts_with("KEEP"), "clip_into clobbered existing output");
+            }
+        }
+    }
+
+    #[test]
+    fn push_display_matches_display_safe_then_clip() {
+        assert_eq!(push_display(&mut String::new(), "", 10), 0);
+        // The documented escape case.
+        let mut s = String::new();
+        assert_eq!(push_display(&mut s, "\x1b]0;t\x07hi", 10), 2);
+        assert_eq!(s, "hi");
+        // Zero budget appends nothing.
+        let mut s = String::new();
+        assert_eq!(push_display(&mut s, "hello", 0), 0);
+        assert!(s.is_empty());
+
+        for input in TRICKY {
+            let safe = display_safe(input, false);
+            let full = display_width(&safe);
+            for budget in 0..=(full + 2) {
+                let mut out = String::new();
+                let used = push_display(&mut out, input, budget);
+                assert_eq!(
+                    out,
+                    clip(&safe, budget),
+                    "push_display({input:?}, {budget})"
+                );
+                assert_eq!(used, display_width(&out), "push_display({input:?}, {budget}) columns");
+                assert!(used <= budget, "push_display({input:?}, {budget}) over budget");
+            }
+        }
+    }
+
+    #[test]
+    fn push_display_reuses_one_buffer_within_budget() {
+        // A dashboard renders many cells into a single reused line buffer; the
+        // appended slice must never exceed the per-cell budget and must match
+        // the display_safe + clip pair.
+        let mut line = String::new();
+        for (idx, input) in TRICKY.iter().cycle().take(TRICKY.len() * 3).enumerate() {
+            let budget = 6;
+            let before = line.len();
+            let start_col = idx % 3;
+            // Pad so cells start at different column offsets, as a layout does.
+            line.push_str(&" ".repeat(start_col));
+            let used = push_display(&mut line, input, budget);
+            let cell = &line[before + start_col..];
+            assert!(used <= budget, "cell {idx} exceeded budget: {cell:?}");
+            assert_eq!(used, display_width(cell), "cell {idx} column count");
+            assert_eq!(cell, clip(&display_safe(input, false), budget), "cell {idx}");
+            line.push('|');
+            if line.len() > 200 {
+                line.clear();
+            }
+        }
     }
 }

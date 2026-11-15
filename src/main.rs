@@ -3024,37 +3024,98 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
             app.toast = Some((format!("return key not bound: {}", e), now_secs()));
         }
     }
+    // The registry scan and the tmux sweep take tens of milliseconds and used
+    // to run inline, stalling input and painting while they did. A helper
+    // thread owns them now: the dashboard asks for a refresh and keeps drawing
+    // whatever it already has until the answer arrives.
+    //
+    // One arena, taken before that thread exists: the parse scratch is the only
+    // reason a second arena would ever hold pages, and limiting it here keeps
+    // the resident set at the single-threaded figure.
+    crate::util::limit_malloc_arenas();
+    let (request_tx, request_rx) = std::sync::mpsc::channel::<()>();
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<tui::Refresh, String>>();
+    let refresh_thread = {
+        let root = root.clone();
+        let cfg = app.cfg.clone();
+        let tmux = tmux.clone();
+        std::thread::spawn(move || {
+            while request_rx.recv().is_ok() {
+                // The parse scratch for a large registry would otherwise stay
+                // resident in this thread's malloc arena between passes.
+                let outcome = registry::list(&root).map(|mut list| {
+                    let warning = refresh_statuses(&root, &cfg, &tmux, &mut list);
+                    tui::Refresh { workers: list, warning }
+                });
+                crate::util::release_free_memory();
+                if result_tx.send(outcome).is_err() {
+                    break;
+                }
+                // Coalesce whatever piled up while this pass ran.
+                while request_rx.try_recv().is_ok() {}
+            }
+        })
+    };
+    let mut refreshing = false;
     let mut last_refresh = Instant::now() - Duration::from_secs(10);
     let mut last_preview = Instant::now() - Duration::from_secs(10);
     let mut last_size = (0usize, 0usize);
     let mut last_screen = u8::MAX;
+    let mut painted: Option<tui::Frame> = None;
     let mut dirty = true;
     let result = (|| -> Result<i32, String> {
         loop {
             if app.quit {
                 break Ok(0);
             }
+            // The window size is an ioctl, not a fork: safe to poll every tick.
             let size = terminal.size();
             if size != last_size {
                 last_size = size;
                 app.size = size;
                 dirty = true;
             }
-            if dirty || last_refresh.elapsed() >= Duration::from_secs(2) {
-                if last_refresh.elapsed() >= Duration::from_secs(1) {
-                    match registry::list(&root) {
-                        Ok(mut list) => {
-                            if let Some(warning) =
-                                refresh_statuses(&root, &app.cfg, &tmux, &mut list)
-                            {
-                                app.toast = Some((warning, now_secs()));
-                            }
-                            app.workers = list;
-                        }
-                        Err(e) => app.toast = Some((e, now_secs())),
-                    }
-                    last_refresh = Instant::now();
+            // Expire the toast first: it must not keep triggering the
+            // refresh path, or the dashboard never goes quiet again.
+            if let Some((_, until)) = app.toast.as_ref() {
+                if now_secs() > *until + 4 {
+                    app.toast = None;
+                    dirty = true;
                 }
+            }
+            // Collect an answer first: it is the newest worker list there is,
+            // and applying it may itself need a repaint.
+            let mut applied = false;
+            while let Ok(outcome) = result_rx.try_recv() {
+                refreshing = false;
+                match outcome {
+                    Ok(refresh) => {
+                        if let Some(warning) = refresh.warning {
+                            app.toast = Some((warning, now_secs()));
+                        }
+                        app.workers = refresh.workers;
+                    }
+                    Err(e) => app.toast = Some((e, now_secs())),
+                }
+                applied = true;
+                dirty = true;
+            }
+            // The list handed over by the refresh thread drops its predecessor
+            // here, so this is where the old records' pages land. Release them
+            // rather than letting the resident set track the largest list the
+            // dashboard ever held.
+            if applied {
+                crate::util::release_free_memory();
+            }
+            let refresh_due = last_refresh.elapsed() >= Duration::from_secs(2);
+            let preview_due = last_preview.elapsed() >= Duration::from_millis(1500);
+            if refresh_due && !refreshing {
+                if request_tx.send(()).is_ok() {
+                    refreshing = true;
+                }
+                last_refresh = Instant::now();
+            }
+            if dirty || refresh_due || preview_due {
                 if app.selected >= app.workers.len() && !app.workers.is_empty() {
                     app.selected = app.workers.len() - 1;
                 }
@@ -3093,18 +3154,55 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 } else {
                     app.preview.clear();
                     app.preview_for.clear();
+                    // With nothing selected there is no capture to wait for;
+                    // leaving the timer stale would keep the loop awake.
+                    last_preview = Instant::now();
                 }
                 dirty = true;
             }
             if dirty {
                 let screen = tui::screen_id(&app);
-                let full_clear = screen != last_screen;
-                last_screen = screen;
-                let frame = tui::render(&app, size.0, size.1, full_clear);
-                terminal
-                    .draw(&frame)
-                    .map_err(|e| format!("cannot draw: {}", e))?;
+                if screen != last_screen {
+                    // An overlay changes what the whole screen means: forget
+                    // the cached rows and clear, rather than diffing the old
+                    // picture against the new one.
+                    last_screen = screen;
+                    terminal
+                        .clear_screen()
+                        .map_err(|e| format!("cannot clear: {}", e))?;
+                    painted = None;
+                }
+                let frame = tui::compose(&app, size.0, size.1);
+                let mut out = String::with_capacity(size.0 * 4 + 256);
+                tui::paint(&frame, painted.as_ref(), &mut out);
+                if !out.is_empty() {
+                    terminal
+                        .draw(&out)
+                        .map_err(|e| format!("cannot draw: {}", e))?;
+                }
+                painted = Some(frame);
                 dirty = false;
+            }
+            // Block until the terminal has input or the next refresh is due,
+            // instead of spinning a fixed poll window. The timeout only caps
+            // how long a window resize can go unnoticed; a longer one here
+            // would trade CPU for a laggy resize, which is not a trade worth
+            // making — `poll` costs nothing while it waits.
+            let refresh_in = Duration::from_secs(2)
+                .saturating_sub(last_refresh.elapsed())
+                .min(Duration::from_millis(1500).saturating_sub(last_preview.elapsed()));
+            let mut wait = refresh_in.min(Duration::from_millis(250));
+            if refreshing {
+                // A result may already be waiting on the channel.
+                wait = wait.min(Duration::from_millis(25));
+            }
+            if let Some((_, until)) = app.toast.as_ref() {
+                let toast_in = Duration::from_secs(until + 4)
+                    .saturating_sub(Duration::from_secs(now_secs()));
+                wait = wait.min(toast_in);
+            }
+            if !wait.is_zero() {
+                terminal.wait_readable(wait);
             }
             let bytes = terminal.read_input();
             if !bytes.is_empty() {
@@ -3125,12 +3223,12 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                     dirty = true;
                 }
             }
-            if app.toast.as_ref().is_some_and(|(_, t)| now_secs() > *t + 4) {
-                app.toast = None;
-                dirty = true;
-            }
         }
     })();
+    // Dropping the sender ends the helper's `recv`, so the thread exits before
+    // the terminal is restored.
+    drop(request_tx);
+    let _ = refresh_thread.join();
     terminal.leave_raw();
     result
 }
@@ -3172,6 +3270,10 @@ fn handle_action(
             terminal.suspend();
             let attached = target.attach(&session);
             terminal.resume();
+            // tmux leaves its own input behind (mouse reports, a paste
+            // marker). Drop it before the dashboard reads keys again, or the
+            // next read turns it into commands.
+            let _ = terminal.flush_pending();
             if let Err(e) = attached {
                 app.toast = Some((format!("attach: {}", e), now_secs()));
             }

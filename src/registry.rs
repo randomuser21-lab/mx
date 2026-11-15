@@ -213,10 +213,12 @@ pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
     // next to their parent in the dashboard.
     let order = tree_order(&workers);
     if order.len() == workers.len() {
-        let original = workers;
+        // `tree_order` yields each index once, so this reorders by moving the
+        // records rather than cloning every one of them.
+        let mut slots: Vec<Option<Worker>> = workers.into_iter().map(Some).collect();
         workers = order
             .into_iter()
-            .map(|(i, _)| original[i].clone())
+            .filter_map(|(i, _)| slots[i].take())
             .collect();
     }
     Ok(workers)
@@ -294,16 +296,22 @@ pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(),
         .map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
-/// Merge status channels into the records. Every host-side surface (list,
-/// wait, dashboard, MCP) calls this through `refresh_statuses`, so a worker's
-/// `mx worker status done` reaches `wait_workers` quickly even though the
-/// sandbox could not touch the record. Best effort: a process running inside
-/// the sandbox cannot take the lock, and leaves the channel for the host.
-pub fn apply_status_channels(root: &Path) {
+/// Merge the pending status channels into an already-loaded worker list and
+/// persist the ones that changed. Sandboxed workers cannot write their own
+/// record, so they report through `<root>/.multiplexeur/status/<stem>.status`
+/// and the host applies it here. One pass: the caller has already paid for the
+/// listing. Returns how many records were updated.
+pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker]) -> usize {
     let dir = project_state_dir(root).join("status");
     let Ok(entries) = fs::read_dir(&dir) else {
-        return;
+        return 0;
     };
+    let index: HashMap<String, usize> = workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (file_stem(&w.name), i))
+        .collect();
+    let mut persisted = 0;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|x| x.to_str()) != Some("status") {
@@ -326,10 +334,7 @@ pub fn apply_status_channels(root: &Path) {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(workers) = list(root) else {
-            continue;
-        };
-        let Some(worker) = workers.into_iter().find(|w| file_stem(&w.name) == stem) else {
+        let Some(&i) = index.get(stem) else {
             let _ = fs::remove_file(&path);
             continue;
         };
@@ -337,22 +342,28 @@ pub fn apply_status_channels(root: &Path) {
             .next()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(now_secs);
-        let Ok(_lock) = lock(root) else {
-            continue;
-        };
-        let Ok(Some(mut current)) = find(root, &worker.name) else {
-            continue;
-        };
-        if status != current.status || updated > current.updated {
-            current.status = status.to_string();
-            current.updated = updated.max(current.updated);
-            if save(root, &current).is_ok() {
+        let w = &mut workers[i];
+        if status != w.status || updated > w.updated {
+            let Ok(_lock) = lock(root) else {
+                continue;
+            };
+            let previous = (w.status.clone(), w.updated);
+            w.status = status.to_string();
+            w.updated = updated.max(w.updated);
+            if save(root, w).is_ok() {
                 let _ = fs::remove_file(&path);
+                persisted += 1;
+            } else {
+                // Keep the channel for the next run and leave the in-memory
+                // record as it was, so the caller's snapshot stays truthful.
+                w.status = previous.0;
+                w.updated = previous.1;
             }
         } else {
             let _ = fs::remove_file(&path);
         }
     }
+    persisted
 }
 
 /// Derived file name (without extension) for a worker record. Also used for
@@ -562,31 +573,60 @@ pub fn to_json(worker: &Worker) -> String {
 }
 
 /// Workers ordered depth-first, so the dashboard can render a tree.
+///
+/// Children are bucketed under their parent in one pass and the walk is
+/// iterative, so the cost is linear in the registry size instead of a scan per
+/// parent. A record whose `parent` names nobody is emitted at the root, which
+/// keeps orphans and older-version records visible.
 pub fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
-    let mut result = Vec::new();
-    fn walk(
-        workers: &[Worker],
-        parent: &str,
-        depth: usize,
-        result: &mut Vec<(usize, usize)>,
-        seen: &mut Vec<usize>,
-    ) {
-        for (i, worker) in workers.iter().enumerate() {
-            if worker.parent == parent && !seen.contains(&i) {
-                seen.push(i);
-                result.push((i, depth));
-                walk(workers, &worker.name, depth + 1, result, seen);
-            }
-        }
-    }
-    let mut seen = Vec::new();
-    walk(workers, "", 0, &mut result, &mut seen);
-    // Orphans and records from older versions remain visible at the root.
+    // Bucket 0 is the walk order: roots first, then every record, so an orphan
+    // that hangs off a missing parent still shows up at the root. Every other
+    // bucket is the child list of one worker name, in ascending index order.
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut by_parent: HashMap<&str, usize> = HashMap::new();
     for (i, worker) in workers.iter().enumerate() {
-        if !seen.contains(&i) {
-            result.push((i, 0));
-            seen.push(i);
-            walk(workers, &worker.name, 1, &mut result, &mut seen);
+        if worker.parent.is_empty() {
+            buckets[0].push(i);
+            continue;
+        }
+        let bucket = match by_parent.get(worker.parent.as_str()) {
+            Some(&bucket) => bucket,
+            None => {
+                buckets.push(Vec::new());
+                let bucket = buckets.len() - 1;
+                by_parent.insert(worker.parent.as_str(), bucket);
+                bucket
+            }
+        };
+        buckets[bucket].push(i);
+    }
+    for i in 0..workers.len() {
+        buckets[0].push(i);
+    }
+    let names: Vec<&str> = workers.iter().map(|w| w.name.as_str()).collect();
+
+    let mut seen = vec![false; workers.len()];
+    let mut result = Vec::with_capacity(workers.len());
+    // (bucket, next child, depth). Only unseen records are emitted, so a
+    // record reachable twice - or a parent cycle - cannot loop forever.
+    let mut stack: Vec<(usize, usize, usize)> = vec![(0, 0, 0)];
+    while let Some(&(bucket, position, depth)) = stack.last() {
+        let children = &buckets[bucket];
+        if position >= children.len() {
+            stack.pop();
+            continue;
+        }
+        if let Some(frame) = stack.last_mut() {
+            frame.1 += 1;
+        }
+        let i = children[position];
+        if seen[i] {
+            continue;
+        }
+        seen[i] = true;
+        result.push((i, depth));
+        if let Some(&bucket) = by_parent.get(names[i]) {
+            stack.push((bucket, 0, depth + 1));
         }
     }
     result
@@ -1214,13 +1254,57 @@ mod tests {
         };
         save(&root, &worker).unwrap();
         write_status_channel(&root, "sandboxed", "done").unwrap();
-        apply_status_channels(&root);
+        let mut workers = list(&root).unwrap();
+        merge_status_channels_into(&root, &mut workers);
         let merged = find(&root, "sandboxed").unwrap().unwrap();
         assert_eq!(merged.status, "done");
         // The channel carries a status only: the policy in the record is not
         // something the sandbox can rewrite.
         assert_eq!(merged.mx_tools, Some(vec!["message_parent".into()]));
         assert!(!status_channel(&root, "sandboxed").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_status_channels_into_applies_a_channel_once() {
+        let root = std::env::temp_dir().join(format!(
+            "mx-statusmerge-{}-{}",
+            std::process::id(),
+            crate::util::now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        ensure_state(&root).unwrap();
+        let make = |name: &str| Worker {
+            name: name.into(),
+            harness: "claude".into(),
+            task: "x".into(),
+            dir: PathBuf::from("/tmp"),
+            session: format!("mx-{name}"),
+            created: 1,
+            updated: 1,
+            status: "waiting".into(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
+            objective: String::new(),
+        };
+        save(&root, &make("alpha")).unwrap();
+        save(&root, &make("beta")).unwrap();
+        write_status_channel(&root, "alpha", "done").unwrap();
+        let mut workers = list(&root).unwrap();
+        assert_eq!(merge_status_channels_into(&root, &mut workers), 1);
+        assert_eq!(find(&root, "alpha").unwrap().unwrap().status, "done");
+        assert_eq!(find(&root, "beta").unwrap().unwrap().status, "waiting");
+        assert!(!status_channel(&root, "alpha").exists());
+        // The channel was consumed: a second pass over a fresh listing is a
+        // no-op, so a report is never applied twice.
+        let mut again = list(&root).unwrap();
+        assert_eq!(merge_status_channels_into(&root, &mut again), 0);
         let _ = fs::remove_dir_all(&root);
     }
 

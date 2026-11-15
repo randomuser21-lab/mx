@@ -55,12 +55,31 @@ impl Terminal {
         self.alt = false;
     }
 
+    /// Put the tty in raw mode with a non-blocking read: `min 0 time 0` makes
+    /// `read` return immediately instead of sleeping, so the dashboard decides
+    /// when to wait via [`Terminal::wait_readable`].
     pub fn enter_raw(&mut self) {
         if self.raw {
             return;
         }
-        let _ = stty(&["raw", "-echo", "min", "0", "time", "1"]);
+        let _ = stty(&["raw", "-echo", "min", "0", "time", "0"]);
         self.raw = true;
+    }
+
+    /// Wait until the tty has input, or `timeout` elapses. Returns true when
+    /// input is ready (so the caller may `read_input` without blocking).
+    pub fn wait_readable(&self, timeout: std::time::Duration) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = self.input.as_raw_fd();
+            poll_readable(fd, timeout)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = timeout;
+            true
+        }
     }
 
     pub fn leave_raw(&mut self) {
@@ -86,6 +105,29 @@ impl Terminal {
         self.enter_raw();
     }
 
+    /// Erase the screen and home the cursor, matching what
+    /// [`crate::tui::render`] emits when `full_clear` is true: the caller must
+    /// forget its cached frame whenever this is used, or the next diff would
+    /// be drawn against content that is no longer on screen.
+    pub fn clear_screen(&mut self) -> io::Result<()> {
+        self.output.write_all(b"\x1b[2J\x1b[H\x1b[0m")?;
+        self.output.flush()
+    }
+
+    /// Echo back stray bytes sitting in the tty buffer — a mouse report
+    /// (`\x1b[?1000`), a wheel sequence or a pasted escape delivered while we
+    /// were away, e.g. across a `tmux attach` in [`Terminal::resume`]. Left
+    /// there they would be parsed as key presses and look like commands firing
+    /// by themselves. Reads at most 8 KiB, then stops.
+    pub fn flush_pending(&mut self) -> io::Result<()> {
+        let pending = drain_ready(&self.input, FLUSH_PENDING_MAX);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        self.output.write_all(&pending)?;
+        self.output.flush()
+    }
+
     pub fn read_input(&mut self) -> Vec<u8> {
         let mut buf = [0u8; 4096];
         match self.input.read(&mut buf) {
@@ -99,9 +141,12 @@ impl Terminal {
         self.output.flush()
     }
 
+    /// Window size as `(cols, rows)`. Reads it with the `TIOCGWINSZ` ioctl on
+    /// the tty fd; when that fails, falls back to `COLUMNS`/`LINES`, then
+    /// `(100, 30)`. A zero row or column is rejected.
     pub fn size(&self) -> (usize, usize) {
-        if let Some((r, c)) = stty_size() {
-            return (c, r);
+        if let Some((cols, rows)) = tty_size(&self.input) {
+            return (cols, rows);
         }
         let cols = std::env::var("COLUMNS")
             .ok()
@@ -157,25 +202,120 @@ fn stty_save() -> Option<String> {
     }
 }
 
-fn stty_size() -> Option<(usize, usize)> {
-    let tty = File::open("/dev/tty").ok()?;
-    let out = Command::new("stty")
-        .arg("size")
-        .stdin(Stdio::from(tty))
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout);
-    let mut parts = s.split_whitespace();
-    let rows: usize = parts.next()?.parse().ok()?;
-    let cols: usize = parts.next()?.parse().ok()?;
-    if cols == 0 || rows == 0 {
+/// Reject a zero row or column, as `stty size` used to. Pure, so it can be
+/// tested without a tty. Returns `(cols, rows)`.
+fn winsize_dims(ws_row: u16, ws_col: u16) -> Option<(usize, usize)> {
+    if ws_row == 0 || ws_col == 0 {
         None
     } else {
-        Some((rows, cols))
+        Some((ws_col as usize, ws_row as usize))
     }
+}
+
+#[cfg(target_os = "linux")]
+const TIOCGWINSZ: core::ffi::c_ulong = 0x5413;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Winsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn ioctl(fd: core::ffi::c_int, request: core::ffi::c_ulong, ...) -> core::ffi::c_int;
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct PollFd {
+    fd: core::ffi::c_int,
+    events: core::ffi::c_short,
+    revents: core::ffi::c_short,
+}
+
+#[cfg(target_os = "linux")]
+const POLLIN: core::ffi::c_short = 0x001;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn poll(
+        fds: *mut PollFd,
+        nfds: core::ffi::c_ulong,
+        timeout: core::ffi::c_int,
+    ) -> core::ffi::c_int;
+}
+
+/// True when `fd` has input ready within `timeout`, false on timeout or error.
+#[cfg(target_os = "linux")]
+fn poll_readable(fd: core::ffi::c_int, timeout: std::time::Duration) -> bool {
+    let millis = timeout.as_millis();
+    let timeout_ms: core::ffi::c_int = if millis > core::ffi::c_int::MAX as u128 {
+        core::ffi::c_int::MAX
+    } else {
+        millis as core::ffi::c_int
+    };
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+    rc > 0 && (pfd.revents & POLLIN) != 0
+}
+
+/// Upper bound on what [`Terminal::flush_pending`] will copy out of the tty.
+const FLUSH_PENDING_MAX: usize = 8 * 1024;
+
+/// Collect the bytes readable on `input` right now, at most `max`, stopping at
+/// the first would-block or EOF so a slow terminal can never stall the caller.
+#[cfg(target_os = "linux")]
+fn drain_ready(mut input: &File, max: usize) -> Vec<u8> {
+    use std::os::unix::io::AsRawFd;
+    let fd = input.as_raw_fd();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while out.len() < max {
+        if !poll_readable(fd, std::time::Duration::ZERO) {
+            break;
+        }
+        let want = (max - out.len()).min(buf.len());
+        match input.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drain_ready(_input: &File, _max: usize) -> Vec<u8> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn tty_size(input: &File) -> Option<(usize, usize)> {
+    use std::os::unix::io::AsRawFd;
+    let mut ws = Winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe { ioctl(input.as_raw_fd(), TIOCGWINSZ, &mut ws) };
+    if rc != 0 {
+        return None;
+    }
+    winsize_dims(ws.ws_row, ws.ws_col)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tty_size(_input: &File) -> Option<(usize, usize)> {
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -438,5 +578,68 @@ mod tests {
         let mut p = KeyParser::default();
         let keys = p.push(b"\x1b[200~x X r d q\x1b[201~");
         assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn winsize_rejects_zero_rows_or_cols() {
+        assert_eq!(winsize_dims(30, 100), Some((100, 30)));
+        assert_eq!(winsize_dims(0, 100), None);
+        assert_eq!(winsize_dims(30, 0), None);
+        assert_eq!(winsize_dims(0, 0), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wait_readable_reflects_pipe_input() {
+        use std::io::Write as _;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let mut fds = [0i32; 2];
+        let rc = unsafe { pipe(fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "pipe(2) failed");
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+
+        // Empty pipe, zero timeout: nothing to read.
+        assert!(!poll_readable(read_fd, std::time::Duration::ZERO));
+
+        // After a write the read end reports readable.
+        let mut writer = unsafe { File::from_raw_fd(write_fd) };
+        writer.write_all(b"x").unwrap();
+        assert!(poll_readable(read_fd, std::time::Duration::from_millis(100)));
+        drop(writer);
+
+        // Read end is drained and at EOF; a zero timeout stays false.
+        let mut reader = unsafe { File::from_raw_fd(read_fd) };
+        let mut buf = [0u8; 8];
+        let _ = reader.read(&mut buf);
+        assert!(!poll_readable(reader.as_raw_fd(), std::time::Duration::ZERO));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn flush_pending_drains_and_echoes() {
+        use std::io::Write as _;
+        use std::os::unix::io::FromRawFd;
+
+        let mut fds = [0i32; 2];
+        let rc = unsafe { pipe(fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "pipe(2) failed");
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+
+        let mut writer = unsafe { File::from_raw_fd(write_fd) };
+        // An X10 mouse report: exactly the stray bytes a tmux attach leaves.
+        writer.write_all(b"\x1b[?1000;1;1M").unwrap();
+
+        let reader = unsafe { File::from_raw_fd(read_fd) };
+        assert_eq!(drain_ready(&reader, FLUSH_PENDING_MAX), b"\x1b[?1000;1;1M");
+        // Nothing left, so a second drain must not invent bytes.
+        assert!(drain_ready(&reader, FLUSH_PENDING_MAX).is_empty());
+
+        drop(writer);
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        fn pipe(fds: *mut core::ffi::c_int) -> core::ffi::c_int;
     }
 }
