@@ -662,7 +662,10 @@ pub fn ensure_dir(path: &Path) -> std::io::Result<()> {
         // not pretend to be one.
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            format!("{} exists and is not a directory", path.display()),
+            format!(
+                "{} exists and is not a directory",
+                display_safe(&path.display().to_string(), false)
+            ),
         )),
         Err(_) => fs::create_dir_all(path),
     }

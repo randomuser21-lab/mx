@@ -11,7 +11,7 @@
 //! truncates or deletes the file, because the cursor is what records how much
 //! of it has been read.
 use crate::registry::{self, Json, Worker};
-use crate::util::{atomic_write, ensure_dir};
+use crate::util::{atomic_write, display_safe, ensure_dir};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -52,7 +52,8 @@ impl Cursor {
         let failed = |detail: String| format!("invalid cursor: {}", detail);
         let bytes = base64_decode(text.trim()).map_err(failed)?;
         let text = String::from_utf8(bytes).map_err(|_| failed("not UTF-8".to_string()))?;
-        let value = Json::parse(&text).map_err(|e| failed(format!("not JSON: {}", e)))?;
+        let value = Json::parse(&text)
+            .map_err(|e| failed(format!("not JSON: {}", display_safe(&e, false))))?;
         let obj = value
             .as_object()
             .ok_or_else(|| failed("not an object".to_string()))?;
@@ -197,14 +198,32 @@ pub fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String> {
     }
     let path = outbox_path(worker);
     if let Some(parent) = path.parent() {
-        ensure_dir(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+        ensure_dir(parent).map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&parent.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     }
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
-    writeln!(file, "{}", line).map_err(|e| format!("cannot append to {}: {}", path.display(), e))?;
+        .map_err(|e| {
+            format!(
+                "cannot open {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    writeln!(file, "{}", line).map_err(|e| {
+        format!(
+            "cannot append to {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     Ok(path)
 }
 
@@ -220,7 +239,11 @@ pub fn remove_cursor(root: &Path, name: &str) -> Result<(), String> {
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("cannot remove {}: {}", path.display(), e)),
+        Err(e) => Err(format!(
+            "cannot remove {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )),
     }
 }
 
@@ -256,22 +279,49 @@ pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, 
     };
     warnings.extend(warning);
     let mut file =
-        fs::File::open(&path).map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+        fs::File::open(&path).map_err(|e| {
+            format!(
+                "cannot open {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     let size = file
         .metadata()
-        .map_err(|e| format!("cannot stat {}: {}", path.display(), e))?
+        .map_err(|e| {
+            format!(
+                "cannot stat {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?
         .len();
     if start.byte_offset > size {
         // The worker replaced or truncated the file: the stored position no
         // longer means anything, so restart from the beginning.
-        warnings.push(format!("{}: truncated, cursor reset", path.display()));
+        warnings.push(format!(
+                "{}: truncated, cursor reset",
+                display_safe(&path.display().to_string(), false)
+            ));
         start = Cursor::zero();
     }
     file.seek(SeekFrom::Start(start.byte_offset))
-        .map_err(|e| format!("cannot seek {}: {}", path.display(), e))?;
+        .map_err(|e| {
+            format!(
+                "cannot seek {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     let mut buffer = Vec::new();
     file.read_to_end(&mut buffer)
-        .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        .map_err(|e| {
+            format!(
+                "cannot read {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     // A line counts only once its newline arrived: the worker may be halfway
     // through writing the last one.
     let complete = match buffer.iter().rposition(|b| *b == b'\n') {
@@ -318,7 +368,11 @@ fn load_cursor(root: &Path, name: &str) -> (Cursor, Option<String>) {
         Err(e) => {
             return (
                 Cursor::zero(),
-                Some(format!("cannot read {}: {}", path.display(), e)),
+                Some(format!(
+                    "cannot read {}: {}",
+                    display_safe(&path.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )),
             )
         }
     };
@@ -344,7 +398,7 @@ fn load_cursor(root: &Path, name: &str) -> (Cursor, Option<String>) {
             Cursor::zero(),
             Some(format!(
                 "{}: unreadable inbox cursor, reading from the start",
-                path.display()
+                display_safe(&path.display().to_string(), false)
             )),
         ),
     }
@@ -357,7 +411,13 @@ fn save_cursor(root: &Path, name: &str, cursor: Cursor) -> Result<(), String> {
         "{{\n  \"byte_offset\": {},\n  \"last_line\": {}\n}}\n",
         cursor.byte_offset, cursor.last_line
     );
-    atomic_write(&path, &text).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+    atomic_write(&path, &text).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -393,10 +453,17 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
         if ch == '=' || ch.is_ascii_whitespace() {
             continue;
         }
-        let value =
-            B64.iter()
-                .position(|b| *b as char == ch)
-                .ok_or_else(|| format!("invalid base64 character `{}`", ch))? as u32;
+        let value = B64
+            .iter()
+            .position(|b| *b as char == ch)
+            .ok_or_else(|| {
+                // `--since` is caller-supplied, so the offending character is
+                // argv text: sanitize before it reaches the terminal.
+                format!(
+                    "invalid base64 character `{}`",
+                    display_safe(&ch.to_string(), false)
+                )
+            })? as u32;
         bits = ((bits << 6) | value) & 0xff_ffff;
         held += 6;
         if held >= 8 {

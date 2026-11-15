@@ -1,4 +1,4 @@
-use crate::util::{atomic_write, ensure_dir, now_secs, project_state_dir};
+use crate::util::{atomic_write, display_safe, ensure_dir, now_secs, project_state_dir};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
@@ -93,7 +93,7 @@ pub fn lock(root: &Path) -> Result<RegistryLock, String> {
         .truncate(false)
         .write(true)
         .open(&path)
-        .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+        .map_err(|e| format!("cannot open {}: {}", display_safe(&path.display().to_string(), false), display_safe(&e.to_string(), false)))?;
     // Canonicalise so `/tmp/x` and `/tmp/x/` (or a relative spelling) share
     // one depth entry; otherwise a nested call would wait on our own lock.
     let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -109,7 +109,13 @@ pub fn lock(root: &Path) -> Result<RegistryLock, String> {
             key: Some(key),
         });
     }
-    lock_file(&file).map_err(|e| format!("cannot lock {}: {}", path.display(), e))?;
+    lock_file(&file).map_err(|e| {
+            format!(
+                "cannot lock {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     LOCK_DEPTH.with(|depth| {
         depth.borrow_mut().insert(key.clone(), 1);
     });
@@ -182,7 +188,13 @@ pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
             Ok(e) => e,
             // A broken legacy directory must not hide a healthy registry.
             Err(_) if index > 0 => continue,
-            Err(e) => return Err(format!("cannot read {}: {}", dir.display(), e)),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read {}: {}",
+                    display_safe(&dir.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                ))
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -243,7 +255,13 @@ pub fn save(root: &Path, worker: &Worker) -> Result<(), String> {
     ensure_state(root)?;
     let path = workers_dir(root).join(format!("{}.json", file_stem(&worker.name)));
     let text = to_json(worker);
-    atomic_write(&path, &text).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+    atomic_write(&path, &text).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })
 }
 
 pub fn remove(root: &Path, name: &str) -> Result<(), String> {
@@ -254,7 +272,13 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
             continue;
         }
         let entries =
-            fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))?;
+            fs::read_dir(&dir).map_err(|e| {
+                format!(
+                    "cannot read {}: {}",
+                    display_safe(&dir.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )
+            })?;
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
@@ -268,7 +292,13 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
                 || read_worker(&path).map(|a| a.name == name).unwrap_or(false);
             if matches {
                 fs::remove_file(&path)
-                    .map_err(|e| format!("cannot remove {}: {}", path.display(), e))?;
+                    .map_err(|e| {
+                        format!(
+                            "cannot remove {}: {}",
+                            display_safe(&path.display().to_string(), false),
+                            display_safe(&e.to_string(), false)
+                        )
+                    })?;
             }
         }
     }
@@ -290,10 +320,22 @@ pub fn status_channel(root: &Path, name: &str) -> PathBuf {
 pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(), String> {
     let path = status_channel(root, name);
     if let Some(parent) = path.parent() {
-        ensure_dir(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+        ensure_dir(parent).map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&parent.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     }
     fs::write(&path, format!("{}\n{}\n", status, now_secs()))
-        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
+        .map_err(|e| {
+            format!(
+                "cannot write {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })
 }
 
 /// Merge the pending status channels into an already-loaded worker list and
@@ -377,7 +419,13 @@ pub fn file_stem(name: &str) -> String {
 
 fn read_worker(path: &Path) -> Result<Worker, String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let value = Json::parse(&text).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let value = Json::parse(&text).map_err(|e| {
+        format!(
+            "{}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e, false)
+        )
+    })?;
     let obj = value.as_object().ok_or("agent state is not an object")?;
     let field = |key: &str| {
         obj.iter()

@@ -207,7 +207,7 @@ pub trait HarnessDriver: Sync {
     fn install(&self, name: &str, _root: &Path) -> Result<Vec<PathBuf>, String> {
         Err(format!(
             "`mx install {}` is not supported yet (claude, codex, prime, pi and omp only)",
-            name.to_ascii_lowercase()
+            crate::util::display_safe(&name.to_ascii_lowercase(), false)
         ))
     }
 
@@ -260,8 +260,8 @@ impl HarnessDriver for OmpDriver {
         crate::util::ensure_dir(&dir).map_err(|e| {
             format!(
                 "cannot create OMP session directory {}: {}",
-                dir.display(),
-                e
+                crate::util::display_safe(&dir.display().to_string(), false),
+                crate::util::display_safe(&e.to_string(), false)
             )
         })?;
         let mut args = vec!["--session-dir".to_string(), dir.display().to_string()];

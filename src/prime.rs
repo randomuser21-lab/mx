@@ -220,7 +220,9 @@ pub fn parse_catalog(text: &str) -> Result<Vec<SessionRow>, String> {
 }
 
 fn parse_rows(text: &str, resident: bool) -> Result<Vec<SessionRow>, String> {
-    let value = Json::parse(text)?;
+    // The roster comes from another process and the parser names the
+    // offending character: sanitize the message before it is displayed.
+    let value = Json::parse(text).map_err(|e| crate::util::display_safe(&e, false))?;
     let items = match &value {
         Json::Object(fields) => match field(fields, "sessions") {
             Some(Json::Array(items)) => items,
@@ -313,13 +315,13 @@ pub fn load(harness: &Harness) -> Snapshot {
         Ok(text) => match parse_sessions(&text) {
             Ok(rows) => rows,
             Err(e) => {
-                errors.push(format!("sessions: {}", e));
+                errors.push(format!("sessions: {}", crate::util::display_safe(&e, false)));
                 resident_ready = false;
                 Vec::new()
             }
         },
         Err(e) => {
-            errors.push(format!("sessions: {}", e));
+            errors.push(format!("sessions: {}", crate::util::display_safe(&e, false)));
             resident_ready = false;
             Vec::new()
         }
@@ -328,12 +330,12 @@ pub fn load(harness: &Harness) -> Snapshot {
         Ok(text) => match parse_catalog(&text) {
             Ok(rows) => rows,
             Err(e) => {
-                errors.push(format!("list: {}", e));
+                errors.push(format!("list: {}", crate::util::display_safe(&e, false)));
                 Vec::new()
             }
         },
         Err(e) => {
-            errors.push(format!("list: {}", e));
+            errors.push(format!("list: {}", crate::util::display_safe(&e, false)));
             Vec::new()
         }
     };
@@ -398,7 +400,7 @@ pub fn warning_once(snapshot: &Snapshot) -> Option<String> {
             return None;
         }
         *last = current.clone();
-        current.map(|e| format!("Prime Agent session roster unavailable: {}", e))
+        current.map(|e| format!("Prime Agent session roster unavailable: {}", crate::util::display_safe(&e, false)))
     })
 }
 
@@ -414,8 +416,8 @@ pub fn stop(harness: &Harness, active_session_id: &str) -> Result<(), String> {
     }
     Err(format!(
         "prime-agent stop {} failed: {}",
-        active_session_id,
-        output_message(&output)
+        crate::util::display_safe(active_session_id, false),
+        crate::util::display_safe(&output_message(&output), false)
     ))
 }
 
@@ -492,7 +494,7 @@ fn run_child(mut command: Command, timeout: Duration) -> Result<ChildOutput, Str
                     if stderr.trim().is_empty() {
                         String::new()
                     } else {
-                        format!(": {}", stderr.trim())
+                        format!(": {}", crate::util::display_safe(stderr.trim(), false))
                     }
                 ));
             }
@@ -634,6 +636,21 @@ mod tests {
             mx_tools: None,
             objective: String::new(),
         }
+    }
+
+    #[test]
+    fn roster_parse_errors_are_single_line() {
+        // The roster JSON comes from a subprocess and the parser names the
+        // offending character verbatim, so a newline in that text would forge
+        // an extra line in whatever surface prints the snapshot warning.
+        let err = parse_sessions("{\"sessions\": \"\\u0\n\n\nx\"}").unwrap_err();
+        assert!(!err.contains('\n'), "parse error kept a newline: {err:?}");
+        assert!(!err.contains('\x1b'), "parse error kept an escape: {err:?}");
+        assert!(err.contains("invalid unicode escape"), "{err:?}");
+        let err = parse_catalog("{\"sessions\": \"\\u0\x1b]0;owned\x07\"}").unwrap_err();
+        assert!(!err.contains('\n'), "parse error kept a newline: {err:?}");
+        assert!(!err.contains('\x1b'), "parse error kept an escape: {err:?}");
+        assert!(!err.contains('\x07'), "parse error kept a bell: {err:?}");
     }
 
     #[test]

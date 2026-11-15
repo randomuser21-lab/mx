@@ -394,7 +394,7 @@ impl Server {
                     };
                     let outcome = crate::inbox::read(&self.root, &a, &options)?;
                     for warning in &outcome.warnings {
-                        eprintln!("warning: {}", warning);
+                        eprintln!("warning: {}", crate::util::display_safe(warning, false));
                     }
                     return Ok(format!(
                         "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\nOutbox: {}\nCursor: {}\n\n{}",

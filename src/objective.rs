@@ -10,7 +10,7 @@
 //! `.multiplexeur` is read-only inside a sandbox, so the file is readable from
 //! a sandboxed worker (and the brief reproduces it in full anyway).
 
-use crate::util::{atomic_write, ensure_dir, project_state_dir, truncate_slug};
+use crate::util::{atomic_write, display_safe, ensure_dir, project_state_dir, truncate_slug};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,9 +40,21 @@ pub fn write(root: &Path, slug: &str, text: &str) -> Result<PathBuf, String> {
         return Err("an objective needs a name".to_string());
     }
     let dir = dir(root);
-    ensure_dir(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    ensure_dir(&dir).map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     let path = path(root, slug);
-    atomic_write(&path, text).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    atomic_write(&path, text).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     Ok(path)
 }
 
@@ -90,9 +102,16 @@ pub fn remove(root: &Path, slug: &str) -> Result<(), String> {
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(format!("no objective named `{}`", slug))
+            Err(format!(
+                "no objective named `{}`",
+                display_safe(slug, false)
+            ))
         }
-        Err(e) => Err(format!("cannot remove {}: {}", path.display(), e)),
+        Err(e) => Err(format!(
+            "cannot remove {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )),
     }
 }
 

@@ -52,7 +52,7 @@ impl Tmux {
             .args(args)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("cannot run tmux: {}", e))?;
+            .map_err(|e| format!("cannot run tmux: {}", crate::util::display_safe(&e.to_string(), false)))?;
         Ok(output)
     }
 
@@ -85,7 +85,7 @@ impl Tmux {
         {
             Ok(false)
         } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false))
         }
     }
 
@@ -116,7 +116,7 @@ impl Tmux {
         // exits immediately destroys the session before options are applied.
         let out = self.run(["new-session", "-d", "-s", name, "-c", dir])?;
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
         }
         let target = format!("={}:", name);
         let _ = self.run(["set-option", "-w", "-t", &target, "remain-on-exit", "on"]);
@@ -127,8 +127,8 @@ impl Tmux {
                 let _ = self.run(["kill-session", "-t", &session_target]);
                 return Err(format!(
                     "cannot set {}: {}",
-                    k,
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    crate::util::display_safe(k, false),
+                    crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
                 ));
             }
         }
@@ -136,7 +136,7 @@ impl Tmux {
             let out = self.run(["respawn-pane", "-k", "-t", &target, "-c", dir, command])?;
             if !out.status.success() {
                 let _ = self.run(["kill-session", "-t", &session_target]);
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
             }
             // remain-on-exit needs a few milliseconds to take effect, and a
             // harness that fails instantly still shows pane_dead=0 on the very
@@ -171,7 +171,7 @@ impl Tmux {
                     let _ = self.run(["kill-session", "-t", &session_target]);
                     return Err(format!(
                         "harness exited immediately in `{}`{}{}",
-                        name,
+                        crate::util::display_safe(name, false),
                         if output.trim().is_empty() { "" } else { ": " },
                         crate::util::sanitize_terminal_text(&output)
                             .lines()
@@ -185,7 +185,7 @@ impl Tmux {
         if !self.has_session(name) {
             return Err(format!(
                 "session `{}` exited immediately (check the harness command)",
-                name
+                crate::util::display_safe(name, false)
             ));
         }
         Ok(())
@@ -216,7 +216,7 @@ impl Tmux {
         if out.status.success() {
             Ok(())
         } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false))
         }
     }
 
@@ -231,7 +231,7 @@ impl Tmux {
         if out.status.success() {
             Ok(())
         } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false))
         }
     }
 
@@ -241,7 +241,7 @@ impl Tmux {
             .base()
             .args(["attach-session", "-t", &target])
             .status()
-            .map_err(|e| format!("cannot attach to tmux: {}", e))?;
+            .map_err(|e| format!("cannot attach to tmux: {}", crate::util::display_safe(&e.to_string(), false)))?;
         if status.success() {
             return Ok(());
         }
@@ -259,7 +259,7 @@ impl Tmux {
         if out.status.success() || matches!(self.session_state(session), Ok(false)) {
             Ok(())
         } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false))
         }
     }
 
@@ -278,28 +278,28 @@ impl Tmux {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| format!("cannot run tmux: {}", e))?;
+                .map_err(|e| format!("cannot run tmux: {}", crate::util::display_safe(&e.to_string(), false)))?;
             if let Some(mut stdin) = child.stdin.take() {
                 use std::io::Write;
                 stdin
                     .write_all(text.as_bytes())
-                    .map_err(|e| format!("cannot write tmux buffer: {}", e))?;
+                    .map_err(|e| format!("cannot write tmux buffer: {}", crate::util::display_safe(&e.to_string(), false)))?;
             }
             let loaded = child
                 .wait_with_output()
-                .map_err(|e| format!("cannot load tmux buffer: {}", e))?;
+                .map_err(|e| format!("cannot load tmux buffer: {}", crate::util::display_safe(&e.to_string(), false)))?;
             if !loaded.status.success() {
-                return Err(String::from_utf8_lossy(&loaded.stderr).trim().to_string());
+                return Err(crate::util::display_safe(String::from_utf8_lossy(&loaded.stderr).trim(), false));
             }
             let out = self.run(["paste-buffer", "-d", "-p", "-b", &buffer, "-t", &target])?;
             if !out.status.success() {
                 let _ = self.run(["delete-buffer", "-b", &buffer]);
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
             }
         } else if !text.is_empty() {
             let out = self.run(["send-keys", "-t", &target, "-l", "--", text])?;
             if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
             }
         }
         // A harness TUI that reads the text and the Enter in the same batch
@@ -313,7 +313,7 @@ impl Tmux {
         }
         let out = self.run(["send-keys", "-t", &target, "Enter"])?;
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
         }
         Ok(())
     }
@@ -374,7 +374,7 @@ impl Tmux {
             if lower.contains("no server running") || lower.contains("no sessions") {
                 return Ok(Vec::new());
             }
-            return Err(err.trim().to_string());
+            return Err(crate::util::display_safe(err.trim(), false));
         }
         let mut panes = Vec::new();
         for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -416,6 +416,27 @@ impl Tmux {
             None
         } else {
             Some(tty)
+        }
+    }
+
+    /// Expand one tmux format string for a pane, e.g. `#{session_name}`.
+    ///
+    /// Every tmux call goes through this module, so identity lookups that need
+    /// a specific pane target this instead of spawning `tmux` by hand. Returns
+    /// `None` on a transport error or an empty answer, which callers treat as
+    /// "no answer" rather than a failure.
+    pub fn display_message(&self, pane: &str, format: &str) -> Option<String> {
+        let out = self
+            .run(["display-message", "-p", "-t", pane, format])
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
         }
     }
 }

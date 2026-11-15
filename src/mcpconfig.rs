@@ -2,7 +2,7 @@
 //! requiring writes to the user's global config directories.
 use crate::config::Config;
 use crate::registry::{self, Json};
-use crate::util::atomic_write;
+use crate::util::{atomic_write, display_safe};
 use std::path::{Path, PathBuf};
 
 pub fn mx_binary() -> PathBuf {
@@ -72,7 +72,13 @@ pub(crate) fn codex_home() -> Result<PathBuf, String> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
         .ok_or("cannot locate CODEX_HOME or HOME")?;
     crate::util::ensure_dir(&home)
-        .map_err(|e| format!("cannot create {}: {}", home.display(), e))?;
+        .map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&home.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     Ok(home)
 }
 
@@ -117,8 +123,20 @@ fn write_codex_profile_in(
         toml_string(&dir.display().to_string())
     );
     crate::util::ensure_dir(home)
-        .map_err(|e| format!("cannot create {}: {}", home.display(), e))?;
-    atomic_write(&file, &body).map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+        .map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&home.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    atomic_write(&file, &body).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     Ok(Some(file))
 }
 
@@ -348,7 +366,13 @@ pub fn write_instructions(root: &Path, file_name: &str) -> Result<PathBuf, Strin
     } else {
         format!("{}\n\n{}", existing.trim_end(), block)
     };
-    atomic_write(&path, &body).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    atomic_write(&path, &body).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     Ok(path)
 }
 
@@ -417,13 +441,23 @@ pub(crate) fn claude_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup,
         ));
     if let Some(parent_dir) = file.parent() {
         crate::util::ensure_dir(parent_dir)
-            .map_err(|e| format!("cannot create {}: {}", parent_dir.display(), e))?;
+            .map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&parent_dir.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     }
     atomic_write(
         &file,
         &claude_mcp_json(&mx_s, ctx.root, ctx.worker, ctx.parent, ctx.socket),
     )
-    .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+    .map_err(|e| format!(
+            "cannot write {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        ))?;
     Ok(McpSetup {
         args: vec![
             // `=` form: both flags are variadic, so a separate value makes
@@ -446,13 +480,29 @@ pub(crate) fn prime_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, 
     let file = prime_settings_path()?;
     if let Some(parent_dir) = file.parent() {
         crate::util::ensure_dir(parent_dir)
-            .map_err(|e| format!("cannot create {}: {}", parent_dir.display(), e))?;
+            .map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&parent_dir.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     }
     let existing = std::fs::read_to_string(&file).unwrap_or_default();
     let body = merge_prime_settings(&existing, &mx_s)
-        .map_err(|e| format!("cannot update {}: {}", file.display(), e))?;
+        .map_err(|e| {
+            format!(
+                "cannot update {}: {}",
+                display_safe(&file.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     atomic_write(&file, &body)
-        .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+        .map_err(|e| format!(
+            "cannot write {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        ))?;
     Ok(McpSetup {
         args: vec![],
         files: vec![file],
@@ -547,10 +597,20 @@ pub(crate) fn omp_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, St
     }
     let dir = crate::util::project_state_dir(ctx.root).join("omp");
     crate::util::ensure_dir(&dir)
-        .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+        .map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     let file = dir.join("mx-omp.ts");
     atomic_write(&file, &omp_extension_body(&mx_s))
-        .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+        .map_err(|e| format!(
+            "cannot write {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        ))?;
     Ok(McpSetup {
         args: vec!["-e".into(), file.display().to_string()],
         files: vec![file],
@@ -566,7 +626,13 @@ pub(crate) fn pi_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, Str
     let mx_s = ctx.mx();
     let dir = crate::util::project_state_dir(ctx.root).join("pi");
     crate::util::ensure_dir(&dir)
-        .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+        .map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     let file = dir.join("mx-pi.ts");
     write_pi_extension(&file, &mx_s)?;
     let mcp_file = write_pi_mcp_config(ctx.root, &mx_s)?;
@@ -587,7 +653,13 @@ pub(crate) fn write_pi_extension(path: &Path, mx: &str) -> Result<(), String> {
         &mx.replace('\\', "\\\\").replace('"', "\\\""),
         1,
     );
-    atomic_write(path, &body).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+    atomic_write(path, &body).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })
 }
 
 /// The shared project entry. Pi expands `${VAR}` in `env` values, not in
@@ -625,22 +697,39 @@ pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, Stri
     let path = root.join(PI_MCP_FILE);
     if let Some(dir) = path.parent() {
         crate::util::ensure_dir(dir)
-            .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+            .map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     }
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let mut parsed = if existing.trim().is_empty() {
         Json::Object(Vec::new())
     } else {
-        Json::parse(&existing).map_err(|e| format!("{}: {}", path.display(), e))?
+        Json::parse(&existing).map_err(|e| {
+            format!(
+                "{}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e, false)
+            )
+        })?
     };
     let top = parsed
         .as_object_mut()
-        .ok_or_else(|| format!("{}: expected a JSON object", path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "{}: expected a JSON object",
+                display_safe(&path.display().to_string(), false)
+            )
+        })?;
     let servers = match object_get_mut(top, "mcpServers") {
         Some(value) => value.as_object_mut().ok_or_else(|| {
             format!(
                 "{}: expected \"mcpServers\" to be an object",
-                path.display()
+                display_safe(&path.display().to_string(), false)
             )
         })?,
         None => {
@@ -656,7 +745,13 @@ pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, Stri
         None => servers.push(("mx".into(), entry)),
     }
     let body = format!("{}\n", json_pretty(&parsed, 0));
-    atomic_write(&path, &body).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    atomic_write(&path, &body).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     Ok(path)
 }
 
@@ -758,7 +853,9 @@ pub(crate) fn merge_mcp_servers_json(
     let mut value = if existing.trim().is_empty() {
         Json::Object(Vec::new())
     } else {
-        Json::parse(existing)?
+        // The parser names the offending character, and the file is the
+        // user's: sanitize before the message reaches the terminal.
+        Json::parse(existing).map_err(|e| display_safe(&e, false))?
     };
     let Json::Object(ref mut top) = value else {
         return Err(".mcp.json must contain a JSON object".to_string());
@@ -838,7 +935,7 @@ pub(crate) fn merge_prime_settings(existing: &str, mx: &str) -> Result<String, S
     let mut value = if existing.trim().is_empty() {
         Json::Object(Vec::new())
     } else {
-        Json::parse(existing)?
+        Json::parse(existing).map_err(|e| display_safe(&e, false))?
     };
     let Json::Object(ref mut top) = value else {
         return Err("settings.json must contain a JSON object".to_string());
@@ -961,9 +1058,19 @@ pub(crate) fn install_for(
                 root,
                 None,
             )
-            .map_err(|e| format!("cannot update {}: {}", file.display(), e))?;
+            .map_err(|e| {
+            format!(
+                "cannot update {}: {}",
+                display_safe(&file.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
             atomic_write(&file, &body)
-                .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+                .map_err(|e| format!(
+            "cannot write {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        ))?;
             let mut files = vec![file];
             // Claude Code reads CLAUDE.md as its project memory file.
             files.push(write_instructions(root, "CLAUDE.md")?);
@@ -975,13 +1082,21 @@ pub(crate) fn install_for(
             // launch uses.
             let file = prime_settings_path()?;
             crate::util::ensure_dir(file.parent().unwrap()).map_err(|e| {
-                format!("cannot create {}: {}", file.parent().unwrap().display(), e)
+                format!(
+                    "cannot create {}: {}",
+                    display_safe(&file.parent().unwrap().display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )
             })?;
             let existing = std::fs::read_to_string(&file).unwrap_or_default();
             let mx = mx_binary().display().to_string();
             let body = merge_prime_settings(&existing, &mx)?;
             atomic_write(&file, &body)
-                .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+                .map_err(|e| format!(
+            "cannot write {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        ))?;
             let mut files = vec![file];
             files.push(write_instructions(root, "AGENTS.md")?);
             Ok(files)
@@ -1010,7 +1125,13 @@ pub(crate) fn install_for(
             // ignores it as mcp_servers.mx.developer_instructions.
             let body = rewrite_codex_config(&existing, &block, &prompt_note());
             atomic_write(&config, &body)
-                .map_err(|e| format!("cannot write {}: {}", config.display(), e))?;
+                .map_err(|e| {
+                format!(
+                    "cannot write {}: {}",
+                    display_safe(&config.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )
+            })?;
             let mut files = vec![config];
             files.push(write_instructions(root, "AGENTS.md")?);
             Ok(files)
@@ -1019,10 +1140,20 @@ pub(crate) fn install_for(
             let dir = root.join(".omp").join("extensions");
             let mx_path = mx_binary().display().to_string();
             crate::util::ensure_dir(&dir)
-                .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+                .map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
             let file = dir.join("mx-omp.ts");
             atomic_write(&file, &omp_extension_body(&mx_path))
-            .map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+            .map_err(|e| format!(
+            "cannot write {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        ))?;
             let mut files = vec![file];
             files.push(write_instructions(root, "AGENTS.md")?);
             Ok(files)
@@ -1034,7 +1165,13 @@ pub(crate) fn install_for(
             // the project, including one launched outside mx.
             let dir = root.join(".pi").join("extensions");
             crate::util::ensure_dir(&dir)
-                .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+                .map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
             let file = dir.join("mx-pi.ts");
             write_pi_extension(&file, &mx_binary().display().to_string())?;
             let mcp_file = write_pi_mcp_config(root, &mx_binary().display().to_string())?;
@@ -1044,7 +1181,7 @@ pub(crate) fn install_for(
         }
         _ => Err(format!(
             "`mx install {}` is not supported yet (claude, codex, prime, pi and omp only)",
-            name.to_ascii_lowercase()
+            crate::util::display_safe(&name.to_ascii_lowercase(), false)
         )),
     }
 }

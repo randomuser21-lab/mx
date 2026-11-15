@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 
 use crate::mcpconfig::TOOL_NAMES;
+use crate::util::display_safe;
 
 /// The preset the CLI calls `parent-only`: report to the parent and nothing
 /// else.
@@ -82,7 +83,7 @@ impl ToolPolicy {
         for raw in spec.split(',') {
             let name = raw.trim();
             if name.is_empty() {
-                return Err(format!("empty tool name in `{}`", spec));
+                return Err(format!("empty tool name in `{}`", display_safe(spec, false)));
             }
             if name == STATUS_SELF {
                 if plain_status {
@@ -109,7 +110,7 @@ impl ToolPolicy {
             if !is_known_tool(name) {
                 return Err(format!(
                     "unknown mx tool `{}` (known: {})",
-                    name,
+                    display_safe(name, false),
                     known_tools().join(", ")
                 ));
             }

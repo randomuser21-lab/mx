@@ -1,7 +1,7 @@
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
-use crate::util::{random_id, truncate_slug};
+use crate::util::{display_safe, random_id, truncate_slug};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -211,32 +211,38 @@ pub fn spawn(
     {
         return Err(format!(
             "session `{}` is already used by `{}`; choose a more distinctive name",
-            session, occupant.name
+            display_safe(&session, false),
+            display_safe(&occupant.name, false)
         ));
     }
     if tmux.has_session(&session) {
         return Err(format!(
             "tmux session `{}` already exists but is not tracked; close it or choose another name",
-            session
+            display_safe(&session, false)
         ));
     }
     let dir = request.dir.unwrap_or_else(|| root.to_path_buf());
     if !dir.is_dir() {
         return Err(format!(
             "working directory does not exist: {}",
-            dir.display()
+            display_safe(&dir.display().to_string(), false)
         ));
     }
     let dir = dir
         .canonicalize()
-        .map_err(|e| format!("cannot resolve working directory: {}", e))?;
+        .map_err(|e| {
+            format!(
+                "cannot resolve working directory: {}",
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     let harness = cfg.harness(&request.harness).ok_or_else(|| {
         format!(
             "unknown harness `{}` (available: {})",
-            request.harness,
+            display_safe(&request.harness, false),
             cfg.harnesses
                 .iter()
-                .map(|h| h.name.as_str())
+                .map(|h| display_safe(&h.name, false))
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -299,8 +305,8 @@ pub fn spawn(
             if !requested.is_subset_of(&inherited_tools) {
                 return Err(format!(
                     "tool policy `{}` widens what this worker's parent allows (allowed: {})",
-                    spec.trim(),
-                    inherited_tools.describe()
+                    display_safe(spec.trim(), false),
+                    display_safe(&inherited_tools.describe(), false)
                 ));
             }
             requested
@@ -502,14 +508,20 @@ pub fn spawn(
         if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
             crate::sandbox::teardown_network(root, &session);
         }
-        return Err(format!("cannot save agent state: {}", e));
+        return Err(format!(
+            "cannot save agent state: {}",
+            display_safe(&e, false)
+        ));
     }
     if let Err(e) = tmux.new_session(&session, dir.to_str().unwrap_or(""), &command, &envs) {
         let _ = crate::registry::remove(root, &agent.name);
         if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
             crate::sandbox::teardown_network(root, &session);
         }
-        return Err(format!("cannot create tmux session: {}", e));
+        return Err(format!(
+            "cannot create tmux session: {}",
+            display_safe(&e, false)
+        ));
     }
 
     let mut warnings = Vec::new();
@@ -529,7 +541,10 @@ pub fn spawn(
     }
     if !orchestrator.is_empty() && !cfg.general.return_key.trim().is_empty() {
         if let Err(e) = tmux.bind_return_key(cfg.general.return_key.trim(), &orchestrator) {
-            warnings.push(format!("could not bind tmux return key: {}", e));
+            warnings.push(format!(
+                "could not bind tmux return key: {}",
+                display_safe(&e, false)
+            ));
         }
     }
     // Prime discovery polls the daemon for up to ten seconds. Do not hold the
@@ -572,17 +587,18 @@ pub fn spawn(
                         }
                         Err(e) => warnings.push(format!(
                             "could not persist Prime session identity for `{}`: {}",
-                            current.name, e
+                            display_safe(&current.name, false),
+                            display_safe(&e, false)
                         )),
                     }
                 }
                 Some(_) => warnings.push(format!(
                     "`{}` was replaced before its Prime identity could be recorded",
-                    updated.name
+                    display_safe(&updated.name, false)
                 )),
                 None => warnings.push(format!(
                     "`{}` was removed before its Prime identity could be recorded",
-                    updated.name
+                    display_safe(&updated.name, false)
                 )),
             }
         }
@@ -790,12 +806,19 @@ pub fn spawn_team(
     for (i, request) in requests.iter().enumerate() {
         let name = request.name.trim().to_string();
         check_name(&name)
-            .map_err(|e| format!("worker {} (`{}`) is invalid: {}", i + 1, name, e))?;
+            .map_err(|e| {
+                format!(
+                    "worker {} (`{}`) is invalid: {}",
+                    i + 1,
+                    display_safe(&name, false),
+                    display_safe(&e, false)
+                )
+            })?;
         if requests[..i].iter().any(|r| r.name.trim() == name) {
             return Err(format!(
                 "worker {} repeats the name `{}`; names must be unique inside a team",
                 i + 1,
-                name
+                display_safe(&name, false)
             ));
         }
         if requests[i].task.trim().is_empty() {
@@ -803,18 +826,18 @@ pub fn spawn_team(
                 "worker {} (`{}`) has no task; a team member with nothing to do \
                  cannot report anything back",
                 i + 1,
-                name
+                display_safe(&name, false)
             ));
         }
         if cfg.harness(&request.harness).is_none() {
             return Err(format!(
                 "worker {} (`{}`) names unknown harness `{}` (available: {})",
                 i + 1,
-                name,
-                request.harness,
+                display_safe(&name, false),
+                display_safe(&request.harness, false),
                 cfg.harnesses
                     .iter()
-                    .map(|h| h.name.as_str())
+                    .map(|h| display_safe(&h.name, false))
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -840,12 +863,17 @@ pub fn spawn_team(
     if !dir.is_dir() {
         return Err(format!(
             "working directory does not exist: {}",
-            dir.display()
+            display_safe(&dir.display().to_string(), false)
         ));
     }
     let dir = dir
         .canonicalize()
-        .map_err(|e| format!("cannot resolve working directory: {}", e))?;
+        .map_err(|e| {
+            format!(
+                "cannot resolve working directory: {}",
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     if requests
         .iter()
         .any(|r| r.dir.as_ref().is_some_and(|d| d != &dir))
@@ -866,9 +894,9 @@ pub fn spawn_team(
             return Err(format!(
                 "worker {} (`{}`) maps to session `{}`, already used by `{}`",
                 i + 1,
-                requests[i].name.trim(),
-                session,
-                occupant.name
+                display_safe(requests[i].name.trim(), false),
+                display_safe(&session, false),
+                display_safe(&occupant.name, false)
             ));
         }
         if sessions[..i].contains(session) {
@@ -893,7 +921,7 @@ pub fn spawn_team(
         if tmux.has_session(tmux_session) {
             return Err(format!(
                 "tmux session `{}` already exists but is not tracked; close it or choose another name",
-                tmux_session
+                display_safe(tmux_session, false)
             ));
         }
     }
@@ -915,13 +943,19 @@ pub fn spawn_team(
     for request in &requests {
         if let Some(spec) = request.mx_tools.as_deref() {
             let requested = crate::policy::ToolPolicy::parse(spec)
-                .map_err(|e| format!("worker `{}`: {}", request.name.trim(), e))?;
+                .map_err(|e| {
+                    format!(
+                        "worker `{}`: {}",
+                        display_safe(request.name.trim(), false),
+                        display_safe(&e, false)
+                    )
+                })?;
             if !requested.is_subset_of(&inherited) {
                 return Err(format!(
                     "worker `{}`: tool policy `{}` widens what its parent allows (allowed: {})",
-                    request.name.trim(),
-                    spec.trim(),
-                    inherited.describe()
+                    display_safe(request.name.trim(), false),
+                    display_safe(spec.trim(), false),
+                    display_safe(&inherited.describe(), false)
                 ));
             }
         }
@@ -1010,7 +1044,8 @@ fn discover_prime_identity(
                 None,
                 Some(format!(
                     "{} has no recorded Prime session yet: {}",
-                    agent.name, error
+                    display_safe(&agent.name, false),
+                    display_safe(&error, false)
                 )),
             );
         }
@@ -1025,7 +1060,7 @@ fn discover_prime_identity(
                     None,
                     Some(format!(
                         "{}: several Prime sessions match; refusing to guess",
-                        agent.name
+                        display_safe(&agent.name, false)
                     )),
                 )
             }
@@ -1036,7 +1071,7 @@ fn discover_prime_identity(
                 None,
                 Some(format!(
                     "{}: Prime session not discovered within 10s; will retry on refresh",
-                    agent.name
+                    display_safe(&agent.name, false)
                 )),
             );
         }
@@ -1154,8 +1189,9 @@ pub fn restart_with(
     mx_tools: Option<String>,
 ) -> Result<Worker, String> {
     let lock = crate::registry::lock(root)?;
-    let original = crate::registry::find(root, name)?
-        .ok_or_else(|| format!("worker `{}` does not exist", name))?;
+    let original = crate::registry::find(root, name)?.ok_or_else(|| {
+        format!("worker `{}` does not exist", display_safe(name, false))
+    })?;
     let mut candidate = original.clone();
     if let Some(sandbox) = sandbox {
         candidate.sandbox = if sandbox.trim() == "none" {
@@ -1177,26 +1213,26 @@ pub fn restart_with(
     if !candidate.dir.is_dir() {
         return Err(format!(
             "working directory no longer exists: {}",
-            candidate.dir.display()
+            display_safe(&candidate.dir.display().to_string(), false)
         ));
     }
     if cfg.harness(&candidate.harness).is_none() {
         return Err(format!(
             "harness `{}` is no longer configured; edit .multiplexeur/config.toml",
-            candidate.harness
+            display_safe(&candidate.harness, false)
         ));
     }
     if !candidate.sandbox.trim().is_empty() && candidate.sandbox.trim() != "none" {
         if cfg.sandbox(candidate.sandbox.trim()).is_none() {
             return Err(format!(
                 "unknown sandbox `{}` (available: {})",
-                candidate.sandbox.trim(),
+                display_safe(candidate.sandbox.trim(), false),
                 if cfg.sandboxes.is_empty() {
                     "none configured; add [sandboxes.NAME] to .multiplexeur/config.toml".to_string()
                 } else {
                     cfg.sandboxes
                         .iter()
-                        .map(|s| s.name.as_str())
+                        .map(|s| display_safe(&s.name, false))
                         .collect::<Vec<_>>()
                         .join(", ")
                 }
@@ -1208,8 +1244,8 @@ pub fn restart_with(
     if !requested.is_subset_of(&inherited) {
         return Err(format!(
             "tool policy `{}` widens what this worker's parent allows (allowed: {})",
-            requested.spec(),
-            inherited.describe()
+            display_safe(&requested.spec(), false),
+            display_safe(&inherited.describe(), false)
         ));
     }
     let target = tmux_for(&candidate);
@@ -1219,7 +1255,8 @@ pub fn restart_with(
         Err(e) => {
             return Err(format!(
                 "cannot check tmux session `{}`: {}",
-                candidate.session, e
+                display_safe(&candidate.session, false),
+                display_safe(&e, false)
             ))
         }
     }
@@ -1276,7 +1313,11 @@ pub fn refresh_statuses(
                 unavailable.insert(socket.clone());
                 if tmux_warning.is_none() {
                     tmux_warning =
-                        Some(format!("tmux sessions on `{}` unavailable: {}", socket, e));
+                        Some(format!(
+                    "tmux sessions on `{}` unavailable: {}",
+                    display_safe(&socket, false),
+                    display_safe(&e, false)
+                ));
                 }
             }
         }
@@ -1405,7 +1446,7 @@ fn respawn_record(
         if !unchanged {
             return Err(format!(
                 "worker `{}` changed while restoring; left it alone",
-                old.name
+                display_safe(&old.name, false)
             ));
         }
     }
@@ -1414,13 +1455,13 @@ fn respawn_record(
     if !old.dir.is_dir() {
         return Err(format!(
             "working directory no longer exists: {}",
-            old.dir.display()
+            display_safe(&old.dir.display().to_string(), false)
         ));
     }
     let harness = cfg.harness(&old.harness).ok_or_else(|| {
         format!(
             "harness `{}` is no longer configured; edit .multiplexeur/config.toml",
-            old.harness
+            display_safe(&old.harness, false)
         )
     })?;
     let prime_resume = !fresh
@@ -1537,7 +1578,8 @@ pub fn restore(root: &Path, cfg: &Config, _tmux: &Tmux) -> Result<Vec<Restored>,
                     name: worker.name,
                     result: Err(format!(
                         "cannot check tmux session `{}`: {}",
-                        worker.session, e
+                        display_safe(&worker.session, false),
+                        display_safe(&e, false)
                     )),
                 });
                 continue;
@@ -1560,7 +1602,13 @@ pub fn restore(root: &Path, cfg: &Config, _tmux: &Tmux) -> Result<Vec<Restored>,
             continue;
         }
         let result = respawn_record(root, cfg, &handle, &current, true, false, Some(&current))
-            .map(|w| format!("{} ({})", w.name, w.session));
+            .map(|w| {
+                format!(
+                    "{} ({})",
+                    display_safe(&w.name, false),
+                    display_safe(&w.session, false)
+                )
+            });
         out.push(Restored {
             name: current.name,
             result,
@@ -1591,7 +1639,12 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
             crate::inbox::remove_cursor(root, name)?;
             return Ok(());
         }
-        None => return Err(format!("worker `{}` does not exist", name)),
+        None => {
+            return Err(format!(
+                "worker `{}` does not exist",
+                display_safe(name, false)
+            ))
+        }
     };
     // Children are separate tmux sessions and separate records. Closing a
     // parent without them would leave orphans that keep running and keep
@@ -1616,7 +1669,10 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
                 continue;
             }
             let harness = cfg.harness(&worker.harness).ok_or_else(|| {
-                format!("Prime harness `{}` is no longer configured", worker.harness)
+                format!(
+                    "Prime harness `{}` is no longer configured",
+                    display_safe(&worker.harness, false)
+                )
             })?;
             let snapshot = crate::prime::load(harness);
             prime.insert(worker.harness.clone(), (harness.clone(), snapshot));
@@ -1634,7 +1690,8 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
                     .unwrap_or_else(|| "sessions --json failed".to_string());
                 return Err(format!(
                     "cannot resolve {}'s Prime session before stop: {} (pane and record kept)",
-                    worker.name, error
+                    display_safe(&worker.name, false),
+                    display_safe(&error, false)
                 ));
             }
             if let Some(active_id) = snapshot.active_session_id(&worker) {
@@ -1644,7 +1701,8 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
                 crate::prime::stop(harness, active_id).map_err(|e| {
                     format!(
                         "cannot stop {}'s Prime session: {} (pane and record kept)",
-                        worker.name, e
+                        display_safe(&worker.name, false),
+                        display_safe(&e, false)
                     )
                 })?;
             }
@@ -1656,7 +1714,8 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
             Err(e) => {
                 return Err(format!(
                     "cannot check tmux session `{}`: {}",
-                    worker.session, e
+                    display_safe(&worker.session, false),
+                    display_safe(&e, false)
                 ))
             }
         }
@@ -1829,7 +1888,14 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &w.name == name));
             if !unknown.is_empty() && started.elapsed() >= std::time::Duration::from_secs(2) {
-                return Err(format!("unknown worker `{}`", unknown.join(", ")));
+                return Err(format!(
+                    "unknown worker `{}`",
+                    unknown
+                        .iter()
+                        .map(|n| display_safe(n, false))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
         }
         let has_prime = workers.iter().any(|w| wants_prime(w));
@@ -1854,7 +1920,13 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
         for (socket, handle) in &handles {
             let panes = handle
                 .panes_state()
-                .map_err(|e| format!("cannot list tmux panes on socket `{}`: {}", socket, e))?;
+                .map_err(|e| {
+                    format!(
+                        "cannot list tmux panes on socket `{}`: {}",
+                        display_safe(socket, false),
+                        display_safe(&e, false)
+                    )
+                })?;
             for (session, pane) in panes {
                 if !pane.dead {
                     alive.insert((socket.clone(), session));
@@ -1948,7 +2020,14 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
         let waiting_on_unknown = !unknown.is_empty() && now < deadline;
         if (still_working.is_empty() && !waiting_on_unknown) || now >= deadline {
             if !unknown.is_empty() {
-                return Err(format!("unknown worker `{}`", unknown.join(", ")));
+                return Err(format!(
+                    "unknown worker `{}`",
+                    unknown
+                        .iter()
+                        .map(|n| display_safe(n, false))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
             let finished: Vec<String> = workers
                 .iter()
@@ -1977,13 +2056,13 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
                         (false, Some(parent)) => format!(
                             "objective `{}` and parent `{}`",
                             crate::objective::slug(&request.objective),
-                            parent
+                            display_safe(parent, false)
                         ),
                         (false, None) => format!(
                             "objective `{}`",
                             crate::objective::slug(&request.objective)
                         ),
-                        (true, Some(parent)) => format!("parent `{}`", parent),
+                        (true, Some(parent)) => format!("parent `{}`", display_safe(parent, false)),
                         (true, None) => "the selector".to_string(),
                     }
                     .as_str()
@@ -2013,14 +2092,16 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
     if !ALLOWED.contains(&status) {
         return Err(format!(
             "invalid status `{}` (use {})",
-            status,
+            display_safe(status, false),
             ALLOWED.join(", ")
         ));
     }
     let outcome = (|| -> Result<Worker, String> {
         let _lock = crate::registry::lock(root)?;
         let mut agent = crate::registry::find(root, name)?
-            .ok_or_else(|| format!("agent `{}` does not exist", name))?;
+            .ok_or_else(|| {
+                format!("agent `{}` does not exist", display_safe(name, false))
+            })?;
         agent.status = status.to_string();
         agent.updated = crate::util::now_secs();
         crate::registry::save(root, &agent)?;
@@ -2060,11 +2141,15 @@ pub fn send(root: &Path, _tmux: &Tmux, name: &str, text: &str) -> Result<Worker,
         return Err("message cannot be empty".to_string());
     }
     let _lock = crate::registry::lock(root)?;
-    let mut agent = crate::registry::find(root, name)?
-        .ok_or_else(|| format!("worker `{}` does not exist", name))?;
+    let mut agent = crate::registry::find(root, name)?.ok_or_else(|| {
+        format!("worker `{}` does not exist", display_safe(name, false))
+    })?;
     let target = tmux_for(&agent);
     if !target.session_live(&agent.session) {
-        return Err(format!("worker `{}` is not running", agent.name));
+        return Err(format!(
+            "worker `{}` is not running",
+            display_safe(&agent.name, false)
+        ));
     }
     target.send_text(&agent.session, text)?;
     agent.status = "running".to_string();

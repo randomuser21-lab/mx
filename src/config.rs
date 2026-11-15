@@ -1,4 +1,4 @@
-use crate::util::{global_config_path, project_config_path, shell_quote};
+use crate::util::{display_safe, global_config_path, project_config_path, shell_quote};
 use std::fs;
 use std::path::Path;
 
@@ -389,18 +389,21 @@ impl Config {
                 return Err("a sandbox has an empty name".to_string());
             }
             if s.command.trim().is_empty() {
-                return Err(format!("sandbox `{}` has an empty command", s.name));
+                return Err(format!(
+                    "sandbox `{}` has an empty command",
+                    display_safe(&s.name, false)
+                ));
             }
             if s.read_only.is_empty() {
                 return Err(format!(
                     "sandbox `{}` needs at least one read-only path (usually \"/\")",
-                    s.name
+                    display_safe(&s.name, false)
                 ));
             }
             if !s.allow_domains.is_empty() && !s.network.is_filtered() {
                 return Err(format!(
                     "sandbox `{}` has allow_domains but network is not \"filtered\"",
-                    s.name
+                    display_safe(&s.name, false)
                 ));
             }
         }
@@ -409,10 +412,10 @@ impl Config {
         {
             return Err(format!(
                 "default_sandbox `{}` is not configured (available: {})",
-                self.general.default_sandbox,
+                display_safe(&self.general.default_sandbox, false),
                 self.sandboxes
                     .iter()
-                    .map(|s| s.name.as_str())
+                    .map(|s| display_safe(&s.name, false))
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -423,7 +426,10 @@ impl Config {
                 return Err("a harness has an empty name".to_string());
             }
             if h.command.trim().is_empty() {
-                return Err(format!("harness `{}` has an empty command", h.name));
+                return Err(format!(
+                    "harness `{}` has an empty command",
+                    display_safe(&h.name, false)
+                ));
             }
             // Older mx versions passed the brief to OMP through
             // --append-system-prompt, which masked .omp/APPEND_SYSTEM.md.
@@ -441,10 +447,10 @@ impl Config {
         {
             return Err(format!(
                 "default_harness `{}` is not configured (available: {})",
-                self.general.default_harness,
+                display_safe(&self.general.default_harness, false),
                 self.harnesses
                     .iter()
-                    .map(|h| h.name.as_str())
+                    .map(|h| display_safe(&h.name, false))
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -461,7 +467,7 @@ impl Config {
         {
             return Err(format!(
                 "invalid session_prefix `{}`: use letters, digits, - and _",
-                self.general.session_prefix
+                display_safe(&self.general.session_prefix, false)
             ));
         }
         if !self.general.return_key.is_empty()
@@ -471,7 +477,7 @@ impl Config {
         {
             return Err(format!(
                 "invalid tmux return_key `{}`: use a single key such as O",
-                self.general.return_key
+                display_safe(&self.general.return_key, false)
             ));
         }
         Ok(())
@@ -607,8 +613,20 @@ impl Harness {
 
 fn parse_file(path: &Path) -> Result<Layer, String> {
     let content =
-        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    parse(&content).map_err(|e| format!("{}: {}", path.display(), e))
+        fs::read_to_string(path).map_err(|e| {
+            format!(
+                "cannot read {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    parse(&content).map_err(|e| {
+            format!(
+                "{}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })
 }
 
 fn parse(content: &str) -> Result<Layer, String> {
@@ -730,7 +748,7 @@ fn apply_value(
                 other => {
                     return Err(format!(
                         "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox)",
-                        line_no, other
+                        line_no, display_safe(other, false)
                     ))
                 }
             }
@@ -802,7 +820,7 @@ fn apply_value(
                 other => {
                     return Err(format!(
                         "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, allow_domains, devices, unshare_user, unshare_cgroup, mask_sockets, protect_repo, extra_args)",
-                        line_no, other, name
+                        line_no, display_safe(other, false), display_safe(name, false)
                     ))
                 }
             }
@@ -835,7 +853,7 @@ fn apply_value(
                 other => {
                     return Err(format!(
                         "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args, resume_args)",
-                        line_no, other, name
+                        line_no, display_safe(other, false), display_safe(name, false)
                     ))
                 }
             }
@@ -843,7 +861,8 @@ fn apply_value(
         Section::Root => {
             return Err(format!(
                 "line {}: key `{}` is outside any section; add [general] or [harnesses.NAME]",
-                line_no, key
+                line_no,
+                display_safe(&key, false)
             ))
         }
         Section::Ignored => {
@@ -1016,7 +1035,7 @@ fn parse_bool(value: &str) -> Result<bool, String> {
     match value.trim() {
         "true" => Ok(true),
         "false" => Ok(false),
-        other => Err(format!("expected true or false, got `{}`", other)),
+        other => Err(format!("expected true or false, got `{}`", display_safe(other, false))),
     }
 }
 
@@ -1027,7 +1046,7 @@ fn parse_network(value: &str) -> Result<NetworkMode, String> {
         "\"filtered\"" | "'filtered'" | "filtered" => Ok(NetworkMode::Filtered),
         other => Err(format!(
             "expected true, false or \"filtered\", got `{}`",
-            other
+            display_safe(other, false)
         )),
     }
 }
@@ -1039,7 +1058,8 @@ fn validate_domain(domain: &str) -> Result<(), String> {
     let fail = |why: &str| {
         Err(format!(
             "invalid domain `{}` in allow_domains: {}",
-            domain, why
+            display_safe(domain, false),
+            why
         ))
     };
     if domain.is_empty() {
@@ -1078,7 +1098,7 @@ fn validate_domain(domain: &str) -> Result<(), String> {
 fn parse_array(value: &str) -> Result<Vec<String>, String> {
     let v = value.trim();
     if !v.starts_with('[') || !v.ends_with(']') {
-        return Err(format!("expected a string array, got `{}`", v));
+        return Err(format!("expected a string array, got `{}`", display_safe(v, false)));
     }
     let inner = &v[1..v.len() - 1];
     let mut items = Vec::new();

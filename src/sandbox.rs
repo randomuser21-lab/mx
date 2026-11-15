@@ -6,7 +6,7 @@
 //! worker can still use the dashboard, its MCP wiring and nested mx calls
 //! without being able to rewrite its record or its tool policy.
 use crate::config::{expand, Config, Vars};
-use crate::util::{home_dir, shell_quote, which};
+use crate::util::{display_safe, home_dir, shell_quote, which};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -35,13 +35,13 @@ pub fn wrap(
     let profile = cfg.sandbox(profile_name).ok_or_else(|| {
         format!(
             "unknown sandbox `{}` (available: {})",
-            profile_name,
+            display_safe(profile_name, false),
             if cfg.sandboxes.is_empty() {
                 "none configured; add [sandboxes.NAME] to .multiplexeur/config.toml".to_string()
             } else {
                 cfg.sandboxes
                     .iter()
-                    .map(|s| s.name.as_str())
+                    .map(|s| display_safe(&s.name, false))
                     .collect::<Vec<_>>()
                     .join(", ")
             }
@@ -50,13 +50,14 @@ pub fn wrap(
     if which(&profile.command).is_none() {
         return Err(format!(
             "sandbox `{}` needs `{}`, which is not on PATH",
-            profile.name, profile.command
+            display_safe(&profile.name, false),
+            display_safe(&profile.command, false)
         ));
     }
     if profile.read_only.is_empty() {
         return Err(format!(
             "sandbox `{}` has an empty read_only list; at least one path (usually \"/\") is required",
-            profile.name
+            display_safe(&profile.name, false)
         ));
     }
     let mut args = Vec::new();
@@ -74,7 +75,8 @@ pub fn wrap(
         if !network_isolation_available(&profile.command) {
             return Err(format!(
                 "sandbox `{}` asks for network isolation, but `{}` cannot create a network namespace on this host (try network = true)",
-                profile.name, profile.command
+                display_safe(&profile.name, false),
+                display_safe(&profile.command, false)
             ));
         }
         args.push("--unshare-net".to_string());
@@ -128,9 +130,9 @@ pub fn wrap(
             crate::util::ensure_dir(path).map_err(|e| {
                 format!(
                     "sandbox `{}` needs a writable directory but {} cannot be created: {}",
-                    profile.name,
-                    path.display(),
-                    e
+                    display_safe(&profile.name, false),
+                    display_safe(&path.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
                 )
             })?;
         }
@@ -145,9 +147,9 @@ pub fn wrap(
     crate::util::ensure_dir(&state).map_err(|e| {
         format!(
             "sandbox `{}` needs {} but it cannot be created: {}",
-            profile.name,
-            state.display(),
-            e
+            display_safe(&profile.name, false),
+            display_safe(&state.display().to_string(), false),
+            display_safe(&e.to_string(), false)
         )
     })?;
     push_self_bind(&mut args, &state);
@@ -158,9 +160,9 @@ pub fn wrap(
         crate::util::ensure_dir(parent).map_err(|e| {
             format!(
                 "sandbox `{}` cannot create the status channel {}: {}",
-                profile.name,
-                channel.display(),
-                e
+                display_safe(&profile.name, false),
+                display_safe(&channel.display().to_string(), false),
+                display_safe(&e.to_string(), false)
             )
         })?;
     }
@@ -398,7 +400,10 @@ fn expand_path(template: &str, vars: &Vars) -> Result<PathBuf, String> {
     };
     let expanded = expand(&template, vars);
     if expanded.trim().is_empty() {
-        return Err(format!("sandbox path `{}` expanded to nothing", template));
+        return Err(format!(
+            "sandbox path `{}` expanded to nothing",
+            display_safe(&template, false)
+        ));
     }
     let path = PathBuf::from(expanded);
     let path = if path.is_absolute() {
@@ -462,18 +467,24 @@ mod filter {
         let ip = which("ip").ok_or_else(|| {
             format!(
                 "sandbox `{}` wants network = \"filtered\", but `ip` is not on PATH",
-                profile.name
+                display_safe(&profile.name, false)
             )
         })?;
         let nft = which("nft").ok_or_else(|| {
             format!(
                 "sandbox `{}` wants network = \"filtered\", but `nft` is not on PATH",
-                profile.name
+                display_safe(&profile.name, false)
             )
         })?;
         let dir = files_dir(root);
         crate::util::ensure_dir(&dir)
-            .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+            .map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&dir.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
         let netns = netns_name(root, vars.session);
         let plan = Plan {
             hosts: dir.join(format!("{}.hosts", netns)),
@@ -516,7 +527,13 @@ mod filter {
             hosts.push_str(&format!("{} {}\n", address, domain));
         }
         fs::write(&plan.hosts, hosts)
-            .map_err(|e| format!("cannot write {}: {}", plan.hosts.display(), e))?;
+            .map_err(|e| {
+            format!(
+                "cannot write {}: {}",
+                display_safe(&plan.hosts.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
 
         let mut addresses: Vec<String> = Vec::new();
         for (_, address) in &resolved {
@@ -548,7 +565,13 @@ mod filter {
         rules.push_str("  }\n}\n");
         let rules_path = dir.join(format!("{}.nft", plan.netns));
         fs::write(&rules_path, rules)
-            .map_err(|e| format!("cannot write {}: {}", rules_path.display(), e))?;
+            .map_err(|e| {
+            format!(
+                "cannot write {}: {}",
+                display_safe(&rules_path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
         let nat = format!(
             "table ip {}_nat {{\n  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    ip saddr {} masquerade\n  }}\n}}\n",
             table(root, vars.session),
@@ -556,14 +579,21 @@ mod filter {
         );
         let nat_path = dir.join(format!("{}.nat.nft", plan.netns));
         fs::write(&nat_path, nat)
-            .map_err(|e| format!("cannot write {}: {}", nat_path.display(), e))?;
+            .map_err(|e| {
+            format!(
+                "cannot write {}: {}",
+                display_safe(&nat_path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
 
         let forwarded = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
         if forwarded.trim() == "0" {
             fs::write("/proc/sys/net/ipv4/ip_forward", "1").map_err(|e| {
                 format!(
                     "sandbox `{}` wants network = \"filtered\", but IPv4 forwarding is off and cannot be enabled: {}",
-                    profile.name, e
+                    display_safe(&profile.name, false),
+                    display_safe(&e.to_string(), false)
                 )
             })?;
         }
@@ -716,15 +746,21 @@ mod filter {
         let out = Command::new(binary)
             .args(args)
             .output()
-            .map_err(|e| format!("cannot run {}: {}", binary.display(), e))?;
+            .map_err(|e| {
+            format!(
+                "cannot run {}: {}",
+                display_safe(&binary.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
         if out.status.success() {
             return Ok(());
         }
         Err(format!(
             "network = \"filtered\" needs CAP_NET_ADMIN; `{} {}` failed: {}",
-            binary.display(),
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            display_safe(&binary.display().to_string(), false),
+            display_safe(&args.join(" "), false),
+            display_safe(&String::from_utf8_lossy(&out.stderr).trim().to_string(), false)
         ))
     }
 
