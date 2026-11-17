@@ -3201,7 +3201,7 @@ fn draw_help(frame: &mut Frame, width: usize, height: usize) {
     // (key, meaning) pairs; keys come straight from `handle_key`'s Browse arm.
     // Order matters: a small box clips the tail, so the keys a new reader needs
     // first (move, scroll, filter, help) come before the destructive ones.
-    let rows: [(&str, &str); 14] = [
+    let rows: [(&str, &str); 15] = [
         ("j / k, up / down", "move the selection"),
         ("g / G", "jump to the top / bottom of the list"),
         ("pgup / pgdn", "scroll the preview a page"),
@@ -3209,6 +3209,7 @@ fn draw_help(frame: &mut Frame, width: usize, height: usize) {
         ("enter", "attach to the selected session"),
         ("/", "filter the list"),
         ("?", "this help"),
+        ("L", "open the project log"),
         ("n", "new worker"),
         ("r", "restart the selected worker"),
         ("d", "mark done"),
