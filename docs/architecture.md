@@ -162,10 +162,11 @@ repaint what did not change.
   `feed` (the latest count, shipped with each `tui::Refresh`) and `seen` (the
   count it has already displayed). `unread_for` is their difference, so the
   badge is a subtraction at paint time and `compose` still touches no
-  filesystem. A worker first listed starts with `seen == feed` — history
-  written before the dashboard opened is not news — and the preview raises
-  `seen` to `feed` for the worker it displays, the way opening an inbox clears
-  its unread count.
+  filesystem. A worker starts at zero read lines — the dashboard has displayed
+  nothing yet, so everything its channels hold is unread — and the preview
+  raises `seen` to `feed` for the worker it displays, the way opening an inbox
+  clears its unread count. The row shows `•N`, capped at `•9999+` so a long
+  history cannot crowd out the name.
 - **`?` is a real overlay.** The help box composes over dimmed rows, every
   dismiss key (`?`, `q`, `esc`) returns to Browse, and none of them may quit
   the dashboard.

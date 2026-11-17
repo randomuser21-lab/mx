@@ -212,19 +212,19 @@ pub fn unread_for(app: &App, name: &str) -> u64 {
     feed.saturating_sub(seen)
 }
 
-/// Absorb one refresh pass. A worker seen for the first time starts with its
-/// current count already read — opening a project must not cover the list in
-/// badges for history nobody wrote during the run — and a worker that vanished
-/// from the registry loses its figures instead of leaving them behind forever.
+/// Absorb one refresh pass.
+///
+/// A worker starts at zero read lines, not at its current count: the dashboard
+/// has displayed nothing yet, so everything its channels hold is unread — that
+/// is the point of the badge, since an orchestrator opens the dashboard to find
+/// out which child spoke while it was away. A worker that vanished from the
+/// registry loses its figures instead of leaving them behind forever.
 pub fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
     let mut counts: HashMap<String, u64> = HashMap::with_capacity(feed.len());
     for entry in feed {
         counts.insert(entry.name.clone(), entry.lines);
     }
     app.seen.retain(|name, _| counts.contains_key(name));
-    for (name, lines) in &counts {
-        app.seen.entry(name.clone()).or_insert(*lines);
-    }
     app.feed = counts;
 }
 
@@ -830,10 +830,13 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
         // the right column. It is a subtraction between two maps the refresh
         // thread filled, so building a row never touches the filesystem.
         let unread = unread_for(app, &agent.name);
-        let badge = if unread == 0 {
-            String::new()
-        } else {
-            format!("•{}", unread)
+        // Past four digits the exact figure stops being readable at a
+        // glance and starts eating the name's room, so cap the display; the
+        // count itself stays exact for the preview and the tests.
+        let badge = match unread {
+            0 => String::new(),
+            1..=9999 => format!("•{}", unread),
+            _ => "•9999+".to_string(),
         };
         let badge_w = if badge.is_empty() {
             0
@@ -2295,27 +2298,26 @@ mod tests {
     #[test]
     fn badge_appears_after_the_channels_grow() {
         let mut app = filter_app(vec![worker_named("alpha", "running")]);
-        // First pass: the count the dashboard starts from is already read, so
-        // history written before the run is not reported as news.
+        // First pass: the dashboard has shown nothing, so the four lines the
+        // channels already hold are unread.
         absorb_feed(&mut app, &[feed_of("alpha", 4)]);
-        assert_eq!(unread_for(&app, "alpha"), 0);
+        assert_eq!(unread_for(&app, "alpha"), 4);
         let plain = strip_escapes(&frame_text(&app, 80, 24, false));
-        assert!(!plain.contains('•'), "a fresh project must show no badge");
+        assert!(plain.contains("•4"), "badge missing: {plain:?}");
 
         // Two more lines arrive on the next pass.
         absorb_feed(&mut app, &[feed_of("alpha", 6)]);
-        assert_eq!(unread_for(&app, "alpha"), 2);
+        assert_eq!(unread_for(&app, "alpha"), 6);
         let plain = strip_escapes(&frame_text(&app, 80, 24, false));
-        assert!(plain.contains("•2"), "badge missing: {plain:?}");
+        assert!(plain.contains("•6"), "badge missing: {plain:?}");
     }
 
     #[test]
     fn badge_clears_once_the_worker_is_viewed() {
         let mut app = filter_app(vec![worker_named("alpha", "running")]);
-        absorb_feed(&mut app, &[feed_of("alpha", 1)]);
         absorb_feed(&mut app, &[feed_of("alpha", 5)]);
-        assert_eq!(unread_for(&app, "alpha"), 4);
-        assert!(strip_escapes(&frame_text(&app, 80, 24, false)).contains("•4"));
+        assert_eq!(unread_for(&app, "alpha"), 5);
+        assert!(strip_escapes(&frame_text(&app, 80, 24, false)).contains("•5"));
 
         mark_viewed(&mut app, "alpha");
         assert_eq!(unread_for(&app, "alpha"), 0);
@@ -2326,37 +2328,34 @@ mod tests {
     #[test]
     fn badge_survives_a_refresh_with_no_growth() {
         let mut app = filter_app(vec![worker_named("alpha", "running")]);
-        absorb_feed(&mut app, &[feed_of("alpha", 2)]);
         absorb_feed(&mut app, &[feed_of("alpha", 7)]);
         let first = strip_escapes(&frame_text(&app, 80, 24, false));
-        assert!(first.contains("•5"));
+        assert!(first.contains("•7"));
         // A pass that measured the same files must not reset or grow the
         // figure: the badge is a difference between maps, not a per-pass flag.
         absorb_feed(&mut app, &[feed_of("alpha", 7)]);
         absorb_feed(&mut app, &[feed_of("alpha", 7)]);
-        assert_eq!(unread_for(&app, "alpha"), 5);
+        assert_eq!(unread_for(&app, "alpha"), 7);
         assert_eq!(strip_escapes(&frame_text(&app, 80, 24, false)), first);
     }
 
     #[test]
     fn a_badge_does_not_make_an_idle_tick_write() {
         let mut app = filter_app(vec![worker_named("alpha", "running")]);
-        absorb_feed(&mut app, &[feed_of("alpha", 3)]);
         absorb_feed(&mut app, &[feed_of("alpha", 9)]);
         let frame = compose(&app, 80, 24);
         let mut out = String::new();
         paint(&frame, Some(&frame), &mut out);
         assert!(out.is_empty(), "null repaint wrote {} bytes", out.len());
         // And the badge is still on the row it was painted into.
-        assert!(strip_escapes(&frame_text(&app, 80, 24, false)).contains("•6"));
+        assert!(strip_escapes(&frame_text(&app, 80, 24, false)).contains("•9"));
     }
 
     #[test]
     fn a_vanished_worker_drops_its_badge_state() {
         let mut app = filter_app(vec![worker_named("alpha", "running")]);
-        absorb_feed(&mut app, &[feed_of("alpha", 1)]);
         absorb_feed(&mut app, &[feed_of("alpha", 3), feed_of("beta", 1)]);
-        assert_eq!(unread_for(&app, "alpha"), 2);
+        assert_eq!(unread_for(&app, "alpha"), 3);
         absorb_feed(&mut app, &[feed_of("beta", 1)]);
         assert_eq!(unread_for(&app, "alpha"), 0);
         assert_eq!(app.feed.len(), 1, "counts outlived their record");
