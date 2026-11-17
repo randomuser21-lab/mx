@@ -1,4 +1,5 @@
 mod config;
+mod feed;
 mod harness;
 mod inbox;
 mod log;
@@ -3563,6 +3564,8 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         size: (0, 0),
         filter: crate::tui::Field::new(""),
         filtering: false,
+        feed: std::collections::HashMap::new(),
+        seen: std::collections::HashMap::new(),
     };
     if let Some(note) = restore_note {
         app.toast = Some((note, now_secs()));
@@ -3607,6 +3610,9 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         let tmux = tmux.clone();
         std::thread::spawn(move || {
             let mut previous: Option<Vec<registry::Worker>> = None;
+            // Line counts memo, kept here so a pass stats each channel and
+            // reads only the bytes appended since the previous one.
+            let mut counter = crate::feed::Counter::new();
             while request_rx.recv().is_ok() {
                 // Keep only the newest handed-back list; anything older is
                 // already superseded.
@@ -3617,7 +3623,12 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 // resident in this thread's malloc arena between passes.
                 let outcome = registry::list_reusing(&root, previous.take()).map(|mut workers| {
                     let warning = refresh_statuses(&root, &cfg, &tmux, &mut workers);
-                    tui::Refresh { workers, warning }
+                    let feed = counter.scan(&root, &workers);
+                    tui::Refresh {
+                        workers,
+                        warning,
+                        feed,
+                    }
                 });
                 crate::util::release_free_memory();
                 if result_tx.send(outcome).is_err() {
@@ -3684,6 +3695,10 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                         if !old.is_empty() {
                             let _ = recycle_tx.try_send(old);
                         }
+                        // Counts arrive with the list they describe: a badge
+                        // is a subtraction between these two maps, done at
+                        // paint time, so nothing here touches the filesystem.
+                        tui::absorb_feed(&mut app, &refresh.feed);
                     }
                     Err(e) => {
                         log::error("dashboard refresh", &e);
@@ -3763,6 +3778,10 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                             }
                         }
                         app.preview_for = session;
+                        // The preview is showing this worker, so what it has
+                        // written is no longer news: clear its badge the way
+                        // opening an inbox does.
+                        tui::mark_viewed(&mut app, &selected_worker.name);
                         last_preview = Instant::now();
                     }
                 } else {

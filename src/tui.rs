@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::term::Key;
@@ -49,6 +51,12 @@ pub struct App {
     pub filter: Field,
     /// True while the `/` prompt is open and keystrokes edit `filter`.
     pub filtering: bool,
+    /// Absolute line count of each worker's channels, as the refresh thread
+    /// last measured them. Filled by the loop, never by `compose`.
+    pub feed: HashMap<String, u64>,
+    /// The count the dashboard has already shown for each worker: opening a
+    /// worker in the preview raises it to `feed`, which clears the badge.
+    pub seen: HashMap<String, u64>,
 }
 
 pub struct Field {
@@ -169,6 +177,8 @@ impl NewAgentForm {
 pub struct Refresh {
     pub workers: Vec<Worker>,
     pub warning: Option<String>,
+    /// Channel line counts, measured by the refresh thread's `feed::Counter`.
+    pub feed: Vec<crate::feed::Feed>,
 }
 
 pub fn screen_id(app: &App) -> u8 {
@@ -191,6 +201,38 @@ pub fn screen_id(app: &App) -> u8 {
         Screen::ConfirmDelete(_) => 3,
         Screen::ConfirmRestart(_) => 4,
         Screen::Help => 5,
+    }
+}
+
+/// Unread lines for one worker: what its channels hold beyond the figure the
+/// dashboard has already shown. Zero when nothing arrived since the last look.
+pub fn unread_for(app: &App, name: &str) -> u64 {
+    let feed = app.feed.get(name).copied().unwrap_or(0);
+    let seen = app.seen.get(name).copied().unwrap_or(0);
+    feed.saturating_sub(seen)
+}
+
+/// Absorb one refresh pass. A worker seen for the first time starts with its
+/// current count already read — opening a project must not cover the list in
+/// badges for history nobody wrote during the run — and a worker that vanished
+/// from the registry loses its figures instead of leaving them behind forever.
+pub fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
+    let mut counts: HashMap<String, u64> = HashMap::with_capacity(feed.len());
+    for entry in feed {
+        counts.insert(entry.name.clone(), entry.lines);
+    }
+    app.seen.retain(|name, _| counts.contains_key(name));
+    for (name, lines) in &counts {
+        app.seen.entry(name.clone()).or_insert(*lines);
+    }
+    app.feed = counts;
+}
+
+/// The preview is showing this worker: everything it has written so far is now
+/// read, so its badge clears, the way an opened inbox stops being unread.
+pub fn mark_viewed(app: &mut App, name: &str) {
+    if let Some(lines) = app.feed.get(name).copied() {
+        app.seen.insert(name.to_string(), lines);
     }
 }
 
@@ -784,9 +826,23 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
         line.push(color, dot);
         line.push(bg, " ");
         let right_w = display_width(&right);
-        // Reserve the right column plus its two separating spaces before the
-        // name, so a long name can never push the age off the row.
-        let room = width.saturating_sub(line.used + right_w + 3);
+        // Unread channels: one marker and the line count, drawn just before
+        // the right column. It is a subtraction between two maps the refresh
+        // thread filled, so building a row never touches the filesystem.
+        let unread = unread_for(app, &agent.name);
+        let badge = if unread == 0 {
+            String::new()
+        } else {
+            format!("•{}", unread)
+        };
+        let badge_w = if badge.is_empty() {
+            0
+        } else {
+            display_width(&badge) + 1
+        };
+        // Reserve the right column, the badge and their separating spaces
+        // before the name, so a long name can never push either off the row.
+        let room = width.saturating_sub(line.used + right_w + 3 + badge_w);
         let mut name = Line::new(room);
         name.push_data(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &agent.name);
         // Show the status word, not just the dot, so a stuck or failed
@@ -797,6 +853,10 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
             &format!(" {}", agent.status_label()),
         );
         line.append(name);
+        if !badge.is_empty() {
+            line.push(bg, " ");
+            line.push_data(&format!("{}{}", bg, ACCENT), &badge);
+        }
         line.spaces(width.saturating_sub(line.used + right_w + 2));
         line.push_data(&format!("{}{}", bg, FAINT), &right);
         line.push(bg, " ");
@@ -1484,6 +1544,8 @@ mod tests {
             size: (100, 30),
             filter: Field::new(""),
             filtering: false,
+            feed: HashMap::new(),
+            seen: HashMap::new(),
         }
     }
 
@@ -2222,6 +2284,84 @@ mod tests {
         assert!(plain.contains("baker error"), "error should be spelled out");
     }
 
+    fn feed_of(name: &str, lines: u64) -> crate::feed::Feed {
+        crate::feed::Feed {
+            name: name.to_string(),
+            lines,
+            bytes: lines * 40,
+        }
+    }
+
+    #[test]
+    fn badge_appears_after_the_channels_grow() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        // First pass: the count the dashboard starts from is already read, so
+        // history written before the run is not reported as news.
+        absorb_feed(&mut app, &[feed_of("alpha", 4)]);
+        assert_eq!(unread_for(&app, "alpha"), 0);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(!plain.contains('•'), "a fresh project must show no badge");
+
+        // Two more lines arrive on the next pass.
+        absorb_feed(&mut app, &[feed_of("alpha", 6)]);
+        assert_eq!(unread_for(&app, "alpha"), 2);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(plain.contains("•2"), "badge missing: {plain:?}");
+    }
+
+    #[test]
+    fn badge_clears_once_the_worker_is_viewed() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        absorb_feed(&mut app, &[feed_of("alpha", 1)]);
+        absorb_feed(&mut app, &[feed_of("alpha", 5)]);
+        assert_eq!(unread_for(&app, "alpha"), 4);
+        assert!(strip_escapes(&frame_text(&app, 80, 24, false)).contains("•4"));
+
+        mark_viewed(&mut app, "alpha");
+        assert_eq!(unread_for(&app, "alpha"), 0);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(!plain.contains('•'), "badge survived the preview: {plain:?}");
+    }
+
+    #[test]
+    fn badge_survives_a_refresh_with_no_growth() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        absorb_feed(&mut app, &[feed_of("alpha", 2)]);
+        absorb_feed(&mut app, &[feed_of("alpha", 7)]);
+        let first = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(first.contains("•5"));
+        // A pass that measured the same files must not reset or grow the
+        // figure: the badge is a difference between maps, not a per-pass flag.
+        absorb_feed(&mut app, &[feed_of("alpha", 7)]);
+        absorb_feed(&mut app, &[feed_of("alpha", 7)]);
+        assert_eq!(unread_for(&app, "alpha"), 5);
+        assert_eq!(strip_escapes(&frame_text(&app, 80, 24, false)), first);
+    }
+
+    #[test]
+    fn a_badge_does_not_make_an_idle_tick_write() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        absorb_feed(&mut app, &[feed_of("alpha", 3)]);
+        absorb_feed(&mut app, &[feed_of("alpha", 9)]);
+        let frame = compose(&app, 80, 24);
+        let mut out = String::new();
+        paint(&frame, Some(&frame), &mut out);
+        assert!(out.is_empty(), "null repaint wrote {} bytes", out.len());
+        // And the badge is still on the row it was painted into.
+        assert!(strip_escapes(&frame_text(&app, 80, 24, false)).contains("•6"));
+    }
+
+    #[test]
+    fn a_vanished_worker_drops_its_badge_state() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        absorb_feed(&mut app, &[feed_of("alpha", 1)]);
+        absorb_feed(&mut app, &[feed_of("alpha", 3), feed_of("beta", 1)]);
+        assert_eq!(unread_for(&app, "alpha"), 2);
+        absorb_feed(&mut app, &[feed_of("beta", 1)]);
+        assert_eq!(unread_for(&app, "alpha"), 0);
+        assert_eq!(app.feed.len(), 1, "counts outlived their record");
+    }
+
     /// A pane row that is short leaves the previous frame's tail on screen;
     /// one that is long wraps, and the following row's cursor move then lands
     /// on top of the wrapped remnant. Both read as graphical garbage, so every
@@ -2269,6 +2409,11 @@ mod tests {
         wide.objective = "❤️ 👨‍👩 🇫🇷".to_string();
         let mut browse = filter_app(vec![worker_named("alpha", "running"), wide]);
         browse.toast = Some(("a fairly long warning message for the toast".to_string(), 0));
+        // A badge rides in the same row as the name and the right column, so
+        // the fixture carries one on each row: a plain name and the hostile
+        // one, which leaves the least room for both.
+        browse.feed.insert("alpha".to_string(), 12);
+        browse.feed.insert("中文 name 🚀 tab\there".to_string(), 1234);
         browse.preview = "output\twith a tab\rand 中文 🚀 ❤️".to_string();
         let mut filtering = filter_app(vec![worker_named("alpha", "running")]);
         filtering.filtering = true;

@@ -151,6 +151,21 @@ repaint what did not change.
   result clears the preview and shows a hint instead of wedging it. The
   per-tick `snap_selection` costs one comparison in that state: it only walks
   a shown set when a filter is applied.
+- **Unread is measured, not guessed.** A worker reports through two
+  append-only channels: its outbox (`OUTBOX.jsonl` beside the session) and its
+  message log (`.multiplexeur/workers/<stem>.messages.jsonl`). `feed::Counter`
+  runs inside the refresh thread, keeps the byte length and line count it last
+  measured per channel, and on each 2 s pass stats both files and reads only
+  the appended bytes to extend the count — two syscalls per file per pass,
+  nothing read when nothing changed, and a full recount instead of a huge read
+  when a file grew past 1 MiB or shrank. The dashboard keeps two maps in `App`:
+  `feed` (the latest count, shipped with each `tui::Refresh`) and `seen` (the
+  count it has already displayed). `unread_for` is their difference, so the
+  badge is a subtraction at paint time and `compose` still touches no
+  filesystem. A worker first listed starts with `seen == feed` — history
+  written before the dashboard opened is not news — and the preview raises
+  `seen` to `feed` for the worker it displays, the way opening an inbox clears
+  its unread count.
 - **`?` is a real overlay.** The help box composes over dimmed rows, every
   dismiss key (`?`, `q`, `esc`) returns to Browse, and none of them may quit
   the dashboard.
