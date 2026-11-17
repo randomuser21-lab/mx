@@ -582,7 +582,8 @@ j/k move, enter attaches to a session, / filters the list by name, harness,
 status or task, enter applies the filter and esc clears it, ? shows the keys,
 n creates a worker, r restarts, d marks done, p pauses, x closes the session
 (history stays listed), X deletes the record permanently, q quits. The preview
-refreshes every two seconds.
+keeps the whole capture: pgup/pgdn scroll it a page and home/end jump to the
+oldest line and back to the live tail. It refreshes every two seconds.
 "#;
 
 const BACK_HELP: &str = r#"mx back — return to the orchestrator session
@@ -3499,6 +3500,11 @@ fn enter_session(session: &str, tmux: &Tmux) -> Result<(), String> {
     Ok(())
 }
 
+/// How many lines of a worker's pane the dashboard previews. `App.preview`
+/// holds the whole capture and the painter windows it, so this is the depth of
+/// scrollback the dashboard offers rather than the size of one screen.
+const PREVIEW_CAPTURE_LINES: usize = 600;
+
 fn refresh_statuses(
     root: &Path,
     cfg: &Config,
@@ -3556,6 +3562,7 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         selected: 0,
         screen: Screen::Browse,
         preview: String::new(),
+        preview_scroll: 0,
         preview_for: String::new(),
         preview_activity: None,
         toast: None,
@@ -3757,21 +3764,25 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                             Some(activity) => {
                                 let fresh = retarget || resync || app.preview_activity != Some(activity);
                                 if fresh {
-                                    match preview_tmux.capture(&session, 60) {
+                                    // Follow mode: a parked view stays on the
+                                    // text the reader put it on, so a capture
+                                    // arriving under it must not make that text
+                                    // jump. Only a view already at the tail
+                                    // rides the new output. `after_capture` owns
+                                    // that rule so a test can drive it.
+                                    let before = tui::preview_len(&app);
+                                    match preview_tmux.capture(&session, PREVIEW_CAPTURE_LINES) {
                                         Ok(raw) => {
-                                            app.preview = sanitize_terminal_text(&raw)
-                                                .lines()
-                                                .rev()
-                                                .take(24)
-                                                .collect::<Vec<_>>()
-                                                .into_iter()
-                                                .rev()
-                                                .collect::<Vec<_>>()
-                                                .join("\n");
+                                            app.preview = sanitize_terminal_text(&raw);
                                         }
                                         Err(e) => {
                                             app.preview = format!("cannot read session: {}", e);
                                         }
+                                    }
+                                    if retarget {
+                                        app.preview_scroll = 0;
+                                    } else {
+                                        tui::after_capture(&mut app, before);
                                     }
                                 }
                                 app.preview_activity = Some(activity);
@@ -3786,8 +3797,7 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                     }
                 } else {
                     app.preview.clear();
-                    app.preview_for.clear();
-                    app.preview_activity = None;
+                    tui::invalidate_preview(&mut app);
                     // With nothing selected there is no capture to wait for;
                     // leaving the timer stale would keep the loop awake.
                     last_preview = Instant::now();
@@ -3948,7 +3958,7 @@ fn handle_action(
                     app.screen = Screen::Browse;
                     app.workers = registry::list(root)?;
                     app.selected = app.workers.iter().position(|a| a.name == name).unwrap_or(0);
-                    app.preview_for.clear();
+                    tui::invalidate_preview(app);
                     let message = if warnings.is_empty() {
                         format!("{} started", name)
                     } else {
@@ -3974,7 +3984,7 @@ fn handle_action(
                 }
             }
             app.workers = registry::list(root)?;
-            app.preview_for.clear();
+            tui::invalidate_preview(app);
             Ok(ActionFlow::Continue)
         }
         Action::Kill(name) => {
@@ -3990,7 +4000,7 @@ fn handle_action(
                 app.toast = Some((warning, now_secs()));
             }
             app.workers = list;
-            app.preview_for.clear();
+            tui::invalidate_preview(app);
             Ok(ActionFlow::Continue)
         }
         Action::Delete(name) => {
@@ -4009,7 +4019,7 @@ fn handle_action(
             if app.selected >= app.workers.len() && !app.workers.is_empty() {
                 app.selected = app.workers.len() - 1;
             }
-            app.preview_for.clear();
+            tui::invalidate_preview(app);
             Ok(ActionFlow::Continue)
         }
         Action::Status(name, status) => {

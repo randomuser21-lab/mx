@@ -192,6 +192,17 @@ repaint what did not change.
   cadence (one capture in four ticks, since the stamp has one-second
   resolution). An idle session therefore costs one tmux call per tick instead
   of two, and a busy one re-reads within its second.
+- **The capture is the scrollback; the pane is a window on it.** `App.preview`
+  holds the whole sanitized capture (the last `PREVIEW_CAPTURE_LINES` of the
+  session), not the 24 lines that fit. `preview_scroll` counts back from the
+  tail — zero is follow mode — so a parked view keeps the same text under it
+  when new output arrives (`after_capture` grows the offset by the lines the
+  capture gained), and only a view already at the tail rides the new output.
+  The painter windows the buffer with `preview_plan`, which both `draw_preview`
+  and the key handler call, so a scroll key can never park past the end. Page
+  keys move a page, `home`/`end` jump to the oldest line and back to the live
+  tail, and the head row reports `lines 25-48 of 120` while the view is parked.
+  Scrolling never re-captures: it moves an offset.
 - **Tree order is linear.** `tree_rows` indexes parents in a `HashMap` once per
   frame instead of re-scanning the worker list per node.
 - **The allocator is told to behave.** Starting the helper thread would give
