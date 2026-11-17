@@ -583,7 +583,9 @@ status or task, enter applies the filter and esc clears it, ? shows the keys,
 n creates a worker, r restarts, d marks done, p pauses, x closes the session
 (history stays listed), X deletes the record permanently, q quits. The preview
 keeps the whole capture: pgup/pgdn scroll it a page and home/end jump to the
-oldest line and back to the live tail. It refreshes every two seconds.
+oldest line and back to the live tail. L opens .multiplexeur/mx.log, the
+dashboard's own log, with the same scroll keys; L, esc or q closes it. It
+refreshes every two seconds.
 "#;
 
 const BACK_HELP: &str = r#"mx back — return to the orchestrator session
@@ -3571,6 +3573,8 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         size: (0, 0),
         filter: crate::tui::Field::new(""),
         filtering: false,
+        log: Vec::new(),
+        log_scroll: 0,
         feed: std::collections::HashMap::new(),
         seen: std::collections::HashMap::new(),
     };
@@ -4020,6 +4024,26 @@ fn handle_action(
                 app.selected = app.workers.len() - 1;
             }
             tui::invalidate_preview(app);
+            Ok(ActionFlow::Continue)
+        }
+        Action::OpenLog => {
+            // Read the tail once, here, and hand the overlay text that is
+            // already sanitized: `draw_log` and the scroll keys work on a
+            // `Vec<String>` and never touch the file again.
+            let lines = match crate::log::candidate(root) {
+                Some(path) if path.exists() => match crate::log::read_tail(&path, crate::tui::LOG_LINES)
+                {
+                    Ok(lines) => lines
+                        .iter()
+                        .map(|line| sanitize_terminal_text(line))
+                        .collect(),
+                    Err(e) => vec![format!("cannot read {}: {}", path.display(), e)],
+                },
+                _ => Vec::new(),
+            };
+            app.log = lines;
+            app.log_scroll = 0;
+            app.screen = Screen::Log;
             Ok(ActionFlow::Continue)
         }
         Action::Status(name, status) => {

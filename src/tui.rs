@@ -28,6 +28,10 @@ pub enum Screen {
     ConfirmDelete(String),
     /// The `?` key map. An overlay that owns the screen, like the confirms.
     Help,
+    /// The project's `mx.log`, read once when it opened. Scrolls like the
+    /// preview: the box is a window on text that is already in memory, so
+    /// nothing stats or tails the file while the overlay is up.
+    Log,
 }
 
 pub struct App {
@@ -57,6 +61,12 @@ pub struct App {
     pub filter: Field,
     /// True while the `/` prompt is open and keystrokes edit `filter`.
     pub filtering: bool,
+    /// The log overlay's text, sanitized when it was loaded. Empty whenever
+    /// the overlay is closed, so a dismissal frees it.
+    pub log: Vec<String>,
+    /// How far back from the tail of `log` the overlay is parked, in lines.
+    /// Same tail-relative convention as `preview_scroll`.
+    pub log_scroll: usize,
     /// Absolute line count of each worker's channels, as the refresh thread
     /// last measured them. Filled by the loop, never by `compose`.
     pub feed: HashMap<String, u64>,
@@ -207,6 +217,9 @@ pub fn screen_id(app: &App) -> u8 {
         Screen::ConfirmDelete(_) => 3,
         Screen::ConfirmRestart(_) => 4,
         Screen::Help => 5,
+        // The log overlay owns the screen like the help box, so the loop has
+        // to clear on open and on close instead of diffing across both.
+        Screen::Log => 8,
     }
 }
 
@@ -370,6 +383,7 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         Screen::ConfirmKill(name) => draw_confirm(&mut frame, name, width, height),
         Screen::ConfirmDelete(name) => draw_delete_confirm(&mut frame, name, width, height),
         Screen::Help => draw_help(&mut frame, width, height),
+        Screen::Log => draw_log(&mut frame, app, width, height),
     }
     // Footer last: an overlay is drawn over the body, so the key bar and the
     // toast must be composed after it.
@@ -430,6 +444,10 @@ fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::ConfirmKill(_) => "y confirm  esc cancel",
         Screen::ConfirmDelete(_) => "y delete permanently  esc cancel",
         Screen::Help => "? toggle  esc close",
+        Screen::Log if log_scrollable(app) => {
+            "pgup/pgdn scroll  home/end oldest/newest  L / esc close"
+        }
+        Screen::Log => "L / esc close",
     };
     if display_width(full) + 2 <= width {
         return full;
@@ -443,6 +461,8 @@ fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::New(_) => "enter esc",
         Screen::ConfirmRestart(_) | Screen::ConfirmKill(_) | Screen::ConfirmDelete(_) => "y  esc",
         Screen::Help => "?  esc",
+        Screen::Log if log_scrollable(app) && width >= 40 => "pgup/pgdn  L / esc  close",
+        Screen::Log => "esc close",
     }
 }
 
@@ -1723,6 +1743,8 @@ mod tests {
             size: (100, 30),
             filter: Field::new(""),
             filtering: false,
+            log: Vec::new(),
+            log_scroll: 0,
             feed: HashMap::new(),
             seen: HashMap::new(),
         }
@@ -2131,6 +2153,134 @@ mod tests {
         for key in ["pgup / pgdn", "home / end", "g / G"] {
             assert!(text.contains(key), "help is missing {key}: {text}");
         }
+    }
+
+    fn log_app(lines: usize, size: (usize, usize)) -> App {
+        let mut app = app_with(Screen::Log);
+        app.size = size;
+        app.log = (1..=lines)
+            .map(|n| format!("2026-11-15T14:57:0{}Z warn cli line {}", n % 10, n))
+            .collect();
+        app
+    }
+
+    #[test]
+    fn the_log_overlay_shows_the_tail_of_the_file() {
+        let app = log_app(200, (80, 24));
+        let available = log_window(&app);
+        assert!(available > 0 && available < 200);
+        let frame = compose(&app, 80, 24);
+        let rows: Vec<String> = (0..24).map(|row| strip_escapes(frame.row(row))).collect();
+        let text = rows.join("\n");
+        assert!(text.contains("mx.log"), "no box title: {text}");
+        assert!(
+            text.contains(&format!("line 200")),
+            "the newest line must be on screen: {text}"
+        );
+        assert!(text.contains(&format!("of 200")), "no window readout: {text}");
+        assert!(
+            text.contains(&format!("{}-200 of 200", 200 - available + 1)),
+            "tail window is wrong: {text}"
+        );
+        // Oldest lines are off screen until the view is parked there.
+        assert!(!text.contains("line 1 "), "the tail shows the oldest line: {text}");
+        let mut parked = log_app(200, (80, 24));
+        scroll_log_start(&mut parked);
+        let frame = compose(&parked, 80, 24);
+        let parked_text: String = (0..24)
+            .map(|row| strip_escapes(frame.row(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(parked_text.contains("line 1 "), "home does not reach the start");
+        assert!(parked_text.contains(&format!("1-{} of 200", available)));
+    }
+
+    #[test]
+    fn the_log_overlay_dismisses_without_quitting() {
+        for key in [Key::Char('L'), Key::Esc, Key::Char('q'), Key::CtrlC] {
+            let mut app = log_app(20, (80, 24));
+            app.quit = false;
+            let action = handle_key(&mut app, key);
+            assert!(action.is_none(), "{:?} returned an action", key);
+            assert!(matches!(app.screen, Screen::Browse), "{:?} did not close", key);
+            assert!(!app.quit, "{:?} quit the dashboard", key);
+            assert!(app.log.is_empty(), "{:?} kept the log text", key);
+        }
+    }
+
+    #[test]
+    fn the_log_overlay_has_its_own_screen_id() {
+        let browse = app_with(Screen::Browse);
+        let help = app_with(Screen::Help);
+        let log = app_with(Screen::Log);
+        let ids = [screen_id(&browse), screen_id(&help), screen_id(&log)];
+        assert_ne!(ids[2], ids[0], "the log must clear the screen on open");
+        assert_ne!(ids[2], ids[1], "the log must not share the help id");
+        // Opening and closing are the only transitions that matter, and both
+        // change the id: the loop clears whenever it differs from the last one.
+    }
+
+    #[test]
+    fn the_log_overlay_is_exactly_the_frame_width() {
+        // A poisoned log: an escape sequence, CJK, a tab, and a line far wider
+        // than any terminal. The box clips all of them.
+        let mut app = app_with(Screen::Log);
+        app.log = vec![
+            "2026-11-15T14:57:06Z error cli \x1b[2J\x1b[31mred\x1b[0m 中文 🚀 tab\there".to_string(),
+            format!("2026-11-15T14:57:07Z warn tmux {}", "x".repeat(4000)),
+            "2026-11-15T14:57:08Z warn cli ❤️ 👨‍👩 🇫🇷".to_string(),
+        ];
+        for (width, height) in [(48, 12), (80, 24), (150, 40), (200, 50)] {
+            app.size = (width, height);
+            assert_rows_exact(&app, "log overlay", width, height);
+        }
+        let frame = compose(&app, 150, 40);
+        let text: String = (0..40)
+            .map(|row| strip_escapes(frame.row(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("中文 🚀"), "wide text vanished: {text}");
+        assert!(text.contains("tab    here"), "tab was not expanded: {text}");
+    }
+
+    #[test]
+    fn an_empty_log_says_so_instead_of_drawing_a_blank_box() {
+        let mut app = app_with(Screen::Log);
+        app.size = (80, 24);
+        let frame = compose(&app, 80, 24);
+        let text: String = (0..24)
+            .map(|row| strip_escapes(frame.row(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("mx.log"), "no box title: {text}");
+        assert!(text.contains("Nothing logged yet"), "no hint: {text}");
+        assert_rows_exact(&app, "empty log", 80, 24);
+    }
+
+    #[test]
+    fn log_scrolling_clamps_at_both_ends() {
+        let mut app = log_app(200, (80, 24));
+        let window = log_window(&app);
+        let max = max_log_scroll(&app);
+        assert!(max > window, "fixture must be longer than the box");
+        for _ in 0..(max / window + 3) {
+            handle_key(&mut app, Key::PageUp);
+        }
+        assert_eq!(app.log_scroll, max);
+        for _ in 0..(max / window + 3) {
+            handle_key(&mut app, Key::PageDown);
+        }
+        assert_eq!(app.log_scroll, 0);
+        handle_key(&mut app, Key::Home);
+        assert_eq!(app.log_scroll, max, "home parks on the oldest line");
+        handle_key(&mut app, Key::End);
+        assert_eq!(app.log_scroll, 0, "end returns to the newest line");
+        // A short log does not scroll and does not advertise scrolling.
+        let mut short = log_app(3, (80, 24));
+        assert!(!log_scrollable(&short));
+        handle_key(&mut short, Key::PageUp);
+        assert_eq!(short.log_scroll, 0);
+        assert!(!footer_keys(&short, 200).contains("pgup"));
     }
 
     /// A long token has to be broken on rendered-cluster boundaries: cutting
@@ -2895,6 +3045,119 @@ fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, height: usiz
 /// The `?` overlay: every browse key in one box, dismissible with `?`, `esc`
 /// or `q` — never quitting. The box is clamped to the frame so a short
 /// terminal still shows the top of the list rather than indexing past it.
+
+/// Lines the log overlay loads. `log::read_tail` runs once when the overlay
+/// opens, so this is a read budget for that one call, never a per-frame one.
+pub const LOG_LINES: usize = 200;
+
+/// Rows of log text the overlay shows at once. `draw_log` sizes its box from
+/// the same numbers, so a scroll key and the painter agree on the window.
+pub fn log_window(app: &App) -> usize {
+    let (width, height) = app.size;
+    if width < 48 || height < 12 {
+        return 1;
+    }
+    let box_h = height.saturating_sub(4).max(6);
+    box_h.saturating_sub(4).max(1)
+}
+
+/// Furthest the log view can be parked from the tail.
+pub fn max_log_scroll(app: &App) -> usize {
+    app.log.len().saturating_sub(log_window(app))
+}
+
+/// True when the log is longer than the box, i.e. scrolling does something.
+pub fn log_scrollable(app: &App) -> bool {
+    max_log_scroll(app) > 0
+}
+
+/// Scroll the log by whole pages. Positive pages walk into the past.
+pub fn scroll_log(app: &mut App, pages: i32) {
+    let page = log_window(app).max(1);
+    let step = page.saturating_mul(pages.unsigned_abs() as usize);
+    let max = max_log_scroll(app);
+    let current = app.log_scroll.min(max);
+    app.log_scroll = if pages >= 0 {
+        current.saturating_add(step).min(max)
+    } else {
+        current.saturating_sub(step)
+    };
+}
+
+/// Park the log on its oldest loaded line.
+pub fn scroll_log_start(app: &mut App) {
+    app.log_scroll = max_log_scroll(app);
+}
+
+/// Return the log to its tail: the newest line sits on the bottom row.
+pub fn scroll_log_end(app: &mut App) {
+    app.log_scroll = 0;
+}
+
+/// `lines 25-48 of 120`, or empty when the whole log already fits.
+fn log_note(available: usize, scroll: usize, len: usize) -> String {
+    if available == 0 || len <= available {
+        return String::new();
+    }
+    let start = len.saturating_sub(available.saturating_add(scroll));
+    let end = (start + available).min(len);
+    format!("last {} lines  ·  {}-{} of {}", LOG_LINES, start + 1, end.max(start + 1), len)
+}
+
+/// The project log, read once when `L` was pressed. The box is a window on
+/// text that is already in `App.log`: nothing here touches the file.
+fn draw_log(frame: &mut Frame, app: &App, width: usize, height: usize) {
+    let fw = frame.width();
+    let w = width.saturating_sub(8).clamp(30, width);
+    let h = height.saturating_sub(4).max(6).min(height);
+    let x = (width.saturating_sub(w)) / 2 + 1;
+    let y = (height.saturating_sub(h)) / 2 + 1;
+    draw_box(frame.rows_mut(), fw, x, y, w, h);
+    let iw = w.saturating_sub(4);
+    let available = h.saturating_sub(4).max(1);
+    let scroll = app.log_scroll.min(app.log.len().saturating_sub(available));
+
+    let mut title = Line::new(iw);
+    title.push(BOLD, "mx.log");
+    let note = log_note(available, scroll, app.log.len());
+    if !note.is_empty() {
+        let room = iw.saturating_sub(title.used + display_width(&note) + 1);
+        title.spaces(room);
+        title.push(FAINT, &note);
+    }
+    set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
+
+    if app.log.is_empty() {
+        let mut hint = Line::new(iw);
+        hint.push(MUTED, "Nothing logged yet.");
+        set_box_row(frame.rows_mut(), y + 2, fw, x, w, hint);
+        let mut hint = Line::new(iw);
+        hint.push(FAINT, "mx writes failures and warnings here as they happen.");
+        set_box_row(frame.rows_mut(), y + 3, fw, x, w, hint);
+    } else {
+        let len = app.log.len();
+        let start = len.saturating_sub(available.saturating_add(scroll));
+        let end = (start + available).min(len);
+        for (offset, text) in app.log[start..end].iter().enumerate() {
+            let mut line = Line::new(iw);
+            // Log lines are already sanitized when they were loaded; pushing
+            // through `push_data` keeps that true if a line ever arrives from
+            // a path that forgot.
+            line.push_data(FG, text);
+            set_box_row(frame.rows_mut(), y + 2 + offset, fw, x, w, line);
+        }
+    }
+
+    let mut actions = Line::new(iw);
+    actions.push(FAINT, "L");
+    actions.push(MUTED, " or ");
+    actions.push(FAINT, "esc");
+    actions.push(MUTED, " close   ");
+    actions.push(FAINT, "pgup/pgdn");
+    actions.push(MUTED, " scroll");
+    set_box_row(frame.rows_mut(), y + h - 2, fw, x, w, actions);
+}
+
 fn draw_help(frame: &mut Frame, width: usize, height: usize) {
     // (key, meaning) pairs; keys come straight from `handle_key`'s Browse arm.
     // Order matters: a small box clips the tail, so the keys a new reader needs
@@ -3149,6 +3412,9 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 app.screen = Screen::Help;
                 None
             }
+            // The overlay's text is read by the caller: key handling never
+            // touches the disk. `Action::OpenLog` comes back already filled.
+            Key::Char('L') => Some(Action::OpenLog),
             _ => None,
         },
         Screen::ConfirmKill(name) => match key {
@@ -3342,6 +3608,32 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 None
             }
         },
+        Screen::Log => match key {
+            // The same dismiss keys as the help box: none of them may quit.
+            Key::Char('L') | Key::Char('q') | Key::Esc | Key::CtrlC => {
+                app.screen = Screen::Browse;
+                app.log.clear();
+                app.log_scroll = 0;
+                None
+            }
+            Key::PageUp => {
+                scroll_log(app, 1);
+                None
+            }
+            Key::PageDown => {
+                scroll_log(app, -1);
+                None
+            }
+            Key::Home => {
+                scroll_log_start(app);
+                None
+            }
+            Key::End => {
+                scroll_log_end(app);
+                None
+            }
+            _ => None,
+        },
         Screen::Help => match key {
             // Any of the dismiss keys closes the overlay; none of them may
             // quit the dashboard.
@@ -3369,4 +3661,7 @@ pub enum Action {
     Kill(String),
     Delete(String),
     Status(String, String),
+    /// Read `.multiplexeur/mx.log` once and show it in the overlay. The read
+    /// lives outside the tui module: key handling never touches the disk.
+    OpenLog,
 }

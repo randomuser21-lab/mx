@@ -203,6 +203,14 @@ repaint what did not change.
   keys move a page, `home`/`end` jump to the oldest line and back to the live
   tail, and the head row reports `lines 25-48 of 120` while the view is parked.
   Scrolling never re-captures: it moves an offset.
+- **The log overlay is one read, then memory.** `L` calls `log::candidate` and
+  `log::read_tail(path, LOG_LINES)` once, sanitizes each line through
+  `sanitize_terminal_text`, and stores the result in `App.log`; `draw_log` and
+  the scroll keys only window that `Vec`. Nothing stats or tails
+  `.multiplexeur/mx.log` per frame, and closing the overlay clears the text so
+  a later open re-reads it. Like `?`, the overlay is a `Screen` variant, so
+  `screen_id` changes on open and close and the loop does a full repaint
+  instead of diffing against the dashboard underneath.
 - **Tree order is linear.** `tree_rows` indexes parents in a `HashMap` once per
   frame instead of re-scanning the worker list per node.
 - **The allocator is told to behave.** Starting the helper thread would give
