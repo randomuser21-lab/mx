@@ -464,6 +464,36 @@ fn walk_cluster<I: Iterator<Item = char>>(
     Some(w)
 }
 
+/// Byte length of the first rendered cluster of `s`, or 0 when it is empty.
+pub fn cluster_len(s: &str) -> usize {
+    let mut walk = ClusterWalk::new(s.chars());
+    let mut len = 0;
+    let _ = walk_cluster(&mut walk, |c| len += c.len_utf8());
+    len
+}
+
+/// Byte index of the largest prefix of `s` that fits `max_width` display
+/// columns, cut at a rendered-cluster boundary.
+///
+/// Wrapping long tokens with this instead of per-character `char_width`
+/// arithmetic keeps a variation selector (`❤️`), a ZWJ join (`👨‍👩`) or a
+/// regional-indicator pair together: splitting one across two rows renders
+/// columns the sum of the code points does not predict.
+pub fn boundary_at(s: &str, max_width: usize) -> usize {
+    let mut walk = ClusterWalk::new(s.chars());
+    let mut used = 0;
+    let mut len = 0;
+    loop {
+        let start = len;
+        // The cluster's bytes are appended as the walk consumes them, so an
+        // overrunning cluster is dropped by rewinding to where it began.
+        match walk_cluster(&mut walk, |c| len += c.len_utf8()) {
+            Some(w) if used + w <= max_width => used += w,
+            _ => return start,
+        }
+    }
+}
+
 pub fn clip(s: &str, max_width: usize) -> String {
     let mut out = String::new();
     clip_into(&mut out, s, max_width);
@@ -758,6 +788,44 @@ mod tests {
         assert_eq!(clip("abcdef", 3), "abc");
         // Too wide for the budget: nothing is emitted rather than half a glyph.
         assert_eq!(clip("🇫🇷", 1), "");
+    }
+
+    /// Worker terminal output is untrusted: a tab would be expanded by the
+    /// terminal to the next 8-column stop, a bare `\r` returns the cursor to
+    /// column 0 mid-row, `\x0b`/`\x0c` move it a line, and a surviving escape
+    /// sequence can do anything. After sanitizing, nothing may move the cursor
+    /// off the row it is drawn on.
+    #[test]
+    fn sanitize_leaves_nothing_that_moves_the_cursor() {
+        let hostile = "a\tb\rc\x0bd\x0ce\x1b[2Jf\x1b]0;title\x07g\x1b(Bh";
+        let sanitized = sanitize_terminal_text(hostile);
+        // `\x1b[2J` is a CSI and vanishes; `\x1b(B` is a two-byte escape
+        // whose final byte is consumed, so only the trailing `B` survives.
+        assert_eq!(sanitized, "a    bcdefgBh", "unexpected sanitized text");
+        for ch in sanitized.chars() {
+            assert_ne!(ch, '\t');
+            assert_ne!(ch, '\r');
+            assert!(
+                !ch.is_control(),
+                "control {:#x} survived: {sanitized:?}",
+                ch as u32
+            );
+        }
+        // A tab is four columns on screen, and the sanitizer expanded it to
+        // four spaces, so the measured width is what the terminal renders.
+        assert_eq!(display_width(&sanitized), 13);
+        // The line-structured form keeps newlines (the preview joins captured
+        // lines before drawing) but is otherwise just as inert.
+        let multiline = display_safe("a\tb\r\nc", true);
+        assert_eq!(multiline, "a    b\nc");
+        assert!(multiline.chars().filter(|c| *c == '\n').count() == 1);
+        // `push_display` streams the same sanitized form, so the two agree on
+        // every hostile input the width tests use.
+        for input in TRICKY.iter().chain(std::iter::once(&hostile)) {
+            let mut out = String::new();
+            push_display(&mut out, input, usize::MAX / 2);
+            assert_eq!(out, display_safe(input, false), "push_display({input:?})");
+        }
     }
 
     #[test]
