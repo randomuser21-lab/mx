@@ -3646,6 +3646,16 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
             if size != last_size {
                 last_size = size;
                 app.size = size;
+                // A frame composed for the old geometry says nothing about the
+                // cells the terminal still shows after the resize: diffing
+                // against it would skip the rows that need rewriting, and the
+                // rows outside the new frame would never be touched at all.
+                // Clear and forget the cache, so the next paint covers the
+                // whole screen.
+                terminal
+                    .clear_screen()
+                    .map_err(|e| format!("cannot clear: {}", e))?;
+                painted = None;
                 dirty = true;
             }
             // Expire the toast first: it must not keep triggering the

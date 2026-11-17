@@ -112,6 +112,17 @@ repaint what did not change.
   and truncate on the way in. `tui::paint(&frame, prev, &mut out)` then emits
   only the rows whose text differs from the previous frame, as `\x1b[row;1H…`
   absolute moves. An idle dashboard writes zero bytes.
+- **Every row is exactly `width`.** A row shorter than the frame leaves the
+  previous frame's tail visible, and a row wider than it wraps, so the next
+  row's cursor move lands on the wrapped remnant and the screen fills with
+  debris. Rows are padded and truncated by display columns (`display_width`,
+  never `chars().count()`), a wide character that would cross the boundary is
+  dropped rather than pushed, and `paint` never emits a newline: only
+  `\x1b[row;colH` moves. A frame bigger than the terminal is not the goal —
+  the dashboard minimum is 48x12 and the guard path still blanks every row.
+- **Resize is a full repaint.** A new `Terminal::size()` clears the screen and
+  drops the cached frame, because a frame composed for the old geometry would
+  diff away the rows and columns the terminal has just revealed.
 - **Overlays own the screen.** A modal composes a dimmed row for every line it
   covers, so switching screens means `Terminal::clear_screen()` plus dropping
   the cached frame — never diffing the browse picture against a dialog.

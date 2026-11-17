@@ -272,6 +272,12 @@ pub fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
 pub fn compose(app: &App, width: usize, height: usize) -> Frame {
     let mut frame = Frame::new(width, height);
     if width < 48 || height < 12 {
+        // Below the layout minimum there is no dashboard to draw, but the
+        // rows must still cover the screen: an empty row paints as a bare
+        // cursor move, which leaves whatever the previous frame put there.
+        for row in 0..height {
+            frame.put(row, blank_row(width, ""));
+        }
         let mut line = Line::new(width);
         line.push(BOLD, &format!("need 48x12, got {}x{}", width, height));
         frame.put(1.min(height.saturating_sub(1)), line.finish(""));
@@ -280,7 +286,10 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
     draw_header(&mut frame, app, width);
     let body_top = 2;
     let footer_row = height - 1;
-    let body_height = footer_row - 1 - body_top;
+    // Rows `body_top .. footer_row` are the body, so the height is the gap
+    // between them. Short-changing it by one leaves the row above the key bar
+    // uncomposed, and an uncomposed row keeps the previous frame's pixels.
+    let body_height = footer_row - body_top;
     if !matches!(app.screen, Screen::Browse) {
         // An overlay owns the whole screen: rather than composing the panes
         // and painting over them, the rows under the box are stamped as one
@@ -391,25 +400,21 @@ fn draw_footer(frame: &mut Frame, app: &App, width: usize, height: usize) {
         width
     };
     let keys = footer_keys(app, reserved);
+    // One `Line` for the whole bar: the toast takes whatever the key run left
+    // over. Measuring the two pieces separately and concatenating their styled
+    // strings is what let this row grow past `width` and wrap the screen.
     let mut line = Line::new(width);
     line.push(BG_BAR, &format!(" {}", keys));
-    let mut text = line.finish(BG_BAR);
     if let Some((msg, _)) = &app.toast {
-        let avail = width.saturating_sub(display_width(keys) + 3);
-        if avail >= 6 {
-            let mut toast = Line::new(avail);
+        let rest = width.saturating_sub(line.used);
+        if rest >= 6 {
+            let mut toast = Line::new(rest);
             toast.push_data(&format!("{}{}", BG_TOAST, FG), &format!(" {} ", msg));
-            let w = toast.used;
-            let pad = width - w;
-            let mut bar = String::with_capacity(width * 2);
-            bar.push_str(BG_BAR);
-            bar.push_str(&" ".repeat(pad.saturating_sub(display_width(keys) + 1)));
-            bar.push_str(RESET);
-            bar.push_str(&toast.finish(BG_TOAST));
-            text = bar;
+            toast.pad(BG_TOAST);
+            line.append(toast);
         }
     }
-    frame.put(height - 1, text);
+    frame.put(height - 1, line.finish(BG_BAR));
 }
 
 /// One terminal row that tracks the visible width of styled text. Text that is
@@ -2101,6 +2106,68 @@ mod tests {
         let plain = strip_escapes(&frame);
         assert!(plain.contains("able running"), "running should be spelled out");
         assert!(plain.contains("baker error"), "error should be spelled out");
+    }
+
+    /// A pane row that is short leaves the previous frame's tail on screen;
+    /// one that is long wraps, and the following row's cursor move then lands
+    /// on top of the wrapped remnant. Both read as graphical garbage, so every
+    /// composed row must be exactly the frame width.
+    fn assert_rows_exact(app: &App, label: &str, width: usize, height: usize) {
+        let frame = compose(app, width, height);
+        let mut bad = Vec::new();
+        for row in 0..height {
+            let plain = strip_escapes(frame.row(row));
+            let got = display_width(&plain);
+            if got != width {
+                bad.push(format!("row {row} is {got}, want {width}: {plain:?}"));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{label} at {width}x{height}: {}",
+            bad.join("\n")
+        );
+    }
+
+    #[test]
+    fn every_row_is_exactly_the_frame_width() {
+        // One worker per hostile shape: wide CJK, an emoji, a tab and a
+        // combining accent in the name, and the same again in the task.
+        let mut wide = worker_named("中文 name 🚀 tab\there", "error");
+        wide.task = "task with 中文 and 🚀 and a tab\there and e\u{301} accent".to_string();
+        wide.harness = "héllo".to_string();
+        let mut browse = filter_app(vec![worker_named("alpha", "running"), wide]);
+        browse.toast = Some(("a fairly long warning message for the toast".to_string(), 0));
+        let mut filtering = filter_app(vec![worker_named("alpha", "running")]);
+        filtering.filtering = true;
+        filtering.filter = Field::new("alp");
+        let mut applied = filter_app(vec![worker_named("alpha", "running"), worker_named("beta", "done")]);
+        applied.filter = Field::new("alpha");
+        let mut empty = filter_app(vec![worker_named("alpha", "running")]);
+        empty.filter = Field::new("nothing-matches");
+        let new_form = app_with(Screen::New(NewAgentForm::new(&Config::default())));
+        let cases: Vec<(&str, App)> = vec![
+            ("browse", browse),
+            ("filter prompt", filtering),
+            ("filter applied", applied),
+            ("filter empty", empty),
+            ("help", app_with(Screen::Help)),
+            ("new form", new_form),
+            (
+                "restart confirm",
+                app_with(Screen::ConfirmRestart("中文 🚀".to_string())),
+            ),
+            ("kill confirm", app_with(Screen::ConfirmKill("alpha".to_string()))),
+            (
+                "delete confirm",
+                app_with(Screen::ConfirmDelete("中文 🚀".to_string())),
+            ),
+        ];
+        for (label, app) in &cases {
+            for (width, height) in [(40, 10), (48, 12), (80, 24), (150, 40), (200, 50)] {
+                assert_rows_exact(app, label, width, height);
+            }
+        }
     }
 }
 
