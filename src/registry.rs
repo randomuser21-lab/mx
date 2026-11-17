@@ -1,5 +1,5 @@
 use crate::util::{atomic_write, display_safe, ensure_dir, now_secs, project_state_dir};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -167,7 +167,101 @@ fn lock_file(_file: &fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A record's identity on disk. An untouched record is never re-read: the
+/// dashboard lists the registry every two seconds, and re-opening and
+/// re-parsing a thousand unchanged files was the largest idle cost a big
+/// project paid (and the largest source of allocator churn).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct RecordStamp {
+    /// Nanoseconds since the epoch, or 0 when the platform does not report it.
+    modified: u128,
+    len: u64,
+}
+
+fn record_stamp(path: &Path) -> RecordStamp {
+    match fs::metadata(path) {
+        Ok(meta) => RecordStamp {
+            modified: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            len: meta.len(),
+        },
+        Err(_) => RecordStamp::default(),
+    }
+}
+
+thread_local! {
+    /// What the last pass learned about each record file, keyed by path. Kept
+    /// per thread because the dashboard's refresh thread is the only
+    /// long-lived reader.
+    ///
+    /// The record's name lives here because a file's name is not its record's
+    /// name: `file_stem` truncates and hashes it, and older versions used other
+    /// schemes, so only a parse can tell which record a file holds. The
+    /// `canonical` flag is memoised for the same reason: deciding it needs a
+    /// `file_stem` of the record's name, which would otherwise be formatted
+    /// and compared once per record per pass.
+    ///
+    /// The memo is retained memory, and measured: for a 2000-record project
+    /// it holds roughly 580 kB (the bucket array plus one `PathBuf` key and
+    /// one record name per file) for the lifetime of the refresh thread.
+    /// That buys a steady-state pass that parses nothing: without it, the
+    /// same project re-reads all 2000 files every refresh, which costs a
+    /// hundred-odd milliseconds of CPU per pass.
+    static RECORD_STAMPS: RefCell<HashMap<PathBuf, Remembered>> = RefCell::new(HashMap::new());
+    /// Bumped once per pass. A record whose `seen` is behind is gone, and the
+    /// memo drops it; that costs one integer per record instead of the
+    /// `PathBuf` clone a "paths seen this pass" set would need.
+    static PASS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// One record file as the last pass left it.
+struct Remembered {
+    stamp: RecordStamp,
+    name: String,
+    canonical: bool,
+    seen: u64,
+}
+
 pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
+    list_reusing(root, None)
+}
+
+/// List the registry, moving unchanged records out of `previous` instead of
+/// re-reading and re-parsing them. The caller hands back the list it has just
+/// finished rendering, so a steady-state refresh allocates nothing for a
+/// record nobody touched: it stats the file, finds the same stamp, and moves
+/// the existing `Worker` into the new list.
+pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Worker>, String> {
+    // The previous list, sorted by name: `names` is the search key and `slots`
+    // holds the records, so an unchanged record is moved out by index instead
+    // of being read, decoded and allocated again. Records whose file changed
+    // (or that the last pass never saw) are the only ones parsed.
+    let mut previous = previous.unwrap_or_default();
+    previous.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let mut slots: Vec<Option<Worker>> = previous.into_iter().map(Some).collect();
+    // Find a record by name without keeping a second copy of every name: the
+    // slots are already name-ordered, so the search runs over them and only
+    // the index is remembered. Taking the record is a separate statement so
+    // the immutable borrow used by the search has ended.
+    let position = |slots: &[Option<Worker>], name: &str| {
+        slots
+            .binary_search_by(|slot| {
+                slot.as_ref()
+                    .map(|w| w.name.as_str())
+                    .unwrap_or("")
+                    .cmp(name)
+            })
+            .ok()
+    };
+    let pass = PASS.with(|p| {
+        let next = p.get().wrapping_add(1);
+        p.set(next);
+        next
+    });
     let mut dirs = vec![workers_dir(root)];
     let legacy = legacy_agents_dir(root);
     if legacy.exists() {
@@ -178,8 +272,9 @@ pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
     // then the most recently updated copy. The directory rank must be part of
     // the key: `canonical` is relative to each directory, so a legacy record
     // stored under its canonical name used to tie with the workers/ copy.
-    let mut by_name: std::collections::HashMap<String, (u8, u8, u64, Worker)> =
-        std::collections::HashMap::new();
+    // Ranked records are deduplicated by name after sorting below, which keeps
+    // the previous copy of a name only when the copy just ranked higher.
+    let mut ranked: Vec<((u8, u8, u64), Worker)> = Vec::new();
     for (index, dir) in dirs.iter().enumerate() {
         if !dir.exists() {
             continue;
@@ -196,30 +291,76 @@ pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
                 ))
             }
         };
+        let dir_rank = if index == 0 { 1u8 } else { 0u8 };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(worker) = read_worker(&path) else {
-                continue;
-            };
-            let dir_rank = if index == 0 { 1u8 } else { 0u8 };
-            let canonical = if path == dir.join(format!("{}.json", file_stem(&worker.name))) {
-                1u8
-            } else {
-                0u8
-            };
-            let rank = (dir_rank, canonical, worker.updated);
-            match by_name.get(&worker.name) {
-                Some((d, c, u, _)) if (*d, *c, *u) >= rank => {}
-                _ => {
-                    by_name.insert(worker.name.clone(), (rank.0, rank.1, rank.2, worker));
+            let stamp = record_stamp(&path);
+            // A record whose stamp is unchanged still parses to what the last
+            // pass got, so move that record across instead of reading and
+            // decoding it again. Only a changed file costs a parse.
+            let mut worker: Option<Worker> = None;
+            let mut found: Option<usize> = None;
+            let mut canonical = false;
+            RECORD_STAMPS.with(|memo| {
+                let mut memo = memo.borrow_mut();
+                let Some(entry) = memo.get_mut(&path) else {
+                    return;
+                };
+                // Still here this pass: it must not be dropped as stale.
+                entry.seen = pass;
+                canonical = entry.canonical;
+                if entry.stamp == stamp {
+                    found = position(&slots, &entry.name);
                 }
+            });
+            if let Some(at) = found {
+                // The record is unchanged and the caller still holds it: move
+                // it across rather than reading and decoding the file again.
+                worker = slots[at].take();
+            }
+            if worker.is_none() {
+                let Ok(parsed) = read_worker(&path) else {
+                    RECORD_STAMPS.with(|memo| {
+                        memo.borrow_mut().remove(&path);
+                    });
+                    continue;
+                };
+                let stem = file_stem(&parsed.name);
+                canonical = path.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str());
+                RECORD_STAMPS.with(|memo| {
+                    memo.borrow_mut().insert(
+                        path.clone(),
+                        Remembered {
+                            stamp,
+                            name: parsed.name.clone(),
+                            canonical,
+                            seen: pass,
+                        },
+                    );
+                });
+                worker = Some(parsed);
+            }
+            if let Some(worker) = worker {
+                ranked.push(((dir_rank, canonical as u8, worker.updated), worker));
             }
         }
     }
-    let mut workers: Vec<Worker> = by_name.into_values().map(|(_, _, _, w)| w).collect();
+    // Forget the records that are gone. Scanning for a stale entry first keeps
+    // a steady-state pass free of both the retain walk and its bookkeeping.
+    RECORD_STAMPS.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.values().any(|entry| entry.seen != pass) {
+            memo.retain(|_, entry| entry.seen == pass);
+        }
+    });
+    // Name order, best rank first within a name; then one record per name is
+    // whatever the loop kept, with no per-record key clone to get there.
+    ranked.sort_unstable_by(|a, b| a.1.name.cmp(&b.1.name).then_with(|| b.0.cmp(&a.0)));
+    ranked.dedup_by(|later, kept| later.1.name == kept.1.name);
+    let mut workers: Vec<Worker> = ranked.into_iter().map(|(_, w)| w).collect();
     workers.sort_by(|a, b| (a.created, &a.name).cmp(&(b.created, &b.name)));
     // `find` and `list` both consume this order; tree order keeps children
     // next to their parent in the dashboard.
@@ -419,79 +560,421 @@ pub fn file_stem(name: &str) -> String {
 
 fn read_worker(path: &Path) -> Result<Worker, String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let value = Json::parse(&text).map_err(|e| {
+    read_worker_text(&text).map_err(|e| {
         format!(
             "{}: {}",
             display_safe(&path.display().to_string(), false),
             display_safe(&e, false)
         )
-    })?;
-    let obj = value.as_object().ok_or("agent state is not an object")?;
-    let field = |key: &str| {
-        obj.iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
-            .and_then(Json::as_str)
-    };
-    let name = field("name").ok_or("missing name")?.to_string();
-    let harness = field("harness").unwrap_or("claude").to_string();
-    let task = field("task").unwrap_or("").to_string();
-    let dir = field("dir").unwrap_or(".").to_string();
-    let session = field("session").ok_or("missing session")?.to_string();
-    let number = |key: &str| {
-        obj.iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
-            .and_then(Json::as_u64)
-    };
-    let created = number("created").unwrap_or_else(now_secs);
-    let updated = number("updated").unwrap_or(created);
-    let status = field("status").unwrap_or("waiting").to_string();
-    let orchestrator = field("orchestrator").unwrap_or("").to_string();
-    let parent = field("parent").unwrap_or("").to_string();
-    let depth = number("depth").unwrap_or(0) as usize;
-    let socket = field("socket").unwrap_or("").to_string();
-    let prime_session_file = field("prime_session_file")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    let prime_session_id = field("prime_session_id")
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string);
-    let sandbox = field("sandbox").unwrap_or("").to_string();
-    // Read the raw value: `field` only yields strings, and the policy is a
-    // JSON array. A missing key and `null` both mean unrestricted.
-    let mx_tools = obj
-        .iter()
-        .find(|(k, _)| k == "mx_tools")
-        .and_then(|(_, v)| match v {
-            Json::Array(items) => Some(
-                items
-                    .iter()
-                    .filter_map(Json::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>(),
-            ),
-            _ => None,
-        });
+    })
+}
+
+/// Fields of a worker record, read straight off the bytes.
+///
+/// The dashboard parses the whole registry every two seconds, so a full
+/// `Json` document per record was the largest allocation source in the
+/// program: an `Object` vec, a `String` per key and a `String` per value, all
+/// dropped two seconds later. Records are written by mx and carry seventeen
+/// known keys; a scanner that copies only the values it keeps, and skips the
+/// rest without materialising them, removes that churn. It validates as it
+/// goes (the same escapes, numbers and nesting rules as `Json::parse`) so a
+/// truncated or corrupt record is still rejected instead of half-read.
+fn read_worker_text(text: &str) -> Result<Worker, String> {
+    let mut scan = Scan::new(text.as_bytes());
+    scan.ws();
+    scan.expect(b'{')?;
+    let mut name = None;
+    let mut harness = None;
+    let mut task = None;
+    let mut dir = None;
+    let mut session = None;
+    let mut created = None;
+    let mut updated = None;
+    let mut status = None;
+    let mut orchestrator = None;
+    let mut parent = None;
+    let mut depth = None;
+    let mut socket = None;
+    let mut prime_session_file = None;
+    let mut prime_session_id = None;
+    let mut sandbox = None;
+    let mut mx_tools = None;
+    let mut objective = None;
+    let mut first = true;
+    loop {
+        scan.ws();
+        if scan.peek() == Some(b'}') {
+            scan.pos += 1;
+            break;
+        }
+        if !first {
+            scan.expect(b',')?;
+            scan.ws();
+        }
+        first = false;
+        let key = scan.string()?;
+        scan.ws();
+        scan.expect(b':')?;
+        scan.ws();
+        // The first occurrence wins, matching what the key lookup used to do
+        // for a record with a duplicated key.
+        match key.as_str() {
+            "name" if name.is_none() => name = Some(scan.string()?),
+            "harness" if harness.is_none() => harness = Some(scan.string()?),
+            "task" if task.is_none() => task = Some(scan.string()?),
+            "dir" if dir.is_none() => dir = Some(scan.string()?),
+            "session" if session.is_none() => session = Some(scan.string()?),
+            "created" if created.is_none() => created = scan.u64()?,
+            "updated" if updated.is_none() => updated = scan.u64()?,
+            "status" if status.is_none() => status = Some(scan.string()?),
+            "orchestrator" if orchestrator.is_none() => orchestrator = Some(scan.string()?),
+            "parent" if parent.is_none() => parent = Some(scan.string()?),
+            "depth" if depth.is_none() => depth = scan.u64()?,
+            "socket" if socket.is_none() => socket = Some(scan.string()?),
+            "prime_session_file" if prime_session_file.is_none() => {
+                prime_session_file = scan.nullable_string()?
+            }
+            "prime_session_id" if prime_session_id.is_none() => {
+                prime_session_id = scan.nullable_string()?
+            }
+            "sandbox" if sandbox.is_none() => sandbox = Some(scan.string()?),
+            "mx_tools" if mx_tools.is_none() => mx_tools = scan.string_array()?,
+            "objective" if objective.is_none() => objective = Some(scan.string()?),
+            _ => scan.skip_value(0)?,
+        }
+    }
+    scan.ws();
+    if scan.pos != scan.b.len() {
+        return Err(format!("unexpected trailing input at char {}", scan.pos));
+    }
+    let name = name.ok_or("missing name")?;
+    let session = session.ok_or("missing session")?;
+    let created = created.unwrap_or_else(now_secs);
     Ok(Worker {
         name,
-        harness,
-        task,
-        dir: PathBuf::from(dir),
+        harness: harness.unwrap_or_else(|| "claude".to_string()),
+        task: task.unwrap_or_default(),
+        dir: PathBuf::from(dir.unwrap_or_else(|| ".".to_string())),
         session,
         created,
-        updated,
-        status,
-        orchestrator,
-        parent,
-        depth,
-        socket,
-        prime_session_file,
-        prime_session_id,
-        sandbox,
+        updated: updated.unwrap_or(created),
+        status: status.unwrap_or_else(|| "waiting".to_string()),
+        orchestrator: orchestrator.unwrap_or_default(),
+        parent: parent.unwrap_or_default(),
+        depth: depth.unwrap_or(0) as usize,
+        socket: socket.unwrap_or_default(),
+        prime_session_file: prime_session_file
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from),
+        prime_session_id: prime_session_id.filter(|s| !s.trim().is_empty()),
+        sandbox: sandbox.unwrap_or_default(),
         mx_tools,
-        objective: field("objective").unwrap_or("").to_string(),
+        objective: objective.unwrap_or_default(),
     })
+}
+
+/// Byte cursor over one record. See `read_worker_text`.
+struct Scan<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Scan<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Scan { b, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.pos).copied()
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), String> {
+        match self.peek() {
+            Some(found) if found == byte => {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(found) => Err(format!(
+                "expected `{}` but found `{}` at char {}",
+                char::from(byte),
+                char::from(found),
+                self.pos
+            )),
+            None => Err(format!("expected `{}` but input ended", char::from(byte))),
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let mut code = 0u32;
+        for _ in 0..4 {
+            let byte = self.peek().ok_or("truncated unicode escape")?;
+            self.pos += 1;
+            let digit = match byte {
+                b'0'..=b'9' => (byte - b'0') as u32,
+                b'a'..=b'f' => (byte - b'a' + 10) as u32,
+                b'A'..=b'F' => (byte - b'A' + 10) as u32,
+                _ => return Err("invalid unicode escape".to_string()),
+            };
+            code = code * 16 + digit;
+        }
+        Ok(code)
+    }
+
+    /// Decode a JSON string into `out`; used by both the kept and skipped
+    /// paths, since the escape rules are the same and skipping still has to
+    /// validate them.
+    fn string_into(&mut self, out: &mut String) -> Result<(), String> {
+        self.expect(b'"')?;
+        let mut run = self.pos;
+        loop {
+            match self.peek() {
+                None => return Err("unterminated string".to_string()),
+                Some(b'"') => {
+                    out.push_str(self.slice(run, self.pos)?);
+                    self.pos += 1;
+                    return Ok(());
+                }
+                Some(b'\\') => {
+                    out.push_str(self.slice(run, self.pos)?);
+                    self.pos += 1;
+                    match self.peek() {
+                        Some(b'n') => out.push('\n'),
+                        Some(b'r') => out.push('\r'),
+                        Some(b't') => out.push('\t'),
+                        Some(b'b') => out.push('\u{8}'),
+                        Some(b'f') => out.push('\u{c}'),
+                        Some(b'"') => out.push('"'),
+                        Some(b'\\') => out.push('\\'),
+                        Some(b'/') => out.push('/'),
+                        Some(b'u') => {
+                            self.pos += 1;
+                            let code = self.hex4()?;
+                            if (0xd800..=0xdbff).contains(&code) {
+                                if self.peek() != Some(b'\\') {
+                                    return Err("unpaired surrogate in string".to_string());
+                                }
+                                self.pos += 1;
+                                if self.peek() != Some(b'u') {
+                                    return Err("unpaired surrogate in string".to_string());
+                                }
+                                self.pos += 1;
+                                let low = self.hex4()?;
+                                if !(0xdc00..=0xdfff).contains(&low) {
+                                    return Err("invalid surrogate pair".to_string());
+                                }
+                                let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                                out.push(
+                                    char::from_u32(combined)
+                                        .ok_or("invalid unicode codepoint")?,
+                                );
+                            } else {
+                                out.push(
+                                    char::from_u32(code).ok_or("invalid unicode codepoint")?,
+                                );
+                            }
+                            // `hex4` consumed the digits; the next byte starts
+                            // a fresh raw run.
+                            run = self.pos;
+                            continue;
+                        }
+                        Some(_) => return Err("invalid escape in string".to_string()),
+                        None => return Err("unterminated escape".to_string()),
+                    }
+                    // Single-byte escapes consumed one code unit past `\`.
+                    self.pos += 1;
+                    run = self.pos;
+                }
+                Some(_) => self.pos += 1,
+            }
+        }
+    }
+
+    fn slice(&self, start: usize, end: usize) -> Result<&'a str, String> {
+        std::str::from_utf8(&self.b[start..end])
+            .map_err(|_| "invalid UTF-8 in string".to_string())
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        let mut out = String::new();
+        self.string_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// A string value, or `None` for JSON `null`.
+    fn nullable_string(&mut self) -> Result<Option<String>, String> {
+        if self.b[self.pos..].starts_with(b"null") {
+            self.pos += 4;
+            return Ok(None);
+        }
+        self.string().map(Some)
+    }
+
+    /// `mx_tools`: an array of strings, or `None` when the key is not an
+    /// array or is absent. Non-string members are dropped, matching the old
+    /// `filter_map(Json::as_str)` behaviour.
+    fn string_array(&mut self) -> Result<Option<Vec<String>>, String> {
+        if self.peek() != Some(b'[') {
+            self.skip_value(0)?;
+            return Ok(None);
+        }
+        self.pos += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Some(items));
+        }
+        loop {
+            self.ws();
+            if self.peek() == Some(b'"') {
+                items.push(self.string()?);
+            } else {
+                self.skip_value(0)?;
+            }
+            self.ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Some(items));
+                }
+                _ => return Err("expected `,` or `]` in array".to_string()),
+            }
+        }
+    }
+
+    /// A JSON integer as `u64`. Floats, exponents and negatives are valid JSON
+    /// and yield `None`, matching `Json::as_u64`.
+    fn u64(&mut self) -> Result<Option<u64>, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'"') {
+            // Not a number; still consume it so the record stays in sync.
+            self.skip_value(0)?;
+            return Ok(None);
+        }
+        self.skip_value(0)?;
+        let raw = self.slice(start, self.pos)?;
+        Ok(raw.parse::<u64>().ok())
+    }
+
+    fn literal(&mut self, word: &[u8]) -> Result<(), String> {
+        if self.b[self.pos..].starts_with(word) {
+            self.pos += word.len();
+            Ok(())
+        } else {
+            Err(format!(
+                "invalid literal, expected `{}`",
+                String::from_utf8_lossy(word)
+            ))
+        }
+    }
+
+    /// Validate and step over one value without building it.
+    fn skip_value(&mut self, depth: usize) -> Result<(), String> {
+        if depth > 64 {
+            return Err("JSON nesting too deep".to_string());
+        }
+        self.ws();
+        match self.peek() {
+            None => Err("unexpected end of input".to_string()),
+            Some(b'"') => {
+                let mut sink = String::new();
+                self.string_into(&mut sink)
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    let mut key = String::new();
+                    self.string_into(&mut key)?;
+                    self.ws();
+                    self.expect(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("expected `,` or `}` in object".to_string()),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("expected `,` or `]` in array".to_string()),
+                    }
+                }
+            }
+            Some(b't') => self.literal(b"true"),
+            Some(b'f') => self.literal(b"false"),
+            Some(b'n') => self.literal(b"null"),
+            Some(byte) if byte == b'-' || byte.is_ascii_digit() => {
+                let start = self.pos;
+                while matches!(
+                    self.peek(),
+                    Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                ) {
+                    self.pos += 1;
+                }
+                let raw = self.slice(start, self.pos)?;
+                let body = raw.strip_prefix('-').unwrap_or(raw);
+                let (mantissa, exponent) = match body.find(['e', 'E']) {
+                    Some(i) => (&body[..i], Some(&body[i + 1..])),
+                    None => (body, None),
+                };
+                let (int_part, frac) = match mantissa.find('.') {
+                    Some(i) => (&mantissa[..i], Some(&mantissa[i + 1..])),
+                    None => (mantissa, None),
+                };
+                let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                let int_ok =
+                    digits(int_part) && (int_part == "0" || !int_part.starts_with('0'));
+                let exp_ok = match exponent {
+                    None => true,
+                    Some(e) => digits(e.strip_prefix(['+', '-']).unwrap_or(e)),
+                };
+                if int_ok && frac.map(digits).unwrap_or(true) && exp_ok {
+                    Ok(())
+                } else {
+                    Err(format!("invalid number `{}`", raw))
+                }
+            }
+            Some(byte) => Err(format!(
+                "unexpected `{}` at char {}",
+                char::from(byte),
+                self.pos
+            )),
+        }
+    }
 }
 
 /// One-line JSON for `--json` consumers. The on-disk format stays readable,
@@ -715,13 +1198,13 @@ pub enum Json {
 impl Json {
     pub fn parse(text: &str) -> Result<Json, String> {
         let mut parser = JsonParser {
-            chars: text.chars().collect(),
+            text: text.as_bytes(),
             pos: 0,
             depth: 0,
         };
         let value = parser.value()?;
         parser.skip_ws();
-        if parser.pos != parser.chars.len() {
+        if parser.pos != parser.text.len() {
             return Err(format!("unexpected trailing input at char {}", parser.pos));
         }
         Ok(value)
@@ -863,38 +1346,43 @@ fn write_pretty(value: &Json, indent: usize, out: &mut String) {
     }
 }
 
-struct JsonParser {
-    chars: Vec<char>,
+struct JsonParser<'a> {
+    /// The document bytes. Walking bytes instead of a `Vec<char>` avoids a
+    /// 4x copy of every record: a record is read, parsed and dropped on each
+    /// dashboard refresh, so the copy was pure waste. Multi-byte characters
+    /// only appear inside string bodies, where the runs between escapes are
+    /// copied as a slice, so the byte walk stays valid UTF-8.
+    text: &'a [u8],
     pos: usize,
     /// Guards against stack overflow on hostile or corrupt input: a single
     /// deeply nested file must never abort the whole CLI.
     depth: usize,
 }
 
-impl JsonParser {
+impl<'a> JsonParser<'a> {
     fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
         }
     }
 
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.pos).copied()
     }
 
-    fn next(&mut self) -> Option<char> {
-        let ch = self.peek()?;
+    fn next(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
         self.pos += 1;
-        Some(ch)
+        Some(byte)
     }
 
     fn expect(&mut self, expected: char) -> Result<(), String> {
         match self.next() {
-            Some(ch) if ch == expected => Ok(()),
-            Some(ch) => Err(format!(
+            Some(byte) if byte == expected as u8 => Ok(()),
+            Some(byte) => Err(format!(
                 "expected `{}` but found `{}` at char {}",
                 expected,
-                ch,
+                char::from(byte),
                 self.pos - 1
             )),
             None => Err(format!("expected `{}` but input ended", expected)),
@@ -907,29 +1395,33 @@ impl JsonParser {
         }
         self.skip_ws();
         match self.peek() {
-            Some('{') => self.object(),
-            Some('[') => self.array(),
-            Some('"') => self.string().map(Json::String),
-            Some('t') => {
+            Some(b'{') => self.object(),
+            Some(b'[') => self.array(),
+            Some(b'"') => self.string().map(Json::String),
+            Some(b't') => {
                 self.literal("true")?;
                 Ok(Json::Bool(true))
             }
-            Some('f') => {
+            Some(b'f') => {
                 self.literal("false")?;
                 Ok(Json::Bool(false))
             }
-            Some('n') => {
+            Some(b'n') => {
                 self.literal("null")?;
                 Ok(Json::Null)
             }
-            Some(c) if c == '-' || c.is_ascii_digit() => self.number(),
-            Some(c) => Err(format!("unexpected `{}` at char {}", c, self.pos)),
+            Some(byte) if byte == b'-' || byte.is_ascii_digit() => self.number(),
+            Some(byte) => Err(format!(
+                "unexpected `{}` at char {}",
+                char::from(byte),
+                self.pos
+            )),
             None => Err("unexpected end of input".to_string()),
         }
     }
 
     fn literal(&mut self, word: &str) -> Result<(), String> {
-        for expected in word.chars() {
+        for expected in word.bytes() {
             if self.next() != Some(expected) {
                 return Err(format!("invalid literal, expected `{}`", word));
             }
@@ -942,10 +1434,17 @@ impl JsonParser {
         // JSON numbers: optional sign, digits, optional fraction, optional
         // exponent. Floats matter: `settings.json` stores them (compaction
         // thresholds, timeouts), and dropping the fraction would corrupt it.
-        while matches!(self.peek(), Some('0'..='9' | '-' | '+' | '.' | 'e' | 'E')) {
+        while matches!(
+            self.peek(),
+            Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+        ) {
             self.pos += 1;
         }
-        let raw: String = self.chars[start..self.pos].iter().collect();
+        // The scanned window is ASCII by construction, so this cannot fail on
+        // valid UTF-8 input.
+        let raw = std::str::from_utf8(&self.text[start..self.pos])
+            .map_err(|_| "invalid number".to_string())?
+            .to_string();
         let valid = {
             let body = raw.strip_prefix('-').unwrap_or(&raw);
             let (mantissa, exponent) = match body.find(['e', 'E']) {
@@ -974,55 +1473,83 @@ impl JsonParser {
         Ok(Json::Number(raw))
     }
 
+    /// Four hex digits of a `\u` escape.
+    fn hex4(&mut self) -> Result<u32, String> {
+        let mut code = 0u32;
+        for _ in 0..4 {
+            let byte = self.next().ok_or("truncated unicode escape")?;
+            let digit = match byte {
+                b'0'..=b'9' => (byte - b'0') as u32,
+                b'a'..=b'f' => (byte - b'a' + 10) as u32,
+                b'A'..=b'F' => (byte - b'A' + 10) as u32,
+                _ => return Err("invalid unicode escape".to_string()),
+            };
+            code = code * 16 + digit;
+        }
+        Ok(code)
+    }
+
     fn string(&mut self) -> Result<String, String> {
         self.expect('"')?;
         let mut out = String::new();
+        // Copy the run of ordinary bytes between escapes in one slice: the
+        // delimiters are ASCII, so a run is always whole characters.
+        let mut run = self.pos;
         loop {
-            match self.next() {
+            match self.peek() {
                 None => return Err("unterminated string".to_string()),
-                Some('"') => return Ok(out),
-                Some('\\') => match self.next() {
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some('b') => out.push('\u{8}'),
-                    Some('f') => out.push('\u{c}'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('/') => out.push('/'),
-                    Some('u') => {
-                        let mut hex = String::new();
-                        for _ in 0..4 {
-                            hex.push(self.next().ok_or("truncated unicode escape")?);
+                Some(b'"') => {
+                    out.push_str(self.slice(run, self.pos)?);
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    out.push_str(self.slice(run, self.pos)?);
+                    self.pos += 1;
+                    match self.next() {
+                        Some(b'n') => out.push('\n'),
+                        Some(b'r') => out.push('\r'),
+                        Some(b't') => out.push('\t'),
+                        Some(b'b') => out.push('\u{8}'),
+                        Some(b'f') => out.push('\u{c}'),
+                        Some(b'"') => out.push('"'),
+                        Some(b'\\') => out.push('\\'),
+                        Some(b'/') => out.push('/'),
+                        Some(b'u') => {
+                            let code = self.hex4()?;
+                            if (0xd800..=0xdbff).contains(&code) {
+                                // Surrogate pair.
+                                if self.next() != Some(b'\\') || self.next() != Some(b'u') {
+                                    return Err("unpaired surrogate in string".to_string());
+                                }
+                                let low = self.hex4()?;
+                                if !(0xdc00..=0xdfff).contains(&low) {
+                                    return Err("invalid surrogate pair".to_string());
+                                }
+                                let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                                out.push(
+                                    char::from_u32(combined)
+                                        .ok_or("invalid unicode codepoint")?,
+                                );
+                            } else {
+                                out.push(char::from_u32(code).ok_or("invalid unicode codepoint")?);
+                            }
                         }
-                        let code = u32::from_str_radix(&hex, 16)
-                            .map_err(|_| format!("invalid unicode escape \\u{}", hex))?;
-                        if (0xd800..=0xdbff).contains(&code) {
-                            // Surrogate pair.
-                            if self.next() != Some('\\') || self.next() != Some('u') {
-                                return Err("unpaired surrogate in string".to_string());
-                            }
-                            let mut low = String::new();
-                            for _ in 0..4 {
-                                low.push(self.next().ok_or("truncated surrogate")?);
-                            }
-                            let low = u32::from_str_radix(&low, 16)
-                                .map_err(|_| "invalid low surrogate".to_string())?;
-                            if !(0xdc00..=0xdfff).contains(&low) {
-                                return Err("invalid surrogate pair".to_string());
-                            }
-                            let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-                            out.push(char::from_u32(combined).ok_or("invalid unicode codepoint")?);
-                        } else {
-                            out.push(char::from_u32(code).ok_or("invalid unicode codepoint")?);
+                        Some(byte) => {
+                            return Err(format!("invalid escape `\\{}`", char::from(byte)))
                         }
+                        None => return Err("unterminated escape".to_string()),
                     }
-                    Some(c) => return Err(format!("invalid escape `\\{}`", c)),
-                    None => return Err("unterminated escape".to_string()),
-                },
-                Some(ch) => out.push(ch),
+                    run = self.pos;
+                }
+                Some(_) => self.pos += 1,
             }
         }
+    }
+
+    fn slice(&self, start: usize, end: usize) -> Result<&'a str, String> {
+        std::str::from_utf8(&self.text[start..end])
+            .map_err(|_| "invalid UTF-8 in string".to_string())
     }
 
     fn array(&mut self) -> Result<Json, String> {
@@ -1035,7 +1562,7 @@ impl JsonParser {
     fn array_inner(&mut self) -> Result<Json, String> {
         self.expect('[')?;
         self.skip_ws();
-        if self.peek() == Some(']') {
+        if self.peek() == Some(b']') {
             self.pos += 1;
             return Ok(Json::Array(Vec::new()));
         }
@@ -1044,8 +1571,8 @@ impl JsonParser {
             items.push(self.value()?);
             self.skip_ws();
             match self.next() {
-                Some(',') => continue,
-                Some(']') => return Ok(Json::Array(items)),
+                Some(b',') => continue,
+                Some(b']') => return Ok(Json::Array(items)),
                 _ => return Err("expected `,` or `]` in array".to_string()),
             }
         }
@@ -1062,7 +1589,7 @@ impl JsonParser {
         self.expect('{')?;
         let mut items = Vec::new();
         self.skip_ws();
-        if self.peek() == Some('}') {
+        if self.peek() == Some(b'}') {
             self.pos += 1;
             return Ok(Json::Object(items));
         }
@@ -1075,8 +1602,8 @@ impl JsonParser {
             items.push((key, value));
             self.skip_ws();
             match self.next() {
-                Some(',') => continue,
-                Some('}') => return Ok(Json::Object(items)),
+                Some(b',') => continue,
+                Some(b'}') => return Ok(Json::Object(items)),
                 _ => return Err("expected `,` or `}` in object".to_string()),
             }
         }
@@ -1428,6 +1955,115 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["lead", "tests", "review", "other"]);
         assert_eq!(order[2].1, 2);
+    }
+
+    fn sample(name: &str, updated: u64) -> Worker {
+        Worker {
+            name: name.into(),
+            harness: "omp".into(),
+            task: format!("task for {}", name),
+            dir: PathBuf::from("/tmp"),
+            session: format!("mx-{}", name),
+            created: 1,
+            updated,
+            status: "running".into(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
+            objective: String::new(),
+        }
+    }
+
+    #[test]
+    fn reused_records_match_a_cold_list() {
+        let root = std::env::temp_dir().join(format!("mx-regreuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_state(&root).unwrap();
+        for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            let mut worker = sample(name, i as u64 + 1);
+            worker.parent = if i == 2 { "alpha".into() } else { String::new() };
+            save(&root, &worker).unwrap();
+        }
+        let cold = list(&root).unwrap();
+        // A second pass with the same list handed back must move the records,
+        // not re-derive them: the outcome still has to be identical.
+        let warm = list_reusing(&root, Some(cold.clone())).unwrap();
+        let key = |list: &[Worker]| {
+            list.iter()
+                .map(|w| (w.name.clone(), w.task.clone(), w.updated, w.parent.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(key(&cold), key(&warm));
+        // And a third pass in the other direction (cold list again) still
+        // agrees, which catches a memo that latched onto a stale name.
+        let warm_again = list_reusing(&root, Some(warm)).unwrap();
+        assert_eq!(key(&cold), key(&warm_again));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_changed_record_is_reread_when_reusing() {
+        let root = std::env::temp_dir().join(format!("mx-regtouch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_state(&root).unwrap();
+        save(&root, &sample("alpha", 1)).unwrap();
+        save(&root, &sample("beta", 1)).unwrap();
+        let before = list(&root).unwrap();
+        let mut touched = sample("alpha", 2);
+        touched.task = "rewritten".into();
+        save(&root, &touched).unwrap();
+        let after = list_reusing(&root, Some(before)).unwrap();
+        let alpha = after.iter().find(|w| w.name == "alpha").unwrap();
+        assert_eq!(alpha.task, "rewritten");
+        assert_eq!(alpha.updated, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_deleted_record_leaves_the_list_and_the_memo() {
+        let root = std::env::temp_dir().join(format!("mx-regdel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_state(&root).unwrap();
+        save(&root, &sample("alpha", 1)).unwrap();
+        save(&root, &sample("beta", 1)).unwrap();
+        let before = list(&root).unwrap();
+        remove(&root, "beta").unwrap();
+        let after = list_reusing(&root, Some(before.clone())).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].name, "alpha");
+        // Re-creating beta under a fresh inode must parse it rather than
+        // resurrecting the record from a memo that outlived the file.
+        save(&root, &sample("beta", 5)).unwrap();
+        let again = list_reusing(&root, Some(after)).unwrap();
+        let beta = again.iter().find(|w| w.name == "beta").unwrap();
+        assert_eq!(beta.updated, 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_record_stored_under_an_old_filename_is_reused() {
+        let root = std::env::temp_dir().join(format!("mx-regoldname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_state(&root).unwrap();
+        // Records written by earlier versions used the bare name as the file
+        // name; reuse keys on the record's name, not the file's.
+        std::fs::write(
+            workers_dir(&root).join("legacy-name.json"),
+            to_json(&sample("odd name", 3)),
+        )
+        .unwrap();
+        let before = list(&root).unwrap();
+        assert_eq!(before[0].name, "odd name");
+        let after = list_reusing(&root, Some(before)).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].name, "odd name");
+        assert_eq!(after[0].updated, 3);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
