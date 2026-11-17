@@ -10,17 +10,17 @@ Three layers stack in every harness started by `mx worker spawn`:
 1. **The harness's own tools.** Untouched. Claude's subagents, Codex's shell,
    Pi's and OMP's built-in tools all still work. mx workers are an *extra*
    capability, not a replacement.
-2. **The nine native mx tools** (`spawn_worker`, `spawn_team`, `wait_workers`,
+2. **The ten native mx tools** (`spawn_worker`, `spawn_team`, `wait_workers`,
    `list_workers`, `read_worker`, `message_worker`, `message_parent`,
-   `message_children`, `set_worker_status`), delivered per harness as MCP
-   tools or, for OMP, as in-process tools.
+   `message_children`, `message_objective`, `set_worker_status`), delivered
+   per harness as MCP tools or, for OMP, as in-process tools.
 3. **The `mx` CLI**, which the harness can also run from a shell. A restricted
    worker is gated there too, so it cannot route around the tool policy.
 
 The declaration of record is `TOOL_NAMES` in `src/mcpconfig.rs`; the tool
 schemas are in `src/mcp.rs`; the policy is in `src/policy.rs`.
 
-## The nine tools
+## The ten tools
 
 Every tool returns text (MCP wraps it in one `text` content block). Business
 errors come back as `isError: true` results, not JSON-RPC errors; a malformed
@@ -36,6 +36,7 @@ request is a JSON-RPC `-32602` instead.
 | `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. |
 | `message_parent` | `message` | Message the worker that spawned this session, without knowing its name. |
 | `message_children` | `message`, `depth` (optional, default 1) | One message to the children of this session: its direct children, or with `depth` N every worker N parent hops below it. |
+| `message_objective` | `message` (required); `objective` or `parent` (one required) | One message to every live worker of a scope: an objective's workers, or the direct children of one worker. The caller and its ancestors are never targets. Runs the sends concurrently (at most 8 at once). |
 | `set_worker_status` | `name`, `status` | Set `running`, `waiting`, `done`, `error`, `paused` or `killed`. |
 
 ### spawn_worker
@@ -131,12 +132,14 @@ a second read returns only what is new; the optional `since` argument replays
 from an explicit cursor without moving the stored position. Gated as
 `read_worker`, same as the terminal read and the `mx worker inbox` CLI verb.
 
-### message_worker / message_parent / message_children
+### message_worker / message_parent / message_children / message_objective
 
-All three go through `worker::send_as`, the send half of which is a locked
-find+send+save sequence, so a concurrent kill cannot resurrect the record;
-the tmux round-trip itself runs outside the registry lock. Empty messages are
-rejected. A target whose session is not live
+The first three go through `worker::send`; `message_objective` fans one
+message out through `worker::broadcast`. A send types the text and Enter as
+one locked find+send+save sequence, so a concurrent kill cannot resurrect the
+record; the tmux round-trip itself runs outside the registry lock, which is
+what lets a broadcast send to many workers at once (see `message_objective`).
+Empty messages are rejected. A target whose session is not live
 (`session_live`, not the weaker `has_session`) is refused. `message_parent`
 errors with "this worker has no parent" for a worker spawned by the
 orchestrator. `message_children` reports a dead child as `name: not running`
@@ -155,6 +158,20 @@ malformed line survives as `"json":null`. The cursor lives in its own file
 (`<stem>.messages.cursor`); `mx worker kill --forget` removes it with the
 record. The log is append-only for the same reason the outbox is: a stored
 cursor points into it by byte offset.
+
+### message_objective
+
+`objective` selects every worker spawned for that objective; `parent`
+selects the direct children of one worker. Give `objective` when both are
+present. The caller and its ancestor chain are never targets, so an
+orchestrator messaging its own team does not message itself, and the sends
+run concurrently - bounded at 8 threads, never more than the target count -
+because every `send_text` waits out a measured 100 ms gap before Enter.
+A dead target is reported as `name: not running` in the `Failed:` list
+rather than skipped; a scope whose every live worker is dead, or that
+matches nobody but the caller and its ancestors, is an error
+("no worker matches objective `X`"), the `wait_workers` precedent: a
+broadcast to nobody must not read as success.
 
 ### set_worker_status
 
@@ -303,6 +320,7 @@ tool it performs:
 | `mx worker capture`, `tail`, `read` | `read_worker` |
 | `mx worker inbox` | `read_worker` |
 | `mx worker messages` | `read_worker` |
+| `mx worker broadcast` | `message_objective` |
 | `mx worker submit-result` | `message_parent` |
 | `mx worker status` | `set_worker_status` |
 | `mx worker wait` | `wait_workers` |
@@ -325,7 +343,7 @@ target other than the caller is refused after the tool check.
 
 ## Parent and children
 
-- **Same toolset by default.** A parent and every child it spawns get the nine
+- **Same toolset by default.** A parent and every child it spawns get the ten
   tools and the CLI. "Parent" is only a position in the tree, recorded as
   `MX_PARENT` and in the child's `parent` field.
 - **The tree follows the caller.** `spawn_worker` sets the caller as parent, and
@@ -402,7 +420,7 @@ Two channels read a report back, and one reads what was said:
   list JSON says whether a worker has one at all.
 - `read_worker` with `messages: true`, or `mx worker messages [NAME]` - the
   message log. Every successful send (`message_worker`, `message_parent`,
-  `message_children`, `mx worker send`) appends the delivered text to
+  `broadcast`, `mx worker send`) appends the delivered text to
   `.multiplexeur/workers/<stem>.messages.jsonl`; this reads it back with the
   same flags and the same cursor discipline as the inbox, cursor held in
   `<stem>.messages.cursor`. Gated as `read_worker`.

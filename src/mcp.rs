@@ -571,7 +571,49 @@ impl Server {
                 }
                 Ok(report)
             }
-                        "set_worker_status" => {
+            "message_objective" => {
+                let message = string_arg(args, "message")?;
+                if message.trim().is_empty() {
+                    return Err("argument `message` must not be empty".to_string());
+                }
+                let objective = optional_string_arg(args, "objective")?
+                    .unwrap_or_default();
+                let parent = optional_string_arg(args, "parent")?;
+                let scope = match (objective.trim().is_empty(), parent.clone()) {
+                    (false, _) => crate::worker::BroadcastScope::Objective(objective),
+                    (true, Some(parent)) => crate::worker::BroadcastScope::Parent(parent),
+                    (true, None) => {
+                        return Err(
+                            "one of `objective` or `parent` is required".to_string(),
+                        );
+                    }
+                };
+                let result = crate::worker::broadcast(
+                    &self.root,
+                    &self.tmux,
+                    &self.agent,
+                    &scope,
+                    &message,
+                )?;
+                let report = format!(
+                    "Delivered to: {}. Failed: {}.",
+                    if result.delivered.is_empty() {
+                        "none".to_string()
+                    } else {
+                        result.delivered.join(", ")
+                    },
+                    if result.failed.is_empty() {
+                        "none".to_string()
+                    } else {
+                        result.failed.join("; ")
+                    }
+                );
+                if result.delivered.is_empty() {
+                    return Err(report);
+                }
+                Ok(report)
+            }
+            "set_worker_status" => {
                 let name = string_arg(args, "name")?;
                 // `:self` is enforced against the identity the server was
                 // started with, not against a value the worker can send.
@@ -777,7 +819,8 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
         r#"{"name":"message_worker","description":"Send a message to a running mx worker session.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"message":{"type":"string"}},"required":["name","message"]}}"#,
         r#"{"name":"message_parent","description":"Send a message to the worker that spawned this session. Use it to report progress or ask a question without knowing the parent name.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
         r#"{"name":"message_children","description":"Send one message to the workers below this session: its direct children by default, or its whole subtree with depth.","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"depth":{"type":"integer","minimum":1,"description":"How many parent hops down to address; 1 is the direct children (default)"}},"required":["message"]}}"#,
-                r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error, paused or killed.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused","killed"]}},"required":["name","status"]}}"#,
+        r#"{"name":"message_objective","description":"Send one message to every live worker of a scope: every worker spawned for an objective, or every direct child of one worker. The caller and its ancestors are never among the targets, so an orchestrator addressing its own team does not message itself. Fails when the scope matches no worker other than those. Reports `delivered` and `failed` lists; a dead worker fails its delivery rather than being skipped.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Objective name: every live worker of this objective gets the message"},"parent":{"type":"string","description":"Worker name: every live direct child of this worker gets the message"},"message":{"type":"string"}},"required":["message"]}}"#,
+        r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error, paused or killed.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused","killed"]}},"required":["name","status"]}}"#,
     ];
     debug_assert_eq!(tools.len(), crate::mcpconfig::TOOL_NAMES.len());
     // Keep the declaration and the policy in the same order so a filtered

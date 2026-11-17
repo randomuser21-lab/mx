@@ -1,4 +1,4 @@
-// mx-extension-schema: 8a3de7760a5cea3f
+// mx-extension-schema: 52edc91e796f4fe2
 /**
  * Native OMP extension: exposes mx workers as first-class tools.
  *
@@ -447,6 +447,39 @@ export default function mxExtension(pi: ExtensionAPI) {
     },
   });
 
+  registerTool({
+    name: "message_objective",
+    label: "Message a whole scope",
+    description:
+      "Send one message to every live worker of a scope: every worker spawned " +
+      "for an objective, or every direct child of one worker. The caller and " +
+      "its ancestors are never among the targets. Fails when the scope " +
+      "matches no worker; reports `delivered` and `failed` lists.",
+    parameters: z.object({
+      objective: z.string().optional().describe("Objective name: every live worker of it gets the message"),
+      parent: z.string().optional().describe("Worker name: every live direct child of it gets the message"),
+      message: z.string(),
+    }),
+    approval: { tier: "exec", policy: "allow" },
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const args = [...rootArgs(), "worker", "broadcast"];
+      if (params.objective) args.push("--objective", params.objective);
+      else if (params.parent !== undefined) args.push("--parent", params.parent);
+      else {
+        return {
+          content: [{ type: "text", text: "one of `objective` or `parent` is required" }],
+          isError: true,
+        };
+      }
+      args.push(params.message);
+      const result = await runMx(args, ctx.cwd || base, signal);
+      return {
+        content: [{ type: "text", text: result.output }],
+        isError: result.code !== 0,
+      };
+    },
+  });
 
   registerTool({
     name: "wait_workers",

@@ -155,6 +155,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "message_worker",
     "message_parent",
     "message_children",
+    "message_objective",
     "set_worker_status",
 ];
 
@@ -206,7 +207,7 @@ pub fn capability_tool_lines() -> Vec<String> {
 ///
 /// A restricted worker must not read an inventory it cannot use: `tools/list`
 /// serves only the allowed subset and every call to a hidden tool is refused, so
-/// naming the full eight is an invitation to burn its context on refusals. The
+/// naming the full set is an invitation to burn its context on refusals. The
 /// `wait_workers` advice is dropped for the same reason, and the Prime note only
 /// applies to a reader that has the MCP tools at all.
 pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
@@ -342,7 +343,7 @@ pub fn instructions_body() -> String {
 
 pub(crate) fn enabled_tools_toml(policy: &crate::policy::ToolPolicy) -> String {
     // `navigate` is a policy name for CLI verbs, not an MCP tool: the harness
-    // allowlist must stay the nine tools the server actually serves.
+    // allowlist must stay the ten tools the server actually serves.
     let names: Vec<String> = TOOL_NAMES
         .iter()
         .filter(|name| policy.allows(name))

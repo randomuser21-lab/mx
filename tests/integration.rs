@@ -61,7 +61,12 @@ case "$1" in
   has-session) if [ -n "$MX_FAKE_TMUX_FAIL" ]; then echo "error connecting to server" >&2; exit 1; fi; target="${{3#=}}"; if grep -qx "$target" {state}; then exit 0; else echo "can't find session: $target" >&2; exit 1; fi ;;
   new-session) name=""; prev=""; for a in "$@"; do if [ "$prev" = "-s" ]; then name="$a"; fi; prev="$a"; done; echo "$name" >> {state}; exit 0 ;;
   list-sessions) cat {state} 2>/dev/null; exit 0 ;;
-  list-panes) case "$*" in *#{{pane_dead}}*) sed 's/$/	0/' {state} ;; *) exit 0 ;; esac ;;
+  list-panes) case "$*" in
+    *pane_dead*) target=""; prev=""; for a in "$@"; do if [ "$prev" = "-t" ]; then target="${{a#=}}"; target="${{target%:}}"; fi; prev="$a"; done; if [ -n "$target" ]; then if grep -qx "$target" {state}; then printf '0
+'; else printf '1
+'; fi; else sed 's/$/\t0/' {state} 2>/dev/null; fi ;;
+    *) exit 0 ;;
+  esac ;;
   capture-pane) printf 'hello from fake pane\n'; exit 0 ;;
   # No attached client: real tmux answers '#S' with the most recently created
   # session, which is the previous worker from the second spawn on.
@@ -2017,8 +2022,9 @@ fn omp_extension_carries_the_brief_and_headless_approvals() {
         source.contains("code === 0 ? stdout.trim()"),
         "runMx must keep stderr out of successful JSON output"
     );
+    // `message_objective` adds a seventh approved tool: every registered
     // tool must carry an explicit headless approval.
-    assert_eq!(source.matches("approval: { tier:").count(), 6);
+    assert_eq!(source.matches("approval: { tier:").count(), 7);
     // The prompt must list what this session registered. A hand-written
     // inventory here named tools the worker's policy refuses (and would drift
     // from `TOOL_NAMES` the moment one is added).
@@ -2036,6 +2042,7 @@ fn omp_extension_carries_the_brief_and_headless_approvals() {
         "message_worker",
         "message_parent",
         "message_children",
+        "message_objective",
         "set_worker_status",
     ] {
         let declaration = source
@@ -4428,3 +4435,216 @@ fn sent_any(log: &str, name: &str) -> bool {
         .any(|l| l.starts_with("send-keys") && l.contains(&format!("=mx-{}:", name)))
 }
 
+#[test]
+fn broadcast_verb_reaches_live_members_of_an_objective() {
+    let p = Project::new("broadcast-verb");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["objective", "write", "sweep", "Goal"]);
+    assert!(ok, "{err}");
+    for name in ["alpha", "beta", "gamma"] {
+        let (ok, _, err) = p.run(&[
+            "worker", "spawn", "--name", name, "--objective", "sweep", "--task", "x",
+        ]);
+        assert!(ok, "{err}");
+    }
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "outsider", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+
+    let (ok, out, err) = p.run(&[
+        "worker", "broadcast", "--objective", "sweep", "fall in",
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Delivered to: alpha, beta, gamma"), "{out}");
+    assert!(out.contains("Failed: none"), "{out}");
+    let log = p.logged();
+    for name in ["alpha", "beta", "gamma"] {
+        assert!(
+            log.contains(&format!("send-keys -t =mx-{}: -l -- fall in", name)),
+            "{name} did not get the text: {log}"
+        );
+    }
+    assert!(!sent_any(p.logged().as_str(), "outsider"), "{log}");
+
+    // A scope that matches nothing is an error, not a quiet success.
+    let (ok, out, err) = p.run(&[
+        "worker", "broadcast", "--objective", "nope", "hi",
+    ]);
+    assert!(!ok, "an empty scope must not exit 0");
+    assert!(err.contains("no worker matches"), "{err}");
+    assert!(err.contains("nope"), "{err}");
+
+    // Neither selector is an argument error.
+    let (ok, _, err) = p.run(&["worker", "broadcast", "hi"]);
+    assert!(!ok);
+    assert!(
+        err.contains("--objective"),
+        "the CLI phrasing names the flags: {err}"
+    );
+}
+
+#[test]
+fn a_broadcast_excludes_the_caller_and_rejects_a_dead_scope() {
+    let p = Project::new("broadcast-dead");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let lead = [("MX_AGENT", "lead")];
+    let (ok, _, err) =
+        p.run_env(&["worker", "spawn", "--name", "kid", "--task", "y"], &lead);
+    assert!(ok, "{err}");
+
+    // A team leader addressing its own team does not message itself.
+    let env = [("MX_AGENT", "lead"), ("MX_PARENT", "orchestrator")];
+    let (ok, out, err) = p.run_env(
+        &["worker", "broadcast", "--parent", "lead", "go"],
+        &env,
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("Delivered to: kid"), "{out}");
+    let logged = p.logged();
+    let sent: Vec<&str> = logged
+        .lines()
+        .filter(|l| l.starts_with("send-keys"))
+        .collect();
+    assert!(
+        sent.iter().all(|l| !l.contains("=mx-lead:")),
+        "the caller was messaged: {sent:?}"
+    );
+    assert!(sent.iter().any(|l| l.contains("=mx-kid:")), "{sent:?}");
+
+    // A scope with one dead member delivers to the living and reports
+    // the dead one as failed, never silently skipping it.
+    let lead_still = [("MX_AGENT", "lead")];
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "bud", "--task", "z"],
+        &lead_still,
+    );
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "kill", "kid"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&[
+        "worker", "broadcast", "--parent", "lead", "go",
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Delivered to: bud"), "{out}");
+    assert!(out.contains("kid: not running"), "{out}");
+
+    // The dead-member case: a scope whose every member is dead matches
+    // nothing, and an error says so instead of reporting a quiet success.
+    let (ok, _, err) = p.run(&["worker", "kill", "bud"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&[
+        "worker", "broadcast", "--parent", "lead", "go",
+    ]);
+    let (ok, out, err) = p.run(&[
+        "worker", "broadcast", "--parent", "lead", "go",
+    ]);
+    assert!(!ok, "an all-dead scope must not exit 0: {out} {err}");
+    assert!(err.contains("no worker matches"), "{err}");
+
+    // The message log still records what landed while kid was alive: the
+    // kill closed the session, not the conversation.
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("go"), "{out}");
+}
+
+#[test]
+fn message_objective_tool_is_listed_gated_and_dispatched() {
+    let p = Project::new("objective-tool");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["objective", "write", "sweep", "Goal"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "member", "--objective", "sweep", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "member")];
+
+    // The full inventory lists the new tool.
+    let listed = mcp_call(
+        &p,
+        &[],
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+    );
+    assert!(listed.contains("message_objective"), "{listed}");
+
+    // Dispatch from the orchestrator: a live worker of the objective
+    // gets the message.
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"message_objective\",\"arguments\":{\"message\":\"hold\",\"objective\":\"sweep\"}}}\n";
+    let out = mcp_call(&p, &[], call);
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("Delivered to: member"), "{out}");
+    // The caller itself is never a target: called by member, member is
+    // the only worker of the objective, so the scope matches nothing.
+    let out = mcp_call(
+        &p,
+        &[("MX_AGENT", "member")],
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"message_objective\",\"arguments\":{\"message\":\"hold\",\"objective\":\"sweep\"}}}\n",
+    );
+    assert!(
+        out.contains("\"isError\":true"),
+        "self-messaging must fail: {out}"
+    );
+    assert!(out.contains("no worker matches"), "{out}");
+    let _ = env;
+
+    // No selector is an argument error.
+    let out = mcp_call(
+        &p,
+        &[],
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"message_objective\",\"arguments\":{\"message\":\"x\"}}}\n",
+    );
+    assert!(out.contains("\"isError\":true"), "{out}");
+    assert!(out.contains("one of"), "{out}");
+}
+
+#[test]
+fn a_broadcast_overlaps_its_sends_instead_of_serialising_the_gaps() {
+    let p = Project::new("broadcast-overlap");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["objective", "write", "team", "Goal"]);
+    assert!(ok, "{err}");
+    for name in ["one", "two", "three"] {
+        let (ok, _, err) = p.run(&[
+            "worker", "spawn", "--name", name, "--objective", "team", "--task", "x",
+        ]);
+        assert!(ok, "{err}");
+    }
+
+    let (ok, out, err) = p.run(&[
+        "worker", "broadcast", "--objective", "team", "sync now",
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Delivered to: one, three, two"), "{out}");
+
+    // The proof is ordering, not timing: every text send is stamped before
+    // the first Enter, which can only happen when the three 100 ms gaps
+    // run concurrently. Serialised, worker two's text would land after
+    // worker one's Enter.
+    let stamps = fs::read_to_string(p.dir.join("stamps.log")).unwrap();
+    let texts: Vec<&str> = stamps
+        .lines()
+        .filter(|l| l.contains("-l -- sync now"))
+        .collect();
+    let enters: Vec<&str> = stamps
+        .lines()
+        .filter(|l| l.contains("send-keys") && l.ends_with("Enter"))
+        .collect();
+    assert_eq!(texts.len(), 3, "{stamps}");
+    assert_eq!(enters.len(), 3, "{stamps}");
+    let first_enter = enters
+        .iter()
+        .map(|l| l.split_whitespace().next().unwrap())
+        .min()
+        .unwrap();
+    for text in &texts {
+        let stamp = text.split_whitespace().next().unwrap();
+        assert!(
+            stamp < first_enter,
+            "the text sends must precede the first Enter:\n{texts:?}\n{enters:?}"
+        );
+    }
+}

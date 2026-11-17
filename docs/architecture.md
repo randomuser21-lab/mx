@@ -50,13 +50,13 @@ around the function, not the file.
 | Module | ~Lines | Owns | Read when |
 |---|---:|---|---|
 | `src/main.rs` | 3270 | argv, global options, dispatch, static help pages, dashboard event loop + refresh thread, `mx install`/`restore` commands | adding/changing a command, flag, help text, or top-level flow |
-| `src/worker.rs` | 2160 | spawn, spawn_team, restart, restore, kill, wait, refresh; **all** status transitions; launch env | changing how a worker starts, stops, resumes, or reports status |
+| `src/worker.rs` | 2160 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; **all** status transitions; launch env | changing how a worker starts, stops, resumes, or reports status |
 | `src/registry.rs` | 1340 | `Worker` record, JSON store, flock, tree order, legacy records | changing the record shape, listing, ordering, or persistence |
 | `src/tmux.rs` | 425 | every tmux call: exact targets, new session, capture, send, panes, liveness | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/config.rs` | 1740 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding an arg, placeholder, or config key |
 | `src/harness.rs` | 380 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source | adding a built-in harness or changing what one of them needs at launch |
 | `src/tui.rs` + `src/term.rs` | 1898 + 645 | row-composed `Frame` + `paint` diffing, key handling, raw `/dev/tty` (ioctl size, `poll` wait), ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
-| `src/mcp.rs` | 1030 | `mx mcp` stdio JSON-RPC server and the nine worker tools | changing a tool's schema, result shape, or dispatch |
+| `src/mcp.rs` | 1030 | `mx mcp` stdio JSON-RPC server and the ten worker tools | changing a tool's schema, result shape, or dispatch |
 | `src/mcpconfig.rs` | 1420 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy.rs` | 400 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
 | `src/sandbox.rs` | 1010 | bubblewrap profile parsing and argv construction | changing isolation, mounts, network, or socket masking |
@@ -305,7 +305,7 @@ map. Do not open a 2000-line file whole to find one function.
 - `docs/dev-workflow.md` - worktree loop, local binary, no global install,
   exploration budget, cleanup.
 - `docs/agent-tools.md` - every tool and capability a worker and its children
-  have: the nine mx tools, per-harness wiring, identity env, tool policy.
+  have: the ten mx tools, per-harness wiring, identity env, tool policy.
 - `docs/sharp-edges.md` - verified gotchas: CLI parsing, tmux matching, slugs,
   placeholders, OMP, Prime.
 - `docs/prime-sessions.md` - Prime session identity, discovery, resume.

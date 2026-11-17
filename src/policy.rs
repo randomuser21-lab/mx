@@ -277,6 +277,7 @@ pub fn tool_for_command<'a>(
         "back" | "home" | "open" | "attach" | "go" => Some(NAVIGATE),
         // One message to every live worker of a scope, so it is gated as
         // the tool it serves.
+        "broadcast" => Some("message_objective"),
         "send" | "message" => match (target, parent) {
             (Some(target), Some(parent)) if target == parent => Some("message_parent"),
             _ => Some("message_worker"),

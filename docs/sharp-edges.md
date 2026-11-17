@@ -52,6 +52,13 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   what the dashboard tree, `depth` and `MX_PARENT` are drawn from.
 - `mx worker wait` treats six seconds of unchanged output as finished and clamps
   `--timeout` to 1..120s.
+- `send_text` always waits 100 ms between the text keys and Enter: codex 0.169
+  lost 1 in 6 back-to-back sends below 50 ms, so the gap is load-bearing. A
+  `message_objective` broadcast therefore fans its sends out on at most 8
+  threads - the gap is per-target, and a serial fan-out over a wide team would
+  spend most of its time sleeping. The registry lock is held per send around
+  find and save only; the tmux round-trip runs outside it, and the re-find
+  before save is what keeps a concurrent kill from resurrecting a record.
 
 ## Text, slugs, records
 

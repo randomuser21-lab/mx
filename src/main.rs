@@ -48,6 +48,8 @@ Usage:
                              read what workers wrote to their OUTBOX.jsonl
   mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
                              read what callers messaged to workers
+  mx worker broadcast --objective|--parent NAME MESSAGE
+                             one message to every live worker of a scope
   mx worker status NAME STATE  running|waiting|done|error|paused|killed
   mx worker status done     (from a worker: uses MX_AGENT)
   mx worker submit-result [--ok|--fail] [--summary TEXT]
@@ -113,6 +115,8 @@ Usage:
                                              read a worker's terminal
   mx worker inbox [NAME] [--all] [--json]    read what workers reported
   mx worker messages [NAME] [--all] [--json] read what was messaged to workers
+  mx worker broadcast --objective|--parent NAME MESSAGE
+                                             one message to a whole scope
   mx worker status NAME STATE                running|waiting|done|error|paused|killed
   mx worker submit-result [--ok|--fail] ...  record a result and set the status
   mx worker wait [NAME...] [--objective NAME] [--parent NAME]
@@ -309,6 +313,25 @@ advances the stored position (.multiplexeur/workers/<stem>.messages.cursor),
 A failed send writes nothing: the log records deliveries, not intents. Run
 inside a worker, it is gated like read_worker (the `messages` arm of the
 CLI gate).
+"#;
+
+const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — one message to every live worker of a scope
+
+Usage:
+  mx worker broadcast --objective NAME MESSAGE
+  mx worker broadcast --parent NAME MESSAGE
+
+--objective addresses every live worker spawned for that objective;
+--parent addresses every live direct child of that worker. The caller and
+its ancestors are never targets (run from a worker, the caller is excluded
+by name; the orchestrator's plain CLI has no exclusion). A scope that
+matches nothing is an error, matching wait_workers. Dead workers are
+reported as "NAME: not running" in the Failed list instead of being
+skipped. The per-worker sends run concurrently (at most 8 at a time), so a
+wide fan-out does not pay the per-message Enter gap serially.
+
+The report is "Delivered to: ... Failed: ..."; exit code 1 when nothing was
+delivered. Run inside a worker, it is gated like message_objective.
 "#;
 
 const WORKER_STATUS_HELP: &str = r#"mx worker status — update a worker's status
@@ -600,6 +623,7 @@ fn command_help(path: &[&str]) -> Option<String> {
         ("worker" | "workers", Some("capture" | "tail" | "read")) => WORKER_CAPTURE_HELP,
         ("worker" | "workers", Some("inbox")) => WORKER_INBOX_HELP,
         ("worker" | "workers", Some("messages")) => WORKER_MESSAGES_HELP,
+        ("worker" | "workers", Some("broadcast")) => WORKER_BROADCAST_HELP,
         ("worker" | "workers", Some("status")) => WORKER_STATUS_HELP,
         ("worker" | "workers", Some("submit-result" | "submit_result" | "submit")) => {
             WORKER_SUBMIT_HELP
@@ -884,6 +908,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "capture" | "tail" | "read" => cmd_capture(&root, &tmux, sub_args),
                 "inbox" => cmd_inbox(&root, sub_args),
                 "messages" => cmd_messages(&root, sub_args),
+                "broadcast" => cmd_broadcast(&root, &tmux, sub_args),
                 "status" => cmd_status(&root, sub_args),
                 "submit-result" | "submit_result" | "submit" => {
                     cmd_submit_result(&root, sub_args)
@@ -892,7 +917,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "wait" => cmd_wait(&root, &tmux, sub_args),
                 "kill" | "rm" | "delete" => cmd_kill(&root, &tmux, sub_args),
                 other => Err(format!(
-                    "unknown worker subcommand `{}`{}\n\n  mx worker list|spawn|open|send|capture|inbox|messages|status|wait|restart|kill\n  mx worker --help shows every subcommand\n",
+                    "unknown worker subcommand `{}`{}\n\n  mx worker list|spawn|open|send|capture|inbox|messages|broadcast|status|wait|restart|kill\n  mx worker --help shows every subcommand\n",
                     util::display_safe(other, false),
                     unimplemented_worker_hint(other)
                 )),
@@ -2344,6 +2369,79 @@ fn cmd_messages(root: &Path, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// `mx worker broadcast`: one message to every live worker of a scope, with
+/// the same exclusion rule as the MCP tool (the caller and its ancestors are
+/// never targets) and the same report.
+fn cmd_broadcast(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    let mut objective: Option<String> = None;
+    let mut parent: Option<String> = None;
+    let mut message: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--objective" => {
+                let value = args.get(i + 1).ok_or("--objective needs a name")?;
+                if objective.is_some() {
+                    return Err("--objective takes one objective".to_string());
+                }
+                objective = Some(value.clone());
+                i += 2;
+            }
+            "--parent" => {
+                let value = args.get(i + 1).ok_or("--parent needs a name")?;
+                if parent.is_some() {
+                    return Err("--parent takes one name".to_string());
+                }
+                parent = Some(value.clone());
+                i += 2;
+            }
+            other if other.starts_with('-') && message.is_empty() => {
+                return Err(format!(
+                    "unknown broadcast option `{}`\n\nusage: mx worker broadcast --objective NAME|--parent NAME MESSAGE",
+                    util::display_safe(other, false)
+                ))
+            }
+            other => {
+                message.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let text = message.join(" ");
+    if text.trim().is_empty() {
+        return Err("mx worker broadcast needs a message".to_string());
+    }
+    let scope = match (objective, parent) {
+        (Some(objective), _) => worker::BroadcastScope::Objective(objective),
+        (None, Some(parent)) => worker::BroadcastScope::Parent(parent),
+        (None, None) => {
+            return Err(
+                "mx worker broadcast needs --objective NAME or --parent NAME".to_string(),
+            );
+        }
+    };
+    // The plain CLI knows no caller identity outside a worker; the same
+    // broadcast from inside a worker excludes the caller chain.
+    let caller = caller_name(root).unwrap_or_default();
+    let result = worker::broadcast(root, tmux, &caller, &scope, &text)?;
+    println!(
+        "Delivered to: {}. Failed: {}.",
+        if result.delivered.is_empty() {
+            "none".to_string()
+        } else {
+            result.delivered.join(", ")
+        },
+        if result.failed.is_empty() {
+            "none".to_string()
+        } else {
+            result.failed.join("; ")
+        }
+    );
+    if result.delivered.is_empty() {
+        return Ok(1);
+    }
+    Ok(0)
+}
 
 fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];

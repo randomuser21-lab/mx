@@ -1001,6 +1001,116 @@ fn within(all: &[Worker], ancestor: &str, name: &str, depth: u64) -> bool {
     false
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn worker(name: &str, parent: &str, objective: &str) -> Worker {
+        Worker {
+            name: name.to_string(),
+            harness: "omp".to_string(),
+            task: String::new(),
+            dir: std::path::PathBuf::from("/tmp"),
+            session: format!("mx-{name}"),
+            created: 1,
+            updated: 1,
+            status: "running".to_string(),
+            orchestrator: String::new(),
+            parent: parent.to_string(),
+            depth: if parent.is_empty() { 0 } else { 1 },
+            socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
+            objective: crate::objective::slug(objective),
+        }
+    }
+
+    #[test]
+    fn an_objective_scope_selects_only_its_workers() {
+        let all = vec![
+            worker("alpha", "", "ship it"),
+            worker("beta", "alpha", "ship it"),
+            worker("gamma", "", "other goal"),
+            worker("delta", "", ""),
+        ];
+        let scope = BroadcastScope::Objective("ship it".to_string());
+        let names: Vec<&str> = all
+            .iter()
+            .filter(|w| in_scope(&scope, w))
+            .map(|w| w.name.as_str())
+            .collect();
+        // The slug matches, not the raw text: callers pass what they wrote.
+        assert_eq!(names, vec!["alpha", "beta"]);
+        // An empty objective text never matches, matching the tool contract
+        // that a scope must name something.
+        let empty = BroadcastScope::Objective(String::new());
+        assert!(all.iter().all(|w| !in_scope(&empty, w)));
+    }
+
+    #[test]
+    fn a_parent_scope_selects_only_direct_children() {
+        let all = vec![
+            worker("lead", "", ""),
+            worker("kid", "lead", ""),
+            worker("grandkid", "kid", ""),
+            worker("other", "someone-else", ""),
+        ];
+        let scope = BroadcastScope::Parent("lead".to_string());
+        let names: Vec<&str> = all
+            .iter()
+            .filter(|w| in_scope(&scope, w))
+            .map(|w| w.name.as_str())
+            .collect();
+        // Only depth-1 children: a deeper subtree is `message_children`'s
+        // depth knob, not this scope.
+        assert_eq!(names, vec!["kid"]);
+    }
+
+    #[test]
+    fn the_caller_and_its_ancestors_are_excluded() {
+        // grandkid -> kid -> lead: a broadcast from grandkid must not reach
+        // itself, kid or lead, but still reaches its own children and
+        // unrelated workers.
+        let all = vec![
+            worker("lead", "", ""),
+            worker("kid", "lead", ""),
+            worker("grandkid", "kid", ""),
+            worker("grandgrandkid", "grandkid", ""),
+            worker("rival", "", ""),
+        ];
+        let excluded = exclusion_set(&all, "grandkid");
+        assert!(excluded.contains("grandkid"));
+        assert!(excluded.contains("kid"));
+        assert!(excluded.contains("lead"));
+        assert!(!excluded.contains("grandgrandkid"));
+        assert!(!excluded.contains("rival"));
+        // An empty caller (the orchestrator's plain CLI) excludes nothing.
+        assert!(exclusion_set(&all, "").is_empty());
+        // A parent loop terminates without a duplicate.
+        let mut looped = worker("a", "b", "");
+        looped.name = "a".to_string();
+        let mut looped_b = worker("b", "a", "");
+        looped_b.name = "b".to_string();
+        let excluded = exclusion_set(&[looped, looped_b], "a");
+        assert_eq!(excluded.len(), 2);
+    }
+
+    #[test]
+    fn a_no_match_scope_label_reads_like_waits() {
+        // The exact phrase wait_workers already prints for an empty scope,
+        // so one mistake has one message everywhere.
+        assert_eq!(
+            scope_label(&BroadcastScope::Objective("Ship It!".to_string())),
+            format!("objective `{}`", crate::objective::slug("Ship It!"))
+        );
+        assert_eq!(
+            scope_label(&BroadcastScope::Parent("lead".to_string())),
+            "parent `lead`"
+        );
+    }
+}
 
 /// The workers below `ancestor`, at most `depth` parent hops down.
 ///
@@ -1026,6 +1136,167 @@ pub fn subtree(root: &Path, ancestor: &str, depth: u64) -> Result<Vec<Worker>, S
         .filter(|w| within(&all, ancestor, &w.name, depth))
         .cloned()
         .collect())
+}
+
+/// What one broadcast addresses: an objective, or the children of one worker.
+#[derive(Clone, Debug, Default)]
+pub enum BroadcastScope {
+    #[default]
+    All,
+    Objective(String),
+    Parent(String),
+}
+
+/// The outcome of one broadcast. `delivered` and `failed` carry one entry
+/// per live target; the caller reports them, the registry carries nothing.
+pub struct BroadcastResult {
+    pub delivered: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+/// The caller and every ancestor of it: one name per pane on the chain a
+/// reply already travels up. A broadcast is a message down the tree; a
+/// target in this set would be the conversation talking to itself. The
+/// chain walk stops at the first missing record or a link it has already
+/// seen, so a parent loop costs at most one lap.
+pub fn exclusion_set(all: &[Worker], caller: &str) -> std::collections::HashSet<String> {
+    let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if caller.trim().is_empty() {
+        return excluded;
+    }
+    excluded.insert(caller.to_string());
+    let mut current = caller.to_string();
+    loop {
+        let Some(w) = all.iter().find(|w| w.name == current) else {
+            break;
+        };
+        if w.parent.is_empty() || excluded.contains(&w.parent) {
+            break;
+        }
+        excluded.insert(w.parent.clone());
+        current = w.parent.clone();
+    }
+    excluded
+}
+
+/// True when `w` is a target of `scope`. The objective matches on its
+/// slug, like every other objective selector in mx, so a caller passing
+/// the raw objective text still selects its team.
+pub fn in_scope(scope: &BroadcastScope, w: &Worker) -> bool {
+    match scope {
+        BroadcastScope::All => true,
+        BroadcastScope::Objective(objective) => {
+            !objective.trim().is_empty() && w.objective == crate::objective::slug(objective)
+        }
+        BroadcastScope::Parent(parent) => !parent.trim().is_empty() && &w.parent == parent,
+    }
+}
+
+/// The scope rendered the way `wait_workers` names one, so the two share
+/// a phrase for the same mistake.
+fn scope_label(scope: &BroadcastScope) -> String {
+    match scope {
+        BroadcastScope::Objective(o) => format!("objective `{}`", crate::objective::slug(o)),
+        BroadcastScope::Parent(p) => format!("parent `{}`", display_safe(p, false)),
+        BroadcastScope::All => "the selector".to_string(),
+    }
+}
+
+/// One message to every live worker of a scope, concurrently.
+///
+/// The caller and its ancestors are never targets: an orchestrator
+/// addressing its own team must not message itself, and a worker that
+/// includes its own parent chain would talk to the conversation it is
+/// already inside. A scope whose only matches are the caller or its
+/// ancestors matches nothing, and `wait_workers`'s precedent applies: an
+/// error, not a quiet success a caller could read as "all done".
+///
+/// The sends run on bounded worker threads — at most 8, never more than
+/// the targets — because every `send_text` waits out a measured 100 ms
+/// Enter gap and a wide-enough fan-out would serialise for whole seconds
+/// otherwise. Each thread runs its own [`send_as`] with its own Tmux
+/// handle; the registry lock is held per send, never across the fan-out.
+///
+/// A dead target fails its own delivery (`name: not running`) instead of
+/// shortening the list: a broadcast to nobody must not look like success.
+pub fn broadcast(
+    root: &Path,
+    tmux: &Tmux,
+    caller: &str,
+    scope: &BroadcastScope,
+    message: &str,
+) -> Result<BroadcastResult, String> {
+    if message.trim().is_empty() {
+        return Err("message cannot be empty".to_string());
+    }
+    let all = crate::registry::list(root)?;
+    let excluded = exclusion_set(&all, caller);
+    let targets: Vec<Worker> = all.iter().filter(|w| in_scope(scope, w)).cloned().collect();
+    let scoped = !matches!(scope, BroadcastScope::All);
+    if scoped && targets.iter().all(|w| excluded.contains(&w.name)) {
+        return Err(format!("no worker matches {}", scope_label(scope)));
+    }
+    let live: Vec<Worker> = targets
+        .into_iter()
+        .filter(|w| !excluded.contains(&w.name))
+        .collect();
+    let mut delivered: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    // A scanner pass separates the dead first: they cannot come back
+    // while we send, and reporting them with the send results keeps one
+    // failure list.
+    let mut sendable: Vec<Worker> = Vec::new();
+    for w in live {
+        if !tmux_for(&w).session_live(&w.session) {
+            failed.push(format!("{}: not running", w.name));
+        } else {
+            sendable.push(w);
+        }
+    }
+    if sendable.is_empty() {
+        if scoped {
+            // Every match was the caller chain or dead: for the caller the
+            // scope is a self-addressed loop, and an entirely-dead scope
+            // reads like a clean join the same way an empty one does.
+            return Err(format!("no worker matches {}", scope_label(scope)));
+        }
+        return Ok(BroadcastResult { delivered, failed });
+    }
+    // At most 8 threads and never more than the target count.
+    let threads = sendable.len().min(8);
+    let queue = std::sync::Mutex::new(sendable);
+    let results: Vec<(String, Result<Worker, String>)> = {
+        let collected = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| loop {
+                    // One target at a time per thread: the queue, not the
+                    // thread count, decides who sends next.
+                    let next = {
+                        let mut q = queue.lock().unwrap();
+                        q.pop().map(|w| {
+                            let from = caller.to_string();
+                            (w, from)
+                        })
+                    };
+                    let Some((w, from)) = next else { break };
+                    let handle = tmux.clone();
+                    let outcome = send_as(root, &handle, &w.name, &from, message);
+                    collected.lock().unwrap().push((w.name.clone(), outcome));
+                });
+            }
+        });
+        collected.into_inner().unwrap()
+    };
+    for (name, outcome) in results {
+        match outcome {
+            Ok(_) => delivered.push(name),
+            Err(e) => failed.push(format!("{}: {}", name, e)),
+        }
+    }
+    delivered.sort();
+    failed.sort();
+    Ok(BroadcastResult { delivered, failed })
 }
 
 /// Poll the shared Prime daemon for the session this worker just created.
