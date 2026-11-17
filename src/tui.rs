@@ -2313,6 +2313,23 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_badge_is_capped_on_the_row() {
+        // The count itself stays exact; only the rendered token is capped, so
+        // a worker with a long history cannot crowd the name off its row.
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        absorb_feed(&mut app, &[feed_of("alpha", 10_000)]);
+        assert_eq!(unread_for(&app, "alpha"), 10_000);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(plain.contains("•9999+"), "cap missing: {plain:?}");
+        assert!(!plain.contains("•10000"), "raw count leaked: {plain:?}");
+        // Exactly at the cap the exact figure still shows.
+        absorb_feed(&mut app, &[feed_of("alpha", 9_999)]);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(plain.contains("•9999"), "cap missing: {plain:?}");
+        assert!(!plain.contains("•9999+"), "cap applied early: {plain:?}");
+    }
+
+    #[test]
     fn badge_clears_once_the_worker_is_viewed() {
         let mut app = filter_app(vec![worker_named("alpha", "running")]);
         absorb_feed(&mut app, &[feed_of("alpha", 5)]);

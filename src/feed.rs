@@ -49,11 +49,24 @@ struct Channels {
 #[derive(Default)]
 pub struct Counter {
     counted: HashMap<String, Channels>,
+    /// Bytes this counter has read from channel files since it was created.
+    /// A pass that only stats leaves it unchanged, which is the property the
+    /// idle dashboard depends on; tests assert it instead of timing.
+    read: u64,
 }
 
 impl Counter {
     pub fn new() -> Self {
         Counter::default()
+    }
+
+    /// Bytes read from channel files so far. `scan` adds to this only when a
+    /// file actually changed, so an idle pass leaves it where it was. Only the
+    /// tests read it: it exists so the "an idle pass reads nothing" claim is a
+    /// measurement rather than an argument.
+    #[allow(dead_code)]
+    pub fn read_bytes(&self) -> u64 {
+        self.read
     }
 
     /// Count both channels of every worker. Entries for workers that are no
@@ -64,11 +77,12 @@ impl Counter {
         let mut feed = Vec::with_capacity(workers.len());
         for worker in workers {
             let previous = self.counted.get(&worker.name).copied().unwrap_or_default();
-            let outbox = count(&inbox::outbox_path(worker), previous.outbox);
-            let messages = count(
+            let (outbox, outbox_read) = count(&inbox::outbox_path(worker), previous.outbox);
+            let (messages, messages_read) = count(
                 &messages::log_path(root, &worker.name),
                 previous.messages,
             );
+            self.read += outbox_read + messages_read;
             feed.push(Feed {
                 name: worker.name.clone(),
                 lines: outbox.lines + messages.lines,
@@ -93,48 +107,60 @@ impl Counter {
 /// the number of `\n` bytes is the number of records. A file that shrank
 /// (rotated, truncated, replaced) is recounted from the start rather than
 /// silently keeping its high-water mark.
-fn count(path: &Path, previous: Counted) -> Counted {
+///
+/// Returns the new count and how many bytes the call read, so a caller can
+/// prove that an unchanged file costs a stat and nothing else.
+fn count(path: &Path, previous: Counted) -> (Counted, u64) {
     let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
-        return Counted::default();
+        return (Counted::default(), 0);
     };
     if len == previous.bytes {
-        return previous;
+        return (previous, 0);
     }
     if len < previous.bytes || (len - previous.bytes) > MAX_DELTA {
         return recount(path, len);
     }
     let Ok(mut file) = fs::File::open(path) else {
-        return previous;
+        return (previous, 0);
     };
     if file.seek(SeekFrom::Start(previous.bytes)).is_err() {
         return recount(path, len);
     }
-    let mut added = Vec::with_capacity((len - previous.bytes) as usize);
-    if file
-        .take(len - previous.bytes)
-        .read_to_end(&mut added)
-        .is_err()
-    {
-        return previous;
+    let delta = len - previous.bytes;
+    let mut added = Vec::with_capacity(delta as usize);
+    if file.take(delta).read_to_end(&mut added).is_err() {
+        return (previous, 0);
     }
-    Counted {
-        bytes: len,
-        lines: previous.lines + added.iter().filter(|b| **b == b'\n').count() as u64,
-    }
+    (
+        Counted {
+            bytes: len,
+            lines: previous.lines + added.iter().filter(|b| **b == b'\n').count() as u64,
+        },
+        delta,
+    )
 }
 
-fn recount(path: &Path, len: u64) -> Counted {
+fn recount(path: &Path, len: u64) -> (Counted, u64) {
     match fs::read(path) {
         // Trust the bytes actually read over the `stat` that preceded them:
         // the file can grow between the two calls.
-        Ok(bytes) => Counted {
-            bytes: bytes.len() as u64,
-            lines: bytes.iter().filter(|b| **b == b'\n').count() as u64,
-        },
-        Err(_) => Counted {
-            bytes: len,
-            lines: 0,
-        },
+        Ok(bytes) => {
+            let read = bytes.len() as u64;
+            (
+                Counted {
+                    bytes: read,
+                    lines: bytes.iter().filter(|b| **b == b'\n').count() as u64,
+                },
+                read,
+            )
+        }
+        Err(_) => (
+            Counted {
+                bytes: len,
+                lines: 0,
+            },
+            0,
+        ),
     }
 }
 
@@ -250,6 +276,62 @@ mod tests {
         messages::append(&tmp.path, "alpha", "boss", "again").unwrap();
         let feed = Counter::new().scan(&tmp.path, &[w]);
         assert_eq!(feed[0].lines, 3, "one outbox line plus two messages");
+    }
+
+    /// The dashboard's budget at 1000 workers: a pass with nothing new costs
+    /// one stat per channel and reads zero bytes. Measured through the
+    /// counter's own read figure instead of a wall clock, because a timing
+    /// assertion on a shared machine says more about the scheduler than about
+    /// this code.
+    #[test]
+    fn an_idle_pass_over_a_thousand_workers_reads_nothing() {
+        let tmp = TempDir::new("thousand");
+        let workers: Vec<Worker> = (0..1000)
+            .map(|i| worker(&tmp.path, &format!("worker-{}", i)))
+            .collect();
+        let mut counter = Counter::new();
+        let first = counter.scan(&tmp.path, &workers);
+        assert_eq!(first.len(), 1000);
+        assert_eq!(counter.read_bytes(), 0, "no channel files, nothing to read");
+
+        let started = std::time::Instant::now();
+        let second = counter.scan(&tmp.path, &workers);
+        let elapsed = started.elapsed();
+        assert_eq!(second.len(), 1000);
+        assert_eq!(
+            counter.read_bytes(),
+            0,
+            "an unchanged pass must not open a channel file"
+        );
+        assert_eq!(first, second, "counts must not drift between passes");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "a pass over 2000 stats took {:?}",
+            elapsed
+        );
+    }
+
+    /// The growth path reads exactly the appended bytes, so the read figure is
+    /// a per-pass measure and not a coincidence of the idle case.
+    #[test]
+    fn a_pass_reads_only_the_bytes_that_appeared() {
+        let tmp = TempDir::new("delta");
+        let w = worker(&tmp.path, "alpha");
+        let outbox = outbox_of(&tmp, "alpha");
+        fs::write(&outbox, "one\n").unwrap();
+        let mut counter = Counter::new();
+        counter.scan(&tmp.path, &[w.clone()]);
+        assert_eq!(counter.read_bytes(), 4, "the first pass reads the file");
+
+        let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
+        use std::io::Write;
+        file.write_all(b"two\n").unwrap();
+        counter.scan(&tmp.path, &[w]);
+        assert_eq!(
+            counter.read_bytes(),
+            8,
+            "the second pass reads only the four appended bytes"
+        );
     }
 
     #[test]
