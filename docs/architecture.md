@@ -114,6 +114,17 @@ repaint what did not change.
 - **Overlays own the screen.** A modal composes a dimmed row for every line it
   covers, so switching screens means `Terminal::clear_screen()` plus dropping
   the cached frame — never diffing the browse picture against a dialog.
+- **The filter is list-local.** `/` opens a prompt whose keystrokes narrow
+  the list case-insensitively over worker name, harness, status and task;
+  `enter` keeps the filter applied, `esc` clears it. With no filter the
+  shown set is not even built (`shown_indices` returns `None`), the
+  selection follows the same record or snaps into the shown set, and a
+  filtered row whose parent is hidden becomes a root-level row
+  (`tree_rows_filtered`) instead of drawing a guide to nowhere. An empty
+  result clears the preview and shows a hint instead of wedging it.
+- **`?` is a real overlay.** The help box composes over dimmed rows, every
+  dismiss key (`?`, `q`, `esc`) returns to Browse, and none of them may quit
+  the dashboard.
 - **No forks in the loop.** Window size comes from `TIOCGWINSZ` on the tty fd
   and the loop parks in `poll(2)` (`Terminal::wait_readable`) rather than
   polling with `stty`. `stty` is still used to save/restore termios (`-g`,

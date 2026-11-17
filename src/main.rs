@@ -528,9 +528,11 @@ a parent to join a whole group.
 
 const DASHBOARD_HELP: &str = r#"mx — the worker dashboard
 
-j/k move, enter attaches to a session, n creates a worker, r restarts, d marks
-done, p pauses, x closes the session (history stays listed), X deletes the
-record permanently, q quits. The preview refreshes every two seconds.
+j/k move, enter attaches to a session, / filters the list by name, harness,
+status or task, enter applies the filter and esc clears it, ? shows the keys,
+n creates a worker, r restarts, d marks done, p pauses, x closes the session
+(history stays listed), X deletes the record permanently, q quits. The preview
+refreshes every two seconds.
 "#;
 
 const BACK_HELP: &str = r#"mx back — return to the orchestrator session
