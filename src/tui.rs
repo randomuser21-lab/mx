@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::term::Key;
@@ -26,6 +28,10 @@ pub enum Screen {
     ConfirmDelete(String),
     /// The `?` key map. An overlay that owns the screen, like the confirms.
     Help,
+    /// The project's `mx.log`, read once when it opened. Scrolls like the
+    /// preview: the box is a window on text that is already in memory, so
+    /// nothing stats or tails the file while the overlay is up.
+    Log,
 }
 
 pub struct App {
@@ -35,6 +41,12 @@ pub struct App {
     pub selected: usize,
     pub screen: Screen,
     pub preview: String,
+    /// How far back from the tail of `preview` the pane is parked, in lines.
+    /// Zero means "follow": the newest capture line sits on the last row.
+    /// Measured from the tail rather than from the top because a capture is
+    /// always a tail window of the session — the same distance therefore keeps
+    /// the same text under a parked view when new output arrives.
+    pub preview_scroll: usize,
     pub preview_for: String,
     /// `window_activity` of the pane the preview was captured from, so an
     /// unchanged value lets the dashboard skip the capture.
@@ -49,6 +61,18 @@ pub struct App {
     pub filter: Field,
     /// True while the `/` prompt is open and keystrokes edit `filter`.
     pub filtering: bool,
+    /// The log overlay's text, sanitized when it was loaded. Empty whenever
+    /// the overlay is closed, so a dismissal frees it.
+    pub log: Vec<String>,
+    /// How far back from the tail of `log` the overlay is parked, in lines.
+    /// Same tail-relative convention as `preview_scroll`.
+    pub log_scroll: usize,
+    /// Absolute line count of each worker's channels, as the refresh thread
+    /// last measured them. Filled by the loop, never by `compose`.
+    pub feed: HashMap<String, u64>,
+    /// The count the dashboard has already shown for each worker: opening a
+    /// worker in the preview raises it to `feed`, which clears the badge.
+    pub seen: HashMap<String, u64>,
 }
 
 pub struct Field {
@@ -169,6 +193,8 @@ impl NewAgentForm {
 pub struct Refresh {
     pub workers: Vec<Worker>,
     pub warning: Option<String>,
+    /// Channel line counts, measured by the refresh thread's `feed::Counter`.
+    pub feed: Vec<crate::feed::Feed>,
 }
 
 pub fn screen_id(app: &App) -> u8 {
@@ -191,6 +217,41 @@ pub fn screen_id(app: &App) -> u8 {
         Screen::ConfirmDelete(_) => 3,
         Screen::ConfirmRestart(_) => 4,
         Screen::Help => 5,
+        // The log overlay owns the screen like the help box, so the loop has
+        // to clear on open and on close instead of diffing across both.
+        Screen::Log => 8,
+    }
+}
+
+/// Unread lines for one worker: what its channels hold beyond the figure the
+/// dashboard has already shown. Zero when nothing arrived since the last look.
+pub fn unread_for(app: &App, name: &str) -> u64 {
+    let feed = app.feed.get(name).copied().unwrap_or(0);
+    let seen = app.seen.get(name).copied().unwrap_or(0);
+    feed.saturating_sub(seen)
+}
+
+/// Absorb one refresh pass.
+///
+/// A worker starts at zero read lines, not at its current count: the dashboard
+/// has displayed nothing yet, so everything its channels hold is unread — that
+/// is the point of the badge, since an orchestrator opens the dashboard to find
+/// out which child spoke while it was away. A worker that vanished from the
+/// registry loses its figures instead of leaving them behind forever.
+pub fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
+    let mut counts: HashMap<String, u64> = HashMap::with_capacity(feed.len());
+    for entry in feed {
+        counts.insert(entry.name.clone(), entry.lines);
+    }
+    app.seen.retain(|name, _| counts.contains_key(name));
+    app.feed = counts;
+}
+
+/// The preview is showing this worker: everything it has written so far is now
+/// read, so its badge clears, the way an opened inbox stops being unread.
+pub fn mark_viewed(app: &mut App, name: &str) {
+    if let Some(lines) = app.feed.get(name).copied() {
+        app.seen.insert(name.to_string(), lines);
     }
 }
 
@@ -322,6 +383,7 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         Screen::ConfirmKill(name) => draw_confirm(&mut frame, name, width, height),
         Screen::ConfirmDelete(name) => draw_delete_confirm(&mut frame, name, width, height),
         Screen::Help => draw_help(&mut frame, width, height),
+        Screen::Log => draw_log(&mut frame, app, width, height),
     }
     // Footer last: an overlay is drawn over the body, so the key bar and the
     // toast must be composed after it.
@@ -365,8 +427,15 @@ fn draw_header(frame: &mut Frame, app: &App, width: usize) {
 }
 
 fn footer_keys(app: &App, width: usize) -> &'static str {
+    // Scrolling only means something when the capture is longer than the pane,
+    // so the bar gains its scroll keys exactly then: a key bar that lists keys
+    // which do nothing is how a footer stops being trusted.
+    let scrollable = matches!(app.screen, Screen::Browse) && preview_scrollable(app);
     let full = match &app.screen {
         Screen::Browse if app.filtering => "enter apply  esc clear cancel",
+        Screen::Browse if scrollable => {
+            "pgup/pgdn scroll  home/end oldest/newest  j/k move  enter jump  / filter  ? help  q quit"
+        }
         Screen::Browse => {
             "j/k move  enter jump  / filter  ? help  n new  r restart  d done  p pause  x kill  X delete  q quit"
         }
@@ -375,11 +444,16 @@ fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::ConfirmKill(_) => "y confirm  esc cancel",
         Screen::ConfirmDelete(_) => "y delete permanently  esc cancel",
         Screen::Help => "? toggle  esc close",
+        Screen::Log if log_scrollable(app) => {
+            "pgup/pgdn scroll  home/end oldest/newest  L / esc close"
+        }
+        Screen::Log => "L / esc close",
     };
     if display_width(full) + 2 <= width {
         return full;
     }
     match &app.screen {
+        Screen::Browse if scrollable && width >= 40 => "j/k  pgup/pgdn  enter  q",
         Screen::Browse if width >= 40 => "j/k  enter  n  x  X  q",
         Screen::Browse if width >= 24 => "j/k  enter  n  q",
         Screen::Browse => "j/k n q",
@@ -387,6 +461,8 @@ fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::New(_) => "enter esc",
         Screen::ConfirmRestart(_) | Screen::ConfirmKill(_) | Screen::ConfirmDelete(_) => "y  esc",
         Screen::Help => "?  esc",
+        Screen::Log if log_scrollable(app) && width >= 40 => "pgup/pgdn  L / esc  close",
+        Screen::Log => "esc close",
     }
 }
 
@@ -784,9 +860,26 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
         line.push(color, dot);
         line.push(bg, " ");
         let right_w = display_width(&right);
-        // Reserve the right column plus its two separating spaces before the
-        // name, so a long name can never push the age off the row.
-        let room = width.saturating_sub(line.used + right_w + 3);
+        // Unread channels: one marker and the line count, drawn just before
+        // the right column. It is a subtraction between two maps the refresh
+        // thread filled, so building a row never touches the filesystem.
+        let unread = unread_for(app, &agent.name);
+        // Past four digits the exact figure stops being readable at a
+        // glance and starts eating the name's room, so cap the display; the
+        // count itself stays exact for the preview and the tests.
+        let badge = match unread {
+            0 => String::new(),
+            1..=9999 => format!("•{}", unread),
+            _ => "•9999+".to_string(),
+        };
+        let badge_w = if badge.is_empty() {
+            0
+        } else {
+            display_width(&badge) + 1
+        };
+        // Reserve the right column, the badge and their separating spaces
+        // before the name, so a long name can never push either off the row.
+        let room = width.saturating_sub(line.used + right_w + 3 + badge_w);
         let mut name = Line::new(room);
         name.push_data(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &agent.name);
         // Show the status word, not just the dot, so a stuck or failed
@@ -797,6 +890,10 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
             &format!(" {}", agent.status_label()),
         );
         line.append(name);
+        if !badge.is_empty() {
+            line.push(bg, " ");
+            line.push_data(&format!("{}{}", bg, ACCENT), &badge);
+        }
         line.spaces(width.saturating_sub(line.used + right_w + 2));
         line.push_data(&format!("{}{}", bg, FAINT), &right);
         line.push(bg, " ");
@@ -946,14 +1043,35 @@ fn snap_into(selected: &mut usize, workers_len: usize, shown: &[usize]) {
 
 /// Snap the selection onto the shown set, computing it from `app`.
 pub fn snap_selection(app: &mut App) {
-    if let Some(shown) = shown_indices(app) {
+    let next = if let Some(shown) = shown_indices(app) {
         let len = app.workers.len();
         let mut selected = app.selected;
         snap_into(&mut selected, len, &shown);
-        app.selected = selected;
+        selected
     } else {
-        app.selected = app.selected.min(app.workers.len().saturating_sub(1));
+        app.selected.min(app.workers.len().saturating_sub(1))
+    };
+    select(app, next);
+}
+
+/// Forget the capture: the session the preview was taken from is gone, or the
+/// record behind it changed. Clears the parked offset too, so a later capture
+/// opens at the live tail instead of at an offset that meant something about
+/// the previous text.
+pub fn invalidate_preview(app: &mut App) {
+    app.preview_for.clear();
+    app.preview_activity = None;
+    app.preview_scroll = 0;
+}
+
+/// Point the dashboard at another worker. Moving the selection is the moment
+/// the preview stops being about the same text, so the parked offset resets to
+/// the tail; every caller goes through here so no path can forget it.
+pub fn select(app: &mut App, index: usize) {
+    if app.selected != index {
+        app.preview_scroll = 0;
     }
+    app.selected = index;
 }
 
 /// Move the selection to the next (or previous) *shown* worker. Direction is
@@ -963,11 +1081,12 @@ fn move_selection(app: &mut App, dir: i32) {
         return;
     }
     let Some(shown) = shown_indices(app) else {
-        app.selected = if dir > 0 {
+        let next = if dir > 0 {
             (app.selected + 1).min(app.workers.len() - 1)
         } else {
             app.selected.saturating_sub(1)
         };
+        select(app, next);
         return;
     };
     if shown.is_empty() {
@@ -979,7 +1098,7 @@ fn move_selection(app: &mut App, dir: i32) {
         .map(|p| p as i32 + dir)
         .unwrap_or(0)
         .clamp(0, shown.len() as i32 - 1) as usize;
-    app.selected = shown[pos];
+    select(app, shown[pos]);
 }
 
 /// Jump to the first or last shown worker.
@@ -988,17 +1107,15 @@ fn jump_selection(app: &mut App, last: bool) {
         return;
     }
     let Some(shown) = shown_indices(app) else {
-        app.selected = if last {
-            app.workers.len() - 1
-        } else {
-            0
-        };
+        let next = if last { app.workers.len() - 1 } else { 0 };
+        select(app, next);
         return;
     };
     if shown.is_empty() {
         return;
     }
-    app.selected = if last { *shown.last().unwrap() } else { shown[0] };
+    let next = if last { *shown.last().unwrap() } else { shown[0] };
+    select(app, next);
 }
 
 /// Ancestry over the shown rows only. Design choice: a filtered row whose
@@ -1116,11 +1233,27 @@ fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) 
     };
 
     let (dot, color) = status_style(agent.status_label());
+    let plan = preview_plan(agent, height);
+    let output: Vec<&str> = app.preview.lines().collect();
+    // One clamp, used by both the readout and the window: parked views past the
+    // end of the capture (a shrink, a re-capture) fall back to the oldest line
+    // instead of drawing an empty pane.
+    let scroll = app
+        .preview_scroll
+        .min(output.len().saturating_sub(plan.available));
     let mut head = Line::new(width);
     head.push_data(BOLD, &agent.name);
     head.push("", "  ");
     head.push(color, dot);
     head.push_data(color, &format!(" {}", agent.status_label()));
+    // Where the parked window sits in the capture, right-aligned on the head
+    // row: the offset itself lives in `App`, so this is only the readout.
+    let note = preview_note(plan.available, scroll, output.len());
+    if !note.is_empty() {
+        let room = width.saturating_sub(head.used + display_width(&note) + 1);
+        head.spaces(room);
+        head.push(FAINT, &note);
+    }
     put_row(rows, 0, head);
 
     let mut row = 2;
@@ -1176,24 +1309,20 @@ fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) 
         limits.push(MUTED, "tools ");
         limits.push_data(FG, &tools);
         put_row(rows, row, limits);
-        row += 1;
     }
 
     // What the worker was asked to do, then the live tail. The task section
     // keeps at least a third of the pane; the output takes the rest.
-    let body_end = hint_row.saturating_sub(1);
-    if row + 3 < body_end {
-        row += 1;
-        row = put_rule(rows, row, width, "TASK");
-        let output_room = ((body_end.saturating_sub(row)) / 2).max(3);
-        let task_limit = body_end.saturating_sub(output_room);
+    if plan.task_rule > 0 {
+        put_rule(rows, plan.task_rule, width, "TASK");
         let task = if agent.task.trim().is_empty() {
             "No task yet — jump in and start working.".to_string()
         } else {
             agent.task.to_string()
         };
+        let mut row = plan.task_rule + 1;
         for part in wrap(&task, width) {
-            if row >= task_limit {
+            if row >= plan.task_limit {
                 break;
             }
             let mut line = Line::new(width);
@@ -1201,20 +1330,17 @@ fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) 
             put_row(rows, row, line);
             row += 1;
         }
-        row = row.max(task_limit);
     }
-    if row + 3 < body_end {
-        row = put_rule(rows, row, width, "OUTPUT");
-        let available = body_end.saturating_sub(row);
-        let output: Vec<&str> = app.preview.lines().collect();
-        for text in output.iter().skip(output.len().saturating_sub(available)) {
-            if row >= body_end {
-                break;
-            }
+    if plan.output_rule > 0 {
+        let len = output.len();
+        let available = plan.available;
+        let start = len.saturating_sub(available.saturating_add(scroll));
+        let end = (start + available).min(len);
+        put_rule(rows, plan.output_rule, width, "OUTPUT");
+        for (offset, text) in output[start..end].iter().enumerate() {
             let mut line = Line::new(width);
             line.push_data(FG, text);
-            put_row(rows, row, line);
-            row += 1;
+            put_row(rows, plan.output_rule + 1 + offset, line);
         }
     }
 
@@ -1230,6 +1356,138 @@ fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) 
         },
     );
     put_row(rows, hint_row, hint);
+}
+
+/// Where the task and output sections land inside the preview body.
+#[derive(Clone, Copy)]
+struct PreviewPlan {
+    /// Row of the TASK rule, or 0 when the pane is too short for a body.
+    task_rule: usize,
+    /// First row past the task lines.
+    task_limit: usize,
+    /// Row of the OUTPUT rule, or 0 when the pane is too short for output.
+    output_rule: usize,
+    /// Capture lines the output section fits at once.
+    available: usize,
+}
+
+/// The vertical split of the preview pane, computed before anything is drawn so
+/// the head row can report the window the body is about to show.
+fn preview_plan(agent: &Worker, height: usize) -> PreviewPlan {
+    let hint_row = height.saturating_sub(1);
+    let body_end = hint_row.saturating_sub(1);
+    let mut row = 2;
+    row += 3; // harness, dir, tmux
+    if !agent.objective.is_empty() {
+        row += 1;
+    }
+    if !agent.sandbox.is_empty() || agent.mx_tools.is_some() {
+        row += 1;
+    }
+    let mut plan = PreviewPlan {
+        task_rule: 0,
+        task_limit: 0,
+        output_rule: 0,
+        available: 0,
+    };
+    if row + 3 < body_end {
+        row += 1;
+        plan.task_rule = row;
+        row += 1;
+        let output_room = ((body_end.saturating_sub(row)) / 2).max(3);
+        plan.task_limit = body_end.saturating_sub(output_room);
+        row = row.max(plan.task_limit);
+    }
+    if row + 3 < body_end {
+        plan.output_rule = row;
+        plan.available = body_end.saturating_sub(row + 1);
+    }
+    plan
+}
+
+/// Capture lines the preview pane can show right now.
+///
+/// The painter computes this from the pane it was handed; key handling runs one
+/// step earlier, so it recomputes the same split from `App.size` and the
+/// selected record. Keeping one formula for both is what stops a scroll key from
+/// parking the view past the end of the buffer.
+pub fn preview_window(app: &App) -> usize {
+    // `compose` gives the preview pane `height - 3` rows: the header, the rule
+    // under it, and the key bar are outside it.
+    let body = app.size.1.saturating_sub(3);
+    match app.workers.get(app.selected) {
+        Some(agent) => preview_plan(agent, body).available.max(1),
+        None => 24,
+    }
+}
+
+/// Lines in the current capture.
+pub fn preview_len(app: &App) -> usize {
+    app.preview.lines().count()
+}
+
+/// Furthest the view can be parked from the tail: everything older than one
+/// windowful.
+pub fn max_preview_scroll(app: &App) -> usize {
+    preview_len(app).saturating_sub(preview_window(app))
+}
+
+/// True when the capture is longer than the pane, i.e. scrolling does something.
+pub fn preview_scrollable(app: &App) -> bool {
+    max_preview_scroll(app) > 0
+}
+
+/// Scroll the preview by whole pages. Positive pages walk into the past (the
+/// PageUp direction), negative pages walk back towards the live tail.
+pub fn scroll_preview(app: &mut App, pages: i32) {
+    let page = preview_window(app).max(1);
+    let step = page.saturating_mul(pages.unsigned_abs() as usize);
+    let max = max_preview_scroll(app);
+    // A capture can shrink under a parked view (the session was restarted, or
+    // a worker moved and `preview_plan` grew), which leaves the stored offset
+    // past the new end. Clamp before applying the step so the first key press
+    // from a stale offset moves the view rather than landing beyond it.
+    let current = app.preview_scroll.min(max);
+    app.preview_scroll = if pages >= 0 {
+        current.saturating_add(step).min(max)
+    } else {
+        current.saturating_sub(step)
+    };
+}
+
+/// Park the view on the oldest captured line.
+pub fn scroll_preview_start(app: &mut App) {
+    app.preview_scroll = max_preview_scroll(app);
+}
+
+/// Return to the live tail: follow mode.
+pub fn scroll_preview_end(app: &mut App) {
+    app.preview_scroll = 0;
+}
+
+/// Re-park the view after a new capture landed in `app.preview`.
+///
+/// `before` is `preview_len` taken just before the capture replaced the text.
+/// The offset counts back from the tail, so a parked view adds the lines the
+/// capture gained to stay on the same text, while a view already at the tail
+/// stays at zero and follows the new output.
+pub fn after_capture(app: &mut App, before: usize) {
+    if app.preview_scroll > 0 {
+        let after = preview_len(app);
+        app.preview_scroll = app
+            .preview_scroll
+            .saturating_add(after.saturating_sub(before));
+    }
+}
+
+/// `lines 97-120 of 120`, or empty when the whole capture already fits.
+fn preview_note(available: usize, scroll: usize, len: usize) -> String {
+    if available == 0 || len <= available {
+        return String::new();
+    }
+    let start = len.saturating_sub(available.saturating_add(scroll));
+    let end = (start + available).min(len);
+    format!("lines {}-{} of {}", start + 1, end.max(start + 1), len)
 }
 
 /// A section label: `─ label ─────` across the pane.
@@ -1476,6 +1734,7 @@ mod tests {
             selected: 0,
             screen,
             preview: String::new(),
+            preview_scroll: 0,
             preview_for: String::new(),
             preview_activity: None,
             toast: None,
@@ -1484,6 +1743,10 @@ mod tests {
             size: (100, 30),
             filter: Field::new(""),
             filtering: false,
+            log: Vec::new(),
+            log_scroll: 0,
+            feed: HashMap::new(),
+            seen: HashMap::new(),
         }
     }
 
@@ -1730,6 +1993,294 @@ mod tests {
             }
             assert!(saw_output, "preview output never reached a row at {width}");
         }
+    }
+
+    /// A capture longer than the pane: `lines 1..=120`.
+    fn long_capture() -> String {
+        (1..=120)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn scrolled_app(lines: usize, scroll: usize, size: (usize, usize)) -> App {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        app.size = size;
+        app.preview = long_capture();
+        app.preview_scroll = scroll.min(lines);
+        app.preview_for = app.workers[0].session.to_string();
+        app
+    }
+
+    #[test]
+    fn preview_scroll_clamps_at_both_ends() {
+        let mut app = scrolled_app(120, 0, (80, 24));
+        let window = preview_window(&app);
+        let max = max_preview_scroll(&app);
+        assert!(window > 0 && max > 0, "fixture must not fit the capture");
+        for _ in 0..(max / window + 3) {
+            handle_key(&mut app, Key::PageUp);
+        }
+        assert_eq!(app.preview_scroll, max, "page up stops at the oldest line");
+        // A stale offset (the capture shrank under a parked view) is clamped
+        // first, so one page-down from "past the end" lands one page below the
+        // end rather than wrapping or doing nothing.
+        app.preview_scroll = usize::MAX;
+        handle_key(&mut app, Key::PageDown);
+        assert_eq!(
+            app.preview_scroll,
+            max.saturating_sub(window),
+            "a wild offset is clamped before the step is applied"
+        );
+        app.preview_scroll = max;
+        for _ in 0..(max / window + 3) {
+            handle_key(&mut app, Key::PageDown);
+        }
+        assert_eq!(app.preview_scroll, 0, "page down stops at the live tail");
+        handle_key(&mut app, Key::Home);
+        assert_eq!(app.preview_scroll, max, "home parks on the oldest line");
+        handle_key(&mut app, Key::End);
+        assert_eq!(app.preview_scroll, 0, "end returns to the tail");
+    }
+
+    #[test]
+    fn a_short_capture_does_not_scroll() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        app.size = (80, 24);
+        app.preview = "one\ntwo\nthree".to_string();
+        assert!(!preview_scrollable(&app));
+        handle_key(&mut app, Key::PageUp);
+        assert_eq!(app.preview_scroll, 0, "nothing to walk back to");
+        assert!(
+            !footer_keys(&app, 200).contains("pgup"),
+            "scroll keys stay off the bar when the capture fits"
+        );
+    }
+
+    #[test]
+    fn changing_the_selection_returns_the_view_to_the_tail() {
+        let mut app = scrolled_app(120, 40, (80, 24));
+        app.workers.push(worker_named("beta", "done"));
+        assert!(app.preview_scroll > 0);
+        handle_key(&mut app, Key::Down);
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.preview_scroll, 0, "the new worker starts at its tail");
+        app.preview_scroll = 30;
+        handle_key(&mut app, Key::Up);
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.preview_scroll, 0);
+        // The same record re-selected is not a change: only a real move resets.
+        app.preview_scroll = 12;
+        handle_key(&mut app, Key::Up);
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.preview_scroll, 12, "a clamped no-op keeps the view");
+    }
+
+    #[test]
+    fn a_parked_view_holds_its_text_while_a_tail_view_follows() {
+        // Parked: 30 lines off the tail, then a capture that gained 5 lines.
+        let mut app = scrolled_app(120, 30, (80, 24));
+        let before = preview_len(&app);
+        app.preview.push_str("\nline 121\nline 122\nline 123\nline 124\nline 125");
+        after_capture(&mut app, before);
+        assert_eq!(
+            app.preview_scroll, 35,
+            "the offset grew by the lines the capture gained, so the same text stays put"
+        );
+        // Following: at the tail, the newest line stays on the last row.
+        let mut app = scrolled_app(120, 0, (80, 24));
+        let before = preview_len(&app);
+        app.preview.push_str("\nline 121");
+        after_capture(&mut app, before);
+        assert_eq!(app.preview_scroll, 0, "follow mode rides the new output");
+        // A capture that only replaced text (same length) moves nothing.
+        let mut app = scrolled_app(120, 20, (80, 24));
+        let before = preview_len(&app);
+        after_capture(&mut app, before);
+        assert_eq!(app.preview_scroll, 20);
+    }
+
+    #[test]
+    fn preview_head_reports_the_window() {
+        let (width, height) = (80, 24);
+        let available = preview_window(&scrolled_app(120, 0, (width, height)));
+        let note = |app: &App| -> String {
+            let frame = compose(app, width, height);
+            (0..height)
+                .map(|row| strip_escapes(frame.row(row)))
+                .find(|row| row.contains("lines "))
+                .unwrap_or_else(|| panic!("no window readout in the frame"))
+        };
+        let bottom = note(&scrolled_app(120, 0, (width, height)));
+        assert!(
+            bottom.contains(&format!("lines {}-120 of 120", 120 - available + 1)),
+            "tail window: {bottom:?}"
+        );
+        let top = note(&scrolled_app(120, usize::MAX, (width, height)));
+        assert!(
+            top.contains(&format!("lines 1-{} of 120", available)),
+            "oldest window: {top:?}"
+        );
+        let middle = note(&scrolled_app(120, 48, (width, height)));
+        assert!(middle.contains("of 120"), "middle window: {middle:?}");
+        assert_ne!(middle, bottom);
+        assert_ne!(middle, top);
+        // A capture that fits says nothing at all.
+        let mut short = filter_app(vec![worker_named("alpha", "running")]);
+        short.size = (width, height);
+        short.preview = "one\ntwo".to_string();
+        let frame = compose(&short, width, height);
+        assert!(
+            !(0..height).any(|row| strip_escapes(frame.row(row)).contains("lines ")),
+            "no readout when the whole capture is on screen"
+        );
+    }
+
+    #[test]
+    fn footer_lists_the_scroll_keys_when_the_capture_scrolls() {
+        let scrolled = scrolled_app(120, 0, (80, 24));
+        let keys = footer_keys(&scrolled, 160);
+        assert!(keys.contains("pgup/pgdn"), "wide bar: {keys:?}");
+        assert!(keys.contains("home/end"), "wide bar: {keys:?}");
+        let narrow = footer_keys(&scrolled, 60);
+        assert!(narrow.contains("pgup/pgdn"), "narrow bar: {narrow:?}");
+        // The help box documents the same keys.
+        let help = compose(&app_with(Screen::Help), 80, 24);
+        let text: String = (0..24)
+            .map(|row| strip_escapes(help.row(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for key in ["pgup / pgdn", "home / end", "g / G"] {
+            assert!(text.contains(key), "help is missing {key}: {text}");
+        }
+    }
+
+    fn log_app(lines: usize, size: (usize, usize)) -> App {
+        let mut app = app_with(Screen::Log);
+        app.size = size;
+        app.log = (1..=lines)
+            .map(|n| format!("2026-11-15T14:57:0{}Z warn cli line {}", n % 10, n))
+            .collect();
+        app
+    }
+
+    #[test]
+    fn the_log_overlay_shows_the_tail_of_the_file() {
+        let app = log_app(200, (80, 24));
+        let available = log_window(&app);
+        assert!(available > 0 && available < 200);
+        let frame = compose(&app, 80, 24);
+        let rows: Vec<String> = (0..24).map(|row| strip_escapes(frame.row(row))).collect();
+        let text = rows.join("\n");
+        assert!(text.contains("mx.log"), "no box title: {text}");
+        assert!(
+            text.contains(&format!("line 200")),
+            "the newest line must be on screen: {text}"
+        );
+        assert!(text.contains(&format!("of 200")), "no window readout: {text}");
+        assert!(
+            text.contains(&format!("{}-200 of 200", 200 - available + 1)),
+            "tail window is wrong: {text}"
+        );
+        // Oldest lines are off screen until the view is parked there.
+        assert!(!text.contains("line 1 "), "the tail shows the oldest line: {text}");
+        let mut parked = log_app(200, (80, 24));
+        scroll_log_start(&mut parked);
+        let frame = compose(&parked, 80, 24);
+        let parked_text: String = (0..24)
+            .map(|row| strip_escapes(frame.row(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(parked_text.contains("line 1 "), "home does not reach the start");
+        assert!(parked_text.contains(&format!("1-{} of 200", available)));
+    }
+
+    #[test]
+    fn the_log_overlay_dismisses_without_quitting() {
+        for key in [Key::Char('L'), Key::Esc, Key::Char('q'), Key::CtrlC] {
+            let mut app = log_app(20, (80, 24));
+            app.quit = false;
+            let action = handle_key(&mut app, key);
+            assert!(action.is_none(), "{:?} returned an action", key);
+            assert!(matches!(app.screen, Screen::Browse), "{:?} did not close", key);
+            assert!(!app.quit, "{:?} quit the dashboard", key);
+            assert!(app.log.is_empty(), "{:?} kept the log text", key);
+        }
+    }
+
+    #[test]
+    fn the_log_overlay_has_its_own_screen_id() {
+        let browse = app_with(Screen::Browse);
+        let help = app_with(Screen::Help);
+        let log = app_with(Screen::Log);
+        let ids = [screen_id(&browse), screen_id(&help), screen_id(&log)];
+        assert_ne!(ids[2], ids[0], "the log must clear the screen on open");
+        assert_ne!(ids[2], ids[1], "the log must not share the help id");
+        // Opening and closing are the only transitions that matter, and both
+        // change the id: the loop clears whenever it differs from the last one.
+    }
+
+    #[test]
+    fn the_log_overlay_is_exactly_the_frame_width() {
+        // A poisoned log: an escape sequence, CJK, a tab, and a line far wider
+        // than any terminal. The box clips all of them.
+        let mut app = app_with(Screen::Log);
+        app.log = vec![
+            "2026-11-15T14:57:06Z error cli \x1b[2J\x1b[31mred\x1b[0m 中文 🚀 tab\there".to_string(),
+            format!("2026-11-15T14:57:07Z warn tmux {}", "x".repeat(4000)),
+            "2026-11-15T14:57:08Z warn cli ❤️ 👨‍👩 🇫🇷".to_string(),
+        ];
+        for (width, height) in [(48, 12), (80, 24), (150, 40), (200, 50)] {
+            app.size = (width, height);
+            assert_rows_exact(&app, "log overlay", width, height);
+        }
+        let frame = compose(&app, 150, 40);
+        let text: String = (0..40)
+            .map(|row| strip_escapes(frame.row(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("中文 🚀"), "wide text vanished: {text}");
+        assert!(text.contains("tab    here"), "tab was not expanded: {text}");
+    }
+
+    #[test]
+    fn an_empty_log_says_so_instead_of_drawing_a_blank_box() {
+        let mut app = app_with(Screen::Log);
+        app.size = (80, 24);
+        let frame = compose(&app, 80, 24);
+        let text: String = (0..24)
+            .map(|row| strip_escapes(frame.row(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("mx.log"), "no box title: {text}");
+        assert!(text.contains("Nothing logged yet"), "no hint: {text}");
+        assert_rows_exact(&app, "empty log", 80, 24);
+    }
+
+    #[test]
+    fn log_scrolling_clamps_at_both_ends() {
+        let mut app = log_app(200, (80, 24));
+        let window = log_window(&app);
+        let max = max_log_scroll(&app);
+        assert!(max > window, "fixture must be longer than the box");
+        for _ in 0..(max / window + 3) {
+            handle_key(&mut app, Key::PageUp);
+        }
+        assert_eq!(app.log_scroll, max);
+        for _ in 0..(max / window + 3) {
+            handle_key(&mut app, Key::PageDown);
+        }
+        assert_eq!(app.log_scroll, 0);
+        handle_key(&mut app, Key::Home);
+        assert_eq!(app.log_scroll, max, "home parks on the oldest line");
+        handle_key(&mut app, Key::End);
+        assert_eq!(app.log_scroll, 0, "end returns to the newest line");
+        // A short log does not scroll and does not advertise scrolling.
+        let mut short = log_app(3, (80, 24));
+        assert!(!log_scrollable(&short));
+        handle_key(&mut short, Key::PageUp);
+        assert_eq!(short.log_scroll, 0);
+        assert!(!footer_keys(&short, 200).contains("pgup"));
     }
 
     /// A long token has to be broken on rendered-cluster boundaries: cutting
@@ -2203,10 +2754,10 @@ mod tests {
         assert_eq!(app.selected, 1, "down moves to baker");
         handle_key(&mut app, Key::Up);
         assert_eq!(app.selected, 0);
-        handle_key(&mut app, Key::End);
-        assert_eq!(app.selected, 1, "end jumps to the last shown row");
-        handle_key(&mut app, Key::Home);
-        assert_eq!(app.selected, 0, "home jumps to the first shown row");
+        handle_key(&mut app, Key::Char('G'));
+        assert_eq!(app.selected, 1, "G jumps to the last shown row");
+        handle_key(&mut app, Key::Char('g'));
+        assert_eq!(app.selected, 0, "g jumps to the first shown row");
     }
 
     #[test]
@@ -2220,6 +2771,106 @@ mod tests {
         let plain = strip_escapes(&frame);
         assert!(plain.contains("able running"), "running should be spelled out");
         assert!(plain.contains("baker error"), "error should be spelled out");
+    }
+
+    fn feed_of(name: &str, lines: u64) -> crate::feed::Feed {
+        crate::feed::Feed {
+            name: name.to_string(),
+            lines,
+            bytes: lines * 40,
+        }
+    }
+
+    #[test]
+    fn badge_appears_after_the_channels_grow() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        // First pass: the dashboard has shown nothing, so the four lines the
+        // channels already hold are unread.
+        absorb_feed(&mut app, &[feed_of("alpha", 4)]);
+        assert_eq!(unread_for(&app, "alpha"), 4);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(plain.contains("•4"), "badge missing: {plain:?}");
+
+        // Two more lines arrive on the next pass.
+        absorb_feed(&mut app, &[feed_of("alpha", 6)]);
+        assert_eq!(unread_for(&app, "alpha"), 6);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(plain.contains("•6"), "badge missing: {plain:?}");
+    }
+
+    #[test]
+    fn a_huge_badge_is_capped_on_the_row() {
+        // The count itself stays exact; only the rendered token is capped, so
+        // a worker with a long history cannot crowd the name off its row.
+        // Driven from the two numbers the badge is made of: 10000 lines seen
+        // by the feed and nothing marked as viewed. The assertion is on the
+        // composed row, so the cap cannot drift away from what is drawn.
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        assert!(app.seen.is_empty(), "nothing has been viewed yet");
+        absorb_feed(&mut app, &[feed_of("alpha", 10_000)]);
+        assert_eq!(unread_for(&app, "alpha"), 10_000);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(plain.contains("•9999+"), "cap missing: {plain:?}");
+        assert!(!plain.contains("•10000"), "raw count leaked: {plain:?}");
+        // Exactly at the cap the exact figure still shows, and the plus
+        // arrives with the next line.
+        absorb_feed(&mut app, &[feed_of("alpha", 9_999)]);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(plain.contains("•9999"), "cap missing: {plain:?}");
+        assert!(!plain.contains("•9999+"), "cap applied early: {plain:?}");
+        absorb_feed(&mut app, &[feed_of("alpha", 9_998)]);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(plain.contains("•9998"), "one short of 9999: {plain:?}");
+        assert!(!plain.contains("+"), "cap applied below the boundary: {plain:?}");
+    }
+
+    #[test]
+    fn badge_clears_once_the_worker_is_viewed() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        absorb_feed(&mut app, &[feed_of("alpha", 5)]);
+        assert_eq!(unread_for(&app, "alpha"), 5);
+        assert!(strip_escapes(&frame_text(&app, 80, 24, false)).contains("•5"));
+
+        mark_viewed(&mut app, "alpha");
+        assert_eq!(unread_for(&app, "alpha"), 0);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(!plain.contains('•'), "badge survived the preview: {plain:?}");
+    }
+
+    #[test]
+    fn badge_survives_a_refresh_with_no_growth() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        absorb_feed(&mut app, &[feed_of("alpha", 7)]);
+        let first = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(first.contains("•7"));
+        // A pass that measured the same files must not reset or grow the
+        // figure: the badge is a difference between maps, not a per-pass flag.
+        absorb_feed(&mut app, &[feed_of("alpha", 7)]);
+        absorb_feed(&mut app, &[feed_of("alpha", 7)]);
+        assert_eq!(unread_for(&app, "alpha"), 7);
+        assert_eq!(strip_escapes(&frame_text(&app, 80, 24, false)), first);
+    }
+
+    #[test]
+    fn a_badge_does_not_make_an_idle_tick_write() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        absorb_feed(&mut app, &[feed_of("alpha", 9)]);
+        let frame = compose(&app, 80, 24);
+        let mut out = String::new();
+        paint(&frame, Some(&frame), &mut out);
+        assert!(out.is_empty(), "null repaint wrote {} bytes", out.len());
+        // And the badge is still on the row it was painted into.
+        assert!(strip_escapes(&frame_text(&app, 80, 24, false)).contains("•9"));
+    }
+
+    #[test]
+    fn a_vanished_worker_drops_its_badge_state() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        absorb_feed(&mut app, &[feed_of("alpha", 3), feed_of("beta", 1)]);
+        assert_eq!(unread_for(&app, "alpha"), 3);
+        absorb_feed(&mut app, &[feed_of("beta", 1)]);
+        assert_eq!(unread_for(&app, "alpha"), 0);
+        assert_eq!(app.feed.len(), 1, "counts outlived their record");
     }
 
     /// A pane row that is short leaves the previous frame's tail on screen;
@@ -2269,7 +2920,19 @@ mod tests {
         wide.objective = "❤️ 👨‍👩 🇫🇷".into();
         let mut browse = filter_app(vec![worker_named("alpha", "running"), wide]);
         browse.toast = Some(("a fairly long warning message for the toast".to_string(), 0));
+        // A badge rides in the same row as the name and the right column, so
+        // the fixture carries one on each row: a plain name and the hostile
+        // one, which leaves the least room for both.
+        browse.feed.insert("alpha".to_string(), 12);
+        browse.feed.insert("中文 name 🚀 tab\there".to_string(), 1234);
         browse.preview = "output\twith a tab\rand 中文 🚀 ❤️".to_string();
+        // Long enough to scroll, so the window readout sits on the head row at
+        // every width and has to share it with the name, the dot and the status.
+        browse.preview = (1..=120)
+            .map(|n| format!("line {n} 中文 🚀 ❤️ tab\there"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        browse.preview_scroll = 40;
         let mut filtering = filter_app(vec![worker_named("alpha", "running")]);
         filtering.filtering = true;
         filtering.filter = Field::new("alp");
@@ -2391,21 +3054,138 @@ fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, height: usiz
 /// The `?` overlay: every browse key in one box, dismissible with `?`, `esc`
 /// or `q` — never quitting. The box is clamped to the frame so a short
 /// terminal still shows the top of the list rather than indexing past it.
+
+/// Lines the log overlay loads. `log::read_tail` runs once when the overlay
+/// opens, so this is a read budget for that one call, never a per-frame one.
+pub const LOG_LINES: usize = 200;
+
+/// Rows of log text the overlay shows at once. `draw_log` sizes its box from
+/// the same numbers, so a scroll key and the painter agree on the window.
+pub fn log_window(app: &App) -> usize {
+    let (width, height) = app.size;
+    if width < 48 || height < 12 {
+        return 1;
+    }
+    let box_h = height.saturating_sub(4).max(6);
+    box_h.saturating_sub(4).max(1)
+}
+
+/// Furthest the log view can be parked from the tail.
+pub fn max_log_scroll(app: &App) -> usize {
+    app.log.len().saturating_sub(log_window(app))
+}
+
+/// True when the log is longer than the box, i.e. scrolling does something.
+pub fn log_scrollable(app: &App) -> bool {
+    max_log_scroll(app) > 0
+}
+
+/// Scroll the log by whole pages. Positive pages walk into the past.
+pub fn scroll_log(app: &mut App, pages: i32) {
+    let page = log_window(app).max(1);
+    let step = page.saturating_mul(pages.unsigned_abs() as usize);
+    let max = max_log_scroll(app);
+    let current = app.log_scroll.min(max);
+    app.log_scroll = if pages >= 0 {
+        current.saturating_add(step).min(max)
+    } else {
+        current.saturating_sub(step)
+    };
+}
+
+/// Park the log on its oldest loaded line.
+pub fn scroll_log_start(app: &mut App) {
+    app.log_scroll = max_log_scroll(app);
+}
+
+/// Return the log to its tail: the newest line sits on the bottom row.
+pub fn scroll_log_end(app: &mut App) {
+    app.log_scroll = 0;
+}
+
+/// `lines 25-48 of 120`, or empty when the whole log already fits.
+fn log_note(available: usize, scroll: usize, len: usize) -> String {
+    if available == 0 || len <= available {
+        return String::new();
+    }
+    let start = len.saturating_sub(available.saturating_add(scroll));
+    let end = (start + available).min(len);
+    format!("last {} lines  ·  {}-{} of {}", LOG_LINES, start + 1, end.max(start + 1), len)
+}
+
+/// The project log, read once when `L` was pressed. The box is a window on
+/// text that is already in `App.log`: nothing here touches the file.
+fn draw_log(frame: &mut Frame, app: &App, width: usize, height: usize) {
+    let fw = frame.width();
+    let w = width.saturating_sub(8).clamp(30, width);
+    let h = height.saturating_sub(4).max(6).min(height);
+    let x = (width.saturating_sub(w)) / 2 + 1;
+    let y = (height.saturating_sub(h)) / 2 + 1;
+    draw_box(frame.rows_mut(), fw, x, y, w, h);
+    let iw = w.saturating_sub(4);
+    let available = h.saturating_sub(4).max(1);
+    let scroll = app.log_scroll.min(app.log.len().saturating_sub(available));
+
+    let mut title = Line::new(iw);
+    title.push(BOLD, "mx.log");
+    let note = log_note(available, scroll, app.log.len());
+    if !note.is_empty() {
+        let room = iw.saturating_sub(title.used + display_width(&note) + 1);
+        title.spaces(room);
+        title.push(FAINT, &note);
+    }
+    set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
+
+    if app.log.is_empty() {
+        let mut hint = Line::new(iw);
+        hint.push(MUTED, "Nothing logged yet.");
+        set_box_row(frame.rows_mut(), y + 2, fw, x, w, hint);
+        let mut hint = Line::new(iw);
+        hint.push(FAINT, "mx writes failures and warnings here as they happen.");
+        set_box_row(frame.rows_mut(), y + 3, fw, x, w, hint);
+    } else {
+        let len = app.log.len();
+        let start = len.saturating_sub(available.saturating_add(scroll));
+        let end = (start + available).min(len);
+        for (offset, text) in app.log[start..end].iter().enumerate() {
+            let mut line = Line::new(iw);
+            // Log lines are already sanitized when they were loaded; pushing
+            // through `push_data` keeps that true if a line ever arrives from
+            // a path that forgot.
+            line.push_data(FG, text);
+            set_box_row(frame.rows_mut(), y + 2 + offset, fw, x, w, line);
+        }
+    }
+
+    let mut actions = Line::new(iw);
+    actions.push(FAINT, "L");
+    actions.push(MUTED, " or ");
+    actions.push(FAINT, "esc");
+    actions.push(MUTED, " close   ");
+    actions.push(FAINT, "pgup/pgdn");
+    actions.push(MUTED, " scroll");
+    set_box_row(frame.rows_mut(), y + h - 2, fw, x, w, actions);
+}
+
 fn draw_help(frame: &mut Frame, width: usize, height: usize) {
     // (key, meaning) pairs; keys come straight from `handle_key`'s Browse arm.
-    let rows: [(&str, &str); 12] = [
+    // Order matters: a small box clips the tail, so the keys a new reader needs
+    // first (move, scroll, filter, help) come before the destructive ones.
+    let rows: [(&str, &str); 14] = [
         ("j / k, up / down", "move the selection"),
-        ("g / G, home / end", "jump to the top / bottom"),
+        ("g / G", "jump to the top / bottom of the list"),
+        ("pgup / pgdn", "scroll the preview a page"),
+        ("home / end", "oldest / newest preview line"),
         ("enter", "attach to the selected session"),
+        ("/", "filter the list"),
+        ("?", "this help"),
         ("n", "new worker"),
         ("r", "restart the selected worker"),
         ("d", "mark done"),
         ("p", "pause"),
         ("x", "close the session (history stays)"),
         ("X, delete", "delete the record permanently"),
-        ("/", "filter the list"),
-        ("?", "this help"),
-        ("q", "quit"),
+        ("q", "quit the dashboard"),
     ];
     let fw = frame.width();
     let w = 62.min(width.saturating_sub(4)).max(30);
@@ -2579,12 +3359,31 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 move_selection(app, -1);
                 None
             }
-            Key::Char('g') | Key::Home => {
+            Key::Char('g') => {
                 jump_selection(app, false);
                 None
             }
-            Key::Char('G') | Key::End => {
+            Key::Char('G') => {
                 jump_selection(app, true);
+                None
+            }
+            // Home/End walk the capture, not the list: `g`/`G` already cover
+            // the two ends of the list, and once a capture is longer than the
+            // pane, the ends a reader asks for are the ends of the text.
+            Key::Home => {
+                scroll_preview_start(app);
+                None
+            }
+            Key::End => {
+                scroll_preview_end(app);
+                None
+            }
+            Key::PageUp => {
+                scroll_preview(app, 1);
+                None
+            }
+            Key::PageDown => {
+                scroll_preview(app, -1);
                 None
             }
             Key::Char('n') => {
@@ -2622,6 +3421,9 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 app.screen = Screen::Help;
                 None
             }
+            // The overlay's text is read by the caller: key handling never
+            // touches the disk. `Action::OpenLog` comes back already filled.
+            Key::Char('L') => Some(Action::OpenLog),
             _ => None,
         },
         Screen::ConfirmKill(name) => match key {
@@ -2815,6 +3617,32 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 None
             }
         },
+        Screen::Log => match key {
+            // The same dismiss keys as the help box: none of them may quit.
+            Key::Char('L') | Key::Char('q') | Key::Esc | Key::CtrlC => {
+                app.screen = Screen::Browse;
+                app.log.clear();
+                app.log_scroll = 0;
+                None
+            }
+            Key::PageUp => {
+                scroll_log(app, 1);
+                None
+            }
+            Key::PageDown => {
+                scroll_log(app, -1);
+                None
+            }
+            Key::Home => {
+                scroll_log_start(app);
+                None
+            }
+            Key::End => {
+                scroll_log_end(app);
+                None
+            }
+            _ => None,
+        },
         Screen::Help => match key {
             // Any of the dismiss keys closes the overlay; none of them may
             // quit the dashboard.
@@ -2842,4 +3670,7 @@ pub enum Action {
     Kill(String),
     Delete(String),
     Status(String, String),
+    /// Read `.multiplexeur/mx.log` once and show it in the overlay. The read
+    /// lives outside the tui module: key handling never touches the disk.
+    OpenLog,
 }

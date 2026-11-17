@@ -157,6 +157,26 @@ repaint what did not change.
   result clears the preview and shows a hint instead of wedging it. The
   per-tick `snap_selection` costs one comparison in that state: it only walks
   a shown set when a filter is applied.
+- **Unread is measured, not guessed.** A worker reports through two
+  append-only channels: its outbox (`OUTBOX.jsonl` beside the session) and its
+  message log (`.multiplexeur/workers/<stem>.messages.jsonl`). `feed::Counter`
+  runs inside the refresh thread, keeps the byte length and line count it last
+  measured per channel, and on each 2 s pass stats both files and reads only
+  the appended bytes to extend the count — two syscalls per file per pass,
+  nothing read when nothing changed, and a full recount instead of a huge read
+  when a file grew past 1 MiB or shrank. The dashboard keeps two maps in `App`:
+  `feed` (the latest count, shipped with each `tui::Refresh`) and `seen` (the
+  count it has already displayed). `unread_for` is their difference, so the
+  badge is a subtraction at paint time and `compose` still touches no
+  filesystem. A worker starts at zero read lines — the dashboard has displayed
+  nothing yet, so everything its channels hold is unread — and the preview
+  raises `seen` to `feed` for the worker it displays, the way opening an inbox
+  clears its unread count. The row shows `•N`, capped at `•9999+` so a long
+  history cannot crowd out the name. The budget is asserted, not argued:
+  `Counter::cost` records what the last pass did — one `stat` per channel, one
+  `opened` per file actually opened, and the bytes read — as three plain
+  integers, so a 1000-worker test can require `opened == 0, bytes_read == 0`
+  on an idle pass and exactly one open for the delta when a file grows.
 - **`?` is a real overlay.** The help box composes over dimmed rows, every
   dismiss key (`?`, `q`, `esc`) returns to Browse, and none of them may quit
   the dashboard.
@@ -184,6 +204,25 @@ repaint what did not change.
   cadence (one capture in four ticks, since the stamp has one-second
   resolution). An idle session therefore costs one tmux call per tick instead
   of two, and a busy one re-reads within its second.
+- **The capture is the scrollback; the pane is a window on it.** `App.preview`
+  holds the whole sanitized capture (the last `PREVIEW_CAPTURE_LINES` of the
+  session), not the 24 lines that fit. `preview_scroll` counts back from the
+  tail — zero is follow mode — so a parked view keeps the same text under it
+  when new output arrives (`after_capture` grows the offset by the lines the
+  capture gained), and only a view already at the tail rides the new output.
+  The painter windows the buffer with `preview_plan`, which both `draw_preview`
+  and the key handler call, so a scroll key can never park past the end. Page
+  keys move a page, `home`/`end` jump to the oldest line and back to the live
+  tail, and the head row reports `lines 25-48 of 120` while the view is parked.
+  Scrolling never re-captures: it moves an offset.
+- **The log overlay is one read, then memory.** `L` calls `log::candidate` and
+  `log::read_tail(path, LOG_LINES)` once, sanitizes each line through
+  `sanitize_terminal_text`, and stores the result in `App.log`; `draw_log` and
+  the scroll keys only window that `Vec`. Nothing stats or tails
+  `.multiplexeur/mx.log` per frame, and closing the overlay clears the text so
+  a later open re-reads it. Like `?`, the overlay is a `Screen` variant, so
+  `screen_id` changes on open and close and the loop does a full repaint
+  instead of diffing against the dashboard underneath.
 - **Tree order is linear.** `tree_rows` indexes parents in a `HashMap` once per
   frame instead of re-scanning the worker list per node.
 - **The allocator is told to behave.** Starting the helper thread would give

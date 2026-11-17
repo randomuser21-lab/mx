@@ -1,4 +1,5 @@
 mod config;
+mod feed;
 mod harness;
 mod inbox;
 mod log;
@@ -581,6 +582,9 @@ j/k move, enter attaches to a session, / filters the list by name, harness,
 status or task, enter applies the filter and esc clears it, ? shows the keys,
 n creates a worker, r restarts, d marks done, p pauses, x closes the session
 (history stays listed), X deletes the record permanently, q quits. The preview
+keeps the whole capture: pgup/pgdn scroll it a page and home/end jump to the
+oldest line and back to the live tail. L opens .multiplexeur/mx.log, the
+dashboard's own log, with the same scroll keys; L, esc or q closes it. It
 refreshes every two seconds.
 "#;
 
@@ -3498,6 +3502,11 @@ fn enter_session(session: &str, tmux: &Tmux) -> Result<(), String> {
     Ok(())
 }
 
+/// How many lines of a worker's pane the dashboard previews. `App.preview`
+/// holds the whole capture and the painter windows it, so this is the depth of
+/// scrollback the dashboard offers rather than the size of one screen.
+const PREVIEW_CAPTURE_LINES: usize = 600;
+
 fn refresh_statuses(
     root: &Path,
     cfg: &Config,
@@ -3555,6 +3564,7 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         selected: 0,
         screen: Screen::Browse,
         preview: String::new(),
+        preview_scroll: 0,
         preview_for: String::new(),
         preview_activity: None,
         toast: None,
@@ -3563,6 +3573,10 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         size: (0, 0),
         filter: crate::tui::Field::new(""),
         filtering: false,
+        log: Vec::new(),
+        log_scroll: 0,
+        feed: std::collections::HashMap::new(),
+        seen: std::collections::HashMap::new(),
     };
     if let Some(note) = restore_note {
         app.toast = Some((note, now_secs()));
@@ -3608,6 +3622,9 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         let tmux = tmux.clone();
         std::thread::spawn(move || {
             let mut previous: Option<Vec<registry::Worker>> = None;
+            // Line counts memo, kept here so a pass stats each channel and
+            // reads only the bytes appended since the previous one.
+            let mut counter = crate::feed::Counter::new();
             while request_rx.recv().is_ok() {
                 // Keep only the newest handed-back list; anything older is
                 // already superseded.
@@ -3618,7 +3635,12 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 // resident in this thread's malloc arena between passes.
                 let outcome = registry::list_reusing(&root, previous.take()).map(|mut workers| {
                     let warning = refresh_statuses(&root, &cfg, &tmux, &mut workers);
-                    tui::Refresh { workers, warning }
+                    let feed = counter.scan(&root, &workers);
+                    tui::Refresh {
+                        workers,
+                        warning,
+                        feed,
+                    }
                 });
                 crate::util::release_free_memory();
                 if result_tx.send(outcome).is_err() {
@@ -3685,6 +3707,10 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                         if !old.is_empty() {
                             let _ = recycle_tx.try_send(old);
                         }
+                        // Counts arrive with the list they describe: a badge
+                        // is a subtraction between these two maps, done at
+                        // paint time, so nothing here touches the filesystem.
+                        tui::absorb_feed(&mut app, &refresh.feed);
                     }
                     Err(e) => {
                         log::error("dashboard refresh", &e);
@@ -3743,33 +3769,40 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                             Some(activity) => {
                                 let fresh = retarget || resync || app.preview_activity != Some(activity);
                                 if fresh {
-                                    match preview_tmux.capture(&session, 60) {
+                                    // Follow mode: a parked view stays on the
+                                    // text the reader put it on, so a capture
+                                    // arriving under it must not make that text
+                                    // jump. Only a view already at the tail
+                                    // rides the new output. `after_capture` owns
+                                    // that rule so a test can drive it.
+                                    let before = tui::preview_len(&app);
+                                    match preview_tmux.capture(&session, PREVIEW_CAPTURE_LINES) {
                                         Ok(raw) => {
-                                            app.preview = sanitize_terminal_text(&raw)
-                                                .lines()
-                                                .rev()
-                                                .take(24)
-                                                .collect::<Vec<_>>()
-                                                .into_iter()
-                                                .rev()
-                                                .collect::<Vec<_>>()
-                                                .join("\n");
+                                            app.preview = sanitize_terminal_text(&raw);
                                         }
                                         Err(e) => {
                                             app.preview = format!("cannot read session: {}", e);
                                         }
+                                    }
+                                    if retarget {
+                                        app.preview_scroll = 0;
+                                    } else {
+                                        tui::after_capture(&mut app, before);
                                     }
                                 }
                                 app.preview_activity = Some(activity);
                             }
                         }
                         app.preview_for = session.to_string();
+                        // The preview is showing this worker, so what it has
+                        // written is no longer news: clear its badge the way
+                        // opening an inbox does.
+                        tui::mark_viewed(&mut app, &selected_worker.name);
                         last_preview = Instant::now();
                     }
                 } else {
                     app.preview.clear();
-                    app.preview_for.clear();
-                    app.preview_activity = None;
+                    tui::invalidate_preview(&mut app);
                     // With nothing selected there is no capture to wait for;
                     // leaving the timer stale would keep the loop awake.
                     last_preview = Instant::now();
@@ -3938,7 +3971,7 @@ fn handle_action(
                         .iter()
                         .position(|a| a.name.as_ref() == name.as_str())
                         .unwrap_or(0);
-                    app.preview_for.clear();
+                    tui::invalidate_preview(app);
                     let message = if warnings.is_empty() {
                         format!("{} started", name)
                     } else {
@@ -3964,7 +3997,7 @@ fn handle_action(
                 }
             }
             app.workers = registry::list(root)?;
-            app.preview_for.clear();
+            tui::invalidate_preview(app);
             Ok(ActionFlow::Continue)
         }
         Action::Kill(name) => {
@@ -3980,7 +4013,7 @@ fn handle_action(
                 app.toast = Some((warning, now_secs()));
             }
             app.workers = list;
-            app.preview_for.clear();
+            tui::invalidate_preview(app);
             Ok(ActionFlow::Continue)
         }
         Action::Delete(name) => {
@@ -3999,7 +4032,27 @@ fn handle_action(
             if app.selected >= app.workers.len() && !app.workers.is_empty() {
                 app.selected = app.workers.len() - 1;
             }
-            app.preview_for.clear();
+            tui::invalidate_preview(app);
+            Ok(ActionFlow::Continue)
+        }
+        Action::OpenLog => {
+            // Read the tail once, here, and hand the overlay text that is
+            // already sanitized: `draw_log` and the scroll keys work on a
+            // `Vec<String>` and never touch the file again.
+            let lines = match crate::log::candidate(root) {
+                Some(path) if path.exists() => match crate::log::read_tail(&path, crate::tui::LOG_LINES)
+                {
+                    Ok(lines) => lines
+                        .iter()
+                        .map(|line| sanitize_terminal_text(line))
+                        .collect(),
+                    Err(e) => vec![format!("cannot read {}: {}", path.display(), e)],
+                },
+                _ => Vec::new(),
+            };
+            app.log = lines;
+            app.log_scroll = 0;
+            app.screen = Screen::Log;
             Ok(ActionFlow::Continue)
         }
         Action::Status(name, status) => {
