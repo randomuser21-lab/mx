@@ -112,6 +112,32 @@ repaint what did not change.
   and truncate on the way in. `tui::paint(&frame, prev, &mut out)` then emits
   only the rows whose text differs from the previous frame, as `\x1b[row;1H…`
   absolute moves. An idle dashboard writes zero bytes.
+- **Every row is exactly `width`.** A row shorter than the frame leaves the
+  previous frame's tail visible, and a row wider than it wraps, so the next
+  row's cursor move lands on the wrapped remnant and the screen fills with
+  debris. Rows are padded and truncated by display columns (`display_width`,
+  never `chars().count()`), a wide character that would cross the boundary is
+  dropped rather than pushed, and `paint` never emits a newline: only
+  `\x1b[row;colH` moves. A frame bigger than the terminal is not the goal —
+  the dashboard minimum is 48x12 and the guard path still blanks every row.
+- **Columns are counted per rendered cluster, never per code point.** A
+  variation selector (`❤️` is two columns, not one), a ZWJ join (`👨‍👩` is two,
+  not four) and a regional-indicator pair (a flag is two, not two per letter)
+  all break the sum-of-code-points shortcut, in both directions: a row measured
+  short draws wide and wraps, a row measured wide leaves a stale tail. So
+  `Line::push` clips through `util::push_display` — the same cluster walk as
+  `display_width` — and `wrap` breaks long tokens with `util::boundary_at`
+  instead of indexing characters.
+- **Captured pane text cannot move the cursor.** Worker output is untrusted, so
+  `sanitize_terminal_text` / `display_safe` / `push_display` strip every control
+  character except a kept newline, expand a tab to four spaces (a terminal
+  would otherwise jump to the next 8-column stop) and drop the carriage
+  returns, vertical tabs and form feeds that would send the cursor back to
+  column 0 or down a line. `\x1b[2J` and every other escape sequence is
+  consumed by the sanitizer before any measurement happens.
+- **Resize is a full repaint.** A new `Terminal::size()` clears the screen and
+  drops the cached frame, because a frame composed for the old geometry would
+  diff away the rows and columns the terminal has just revealed.
 - **Overlays own the screen.** A modal composes a dimmed row for every line it
   covers, so switching screens means `Terminal::clear_screen()` plus dropping
   the cached frame — never diffing the browse picture against a dialog.

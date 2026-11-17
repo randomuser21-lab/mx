@@ -272,9 +272,11 @@ pub fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
 pub fn compose(app: &App, width: usize, height: usize) -> Frame {
     let mut frame = Frame::new(width, height);
     if width < 48 || height < 12 {
-        // Fill every row before the message: a blank row written as an empty
-        // string is only a cursor move, so shrinking onto a too-small terminal
-        // would leave the previous, wider frame's cells on screen.
+        // Below the layout minimum there is no dashboard to draw, but every
+        // row must still cover the screen: an empty row paints as a bare
+        // cursor move, which erases nothing, so shrinking a running dashboard
+        // onto a too-small terminal would leave the previous, wider frame's
+        // cells visible underneath the notice.
         for row in 0..height {
             frame.put(row, blank_row(width, ""));
         }
@@ -286,7 +288,10 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
     draw_header(&mut frame, app, width);
     let body_top = 2;
     let footer_row = height - 1;
-    let body_height = footer_row - 1 - body_top;
+    // Rows `body_top .. footer_row` are the body, so the height is the gap
+    // between them. Short-changing it by one leaves the row above the key bar
+    // uncomposed, and an uncomposed row keeps the previous frame's pixels.
+    let body_height = footer_row - body_top;
     if !matches!(app.screen, Screen::Browse) {
         // An overlay owns the whole screen: rather than composing the panes
         // and painting over them, the rows under the box are stamped as one
@@ -294,7 +299,9 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         for row in 0..footer_row {
             frame.put(row, blank_row(width, BG_DIM));
         }
-    } else if body_height >= 6 {
+    } else {
+        // The minimum is 48x12, so a drawn frame always has body_height >= 9:
+        // both panes always fit and there is no short-body path to blank.
         // 46% of the screen, but a name column wider than this just pushes the
         // harness and age to the far right of an empty row: cap it and give the
         // preview the room instead.
@@ -307,16 +314,6 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         for (offset, (l, r)) in left.into_iter().zip(right).enumerate() {
             frame.put_panes(body_top + offset, l, r);
         }
-    } else {
-        // Too short for two panes: blank the body rather than keep stale rows.
-        for row in body_top..footer_row {
-            frame.put(row, blank_row(width, ""));
-        }
-    }
-    // The separator line above the key bar belongs to no pane; left unset it is
-    // only a cursor move, so a wider previous frame would show through here.
-    if body_height >= 6 {
-        frame.put(footer_row - 1, blank_row(width, ""));
     }
     match &app.screen {
         Screen::Browse => {}
@@ -402,25 +399,21 @@ fn draw_footer(frame: &mut Frame, app: &App, width: usize, height: usize) {
         width
     };
     let keys = footer_keys(app, reserved);
+    // One `Line` for the whole bar: the toast takes whatever the key run left
+    // over. Measuring the two pieces separately and concatenating their styled
+    // strings is what let this row grow past `width` and wrap the screen.
     let mut line = Line::new(width);
     line.push(BG_BAR, &format!(" {}", keys));
-    let mut text = line.finish(BG_BAR);
     if let Some((msg, _)) = &app.toast {
-        let avail = width.saturating_sub(display_width(keys) + 3);
-        if avail >= 6 {
-            let mut toast = Line::new(avail);
+        let rest = width.saturating_sub(line.used);
+        if rest >= 6 {
+            let mut toast = Line::new(rest);
             toast.push_data(&format!("{}{}", BG_TOAST, FG), &format!(" {} ", msg));
-            let w = toast.used;
-            let pad = width - w;
-            let mut bar = String::with_capacity(width * 2);
-            bar.push_str(BG_BAR);
-            bar.push_str(&" ".repeat(pad.saturating_sub(display_width(keys) + 1)));
-            bar.push_str(RESET);
-            bar.push_str(&toast.finish(BG_TOAST));
-            text = bar;
+            toast.pad(BG_TOAST);
+            line.append(toast);
         }
     }
-    frame.put(height - 1, text);
+    frame.put(height - 1, line.finish(BG_BAR));
 }
 
 /// One terminal row that tracks the visible width of styled text. Text that is
@@ -442,8 +435,10 @@ impl Line {
         }
     }
 
-    /// Append trusted text. The caller guarantees it holds no control
-    /// characters and no newlines.
+    /// Append trusted text. Callers keep it free of control characters, and
+    /// `push_bounded` runs it through the sanitizer anyway, so a name lifted
+    /// from a state file into a dialog title cannot smuggle an escape
+    /// sequence or a tab into the row.
     fn push(&mut self, style: &str, text: &str) {
         if text.is_empty() {
             return;
@@ -469,31 +464,27 @@ impl Line {
         }
         let before = self.text.len();
         self.text.push_str(style);
-        let added = crate::util::push_display(&mut self.text, text, self.width - self.used);
+        let added =
+            crate::util::push_display(&mut self.text, text, self.width.saturating_sub(self.used));
         self.used += added;
         if self.text.len() == before + style.len() {
             self.text.truncate(before);
         }
     }
 
+    /// Append trusted text, clipped to the remaining columns.
+    ///
+    /// The clip walks rendered *clusters*, not characters: a variation
+    /// selector inside `❤️`, a ZWJ join inside `👨‍👩` or a regional-indicator
+    /// pair inside a flag occupy fewer or more columns than the sum of their
+    /// code points. Counting per character let such a row measure shorter
+    /// than it drew, so the terminal wrapped it and the next row's cursor
+    /// placement overwrote only part of the debris. Sharing `push_display`
+    /// keeps `used` equal to `util::display_width` of what was emitted.
     fn push_bounded(&mut self, text: &str) {
-        let mut used = self.used;
-        for ch in text.chars() {
-            if ch.is_control() {
-                continue;
-            }
-            let w = crate::util::char_width(ch);
-            if used + w > self.width {
-                // Commit the columns that did fit before bailing, or the
-                // caller cannot tell that text was appended and truncates
-                // the style it opened off the tail of this very text.
-                self.used = used;
-                return;
-            }
-            self.text.push(ch);
-            used += w;
-        }
-        self.used = used;
+        let added =
+            crate::util::push_display(&mut self.text, text, self.width.saturating_sub(self.used));
+        self.used += added;
     }
 
     fn spaces(&mut self, n: usize) {
@@ -1704,6 +1695,79 @@ mod tests {
         }
     }
 
+    /// Captured pane text reaches the preview row through `push_data`, so a
+    /// tab in the output is expanded before it is measured: the row stays
+    /// exactly `width` and holds no control character the terminal could act
+    /// on.
+    #[test]
+    fn preview_rows_hold_no_tab_or_carriage_return() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        app.preview = "line one\twith a tab\rline two 中文 🚀".to_string();
+        app.preview_for = app.workers[0].session.clone();
+        // Below 48x12 `compose` short-circuits to the "need 48x12" notice.
+        for width in [48, 80, 150] {
+            let frame = compose(&app, width, 24);
+            let mut saw_output = false;
+            for row in 0..24 {
+                let plain = strip_escapes(frame.row(row));
+                assert_eq!(
+                    display_width(&plain),
+                    width,
+                    "row {row} at {width}: {plain:?}"
+                );
+                assert!(!plain.contains('\t'), "row {row} kept a tab: {plain:?}");
+                assert!(
+                    !plain.contains('\r'),
+                    "row {row} kept a carriage return: {plain:?}"
+                );
+                if plain.contains("line one") {
+                    saw_output = true;
+                    assert!(
+                        plain.contains("line one    with a tab"),
+                        "tab was not expanded to four columns: {plain:?}"
+                    );
+                }
+            }
+            assert!(saw_output, "preview output never reached a row at {width}");
+        }
+    }
+
+    /// A long token has to be broken on rendered-cluster boundaries: cutting
+    /// between the base of `❤️` and its variation selector, or inside a ZWJ
+    /// family, draws columns the code points do not predict and overflows the
+    /// row the wrapped line is placed in.
+    #[test]
+    fn wrap_breaks_long_tokens_between_clusters() {
+        let token = "❤️👨‍👩🇫🇷中文abc";
+        for width in 1..=12 {
+            for line in wrap(token, width) {
+                assert!(
+                    display_width(&line) <= width.max(2),
+                    "wrap({token:?}, {width}) produced {line:?}"
+                );
+                // A line may end on a selector that finished its own cluster
+                // (`❤️`), but never on a joiner - that cluster continues on
+                // the next row - and never starts inside a cluster.
+                let last = line.chars().last().unwrap_or(' ');
+                assert!(
+                    last != '\u{200d}',
+                    "wrap({token:?}, {width}) split a join: {line:?}"
+                );
+                let first = line.chars().next().unwrap_or(' ');
+                assert!(
+                    first != '\u{200d}' && first != '\u{fe0f}' && first != '\u{fe0e}',
+                    "wrap({token:?}, {width}) started a row inside a cluster: {line:?}"
+                );
+            }
+            let joined: String = wrap(token, width).concat();
+            assert_eq!(
+                joined.replace(' ', ""),
+                token,
+                "wrap({token:?}, {width}) lost or duplicated characters"
+            );
+        }
+    }
+
     #[test]
     fn wrap_preserves_indentation() {
         let lines = wrap("  fn main() {\n    run();\n  }", 40);
@@ -2157,6 +2221,89 @@ mod tests {
         assert!(plain.contains("able running"), "running should be spelled out");
         assert!(plain.contains("baker error"), "error should be spelled out");
     }
+
+    /// A pane row that is short leaves the previous frame's tail on screen;
+    /// one that is long wraps, and the following row's cursor move then lands
+    /// on top of the wrapped remnant. Both read as graphical garbage, so every
+    /// composed row must be exactly the frame width.
+    fn assert_rows_exact(app: &App, label: &str, width: usize, height: usize) {
+        let frame = compose(app, width, height);
+        let mut bad = Vec::new();
+        for row in 0..height {
+            let plain = strip_escapes(frame.row(row));
+            let got = display_width(&plain);
+            if got != width {
+                bad.push(format!("row {row} is {got}, want {width}: {plain:?}"));
+            }
+            // A control character counts zero columns but still acts on the
+            // terminal: a tab jumps to the next 8-column stop and a `\r`
+            // returns the cursor to column 0, both of which overflow or
+            // overwrite the row after the width check has passed.
+            if let Some(ch) = plain.chars().find(|c| c.is_control() && *c != '\n') {
+                bad.push(format!(
+                    "row {row} holds control {:#x}: {plain:?}",
+                    ch as u32
+                ));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{label} at {width}x{height}: {}",
+            bad.join("\n")
+        );
+    }
+
+    #[test]
+    fn every_row_is_exactly_the_frame_width() {
+        // One worker per hostile shape: wide CJK, an emoji, a tab and a
+        // combining accent in the name, and the same again in the task.
+        let mut wide = worker_named("中文 name 🚀 tab\there", "error");
+        // Tabs, a bare `\r`, a vertical tab, a form feed and a CSI that the
+        // sanitizer has to strip: each of them moves the cursor in ways column
+        // arithmetic cannot predict, so none may survive into a row.
+        wide.task = "task 中文 🚀 tab\there \r vt\x0bff\x0c csi\x1b[2J e\u{301} accent"
+            .to_string();
+        wide.harness = "héllo".to_string();
+        // Clusters whose rendered width differs from the sum of their code
+        // points: a VS16 emoji, a ZWJ family and a flag pair.
+        wide.objective = "❤️ 👨‍👩 🇫🇷".to_string();
+        let mut browse = filter_app(vec![worker_named("alpha", "running"), wide]);
+        browse.toast = Some(("a fairly long warning message for the toast".to_string(), 0));
+        browse.preview = "output\twith a tab\rand 中文 🚀 ❤️".to_string();
+        let mut filtering = filter_app(vec![worker_named("alpha", "running")]);
+        filtering.filtering = true;
+        filtering.filter = Field::new("alp");
+        let mut applied = filter_app(vec![worker_named("alpha", "running"), worker_named("beta", "done")]);
+        applied.filter = Field::new("alpha");
+        let mut empty = filter_app(vec![worker_named("alpha", "running")]);
+        empty.filter = Field::new("nothing-matches");
+        let new_form = app_with(Screen::New(NewAgentForm::new(&Config::default())));
+        let cases: Vec<(&str, App)> = vec![
+            ("browse", browse),
+            ("filter prompt", filtering),
+            ("filter applied", applied),
+            ("filter empty", empty),
+            ("help", app_with(Screen::Help)),
+            ("new form", new_form),
+            // Confirm titles are built with `push`, the trusted path, from a
+            // worker name: the dialog must survive clusters whose rendered
+            // width differs from their code points.
+            (
+                "restart confirm",
+                app_with(Screen::ConfirmRestart("中文 🚀 ❤️ 👨‍👩 🇫🇷".to_string())),
+            ),
+            ("kill confirm", app_with(Screen::ConfirmKill("alpha".to_string()))),
+            (
+                "delete confirm",
+                app_with(Screen::ConfirmDelete("中文 🚀 ❤️ 👨‍👩 🇫🇷".to_string())),
+            ),
+        ];
+        for (label, app) in &cases {
+            for (width, height) in [(40, 10), (48, 12), (80, 24), (150, 40), (200, 50)] {
+                assert_rows_exact(app, label, width, height);
+            }
+        }
+    }
 }
 
 fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
@@ -2335,16 +2482,33 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
                 used += 1;
             }
             if w > width.saturating_sub(indent_w).max(1) {
-                // Break very long tokens on column boundaries.
-                for ch in word.chars() {
-                    let cw = crate::util::char_width(ch);
-                    if used + cw > width {
+                // Break very long tokens on rendered-cluster boundaries, so a
+                // variation selector, a ZWJ join or a flag pair is never split
+                // across rows - a split cluster draws columns its code points
+                // do not predict, which overflows the row.
+                let mut rest = word;
+                while !rest.is_empty() {
+                    let budget = width.saturating_sub(used).max(1);
+                    let mut cut = crate::util::boundary_at(rest, budget);
+                    if cut == 0 {
+                        if used > indent_w {
+                            out.push(std::mem::take(&mut line));
+                            line.push_str(&indent);
+                            used = indent_w;
+                            continue;
+                        }
+                        // A single cluster wider than the whole row: keep it
+                        // intact and let the row clip it.
+                        cut = crate::util::cluster_len(rest);
+                    }
+                    line.push_str(&rest[..cut]);
+                    used += display_width(&rest[..cut]);
+                    rest = &rest[cut..];
+                    if !rest.is_empty() {
                         out.push(std::mem::take(&mut line));
                         line.push_str(&indent);
                         used = indent_w;
                     }
-                    line.push(ch);
-                    used += cw;
                 }
             } else {
                 line.push_str(word);
@@ -2679,5 +2843,3 @@ pub enum Action {
     Delete(String),
     Status(String, String),
 }
-
-
