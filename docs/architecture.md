@@ -166,7 +166,11 @@ repaint what did not change.
   nothing yet, so everything its channels hold is unread — and the preview
   raises `seen` to `feed` for the worker it displays, the way opening an inbox
   clears its unread count. The row shows `•N`, capped at `•9999+` so a long
-  history cannot crowd out the name.
+  history cannot crowd out the name. The budget is asserted, not argued:
+  `Counter::cost` records what the last pass did — one `stat` per channel, one
+  `opened` per file actually opened, and the bytes read — as three plain
+  integers, so a 1000-worker test can require `opened == 0, bytes_read == 0`
+  on an idle pass and exactly one open for the delta when a file grows.
 - **`?` is a real overlay.** The help box composes over dimmed rows, every
   dismiss key (`?`, `q`, `esc`) returns to Browse, and none of them may quit
   the dashboard.

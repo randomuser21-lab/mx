@@ -2802,17 +2802,26 @@ mod tests {
     fn a_huge_badge_is_capped_on_the_row() {
         // The count itself stays exact; only the rendered token is capped, so
         // a worker with a long history cannot crowd the name off its row.
+        // Driven from the two numbers the badge is made of: 10000 lines seen
+        // by the feed and nothing marked as viewed. The assertion is on the
+        // composed row, so the cap cannot drift away from what is drawn.
         let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        assert!(app.seen.is_empty(), "nothing has been viewed yet");
         absorb_feed(&mut app, &[feed_of("alpha", 10_000)]);
         assert_eq!(unread_for(&app, "alpha"), 10_000);
         let plain = strip_escapes(&frame_text(&app, 80, 24, false));
         assert!(plain.contains("•9999+"), "cap missing: {plain:?}");
         assert!(!plain.contains("•10000"), "raw count leaked: {plain:?}");
-        // Exactly at the cap the exact figure still shows.
+        // Exactly at the cap the exact figure still shows, and the plus
+        // arrives with the next line.
         absorb_feed(&mut app, &[feed_of("alpha", 9_999)]);
         let plain = strip_escapes(&frame_text(&app, 80, 24, false));
         assert!(plain.contains("•9999"), "cap missing: {plain:?}");
         assert!(!plain.contains("•9999+"), "cap applied early: {plain:?}");
+        absorb_feed(&mut app, &[feed_of("alpha", 9_998)]);
+        let plain = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(plain.contains("•9998"), "one short of 9999: {plain:?}");
+        assert!(!plain.contains("+"), "cap applied below the boundary: {plain:?}");
     }
 
     #[test]
