@@ -4422,7 +4422,7 @@ fn a_failed_send_writes_nothing_to_the_message_log() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "live", "--task", "x"]);
     assert!(ok, "{err}");
     // A send to a worker that never existed fails, and writes nothing.
-    let (ok, _, err) = p.run(&["worker", "send", "ghost", "hello"]);
+    let (ok, _, _) = p.run(&["worker", "send", "ghost", "hello"]);
     assert!(!ok);
     let (ok, out, err) = p.run(&["worker", "messages", "live", "--json"]);
     assert!(ok, "{err}");
@@ -4468,7 +4468,7 @@ fn broadcast_verb_reaches_live_members_of_an_objective() {
     assert!(!sent_any(p.logged().as_str(), "outsider"), "{log}");
 
     // A scope that matches nothing is an error, not a quiet success.
-    let (ok, out, err) = p.run(&[
+    let (ok, _, err) = p.run(&[
         "worker", "broadcast", "--objective", "nope", "hi",
     ]);
     assert!(!ok, "an empty scope must not exit 0");
@@ -4535,9 +4535,6 @@ fn a_broadcast_excludes_the_caller_and_rejects_a_dead_scope() {
     // nothing, and an error says so instead of reporting a quiet success.
     let (ok, _, err) = p.run(&["worker", "kill", "bud"]);
     assert!(ok, "{err}");
-    let (ok, out, err) = p.run(&[
-        "worker", "broadcast", "--parent", "lead", "go",
-    ]);
     let (ok, out, err) = p.run(&[
         "worker", "broadcast", "--parent", "lead", "go",
     ]);
