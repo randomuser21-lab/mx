@@ -313,6 +313,11 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
             frame.put(row, blank_row(width, ""));
         }
     }
+    // The separator line above the key bar belongs to no pane; left unset it is
+    // only a cursor move, so a wider previous frame would show through here.
+    if body_height >= 6 {
+        frame.put(footer_row - 1, blank_row(width, ""));
+    }
     match &app.screen {
         Screen::Browse => {}
         Screen::New(form) => draw_new_form(&mut frame, app, form, width, height),
@@ -1459,26 +1464,6 @@ fn field_line(field: &Field, width: usize, focused: bool, placeholder: &str) -> 
 mod tests {
     use super::*;
 
-    /// Test-only: drop CSI sequences so a composed row can be measured.
-    fn without_escapes(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut chars = text.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\x1b' {
-                if chars.next() == Some('[') {
-                    for c in chars.by_ref() {
-                        if c.is_ascii_alphabetic() {
-                            break;
-                        }
-                    }
-                }
-                continue;
-            }
-            out.push(ch);
-        }
-        out
-    }
-
     /// Compose a frame and paint it into one string, the way the dashboard
     /// does. `full_clear` mirrors the screen clear the terminal issues itself.
     fn frame_text(app: &App, width: usize, height: usize, full_clear: bool) -> String {
@@ -1524,6 +1509,29 @@ mod tests {
     }
 
     #[test]
+    fn every_frame_row_covers_its_width() {
+        // A row the composer never writes stays an empty string, and paint
+        // turns that into a bare cursor move: whatever a previous, wider frame
+        // left there survives. Every row of a composed frame must therefore
+        // carry its full width.
+        let mut app = app_with(Screen::Browse);
+        app.workers = vec![worker_named("alpha", "running"), worker_named("beta", "waiting")];
+        app.workers[1].parent = "alpha".to_string();
+        for (width, height) in [(48, 12), (80, 20), (100, 30), (150, 40)] {
+            let frame = compose(&app, width, height);
+            for row in 0..height {
+                let text = frame.row(row);
+                assert!(!text.is_empty(), "{width}x{height} row {row} is empty");
+                let visible = crate::util::display_width(&strip_escapes(text));
+                assert!(
+                    visible <= width,
+                    "{width}x{height} row {row} is {visible} wide: {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_too_small_frame_blank_fills_every_row() {
         let app = app_with(Screen::Browse);
         // Shrinking onto a too-small terminal used to leave the previous
@@ -1535,7 +1543,7 @@ mod tests {
                 let text = frame.row(row);
                 assert!(!text.is_empty(), "{width}x{height} row {row} is empty");
                 assert_eq!(
-                    crate::util::display_width(&without_escapes(text)),
+                    crate::util::display_width(&strip_escapes(text)),
                     width,
                     "{width}x{height} row {row} width"
                 );
