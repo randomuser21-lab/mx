@@ -675,7 +675,7 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
     let mut teams: Vec<&str> = app
         .workers
         .iter()
-        .map(|w| w.objective.as_str())
+        .map(|w| &*w.objective)
         .filter(|name| !name.is_empty())
         .collect();
     teams.sort_unstable();
@@ -853,14 +853,14 @@ fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
     let index: HashMap<&str, usize> = workers
         .iter()
         .enumerate()
-        .map(|(i, w)| (w.name.as_str(), i))
+        .map(|(i, w)| (&*w.name, i))
         .collect();
     // `is_last` is about siblings, and the registry keeps children right after
     // their parent, so the last worker seen for a parent is the last child.
     let mut last_child = vec![true; workers.len()];
     let mut seen: HashMap<&str, usize> = HashMap::new();
     for i in (0..workers.len()).rev() {
-        let parent = workers[i].parent.as_str();
+        let parent = &*workers[i].parent;
         if parent.is_empty() {
             continue;
         }
@@ -876,7 +876,7 @@ fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
             let mut current = worker;
             let mut guard = 0;
             while !current.parent.is_empty() && guard < 32 {
-                let Some(&parent) = index.get(current.parent.as_str()) else {
+                let Some(&parent) = index.get(&*current.parent) else {
                     break;
                 };
                 chain.push(parent);
@@ -903,7 +903,7 @@ fn matches_filter(worker: &Worker, needle: &str) -> bool {
         return true;
     }
     let needle = needle.to_lowercase();
-    [worker.name.as_str(), worker.harness.as_str(), worker.status.as_str(), worker.task.as_str()]
+    [&*worker.name, &*worker.harness, &*worker.status, &*worker.task]
         .iter()
         .any(|field| field.to_lowercase().contains(&needle))
 }
@@ -1009,12 +1009,12 @@ fn tree_rows_filtered(workers: &[Worker], shown: &[usize]) -> Vec<TreeRow> {
     use std::collections::HashMap;
     let mut index: HashMap<&str, usize> = HashMap::with_capacity(shown.len());
     for &i in shown {
-        index.insert(workers[i].name.as_str(), i);
+        index.insert(&*workers[i].name, i);
     }
     let mut last_child = vec![true; workers.len()];
     let mut seen: HashMap<&str, usize> = HashMap::new();
     for &i in shown.iter().rev() {
-        let parent = workers[i].parent.as_str();
+        let parent = &*workers[i].parent;
         if parent.is_empty() {
             continue;
         }
@@ -1032,7 +1032,7 @@ fn tree_rows_filtered(workers: &[Worker], shown: &[usize]) -> Vec<TreeRow> {
             // The chain ends at the first hidden ancestor, which makes the
             // row root-level in the filtered view.
             while !current.parent.is_empty() && guard < 32 {
-                let Some(&parent) = index.get(current.parent.as_str()) else {
+                let Some(&parent) = index.get(&*current.parent) else {
                     break;
                 };
                 chain.push(parent);
@@ -1190,7 +1190,7 @@ fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) 
         let task = if agent.task.trim().is_empty() {
             "No task yet — jump in and start working.".to_string()
         } else {
-            agent.task.clone()
+            agent.task.to_string()
         };
         for part in wrap(&task, width) {
             if row >= task_limit {
@@ -1223,7 +1223,7 @@ fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) 
     hint.push(MUTED, " jump into session   ");
     hint.push(
         FAINT,
-        if app.preview_for == agent.session {
+        if app.preview_for.as_str() == &*agent.session {
             "refreshing every 2s"
         } else {
             "loading preview"
@@ -1507,7 +1507,7 @@ mod tests {
         // carry its full width.
         let mut app = app_with(Screen::Browse);
         app.workers = vec![worker_named("alpha", "running"), worker_named("beta", "waiting")];
-        app.workers[1].parent = "alpha".to_string();
+        app.workers[1].parent = "alpha".into();
         for (width, height) in [(48, 12), (80, 20), (100, 30), (150, 40)] {
             let frame = compose(&app, width, height);
             for row in 0..height {
@@ -1572,23 +1572,23 @@ mod tests {
     fn external_strings_cannot_inject_escape_sequences() {
         let mut app = app_with(Screen::Browse);
         app.workers.push(crate::registry::Worker {
-            name: "evil".to_string(),
-            harness: "omp".to_string(),
-            task: "x\x1b[2Jy\u{9b}2J".to_string(),
-            dir: std::path::PathBuf::from("/tmp/\x1b]8;;http://x\x07"),
-            session: "mx-evil".to_string(),
+            name: "evil".into(),
+            harness: "omp".into(),
+            task: "x\x1b[2Jy\u{9b}2J".into(),
+            dir: std::path::PathBuf::from("/tmp/\x1b]8;;http://x\x07").into(),
+            session: "mx-evil".into(),
             created: 0,
             updated: 0,
-            status: "running".to_string(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         });
         let frame = frame_text(&app, 100, 30, false);
         // Our own styling uses ESC, so look for the injected payloads only.
@@ -1602,23 +1602,23 @@ mod tests {
     fn task_is_visible_at_common_heights() {
         let mut app = app_with(Screen::Browse);
         app.workers.push(crate::registry::Worker {
-            name: "w".to_string(),
-            harness: "omp".to_string(),
-            task: "visible task text".to_string(),
-            dir: std::path::PathBuf::from("/tmp"),
-            session: "mx-w".to_string(),
+            name: "w".into(),
+            harness: "omp".into(),
+            task: "visible task text".into(),
+            dir: std::path::PathBuf::from("/tmp").into(),
+            session: "mx-w".into(),
             created: 0,
             updated: 0,
-            status: "running".to_string(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         });
         for height in [18, 19, 20, 24] {
             let frame = frame_text(&app, 100, height, false);
@@ -1633,23 +1633,23 @@ mod tests {
     fn a_worker_shows_the_objective_it_belongs_to() {
         let mut app = app_with(Screen::Browse);
         app.workers.push(crate::registry::Worker {
-            name: "w".to_string(),
-            harness: "omp".to_string(),
-            task: "x".to_string(),
-            dir: std::path::PathBuf::from("/tmp"),
-            session: "mx-w".to_string(),
+            name: "w".into(),
+            harness: "omp".into(),
+            task: "x".into(),
+            dir: std::path::PathBuf::from("/tmp").into(),
+            session: "mx-w".into(),
             created: 0,
             updated: 0,
-            status: "running".to_string(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: "de-risk-mx".to_string(),
+            objective: "de-risk-mx".into(),
         });
         let frame = frame_text(&app, 100, 30, false);
         // Styling splits the label from the slug, so assert on the parts.
@@ -1703,7 +1703,7 @@ mod tests {
     fn preview_rows_hold_no_tab_or_carriage_return() {
         let mut app = filter_app(vec![worker_named("alpha", "running")]);
         app.preview = "line one\twith a tab\rline two 中文 🚀".to_string();
-        app.preview_for = app.workers[0].session.clone();
+        app.preview_for = app.workers[0].session.clone().into();
         // Below 48x12 `compose` short-circuits to the "need 48x12" notice.
         for width in [48, 80, 150] {
             let frame = compose(&app, width, 24);
@@ -1777,23 +1777,23 @@ mod tests {
     #[test]
     fn delete_shortcut_asks_for_confirmation() {
         let agent = crate::registry::Worker {
-            name: "old".to_string(),
-            harness: "claude".to_string(),
-            task: "t".to_string(),
-            dir: std::path::PathBuf::from("/tmp"),
-            session: "mx-old".to_string(),
+            name: "old".into(),
+            harness: "claude".into(),
+            task: "t".into(),
+            dir: std::path::PathBuf::from("/tmp").into(),
+            session: "mx-old".into(),
             created: 0,
             updated: 0,
-            status: "done".to_string(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            status: "done".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);
@@ -1817,23 +1817,23 @@ mod tests {
     #[test]
     fn restart_shortcut_asks_for_confirmation() {
         let agent = crate::registry::Worker {
-            name: "old".to_string(),
-            harness: "claude".to_string(),
-            task: "t".to_string(),
-            dir: std::path::PathBuf::from("/tmp"),
-            session: "mx-old".to_string(),
+            name: "old".into(),
+            harness: "claude".into(),
+            task: "t".into(),
+            dir: std::path::PathBuf::from("/tmp").into(),
+            session: "mx-old".into(),
             created: 0,
             updated: 0,
-            status: "done".to_string(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            status: "done".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);
@@ -1922,20 +1922,20 @@ mod tests {
             name: "review".into(),
             harness: "omp".into(),
             task: "check the diff".into(),
-            dir: "/tmp/project".into(),
+            dir: std::path::PathBuf::from("/tmp/project").into(),
             session: "mx-review".into(),
             created: 1,
             updated: 1,
             status: "running".into(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         });
         for screen in [
             Screen::ConfirmKill("review".into()),
@@ -2043,23 +2043,23 @@ mod tests {
 
     fn worker_named(name: &str, status: &str) -> crate::registry::Worker {
         crate::registry::Worker {
-            name: name.to_string(),
-            harness: "omp".to_string(),
-            task: "tick".to_string(),
-            dir: std::path::PathBuf::from(format!("/tmp/{}", name)),
-            session: format!("mx-{}", name),
+            name: name.into(),
+            harness: "omp".into(),
+            task: "tick".into(),
+            dir: std::path::PathBuf::from(format!("/tmp/{}", name)).into(),
+            session: format!("mx-{}", name).into(),
             created: 0,
             updated: 0,
-            status: status.to_string(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            status: status.into(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         }
     }
 
@@ -2075,15 +2075,15 @@ mod tests {
         let mut app = filter_app(vec![
             worker_named("Alpha", "running"),
             crate::registry::Worker {
-                harness: "Claude".to_string(),
+                harness: "Claude".into(),
                 ..worker_named("beta", "done")
             },
             crate::registry::Worker {
-                status: "ERROR".to_string(),
+                status: "ERROR".into(),
                 ..worker_named("gamma", "done")
             },
             crate::registry::Worker {
-                task: "Fix the LoGiN flow".to_string(),
+                task: "Fix the LoGiN flow".into(),
                 ..worker_named("delta", "done")
             },
         ]);
@@ -2262,11 +2262,11 @@ mod tests {
         // sanitizer has to strip: each of them moves the cursor in ways column
         // arithmetic cannot predict, so none may survive into a row.
         wide.task = "task 中文 🚀 tab\there \r vt\x0bff\x0c csi\x1b[2J e\u{301} accent"
-            .to_string();
-        wide.harness = "héllo".to_string();
+            .into();
+        wide.harness = "héllo".into();
         // Clusters whose rendered width differs from the sum of their code
         // points: a VS16 emoji, a ZWJ family and a flag pair.
-        wide.objective = "❤️ 👨‍👩 🇫🇷".to_string();
+        wide.objective = "❤️ 👨‍👩 🇫🇷".into();
         let mut browse = filter_app(vec![worker_named("alpha", "running"), wide]);
         browse.toast = Some(("a fairly long warning message for the toast".to_string(), 0));
         browse.preview = "output\twith a tab\rand 中文 🚀 ❤️".to_string();
@@ -2594,27 +2594,27 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
             Key::Enter | Key::Char('o') => app
                 .workers
                 .get(app.selected)
-                .map(|a| Action::Open(a.session.clone())),
+                .map(|a| Action::Open(a.session.to_string())),
             Key::Char('r') => app.workers.get(app.selected).map(|a| {
-                let name = a.name.clone();
+                let name = a.name.to_string();
                 app.screen = Screen::ConfirmRestart(name);
                 Action::None
             }),
             Key::Char('d') => app
                 .workers
                 .get(app.selected)
-                .map(|a| Action::Status(a.name.clone(), "done".to_string())),
+                .map(|a| Action::Status(a.name.to_string(), "done".to_string())),
             Key::Char('p') => app
                 .workers
                 .get(app.selected)
-                .map(|a| Action::Status(a.name.clone(), "paused".to_string())),
+                .map(|a| Action::Status(a.name.to_string(), "paused".to_string())),
             Key::Char('x') => app.workers.get(app.selected).map(|a| {
-                let name = a.name.clone();
+                let name = a.name.to_string();
                 app.screen = Screen::ConfirmKill(name.clone());
                 Action::None
             }),
             Key::Delete | Key::Char('X') => app.workers.get(app.selected).map(|a| {
-                let name = a.name.clone();
+                let name = a.name.to_string();
                 app.screen = Screen::ConfirmDelete(name);
                 Action::None
             }),
@@ -2724,7 +2724,7 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                     form.focus = 0;
                     return None;
                 }
-                if app.workers.iter().any(|a| a.name == name) {
+                if app.workers.iter().any(|a| a.name.as_ref() == name.as_str()) {
                     form.error = Some(format!("A worker named `{}` already exists.", name));
                     form.focus = 0;
                     return None;

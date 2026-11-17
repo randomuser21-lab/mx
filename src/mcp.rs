@@ -334,13 +334,13 @@ impl Server {
                 // question about four of them.
                 if let Some(name) = objective.as_deref() {
                     let slug = crate::objective::slug(name);
-                    workers.retain(|w| w.objective == slug);
+                    workers.retain(|w| &*w.objective == slug.as_str());
                 }
                 if let Some(name) = parent.as_deref() {
                     // An empty string selects the root workers, whose parent
                     // field is empty. No sentinel name, so a worker really
                     // called "root" stays addressable.
-                    workers.retain(|w| w.parent == name);
+                    workers.retain(|w| &*w.parent == name);
                 }
                 // Same status calculation as `mx worker list --json`. A
                 // tmux-only copy reported a Prime worker as exited when its

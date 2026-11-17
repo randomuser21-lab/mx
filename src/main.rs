@@ -1475,7 +1475,7 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let mut workers = registry::list(root)?;
     if let Some(name) = objective.as_deref() {
         let slug = crate::objective::slug(name);
-        workers.retain(|w| w.objective == slug);
+        workers.retain(|w| &*w.objective == slug);
     }
     // Only Prime consumers need the config at this point; a project without
     // Prime workers must keep listing even if the file has become invalid.
@@ -1572,14 +1572,14 @@ fn cmd_children(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String
             // reported before it had a knob. Distinguishing that case keeps
             // the old answer exact even if the parent links contain a loop.
             if depth == 1 {
-                return w.parent == me;
+                return &*w.parent == me;
             }
             let mut current = w.name.clone();
             for _ in 0..depth {
                 let Some(worker) = all.iter().find(|a| a.name == current) else {
                     return false;
                 };
-                if worker.parent == me {
+                if &*worker.parent == me {
                     return true;
                 }
                 if worker.parent.is_empty() {
@@ -1902,8 +1902,8 @@ fn caller_from_pane(root: &Path) -> Option<String> {
     registry::list(root)
         .ok()?
         .into_iter()
-        .find(|w| w.session == session)
-        .map(|w| w.name)
+        .find(|w| &*w.session == session)
+        .map(|w| w.name.to_string())
 }
 
 /// The orchestrator (no identity) is never restricted, and records without a
@@ -2600,7 +2600,7 @@ fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String> {
                 let items: Vec<String> = entries
                     .iter()
                     .map(|(slug, path)| {
-                        let count = workers.iter().filter(|w| &w.objective == slug).count();
+                        let count = workers.iter().filter(|w| &*w.objective == slug.as_str()).count();
                         format!(
                             "{{\"objective\":{},\"workers\":{},\"path\":{}}}",
                             registry::json_string(slug),
@@ -2617,8 +2617,8 @@ fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String> {
             // silently disagreeing with `mx worker list`.
             let mut orphans: Vec<&str> = workers
                 .iter()
-                .filter(|w| !w.objective.is_empty() && !entries.iter().any(|(s, _)| s == &w.objective))
-                .map(|w| w.objective.as_str())
+                .filter(|w| !w.objective.is_empty() && !entries.iter().any(|(s, _)| s == &*w.objective))
+                .map(|w| &*w.objective)
                 .collect();
             orphans.sort();
             orphans.dedup();
@@ -2631,7 +2631,7 @@ fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String> {
             if !entries.is_empty() {
                 println!("{:<28} {:<8} {}", "OBJECTIVE", "WORKERS", "FILE");
                 for (slug, path) in &entries {
-                    let count = workers.iter().filter(|w| &w.objective == slug).count();
+                    let count = workers.iter().filter(|w| &*w.objective == slug.as_str()).count();
                     println!(
                         "{:<28} {:<8} {}",
                         util::display_safe(slug, false),
@@ -3427,7 +3427,7 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
         tmux.sessions().into_iter().map(|s| s.name).collect();
     let live = workers
         .iter()
-        .filter(|a| live_sessions.contains(&a.session))
+        .filter(|a| live_sessions.contains(&*a.session))
         .count();
     println!("workers      {} tracked, {} live", workers.len(), live);
     if !cfg.general.status_hint {
@@ -3446,7 +3446,7 @@ fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {
     }
     if let Some(a) = registry::list(root)?
         .into_iter()
-        .find(|a| a.session == name)
+        .find(|a| &*a.session == name)
     {
         return Ok(a);
     }
@@ -3720,7 +3720,7 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 if let Some(selected_worker) = target {
                     let session = selected_worker.session.clone();
                     let preview_tmux = worker::tmux_for(&selected_worker);
-                    let retarget = app.preview_for != session;
+                    let retarget = app.preview_for.as_str() != &*session;
                     if last_preview.elapsed() >= Duration::from_millis(1500) || retarget {
                         // `window_activity` is tmux's own output clock: it
                         // moves when the pane writes and stands still when it
@@ -3762,7 +3762,7 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                                 app.preview_activity = Some(activity);
                             }
                         }
-                        app.preview_for = session;
+                        app.preview_for = session.to_string();
                         last_preview = Instant::now();
                     }
                 } else {
@@ -3867,7 +3867,11 @@ fn handle_action(
         Action::Open(session) => {
             // Resolve the worker's own socket: a session created before the
             // move to per-project servers lives on the shared one.
-            let worker = app.workers.iter().find(|w| w.session == session).cloned();
+            let worker = app
+                .workers
+                .iter()
+                .find(|w| w.session.as_ref() == session.as_str())
+                .cloned();
             let target = worker
                 .as_ref()
                 .map(|w| worker_tmux(w, tmux))
@@ -3928,7 +3932,11 @@ fn handle_action(
                     let warnings = spawned.warnings;
                     app.screen = Screen::Browse;
                     app.workers = registry::list(root)?;
-                    app.selected = app.workers.iter().position(|a| a.name == name).unwrap_or(0);
+                    app.selected = app
+                        .workers
+                        .iter()
+                        .position(|a| a.name.as_ref() == name.as_str())
+                        .unwrap_or(0);
                     app.preview_for.clear();
                     let message = if warnings.is_empty() {
                         format!("{} started", name)

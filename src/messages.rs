@@ -331,23 +331,23 @@ mod tests {
 
     fn sample(name: &str) -> Worker {
         Worker {
-            name: name.to_string(),
-            harness: "omp".to_string(),
-            task: format!("task for {name}"),
-            dir: PathBuf::from("/tmp"),
-            session: format!("mx-{name}"),
+            name: name.into(),
+            harness: "omp".into(),
+            task: format!("task for {name}").into(),
+            dir: PathBuf::from("/tmp").into(),
+            session: format!("mx-{name}").into(),
             created: 1,
             updated: 2,
-            status: "running".to_string(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         }
     }
 
