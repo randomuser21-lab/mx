@@ -272,6 +272,12 @@ pub fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
 pub fn compose(app: &App, width: usize, height: usize) -> Frame {
     let mut frame = Frame::new(width, height);
     if width < 48 || height < 12 {
+        // Fill every row before the message: a blank row written as an empty
+        // string is only a cursor move, so shrinking onto a too-small terminal
+        // would leave the previous, wider frame's cells on screen.
+        for row in 0..height {
+            frame.put(row, blank_row(width, ""));
+        }
         let mut line = Line::new(width);
         line.push(BOLD, &format!("need 48x12, got {}x{}", width, height));
         frame.put(1.min(height.saturating_sub(1)), line.finish(""));
@@ -1453,6 +1459,26 @@ fn field_line(field: &Field, width: usize, focused: bool, placeholder: &str) -> 
 mod tests {
     use super::*;
 
+    /// Test-only: drop CSI sequences so a composed row can be measured.
+    fn without_escapes(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                if chars.next() == Some('[') {
+                    for c in chars.by_ref() {
+                        if c.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
     /// Compose a frame and paint it into one string, the way the dashboard
     /// does. `full_clear` mirrors the screen clear the terminal issues itself.
     fn frame_text(app: &App, width: usize, height: usize, full_clear: bool) -> String {
@@ -1495,6 +1521,27 @@ mod tests {
         let mut big = String::new();
         place(&mut big, 120, 400, "x");
         assert_eq!(big, "\x1b[120;400Hx");
+    }
+
+    #[test]
+    fn a_too_small_frame_blank_fills_every_row() {
+        let app = app_with(Screen::Browse);
+        // Shrinking onto a too-small terminal used to leave the previous
+        // frame's cells behind: an empty row is only a cursor move, not an
+        // erase, so every row must carry the frame's full width of blanks.
+        for (width, height) in [(40, 20), (47, 12), (30, 6), (48, 11)] {
+            let frame = compose(&app, width, height);
+            for row in 0..height {
+                let text = frame.row(row);
+                assert!(!text.is_empty(), "{width}x{height} row {row} is empty");
+                assert_eq!(
+                    crate::util::display_width(&without_escapes(text)),
+                    width,
+                    "{width}x{height} row {row} width"
+                );
+            }
+            assert!(frame.row(1.min(height - 1)).contains("need 48x12"));
+        }
     }
 
     #[test]
