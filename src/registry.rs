@@ -4,43 +4,49 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// A record's text fields are boxed strings rather than `String`s: the
+/// dashboard keeps two of these lists alive between refreshes, so eight bytes
+/// per field is 112 bytes per record, and at 2000 workers that is most of a
+/// megabyte of resident memory for capacity nothing ever uses. A `Box<str>`
+/// cannot be pushed into, which is the point: every mutation site builds a new
+/// value instead of growing an allocation in place.
 #[derive(Clone, Debug)]
 pub struct Worker {
-    pub name: String,
-    pub harness: String,
-    pub task: String,
-    pub dir: PathBuf,
-    pub session: String,
+    pub name: Box<str>,
+    pub harness: Box<str>,
+    pub task: Box<str>,
+    pub dir: Box<Path>,
+    pub session: Box<str>,
     pub created: u64,
     pub updated: u64,
-    pub status: String,
-    pub orchestrator: String,
+    pub status: Box<str>,
+    pub orchestrator: Box<str>,
     /// Name of the mx agent that spawned this one. Empty for agents started
     /// directly from the orchestrator session.
-    pub parent: String,
+    pub parent: Box<str>,
     pub depth: usize,
     /// tmux socket the session lives on. Empty means the legacy shared server.
-    pub socket: String,
+    pub socket: Box<str>,
     /// Durable Prime Agent transcript. Together with `prime_session_id` this
     /// is the worker's Prime identity; both are absent for other harnesses.
-    pub prime_session_file: Option<PathBuf>,
+    pub prime_session_file: Option<Box<Path>>,
     /// Durable Prime Agent session id (the transcript identity), never the
     /// ephemeral routing id used by the daemon.
-    pub prime_session_id: Option<String>,
+    pub prime_session_id: Option<Box<str>>,
     /// Sandbox profile this worker runs in. Empty means none.
-    pub sandbox: String,
+    pub sandbox: Box<str>,
     /// mx tools this worker may use. `None` (key absent) means every tool, so
     /// records written before the policy existed keep working.
     pub mx_tools: Option<Vec<String>>,
     /// Slug of the shared objective this worker was spawned for. Empty means
     /// it answers to nobody but its parent. A slug, not a path: the text lives
     /// in `.multiplexeur/objectives/<slug>.md` and is read at spawn time.
-    pub objective: String,
+    pub objective: Box<str>,
 }
 
 impl Worker {
     pub fn status_label(&self) -> &str {
-        match self.status.as_str() {
+        match &*self.status {
             "running" => "running",
             "waiting" => "waiting",
             "done" => "done",
@@ -173,8 +179,11 @@ fn lock_file(_file: &fs::File) -> std::io::Result<()> {
 /// project paid (and the largest source of allocator churn).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct RecordStamp {
-    /// Nanoseconds since the epoch, or 0 when the platform does not report it.
-    modified: u128,
+    /// Nanoseconds since the epoch, or 0 when the platform does not report
+    /// it. Saturating at `u64::MAX` is 584 years of nanoseconds, and the memo
+    /// holds one of these per record, so 16 bytes of `u128` (and the 16-byte
+    /// alignment it forces on `Remembered`) bought nothing.
+    modified: u64,
     len: u64,
 }
 
@@ -185,7 +194,7 @@ fn record_stamp(path: &Path) -> RecordStamp {
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
+                .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
                 .unwrap_or(0),
             len: meta.len(),
         },
@@ -194,7 +203,8 @@ fn record_stamp(path: &Path) -> RecordStamp {
 }
 
 thread_local! {
-    /// What the last pass learned about each record file, keyed by path. Kept
+    /// What the last pass learned about each record file, keyed by directory
+    /// and file name. Kept
     /// per thread because the dashboard's refresh thread is the only
     /// long-lived reader.
     ///
@@ -205,13 +215,18 @@ thread_local! {
     /// `file_stem` of the record's name, which would otherwise be formatted
     /// and compared once per record per pass.
     ///
-    /// The memo is retained memory, and measured: for a 2000-record project
-    /// it holds roughly 580 kB (the bucket array plus one `PathBuf` key and
-    /// one record name per file) for the lifetime of the refresh thread.
+    /// The memo is retained memory, so it is kept as small as the job allows:
+    /// a sorted `Vec` in place of a `HashMap` (no bucket array, and 16 bytes
+    /// of key per record instead of a 24-byte `PathBuf` plus its own 60-odd
+    /// byte heap string), keyed by the file name rather than the full path,
+    /// which every entry in a directory shares. Measured on a 2000-record
+    /// project it is 192 kB (96 bytes per record); the `HashMap` it replaced
+    /// was 577 kB.
+    ///
     /// That buys a steady-state pass that parses nothing: without it, the
     /// same project re-reads all 2000 files every refresh, which costs a
     /// hundred-odd milliseconds of CPU per pass.
-    static RECORD_STAMPS: RefCell<HashMap<PathBuf, Remembered>> = RefCell::new(HashMap::new());
+    static RECORD_STAMPS: RefCell<Memo> = RefCell::new(Memo::new());
     /// Bumped once per pass. A record whose `seen` is behind is gone, and the
     /// memo drops it; that costs one integer per record instead of the
     /// `PathBuf` clone a "paths seen this pass" set would need.
@@ -219,11 +234,84 @@ thread_local! {
 }
 
 /// One record file as the last pass left it.
+///
+/// The key is the file name plus which of the two record directories it sits
+/// in, not the full path: every file in a directory shares the directory
+/// prefix, so keying on the path pays for the same 60-odd bytes twice per
+/// record, once in the key and once in its heap string.
 struct Remembered {
+    /// 0 for `workers/`, 1 for the legacy `agents/` directory. A file name is
+    /// only unique within one directory, and the directory is a constant per
+    /// file, so a byte is the whole rule.
+    dir: u8,
+    file: Box<str>,
     stamp: RecordStamp,
-    name: String,
+    /// The record's own name, which is not the file's: `file_stem` truncates
+    /// and hashes it, and older versions used other schemes, so only a parse
+    /// can tell which record a file holds. `canonical` is memoised for the
+    /// same reason: it needs a `file_stem` of the record's name, which would
+    /// otherwise be formatted and compared once per record per pass.
+    ///
+    /// Both live on the heap with no spare capacity: a `String` cloned out of
+    /// a parsed record carries its capacity along.
+    name: Box<str>,
     canonical: bool,
     seen: u64,
+}
+
+impl Remembered {
+    /// Order within the memo: directory, then file name.
+    fn key(&self) -> (u8, &str) {
+        (self.dir, &self.file)
+    }
+}
+
+/// The memo: a key-sorted `Vec` plus the entries written during the current
+/// pass, which are merged in once at the end.
+///
+/// Inserting into the sorted `Vec` as files are parsed would memmove the tail
+/// once per record — on a 2000-record project that is the whole table, twice.
+/// Collecting into `fresh` and sorting the result costs one pass over the
+/// table per refresh that changed anything, and a plain append when nothing
+/// did. Entries whose file changed are rewritten in place, which cannot
+/// disturb the order because the key did not change.
+#[derive(Default)]
+struct Memo {
+    entries: Vec<Remembered>,
+    fresh: Vec<Remembered>,
+}
+
+impl Memo {
+    fn new() -> Self {
+        Memo::default()
+    }
+
+    fn find(&self, dir: u8, file: &str) -> Option<usize> {
+        self.entries
+            .binary_search_by(|e| e.key().cmp(&(dir, file)))
+            .ok()
+    }
+
+    /// Keep only what this pass saw, then fold in the entries it parsed. The
+    /// stale check runs first so a steady-state pass does no walk at all.
+    fn finish(&mut self, pass: u64) {
+        if self.entries.iter().any(|e| e.seen != pass) {
+            self.entries.retain(|e| e.seen == pass);
+        }
+        if !self.fresh.is_empty() {
+            // `append` empties the source but keeps its capacity: a second
+            // table's worth of buckets for a vec that is about to be refilled
+            // from zero. Drop it instead.
+            let mut fresh = std::mem::take(&mut self.fresh);
+            self.entries.append(&mut fresh);
+            self.entries.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+            // A pass that dropped records leaves the old table's capacity
+            // behind; it is retained, so give the pages back once.
+            if self.entries.capacity() > self.entries.len() * 2 {
+                self.entries.shrink_to_fit();
+            }
+        }
+    }
 }
 
 pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
@@ -251,7 +339,7 @@ pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Wo
         slots
             .binary_search_by(|slot| {
                 slot.as_ref()
-                    .map(|w| w.name.as_str())
+                    .map(|w| &*w.name)
                     .unwrap_or("")
                     .cmp(name)
             })
@@ -297,6 +385,13 @@ pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Wo
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
             }
+            let (Some(file), Some(file_stem_text)) = (
+                path.file_name().and_then(|n| n.to_str()),
+                path.file_stem().and_then(|n| n.to_str()),
+            ) else {
+                continue;
+            };
+            let disk = index as u8;
             let stamp = record_stamp(&path);
             // A record whose stamp is unchanged still parses to what the last
             // pass got, so move that record across instead of reading and
@@ -306,9 +401,10 @@ pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Wo
             let mut canonical = false;
             RECORD_STAMPS.with(|memo| {
                 let mut memo = memo.borrow_mut();
-                let Some(entry) = memo.get_mut(&path) else {
+                let Some(at) = memo.find(disk, file) else {
                     return;
                 };
+                let entry = &mut memo.entries[at];
                 // Still here this pass: it must not be dropped as stale.
                 entry.seen = pass;
                 canonical = entry.canonical;
@@ -323,23 +419,34 @@ pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Wo
             }
             if worker.is_none() {
                 let Ok(parsed) = read_worker(&path) else {
+                    // A file that will not parse has nothing worth memoising,
+                    // and a changed file has already had its entry overwritten
+                    // in place below.
                     RECORD_STAMPS.with(|memo| {
-                        memo.borrow_mut().remove(&path);
+                        let mut memo = memo.borrow_mut();
+                        if let Some(at) = memo.find(disk, file) {
+                            memo.entries.remove(at);
+                        }
                     });
                     continue;
                 };
-                let stem = file_stem(&parsed.name);
-                canonical = path.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str());
+                canonical = file_stem_text == file_stem(&parsed.name);
+                let fresh = Remembered {
+                    dir: disk,
+                    file: file.into(),
+                    stamp,
+                    name: parsed.name.clone(),
+                    canonical,
+                    seen: pass,
+                };
                 RECORD_STAMPS.with(|memo| {
-                    memo.borrow_mut().insert(
-                        path.clone(),
-                        Remembered {
-                            stamp,
-                            name: parsed.name.clone(),
-                            canonical,
-                            seen: pass,
-                        },
-                    );
+                    let mut memo = memo.borrow_mut();
+                    match memo.find(disk, file) {
+                        // The key did not move, so overwriting in place keeps
+                        // the table sorted.
+                        Some(at) => memo.entries[at] = fresh,
+                        None => memo.fresh.push(fresh),
+                    }
                 });
                 worker = Some(parsed);
             }
@@ -348,14 +455,10 @@ pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Wo
             }
         }
     }
-    // Forget the records that are gone. Scanning for a stale entry first keeps
-    // a steady-state pass free of both the retain walk and its bookkeeping.
-    RECORD_STAMPS.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        if memo.values().any(|entry| entry.seen != pass) {
-            memo.retain(|_, entry| entry.seen == pass);
-        }
-    });
+    // Forget the records that are gone, then merge in the ones this pass
+    // parsed. Scanning for a stale entry first keeps a steady-state pass free
+    // of both the retain walk and the merge.
+    RECORD_STAMPS.with(|memo| memo.borrow_mut().finish(pass));
     // Name order, best rank first within a name; then one record per name is
     // whatever the loop kept, with no per-record key clone to get there.
     ranked.sort_unstable_by(|a, b| a.1.name.cmp(&b.1.name).then_with(|| b.0.cmp(&a.0)));
@@ -366,13 +469,23 @@ pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Wo
     // next to their parent in the dashboard.
     let order = tree_order(&workers);
     if order.len() == workers.len() {
-        // `tree_order` yields each index once, so this reorders by moving the
-        // records rather than cloning every one of them.
-        let mut slots: Vec<Option<Worker>> = workers.into_iter().map(Some).collect();
-        workers = order
-            .into_iter()
-            .filter_map(|(i, _)| slots[i].take())
-            .collect();
+        // Reorder in place by following cycles. Collecting into
+        // `Vec<Option<Worker>>` first was a second copy of the registry alive
+        // at the peak of a pass, next to the caller's own list: 2000 records
+        // of 360 bytes is 703 kB of struct bytes that only existed to be
+        // permuted. A permutation table of one `u32` per record does the same
+        // reorder for 8 kB.
+        let mut position: Vec<u32> = vec![0; workers.len()];
+        for (destination, (source, _)) in order.iter().enumerate() {
+            position[*source] = destination as u32;
+        }
+        for i in 0..workers.len() {
+            while position[i] as usize != i {
+                let j = position[i] as usize;
+                workers.swap(i, j);
+                position.swap(i, j);
+            }
+        }
     }
     Ok(workers)
 }
@@ -382,11 +495,11 @@ pub fn find(root: &Path, name: &str) -> Result<Option<Worker>, String> {
     // parsing the whole registry. Fall back to a scan for renamed files.
     let direct = workers_dir(root).join(format!("{}.json", file_stem(name)));
     if let Ok(worker) = read_worker(&direct) {
-        if worker.name == name {
+        if &*worker.name == name {
             return Ok(Some(worker));
         }
     }
-    Ok(list(root)?.into_iter().find(|a| a.name == name))
+    Ok(list(root)?.into_iter().find(|a| &*a.name == name))
 }
 
 pub fn save(root: &Path, worker: &Worker) -> Result<(), String> {
@@ -430,7 +543,7 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
                 .and_then(|s| s.to_str())
                 .map(|s| s == file_stem(name))
                 .unwrap_or(false)
-                || read_worker(&path).map(|a| a.name == name).unwrap_or(false);
+                || read_worker(&path).map(|a| &*a.name == name).unwrap_or(false);
             if matches {
                 fs::remove_file(&path)
                     .map_err(|e| {
@@ -526,12 +639,12 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker]) -> usize 
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(now_secs);
         let w = &mut workers[i];
-        if status != w.status || updated > w.updated {
+        if status != &*w.status || updated > w.updated {
             let Ok(_lock) = lock(root) else {
                 continue;
             };
             let previous = (w.status.clone(), w.updated);
-            w.status = status.to_string();
+            w.status = Box::from(status);
             w.updated = updated.max(w.updated);
             if save(root, w).is_ok() {
                 let _ = fs::remove_file(&path);
@@ -651,25 +764,28 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
     let session = session.ok_or("missing session")?;
     let created = created.unwrap_or_else(now_secs);
     Ok(Worker {
-        name,
-        harness: harness.unwrap_or_else(|| "claude".to_string()),
-        task: task.unwrap_or_default(),
-        dir: PathBuf::from(dir.unwrap_or_else(|| ".".to_string())),
-        session,
+        name: name.into(),
+        harness: harness.unwrap_or_else(|| "claude".to_string()).into(),
+        task: task.unwrap_or_default().into(),
+        dir: PathBuf::from(dir.unwrap_or_else(|| ".".to_string())).into(),
+        session: session.into(),
         created,
         updated: updated.unwrap_or(created),
-        status: status.unwrap_or_else(|| "waiting".to_string()),
-        orchestrator: orchestrator.unwrap_or_default(),
-        parent: parent.unwrap_or_default(),
+        status: status.unwrap_or_else(|| "waiting".to_string()).into(),
+        orchestrator: orchestrator.unwrap_or_default().into(),
+        parent: parent.unwrap_or_default().into(),
         depth: depth.unwrap_or(0) as usize,
-        socket: socket.unwrap_or_default(),
+        socket: socket.unwrap_or_default().into(),
         prime_session_file: prime_session_file
             .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from),
-        prime_session_id: prime_session_id.filter(|s| !s.trim().is_empty()),
-        sandbox: sandbox.unwrap_or_default(),
+            .map(PathBuf::from)
+            .map(Box::from),
+        prime_session_id: prime_session_id
+            .filter(|s| !s.trim().is_empty())
+            .map(Box::from),
+        sandbox: sandbox.unwrap_or_default().into(),
         mx_tools,
-        objective: objective.unwrap_or_default(),
+        objective: objective.unwrap_or_default().into(),
     })
 }
 
@@ -1120,12 +1236,12 @@ pub fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
             buckets[0].push(i);
             continue;
         }
-        let bucket = match by_parent.get(worker.parent.as_str()) {
+        let bucket = match by_parent.get(&*worker.parent) {
             Some(&bucket) => bucket,
             None => {
                 buckets.push(Vec::new());
                 let bucket = buckets.len() - 1;
-                by_parent.insert(worker.parent.as_str(), bucket);
+                by_parent.insert(&*worker.parent, bucket);
                 bucket
             }
         };
@@ -1134,7 +1250,7 @@ pub fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
     for i in 0..workers.len() {
         buckets[0].push(i);
     }
-    let names: Vec<&str> = workers.iter().map(|w| w.name.as_str()).collect();
+    let names: Vec<&str> = workers.iter().map(|w| &*w.name).collect();
 
     let mut seen = vec![false; workers.len()];
     let mut result = Vec::with_capacity(workers.len());
@@ -1620,20 +1736,20 @@ mod tests {
             name: "review \"auth\"".into(),
             harness: "claude".into(),
             task: "line1\nline2\t$x".into(),
-            dir: PathBuf::from("/tmp/a b"),
+            dir: PathBuf::from("/tmp/a b").into(),
             session: "mx-review".into(),
             created: 1,
             updated: 2,
             status: "running".into(),
             orchestrator: "main".into(),
-            parent: String::new(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         };
         let text = to_json(&worker);
         let parsed = Json::parse(&text).unwrap();
@@ -1641,11 +1757,11 @@ mod tests {
         let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         assert_eq!(
             field("name").and_then(Json::as_str),
-            Some(worker.name.as_str())
+            Some(&*worker.name)
         );
         assert_eq!(
             field("task").and_then(Json::as_str),
-            Some(worker.task.as_str())
+            Some(&*worker.task)
         );
         assert_eq!(field("updated").and_then(Json::as_u64), Some(2));
         assert!(matches!(field("prime_session_file"), Some(Json::Null)));
@@ -1667,7 +1783,7 @@ mod tests {
         )
         .unwrap();
         let worker = read_worker(&path).unwrap();
-        assert_eq!(worker.name, "legacy");
+        assert_eq!(worker.name, "legacy".into());
         assert!(worker.prime_session_file.is_none());
         assert!(worker.prime_session_id.is_none());
         // Saving an old record writes explicit nulls so a later read has the
@@ -1690,20 +1806,20 @@ mod tests {
             name: "prime".into(),
             harness: "prime".into(),
             task: "keep it".into(),
-            dir: PathBuf::from("/tmp"),
+            dir: PathBuf::from("/tmp").into(),
             session: "mx-prime".into(),
             created: 3,
             updated: 4,
             status: "waiting".into(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
-            prime_session_file: Some(PathBuf::from("/tmp/sessions/a b.jsonl")),
+            socket: "".into(),
+            prime_session_file: Some(PathBuf::from("/tmp/sessions/a b.jsonl").into()),
             prime_session_id: Some("01a1d1a4-bf7b-76ac-beb0-05463bc29971".into()),
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         };
         save(&root, &worker).unwrap();
         let loaded = find(&root, "prime").unwrap().unwrap();
@@ -1774,21 +1890,21 @@ mod tests {
         let worker = Worker {
             name: "locked".into(),
             harness: "omp".into(),
-            task: String::new(),
-            dir: root.clone(),
+            task: "".into(),
+            dir: root.clone().into(),
             session: "mx-locked".into(),
             created: 1,
             updated: 1,
             status: "running".into(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         };
         save(&root, &worker).unwrap();
         drop(outer);
@@ -1812,27 +1928,27 @@ mod tests {
             name: "sandboxed".into(),
             harness: "claude".into(),
             task: "x".into(),
-            dir: PathBuf::from("/tmp"),
+            dir: PathBuf::from("/tmp").into(),
             session: "mx-sandboxed".into(),
             created: 1,
             updated: 1,
             status: "running".into(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
             sandbox: "strict".into(),
             mx_tools: Some(vec!["message_parent".into()]),
-            objective: String::new(),
+            objective: "".into(),
         };
         save(&root, &worker).unwrap();
         write_status_channel(&root, "sandboxed", "done").unwrap();
         let mut workers = list(&root).unwrap();
         merge_status_channels_into(&root, &mut workers);
         let merged = find(&root, "sandboxed").unwrap().unwrap();
-        assert_eq!(merged.status, "done");
+        assert_eq!(merged.status, "done".into());
         // The channel carries a status only: the policy in the record is not
         // something the sandbox can rewrite.
         assert_eq!(merged.mx_tools, Some(vec!["message_parent".into()]));
@@ -1853,28 +1969,28 @@ mod tests {
             name: name.into(),
             harness: "claude".into(),
             task: "x".into(),
-            dir: PathBuf::from("/tmp"),
-            session: format!("mx-{name}"),
+            dir: PathBuf::from("/tmp").into(),
+            session: format!("mx-{name}").into(),
             created: 1,
             updated: 1,
             status: "waiting".into(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         };
         save(&root, &make("alpha")).unwrap();
         save(&root, &make("beta")).unwrap();
         write_status_channel(&root, "alpha", "done").unwrap();
         let mut workers = list(&root).unwrap();
         assert_eq!(merge_status_channels_into(&root, &mut workers), 1);
-        assert_eq!(find(&root, "alpha").unwrap().unwrap().status, "done");
-        assert_eq!(find(&root, "beta").unwrap().unwrap().status, "waiting");
+        assert_eq!(find(&root, "alpha").unwrap().unwrap().status, "done".into());
+        assert_eq!(find(&root, "beta").unwrap().unwrap().status, "waiting".into());
         assert!(!status_channel(&root, "alpha").exists());
         // The channel was consumed: a second pass over a fresh listing is a
         // no-op, so a report is never applied twice.
@@ -1889,23 +2005,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let make = |n: usize| Worker {
-            name: format!("w{n}"),
+            name: format!("w{n}").into(),
             harness: "omp".into(),
-            task: String::new(),
-            dir: root.clone(),
-            session: format!("mx-w{n}"),
+            task: "".into(),
+            dir: root.clone().into(),
+            session: format!("mx-w{n}").into(),
             created: 1,
             updated: 1,
             status: "running".into(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         };
         std::thread::scope(|scope| {
             for t in 0..4 {
@@ -1926,21 +2042,21 @@ mod tests {
         let make = |name: &str, parent: &str| Worker {
             name: name.into(),
             harness: "omp".into(),
-            task: String::new(),
-            dir: PathBuf::from("/tmp"),
-            session: format!("mx-{name}"),
+            task: "".into(),
+            dir: PathBuf::from("/tmp").into(),
+            session: format!("mx-{name}").into(),
             created: 0,
             updated: 0,
             status: "running".into(),
             orchestrator: "main".into(),
             parent: parent.into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         };
         let agents = vec![
             make("lead", ""),
@@ -1951,7 +2067,7 @@ mod tests {
         let order = tree_order(&agents);
         let names: Vec<&str> = order
             .iter()
-            .map(|(i, _)| agents[*i].name.as_str())
+            .map(|(i, _)| &*agents[*i].name)
             .collect();
         assert_eq!(names, vec!["lead", "tests", "review", "other"]);
         assert_eq!(order[2].1, 2);
@@ -1961,22 +2077,119 @@ mod tests {
         Worker {
             name: name.into(),
             harness: "omp".into(),
-            task: format!("task for {}", name),
-            dir: PathBuf::from("/tmp"),
-            session: format!("mx-{}", name),
+            task: format!("task for {}", name).into(),
+            dir: PathBuf::from("/tmp").into(),
+            session: format!("mx-{}", name).into(),
             created: 1,
             updated,
             status: "running".into(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         }
+    }
+
+    /// Text bytes a record owns outside the struct itself.
+    fn record_text(worker: &Worker) -> usize {
+        let field = |text: &str| text.len();
+        field(&worker.name)
+            + field(&worker.harness)
+            + field(&worker.task)
+            + field(&worker.session)
+            + field(&worker.status)
+            + field(&worker.orchestrator)
+            + field(&worker.parent)
+            + field(&worker.socket)
+            + field(&worker.sandbox)
+            + field(&worker.objective)
+            + worker.dir.as_os_str().len()
+            + worker
+                .prime_session_file
+                .as_ref()
+                .map(|path| path.as_os_str().len())
+                .unwrap_or(0)
+            + worker
+                .prime_session_id
+                .as_ref()
+                .map(|id| id.len())
+                .unwrap_or(0)
+    }
+
+    /// The dashboard holds two worker lists between refreshes, so the size of
+    /// a record is paid twice. Boxed fields make each one 256 bytes instead of
+    /// the 360 a `String`/`PathBuf` record cost: 208 kB less to keep at 2000
+    /// workers, and no `String` capacity to grow in place.
+    #[test]
+    fn a_record_stays_within_its_size_budget() {
+        let worker = sample("alpha", 1);
+        let struct_bytes = std::mem::size_of::<Worker>();
+        let text_bytes = record_text(&worker);
+        eprintln!(
+            "record: {} bytes of struct, {} bytes of text",
+            struct_bytes, text_bytes
+        );
+        assert!(
+            struct_bytes <= 256,
+            "a record grew to {} bytes of struct",
+            struct_bytes
+        );
+        assert!(
+            text_bytes < 64,
+            "record text grew to {} bytes",
+            text_bytes
+        );
+    }
+
+    /// Resident bytes the record memo holds, for the size test below.
+    fn memo_bytes() -> usize {
+        RECORD_STAMPS.with(|memo| {
+            let memo = memo.borrow();
+            let mut total = (memo.entries.capacity() + memo.fresh.capacity())
+                * std::mem::size_of::<Remembered>();
+            for entry in memo.entries.iter().chain(memo.fresh.iter()) {
+                total += entry.file.len() + entry.name.len();
+            }
+            total
+        })
+    }
+
+    /// The memo is retained for the life of the refresh thread, so its size is
+    /// a budget, not a detail: measured 192 kB for 2000 records, 96 bytes per
+    /// record, after the switch from a `HashMap<PathBuf, _>` (577 kB) to a
+    /// sorted `Vec` keyed by the directory and the file name. The ceiling is
+    /// well under the old figure so a regression that reintroduces path keys
+    /// or a bucket array fails here.
+    #[test]
+    fn the_record_memo_stays_within_its_budget() {
+        let root =
+            std::env::temp_dir().join(format!("mx-regmemo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_state(&root).unwrap();
+        for i in 0..2000 {
+            save(&root, &sample(&format!("w{:04}", i), 1)).unwrap();
+        }
+        let cold = list(&root).unwrap();
+        assert_eq!(cold.len(), 2000);
+        let cold_bytes = memo_bytes();
+        // A steady-state pass must not grow the memo.
+        let warm = list_reusing(&root, Some(cold)).unwrap();
+        assert_eq!(warm.len(), 2000);
+        let warm_bytes = memo_bytes();
+        eprintln!(
+            "record memo: {} bytes for 2000 records ({} B/record)",
+            warm_bytes,
+            warm_bytes / 2000
+        );
+        assert_eq!(cold_bytes, warm_bytes, "a steady pass changed the memo");
+        // The old shape (a HashMap keyed by PathBuf) measured 577 kB here.
+        assert!(warm_bytes < 210_000, "memo grew to {} bytes", warm_bytes);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1986,7 +2199,7 @@ mod tests {
         ensure_state(&root).unwrap();
         for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
             let mut worker = sample(name, i as u64 + 1);
-            worker.parent = if i == 2 { "alpha".into() } else { String::new() };
+            worker.parent = if i == 2 { "alpha".into() } else { "".into() };
             save(&root, &worker).unwrap();
         }
         let cold = list(&root).unwrap();
@@ -2018,8 +2231,8 @@ mod tests {
         touched.task = "rewritten".into();
         save(&root, &touched).unwrap();
         let after = list_reusing(&root, Some(before)).unwrap();
-        let alpha = after.iter().find(|w| w.name == "alpha").unwrap();
-        assert_eq!(alpha.task, "rewritten");
+        let alpha = after.iter().find(|w| w.name == "alpha".into()).unwrap();
+        assert_eq!(alpha.task, "rewritten".into());
         assert_eq!(alpha.updated, 2);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2035,12 +2248,12 @@ mod tests {
         remove(&root, "beta").unwrap();
         let after = list_reusing(&root, Some(before.clone())).unwrap();
         assert_eq!(after.len(), 1);
-        assert_eq!(after[0].name, "alpha");
+        assert_eq!(after[0].name, "alpha".into());
         // Re-creating beta under a fresh inode must parse it rather than
         // resurrecting the record from a memo that outlived the file.
         save(&root, &sample("beta", 5)).unwrap();
         let again = list_reusing(&root, Some(after)).unwrap();
-        let beta = again.iter().find(|w| w.name == "beta").unwrap();
+        let beta = again.iter().find(|w| w.name == "beta".into()).unwrap();
         assert_eq!(beta.updated, 5);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2058,10 +2271,10 @@ mod tests {
         )
         .unwrap();
         let before = list(&root).unwrap();
-        assert_eq!(before[0].name, "odd name");
+        assert_eq!(before[0].name, "odd name".into());
         let after = list_reusing(&root, Some(before)).unwrap();
         assert_eq!(after.len(), 1);
-        assert_eq!(after[0].name, "odd name");
+        assert_eq!(after[0].name, "odd name".into());
         assert_eq!(after[0].updated, 3);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2075,20 +2288,20 @@ mod tests {
             name: "dup".into(),
             harness: "claude".into(),
             task: "x".into(),
-            dir: PathBuf::from("/tmp"),
+            dir: PathBuf::from("/tmp").into(),
             session: "mx-dup".into(),
             created: 1,
             updated: 1,
             status: "running".into(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         };
         save(&root, &worker).unwrap();
         // A legacy copy with the same canonical filename and a much newer

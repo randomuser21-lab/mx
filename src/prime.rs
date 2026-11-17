@@ -620,21 +620,21 @@ mod tests {
         Worker {
             name: "p".into(),
             harness: "prime".into(),
-            task: String::new(),
-            dir: PathBuf::from(dir),
+            task: "".into(),
+            dir: PathBuf::from(dir).into(),
             session: "mx-p".into(),
             created,
             updated: created,
             status: "running".into(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         }
     }
 
@@ -729,7 +729,7 @@ mod tests {
         };
         let mut w = worker("/project", 1);
         w.prime_session_id = Some("s1".into());
-        w.prime_session_file = Some(PathBuf::from("/tmp/s1.jsonl"));
+        w.prime_session_file = Some(PathBuf::from("/tmp/s1.jsonl").into());
         assert_eq!(snapshot.active_session_id(&w), Some("active-s1"));
         w.prime_session_id = Some("active-s1".into());
         w.prime_session_file = None;

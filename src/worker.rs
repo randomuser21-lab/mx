@@ -44,26 +44,27 @@ pub fn generate_name() -> String {
     format!("agent-{}", random_id())
 }
 
-/// Depth of a registered agent, derived from the `parent` links so it stays
-/// correct even for records written before `depth` existed.
-pub fn depth_of(root: &Path, name: &str) -> Result<usize, String> {
-    let agents = crate::registry::list(root)?;
+/// Depth derived from the `parent` links, so it stays correct even for
+/// records written before `depth` existed. Takes an already listed registry:
+/// a spawn lists it once and derives the session-occupant check, the
+/// orchestrator and this from the same pass.
+pub fn depth_in(agents: &[Worker], name: &str) -> usize {
     let mut depth = 0;
     let mut current = name.to_string();
     // Track visited names, not just self-loops: a legacy or hand-edited
     // record can form a two-node cycle and would otherwise count to the cap.
     let mut seen = std::collections::HashSet::new();
     while seen.insert(current.clone()) {
-        let Some(agent) = agents.iter().find(|a| a.name == current) else {
+        let Some(agent) = agents.iter().find(|a| &*a.name == current) else {
             break;
         };
         if agent.parent.is_empty() {
             break;
         }
         depth += 1;
-        current = agent.parent.clone();
+        current = agent.parent.to_string();
     }
-    Ok(depth)
+    depth
 }
 
 pub fn session_name(cfg: &Config, slug: &str) -> String {
@@ -202,13 +203,15 @@ pub fn spawn(
     // Serialise the check-then-create sequence: two concurrent spawns of the
     // same name would otherwise both pass the duplicate check.
     let lock = crate::registry::lock(root)?;
-    if crate::registry::find(root, name)?.is_some() {
+    // One listing answers the duplicate-name check, the session-occupant
+    // check, orchestrator inference and the depth: a spawn used to list the
+    // registry three times, which was 170 ms of a 360 ms spawn at 1000
+    // workers.
+    let existing = crate::registry::list(root)?;
+    if existing.iter().any(|a| &*a.name == name) {
         return Err(format!("worker `{}` already exists", name));
     }
-    if let Some(occupant) = crate::registry::list(root)?
-        .into_iter()
-        .find(|a| a.session == session)
-    {
+    if let Some(occupant) = existing.iter().find(|a| &*a.session == session) {
         return Err(format!(
             "session `{}` is already used by `{}`; choose a more distinctive name",
             display_safe(&session, false),
@@ -276,7 +279,7 @@ pub fn spawn(
     let orchestrator = request
         .orchestrator
         .filter(|o| !o.trim().is_empty())
-        .unwrap_or_else(|| orchestrator_session(root, cfg, tmux));
+        .unwrap_or_else(|| orchestrator_session_among(cfg, tmux, &existing));
     let parent = infer_parent(request.parent.as_deref());
     let parent = if parent == name {
         String::new()
@@ -288,7 +291,7 @@ pub fn spawn(
     let depth = if parent.is_empty() {
         0
     } else {
-        depth_of(root, &parent)? + 1
+        depth_in(&existing, &parent) + 1
     };
     if depth > cfg.general.max_depth {
         return Err(format!(
@@ -480,27 +483,27 @@ pub fn spawn(
         "running"
     };
     let agent = Worker {
-        name: name.to_string(),
-        harness: harness.name.clone(),
-        task,
-        dir: dir.clone(),
-        session: session.clone(),
+        name: name.into(),
+        harness: harness.name.clone().into(),
+        task: task.into(),
+        dir: dir.clone().into(),
+        session: session.clone().into(),
         created: request.created.unwrap_or(now),
         updated: now,
-        status: status.to_string(),
-        orchestrator: orchestrator.clone(),
-        parent,
+        status: status.into(),
+        orchestrator: orchestrator.clone().into(),
+        parent: parent.into(),
         depth,
-        socket: tmux.socket.clone(),
-        prime_session_file,
-        prime_session_id,
-        sandbox: sandbox_name,
+        socket: tmux.socket.clone().into(),
+        prime_session_file: prime_session_file.map(Box::from),
+        prime_session_id: prime_session_id.map(Box::from),
+        sandbox: sandbox_name.into(),
         mx_tools: if mx_tools.is_unrestricted() {
             None
         } else {
             Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
         },
-        objective: objective_slug.clone(),
+        objective: objective_slug.clone().into(),
     };
     // Write the record before creating the session: a crash between the two
     // leaves a restorable record instead of a tmux session mx cannot see.
@@ -557,8 +560,8 @@ pub fn spawn(
         }
         if let Some((session_file, session_id)) = identity {
             let mut updated = agent.clone();
-            updated.prime_session_file = Some(session_file);
-            updated.prime_session_id = Some(session_id);
+            updated.prime_session_file = Some(session_file.into());
+            updated.prime_session_id = Some(session_id.into());
             // The lock was released for discovery, so a concurrent kill may
             // have removed the record. Merge into the live record instead of
             // resurrecting it, and never assign this spawn's identity to a
@@ -890,7 +893,7 @@ pub fn spawn_team(
         .map(|r| session_name(cfg, &session_slug(r.name.trim(), 36)))
         .collect();
     for (i, session) in sessions.iter().enumerate() {
-        if let Some(occupant) = existing.iter().find(|a| &a.session == session) {
+        if let Some(occupant) = existing.iter().find(|a| a.session.as_ref() == session.as_str()) {
             return Err(format!(
                 "worker {} (`{}`) maps to session `{}`, already used by `{}`",
                 i + 1,
@@ -914,7 +917,7 @@ pub fn spawn_team(
     }
     for (i, request) in requests.iter().enumerate() {
         let name = request.name.trim();
-        if existing.iter().any(|a| a.name == name) {
+        if existing.iter().any(|a| &*a.name == name) {
             return Err(format!("worker `{}` already exists", name));
         }
         let tmux_session = &sessions[i];
@@ -932,7 +935,7 @@ pub fn spawn_team(
     let depth = if parent.is_empty() {
         0
     } else {
-        depth_of(root, &parent)? + 1
+        depth_in(&existing, &parent) + 1
     };
     if depth > cfg.general.max_depth {
         return Err(format!(
@@ -987,16 +990,16 @@ pub const MAX_TEAM: usize = 12;
 fn within(all: &[Worker], ancestor: &str, name: &str, depth: u64) -> bool {
     let mut current = name.to_string();
     for _ in 0..depth {
-        let Some(worker) = all.iter().find(|w| w.name == current) else {
+        let Some(worker) = all.iter().find(|w| &*w.name == current) else {
             return false;
         };
-        if worker.parent == ancestor {
+        if &*worker.parent == ancestor {
             return true;
         }
         if worker.parent.is_empty() {
             return false;
         }
-        current = worker.parent.clone();
+        current = worker.parent.to_string();
     }
     false
 }
@@ -1007,23 +1010,23 @@ mod tests {
 
     fn worker(name: &str, parent: &str, objective: &str) -> Worker {
         Worker {
-            name: name.to_string(),
-            harness: "omp".to_string(),
-            task: String::new(),
-            dir: std::path::PathBuf::from("/tmp"),
-            session: format!("mx-{name}"),
+            name: name.into(),
+            harness: "omp".into(),
+            task: "".into(),
+            dir: std::path::PathBuf::from("/tmp").into(),
+            session: format!("mx-{name}").into(),
             created: 1,
             updated: 1,
-            status: "running".to_string(),
-            orchestrator: String::new(),
-            parent: parent.to_string(),
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: parent.into(),
             depth: if parent.is_empty() { 0 } else { 1 },
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: crate::objective::slug(objective),
+            objective: crate::objective::slug(objective).into(),
         }
     }
 
@@ -1039,7 +1042,7 @@ mod tests {
         let names: Vec<&str> = all
             .iter()
             .filter(|w| in_scope(&scope, w))
-            .map(|w| w.name.as_str())
+            .map(|w| &*w.name)
             .collect();
         // The slug matches, not the raw text: callers pass what they wrote.
         assert_eq!(names, vec!["alpha", "beta"]);
@@ -1061,7 +1064,7 @@ mod tests {
         let names: Vec<&str> = all
             .iter()
             .filter(|w| in_scope(&scope, w))
-            .map(|w| w.name.as_str())
+            .map(|w| &*w.name)
             .collect();
         // Only depth-1 children: a deeper subtree is `message_children`'s
         // depth knob, not this scope.
@@ -1090,9 +1093,9 @@ mod tests {
         assert!(exclusion_set(&all, "").is_empty());
         // A parent loop terminates without a duplicate.
         let mut looped = worker("a", "b", "");
-        looped.name = "a".to_string();
+        looped.name = "a".into();
         let mut looped_b = worker("b", "a", "");
-        looped_b.name = "b".to_string();
+        looped_b.name = "b".into();
         let excluded = exclusion_set(&[looped, looped_b], "a");
         assert_eq!(excluded.len(), 2);
     }
@@ -1128,7 +1131,7 @@ pub fn subtree(root: &Path, ancestor: &str, depth: u64) -> Result<Vec<Worker>, S
     if depth == 1 {
         return Ok(all
             .into_iter()
-            .filter(|w| w.parent == ancestor)
+            .filter(|w| &*w.parent == ancestor)
             .collect());
     }
     Ok(all
@@ -1167,14 +1170,14 @@ pub fn exclusion_set(all: &[Worker], caller: &str) -> std::collections::HashSet<
     excluded.insert(caller.to_string());
     let mut current = caller.to_string();
     loop {
-        let Some(w) = all.iter().find(|w| w.name == current) else {
+        let Some(w) = all.iter().find(|w| &*w.name == current) else {
             break;
         };
-        if w.parent.is_empty() || excluded.contains(&w.parent) {
+        if w.parent.is_empty() || excluded.contains(&*w.parent) {
             break;
         }
-        excluded.insert(w.parent.clone());
-        current = w.parent.clone();
+        excluded.insert(w.parent.to_string());
+        current = w.parent.to_string();
     }
     excluded
 }
@@ -1186,9 +1189,9 @@ pub fn in_scope(scope: &BroadcastScope, w: &Worker) -> bool {
     match scope {
         BroadcastScope::All => true,
         BroadcastScope::Objective(objective) => {
-            !objective.trim().is_empty() && w.objective == crate::objective::slug(objective)
+            !objective.trim().is_empty() && &*w.objective == crate::objective::slug(objective)
         }
-        BroadcastScope::Parent(parent) => !parent.trim().is_empty() && &w.parent == parent,
+        BroadcastScope::Parent(parent) => !parent.trim().is_empty() && &*w.parent == parent.as_str(),
     }
 }
 
@@ -1233,12 +1236,12 @@ pub fn broadcast(
     let excluded = exclusion_set(&all, caller);
     let targets: Vec<Worker> = all.iter().filter(|w| in_scope(scope, w)).cloned().collect();
     let scoped = !matches!(scope, BroadcastScope::All);
-    if scoped && targets.iter().all(|w| excluded.contains(&w.name)) {
+    if scoped && targets.iter().all(|w| excluded.contains(&*w.name)) {
         return Err(format!("no worker matches {}", scope_label(scope)));
     }
     let live: Vec<Worker> = targets
         .into_iter()
-        .filter(|w| !excluded.contains(&w.name))
+        .filter(|w| !excluded.contains(&*w.name))
         .collect();
     let mut delivered: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
@@ -1265,7 +1268,7 @@ pub fn broadcast(
     // At most 8 threads and never more than the target count.
     let threads = sendable.len().min(8);
     let queue = std::sync::Mutex::new(sendable);
-    let results: Vec<(String, Result<Worker, String>)> = {
+    let results: Vec<(Box<str>, Result<Worker, String>)> = {
         let collected = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|s| {
             for _ in 0..threads {
@@ -1290,7 +1293,7 @@ pub fn broadcast(
     };
     for (name, outcome) in results {
         match outcome {
-            Ok(_) => delivered.push(name),
+            Ok(_) => delivered.push(name.to_string()),
             Err(e) => failed.push(format!("{}: {}", name, e)),
         }
     }
@@ -1356,9 +1359,9 @@ fn discover_prime_identity(
 pub fn claimed_prime_ids(root: &Path, exclude: &str) -> std::collections::HashSet<String> {
     let mut claimed = std::collections::HashSet::new();
     if let Ok(workers) = crate::registry::list(root) {
-        for worker in workers.iter().filter(|w| w.name != exclude) {
+        for worker in workers.iter().filter(|w| &*w.name != exclude) {
             if let Some(id) = &worker.prime_session_id {
-                claimed.insert(id.clone());
+                claimed.insert(id.to_string());
             }
             if let Some(file) = &worker.prime_session_file {
                 claimed.insert(file.to_string_lossy().to_string());
@@ -1379,7 +1382,7 @@ pub fn adopt_prime_identities(
     let mut claimed = claimed_prime_ids(root, "");
     for worker in workers.iter() {
         if let Some(id) = &worker.prime_session_id {
-            claimed.insert(id.clone());
+            claimed.insert(id.to_string());
         }
         if let Some(file) = &worker.prime_session_file {
             claimed.insert(file.to_string_lossy().to_string());
@@ -1393,7 +1396,7 @@ pub fn adopt_prime_identities(
         }
         // Each alias can point at a different daemon. Adopting an id from
         // another installation roster would attach the wrong transcript.
-        let Some(snapshot) = snapshots.get(&worker.harness) else {
+        let Some(snapshot) = snapshots.get(&*worker.harness) else {
             continue;
         };
         if worker.prime_session_id.is_some() {
@@ -1426,13 +1429,13 @@ pub fn adopt_prime_identities(
                 worker.prime_session_id = current.prime_session_id.clone();
                 continue;
             }
-            current.prime_session_file = Some(session_file.clone());
-            current.prime_session_id = Some(session_id.clone());
+            current.prime_session_file = Some(session_file.clone().into());
+            current.prime_session_id = Some(session_id.clone().into());
             if crate::registry::save(root, &current).is_err() {
                 continue;
             }
-            worker.prime_session_file = Some(session_file.clone());
-            worker.prime_session_id = Some(session_id.clone());
+            worker.prime_session_file = Some(session_file.clone().into());
+            worker.prime_session_id = Some(session_id.clone().into());
             claimed.insert(session_id);
             claimed.insert(session_file.to_string_lossy().to_string());
         }
@@ -1467,9 +1470,9 @@ pub fn restart_with(
     let mut candidate = original.clone();
     if let Some(sandbox) = sandbox {
         candidate.sandbox = if sandbox.trim() == "none" {
-            String::new()
+            "".into()
         } else {
-            sandbox
+            sandbox.into()
         };
     }
     if let Some(spec) = mx_tools {
@@ -1618,7 +1621,7 @@ pub fn refresh_statuses(
                 crate::harness::HarnessKind::from_name(&w.harness).status_source()
                     == crate::harness::StatusSource::PrimeRoster
             })
-            .map(|w| w.harness.clone())
+            .map(|w| w.harness.to_string())
             .collect();
         harnesses.sort();
         harnesses.dedup();
@@ -1643,17 +1646,17 @@ pub fn refresh_statuses(
             // An unreachable tmux server is unknown, not exited.
             continue;
         }
-        let key = (socket, worker.session.clone());
+        let key = (socket, worker.session.to_string());
         let pane_live = live.contains(&key);
         let session_present = present.contains(&key);
         if needs_prime_roster(worker) && !is_terminal_status(&worker.status) {
             if let Some(snapshot) = prime_snapshots
-                .get(&worker.harness)
+                .get(&*worker.harness)
                 .filter(|snapshot| snapshot.error.is_none())
             {
                 if crate::prime::has_identity(worker) {
                     if let Some(status) = snapshot.status_for(worker, pane_live) {
-                        worker.status = status.as_str().to_string();
+                        worker.status = status.as_str().into();
                         continue;
                     }
                 }
@@ -1661,16 +1664,16 @@ pub fn refresh_statuses(
         }
         if !session_present {
             if !is_terminal_status(&worker.status) {
-                worker.status = "exited".to_string();
+                worker.status = "exited".into();
             }
             continue;
         }
         if !pane_live {
             if !is_terminal_status(&worker.status) {
-                worker.status = "exited".to_string();
+                worker.status = "exited".into();
             }
-        } else if worker.status == "exited" {
-            worker.status = "waiting".to_string();
+        } else if &*worker.status == "exited" {
+            worker.status = "waiting".into();
         }
     }
     warning
@@ -1751,7 +1754,7 @@ fn respawn_record(
         cfg,
         tmux,
         SpawnRequest {
-            name: old.name.clone(),
+            name: old.name.to_string(),
             harness: harness.name.clone(),
             // A resumed OMP conversation already contains the original task;
             // sending it again would duplicate the prompt.
@@ -1762,35 +1765,35 @@ fn respawn_record(
             {
                 String::new()
             } else {
-                old.task.clone()
+                old.task.to_string()
             },
-            dir: Some(old.dir.clone()),
+            dir: Some(old.dir.to_path_buf()),
             resume,
             fresh,
             created: Some(old.created),
-            orchestrator: Some(old.orchestrator.clone()),
-            parent: Some(old.parent.clone()),
+            orchestrator: Some(old.orchestrator.to_string()),
+            parent: Some(old.parent.to_string()),
             prime_session_file: if prime_resume {
-                old.prime_session_file.clone()
+                old.prime_session_file.clone().map(PathBuf::from)
             } else {
                 None
             },
             prime_session_id: if prime_resume {
-                old.prime_session_id.clone()
+                old.prime_session_id.clone().map(|id| id.to_string())
             } else {
                 None
             },
             // Restart and restore keep the recorded restrictions. Go through
             // `spec()` so an empty allowlist becomes `none` instead of the
             // empty string, which every consumer reads as unrestricted.
-            sandbox: Some(old.sandbox.clone()),
+            sandbox: Some(old.sandbox.to_string()),
             mx_tools: Some(match old.mx_tools.as_ref() {
                 Some(names) => crate::policy::ToolPolicy::from_names(names.iter().cloned()).spec(),
                 // `None` means unrestricted. Passing `None` here would mean
                 // "inherit from the parent" and silently narrow a worker.
                 None => "all".to_string(),
             }),
-            objective: old.objective.clone(),
+            objective: old.objective.to_string(),
         },
     );
     match result {
@@ -1838,7 +1841,7 @@ pub fn restore(root: &Path, cfg: &Config, _tmux: &Tmux) -> Result<Vec<Restored>,
     let workers = crate::registry::list(root)?;
     let mut out = Vec::new();
     for worker in workers {
-        if matches!(worker.status.as_str(), "killed" | "done" | "paused") {
+        if matches!(&*worker.status, "killed" | "done" | "paused") {
             continue;
         }
         let handle = tmux_for(&worker);
@@ -1847,7 +1850,7 @@ pub fn restore(root: &Path, cfg: &Config, _tmux: &Tmux) -> Result<Vec<Restored>,
             Ok(false) => {}
             Err(e) => {
                 out.push(Restored {
-                    name: worker.name,
+                    name: worker.name.to_string(),
                     result: Err(format!(
                         "cannot check tmux session `{}`: {}",
                         display_safe(&worker.session, false),
@@ -1870,7 +1873,7 @@ pub fn restore(root: &Path, cfg: &Config, _tmux: &Tmux) -> Result<Vec<Restored>,
                 _ => continue,
             }
         };
-        if matches!(current.status.as_str(), "killed" | "done" | "paused") {
+        if matches!(&*current.status, "killed" | "done" | "paused") {
             continue;
         }
         let result = respawn_record(root, cfg, &handle, &current, true, false, Some(&current))
@@ -1882,7 +1885,7 @@ pub fn restore(root: &Path, cfg: &Config, _tmux: &Tmux) -> Result<Vec<Restored>,
                 )
             });
         out.push(Restored {
-            name: current.name,
+            name: current.name.to_string(),
             result,
         });
     }
@@ -1938,7 +1941,7 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
     if needs_prime {
         let cfg = Config::load(root)?;
         for worker in subtree.iter().filter(|w| needs_prime_roster(w)) {
-            if prime.contains_key(&worker.harness) {
+            if prime.contains_key(&*worker.harness) {
                 continue;
             }
             let harness = cfg.harness(&worker.harness).ok_or_else(|| {
@@ -1948,13 +1951,13 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
                 )
             })?;
             let snapshot = crate::prime::load(harness);
-            prime.insert(worker.harness.clone(), (harness.clone(), snapshot));
+            prime.insert(worker.harness.to_string(), (harness.clone(), snapshot));
         }
     }
     for worker in subtree {
         if needs_prime_roster(&worker) {
             let (harness, snapshot) = prime
-                .get(&worker.harness)
+                .get(&*worker.harness)
                 .expect("Prime roster loaded for this worker harness");
             if !snapshot.resident_ready {
                 let error = snapshot
@@ -2018,7 +2021,7 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
             }
         } else {
             let mut worker = worker;
-            worker.status = "killed".to_string();
+            worker.status = "killed".into();
             worker.updated = crate::util::now_secs();
             crate::registry::save(root, &worker)?;
         }
@@ -2034,11 +2037,11 @@ pub fn descendants(root: &Path, name: &str) -> Result<Vec<Worker>, String> {
         seen: &mut std::collections::HashSet<String>,
         out: &mut Vec<Worker>,
     ) {
-        for worker in all.iter().filter(|w| w.parent == parent) {
-            if !seen.insert(worker.name.clone()) {
+        for worker in all.iter().filter(|w| &*w.parent == parent) {
+            if !seen.insert(worker.name.to_string()) {
                 continue;
             }
-            walk(all, &worker.name, seen, out);
+            walk(all, &*worker.name, seen, out);
             out.push(worker.clone());
         }
     }
@@ -2105,16 +2108,19 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
     // satisfy the closure would be waste.
     let selected = |w: &Worker| {
         if let Some(slug) = objective.as_ref() {
-            if &w.objective != slug {
+            if &*w.objective != slug.as_str() {
                 return false;
             }
         }
         if let Some(parent) = parent.as_ref() {
-            if &w.parent != parent {
+            if &*w.parent != parent.as_str() {
                 return false;
             }
         }
-        names.as_ref().map(|n| n.contains(&w.name)).unwrap_or(true)
+        names
+            .as_ref()
+            .map(|n| n.iter().any(|name| name.as_str() == &*w.name))
+            .unwrap_or(true)
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
@@ -2129,7 +2135,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
     let mut unknown: Vec<String> = Vec::new();
     if let Some(requested) = &names {
         for name in requested {
-            if !known.iter().any(|w| &w.name == name) {
+            if !known.iter().any(|w| &*w.name == name) {
                 unknown.push(name.clone());
             }
         }
@@ -2149,7 +2155,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
     if let Some(cfg) = prime_cfg.as_ref() {
         for w in known.iter().filter(|w| wants_prime(w)) {
             prime_snapshots
-                .entry(w.harness.clone())
+                .entry(w.harness.to_string())
                 .or_insert_with(|| prime_snapshot(cfg, &w.harness, false));
         }
     }
@@ -2160,7 +2166,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
         // dashboard and `list` show; a dead pane must not read "running".
         let _ = refresh_statuses(root, prime_cfg.as_ref(), _tmux, &mut workers);
         if !unknown.is_empty() {
-            unknown.retain(|name| !workers.iter().any(|w| &w.name == name));
+            unknown.retain(|name| !workers.iter().any(|w| &*w.name == name));
             if !unknown.is_empty() && started.elapsed() >= std::time::Duration::from_secs(2) {
                 return Err(format!(
                     "unknown worker `{}`",
@@ -2177,7 +2183,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
             if let Some(cfg) = prime_cfg.as_ref() {
                 for w in workers.iter().filter(|w| wants_prime(w)) {
                     prime_snapshots
-                        .insert(w.harness.clone(), prime_snapshot(cfg, &w.harness, false));
+                        .insert(w.harness.to_string(), prime_snapshot(cfg, &w.harness, false));
                 }
             }
         }
@@ -2214,29 +2220,32 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
                 if is_finished_status(&w.status) {
                     return false;
                 }
-                let key = (tmux_for(w).socket, w.session.clone());
+                let key = (tmux_for(w).socket, w.session.to_string());
                 if needs_prime_roster(w) {
                     // A Prime session outlives its client pane. Follow the
                     // daemon row; a saved/archived session is not pending. If
                     // the roster failed, fall back to the pane instead of
                     // declaring the worker finished.
-                    return match prime_snapshots.get(&w.harness).and_then(|s| s.as_ref()) {
+                    return match prime_snapshots.get(&*w.harness).and_then(|s| s.as_ref()) {
                         Some(snapshot) if snapshot.error.is_none() => snapshot.row_for(w).is_some(),
                         _ => alive.contains(&key),
                     };
                 }
                 alive.contains(&key)
             })
-            .map(|w| w.name.clone())
+            .map(|w| w.name.to_string())
             .collect();
-        let mut settled = Vec::new();
+        let mut settled: Vec<Box<str>> = Vec::new();
         let now = std::time::Instant::now();
-        for w in workers.iter().filter(|w| pending.contains(&w.name)) {
-            let key = (tmux_for(w).socket, w.session.clone());
+        for w in workers
+            .iter()
+            .filter(|w| pending.iter().any(|name| name.as_str() == &*w.name))
+        {
+            let key = (tmux_for(w).socket, w.session.to_string());
             let handle = handles.get(&key.0).cloned().unwrap_or_else(|| tmux_for(w));
             if needs_prime_roster(w) {
                 let Some(row) = prime_snapshots
-                    .get(&w.harness)
+                    .get(&*w.harness)
                     .and_then(|snapshot| snapshot.as_ref())
                     .and_then(|snapshot| snapshot.row_for(w))
                 else {
@@ -2250,7 +2259,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
                     crate::prime::status_for_row(row, alive.contains(&key)),
                     crate::prime::PrimeStatus::Waiting | crate::prime::PrimeStatus::Paused
                 );
-                match last_prime_state.get(&w.name) {
+                match last_prime_state.get(&*w.name) {
                     Some((previous, since)) if *previous == state && idle => {
                         if idle_settle
                             && now.duration_since(*since) >= std::time::Duration::from_secs(6)
@@ -2259,7 +2268,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
                         }
                     }
                     _ => {
-                        last_prime_state.insert(w.name.clone(), (state, now));
+                        last_prime_state.insert(w.name.to_string(), (state, now));
                     }
                 }
                 continue;
@@ -2272,20 +2281,20 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
             else {
                 continue;
             };
-            match last_hash.get(&w.name) {
+            match last_hash.get(&*w.name) {
                 Some((h, since)) if *h == hash => {
                     if idle_settle && now.duration_since(*since) >= std::time::Duration::from_secs(6) {
                         settled.push(w.name.clone());
                     }
                 }
                 _ => {
-                    last_hash.insert(w.name.clone(), (hash, now));
+                    last_hash.insert(w.name.to_string(), (hash, now));
                 }
             }
         }
         let still_working: Vec<String> = pending
             .iter()
-            .filter(|n| !settled.contains(n))
+            .filter(|n| !settled.iter().any(|s| &**s == n.as_str()))
             .cloned()
             .collect();
         // An unresolved name outranks an empty pending set: reporting
@@ -2307,7 +2316,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
                 .iter()
                 .filter(|w| selected(w))
                 .filter(|w| is_finished_status(&w.status) || settled.contains(&w.name))
-                .map(|w| w.name.clone())
+                .map(|w| w.name.to_string())
                 .collect();
             let summary: Vec<String> = workers
                 .iter()
@@ -2376,7 +2385,7 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
             .ok_or_else(|| {
                 format!("agent `{}` does not exist", display_safe(name, false))
             })?;
-        agent.status = status.to_string();
+        agent.status = status.into();
         agent.updated = crate::util::now_secs();
         crate::registry::save(root, &agent)?;
         Ok(agent)
@@ -2398,7 +2407,7 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
             // channel file is writable in the sandbox.
             crate::registry::write_status_channel(root, name, status).map_err(|_| first.clone())?;
             let mut agent = crate::registry::find(root, name)?.ok_or(first)?;
-            agent.status = status.to_string();
+            agent.status = status.into();
             agent.updated = crate::util::now_secs();
             Ok(agent)
         }
@@ -2468,7 +2477,7 @@ pub fn send_as(
             display_safe(name, false)
         ));
     }
-    agent.status = "running".to_string();
+    agent.status = "running".into();
     agent.updated = crate::util::now_secs();
     crate::registry::save(root, &agent)?;
     // Only a landed send is logged, and the log line lands in the same
@@ -2481,24 +2490,22 @@ pub fn send_as(
     Ok(agent)
 }
 
-pub fn orchestrator_session(root: &Path, cfg: &Config, tmux: &Tmux) -> String {
+/// The orchestrator for a spawn that has already listed the registry.
+pub fn orchestrator_session_among(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
     if !cfg.general.orchestrator_session.trim().is_empty() {
         return cfg.general.orchestrator_session.trim().to_string();
     }
-    orchestrator_from_env_or_tmux(root, tmux)
+    orchestrator_from_env_or_tmux(cfg, tmux, known)
 }
 
 pub fn orchestrator_session_for_tui(tmux: &Tmux, root: &Path) -> String {
-    if let Ok(cfg) = Config::load(root) {
-        if !cfg.general.orchestrator_session.trim().is_empty() {
-            return cfg.general.orchestrator_session.trim().to_string();
-        }
-    }
-    orchestrator_from_env_or_tmux(root, tmux)
+    let cfg = Config::load(root).unwrap_or_default();
+    let listed = crate::registry::list(root).unwrap_or_default();
+    orchestrator_session_among(&cfg, tmux, &listed)
 }
 
 /// The fallbacks both a spawn and the dashboard share.
-fn orchestrator_from_env_or_tmux(root: &Path, tmux: &Tmux) -> String {
+fn orchestrator_from_env_or_tmux(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
     // An agent's env carries the orchestrator it was started from. It is more
     // reliable than the current tmux client session, which is whatever the
     // user happens to be looking at (often the dashboard).
@@ -2513,34 +2520,23 @@ fn orchestrator_from_env_or_tmux(root: &Path, tmux: &Tmux) -> String {
     // its sibling, so only a session mx does not manage may answer here.
     if crate::tmux::inside_tmux() {
         let current = tmux.current_session().unwrap_or_default();
-        if !current.is_empty() && !is_agent_session(root, &current) {
+        if !current.is_empty() && !known.iter().any(|a| a.session.as_ref() == current) {
             return current;
         }
     }
     // Outside tmux, `display-message` has no client. With a single session,
     // that session is the obvious home; with several, ask the config instead
     // of guessing.
-    unmanaged_session(tmux, root)
+    unmanaged_session(cfg, tmux, known)
 }
 
-fn is_agent_session(root: &Path, session: &str) -> bool {
-    crate::registry::list(root)
-        .map(|agents| agents.iter().any(|a| a.session == session))
-        .unwrap_or(false)
-}
-
-fn unmanaged_session(tmux: &Tmux, root: &Path) -> String {
-    let prefix = Config::load(root)
-        .map(|c| c.general.session_prefix)
-        .unwrap_or_else(|_| "mx-".to_string());
-    let known: Vec<String> = crate::registry::list(root)
-        .map(|agents| agents.into_iter().map(|a| a.session).collect())
-        .unwrap_or_default();
+fn unmanaged_session(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
+    let prefix = &cfg.general.session_prefix;
     let mut candidates: Vec<String> = tmux
         .sessions()
         .into_iter()
         .map(|s| s.name)
-        .filter(|name| !name.starts_with(&prefix) && !known.iter().any(|k| k == name))
+        .filter(|name| !name.starts_with(prefix) && !known.iter().any(|k| k.session.as_ref() == name))
         .collect();
     if candidates.len() == 1 {
         candidates.remove(0)

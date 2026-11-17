@@ -119,16 +119,51 @@ impl Tmux {
             return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
         }
         let target = format!("={}:", name);
-        let _ = self.run(["set-option", "-w", "-t", &target, "remain-on-exit", "on"]);
         let session_target = format!("={}", name);
-        for (k, v) in envs {
-            let out = self.run(["set-environment", "-t", &session_target, k, v])?;
+        // One tmux command per variable cost a fork each (twelve forks, ~15 ms
+        // apiece, is most of a spawn). tmux separates chained commands with a
+        // bare `;` argument, so the whole option and environment setup is a
+        // single round trip. A value that is exactly `;` would be read as a
+        // separator, so such a value falls back to one call per variable.
+        if envs.iter().any(|(k, v)| k == ";" || v == ";") {
+            let _ = self.run(["set-option", "-w", "-t", &target, "remain-on-exit", "on"]);
+            for (k, v) in envs {
+                let out = self.run(["set-environment", "-t", &session_target, k, v])?;
+                if !out.status.success() {
+                    let _ = self.run(["kill-session", "-t", &session_target]);
+                    return Err(format!(
+                        "cannot set {}: {}",
+                        crate::util::display_safe(k, false),
+                        crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
+                    ));
+                }
+            }
+        } else {
+            let mut setup: Vec<String> = vec![
+                "set-option".to_string(),
+                "-w".to_string(),
+                "-t".to_string(),
+                target.clone(),
+                "remain-on-exit".to_string(),
+                "on".to_string(),
+            ];
+            for (k, v) in envs {
+                setup.push(";".to_string());
+                setup.push("set-environment".to_string());
+                setup.push("-t".to_string());
+                setup.push(session_target.clone());
+                setup.push(k.clone());
+                setup.push(v.clone());
+            }
+            let out = self.run(&setup)?;
             if !out.status.success() {
                 let _ = self.run(["kill-session", "-t", &session_target]);
                 return Err(format!(
-                    "cannot set {}: {}",
-                    crate::util::display_safe(k, false),
-                    crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
+                    "cannot configure session options: {}",
+                    crate::util::display_safe(
+                        String::from_utf8_lossy(&out.stderr).trim(),
+                        false
+                    )
                 ));
             }
         }
@@ -145,9 +180,14 @@ impl Tmux {
             let started = std::time::Instant::now();
             let mut dead = false;
             let mut status_out = None;
+            // A successful `list-panes -t =NAME:` already proves the session
+            // outlived its harness, so the closing `has-session` is only
+            // needed when every probe in the loop failed.
+            let mut observed = false;
             for attempt in 0..8 {
                 if let Ok(status) = self.run(["list-panes", "-t", &target, "-F", "#{pane_dead}"]) {
                     if status.status.success() {
+                        observed = true;
                         let sample_dead = String::from_utf8_lossy(&status.stdout)
                             .lines()
                             .any(|line| line.trim() == "1");
@@ -180,6 +220,9 @@ impl Tmux {
                             .join(" | ")
                     ));
                 }
+            }
+            if observed {
+                return Ok(());
             }
         }
         if !self.has_session(name) {

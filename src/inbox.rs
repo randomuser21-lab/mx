@@ -139,7 +139,7 @@ pub fn outbox_path(worker: &Worker) -> PathBuf {
     worker
         .dir
         .join("sandbox")
-        .join(&worker.name)
+        .join(&*worker.name)
         .join("OUTBOX.jsonl")
 }
 
@@ -489,21 +489,21 @@ mod tests {
         Worker {
             name: name.into(),
             harness: "claude".into(),
-            task: String::new(),
-            dir: root.to_path_buf(),
-            session: format!("mx-{name}"),
+            task: "".into(),
+            dir: root.into(),
+            session: format!("mx-{name}").into(),
             created: 1,
             updated: 1,
             status: "running".into(),
-            orchestrator: String::new(),
-            parent: String::new(),
+            orchestrator: "".into(),
+            parent: "".into(),
             depth: 0,
-            socket: String::new(),
+            socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new(),
+            sandbox: "".into(),
             mx_tools: None,
-            objective: String::new(),
+            objective: "".into(),
         }
     }
 
