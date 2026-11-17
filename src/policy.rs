@@ -30,7 +30,7 @@ const STATUS_TOOL: &str = "set_worker_status";
 pub const STATUS_SELF: &str = "set_worker_status:self";
 
 /// Names accepted by `--mx-tools` in canonical order. `TOOL_NAMES` stays the
-/// nine MCP tools so `tools/list` and per-harness wiring do not advertise a
+/// ten MCP tools so `tools/list` and per-harness wiring do not advertise a
 /// tool the server cannot serve.
 pub fn known_tools() -> Vec<&'static str> {
     TOOL_NAMES
@@ -258,8 +258,9 @@ pub fn tool_for_command<'a>(
         "children" => Some("message_children"),
         "capture" | "tail" | "read" => Some("read_worker"),
         // The inbox is a second way to read a worker's report, so it needs
-        // the same capability as `capture`.
-        "inbox" => Some("read_worker"),
+        // the same capability as `capture`; the outbound message log is a
+        // third way to read one.
+        "inbox" | "messages" => Some("read_worker"),
         "status" => Some("set_worker_status"),
         // A worker's own result report is a message to its parent, and the
         // parent reads it back with `read_worker`. Mapping it to
@@ -274,6 +275,8 @@ pub fn tool_for_command<'a>(
         // worker allowed to run them can take over the orchestrator's
         // terminal, so they are one navigation capability.
         "back" | "home" | "open" | "attach" | "go" => Some(NAVIGATE),
+        // One message to every live worker of a scope, so it is gated as
+        // the tool it serves.
         "send" | "message" => match (target, parent) {
             (Some(target), Some(parent)) if target == parent => Some("message_parent"),
             _ => Some("message_worker"),

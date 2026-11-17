@@ -61,6 +61,7 @@ around the function, not the file.
 | `src/policy.rs` | 400 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
 | `src/sandbox.rs` | 1010 | bubblewrap profile parsing and argv construction | changing isolation, mounts, network, or socket masking |
 | `src/inbox.rs` | 660 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor | changing worker reporting or cursor semantics |
+| `src/messages.rs` | 490 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline | changing what a send records or how a worker's messages are replayed |
 | `src/objective.rs` | 155 | shared objective document: slug, `.multiplexeur/objectives/<slug>.md`, brief text | changing how a team shares one goal |
 | `src/prime.rs` | 790 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
 | `src/util.rs` | 921 | slug, fnv1a, atomic write, shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |

@@ -4,6 +4,7 @@ mod inbox;
 mod log;
 mod mcp;
 mod mcpconfig;
+mod messages;
 mod objective;
 mod policy;
 mod prime;
@@ -45,6 +46,8 @@ Usage:
   mx worker capture NAME    read a worker terminal
   mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
                              read what workers wrote to their OUTBOX.jsonl
+  mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
+                             read what callers messaged to workers
   mx worker status NAME STATE  running|waiting|done|error|paused|killed
   mx worker status done     (from a worker: uses MX_AGENT)
   mx worker submit-result [--ok|--fail] [--summary TEXT]
@@ -109,6 +112,7 @@ Usage:
   mx worker capture NAME [--lines N] [--json]
                                              read a worker's terminal
   mx worker inbox [NAME] [--all] [--json]    read what workers reported
+  mx worker messages [NAME] [--all] [--json] read what was messaged to workers
   mx worker status NAME STATE                running|waiting|done|error|paused|killed
   mx worker submit-result [--ok|--fail] ...  record a result and set the status
   mx worker wait [NAME...] [--objective NAME] [--parent NAME]
@@ -283,6 +287,28 @@ appeared since the last read and stores its position in
 A half-written line (no newline yet) waits. A malformed line comes back with
 "json": null and raises "skipped". A missing file reads as empty, and a
 truncated one resets the cursor with a warning.
+"#;
+
+const WORKER_MESSAGES_HELP: &str = r#"mx worker messages — read what callers messaged a worker
+
+Usage:
+  mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
+
+Every message `mx worker send` (and every mx messaging tool) delivers to a
+worker is appended to .multiplexeur/workers/<stem>.messages.jsonl, one JSON
+line per message: {"ts":..., "from":..., "to":..., "text":..., "kind":"message"}.
+This reads that log back. The cursor discipline is the inbox's: a plain read
+advances the stored position (.multiplexeur/workers/<stem>.messages.cursor),
+--since replays from a cursor without consuming, --reset starts over.
+
+  --all     every worker that has a message log; --json returns a dict per worker
+  --json    machine-readable output
+  --since   replay from a cursor without moving the stored one
+  --reset   start over from the beginning
+
+A failed send writes nothing: the log records deliveries, not intents. Run
+inside a worker, it is gated like read_worker (the `messages` arm of the
+CLI gate).
 "#;
 
 const WORKER_STATUS_HELP: &str = r#"mx worker status — update a worker's status
@@ -573,6 +599,7 @@ fn command_help(path: &[&str]) -> Option<String> {
         ("worker" | "workers", Some("send" | "message")) => WORKER_SEND_HELP,
         ("worker" | "workers", Some("capture" | "tail" | "read")) => WORKER_CAPTURE_HELP,
         ("worker" | "workers", Some("inbox")) => WORKER_INBOX_HELP,
+        ("worker" | "workers", Some("messages")) => WORKER_MESSAGES_HELP,
         ("worker" | "workers", Some("status")) => WORKER_STATUS_HELP,
         ("worker" | "workers", Some("submit-result" | "submit_result" | "submit")) => {
             WORKER_SUBMIT_HELP
@@ -856,6 +883,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "send" | "message" => cmd_send(&root, &tmux, sub_args),
                 "capture" | "tail" | "read" => cmd_capture(&root, &tmux, sub_args),
                 "inbox" => cmd_inbox(&root, sub_args),
+                "messages" => cmd_messages(&root, sub_args),
                 "status" => cmd_status(&root, sub_args),
                 "submit-result" | "submit_result" | "submit" => {
                     cmd_submit_result(&root, sub_args)
@@ -864,7 +892,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "wait" => cmd_wait(&root, &tmux, sub_args),
                 "kill" | "rm" | "delete" => cmd_kill(&root, &tmux, sub_args),
                 other => Err(format!(
-                    "unknown worker subcommand `{}`{}\n\n  mx worker list|spawn|open|send|capture|inbox|status|wait|restart|kill\n  mx worker --help shows every subcommand\n",
+                    "unknown worker subcommand `{}`{}\n\n  mx worker list|spawn|open|send|capture|inbox|messages|status|wait|restart|kill\n  mx worker --help shows every subcommand\n",
                     util::display_safe(other, false),
                     unimplemented_worker_hint(other)
                 )),
@@ -2179,6 +2207,143 @@ fn print_inbox_lines(name: &str, outcome: &inbox::Outcome, out: &mut impl std::i
     }
     let _ = out.flush();
 }
+
+/// `mx worker messages NAME`: read what callers messaged this worker, as
+/// `worker::send` appended it to the message log. The same surface as
+/// `read_worker` with `messages: true`: a stored cursor advances on a plain
+/// read, `--since` replays without consuming, `--reset` starts over.
+fn cmd_messages(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut name: Option<String> = None;
+    let mut all = false;
+    let mut json = false;
+    let mut since: Option<inbox::Cursor> = None;
+    let mut reset = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => {
+                all = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--reset" => {
+                reset = true;
+                i += 1;
+            }
+            "--since" => {
+                let value = args.get(i + 1).ok_or("--since needs a cursor")?;
+                since = Some(inbox::Cursor::decode(value)?);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown messages option `{}`\n\nusage: mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]",
+                    util::display_safe(other, false)
+                ))
+            }
+            other => {
+                if name.is_some() {
+                    return Err("mx worker messages takes one worker name".to_string());
+                }
+                name = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let options = inbox::Options {
+        since,
+        reset,
+        persist: since.is_none(),
+    };
+    if since.is_some() && all {
+        return Err("--since takes one worker; it cannot be combined with --all".to_string());
+    }
+    if name.is_some() && all {
+        return Err("mx worker messages takes a name or --all, not both".to_string());
+    }
+    if since.is_some() && reset {
+        return Err("--since and --reset both choose a starting point; use one".to_string());
+    }
+    if all {
+        let mut results = Vec::new();
+        for worker in registry::list(root)? {
+            if !messages::has_log(root, &worker.name) {
+                continue;
+            }
+            let outcome = messages::read(root, &worker, &options)?;
+            for warning in &outcome.warnings {
+                log::warning("messages", warning);
+            }
+            results.push((worker.name.clone(), outcome));
+        }
+        if json {
+            let items: Vec<String> = results
+                .iter()
+                .map(|(name, outcome)| {
+                    format!(
+                        "{}:{{\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
+                        registry::json_string(name),
+                        outcome
+                            .cursor
+                            .as_ref()
+                            .map(|c| registry::json_string(c))
+                            .unwrap_or_else(|| "null".to_string()),
+                        outcome.lines_json(),
+                        outcome.skipped
+                    )
+                })
+                .collect();
+            println!("{{\"workers\":{{{}}}}}", items.join(","));
+        } else {
+            for (name, outcome) in &results {
+                print_inbox_lines(name, outcome, &mut std::io::stdout());
+            }
+        }
+        return Ok(0);
+    }
+    let name = name.ok_or("mx worker messages needs a worker name or --all")?;
+    let worker = registry::find(root, &name)?.ok_or_else(|| {
+        format!(
+            "unknown worker '{}'",
+            util::display_safe(&name, false)
+        )
+    })?;
+    let outcome = messages::read(root, &worker, &options)?;
+    for warning in &outcome.warnings {
+        log::warning("messages", warning);
+    }
+    if json {
+        println!(
+            "{{\"name\":{},\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
+            registry::json_string(&worker.name),
+            outcome
+                .cursor
+                .as_ref()
+                .map(|c| registry::json_string(c))
+                .unwrap_or_else(|| "null".to_string()),
+            outcome.lines_json(),
+            outcome.skipped
+        );
+    } else {
+        // Human output distinguishes "nothing new" (silence) from "this
+        // worker was never messaged", which JSON consumers read from the
+        // null cursor instead.
+        if outcome.present {
+            print_inbox_lines(&worker.name, &outcome, &mut std::io::stdout());
+        } else {
+            println!(
+                "{}: no messages yet ({})",
+                util::display_safe(&worker.name, false),
+                util::display_safe(&outcome.path.display().to_string(), false)
+            );
+        }
+    }
+    Ok(0)
+}
+
 
 fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];

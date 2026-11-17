@@ -2017,8 +2017,7 @@ fn omp_extension_carries_the_brief_and_headless_approvals() {
         source.contains("code === 0 ? stdout.trim()"),
         "runMx must keep stderr out of successful JSON output"
     );
-    // `spawn_team` adds a sixth approved tool: every registered tool must
-    // carry an explicit headless approval.
+    // tool must carry an explicit headless approval.
     assert_eq!(source.matches("approval: { tier:").count(), 6);
     // The prompt must list what this session registered. A hand-written
     // inventory here named tools the worker's policy refuses (and would drift
@@ -4351,3 +4350,81 @@ fn waiting_on_an_objective_nobody_uses_is_an_error() {
     assert!(err.contains("no worker matches"), "{err}");
     assert!(err.contains("ghost"), "{err}");
 }
+#[test]
+fn messages_verb_reads_the_log_and_honours_the_cursor() {
+    let p = Project::new("messages-verb");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    // Nothing was ever sent: an empty read, not an error.
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+    assert!(out.contains("\"cursor\":null"), "{out}");
+
+    // A send lands. Its record names from (empty: the orchestrator's CLI),
+    // to and the text.
+    let (ok, _, err) = p.run(&["worker", "send", "kid", "hello there"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"kind\":\"message\""), "{out}");
+    assert!(out.contains("\"from\":\"\""), "{out}");
+    assert!(out.contains("\"to\":\"kid\""), "{out}");
+    assert!(out.contains("hello there"), "{out}");
+    let cursor = out
+        .split("\"cursor\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("a cursor came back");
+
+    // A plain read consumed it.
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "cursor did not advance: {out}");
+
+    // One more message lands; the stored cursor still sits before it.
+    let (ok, _, err) = p.run(&["worker", "send", "kid", "second note"]);
+    assert!(ok, "{err}");
+    // --since replays everything after the first cursor without moving the
+    // stored position, so the consuming read after it still owns the new
+    // message.
+    let (ok, out, err) = p.run(&[
+        "worker", "messages", "kid", "--json", "--since", cursor,
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("second note"), "{out}");
+    assert!(!out.contains("hello there"), "the replay began after line 1: {out}");
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("second note"),
+        "the replay disturbed the stored cursor: {out}"
+    );
+    // And now it is consumed.
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+}
+
+#[test]
+fn a_failed_send_writes_nothing_to_the_message_log() {
+    let p = Project::new("messages-failed");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "live", "--task", "x"]);
+    assert!(ok, "{err}");
+    // A send to a worker that never existed fails, and writes nothing.
+    let (ok, _, err) = p.run(&["worker", "send", "ghost", "hello"]);
+    assert!(!ok);
+    let (ok, out, err) = p.run(&["worker", "messages", "live", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+}
+
+/// True when any `send-keys` line targeted this worker's session.
+fn sent_any(log: &str, name: &str) -> bool {
+    log.lines()
+        .any(|l| l.starts_with("send-keys") && l.contains(&format!("=mx-{}:", name)))
+}
+

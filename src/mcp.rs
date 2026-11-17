@@ -416,6 +416,42 @@ impl Server {
                         outcome.lines_json()
                     ));
                 }
+                // `messages: true` reads the other direction: what callers
+                // typed into this worker, as `worker::send` logged it. The
+                // same cursor discipline as the inbox (complete lines only,
+                // `since` replays without consuming) over a separate cursor
+                // file keyed to the message log.
+                let messages_flag = args
+                    .and_then(|a| obj_get(a, "messages"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if messages_flag {
+                    let since = optional_string_arg(args, "since")?
+                        .map(|text| crate::inbox::Cursor::decode(&text))
+                        .transpose()?;
+                    let options = crate::inbox::Options {
+                        since,
+                        reset: false,
+                        persist: since.is_none(),
+                    };
+                    let outcome = crate::messages::read(&self.root, &a, &options)?;
+                    for warning in &outcome.warnings {
+                        crate::log::warning("mcp messages", warning);
+                    }
+                    return Ok(format!(
+                        "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\nMessages: {}\nCursor: {}\n\n{}",
+                        crate::util::display_safe(&a.name, false),
+                        crate::util::display_safe(&a.harness, false),
+                        a.status_label(),
+                        crate::util::display_safe(&a.task, false),
+                        crate::util::display_safe(&outcome.path.display().to_string(), false),
+                        outcome
+                            .cursor
+                            .clone()
+                            .unwrap_or_else(|| "null".to_string()),
+                        outcome.lines_json()
+                    ));
+                }
                 // has_session is true for a dead pane too (remain-on-exit),
                 // and capturing that pane returns the harness final output.
                 let target = crate::worker::tmux_for(&a);
@@ -535,7 +571,7 @@ impl Server {
                 }
                 Ok(report)
             }
-            "set_worker_status" => {
+                        "set_worker_status" => {
                 let name = string_arg(args, "name")?;
                 // `:self` is enforced against the identity the server was
                 // started with, not against a value the worker can send.
@@ -737,11 +773,11 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
         r#"{"name":"spawn_team","description":"Start several workers at once for one objective: one call, one batch, one report naming which members were created and which were not. Use it instead of calling spawn_worker in a loop when the work is a fan-out. Every member is checked before the first session starts, so a bad name, a duplicate, an unknown harness or a Prime worker fails the whole call; a failure after that point leaves the earlier members running and says so in `failed`.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Shared objective for the whole team: the text of .multiplexeur/objectives/NAME.md is folded into every member's brief. Write one with `mx objective write NAME TEXT`."},"directory":{"type":"string","description":"Working directory shared by every member (default: the project root)"},"sandbox":{"type":"string","description":"Sandbox profile for every member, or none"},"mx_tools":{"type":"string","description":"mx tool policy for every member; a member may override it with its own narrower value"},"harness":{"type":"string","description":"Harness for every member that names none (default: general.default_harness)"},"workers":{"type":"array","description":"One entry per worker","items":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, unique inside the team"},"task":{"type":"string","description":"What this member must do"},"harness":{"type":"string","description":"Harness name (default: general.default_harness)"},"mx_tools":{"type":"string","description":"Narrower mx tool policy for this member only"}},"required":["name","task"]}}},"required":["workers"]}}"#,
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop. names picks workers explicitly; objective/parent select a whole team and never settle on idle output on their own, so a wave is reported done only when its members really reported.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"},"description":"Worker names to wait for; omit to wait for every worker"},"objective":{"type":"string","description":"Wait for every worker of this objective, resolved on each check so a worker spawned mid-wait joins"},"parent":{"type":"string","description":"Wait for the direct children of this worker name; an empty string waits for the root workers"},"idle_settle":{"type":"boolean","description":"Treat stable terminal output as finished after a few seconds. Defaults to true for an explicit list or no selector, false for a scoped (objective/parent) wait."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Keep only the workers of this shared objective"},"parent":{"type":"string","description":"Keep only the workers whose parent is this worker; use an empty string for the root workers"}}}}"#,
-        r#"{"name":"read_worker","description":"Read an mx worker: its current terminal output, or with inbox:true the structured result lines it appended to its outbox (each line returned exactly once).","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Worker name"},"inbox":{"type":"boolean","description":"Read the worker's OUTBOX.jsonl reports instead of its terminal"},"since":{"type":"string","description":"Optional inbox cursor from an earlier read; replays from there without advancing the stored position"}},"required":["name"]}}"#,
+        r#"{"name":"read_worker","description":"Read an mx worker: its current terminal output, or with inbox:true the structured result lines it appended to its outbox (each line returned exactly once).","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Worker name"},"inbox":{"type":"boolean","description":"Read the worker's OUTBOX.jsonl reports instead of its terminal"},"since":{"type":"string","description":"Optional inbox cursor from an earlier read; replays from there without advancing the stored position"},"messages":{"type":"boolean","description":"Read what you messaged this worker instead of its terminal: the message log `worker::send` appends to. Same cursor discipline as inbox"}},"required":["name"]}}"#,
         r#"{"name":"message_worker","description":"Send a message to a running mx worker session.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"message":{"type":"string"}},"required":["name","message"]}}"#,
         r#"{"name":"message_parent","description":"Send a message to the worker that spawned this session. Use it to report progress or ask a question without knowing the parent name.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
         r#"{"name":"message_children","description":"Send one message to the workers below this session: its direct children by default, or its whole subtree with depth.","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"depth":{"type":"integer","minimum":1,"description":"How many parent hops down to address; 1 is the direct children (default)"}},"required":["message"]}}"#,
-        r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error, paused or killed.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused","killed"]}},"required":["name","status"]}}"#,
+                r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error, paused or killed.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused","killed"]}},"required":["name","status"]}}"#,
     ];
     debug_assert_eq!(tools.len(), crate::mcpconfig::TOOL_NAMES.len());
     // Keep the declaration and the policy in the same order so a filtered
@@ -899,7 +935,7 @@ mod tests {
         )
         .and_then(Value::as_object)
         .unwrap();
-        for key in ["name", "inbox", "since"] {
+        for key in ["name", "inbox", "since", "messages"] {
             assert!(
                 obj_get(read_props, key).is_some(),
                 "read_worker schema lacks `{}`",

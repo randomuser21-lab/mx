@@ -286,18 +286,26 @@ export default function mxExtension(pi: ExtensionAPI) {
     parameters: z.object({
       name: z.string().describe("Worker name"),
       inbox: z.boolean().optional().describe("Read OUTBOX.jsonl reports instead of the terminal"),
+      messages: z
+        .boolean()
+        .optional()
+        .describe("Read what callers messaged this worker, from its message log"),
       since: z
         .string()
         .optional()
-        .describe("Inbox cursor from an earlier read; replays without moving the stored position"),
+        .describe("Inbox or message cursor from an earlier read; replays without moving the stored position"),
     }),
     approval: "read",
     loadMode: "essential",
     async execute(_id, params, signal, _onUpdate, ctx) {
       const args = params.inbox
         ? [...rootArgs(), "worker", "inbox", params.name, "--json"]
-        : [...rootArgs(), "worker", "capture", params.name];
-      if (params.inbox && params.since) args.push("--since", params.since);
+        : params.messages
+          ? [...rootArgs(), "worker", "messages", params.name, "--json"]
+          : [...rootArgs(), "worker", "capture", params.name];
+      if ((params.inbox || params.messages) && params.since) {
+        args.push("--since", params.since);
+      }
       const result = await runMx(args, ctx.cwd || base, signal);
       return {
         content: [{ type: "text", text: result.output }],
@@ -437,6 +445,7 @@ export default function mxExtension(pi: ExtensionAPI) {
       };
     },
   });
+
 
   registerTool({
     name: "wait_workers",

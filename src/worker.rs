@@ -1001,6 +1001,7 @@ fn within(all: &[Worker], ancestor: &str, name: &str, depth: u64) -> bool {
     false
 }
 
+
 /// The workers below `ancestor`, at most `depth` parent hops down.
 ///
 /// depth 1 is the direct children. A larger value reaches a subtree, which is
@@ -1635,8 +1636,9 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
                 }
             }
             crate::registry::remove(root, name)?;
-            // Also clean the cursor: the record this worker owned is gone.
+            // Also clean the cursors: the record this worker owned is gone.
             crate::inbox::remove_cursor(root, name)?;
+            crate::messages::forget(root, name)?;
             return Ok(());
         }
         None => {
@@ -1733,6 +1735,7 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
             // The record is gone, so its inbox cursor would be an orphan:
             // a later worker reusing the name must start from a clean slate.
             crate::inbox::remove_cursor(root, &worker.name)?;
+            crate::messages::forget(root, &worker.name)?;
             if crate::harness::HarnessKind::from_name(&worker.harness).is_omp() {
                 // Keep the transcript on plain kill so restart can resume it,
                 // but a forgotten worker must not leak a conversation into a
@@ -2135,26 +2138,75 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
 ///
 /// Both the CLI `send` and the MCP `message_worker` tool call this: doing
 /// `find` + `send_text` + `save` by hand could resurrect a record that a
-/// concurrent kill removed in between.
+/// concurrent kill removed in between. The caller is unattributed (empty
+/// `from`): the message log distinguishes it from a named sender.
 pub fn send(root: &Path, _tmux: &Tmux, name: &str, text: &str) -> Result<Worker, String> {
+    send_as(root, _tmux, name, "", text)
+}
+
+/// Send with the sender named. Every surface that knows who is speaking
+/// calls this instead of [`send`]: the MCP tools pass their agent name, a
+/// broadcast passes the caller, and the bare CLI has nothing to say.
+///
+/// The sequence is locked at both ends and open in the middle: find and
+/// gate under the lock, `send_text` outside it, then re-find and save
+/// under a fresh lock. The open middle is what lets a broadcast run its
+/// sends concurrently — `send_text` waits out a measured 100 ms Enter
+/// gap, and holding the project lock across it would serialise a whole
+/// fan-out. The re-find is the kill guard: a record killed while the text
+/// was typing is gone when we come back, and the send reports `not
+/// running` instead of saving a resurrection.
+pub fn send_as(
+    root: &Path,
+    _tmux: &Tmux,
+    name: &str,
+    from: &str,
+    text: &str,
+) -> Result<Worker, String> {
     if text.trim().is_empty() {
         return Err("message cannot be empty".to_string());
     }
+    let gate = {
+        let _lock = crate::registry::lock(root)?;
+        let agent = crate::registry::find(root, name)?.ok_or_else(|| {
+            format!("worker `{}` does not exist", display_safe(name, false))
+        })?;
+        let target = tmux_for(&agent);
+        if !target.session_live(&agent.session) {
+            return Err(format!(
+                "worker `{}` is not running",
+                display_safe(&agent.name, false)
+            ));
+        }
+        (target, agent.session.clone())
+    };
+    // No lock held here: the 100 ms gap and the tmux forks of a fan-out
+    // all overlap in this window.
+    gate.0.send_text(&gate.1, text)?;
     let _lock = crate::registry::lock(root)?;
     let mut agent = crate::registry::find(root, name)?.ok_or_else(|| {
-        format!("worker `{}` does not exist", display_safe(name, false))
+        // Killed while the text was typing. The text may be sitting in a
+        // dead pane, but the record is gone: fail rather than resurrect.
+        format!("worker `{}` is not running", display_safe(name, false))
     })?;
-    let target = tmux_for(&agent);
-    if !target.session_live(&agent.session) {
+    if agent.session != gate.1 {
+        // Some other worker now owns the name; our text landed elsewhere
+        // and this record is not ours to touch.
         return Err(format!(
             "worker `{}` is not running",
-            display_safe(&agent.name, false)
+            display_safe(name, false)
         ));
     }
-    target.send_text(&agent.session, text)?;
     agent.status = "running".to_string();
     agent.updated = crate::util::now_secs();
     crate::registry::save(root, &agent)?;
+    // Only a landed send is logged, and the log line lands in the same
+    // locked window as the save, so a kill cannot split them.
+    if let Err(e) = crate::messages::append(root, name, from, text) {
+        // The delivery happened; the log is a convenience and must not
+        // fail it after the fact.
+        eprintln!("warning: {e}");
+    }
     Ok(agent)
 }
 

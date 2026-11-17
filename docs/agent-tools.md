@@ -32,7 +32,7 @@ request is a JSON-RPC `-32602` instead.
 | `spawn_team` | `workers` (required array of `{name, task, harness?, mx_tools?}`); `objective`, `directory`, `sandbox`, `mx_tools` (optional) | Start a whole team in one call: every member shares the parent, the directory, the objective and the default tool policy. Returns `{"created": [...], "failed": [...]}`; see below for the partial-failure contract. |
 | `wait_workers` | `names` (string array, optional), `objective`, `parent`, `idle_settle` (optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
 | `list_workers` | `objective`, `parent` (optional) | Every worker in the project as JSON, with refreshed statuses. Either filter narrows the list before the status probe, so a big team does not pay for the members you did not ask about. |
-| `read_worker` | `name` (required); `inbox`, `since` (optional) | The last 80 lines of a worker's terminal, sanitized. With `inbox: true`, the result lines it appended to its outbox since the stored cursor - each returned once. |
+| `read_worker` | `name` (required); `inbox`, `messages`, `since` (optional) | The last 80 lines of a worker's terminal, sanitized. With `inbox: true`, the result lines it appended to its outbox since the stored cursor - each returned once. With `messages: true`, the messages delivered to it since that cursor, from the log `send` appends to. |
 | `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. |
 | `message_parent` | `message` | Message the worker that spawned this session, without knowing its name. |
 | `message_children` | `message`, `depth` (optional, default 1) | One message to the children of this session: its direct children, or with `depth` N every worker N parent hops below it. |
@@ -133,14 +133,28 @@ from an explicit cursor without moving the stored position. Gated as
 
 ### message_worker / message_parent / message_children
 
-All three go through `worker::send`: one locked `send_text` + status write, so
-a concurrent kill cannot be resurrected. Empty messages are rejected. A target
-whose session is not live (`session_live`, not the weaker `has_session`) is
-refused. `message_parent` errors with "this worker has no parent" for a worker
-spawned by the orchestrator. `message_children` reports a dead child as
-`name: not running` in the `Failed:` list and fails the call when nothing was
-delivered; it returns `No children to message.` only when the worker has no
-direct children at all.
+All three go through `worker::send_as`, the send half of which is a locked
+find+send+save sequence, so a concurrent kill cannot resurrect the record;
+the tmux round-trip itself runs outside the registry lock. Empty messages are
+rejected. A target whose session is not live
+(`session_live`, not the weaker `has_session`) is refused. `message_parent`
+errors with "this worker has no parent" for a worker spawned by the
+orchestrator. `message_children` reports a dead child as `name: not running`
+in the `Failed:` list and fails the call when nothing was delivered; it
+returns `No children to message.` only when the worker has no direct children
+at all.
+
+Every successful send - tool or CLI - also appends one JSON line to the
+worker's message log (`.multiplexeur/workers/<stem>.messages.jsonl`), shaped
+`{"ts", "from", "to", "text", "kind"}` with newlines escaped so a message is
+always one line. A failed send writes nothing. `read_worker` with
+`messages: true` (and `mx worker messages NAME`, same flags as `inbox`)
+reads that log with the same cursor discipline as the inbox: a consuming
+read advances a stored cursor, `since` replays without moving it, a
+malformed line survives as `"json":null`. The cursor lives in its own file
+(`<stem>.messages.cursor`); `mx worker kill --forget` removes it with the
+record. The log is append-only for the same reason the outbox is: a stored
+cursor points into it by byte offset.
 
 ### set_worker_status
 
@@ -288,6 +302,7 @@ tool it performs:
 | `mx worker children` | `message_children` |
 | `mx worker capture`, `tail`, `read` | `read_worker` |
 | `mx worker inbox` | `read_worker` |
+| `mx worker messages` | `read_worker` |
 | `mx worker submit-result` | `message_parent` |
 | `mx worker status` | `set_worker_status` |
 | `mx worker wait` | `wait_workers` |
@@ -373,7 +388,7 @@ A worker finishes by reporting a result, not just by stopping:
   right command when there is no result to report, but a parent that only sees
   a status has to read the terminal to learn anything.
 
-Two channels read a report back:
+Two channels read a report back, and one reads what was said:
 
 - `read_worker` / `mx worker capture` - the terminal, including the final answer
   after the harness exits.
@@ -385,6 +400,12 @@ Two channels read a report back:
   available on the CLI, and `since` on the MCP argument replays without moving
   the stored position. Both are gated as `read_worker`, and `has_outbox` in the
   list JSON says whether a worker has one at all.
+- `read_worker` with `messages: true`, or `mx worker messages [NAME]` - the
+  message log. Every successful send (`message_worker`, `message_parent`,
+  `message_children`, `mx worker send`) appends the delivered text to
+  `.multiplexeur/workers/<stem>.messages.jsonl`; this reads it back with the
+  same flags and the same cursor discipline as the inbox, cursor held in
+  `<stem>.messages.cursor`. Gated as `read_worker`.
 
 The brief tells every worker to finish with `mx worker submit-result`, which is
 what makes `wait_workers` return without waiting for the idle timeout. Because
