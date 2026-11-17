@@ -784,6 +784,13 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
         let room = width.saturating_sub(line.used + right_w + 3);
         let mut name = Line::new(room);
         name.push_data(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &agent.name);
+        // Show the status word, not just the dot, so a stuck or failed
+        // worker is legible even without colour; error and exited rows use
+        // the existing attribute constants — no new palette.
+        name.push_data(
+            &format!("{}{}", bg, color),
+            &format!(" {}", agent.status_label()),
+        );
         line.append(name);
         line.spaces(width.saturating_sub(line.used + right_w + 2));
         line.push_data(&format!("{}{}", bg, FAINT), &right);
@@ -1920,7 +1927,7 @@ mod tests {
             session: format!("mx-{}", name),
             created: 0,
             updated: 0,
-            status: "done".to_string(),
+            status: status.to_string(),
             orchestrator: String::new(),
             parent: String::new(),
             depth: 0,
@@ -1996,9 +2003,9 @@ mod tests {
     #[test]
     fn selection_clamps_into_the_shown_set_when_hidden() {
         let mut app = filter_app(vec![
-            worker_named("alpha", "running"),
-            worker_named("beta", "running"),
-            worker_named("gamma", "running"),
+            worker_named("alpha", "done"),
+            worker_named("beta", "done"),
+            worker_named("gamma", "done"),
         ]);
         app.selected = 0; // alpha, filtered out by "b"
         app.filter = Field::new("b");
@@ -2077,6 +2084,19 @@ mod tests {
         assert_eq!(app.selected, 1, "end jumps to the last shown row");
         handle_key(&mut app, Key::Home);
         assert_eq!(app.selected, 0, "home jumps to the first shown row");
+    }
+
+    #[test]
+    fn list_rows_show_the_status_word() {
+        let mut app = filter_app(vec![
+            worker_named("able", "running"),
+            worker_named("baker", "error"),
+        ]);
+        app.selected = 0;
+        let frame = frame_text(&app, 100, 30, false);
+        let plain = strip_escapes(&frame);
+        assert!(plain.contains("able running"), "running should be spelled out");
+        assert!(plain.contains("baker error"), "error should be spelled out");
     }
 }
 
