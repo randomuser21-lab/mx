@@ -24,6 +24,8 @@ pub enum Screen {
     ConfirmRestart(String),
     ConfirmKill(String),
     ConfirmDelete(String),
+    /// The `?` key map. An overlay that owns the screen, like the confirms.
+    Help,
 }
 
 pub struct App {
@@ -169,6 +171,7 @@ pub fn screen_id(app: &App) -> u8 {
         Screen::ConfirmKill(_) => 2,
         Screen::ConfirmDelete(_) => 3,
         Screen::ConfirmRestart(_) => 4,
+        Screen::Help => 5,
     }
 }
 
@@ -291,6 +294,7 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         Screen::ConfirmRestart(name) => draw_restart_confirm(&mut frame, name, width, height),
         Screen::ConfirmKill(name) => draw_confirm(&mut frame, name, width, height),
         Screen::ConfirmDelete(name) => draw_delete_confirm(&mut frame, name, width, height),
+        Screen::Help => draw_help(&mut frame, width, height),
     }
     // Footer last: an overlay is drawn over the body, so the key bar and the
     // toast must be composed after it.
@@ -342,6 +346,7 @@ fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::ConfirmRestart(_) => "y restart  esc cancel",
         Screen::ConfirmKill(_) => "y confirm  esc cancel",
         Screen::ConfirmDelete(_) => "y delete permanently  esc cancel",
+        Screen::Help => "? toggle  esc close",
     };
     if display_width(full) + 2 <= width {
         return full;
@@ -353,6 +358,7 @@ fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::New(_) if width >= 24 => "tab  enter  esc",
         Screen::New(_) => "enter esc",
         Screen::ConfirmRestart(_) | Screen::ConfirmKill(_) | Screen::ConfirmDelete(_) => "y  esc",
+        Screen::Help => "?  esc",
     }
 }
 
@@ -447,6 +453,10 @@ impl Line {
             }
             let w = crate::util::char_width(ch);
             if used + w > self.width {
+                // Commit the columns that did fit before bailing, or the
+                // caller cannot tell that text was appended and truncates
+                // the style it opened off the tail of this very text.
+                self.used = used;
                 return;
             }
             self.text.push(ch);
@@ -1591,6 +1601,57 @@ mod tests {
             _ => panic!("expected a spawn action"),
         }
     }
+
+    #[test]
+    fn help_overlay_opens_and_dismisses_without_quitting() {
+        let mut app = app_with(Screen::Browse);
+        assert!(handle_key(&mut app, Key::Char('?')).is_none());
+        assert!(matches!(app.screen, Screen::Help));
+        assert_eq!(screen_id(&app), 5, "the help overlay must own the screen");
+        // Every dismiss key closes the overlay without quitting.
+        for key in [Key::Char('?'), Key::Char('q'), Key::Esc, Key::CtrlC] {
+            app.screen = Screen::Help;
+            assert!(handle_key(&mut app, key).is_none());
+            assert!(matches!(app.screen, Screen::Browse));
+            assert!(!app.quit);
+        }
+    }
+
+    #[test]
+    fn help_overlay_renders_within_the_frame_at_all_sizes() {
+        let app = app_with(Screen::Help);
+        for (width, height) in [(48, 12), (80, 24), (100, 30), (200, 50)] {
+            let frame = compose(&app, width, height);
+            let plain: Vec<String> = frame
+                .rows()
+                .iter()
+                .map(|row| strip_escapes(row))
+                .collect();
+            for row in &plain {
+                assert!(
+                    crate::util::display_width(row) <= width,
+                    "row wider than the frame at {}x{}: {:?}",
+                    width,
+                    height,
+                    row
+                );
+            }
+            assert!(
+                plain.iter().any(|row| row.contains("keys")),
+                "title missing at {}x{}",
+                width,
+                height
+            );
+            if height >= 20 {
+                assert!(
+                    plain.iter().any(|row| row.contains("filter the list")),
+                    "filter hint missing at {}x{}",
+                    width,
+                    height
+                );
+            }
+        }
+    }
 }
 
 fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
@@ -1673,6 +1734,55 @@ fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, height: usiz
     actions.push(FG, "esc");
     actions.push(MUTED, " cancel");
     set_box_row(frame.rows_mut(), y + h - 4, fw, x, w, actions);
+}
+
+/// The `?` overlay: every browse key in one box, dismissible with `?`, `esc`
+/// or `q` — never quitting. The box is clamped to the frame so a short
+/// terminal still shows the top of the list rather than indexing past it.
+fn draw_help(frame: &mut Frame, width: usize, height: usize) {
+    // (key, meaning) pairs; keys come straight from `handle_key`'s Browse arm.
+    let rows: [(&str, &str); 12] = [
+        ("j / k, up / down", "move the selection"),
+        ("g / G, home / end", "jump to the top / bottom"),
+        ("enter", "attach to the selected session"),
+        ("n", "new worker"),
+        ("r", "restart the selected worker"),
+        ("d", "mark done"),
+        ("p", "pause"),
+        ("x", "close the session (history stays)"),
+        ("X, delete", "delete the record permanently"),
+        ("/", "filter the list"),
+        ("?", "this help"),
+        ("q", "quit"),
+    ];
+    let fw = frame.width();
+    let w = 62.min(width.saturating_sub(4)).max(30);
+    let h = (rows.len() + 4).min(height);
+    let x = (width.saturating_sub(w)) / 2 + 1;
+    let y = (height.saturating_sub(h)) / 2 + 1;
+    draw_box(frame.rows_mut(), fw, x, y, w, h);
+    let iw = w.saturating_sub(4);
+    let mut title = Line::new(iw);
+    title.push(BOLD, "keys");
+    set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
+    for (offset, (key, meaning)) in rows.iter().enumerate() {
+        if y + 2 + offset >= y + h - 1 {
+            break;
+        }
+        let mut line = Line::new(iw);
+        line.push(ACCENT, key);
+        line.push(MUTED, "  ");
+        line.push(FG, meaning);
+        set_box_row(frame.rows_mut(), y + 2 + offset, fw, x, w, line);
+    }
+    let mut actions = Line::new(iw);
+    actions.push(FAINT, "?");
+    actions.push(MUTED, " close   ");
+    actions.push(FAINT, "esc");
+    actions.push(MUTED, " close");
+    if h >= 5 {
+        set_box_row(frame.rows_mut(), y + h - 2, fw, x, w, actions);
+    }
 }
 
 fn status_style(status: &str) -> (&'static str, &'static str) {
@@ -1807,6 +1917,10 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 app.screen = Screen::ConfirmDelete(name);
                 Action::None
             }),
+            Key::Char('?') => {
+                app.screen = Screen::Help;
+                None
+            }
             _ => None,
         },
         Screen::ConfirmKill(name) => match key {
@@ -2000,6 +2114,15 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 None
             }
         },
+        Screen::Help => match key {
+            // Any of the dismiss keys closes the overlay; none of them may
+            // quit the dashboard.
+            Key::Char('?') | Key::Char('q') | Key::Esc | Key::CtrlC => {
+                app.screen = Screen::Browse;
+                None
+            }
+            _ => None,
+        },
     }
 }
 
@@ -2019,4 +2142,5 @@ pub enum Action {
     Delete(String),
     Status(String, String),
 }
+
 
