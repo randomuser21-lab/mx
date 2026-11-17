@@ -119,10 +119,23 @@ repaint what did not change.
   polling with `stty`. `stty` is still used to save/restore termios (`-g`,
   `raw -echo`), exactly twice per session.
 - **Refresh is off the critical path.** The registry scan plus tmux sweep
-  (`list` → `refresh_statuses` → panes/status channels) runs on one helper
-  thread fed by a channel; the loop drains results when they arrive and keeps
-  drawing the list it already has until then, so a slow tmux server never
-  blocks a keystroke.
+  (`list_reusing` → `refresh_statuses` → panes/status channels) runs on one
+  helper thread fed by a channel; the loop drains results when they arrive and
+  keeps drawing the list it already has until then, so a slow tmux server never
+  blocks a keystroke. The loop also hands the outgoing worker list back through
+  a bounded recycle channel, and the next pass moves every record whose file is
+  unchanged (stat-keyed: mtime nanos plus length) into the new list instead of
+  re-reading and re-parsing it. A steady-state refresh over 1000 idle records
+  parses zero files; only touched or unknown files cost a parse. The recycled
+  list and the stat memo are the price: two full record lists are resident
+  between refreshes, so at 2000 workers the dashboard settles ~2.4 MB above
+  the non-recycling figure, in exchange for most of the parse CPU.
+- **Preview capture follows output.** The refresh path asks tmux for the
+  selected session's `window_activity` (`tmux::activity`) once per preview
+  tick, and captures the pane only when that stamp moved or on a slow resync
+  cadence (one capture in four ticks, since the stamp has one-second
+  resolution). An idle session therefore costs one tmux call per tick instead
+  of two, and a busy one re-reads within its second.
 - **Tree order is linear.** `tree_rows` indexes parents in a `HashMap` once per
   frame instead of re-scanning the worker list per node.
 - **The allocator is told to behave.** Starting the helper thread would give
@@ -134,14 +147,21 @@ repaint what did not change.
   single-threaded figure, and it now sits 2 MB below it.
 
 Numbers worth keeping: with 60 workers the dashboard spawns ~2 tmux calls per
-second (one `list-panes`, one `capture-pane`) and has no quadratic term in the
-worker count; `compose` stays flat (~3-4 ms) from 8 to 1000 workers. Measured
-resident set and CPU, debug build, 150x40 pty, same project for both binaries:
+second (one `list-panes`, one `window_activity`) and has no quadratic term in
+the worker count; `compose` stays flat (~3-4 ms) from 8 to 1000 workers.
+Measured resident set and CPU over an 8 s run, debug build, 150x40 pty, same
+project for both binaries (main is the pre-recycling dashboard, branch adds
+record recycling and the activity-gated preview):
 
-| workers | old RSS / CPU | new RSS / CPU |
+| workers | main RSS / CPU | branch RSS / CPU |
 |---:|---:|---:|
-| 60 | 3676 kB / 2.6% | 3724 kB / 2.0% |
-| 1000 | 7296 kB / 66.5% | 5308 kB / 13.6% |
+| 60 | 4272 kB / 2.1% | 4312 kB / 1.9% |
+| 1000 | 5712 kB / 9.8% | 6828 kB / 5.7% |
+| 2000 | 7044 kB / 22.5% | 9480 kB / 9.9% |
+
+The 1000- and 2000-worker branch rows trade resident memory (the recycled list
+plus the stat memo) for roughly half or better of the refresh CPU; at 60
+workers both figures sit within noise of main.
 
 With every tmux call delayed 200 ms, a keystroke still repaints within ~700 ms;
 the previous dashboard produced no frame at all within 6 s.

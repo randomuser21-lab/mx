@@ -39,6 +39,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - `has_session` is true for a dead pane (`remain-on-exit` keeps output readable);
   `session_live` means a live harness. Every message path and the CLI `send` require
   `session_live`.
+- `window_activity` (the dashboard's preview clock) has one-second resolution and is
+  absent for a gone session; the preview re-reads on a one-in-four resync cadence so a
+  pane that wrote twice inside one second cannot stay stale. A record's on-disk name can
+  differ from its filename, so the reuse memo keys on the full path, not the stem.
 - `mx worker kill` closes the whole descendant subtree, deepest first; records stay as
   killed until `--forget`.
 - The tmux socket recorded on the worker is the lifecycle target, not the socket
