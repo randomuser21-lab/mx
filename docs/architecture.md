@@ -122,7 +122,9 @@ repaint what did not change.
   selection follows the same record or snaps into the shown set, and a
   filtered row whose parent is hidden becomes a root-level row
   (`tree_rows_filtered`) instead of drawing a guide to nowhere. An empty
-  result clears the preview and shows a hint instead of wedging it.
+  result clears the preview and shows a hint instead of wedging it. The
+  per-tick `snap_selection` costs one comparison in that state: it only walks
+  a shown set when a filter is applied.
 - **`?` is a real overlay.** The help box composes over dimmed rows, every
   dismiss key (`?`, `q`, `esc`) returns to Browse, and none of them may quit
   the dashboard.
@@ -162,14 +164,18 @@ Numbers worth keeping: with 60 workers the dashboard spawns ~2 tmux calls per
 second (one `list-panes`, one `window_activity`) and has no quadratic term in
 the worker count; `compose` stays flat (~3-4 ms) from 8 to 1000 workers.
 Measured resident set and CPU over an 8 s run, debug build, 150x40 pty, same
-project for both binaries (main is the pre-recycling dashboard, branch adds
-record recycling and the activity-gated preview):
+project for both binaries, median of repeated runs (main is the pre-recycling
+dashboard; branch adds record recycling, the activity-gated preview and the
+filter/help browse work):
 
 | workers | main RSS / CPU | branch RSS / CPU |
 |---:|---:|---:|
-| 60 | 4272 kB / 2.1% | 4312 kB / 1.9% |
-| 1000 | 5712 kB / 9.8% | 6828 kB / 5.7% |
-| 2000 | 7044 kB / 22.5% | 9480 kB / 9.9% |
+| 60 | 4256 kB / 2.0% | 4396 kB / 2.0% |
+| 1000 | 5708 kB / 9.1% | 6896 kB / 7.5% |
+| 2000 | 7042 kB / 15.0% | 9586 kB / 10.1% |
+
+CPU percentages swing by several points run to run on a debug build; the RSS
+column and the direction of the CPU gap do not.
 
 The 1000- and 2000-worker branch rows trade resident memory (the recycled list
 plus the stat memo) for roughly half or better of the refresh CPU; at 60
