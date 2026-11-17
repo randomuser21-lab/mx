@@ -252,30 +252,6 @@ fn recount(path: &Path, len: u64, mut cost: Cost) -> (Counted, Cost) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "mx-feed-{}-{}",
-                tag,
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("temp dir");
-            TempDir { path }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 
     fn worker(dir: &Path, name: &str) -> Worker {
         Worker {
@@ -299,67 +275,67 @@ mod tests {
         }
     }
 
-    fn outbox_of(tmp: &TempDir, name: &str) -> PathBuf {
-        let path = inbox::outbox_path(&worker(&tmp.path, name));
+    fn outbox_of(tmp: &crate::util::TempRoot, name: &str) -> std::path::PathBuf {
+        let path = inbox::outbox_path(&worker(&tmp, name));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         path
     }
 
     #[test]
     fn counts_lines_and_reads_only_the_growth() {
-        let tmp = TempDir::new("grow");
-        let w = worker(&tmp.path, "alpha");
+        let tmp = crate::util::TempRoot::new("grow");
+        let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\ntwo\n").unwrap();
         let mut counter = Counter::new();
-        let first = counter.scan(&tmp.path, &[w.clone()]);
+        let first = counter.scan(&tmp, &[w.clone()]);
         assert_eq!(first[0].lines, 2);
         assert_eq!(first[0].bytes, 8);
 
         let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
         use std::io::Write;
         file.write_all(b"three\n").unwrap();
-        let second = counter.scan(&tmp.path, &[w]);
+        let second = counter.scan(&tmp, &[w]);
         assert_eq!(second[0].lines, 3, "only the appended line is counted");
         assert_eq!(second[0].bytes, 14);
     }
 
     #[test]
     fn an_unchanged_file_keeps_its_count() {
-        let tmp = TempDir::new("idle");
-        let w = worker(&tmp.path, "alpha");
+        let tmp = crate::util::TempRoot::new("idle");
+        let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\n").unwrap();
         let mut counter = Counter::new();
-        let first = counter.scan(&tmp.path, &[w.clone()]);
-        let second = counter.scan(&tmp.path, &[w]);
+        let first = counter.scan(&tmp, &[w.clone()]);
+        let second = counter.scan(&tmp, &[w]);
         assert_eq!(first, second);
     }
 
     #[test]
     fn a_truncated_file_is_recounted_from_the_start() {
-        let tmp = TempDir::new("trunc");
-        let w = worker(&tmp.path, "alpha");
+        let tmp = crate::util::TempRoot::new("trunc");
+        let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\ntwo\nthree\n").unwrap();
         let mut counter = Counter::new();
-        assert_eq!(counter.scan(&tmp.path, &[w.clone()])[0].lines, 3);
+        assert_eq!(counter.scan(&tmp, &[w.clone()])[0].lines, 3);
 
         fs::write(&outbox, "fresh\n").unwrap();
-        let after = counter.scan(&tmp.path, &[w]);
+        let after = counter.scan(&tmp, &[w]);
         assert_eq!(after[0].lines, 1, "a rotated file starts over");
         assert_eq!(after[0].bytes, 6);
     }
 
     #[test]
     fn the_message_log_adds_to_the_outbox() {
-        let tmp = TempDir::new("both");
-        let w = worker(&tmp.path, "alpha");
+        let tmp = crate::util::TempRoot::new("both");
+        let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "result\n").unwrap();
-        messages::append(&tmp.path, "alpha", "boss", "hi").unwrap();
-        messages::append(&tmp.path, "alpha", "boss", "again").unwrap();
-        let feed = Counter::new().scan(&tmp.path, &[w]);
+        messages::append(&tmp, "alpha", "boss", "hi").unwrap();
+        messages::append(&tmp, "alpha", "boss", "again").unwrap();
+        let feed = Counter::new().scan(&tmp, &[w]);
         assert_eq!(feed[0].lines, 3, "one outbox line plus two messages");
     }
 
@@ -370,12 +346,12 @@ mod tests {
     /// about this code.
     #[test]
     fn an_idle_pass_over_a_thousand_workers_opens_nothing() {
-        let tmp = TempDir::new("thousand");
+        let tmp = crate::util::TempRoot::new("thousand");
         let workers: Vec<Worker> = (0..1000)
-            .map(|i| worker(&tmp.path, &format!("worker-{}", i)))
+            .map(|i| worker(&tmp, &format!("worker-{}", i)))
             .collect();
         let mut counter = Counter::new();
-        let first = counter.scan(&tmp.path, &workers);
+        let first = counter.scan(&tmp, &workers);
         assert_eq!(first.len(), 1000);
         assert_eq!(
             counter.cost(),
@@ -389,7 +365,7 @@ mod tests {
         assert_eq!(counter.read_bytes(), 0, "no channel files, nothing to read");
 
         let started = std::time::Instant::now();
-        let second = counter.scan(&tmp.path, &workers);
+        let second = counter.scan(&tmp, &workers);
         let elapsed = started.elapsed();
         assert_eq!(second.len(), 1000);
         assert_eq!(
@@ -419,12 +395,12 @@ mod tests {
     /// of the idle case.
     #[test]
     fn a_pass_opens_one_file_and_reads_only_the_bytes_that_appeared() {
-        let tmp = TempDir::new("delta");
-        let w = worker(&tmp.path, "alpha");
+        let tmp = crate::util::TempRoot::new("delta");
+        let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\n").unwrap();
         let mut counter = Counter::new();
-        counter.scan(&tmp.path, &[w.clone()]);
+        counter.scan(&tmp, &[w.clone()]);
         assert_eq!(
             counter.cost(),
             Cost {
@@ -439,7 +415,7 @@ mod tests {
         let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
         use std::io::Write;
         file.write_all(b"two\n").unwrap();
-        counter.scan(&tmp.path, &[w]);
+        counter.scan(&tmp, &[w]);
         assert_eq!(
             counter.cost(),
             Cost {
@@ -458,9 +434,9 @@ mod tests {
 
     #[test]
     fn a_worker_without_channels_counts_zero() {
-        let tmp = TempDir::new("empty");
-        let w = worker(&tmp.path, "alpha");
-        let feed = Counter::new().scan(&tmp.path, &[w]);
+        let tmp = crate::util::TempRoot::new("empty");
+        let w = worker(&tmp, "alpha");
+        let feed = Counter::new().scan(&tmp, &[w]);
         assert_eq!(feed[0].lines, 0);
         assert_eq!(feed[0].bytes, 0);
     }

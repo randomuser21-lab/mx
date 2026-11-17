@@ -1108,8 +1108,7 @@ mod tests {
 
     #[test]
     fn tool_business_errors_stay_is_error_results() {
-        let root = std::env::temp_dir().join(format!("mx-mcpbad-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::util::TempRoot::new("mcpbad");
         std::fs::create_dir_all(root.join(".multiplexeur/workers")).unwrap();
         let mut server = Server::new(root.clone(), Config::default(), Tmux::default());
         let response = server
@@ -1119,13 +1118,11 @@ mod tests {
             .unwrap();
         assert!(response.contains("\"isError\":true"), "{}", response);
         assert!(!response.contains("\"error\":"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn list_workers_returns_parseable_json() {
-        let root = std::env::temp_dir().join(format!("mx-mcplist-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::util::TempRoot::new("mcplist");
         std::fs::create_dir_all(root.join(".multiplexeur/workers")).unwrap();
         let cfg = Config::default();
         let mut server = Server::new(root.clone(), cfg, Tmux::default());
@@ -1139,7 +1136,6 @@ mod tests {
             .unwrap();
         assert!(Value::parse(&response).is_ok());
         assert!(response.contains("calling_agent"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1169,8 +1165,7 @@ mod tests {
 
     #[test]
     fn message_children_counts_dead_children_as_failures() {
-        let root = std::env::temp_dir().join(format!("mx-mcpchildren-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::util::TempRoot::new("mcpchildren");
         std::fs::create_dir_all(root.join(".multiplexeur/workers")).unwrap();
         std::fs::write(
             root.join(".multiplexeur/workers/child.json"),
@@ -1192,6 +1187,5 @@ mod tests {
             .unwrap();
         assert!(response.contains("\"isError\":true"), "{response}");
         assert!(response.contains("child: not running"), "{response}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -986,8 +986,7 @@ mod tests {
         // bubblewrap creates a missing mount point, so masking a path that
         // does not exist would leave a stray device node behind in the
         // worker's directory on the host.
-        let dir = std::env::temp_dir().join(format!("mx-mask-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::util::TempRoot::new("mask");
         crate::util::ensure_dir(&dir).unwrap();
         let socket = dir.join("bus");
         assert!(!socket.exists());
@@ -1011,13 +1010,11 @@ mod tests {
         }
         assert!(args.contains(&"--ro-bind".to_string()), "{args:?}");
         assert!(args.contains(&socket.display().to_string()), "{args:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn protection_keeps_hooks_and_env_files_read_only() {
-        let dir = std::env::temp_dir().join(format!("mx-protect-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::util::TempRoot::new("protect");
         crate::util::ensure_dir(&dir.join(".git/hooks")).unwrap();
         std::fs::write(dir.join(".git/config"), b"[core]\n").unwrap();
         std::fs::write(dir.join(".env"), b"SECRET=x\n").unwrap();
@@ -1030,17 +1027,14 @@ mod tests {
         );
         assert!(protected.contains(&dir.join(".env")), "{protected:?}");
         assert!(!protected.contains(&dir.join("notes.md")), "{protected:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_worktree_git_file_is_protected() {
-        let dir = std::env::temp_dir().join(format!("mx-worktree-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::util::TempRoot::new("worktree");
         crate::util::ensure_dir(&dir).unwrap();
         std::fs::write(dir.join(".git"), b"gitdir: /elsewhere\n").unwrap();
         let protected = protect_paths(&[dir.clone()]);
         assert!(protected.contains(&dir.join(".git")), "{protected:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

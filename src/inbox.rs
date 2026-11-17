@@ -478,9 +478,8 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
-    fn project(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("mx-inbox-{}-{}", tag, std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    fn project(tag: &str) -> crate::util::TempRoot {
+        let root = crate::util::TempRoot::new(&format!("inbox-{}", tag));
         fs::create_dir_all(root.join(".multiplexeur/workers")).unwrap();
         root
     }
@@ -551,7 +550,6 @@ mod tests {
         let third = read_now(&root, &w);
         assert!(third.lines.is_empty());
         assert_eq!(third.cursor, second.cursor);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -568,7 +566,6 @@ mod tests {
             outcome.lines[1].to_json(),
             "{\"line\":2,\"json\":{\"ok\":true}}"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -594,7 +591,6 @@ mod tests {
             "{:?}",
             second.warnings
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -608,7 +604,6 @@ mod tests {
         assert!(outcome.warnings.is_empty());
         // Nothing is written for a worker that has no outbox yet.
         assert!(!cursor_path(&root, "w").exists());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -636,7 +631,6 @@ mod tests {
         assert_eq!(after.lines.len(), 2);
         assert_eq!(after.lines[0].number, 2);
         assert_eq!(Cursor::decode(&saved).unwrap().byte_offset, 8);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -658,7 +652,6 @@ mod tests {
         .unwrap();
         assert_eq!(replay.lines.len(), 2);
         assert!(read_now(&root, &w).lines.is_empty());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -677,7 +670,6 @@ mod tests {
             "{:?}",
             outcome.warnings
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -719,6 +711,5 @@ mod tests {
             "each line must be delivered exactly once ({first} + {second})"
         );
         assert!(read_now(&root, &w).lines.is_empty());
-        let _ = fs::remove_dir_all(&root);
     }
 }

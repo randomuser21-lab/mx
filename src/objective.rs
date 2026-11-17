@@ -119,15 +119,8 @@ pub fn remove(root: &Path, slug: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "mx-objective-{}-{}-{}",
-            tag,
-            std::process::id(),
-            crate::util::now_secs()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp(tag: &str) -> crate::util::TempRoot {
+        crate::util::TempRoot::new(&format!("objective-{}", tag))
     }
 
     #[test]
@@ -157,7 +150,6 @@ mod tests {
         remove(&root, "ship-it").unwrap();
         assert_eq!(read(&root, "ship-it"), None);
         assert!(remove(&root, "ship-it").is_err());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -169,6 +161,5 @@ mod tests {
         assert!(read_back.starts_with(&"x".repeat(100)));
         assert!(read_back.ends_with("[...truncated by mx; read the file in full]"));
         assert!(read_back.chars().count() < text.chars().count());
-        let _ = fs::remove_dir_all(&root);
     }
 }

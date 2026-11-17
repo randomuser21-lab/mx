@@ -734,9 +734,72 @@ pub fn fnv1a(s: &str) -> u64 {
     hash
 }
 
+/// A temp directory that removes itself when it is dropped.
+///
+/// Unit tests run on every `cargo test`, so a test that leaks a directory per
+/// run fills `/tmp` with megabytes within a week. The drop guard removes the
+/// directory on every exit path, a panicking assertion included — a cleanup
+/// call at the end of the test body does not.
+#[cfg(test)]
+pub struct TempRoot(PathBuf);
+
+#[cfg(test)]
+impl TempRoot {
+    /// Creates `<tmp>/mx-<prefix>-<pid>-<secs>`, clearing anything left over.
+    pub fn new(prefix: &str) -> TempRoot {
+        let dir = env::temp_dir().join(format!(
+            "mx-{}-{}-{}",
+            prefix,
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        TempRoot(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TempRoot {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl AsRef<Path> for TempRoot {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_temp_root_removes_itself() {
+        let path = {
+            let root = TempRoot::new("guard");
+            fs::write(root.path().join("file"), "x").unwrap();
+            assert!(root.path().is_dir());
+            root.path().to_path_buf()
+        };
+        // Dropped: nothing may be left behind, or every test run grows /tmp.
+        assert!(!path.exists(), "{} survived its guard", path.display());
+    }
 
     #[test]
     fn version_is_never_empty() {
@@ -770,14 +833,12 @@ mod tests {
 
     #[test]
     fn ensure_dir_rejects_a_regular_file() {
-        let dir = std::env::temp_dir().join(format!("mx-ensure-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = TempRoot::new("ensure");
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("file");
         fs::write(&file, "x").unwrap();
         assert!(ensure_dir(&file).is_err());
         assert!(ensure_dir(&dir.join("sub/dir")).is_ok());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

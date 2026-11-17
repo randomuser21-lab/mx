@@ -1196,11 +1196,8 @@ pub(crate) fn install_for(
 mod tests {
     use super::*;
 
-    fn temp_root(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("mx-{}-{}", tag, std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
+    fn temp_root(tag: &str) -> crate::util::TempRoot {
+        crate::util::TempRoot::new(tag)
     }
 
     #[test]
@@ -1242,7 +1239,6 @@ mod tests {
                 .any(|(k, v)| k == "timeout" && v.as_u64() == Some(TOOL_TIMEOUT_SEC * 1000)),
             "{text}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1330,7 +1326,6 @@ mod tests {
         assert!(text.contains("\"keep\""), "{text}");
         assert!(text.contains("\"mx\""), "{text}");
         assert!(root.join("CLAUDE.md").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1344,8 +1339,7 @@ mod tests {
 
     #[test]
     fn omp_setup_loads_native_extension_without_blocking_tools() {
-        let root = std::env::temp_dir().join(format!("mx-mcpo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::util::TempRoot::new("mcpo");
         std::fs::create_dir_all(&root).unwrap();
         let setup = setup(&root, "omp").unwrap();
         // The extension is loaded explicitly and no built-in tool is excluded.
@@ -1355,7 +1349,6 @@ mod tests {
         let text = std::fs::read_to_string(&setup.files[0]).unwrap();
         assert!(text.contains("registerTool"));
         assert!(text.contains("spawn_worker"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A copy that kept the rule sentinel advertised the fallback description
@@ -1421,8 +1414,7 @@ mod tests {
 
     #[test]
     fn pi_setup_loads_extension_and_project_mcp_file() {
-        let root = std::env::temp_dir().join(format!("mx-mcppworker-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::util::TempRoot::new("mcppworker");
         std::fs::create_dir_all(&root).unwrap();
         let setup = setup_in(&root, "pi", "child", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
         assert_eq!(setup.args.first().map(String::as_str), Some("-e"));
@@ -1458,13 +1450,11 @@ mod tests {
         assert!(args.iter().any(|a| a == "--root"));
         // Identity stays implicit: Pi expands ${VAR} in env values, not args.
         assert!(!args.iter().any(|a| a.contains("${")), "{args:?}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn pi_mcp_config_keeps_other_servers_and_top_level_keys() {
-        let root = std::env::temp_dir().join(format!("mx-mcpk-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::util::TempRoot::new("mcpk");
         std::fs::create_dir_all(root.join(".pi")).unwrap();
         std::fs::write(
             root.join(PI_MCP_FILE),
@@ -1488,12 +1478,11 @@ mod tests {
         assert_eq!(servers.iter().filter(|(k, _)| k == "mx").count(), 1);
         // Pretty output must stay valid JSON that Pi can read back.
         assert!(Json::parse(&text).is_ok());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn codex_setup_inherits_worker_env() {
-        let root = std::env::temp_dir().join(format!("mx-mcpx-{}", std::process::id()));
+        let root = crate::util::TempRoot::new("mcpx");
         let setup = setup(&root, "codex").unwrap();
         // Declaring `env` replaces the inherited environment, which drops
         // MX_AGENT and flattens the worker tree. Keep the table env-free.
@@ -1508,7 +1497,7 @@ mod tests {
 
     #[test]
     fn codex_setup_passes_identity_timeout_and_shared_tools() {
-        let root = std::env::temp_dir().join(format!("mx-mcpid-{}", std::process::id()));
+        let root = crate::util::TempRoot::new("mcpid");
         let parented = setup_in(&root, "codex", "child", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
         let joined = parented.args.join(" ");
         assert!(joined.contains("\"--self\",\"child\""), "{joined}");
@@ -1552,30 +1541,29 @@ mod tests {
 
     #[test]
     fn codex_profile_carries_the_project_trust_entry() {
-        let home = std::env::temp_dir().join(format!("mx-profhome-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let root = std::env::temp_dir().join("proj");
+        let home = crate::util::TempRoot::new("profhome");
+        let root = crate::util::TempRoot::new("proj");
         let file = write_codex_profile_in(&home, &root, "reviewer", &root)
             .unwrap()
             .expect("a worker must get a profile");
         let body = std::fs::read_to_string(&file).unwrap();
+        let project = root.path().display().to_string();
         assert_eq!(
             body,
             format!(
                 "[projects.{}]\ntrust_level = \"trusted\"\n",
-                toml_string("/tmp/proj")
+                toml_string(&project)
             )
         );
         // An install/preview call has no worker identity and writes nothing.
         assert!(write_codex_profile_in(&home, &root, "", &root)
             .unwrap()
             .is_none());
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn codex_setup_uses_the_profile_and_never_writes_it() {
-        let root = std::env::temp_dir().join("prof-setup");
+        let root = crate::util::TempRoot::new("prof-setup");
         let setup = setup_in(&root, "codex", "child", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
         let joined = setup.args.join(" ");
         assert!(joined.contains("--profile mx-child"), "{joined}");
@@ -1767,8 +1755,7 @@ mod tests {
 
     #[test]
     fn instructions_are_merged_once() {
-        let root = std::env::temp_dir().join(format!("mx-instr-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::util::TempRoot::new("instr");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("AGENTS.md"), "# Existing project rules\n").unwrap();
         write_instructions(&root, "AGENTS.md").unwrap();
@@ -1778,14 +1765,11 @@ mod tests {
         assert_eq!(text.matches(INSTRUCTIONS_BEGIN).count(), 1);
         assert!(text.contains("spawn_worker"));
         assert!(text.contains("wait_workers"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn instruction_splice_stays_idempotent() {
-        let root = std::env::temp_dir().join(format!("mx-instr-idem-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::util::TempRoot::new("instr-idem");
         let path = root.join("AGENTS.md");
         // The shape AGENTS.md really has: the generated block, then project
         // rules. Splitting the block off without rebuilding the separator made
@@ -1814,7 +1798,6 @@ mod tests {
             !text.contains("\n\n\n"),
             "found three consecutive newlines:\n{text}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1835,7 +1818,6 @@ mod tests {
         let text = std::fs::read_to_string(&setup.files[0]).unwrap();
         assert!(text.contains("\"--socket\""), "{text}");
         assert!(text.contains("mx-socket"), "{text}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1853,7 +1835,6 @@ mod tests {
         .unwrap();
         let joined = setup.args.join(" ");
         assert!(joined.contains("\"--socket\",\"mx-socket\""), "{joined}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

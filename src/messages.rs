@@ -299,34 +299,12 @@ fn save_cursor(root: &Path, name: &str, cursor: Cursor) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A temp dir that removes itself: a unit test that leaks a directory per
-    /// run turns `/tmp` into a graveyard, and these run on every `cargo test`.
-    struct TempRoot(PathBuf);
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    impl std::ops::Deref for TempRoot {
-        type Target = PathBuf;
-        fn deref(&self) -> &PathBuf {
-            &self.0
-        }
-    }
+    use crate::util::TempRoot;
 
     fn temp_root(tag: &str) -> TempRoot {
-        let dir = std::env::temp_dir().join(format!(
-            "mx-messages-{}-{}-{}",
-            tag,
-            std::process::id(),
-            crate::util::now_secs()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(registry::workers_dir(&dir)).unwrap();
-        TempRoot(dir)
+        let root = TempRoot::new(&format!("messages-{}", tag));
+        fs::create_dir_all(registry::workers_dir(&root)).unwrap();
+        root
     }
 
     fn sample(name: &str) -> Worker {

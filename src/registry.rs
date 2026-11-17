@@ -1729,6 +1729,7 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::TempRoot;
 
     #[test]
     fn json_round_trip() {
@@ -1773,8 +1774,7 @@ mod tests {
 
     #[test]
     fn old_records_without_prime_fields_still_load() {
-        let root = std::env::temp_dir().join(format!("mx-regprime-old-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TempRoot::new("regprime-old");
         ensure_state(&root).unwrap();
         let path = workers_dir(&root).join("legacy.json");
         std::fs::write(
@@ -1794,13 +1794,11 @@ mod tests {
         let text = std::fs::read_to_string(&saved_path).unwrap();
         assert!(text.contains("\"prime_session_file\": null"), "{text}");
         assert!(text.contains("\"prime_session_id\": null"), "{text}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn prime_identity_survives_a_json_round_trip() {
-        let root = std::env::temp_dir().join(format!("mx-regprime-id-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TempRoot::new("regprime-id");
         ensure_state(&root).unwrap();
         let worker = Worker {
             name: "prime".into(),
@@ -1828,7 +1826,6 @@ mod tests {
         let line = to_json_line(&loaded);
         assert!(line.contains("\"prime_session_id\":\"01a1d1a4-bf7b-76ac-beb0-05463bc29971\""));
         assert!(line.contains("/tmp/sessions/a b.jsonl"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1882,8 +1879,7 @@ mod tests {
 
     #[test]
     fn nested_locks_are_reentrant_on_one_thread() {
-        let root = std::env::temp_dir().join(format!("mx-reglock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TempRoot::new("reglock");
         std::fs::create_dir_all(&root).unwrap();
         let outer = lock(&root).unwrap();
         // `save` takes the lock itself; it must not deadlock under `outer`.
@@ -1891,7 +1887,7 @@ mod tests {
             name: "locked".into(),
             harness: "omp".into(),
             task: "".into(),
-            dir: root.clone().into(),
+            dir: root.to_path_buf().into(),
             session: "mx-locked".into(),
             created: 1,
             updated: 1,
@@ -1912,17 +1908,11 @@ mod tests {
         // thread remains reentrant and must succeed immediately.
         let again = lock(&root).unwrap();
         drop(again);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_status_channel_is_merged_without_touching_the_policy() {
-        let root = std::env::temp_dir().join(format!(
-            "mx-status-{}-{}",
-            std::process::id(),
-            crate::util::now_secs()
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = TempRoot::new("status");
         ensure_state(&root).unwrap();
         let worker = Worker {
             name: "sandboxed".into(),
@@ -1953,17 +1943,11 @@ mod tests {
         // something the sandbox can rewrite.
         assert_eq!(merged.mx_tools, Some(vec!["message_parent".into()]));
         assert!(!status_channel(&root, "sandboxed").exists());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn merge_status_channels_into_applies_a_channel_once() {
-        let root = std::env::temp_dir().join(format!(
-            "mx-statusmerge-{}-{}",
-            std::process::id(),
-            crate::util::now_secs()
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = TempRoot::new("statusmerge");
         ensure_state(&root).unwrap();
         let make = |name: &str| Worker {
             name: name.into(),
@@ -1996,19 +1980,17 @@ mod tests {
         // no-op, so a report is never applied twice.
         let mut again = list(&root).unwrap();
         assert_eq!(merge_status_channels_into(&root, &mut again), 0);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn saves_from_two_threads_do_not_lose_records() {
-        let root = std::env::temp_dir().join(format!("mx-regthread-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TempRoot::new("regthread");
         std::fs::create_dir_all(&root).unwrap();
         let make = |n: usize| Worker {
             name: format!("w{n}").into(),
             harness: "omp".into(),
             task: "".into(),
-            dir: root.clone().into(),
+            dir: root.to_path_buf().into(),
             session: format!("mx-w{n}").into(),
             created: 1,
             updated: 1,
@@ -2034,7 +2016,6 @@ mod tests {
             }
         });
         assert_eq!(list(&root).unwrap().len(), 40);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2167,9 +2148,7 @@ mod tests {
     /// or a bucket array fails here.
     #[test]
     fn the_record_memo_stays_within_its_budget() {
-        let root =
-            std::env::temp_dir().join(format!("mx-regmemo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TempRoot::new("regmemo");
         ensure_state(&root).unwrap();
         for i in 0..2000 {
             save(&root, &sample(&format!("w{:04}", i), 1)).unwrap();
@@ -2189,13 +2168,11 @@ mod tests {
         assert_eq!(cold_bytes, warm_bytes, "a steady pass changed the memo");
         // The old shape (a HashMap keyed by PathBuf) measured 577 kB here.
         assert!(warm_bytes < 210_000, "memo grew to {} bytes", warm_bytes);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn reused_records_match_a_cold_list() {
-        let root = std::env::temp_dir().join(format!("mx-regreuse-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TempRoot::new("regreuse");
         ensure_state(&root).unwrap();
         for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
             let mut worker = sample(name, i as u64 + 1);
@@ -2216,13 +2193,11 @@ mod tests {
         // agrees, which catches a memo that latched onto a stale name.
         let warm_again = list_reusing(&root, Some(warm)).unwrap();
         assert_eq!(key(&cold), key(&warm_again));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_changed_record_is_reread_when_reusing() {
-        let root = std::env::temp_dir().join(format!("mx-regtouch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TempRoot::new("regtouch");
         ensure_state(&root).unwrap();
         save(&root, &sample("alpha", 1)).unwrap();
         save(&root, &sample("beta", 1)).unwrap();
@@ -2234,13 +2209,11 @@ mod tests {
         let alpha = after.iter().find(|w| w.name == "alpha".into()).unwrap();
         assert_eq!(alpha.task, "rewritten".into());
         assert_eq!(alpha.updated, 2);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_deleted_record_leaves_the_list_and_the_memo() {
-        let root = std::env::temp_dir().join(format!("mx-regdel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TempRoot::new("regdel");
         ensure_state(&root).unwrap();
         save(&root, &sample("alpha", 1)).unwrap();
         save(&root, &sample("beta", 1)).unwrap();
@@ -2255,13 +2228,11 @@ mod tests {
         let again = list_reusing(&root, Some(after)).unwrap();
         let beta = again.iter().find(|w| w.name == "beta".into()).unwrap();
         assert_eq!(beta.updated, 5);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_record_stored_under_an_old_filename_is_reused() {
-        let root = std::env::temp_dir().join(format!("mx-regoldname-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TempRoot::new("regoldname");
         ensure_state(&root).unwrap();
         // Records written by earlier versions used the bare name as the file
         // name; reuse keys on the record's name, not the file's.
@@ -2276,13 +2247,11 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].name, "odd name".into());
         assert_eq!(after[0].updated, 3);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn workers_directory_wins_over_a_legacy_duplicate() {
-        let root = std::env::temp_dir().join(format!("mx-regprec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TempRoot::new("regprec");
         ensure_state(&root).unwrap();
         let worker = Worker {
             name: "dup".into(),
@@ -2320,6 +2289,5 @@ mod tests {
         assert_eq!(listed[0].updated, 1);
         let found = find(&root, "dup").unwrap().unwrap();
         assert_eq!(found.updated, 1);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
