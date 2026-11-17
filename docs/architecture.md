@@ -55,19 +55,20 @@ around the function, not the file.
 
 | Module | ~Lines | Owns | Read when |
 |---|---:|---|---|
-| `src/main.rs` | 4016 | argv, global options, dispatch, static help pages, dashboard event loop + refresh thread, `mx install`/`restore` commands | adding/changing a command, flag, help text, or top-level flow |
+| `src/main.rs` | 4070 | argv, global options, dispatch, static help pages, dashboard event loop + refresh thread, `mx install`/`restore` commands | adding/changing a command, flag, help text, or top-level flow |
 | `src/worker.rs` | 2546 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; **all** status transitions; launch env | changing how a worker starts, stops, resumes, or reports status |
-| `src/registry.rs` | 2324 | `Worker` record, JSON store, flock, tree order, legacy records | changing the record shape, listing, ordering, or persistence |
+| `src/registry.rs` | 2325 | `Worker` record, JSON store, flock, tree order, legacy records | changing the record shape, listing, ordering, or persistence |
 | `src/tmux.rs` | 503 | every tmux call: exact targets, new session, capture, send, panes, liveness | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/config.rs` | 1767 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding an arg, placeholder, or config key |
 | `src/harness.rs` | 378 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source | adding a built-in harness or changing what one of them needs at launch |
-| `src/tui.rs` + `src/term.rs` | 2845 + 645 | row-composed `Frame` + `paint` diffing, key handling, raw `/dev/tty` (ioctl size, `poll` wait), ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
+| `src/tui.rs` + `src/term.rs` | 3707 + 645 | row-composed `Frame` + `paint` diffing, key handling, raw `/dev/tty` (ioctl size, `poll` wait), ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
 | `src/mcp.rs` | 1197 | `mx mcp` stdio JSON-RPC server and the ten worker tools | changing a tool's schema, result shape, or dispatch |
 | `src/mcpconfig.rs` | 1998 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy.rs` | 406 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
 | `src/sandbox.rs` | 1046 | bubblewrap profile parsing and argv construction | changing isolation, mounts, network, or socket masking |
 | `src/inbox.rs` | 724 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor | changing worker reporting or cursor semantics |
 | `src/messages.rs` | 584 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline | changing what a send records or how a worker's messages are replayed |
+| `src/feed.rs` | 467 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when the size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |
 | `src/objective.rs` | 174 | shared objective document: slug, `.multiplexeur/objectives/<slug>.md`, brief text | changing how a team shares one goal |
 | `src/prime.rs` | 809 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
 | `src/util.rs` | 1038 | slug, fnv1a, atomic write, shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
@@ -237,24 +238,39 @@ Numbers worth keeping: with 60 workers the dashboard makes under two tmux calls
 per second (one `list-panes`, one `window_activity`) and has no quadratic term in
 the worker count; `compose` stays flat (~3-4 ms) from 8 to 1000 workers.
 Measured resident set and CPU over a 20 s run, debug build, 150x40 pty, fake
-tmux on `PATH`, same project for both binaries, median of three runs (main is
-the pre-recycling dashboard; branch adds record recycling, the slimmer memo and
-records, the activity-gated preview and the filter/help browse work):
+tmux on `PATH`, same project for both binaries, median of three runs. `main`
+is the dashboard before record recycling; `this tree` adds record recycling,
+the slimmer memo and records, the activity-gated preview, the browse filter,
+the unread badge and the log overlay:
 
-| workers | main RSS / CPU | branch RSS / CPU |
+| workers | main RSS / CPU | this tree RSS / CPU |
 |---:|---:|---:|
-| 60 | 4320 kB / 2.3% | 4208 kB / 2.3% |
-| 1000 | 6460 kB / 6.5% | 5824 kB / 7.3% |
-| 2000 | 8716 kB / 11.9% | 7512 kB / 11.8% |
+| 60 | 4352 kB / 2.0% | 4400 kB / 2.2% |
+| 1000 | 6500 kB / 6.3% | 6256 kB / 7.1% |
+| 2000 | 8728 kB / 14.8% | 8184 kB / 14.2% |
 
-Peak resident set on the same runs: 4320 / 7300 / 10296 kB for main against
-4208 / 6024 / 8036 kB for the branch. CPU percentages swing by several points
+Peak resident set on the same runs: 4352 / 7080 / 10488 kB for main against
+4400 / 6620 / 8764 kB for this tree. CPU percentages swing by several points
 run to run on a debug build; the RSS column does not.
 
-The branch is cheaper in memory at every size because the memo and the boxing
-removed more than recycling added; at 60 workers both figures sit within noise
-of main. CPU is within noise: the recycled list skips the parse, but the parse
-of an idle registry is not what a fake-tmux tick spends its time on.
+Memory is lower at every size above the smallest, because the memo and the
+boxing removed more than recycling added: 244 kB at 1000 workers and 544 kB at
+2000, with the peak 460 kB and 1.7 MB lower. At 60 workers both figures sit
+within noise of main. CPU lands within a point either way: the recycled list
+skips the parse, but the parse of an idle registry is not what a fake-tmux tick
+spends its time on.
+
+The unread counter is the one part of the refresh that does grow with the
+registry for reasons other than parsing: measured in the test binary at 2000
+idle workers, `Counter::scan` takes 13.1 ms a pass (4000 `stat` calls, nothing
+opened or read, of which the syscalls are ~10 ms and the rest is building two
+paths per worker and looking each name up) and `absorb_feed` takes 2.8 ms on
+the UI thread. Both keep their memo in place instead of rebuilding it: the
+first version of the counter built a fresh 2000-entry map and cloned 2000 names
+every pass, which measured 15.6 ms. On a 2 s cadence the counter is ~0.7% of
+one core, which is most of the CPU difference between the two trees at 2000
+workers — the rest of the refresh path gives that back, and the 544 kB RSS win
+survives it.
 
 With every tmux call delayed 200 ms, a keystroke still repaints within ~700 ms;
 the previous dashboard produced no frame at all within 6 s.

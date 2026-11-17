@@ -41,9 +41,14 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `session_live`.
 - `window_activity` (the dashboard's preview clock) has one-second resolution and is
   absent for a gone session; the preview re-reads on a one-in-four resync cadence so a
-  pane that wrote twice inside one second cannot stay stale. A record's on-disk name can
-  differ from its filename, so the reuse memo keys on the directory and the file name and
-  remembers the name it parsed, rather than assuming the filename is the worker name.
+  pane that wrote twice inside one second cannot stay stale.
+- A record's on-disk name can differ from its filename, so the reuse memo keys on the
+  directory and the file name and remembers the name it parsed, rather than assuming the
+  filename is the worker name.
+- The unread badge costs one `stat` per channel per worker per refresh pass even when
+  nothing changed — 4000 `stat` calls, ~13 ms of the refresh thread, at 2000 workers.
+  That is the price of not reading every outbox on the 2 s path; it does not open a file
+  until the size changes.
 - `mx worker kill` closes the whole descendant subtree, deepest first; records stay as
   killed until `--forget`.
 - The tmux socket recorded on the worker is the lifecycle target, not the socket
