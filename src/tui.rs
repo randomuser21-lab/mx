@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::Config;
 use crate::registry::Worker;
@@ -239,12 +239,27 @@ pub fn unread_for(app: &App, name: &str) -> u64 {
 /// out which child spoke while it was away. A worker that vanished from the
 /// registry loses its figures instead of leaving them behind forever.
 pub fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
-    let mut counts: HashMap<String, u64> = HashMap::with_capacity(feed.len());
-    for entry in feed {
-        counts.insert(entry.name.clone(), entry.lines);
+    // The map is updated in place: a pass over an unchanged registry keeps the
+    // name allocations it already holds, where rebuilding it cloned a name per
+    // worker every two seconds. The key sets are equal exactly when the lengths
+    // match and every arriving name is already known, which is the case that
+    // costs nothing to check; only a registry that gained or lost a record pays
+    // the sweep.
+    let unchanged = app.feed.len() == feed.len()
+        && feed.iter().all(|entry| app.feed.contains_key(&entry.name));
+    if !unchanged {
+        let live: HashSet<&str> = feed.iter().map(|entry| entry.name.as_str()).collect();
+        app.feed.retain(|name, _| live.contains(name.as_str()));
+        app.seen.retain(|name, _| live.contains(name.as_str()));
     }
-    app.seen.retain(|name, _| counts.contains_key(name));
-    app.feed = counts;
+    for entry in feed {
+        match app.feed.get_mut(&entry.name) {
+            Some(lines) => *lines = entry.lines,
+            None => {
+                app.feed.insert(entry.name.clone(), entry.lines);
+            }
+        }
+    }
 }
 
 /// The preview is showing this worker: everything it has written so far is now
@@ -2871,6 +2886,21 @@ mod tests {
         absorb_feed(&mut app, &[feed_of("beta", 1)]);
         assert_eq!(unread_for(&app, "alpha"), 0);
         assert_eq!(app.feed.len(), 1, "counts outlived their record");
+    }
+
+    #[test]
+    fn a_new_record_does_not_clear_a_cleared_badge() {
+        // The map is updated in place instead of rebuilt, so a pass that gains a
+        // record must still keep the "read so far" figure of the workers that
+        // stayed. Rebuilding the map got this right by accident; the in-place
+        // path has to prune only the names that actually left.
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        absorb_feed(&mut app, &[feed_of("alpha", 5)]);
+        mark_viewed(&mut app, "alpha");
+        assert_eq!(unread_for(&app, "alpha"), 0);
+        absorb_feed(&mut app, &[feed_of("alpha", 5), feed_of("beta", 2)]);
+        assert_eq!(unread_for(&app, "alpha"), 0, "alpha's figure was re-read");
+        assert_eq!(unread_for(&app, "beta"), 2, "a new record is unread");
     }
 
     /// A pane row that is short leaves the previous frame's tail on screen;

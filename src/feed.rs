@@ -43,6 +43,9 @@ struct Counted {
 struct Channels {
     outbox: Counted,
     messages: Counted,
+    /// The pass that last saw this worker, so a pass can drop the entries of
+    /// records that have gone without rebuilding the map.
+    seen: u64,
 }
 
 /// What one pass asked of the filesystem. Every field is a plain counter, so
@@ -61,6 +64,9 @@ pub struct Cost {
 #[derive(Default)]
 pub struct Counter {
     counted: HashMap<String, Channels>,
+    /// Bumped once per `scan`, so `counted` can be updated in place and the
+    /// entries of vanished workers found without a second map.
+    generation: u64,
     /// What the most recent pass cost, so "an idle pass reads nothing" is
     /// measured rather than argued.
     cost: Cost,
@@ -91,35 +97,76 @@ impl Counter {
     /// longer listed are dropped in the same pass, so the memo stays the size
     /// of the registry rather than its history.
     pub fn scan(&mut self, root: &Path, workers: &[Worker]) -> Vec<Feed> {
-        let mut next: HashMap<String, Channels> = HashMap::with_capacity(workers.len());
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
         let mut feed = Vec::with_capacity(workers.len());
         let mut cost = Cost::default();
         for worker in workers {
-            let previous = self.counted.get(&*worker.name).copied().unwrap_or_default();
-            let (outbox, outbox_cost) = count(&inbox::outbox_path(worker), previous.outbox);
-            let (messages, messages_cost) =
-                count(&messages::log_path(root, &worker.name), previous.messages);
-            cost.stats += outbox_cost.stats + messages_cost.stats;
-            cost.opened += outbox_cost.opened + messages_cost.opened;
-            cost.bytes_read += outbox_cost.bytes_read + messages_cost.bytes_read;
+            // The memo is updated in place: a record that is already counted
+            // keeps its name allocation, and the entry is looked up once, so an
+            // idle pass allocates nothing per worker beyond the `Feed` it
+            // reports.
+            let name = &*worker.name;
+            let channels = match self.counted.get_mut(name) {
+                Some(slot) => {
+                    let (channels, channel_cost) = scan_one(root, worker, *slot);
+                    add(&mut cost, channel_cost);
+                    *slot = Channels {
+                        seen: generation,
+                        ..channels
+                    };
+                    channels
+                }
+                None => {
+                    let (channels, channel_cost) = scan_one(root, worker, Channels::default());
+                    add(&mut cost, channel_cost);
+                    self.counted.insert(
+                        name.to_string(),
+                        Channels {
+                            seen: generation,
+                            ..channels
+                        },
+                    );
+                    channels
+                }
+            };
             feed.push(Feed {
                 name: worker.name.to_string(),
-                lines: outbox.lines + messages.lines,
-                bytes: outbox.bytes + messages.bytes,
+                lines: channels.outbox.lines + channels.messages.lines,
+                bytes: channels.outbox.bytes + channels.messages.bytes,
             });
-            next.insert(
-                worker.name.to_string(),
-                Channels {
-                    outbox,
-                    messages,
-                },
-            );
         }
-        self.counted = next;
+        if self.counted.len() != workers.len() {
+            self.counted.retain(|_, channels| channels.seen == generation);
+        }
         self.read += cost.bytes_read;
         self.cost = cost;
         feed
     }
+}
+
+fn add(total: &mut Cost, one: Cost) {
+    total.stats += one.stats;
+    total.opened += one.opened;
+    total.bytes_read += one.bytes_read;
+}
+
+/// Count one worker's two channels, starting from what the previous pass knew.
+fn scan_one(root: &Path, worker: &Worker, previous: Channels) -> (Channels, Cost) {
+    let (outbox, outbox_cost) = count(&inbox::outbox_path(worker), previous.outbox);
+    let (messages, messages_cost) =
+        count(&messages::log_path(root, &worker.name), previous.messages);
+    let mut cost = Cost::default();
+    add(&mut cost, outbox_cost);
+    add(&mut cost, messages_cost);
+    (
+        Channels {
+            outbox,
+            messages,
+            seen: previous.seen,
+        },
+        cost,
+    )
 }
 
 /// Extend a count to the file's current length.
