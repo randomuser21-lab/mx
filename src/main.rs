@@ -3295,6 +3295,8 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         orchestrator: worker::orchestrator_session_for_tui(&tmux, &root),
         quit: false,
         size: (0, 0),
+        filter: crate::tui::Field::new(""),
+        filtering: false,
     };
     if let Some(note) = restore_note {
         app.toast = Some((note, now_secs()));
@@ -3409,6 +3411,10 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 if app.selected >= app.workers.len() && !app.workers.is_empty() {
                     app.selected = app.workers.len() - 1;
                 }
+                // A refresh can drop the selected record or move it out of
+                // the active filter's shown set; keep the selection on a
+                // visible worker so the preview tracks the list.
+                tui::snap_selection(&mut app);
                 let target = app.workers.get(app.selected).cloned();
                 if let Some(selected_worker) = target {
                     let session = selected_worker.session.clone();

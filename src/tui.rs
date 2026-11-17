@@ -42,6 +42,10 @@ pub struct App {
     /// Last rendered terminal size, so key handling can refuse actions on a
     /// screen that is currently not visible.
     pub size: (usize, usize),
+    /// The live list filter, shared by the `/` prompt and the applied state.
+    pub filter: Field,
+    /// True while the `/` prompt is open and keystrokes edit `filter`.
+    pub filtering: bool,
 }
 
 pub struct Field {
@@ -50,7 +54,7 @@ pub struct Field {
 }
 
 impl Field {
-    fn new(text: &str) -> Self {
+    pub fn new(text: &str) -> Self {
         Field {
             text: text.to_string(),
             cursor: text.chars().count(),
@@ -166,7 +170,19 @@ pub struct Refresh {
 
 pub fn screen_id(app: &App) -> u8 {
     match app.screen {
-        Screen::Browse => 0,
+        Screen::Browse => {
+            // The filter prompt is an overlay too: the loop must clear once
+            // when it opens or closes, but typing inside it only changes the
+            // bar row, which the frame diff already handles. An applied
+            // filter also reflows the list, so it gets its own id.
+            if app.filtering {
+                6
+            } else if !app.filter.text.is_empty() {
+                7
+            } else {
+                0
+            }
+        }
         Screen::New(_) => 1,
         Screen::ConfirmKill(_) => 2,
         Screen::ConfirmDelete(_) => 3,
@@ -339,8 +355,9 @@ fn draw_header(frame: &mut Frame, app: &App, width: usize) {
 
 fn footer_keys(app: &App, width: usize) -> &'static str {
     let full = match &app.screen {
+        Screen::Browse if app.filtering => "enter apply  esc clear cancel",
         Screen::Browse => {
-            "j/k move  enter jump  n new  r restart  d done  p pause  x kill  X delete  q quit"
+            "j/k move  enter jump  / filter  ? help  n new  r restart  d done  p pause  x kill  X delete  q quit"
         }
         Screen::New(_) => "tab field  h/l harness  enter create  esc cancel",
         Screen::ConfirmRestart(_) => "y restart  esc cancel",
@@ -640,6 +657,11 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
     if rows.is_empty() {
         return;
     }
+    // The shown set: the whole list when no filter is active, the matching
+    // rows otherwise. Only the filtered path allocates.
+    let shown = shown_indices(app);
+    let total = app.workers.len();
+    let shown_len = shown.as_ref().map_or(total, Vec::len);
     let mut title = Line::new(width);
     title.push(BOLD, "WORKERS");
     if !app.workers.is_empty() {
@@ -664,48 +686,92 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
             },
         );
     }
+    // The active-filter cue: what is typed and how many rows still match.
+    if let Some(shown) = &shown {
+        title.push(ACCENT, "  filter ");
+        title.push_data(ACCENT, &format!("\"{}\"", app.filter.text));
+        title.push(FAINT, &format!("  {}/{}", shown.len(), total));
+    }
     put_row(rows, 0, title);
 
-    let visible = height.saturating_sub(2).max(1);
+    // The prompt bar owns the last row of the pane while it is open.
+    let prompt_row = app.filtering.then_some(height.saturating_sub(1));
+    let list_height = if app.filtering {
+        height.saturating_sub(1)
+    } else {
+        height
+    };
+    let visible = list_height.saturating_sub(2).max(1);
     if app.workers.is_empty() {
         let mut line = Line::new(width);
         line.push(MUTED, "  press n to start a worker session");
         put_row(rows, 2, line);
         return;
     }
-    let selected = app.selected.min(app.workers.len() - 1);
-    let tree = tree_rows(&app.workers);
-    let start = selected
+    if shown_len == 0 {
+        let mut line = Line::new(width);
+        line.push(MUTED, "  no workers match — esc clears the filter");
+        put_row(rows, 2, line);
+        return;
+    }
+    let shown_pos = shown.as_ref().map(|s| {
+        s.iter()
+            .position(|&i| i == app.selected.min(total.saturating_sub(1)))
+            .unwrap_or(0)
+    });
+    let selected_pos = shown_pos.unwrap_or(app.selected);
+    let tree = match &shown {
+        Some(s) => tree_rows_filtered(&app.workers, s),
+        None => tree_rows(&app.workers),
+    };
+    let tree = &tree;
+    // Map a row offset in the pane to its worker index.
+    let at = |pos: usize| -> usize {
+        match &shown {
+            Some(s) => s.get(pos).copied().unwrap_or(*s.last().unwrap_or(&0)),
+            None => pos,
+        }
+    };
+    let tree_at = |i: usize| -> Option<&TreeRow> {
+        match &shown {
+            Some(s) => s.iter().position(|&x| x == i).and_then(|p| tree.get(p)),
+            None => tree.get(i),
+        }
+    };
+    let start = selected_pos
         .saturating_sub(visible / 2)
-        .min(app.workers.len().saturating_sub(visible));
+        .min(shown_len.saturating_sub(visible));
+    let selected = app.selected.min(total.saturating_sub(1));
     let mut row = 1;
-    for (i, agent) in app.workers.iter().enumerate().skip(start) {
-        if row >= height {
+    let mut pos = start;
+    while pos < shown_len {
+        if row >= list_height {
             break;
         }
-        let counter_row = app.workers.len() > visible && height >= 2;
-        let last_row = if counter_row { height - 1 } else { height };
+        let counter_row = shown_len > visible && height >= 2 && !app.filtering;
+        let last_row = if counter_row { list_height - 1 } else { list_height };
         if row >= last_row {
             break;
         }
+        let i = at(pos);
+        let agent = &app.workers[i];
         let is_sel = i == selected;
         let bg = if is_sel { SEL_BG } else { "" };
         let (dot, color) = status_style(agent.status_label());
         let right = format!("{} · {}", agent.harness, human_age(agent.updated));
         let mut line = Line::new(width);
-        let info = tree.get(i);
+        let info = tree_at(i);
         line.push(bg, " ");
         if is_sel {
             line.push(&format!("{}{}", bg, ACCENT), "▌");
         }
         // One guide column per ancestor level, then a single elbow for this
         // row. U+2502/U+2514 render cleanly even in narrow panes.
-        if info.map(|r| r.depth).unwrap_or(0) > 0 {
+        let depth = info.map(|r| r.depth).unwrap_or(0);
+        if depth > 0 {
             let faint_bg = format!("{}{}", bg, FAINT);
-            if let Some(info) = info {
-                for continues in info.guides.iter() {
-                    line.push(&faint_bg, if *continues { "│  " } else { "   " });
-                }
+            for continues in info.map(|r| r.guides.iter()).unwrap_or_default() {
+                line.push(&faint_bg, if *continues { "│  " } else { "   " });
             }
             let is_last = info.map(|r| r.is_last).unwrap_or(true);
             line.push(&faint_bg, if is_last { "└─ " } else { "├─ " });
@@ -739,14 +805,21 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
             put_row(rows, row, line);
             row += 1;
         }
+        pos += 1;
     }
-    if app.workers.len() > visible && height >= 2 {
-        let counter = format!("{}/{}", selected + 1, app.workers.len());
+    if shown_len > visible && height >= 2 && !app.filtering {
+        let counter = format!("{}/{}", selected_pos + 1, shown_len);
         let mut line = Line::new(width);
         line.spaces(width.saturating_sub(display_width(&counter) + 1));
         line.push(FAINT, &counter);
         line.push("", " ");
-        put_row(rows, height - 1, line);
+        put_row(rows, list_height - 1, line);
+    }
+    if let Some(prompt_row) = prompt_row {
+        let mut line = Line::new(width);
+        line.push(ACCENT, "  / ");
+        line.append(field_line(&app.filter, width.saturating_sub(6), true, ""));
+        put_row(rows, prompt_row, line);
     }
 }
 
@@ -809,6 +882,162 @@ fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
         .collect()
 }
 
+/// Case-insensitive substring test over the fields a user would search by:
+/// name, harness, status and task text. One allocation per field per call is
+/// fine because this only runs while a filter is active — the unfiltered
+/// 1000-worker path never pays for it.
+fn matches_filter(worker: &Worker, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle = needle.to_lowercase();
+    [worker.name.as_str(), worker.harness.as_str(), worker.status.as_str(), worker.task.as_str()]
+        .iter()
+        .any(|field| field.to_lowercase().contains(&needle))
+}
+
+/// Indices of the workers passing the filter, in list order. `None` when no
+/// filter is active, so the common path allocates nothing.
+fn shown_indices(app: &App) -> Option<Vec<usize>> {
+    if app.filter.text.is_empty() {
+        return None;
+    }
+    Some(
+        app.workers
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| matches_filter(w, &app.filter.text))
+            .map(|(i, _)| i)
+            .collect(),
+    )
+}
+
+/// Keep `selected` on the same record while it stays visible; once it does
+/// not, snap to the nearest visible worker after it, then before it. An
+/// empty visible set leaves `selected` alone — the preview shows the
+/// no-match hint instead of a worker.
+fn snap_into(selected: &mut usize, workers_len: usize, shown: &[usize]) {
+    if shown.is_empty() {
+        *selected = (*selected).min(workers_len.saturating_sub(1));
+        return;
+    }
+    if shown.contains(selected) {
+        return;
+    }
+    *selected = shown
+        .iter()
+        .find(|&&i| i > *selected)
+        .or_else(|| shown.iter().rev().find(|&&i| i < *selected))
+        .copied()
+        .unwrap_or(*selected);
+}
+
+/// Snap the selection onto the shown set, computing it from `app`.
+pub fn snap_selection(app: &mut App) {
+    if let Some(shown) = shown_indices(app) {
+        let len = app.workers.len();
+        let mut selected = app.selected;
+        snap_into(&mut selected, len, &shown);
+        app.selected = selected;
+    } else {
+        app.selected = app.selected.min(app.workers.len().saturating_sub(1));
+    }
+}
+
+/// Move the selection to the next (or previous) *shown* worker. Direction is
+/// ±1. Without a filter this is the plain list walk.
+fn move_selection(app: &mut App, dir: i32) {
+    if app.workers.is_empty() {
+        return;
+    }
+    let Some(shown) = shown_indices(app) else {
+        app.selected = if dir > 0 {
+            (app.selected + 1).min(app.workers.len() - 1)
+        } else {
+            app.selected.saturating_sub(1)
+        };
+        return;
+    };
+    if shown.is_empty() {
+        return;
+    }
+    let pos = shown
+        .iter()
+        .position(|&i| i == app.selected)
+        .map(|p| p as i32 + dir)
+        .unwrap_or(0)
+        .clamp(0, shown.len() as i32 - 1) as usize;
+    app.selected = shown[pos];
+}
+
+/// Jump to the first or last shown worker.
+fn jump_selection(app: &mut App, last: bool) {
+    if app.workers.is_empty() {
+        return;
+    }
+    let Some(shown) = shown_indices(app) else {
+        app.selected = if last {
+            app.workers.len() - 1
+        } else {
+            0
+        };
+        return;
+    };
+    if shown.is_empty() {
+        return;
+    }
+    app.selected = if last { *shown.last().unwrap() } else { shown[0] };
+}
+
+/// Ancestry over the shown rows only. Design choice: a filtered row whose
+/// parent is hidden becomes a root-level row — keeping the parent chain
+/// visible would fight the filter, and a broken guide column reads worse
+/// than a shallower tree.
+fn tree_rows_filtered(workers: &[Worker], shown: &[usize]) -> Vec<TreeRow> {
+    use std::collections::HashMap;
+    let mut index: HashMap<&str, usize> = HashMap::with_capacity(shown.len());
+    for &i in shown {
+        index.insert(workers[i].name.as_str(), i);
+    }
+    let mut last_child = vec![true; workers.len()];
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for &i in shown.iter().rev() {
+        let parent = workers[i].parent.as_str();
+        if parent.is_empty() {
+            continue;
+        }
+        if seen.insert(parent, i).is_some() {
+            last_child[i] = false;
+        }
+    }
+    shown
+        .iter()
+        .map(|&i| {
+            let worker = &workers[i];
+            let mut chain: Vec<usize> = Vec::new();
+            let mut current = worker;
+            let mut guard = 0;
+            // The chain ends at the first hidden ancestor, which makes the
+            // row root-level in the filtered view.
+            while !current.parent.is_empty() && guard < 32 {
+                let Some(&parent) = index.get(current.parent.as_str()) else {
+                    break;
+                };
+                chain.push(parent);
+                current = &workers[parent];
+                guard += 1;
+            }
+            chain.reverse();
+            let guides = chain.iter().map(|&idx| !last_child[idx]).collect();
+            TreeRow {
+                depth: chain.len(),
+                guides,
+                is_last: last_child[i],
+            }
+        })
+        .collect()
+}
+
 /// The preview pane: what the selected worker is, what it was asked to do,
 /// and the tail of its terminal. Fills exactly `height` rows.
 fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
@@ -819,10 +1048,37 @@ fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) 
         *row = blank_row(width, "");
     }
     let hint_row = height - 1;
-    let Some(agent) = app
-        .workers
-        .get(app.selected.min(app.workers.len().saturating_sub(1)))
-    else {
+    // A filter must never wedge the preview: when it hides the selected
+    // worker (or matches nothing at all) the preview is cleared and a hint
+    // takes its place.
+    let selected = app.selected.min(app.workers.len().saturating_sub(1));
+    let shown = shown_indices(app);
+    let hidden = shown
+        .as_ref()
+        .is_some_and(|s| !s.is_empty() && !s.contains(&selected));
+    let no_match = shown.as_ref().is_some_and(|s| s.is_empty());
+    if no_match {
+        let hints = [
+            "No worker matches the filter.",
+            "",
+            "The list stays filtered until the",
+            "filter is cleared (/, then esc).",
+            "",
+            "/       filter the list",
+            "esc     clear the filter",
+        ];
+        for (i, hint) in hints.iter().enumerate() {
+            if 1 + i >= hint_row {
+                break;
+            }
+            let mut line = Line::new(width);
+            line.push(if hint.is_empty() { FAINT } else { MUTED }, hint);
+            put_row(rows, 1 + i, line);
+        }
+        return;
+    }
+    let agent = if hidden { None } else { app.workers.get(selected) };
+    let Some(agent) = agent else {
         let hints = [
             "Start an isolated harness session.",
             "",
@@ -1213,6 +1469,8 @@ mod tests {
             orchestrator: String::new(),
             quit: false,
             size: (100, 30),
+            filter: Field::new(""),
+            filtering: false,
         }
     }
 
@@ -1652,6 +1910,174 @@ mod tests {
             }
         }
     }
+
+    fn worker_named(name: &str, status: &str) -> crate::registry::Worker {
+        crate::registry::Worker {
+            name: name.to_string(),
+            harness: "omp".to_string(),
+            task: "tick".to_string(),
+            dir: std::path::PathBuf::from(format!("/tmp/{}", name)),
+            session: format!("mx-{}", name),
+            created: 0,
+            updated: 0,
+            status: "done".to_string(),
+            orchestrator: String::new(),
+            parent: String::new(),
+            depth: 0,
+            socket: String::new(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: String::new(),
+            mx_tools: None,
+            objective: String::new(),
+        }
+    }
+
+    fn filter_app(workers: Vec<crate::registry::Worker>) -> App {
+        let mut app = app_with(Screen::Browse);
+        app.workers = workers;
+        app
+    }
+
+    #[test]
+    fn filter_matches_each_field_case_insensitively() {
+        // One worker per field: name, harness, status, task.
+        let mut app = filter_app(vec![
+            worker_named("Alpha", "running"),
+            crate::registry::Worker {
+                harness: "Claude".to_string(),
+                ..worker_named("beta", "done")
+            },
+            crate::registry::Worker {
+                status: "ERROR".to_string(),
+                ..worker_named("gamma", "done")
+            },
+            crate::registry::Worker {
+                task: "Fix the LoGiN flow".to_string(),
+                ..worker_named("delta", "done")
+            },
+        ]);
+        for needle in ["alpha", "CLAUDE", "error", "login"] {
+            app.filter = Field::new(needle);
+            let shown = shown_indices(&app).expect("filter active");
+            assert_eq!(shown.len(), 1, "needle {:?} should match one row", needle);
+        }
+        // No match: the shown set is empty, and the filter state still
+        // composes without panicking.
+        app.filter = Field::new("zzz-nothing");
+        assert!(shown_indices(&app).unwrap().is_empty());
+        let frame = frame_text(&app, 100, 30, false);
+        assert!(frame.contains("no workers match"));
+    }
+
+    #[test]
+    fn empty_filter_shows_every_worker() {
+        let mut app = filter_app(vec![
+            worker_named("Alpha", "running"),
+            worker_named("beta", "done"),
+        ]);
+        app.filter = Field::new("");
+        assert!(shown_indices(&app).is_none(), "no allocation without a filter");
+    }
+
+    #[test]
+    fn selection_follows_the_same_record_while_visible() {
+        let mut app = filter_app(vec![
+            worker_named("alpha", "running"),
+            worker_named("beta", "running"),
+            worker_named("gamma", "running"),
+        ]);
+        app.selected = 1; // beta
+        app.filter = Field::new("b");
+        snap_selection(&mut app);
+        assert_eq!(app.selected, 1, "beta still matches and must stay selected");
+    }
+
+    #[test]
+    fn selection_clamps_into_the_shown_set_when_hidden() {
+        let mut app = filter_app(vec![
+            worker_named("alpha", "running"),
+            worker_named("beta", "running"),
+            worker_named("gamma", "running"),
+        ]);
+        app.selected = 0; // alpha, filtered out by "b"
+        app.filter = Field::new("b");
+        snap_selection(&mut app);
+        assert_eq!(app.selected, 1, "must snap to the next shown row, beta");
+
+        // The visible set shrinks further: only gamma remains.
+        app.filter = Field::new("g");
+        snap_selection(&mut app);
+        assert_eq!(app.selected, 2);
+
+        // Nothing is shown: the selection stays in bounds and the preview
+        // shows the no-match hint.
+        app.filter = Field::new("zzz");
+        snap_selection(&mut app);
+        assert!(app.selected < app.workers.len());
+    }
+
+    #[test]
+    fn slash_opens_the_prompt_and_keys_edit_it() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        assert!(handle_key(&mut app, Key::Char('/')).is_none());
+        assert!(app.filtering);
+        assert_eq!(screen_id(&app), 6, "the prompt must own the screen");
+        assert!(handle_key(&mut app, Key::Char('a')).is_none());
+        assert!(handle_key(&mut app, Key::Char('B')).is_none());
+        assert_eq!(app.filter.text, "aB");
+        assert!(handle_key(&mut app, Key::Backspace).is_none());
+        assert_eq!(app.filter.text, "a");
+        // Enter keeps the filter applied and returns to Browse.
+        assert!(handle_key(&mut app, Key::Enter).is_none());
+        assert!(!app.filtering);
+        assert_eq!(app.filter.text, "a");
+        assert_eq!(screen_id(&app), 7, "an applied filter reflows the list");
+        // Esc clears it and leaves the prompt.
+        assert!(handle_key(&mut app, Key::Char('/')).is_none());
+        assert!(handle_key(&mut app, Key::Esc).is_none());
+        assert!(!app.filtering);
+        assert_eq!(app.filter.text, "");
+        assert_eq!(screen_id(&app), 0);
+    }
+
+    #[test]
+    fn filter_states_have_distinct_screen_ids() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        assert_eq!(screen_id(&app), 0);
+        app.filter = Field::new("a");
+        assert_eq!(screen_id(&app), 7);
+        app.filtering = true;
+        assert_eq!(screen_id(&app), 6);
+    }
+
+    #[test]
+    fn empty_filter_result_clears_the_preview_with_a_hint() {
+        let mut app = filter_app(vec![worker_named("alpha", "running")]);
+        app.selected = 0;
+        app.filter = Field::new("zzz");
+        let frame = frame_text(&app, 100, 30, false);
+        assert!(frame.contains("No worker matches"));
+    }
+
+    #[test]
+    fn navigation_moves_over_the_shown_set_only() {
+        let mut app = filter_app(vec![
+            worker_named("able", "done"),
+            worker_named("baker", "done"),
+            worker_named("cold", "done"),
+        ]);
+        app.filter = Field::new("a"); // able and baker match
+        app.selected = 0;
+        handle_key(&mut app, Key::Down);
+        assert_eq!(app.selected, 1, "down moves to baker");
+        handle_key(&mut app, Key::Up);
+        assert_eq!(app.selected, 0);
+        handle_key(&mut app, Key::End);
+        assert_eq!(app.selected, 1, "end jumps to the last shown row");
+        handle_key(&mut app, Key::Home);
+        assert_eq!(app.selected, 0, "home jumps to the first shown row");
+    }
 }
 
 fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
@@ -1856,7 +2282,12 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     // Must match `draw_new_form`: below this the form cannot show every row.
     let form_visible = app.size.0 >= 50 && app.size.1 >= 21;
     if !visible {
-        if matches!(key, Key::Esc | Key::CtrlC | Key::Char('q')) {
+        // The filter prompt must still be escapable on a tiny screen; q
+        // stays a quit so a wedged dashboard can always be left.
+        if app.filtering && matches!(key, Key::Esc | Key::CtrlC) {
+            app.filtering = false;
+            app.filter.clear_line();
+        } else if matches!(key, Key::Esc | Key::CtrlC | Key::Char('q')) {
             if matches!(app.screen, Screen::Browse) {
                 return Some(Action::Quit);
             }
@@ -1864,26 +2295,53 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         }
         return None;
     }
+    // Keystrokes edit the filter while the prompt is open; everything else in
+    // Browse waits until the prompt is closed.
+    if app.filtering && matches!(app.screen, Screen::Browse) {
+        match key {
+            Key::Enter => {
+                app.filtering = false;
+            }
+            Key::Esc | Key::CtrlC => {
+                app.filtering = false;
+                app.filter.clear_line();
+            }
+            Key::Char(ch) => app.filter.insert(ch),
+            Key::Backspace => app.filter.backspace(),
+            Key::Delete => app.filter.delete(),
+            Key::Left => app.filter.left(),
+            Key::Right => app.filter.right(),
+            Key::Home | Key::CtrlA => app.filter.home(),
+            Key::End | Key::CtrlE => app.filter.end(),
+            Key::CtrlU => app.filter.clear_line(),
+            Key::CtrlW => app.filter.kill_word(),
+            _ => {}
+        }
+        snap_selection(app);
+        return None;
+    }
     app.selected = app.selected.min(app.workers.len().saturating_sub(1));
     match &mut app.screen {
         Screen::Browse => match key {
             Key::Char('q') | Key::CtrlC => Some(Action::Quit),
+            Key::Char('/') => {
+                app.filtering = true;
+                None
+            }
             Key::Down | Key::Char('j') | Key::CtrlE => {
-                if !app.workers.is_empty() {
-                    app.selected = (app.selected + 1).min(app.workers.len() - 1);
-                }
+                move_selection(app, 1);
                 None
             }
             Key::Up | Key::Char('k') | Key::CtrlA => {
-                app.selected = app.selected.saturating_sub(1);
+                move_selection(app, -1);
                 None
             }
             Key::Char('g') | Key::Home => {
-                app.selected = 0;
+                jump_selection(app, false);
                 None
             }
             Key::Char('G') | Key::End => {
-                app.selected = app.workers.len().saturating_sub(1);
+                jump_selection(app, true);
                 None
             }
             Key::Char('n') => {
