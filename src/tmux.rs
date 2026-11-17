@@ -343,6 +343,20 @@ impl Tmux {
         Ok(String::from_utf8_lossy(&plain.stdout).to_string())
     }
 
+    /// Last output time of the session's window, or `None` when the session is
+    /// gone. tmux bumps it whenever a pane writes, so an unchanged value means
+    /// a capture would return exactly what the last one did.
+    pub fn activity(&self, session: &str) -> Option<u64> {
+        let target = format!("={}:", session);
+        let out = self
+            .run(["display-message", "-p", "-t", &target, "#{window_activity}"])
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+
     pub fn sessions(&self) -> Vec<SessionInfo> {
         let format = "#{session_name}";
         let out = match self.run(["list-sessions", "-F", format]) {

@@ -3291,6 +3291,7 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
         screen: Screen::Browse,
         preview: String::new(),
         preview_for: String::new(),
+        preview_activity: None,
         toast: None,
         orchestrator: worker::orchestrator_session_for_tui(&tmux, &root),
         quit: false,
@@ -3363,6 +3364,7 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
     let mut refreshing = false;
     let mut last_refresh = Instant::now() - Duration::from_secs(10);
     let mut last_preview = Instant::now() - Duration::from_secs(10);
+    let mut preview_tick: u64 = 0;
     let mut last_size = (0usize, 0usize);
     let mut last_screen = u8::MAX;
     let mut painted: Option<tui::Frame> = None;
@@ -3437,37 +3439,55 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
                 if let Some(selected_worker) = target {
                     let session = selected_worker.session.clone();
                     let preview_tmux = worker::tmux_for(&selected_worker);
-                    if last_preview.elapsed() >= Duration::from_millis(1500)
-                        || app.preview_for != session
-                    {
-                        if preview_tmux.has_session(&session) {
-                            match preview_tmux.capture(&session, 60) {
-                                Ok(raw) => {
-                                    app.preview = sanitize_terminal_text(&raw)
-                                        .lines()
-                                        .rev()
-                                        .take(24)
-                                        .collect::<Vec<_>>()
-                                        .into_iter()
-                                        .rev()
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    app.preview_for = session;
-                                }
-                                Err(e) => {
-                                    app.preview = format!("cannot read session: {}", e);
-                                    app.preview_for = session;
-                                }
+                    let retarget = app.preview_for != session;
+                    if last_preview.elapsed() >= Duration::from_millis(1500) || retarget {
+                        // `window_activity` is tmux's own output clock: it
+                        // moves when the pane writes and stands still when it
+                        // does not, and it reads as absent when the session is
+                        // gone. One call therefore answers both "is it alive"
+                        // and "would a capture say anything new", which is two
+                        // calls fewer than probing and capturing blindly on an
+                        // idle worker. Its resolution is one second, so a pane
+                        // that wrote twice inside the same second could still
+                        // differ from the last capture: re-read on a slow
+                        // cadence so the preview can never stay stale.
+                        preview_tick += 1;
+                        let resync = preview_tick % 4 == 0;
+                        match preview_tmux.activity(&session) {
+                            None => {
+                                app.preview = format!("session {} is not running", session);
+                                app.preview_activity = None;
                             }
-                        } else {
-                            app.preview = format!("session {} is not running", session);
-                            app.preview_for = session;
+                            Some(activity) => {
+                                let fresh = retarget || resync || app.preview_activity != Some(activity);
+                                if fresh {
+                                    match preview_tmux.capture(&session, 60) {
+                                        Ok(raw) => {
+                                            app.preview = sanitize_terminal_text(&raw)
+                                                .lines()
+                                                .rev()
+                                                .take(24)
+                                                .collect::<Vec<_>>()
+                                                .into_iter()
+                                                .rev()
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                        }
+                                        Err(e) => {
+                                            app.preview = format!("cannot read session: {}", e);
+                                        }
+                                    }
+                                }
+                                app.preview_activity = Some(activity);
+                            }
                         }
+                        app.preview_for = session;
                         last_preview = Instant::now();
                     }
                 } else {
                     app.preview.clear();
                     app.preview_for.clear();
+                    app.preview_activity = None;
                     // With nothing selected there is no capture to wait for;
                     // leaving the timer stale would keep the loop awake.
                     last_preview = Instant::now();

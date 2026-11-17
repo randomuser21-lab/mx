@@ -34,6 +34,9 @@ pub struct App {
     pub screen: Screen,
     pub preview: String,
     pub preview_for: String,
+    /// `window_activity` of the pane the preview was captured from, so an
+    /// unchanged value lets the dashboard skip the capture.
+    pub preview_activity: Option<u64>,
     pub toast: Option<(String, u64)>,
     pub orchestrator: String,
     pub quit: bool,
@@ -1199,6 +1202,7 @@ mod tests {
             screen,
             preview: String::new(),
             preview_for: String::new(),
+            preview_activity: None,
             toast: None,
             orchestrator: String::new(),
             quit: false,
