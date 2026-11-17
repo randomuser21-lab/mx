@@ -3594,11 +3594,12 @@ fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
     // `try_send`: a stale list is worthless, never a reason to block the UI.
     //
     // The cost is resident memory, and measured: between two refreshes two
-    // full record lists are alive, so a 2000-worker project settles about
-    // 2.4 MB above the non-recycling figure (the handed-back list plus the
-    // stat memo it feeds in registry.rs). It buys most of the parse cost:
-    // the same project's refresh thread drops from ~16% CPU to ~10% while
-    // idle, and parsing falls to zero records per pass.
+    // full record lists are alive, which at 2000 workers is about 1 MB of
+    // struct bytes, plus the 192 kB stat memo it feeds in registry.rs. The
+    // memo and the boxed record text saved more than the second list costs:
+    // measured against a dashboard without any of it (main), this one sits
+    // 0.5-1.2 MB lower at 1000 and 2000 records despite the extra list. What
+    // it buys is a steady-state pass that parses zero records.
     let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<registry::Worker>>(1);
     let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<tui::Refresh, String>>();
     let refresh_thread = {

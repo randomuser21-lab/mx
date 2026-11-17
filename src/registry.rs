@@ -203,7 +203,8 @@ fn record_stamp(path: &Path) -> RecordStamp {
 }
 
 thread_local! {
-    /// What the last pass learned about each record file, keyed by path. Kept
+    /// What the last pass learned about each record file, keyed by directory
+    /// and file name. Kept
     /// per thread because the dashboard's refresh thread is the only
     /// long-lived reader.
     ///
