@@ -385,8 +385,11 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         let preview_width = width - list_width - 2;
         let mut left = vec![String::new(); body_height];
         let mut right = vec![String::new(); body_height];
-        draw_agents(&mut left, app, list_width, body_height);
-        draw_preview(&mut right, app, preview_width, body_height);
+        // One shown set per frame: the pane-level filter arithmetic needs it
+        // twice, so it is computed here once and handed to both panes.
+        let shown = shown_indices(app);
+        draw_agents(&mut left, app, &shown, list_width, body_height);
+        draw_preview(&mut right, app, &shown, preview_width, body_height);
         for (offset, (l, r)) in left.into_iter().zip(right).enumerate() {
             frame.put_panes(body_top + offset, l, r);
         }
@@ -746,7 +749,7 @@ fn push_num(buf: &mut String, mut n: usize) {
 
 /// The list pane. Fills exactly `height` rows so the composed frame always
 /// covers the previous one, and never leaves a stale line behind.
-fn draw_agents(rows: &mut [String], app: &App, width: usize, height: usize) {
+fn draw_agents(rows: &mut [String], app: &App, shown: &Option<Vec<usize>>, width: usize, height: usize) {
     for row in rows.iter_mut() {
         *row = blank_row(width, "");
     }
@@ -754,8 +757,8 @@ fn draw_agents(rows: &mut [String], app: &App, width: usize, height: usize) {
         return;
     }
     // The shown set: the whole list when no filter is active, the matching
-    // rows otherwise. Only the filtered path allocates.
-    let shown = shown_indices(app);
+    // rows otherwise. Computed once per frame by `compose` and shared with
+    // the preview pane.
     let total = app.workers.len();
     let shown_len = shown.as_ref().map_or(total, Vec::len);
     let mut title = Line::new(width);
@@ -763,14 +766,14 @@ fn draw_agents(rows: &mut [String], app: &App, width: usize, height: usize) {
     if !app.workers.is_empty() {
         title.push(FAINT, &format!("  {}", app.workers.len()));
     }
-    let mut teams: Vec<&str> = app
+    // Objective count: a set gives the distinct count directly, instead of
+    // sorting and dedupping the whole list every frame for a title figure.
+    let teams: HashSet<&str> = app
         .workers
         .iter()
+        .filter(|w| !w.objective.is_empty())
         .map(|w| &*w.objective)
-        .filter(|name| !name.is_empty())
         .collect();
-    teams.sort_unstable();
-    teams.dedup();
     if !teams.is_empty() {
         title.push(FAINT, &format!("  ·  {}", teams.len()));
         title.push(
@@ -816,10 +819,7 @@ fn draw_agents(rows: &mut [String], app: &App, width: usize, height: usize) {
             .unwrap_or(0)
     });
     let selected_pos = shown_pos.unwrap_or(app.selected);
-    let tree = match &shown {
-        Some(s) => tree_rows_filtered(&app.workers, s),
-        None => tree_rows(&app.workers),
-    };
+    let tree = tree_rows(&app.workers, shown.as_deref());
     let tree = &tree;
     // Map a row offset in the pane to its worker index.
     let at = |pos: usize| -> usize {
@@ -840,6 +840,14 @@ fn draw_agents(rows: &mut [String], app: &App, width: usize, height: usize) {
     let selected = app.selected.min(total.saturating_sub(1));
     let mut row = 1;
     let mut pos = start;
+    // Selected-row style pairs: every one of these used to be a format!
+    // per drawn row; they are constant per frame, so build them once.
+    // Unselected rows have an empty background, where the pair degenerates
+    // to the bare foreground style.
+    let sel_accent = format!("{}{}", SEL_BG, ACCENT);
+    let sel_faint = format!("{}{}", SEL_BG, FAINT);
+    let sel_bold = format!("{}{}", SEL_BG, BOLD);
+
     while pos < shown_len {
         if row >= list_height {
             break;
@@ -859,18 +867,18 @@ fn draw_agents(rows: &mut [String], app: &App, width: usize, height: usize) {
         let info = tree_at(i);
         line.push(bg, " ");
         if is_sel {
-            line.push(&format!("{}{}", bg, ACCENT), "▌");
+            line.push(&sel_accent, "▌");
         }
         // One guide column per ancestor level, then a single elbow for this
         // row. U+2502/U+2514 render cleanly even in narrow panes.
         let depth = info.map(|r| r.depth).unwrap_or(0);
         if depth > 0 {
-            let faint_bg = format!("{}{}", bg, FAINT);
+            let faint_bg: &str = if is_sel { &sel_faint } else { FAINT };
             for continues in info.map(|r| r.guides.iter()).unwrap_or_default() {
-                line.push(&faint_bg, if *continues { "│  " } else { "   " });
+                line.push(faint_bg, if *continues { "│  " } else { "   " });
             }
             let is_last = info.map(|r| r.is_last).unwrap_or(true);
-            line.push(&faint_bg, if is_last { "└─ " } else { "├─ " });
+            line.push(faint_bg, if is_last { "└─ " } else { "├─ " });
         }
         line.push(color, dot);
         line.push(bg, " ");
@@ -896,21 +904,26 @@ fn draw_agents(rows: &mut [String], app: &App, width: usize, height: usize) {
         // before the name, so a long name can never push either off the row.
         let room = width.saturating_sub(line.used + right_w + 3 + badge_w);
         let mut name = Line::new(room);
-        name.push_data(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &agent.name);
+        name.push_data(if is_sel { &sel_bold } else { "" }, &agent.name);
         // Show the status word, not just the dot, so a stuck or failed
         // worker is legible even without colour; error and exited rows use
         // the existing attribute constants — no new palette.
-        name.push_data(
-            &format!("{}{}", bg, color),
-            &format!(" {}", agent.status_label()),
-        );
+        let status_word = format!(" {}", agent.status_label());
+        if is_sel {
+            // The status word keeps its colour on the highlighted row; the
+            // pair is built per row because the colour differs per status,
+            // unlike the frame-constant pairs above.
+            name.push_data(&format!("{}{}", SEL_BG, color), &status_word);
+        } else {
+            name.push_data(color, &status_word);
+        }
         line.append(name);
         if !badge.is_empty() {
             line.push(bg, " ");
-            line.push_data(&format!("{}{}", bg, ACCENT), &badge);
+            line.push_data(if is_sel { &sel_accent } else { ACCENT }, &badge);
         }
         line.spaces(width.saturating_sub(line.used + right_w + 2));
-        line.push_data(&format!("{}{}", bg, FAINT), &right);
+        line.push_data(if is_sel { &sel_faint } else { FAINT }, &right);
         line.push(bg, " ");
         put_row(rows, row, line);
         row += 1;
@@ -919,7 +932,7 @@ fn draw_agents(rows: &mut [String], app: &App, width: usize, height: usize) {
             let mut line = Line::new(width);
             line.push(SEL_BG, "   ");
             line.push_data(
-                &format!("{}{}", SEL_BG, FAINT),
+                &sel_faint,
                 if first.trim().is_empty() {
                     "waiting for input"
                 } else {
@@ -960,47 +973,63 @@ struct TreeRow {
 /// Ancestry for every worker, in one pass. The previous version re-scanned the
 /// whole list for each ancestor and each sibling, which made a 1000-worker
 /// dashboard spend 128 ms per frame; this is O(n) and shares no data.
-fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
+fn tree_rows(workers: &[Worker], shown: Option<&[usize]>) -> Vec<TreeRow> {
     use std::collections::HashMap;
-    let index: HashMap<&str, usize> = workers
-        .iter()
-        .enumerate()
-        .map(|(i, w)| (&*w.name, i))
-        .collect();
+    // The rows walked below: the whole list unfiltered, the shown set when a
+    // filter is active. Everything below works in row positions and goes
+    // through `idx` only to reach the worker record, so both paths share one
+    // index space.
+    let idx = |row: usize| match shown {
+        Some(s) => s[row],
+        None => row,
+    };
+    let count = shown.map_or(workers.len(), <[usize]>::len);
+    // An unfiltered lookup covers every worker; a filtered one covers only
+    // the shown rows, so a row whose parent is hidden becomes root-level —
+    // keeping the parent chain visible would fight the filter, and a broken
+    // guide column reads worse than a shallower tree.
+    let mut index: HashMap<&str, usize> = match shown {
+        Some(s) => HashMap::with_capacity(s.len()),
+        None => HashMap::with_capacity(workers.len()),
+    };
+    for row in 0..count {
+        index.insert(&*workers[idx(row)].name, row);
+    }
     // `is_last` is about siblings, and the registry keeps children right after
     // their parent, so the last worker seen for a parent is the last child.
-    let mut last_child = vec![true; workers.len()];
+    let mut last_child = vec![true; count];
     let mut seen: HashMap<&str, usize> = HashMap::new();
-    for i in (0..workers.len()).rev() {
-        let parent = &*workers[i].parent;
+    for row in (0..count).rev() {
+        let parent = &*workers[idx(row)].parent;
         if parent.is_empty() {
             continue;
         }
-        if seen.insert(parent, i).is_some() {
-            last_child[i] = false;
+        if seen.insert(parent, row).is_some() {
+            last_child[row] = false;
         }
     }
-    workers
-        .iter()
-        .enumerate()
-        .map(|(i, worker)| {
+    (0..count)
+        .map(|row| {
+            let worker = &workers[idx(row)];
             let mut chain: Vec<usize> = Vec::new();
             let mut current = worker;
             let mut guard = 0;
             while !current.parent.is_empty() && guard < 32 {
                 let Some(&parent) = index.get(&*current.parent) else {
+                    // The chain ends at the first hidden ancestor, which
+                    // makes the row root-level in the filtered view.
                     break;
                 };
                 chain.push(parent);
-                current = &workers[parent];
+                current = &workers[idx(parent)];
                 guard += 1;
             }
             chain.reverse();
-            let guides = chain.iter().map(|&idx| !last_child[idx]).collect();
+            let guides = chain.iter().map(|&row| !last_child[row]).collect();
             TreeRow {
                 depth: chain.len(),
                 guides,
-                is_last: last_child[i],
+                is_last: last_child[row],
             }
         })
         .collect()
@@ -1009,20 +1038,17 @@ fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
 /// Case-insensitive substring test over the fields a user would search by:
 /// name, harness, status and task text. One allocation per field per call is
 /// fine because this only runs while a filter is active — the unfiltered
-/// 1000-worker path never pays for it.
+/// 1000-worker path never pays for it. The needle arrives already
+/// lowercased by the caller, so a frame's lookups pay for it once.
 fn matches_filter(worker: &Worker, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let needle = needle.to_lowercase();
     [&*worker.name, &*worker.harness, &*worker.status, &*worker.task]
         .iter()
-        .any(|field| field.to_lowercase().contains(&needle))
+        .any(|field| field.to_lowercase().contains(needle))
 }
 
 /// Indices of the workers passing the filter, in list order. `None` when no
 /// filter is active, so the common path allocates nothing.
-fn shown_indices(app: &App) -> Option<Vec<usize>> {
+fn shown_indices_with(app: &App, needle: &str) -> Option<Vec<usize>> {
     if app.filter.text.is_empty() {
         return None;
     }
@@ -1030,10 +1056,14 @@ fn shown_indices(app: &App) -> Option<Vec<usize>> {
         app.workers
             .iter()
             .enumerate()
-            .filter(|(_, w)| matches_filter(w, &app.filter.text))
+            .filter(|(_, w)| matches_filter(w, needle))
             .map(|(i, _)| i)
             .collect(),
     )
+}
+
+fn shown_indices(app: &App) -> Option<Vec<usize>> {
+    shown_indices_with(app, &app.filter.text.to_lowercase())
 }
 
 /// Keep `selected` on the same record while it stays visible; once it does
@@ -1069,10 +1099,10 @@ pub fn snap_selection(app: &mut App) {
     select(app, next);
 }
 
-/// Forget the capture: the session the preview was taken from is gone, or the
-/// record behind it changed. Clears the parked offset too, so a later capture
-/// opens at the live tail instead of at an offset that meant something about
-/// the previous text.
+/// Forget the capture: the session the preview was taken from is gone, or
+/// the record behind it changed. Clears the parked offset too, so a later
+/// capture opens at the live tail instead of at an offset that meant
+/// something about the previous text.
 pub fn invalidate_preview(app: &mut App) {
     app.preview_for.clear();
     app.preview_activity = None;
@@ -1080,8 +1110,8 @@ pub fn invalidate_preview(app: &mut App) {
 }
 
 /// Point the dashboard at another worker. Moving the selection is the moment
-/// the preview stops being about the same text, so the parked offset resets to
-/// the tail; every caller goes through here so no path can forget it.
+/// the preview stops being about the same text, so the parked offset resets
+/// to the tail; every caller goes through here so no path can forget it.
 pub fn select(app: &mut App, index: usize) {
     if app.selected != index {
         app.preview_scroll = 0;
@@ -1133,58 +1163,10 @@ fn jump_selection(app: &mut App, last: bool) {
     select(app, next);
 }
 
-/// Ancestry over the shown rows only. Design choice: a filtered row whose
-/// parent is hidden becomes a root-level row — keeping the parent chain
-/// visible would fight the filter, and a broken guide column reads worse
-/// than a shallower tree.
-fn tree_rows_filtered(workers: &[Worker], shown: &[usize]) -> Vec<TreeRow> {
-    use std::collections::HashMap;
-    let mut index: HashMap<&str, usize> = HashMap::with_capacity(shown.len());
-    for &i in shown {
-        index.insert(&*workers[i].name, i);
-    }
-    let mut last_child = vec![true; workers.len()];
-    let mut seen: HashMap<&str, usize> = HashMap::new();
-    for &i in shown.iter().rev() {
-        let parent = &*workers[i].parent;
-        if parent.is_empty() {
-            continue;
-        }
-        if seen.insert(parent, i).is_some() {
-            last_child[i] = false;
-        }
-    }
-    shown
-        .iter()
-        .map(|&i| {
-            let worker = &workers[i];
-            let mut chain: Vec<usize> = Vec::new();
-            let mut current = worker;
-            let mut guard = 0;
-            // The chain ends at the first hidden ancestor, which makes the
-            // row root-level in the filtered view.
-            while !current.parent.is_empty() && guard < 32 {
-                let Some(&parent) = index.get(&*current.parent) else {
-                    break;
-                };
-                chain.push(parent);
-                current = &workers[parent];
-                guard += 1;
-            }
-            chain.reverse();
-            let guides = chain.iter().map(|&idx| !last_child[idx]).collect();
-            TreeRow {
-                depth: chain.len(),
-                guides,
-                is_last: last_child[i],
-            }
-        })
-        .collect()
-}
 
 /// The preview pane: what the selected worker is, what it was asked to do,
 /// and the tail of its terminal. Fills exactly `height` rows.
-fn draw_preview(rows: &mut [String], app: &App, width: usize, height: usize) {
+fn draw_preview(rows: &mut [String], app: &App, shown: &Option<Vec<usize>>, width: usize, height: usize) {
     if rows.is_empty() || width < 8 {
         return;
     }
@@ -1196,7 +1178,6 @@ fn draw_preview(rows: &mut [String], app: &App, width: usize, height: usize) {
     // worker (or matches nothing at all) the preview is cleared and a hint
     // takes its place.
     let selected = app.selected.min(app.workers.len().saturating_sub(1));
-    let shown = shown_indices(app);
     let hidden = shown
         .as_ref()
         .is_some_and(|s| !s.is_empty() && !s.contains(&selected));
@@ -1453,19 +1434,12 @@ pub fn preview_scrollable(app: &App) -> bool {
 /// Scroll the preview by whole pages. Positive pages walk into the past (the
 /// PageUp direction), negative pages walk back towards the live tail.
 pub fn scroll_preview(app: &mut App, pages: i32) {
-    let page = preview_window(app).max(1);
-    let step = page.saturating_mul(pages.unsigned_abs() as usize);
-    let max = max_preview_scroll(app);
-    // A capture can shrink under a parked view (the session was restarted, or
-    // a worker moved and `preview_plan` grew), which leaves the stored offset
-    // past the new end. Clamp before applying the step so the first key press
-    // from a stale offset moves the view rather than landing beyond it.
-    let current = app.preview_scroll.min(max);
-    app.preview_scroll = if pages >= 0 {
-        current.saturating_add(step).min(max)
-    } else {
-        current.saturating_sub(step)
-    };
+    app.preview_scroll = clamp_scroll(
+        app.preview_scroll,
+        pages,
+        preview_window(app),
+        max_preview_scroll(app),
+    );
 }
 
 /// Park the view on the oldest captured line.
@@ -2790,7 +2764,6 @@ mod tests {
         crate::feed::Feed {
             name: name.to_string(),
             lines,
-            bytes: lines * 40,
         }
     }
 
@@ -3094,6 +3067,23 @@ pub fn log_window(app: &App) -> usize {
     box_h.saturating_sub(4).max(1)
 }
 
+/// Page-step-and-clamp arithmetic shared by the preview and the log: one
+/// windowful per page, applied to the stored offset after clamping it to the
+/// current maximum. The clamp first matters when the capture or the log
+/// shrank under a parked view (a restart, a moved worker, a grown plan),
+/// which leaves the stored offset past the new end; clamping before applying
+/// the step means the first key press from a stale offset moves the view
+/// rather than landing beyond it.
+fn clamp_scroll(offset: usize, pages: i32, window: usize, max: usize) -> usize {
+    let step = window.max(1).saturating_mul(pages.unsigned_abs() as usize);
+    let current = offset.min(max);
+    if pages >= 0 {
+        current.saturating_add(step).min(max)
+    } else {
+        current.saturating_sub(step)
+    }
+}
+
 /// Furthest the log view can be parked from the tail.
 pub fn max_log_scroll(app: &App) -> usize {
     app.log.len().saturating_sub(log_window(app))
@@ -3106,15 +3096,7 @@ pub fn log_scrollable(app: &App) -> bool {
 
 /// Scroll the log by whole pages. Positive pages walk into the past.
 pub fn scroll_log(app: &mut App, pages: i32) {
-    let page = log_window(app).max(1);
-    let step = page.saturating_mul(pages.unsigned_abs() as usize);
-    let max = max_log_scroll(app);
-    let current = app.log_scroll.min(max);
-    app.log_scroll = if pages >= 0 {
-        current.saturating_add(step).min(max)
-    } else {
-        current.saturating_sub(step)
-    };
+    app.log_scroll = clamp_scroll(app.log_scroll, pages, log_window(app), max_log_scroll(app));
 }
 
 /// Park the log on its oldest loaded line.

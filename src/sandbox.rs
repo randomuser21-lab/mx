@@ -408,7 +408,7 @@ fn expand_path(template: &str, vars: &Vars) -> Result<PathBuf, String> {
     if expanded.trim().is_empty() {
         return Err(format!(
             "sandbox path `{}` expanded to nothing",
-            display_safe(&template, false)
+            display_safe(template, false)
         ));
     }
     let path = PathBuf::from(expanded);

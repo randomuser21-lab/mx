@@ -398,70 +398,12 @@ impl Server {
                     .and_then(|a| obj_get(a, "inbox"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if inbox_flag {
-                    let since = optional_string_arg(args, "since")?
-                        .map(|text| crate::inbox::Cursor::decode(&text))
-                        .transpose()?;
-                    let options = crate::inbox::Options {
-                        since,
-                        reset: false,
-                        // An explicit cursor is a replay: it must not move the
-                        // stored position, or the parent would skip reports.
-                        persist: since.is_none(),
-                    };
-                    let outcome = crate::inbox::read(&self.root, &a, &options)?;
-                    for warning in &outcome.warnings {
-                        crate::log::warning("mcp inbox", warning);
-                    }
-                    return Ok(format!(
-                        "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\nOutbox: {}\nCursor: {}\n\n{}",
-                        crate::util::display_safe(&a.name, false),
-                        crate::util::display_safe(&a.harness, false),
-                        a.status_label(),
-                        crate::util::display_safe(&a.task, false),
-                        crate::util::display_safe(&outcome.path.display().to_string(), false),
-                        outcome
-                            .cursor
-                            .clone()
-                            .unwrap_or_else(|| "null".to_string()),
-                        outcome.lines_json()
-                    ));
-                }
-                // `messages: true` reads the other direction: what callers
-                // typed into this worker, as `worker::send` logged it. The
-                // same cursor discipline as the inbox (complete lines only,
-                // `since` replays without consuming) over a separate cursor
-                // file keyed to the message log.
                 let messages_flag = args
                     .and_then(|a| obj_get(a, "messages"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if messages_flag {
-                    let since = optional_string_arg(args, "since")?
-                        .map(|text| crate::inbox::Cursor::decode(&text))
-                        .transpose()?;
-                    let options = crate::inbox::Options {
-                        since,
-                        reset: false,
-                        persist: since.is_none(),
-                    };
-                    let outcome = crate::messages::read(&self.root, &a, &options)?;
-                    for warning in &outcome.warnings {
-                        crate::log::warning("mcp messages", warning);
-                    }
-                    return Ok(format!(
-                        "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\nMessages: {}\nCursor: {}\n\n{}",
-                        crate::util::display_safe(&a.name, false),
-                        crate::util::display_safe(&a.harness, false),
-                        a.status_label(),
-                        crate::util::display_safe(&a.task, false),
-                        crate::util::display_safe(&outcome.path.display().to_string(), false),
-                        outcome
-                            .cursor
-                            .clone()
-                            .unwrap_or_else(|| "null".to_string()),
-                        outcome.lines_json()
-                    ));
+                if inbox_flag || messages_flag {
+                    return self.read_channel(args, &a, inbox_flag);
                 }
                 // has_session is true for a dead pane too (remain-on-exit),
                 // and capturing that pane returns the harness final output.
@@ -699,6 +641,58 @@ impl Server {
         Ok(format!(
             "Feedback saved to {}. It is kept on this machine, not in the project.",
             file.display()
+        ))
+    }
+
+    /// The `inbox: true` / `messages: true` branch of `read_worker`: read
+    /// one cursor-disciplined channel of the worker and format the report.
+    /// The two channels differ only in reader, log tag and path label;
+    /// the output strings must stay byte-identical to the old branches.
+    fn read_channel(
+        &self,
+        args: Option<&Vec<(String, Value)>>,
+        a: &registry::Worker,
+        inbox: bool,
+    ) -> Result<String, String> {
+        let since = optional_string_arg(args, "since")?
+            .map(|text| crate::inbox::Cursor::decode(&text))
+            .transpose()?;
+        let options = crate::inbox::Options {
+            since,
+            reset: false,
+            // An explicit cursor is a replay: it must not move the stored
+            // position, or the parent would skip reports.
+            persist: since.is_none(),
+        };
+        let (outcome, tag, label) = if inbox {
+            (
+                crate::inbox::read(&self.root, a, &options)?,
+                "mcp inbox",
+                "Outbox",
+            )
+        } else {
+            (
+                crate::messages::read(&self.root, a, &options)?,
+                "mcp messages",
+                "Messages",
+            )
+        };
+        for warning in &outcome.warnings {
+            crate::log::warning(tag, warning);
+        }
+        Ok(format!(
+            "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\n{}: {}\nCursor: {}\n\n{}",
+            crate::util::display_safe(&a.name, false),
+            crate::util::display_safe(&a.harness, false),
+            a.status_label(),
+            crate::util::display_safe(&a.task, false),
+            label,
+            crate::util::display_safe(&outcome.path.display().to_string(), false),
+            outcome
+                .cursor
+                .clone()
+                .unwrap_or_else(|| "null".to_string()),
+            outcome.lines_json()
         ))
     }
 }

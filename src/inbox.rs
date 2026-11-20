@@ -196,7 +196,14 @@ pub fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String> {
     if line.contains('\n') || line.contains('\r') {
         return Err("an outbox line cannot contain a newline".to_string());
     }
-    let path = outbox_path(worker);
+    append_line_path(&outbox_path(worker), line)
+}
+
+/// Append one line to a channel file, creating its parent directory so a
+/// fresh file can appear without a harness running. Shared by the outbox
+/// and the message log: both are append-only because a stored cursor
+/// points into the file by byte offset.
+pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, String> {
     if let Some(parent) = path.parent() {
         ensure_dir(parent).map_err(|e| {
             format!(
@@ -209,7 +216,7 @@ pub fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String> {
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
         .map_err(|e| {
             format!(
                 "cannot open {}: {}",
@@ -224,7 +231,7 @@ pub fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String> {
             display_safe(&e.to_string(), false)
         )
     })?;
-    Ok(path)
+    Ok(path.to_path_buf())
 }
 
 /// `<root>/.multiplexeur/workers/<stem>.inbox.cursor`.
@@ -249,11 +256,31 @@ pub fn remove_cursor(root: &Path, name: &str) -> Result<(), String> {
 
 /// Read the complete lines this worker appended since the cursor.
 pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
-    let path = outbox_path(worker);
+    read_channel(
+        root,
+        &outbox_path(worker),
+        &cursor_path(root, &worker.name),
+        "inbox",
+        options,
+    )
+}
+
+/// The channel scan shared by the outbox and the message log: complete
+/// lines only, a malformed line survives as `"json":null`, an absent file
+/// is an empty read rather than an error, and `persist` moves the cursor
+/// file under the project lock. `label` names the channel in the
+/// unreadable-cursor warning.
+pub(crate) fn read_channel(
+    root: &Path,
+    path: &Path,
+    cursor_file: &Path,
+    label: &str,
+    options: &Options,
+) -> Result<Outcome, String> {
     if !path.is_file() {
-        // A worker that wrote nothing is a normal state, not an error.
+        // A channel nobody has written is a normal state, not an error.
         return Ok(Outcome {
-            path,
+            path: path.to_path_buf(),
             present: false,
             cursor: None,
             lines: Vec::new(),
@@ -262,10 +289,10 @@ pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, 
         });
     }
     // A consuming read is a read-modify-write of the cursor file, so it runs
-    // under the same project lock as the rest of the registry. Without it, two
-    // concurrent inboxes would start from the same offset and return the same
-    // lines twice, and a `kill --forget` finishing mid-read could have the
-    // cursor it deleted written back afterwards.
+    // under the same project lock as the rest of the registry. Without it,
+    // two concurrent readers would start from the same offset and return
+    // the same lines twice, and a `kill --forget` finishing mid-read could
+    // have the cursor it deleted written back afterwards.
     let _lock = if options.persist {
         Some(registry::lock(root)?)
     } else {
@@ -275,11 +302,11 @@ pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, 
     let (mut start, warning) = match options.since {
         Some(since) => (since, None),
         None if options.reset => (Cursor::zero(), None),
-        None => load_cursor(root, &worker.name),
+        None => load_cursor(cursor_file, label),
     };
     warnings.extend(warning);
     let mut file =
-        fs::File::open(&path).map_err(|e| {
+        fs::File::open(path).map_err(|e| {
             format!(
                 "cannot open {}: {}",
                 display_safe(&path.display().to_string(), false),
@@ -297,12 +324,12 @@ pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, 
         })?
         .len();
     if start.byte_offset > size {
-        // The worker replaced or truncated the file: the stored position no
+        // The file was replaced or truncated: the stored position no
         // longer means anything, so restart from the beginning.
         warnings.push(format!(
-                "{}: truncated, cursor reset",
-                display_safe(&path.display().to_string(), false)
-            ));
+            "{}: truncated, cursor reset",
+            display_safe(&path.display().to_string(), false)
+        ));
         start = Cursor::zero();
     }
     file.seek(SeekFrom::Start(start.byte_offset))
@@ -322,7 +349,7 @@ pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, 
                 display_safe(&e.to_string(), false)
             )
         })?;
-    // A line counts only once its newline arrived: the worker may be halfway
+    // A line counts only once its newline arrived: the writer may be halfway
     // through writing the last one.
     let complete = match buffer.iter().rposition(|b| *b == b'\n') {
         Some(last) => last + 1,
@@ -347,11 +374,11 @@ pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, 
         last_line: number - 1,
     };
     if options.persist {
-        save_cursor(root, &worker.name, end)?;
+        save_cursor(root, cursor_file, end)?;
     }
     let skipped = lines.iter().filter(|line| line.parsed.is_none()).count();
     Ok(Outcome {
-        path,
+        path: path.to_path_buf(),
         present: true,
         cursor: Some(end.encode()),
         lines,
@@ -360,9 +387,8 @@ pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, 
     })
 }
 
-fn load_cursor(root: &Path, name: &str) -> (Cursor, Option<String>) {
-    let path = cursor_path(root, name);
-    let text = match fs::read_to_string(&path) {
+fn load_cursor(cursor_file: &Path, label: &str) -> (Cursor, Option<String>) {
+    let text = match fs::read_to_string(cursor_file) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Cursor::zero(), None),
         Err(e) => {
@@ -370,7 +396,7 @@ fn load_cursor(root: &Path, name: &str) -> (Cursor, Option<String>) {
                 Cursor::zero(),
                 Some(format!(
                     "cannot read {}: {}",
-                    display_safe(&path.display().to_string(), false),
+                    display_safe(&cursor_file.display().to_string(), false),
                     display_safe(&e.to_string(), false)
                 )),
             )
@@ -397,24 +423,24 @@ fn load_cursor(root: &Path, name: &str) -> (Cursor, Option<String>) {
         None => (
             Cursor::zero(),
             Some(format!(
-                "{}: unreadable inbox cursor, reading from the start",
-                display_safe(&path.display().to_string(), false)
+                "{}: unreadable {} cursor, reading from the start",
+                display_safe(&cursor_file.display().to_string(), false),
+                label
             )),
         ),
     }
 }
 
-fn save_cursor(root: &Path, name: &str, cursor: Cursor) -> Result<(), String> {
+fn save_cursor(root: &Path, cursor_file: &Path, cursor: Cursor) -> Result<(), String> {
     registry::ensure_state(root)?;
-    let path = cursor_path(root, name);
     let text = format!(
         "{{\n  \"byte_offset\": {},\n  \"last_line\": {}\n}}\n",
         cursor.byte_offset, cursor.last_line
     );
-    atomic_write(&path, &text).map_err(|e| {
+    atomic_write(cursor_file, &text).map_err(|e| {
         format!(
             "cannot write {}: {}",
-            display_safe(&path.display().to_string(), false),
+            display_safe(&cursor_file.display().to_string(), false),
             display_safe(&e.to_string(), false)
         )
     })

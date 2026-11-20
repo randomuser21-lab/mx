@@ -1926,8 +1926,13 @@ fn caller_name(root: &Path) -> Option<String> {
     if let Some(name) = caller_from_pane(root) {
         return Some(name);
     }
-    // MX_AGENT can disappear inside a harness subagent; MX_WORKER is the
-    // stable fallback mx sets for exactly that case.
+    env_agent()
+}
+
+/// The worker identity from the environment alone. MX_AGENT can disappear
+/// inside a harness subagent; MX_WORKER is the stable fallback mx sets for
+/// exactly that case.
+fn env_agent() -> Option<String> {
     env::var("MX_AGENT")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -2491,12 +2496,7 @@ fn cmd_broadcast(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, Strin
 
 fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
-    // MX_AGENT is lost in some harness subagent environments; MX_WORKER is
-    // the stable fallback mx sets for exactly that case.
-    let env_agent = env::var("MX_AGENT")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()));
+    let env_agent = env_agent();
     let (name, status) =
         match (args.first(), args.get(1), env_agent.as_deref()) {
             (Some(a), Some(s), _) => (a.clone(), s.clone()),
@@ -2527,10 +2527,7 @@ fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut files: Vec<String> = Vec::new();
     let mut blocked: Option<String> = None;
     let mut from_stdin = false;
-    let env_agent = env::var("MX_AGENT")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()));
+    let env_agent = env_agent();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
