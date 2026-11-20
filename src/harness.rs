@@ -22,10 +22,14 @@ pub enum HarnessKind {
     Prime,
     Omp,
     Pi,
+    Freepi,
+    Freebuff,
     Custom,
 }
 
-const BUILTINS: [&str; 5] = ["claude", "codex", "prime", "omp", "pi"];
+const BUILTINS: [&str; 7] = [
+    "claude", "codex", "prime", "omp", "pi", "freepi", "freebuff",
+];
 
 impl HarnessKind {
     /// The built-in a configured name wraps.
@@ -61,6 +65,10 @@ impl HarnessKind {
             "prime" => Some(Self::Prime),
             "omp" => Some(Self::Omp),
             "pi" => Some(Self::Pi),
+            // free-pi is a Pi fork, but it parses its own argv before Pi ever
+            // sees it, so it is not Pi and must not inherit Pi's launch flags.
+            "freepi" | "free-pi" | "free_pi" => Some(Self::Freepi),
+            "freebuff" => Some(Self::Freebuff),
             _ => None,
         }
     }
@@ -73,6 +81,8 @@ impl HarnessKind {
             Self::Prime => "prime",
             Self::Omp => "omp",
             Self::Pi => "pi",
+            Self::Freepi => "freepi",
+            Self::Freebuff => "freebuff",
             Self::Custom => "",
         }
     }
@@ -98,6 +108,22 @@ impl HarnessKind {
         self.driver().status_source()
     }
 
+    /// How a worker of this harness receives its task.
+    pub fn task_delivery(self) -> TaskDelivery {
+        self.driver().task_delivery()
+    }
+
+    /// Whether a restart must hand the task over again because the harness
+    /// cannot be trusted to have restored its conversation.
+    pub fn retypes_task_on_resume(self) -> bool {
+        self.driver().retypes_task_on_resume()
+    }
+
+    /// The login marker `mx doctor` reports, if this harness has one.
+    pub fn login_check(self) -> Option<LoginCheck> {
+        self.driver().login_check()
+    }
+
     pub fn driver(self) -> &'static dyn HarnessDriver {
         match self {
             Self::Claude => &CLAUDE,
@@ -105,6 +131,8 @@ impl HarnessKind {
             Self::Prime => &PRIME,
             Self::Omp => &OMP,
             Self::Pi => &PI,
+            Self::Freepi => &FREEPI,
+            Self::Freebuff => &FREEBUFF,
             Self::Custom => &CUSTOM,
         }
     }
@@ -185,6 +213,28 @@ pub enum StatusSource {
     PrimeRoster,
 }
 
+/// How a freshly spawned worker receives its task.
+///
+/// `Keys` exists because two harnesses reject a positional prompt on their
+/// command line (free-pi's own parser refuses any flag it does not know,
+/// freebuff's argument is restricted to `login`/`doctor`). mx then types the
+/// task into the TUI once the pane has painted, which is the only delivery
+/// those two offer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TaskDelivery {
+    Argv,
+    Keys,
+}
+
+/// Where a harness records that the user signed in, and how to fix it when it
+/// has not. `mx doctor` prints this next to the binary check: a harness that is
+/// installed but signed out starts a worker that can only ask for a login.
+#[derive(Clone, Debug)]
+pub struct LoginCheck {
+    pub path: PathBuf,
+    pub hint: &'static str,
+}
+
 /// One built-in integration. Every hook has a default that means "nothing
 /// special", so a driver only writes the parts its harness actually needs.
 ///
@@ -206,7 +256,7 @@ pub trait HarnessDriver: Sync {
     /// Write the integration into the harness's own configuration.
     fn install(&self, name: &str, _root: &Path) -> Result<Vec<PathBuf>, String> {
         Err(format!(
-            "`mx install {}` is not supported yet (claude, codex, prime, pi and omp only)",
+            "`mx install {}` is not supported yet (claude, codex, prime, pi, freepi, freebuff and omp only)",
             crate::util::display_safe(&name.to_ascii_lowercase(), false)
         ))
     }
@@ -214,6 +264,24 @@ pub trait HarnessDriver: Sync {
     /// Which source decides whether a worker of this harness is finished.
     fn status_source(&self) -> StatusSource {
         StatusSource::Tmux
+    }
+
+    /// How the spawn hands the task over. The default is the task as an
+    /// argument; a driver overrides it for a harness with no prompt argument.
+    fn task_delivery(&self) -> TaskDelivery {
+        TaskDelivery::Argv
+    }
+
+    /// A resume normally relies on the harness restoring its own conversation,
+    /// so the task is not sent twice. Freebuff's `--continue` opens a new chat
+    /// when its history is not local, so a restart there has to be re-tasked.
+    fn retypes_task_on_resume(&self) -> bool {
+        false
+    }
+
+    /// Where this harness keeps its credentials, for `mx doctor`.
+    fn login_check(&self) -> Option<LoginCheck> {
+        None
     }
 }
 
@@ -231,6 +299,8 @@ struct CodexDriver;
 struct PrimeDriver;
 struct OmpDriver;
 struct PiDriver;
+struct FreepiDriver;
+struct FreebuffDriver;
 /// A harness mx knows nothing about: no MCP entry, no extra arguments, tmux is
 /// the only truth about its state.
 struct CustomDriver;
@@ -240,6 +310,8 @@ static CODEX: CodexDriver = CodexDriver;
 static PRIME: PrimeDriver = PrimeDriver;
 static OMP: OmpDriver = OmpDriver;
 static PI: PiDriver = PiDriver;
+static FREEPI: FreepiDriver = FreepiDriver;
+static FREEBUFF: FreebuffDriver = FreebuffDriver;
 static CUSTOM: CustomDriver = CustomDriver;
 
 impl HarnessDriver for OmpDriver {
@@ -328,6 +400,59 @@ impl HarnessDriver for PiDriver {
     }
 }
 
+impl HarnessDriver for FreebuffDriver {
+    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+        crate::mcpconfig::freebuff_setup(ctx)
+    }
+
+    fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
+        crate::mcpconfig::install_for(root, name, HarnessKind::Freebuff)
+    }
+
+    fn task_delivery(&self) -> TaskDelivery {
+        // `freebuff <prompt>` is refused: the positional argument only accepts
+        // `login` or `doctor`. The task has to be typed into its TUI.
+        TaskDelivery::Keys
+    }
+
+    fn retypes_task_on_resume(&self) -> bool {
+        // `--continue` is accepted but freebuff restored no history in testing:
+        // it opened an empty chat, so the restarted worker would sit idle.
+        true
+    }
+
+    fn login_check(&self) -> Option<LoginCheck> {
+        Some(LoginCheck {
+            path: crate::mcpconfig::freebuff_credentials_path(),
+            hint: "run `freebuff login`, or start `freebuff` once and press enter",
+        })
+    }
+}
+
+impl HarnessDriver for FreepiDriver {
+    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+        crate::mcpconfig::freepi_setup(ctx)
+    }
+
+    fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
+        crate::mcpconfig::install_for(root, name, HarnessKind::Freepi)
+    }
+
+    fn task_delivery(&self) -> TaskDelivery {
+        // free-pi's own argv parser treats anything but its documented flags as
+        // an unknown argument and exits, so Pi's positional prompt (and
+        // `--append-system-prompt`, and `-e`) never reach Pi.
+        TaskDelivery::Keys
+    }
+
+    fn login_check(&self) -> Option<LoginCheck> {
+        Some(LoginCheck {
+            path: crate::mcpconfig::freepi_agent_dir().join("credentials.json"),
+            hint: "run `npx free-pi-cli@latest` once and sign in with GitHub",
+        })
+    }
+}
+
 impl HarnessDriver for CustomDriver {}
 
 #[cfg(test)]
@@ -343,6 +468,13 @@ mod tests {
             ("omp", HarnessKind::Omp),
             ("pi", HarnessKind::Pi),
             ("prime-agent", HarnessKind::Prime),
+            ("freepi", HarnessKind::Freepi),
+            ("free-pi", HarnessKind::Freepi),
+            ("free_pi", HarnessKind::Freepi),
+            ("Free-Pi", HarnessKind::Freepi),
+            ("freepi-fast", HarnessKind::Freepi),
+            ("freebuff", HarnessKind::Freebuff),
+            ("freebuff_ci", HarnessKind::Freebuff),
             ("prime-fast", HarnessKind::Prime),
             ("codex-fast", HarnessKind::Codex),
             ("fast-codex", HarnessKind::Codex),
@@ -374,5 +506,52 @@ mod tests {
         assert!(!HarnessKind::Custom.is_omp());
         assert!(HarnessKind::Omp.is_omp());
         assert_eq!(HarnessKind::Custom.as_str(), "");
+    }
+
+    #[test]
+    fn a_harness_without_a_prompt_argument_receives_keys() {
+        // The two free harnesses reject a positional prompt, so the spawn has
+        // to type the task; every other built-in keeps it in argv.
+        assert_eq!(HarnessKind::Freepi.task_delivery(), TaskDelivery::Keys);
+        assert_eq!(HarnessKind::Freebuff.task_delivery(), TaskDelivery::Keys);
+        for kind in [
+            HarnessKind::Claude,
+            HarnessKind::Codex,
+            HarnessKind::Prime,
+            HarnessKind::Omp,
+            HarnessKind::Pi,
+            HarnessKind::Custom,
+        ] {
+            assert_eq!(kind.task_delivery(), TaskDelivery::Argv, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn freepi_keeps_its_conversation_across_a_restart_but_freebuff_does_not() {
+        // free-pi keeps sessions on disk (`--continue` reloads the newest one
+        // for the directory), so re-typing the task there would duplicate it.
+        assert!(!HarnessKind::Freepi.retypes_task_on_resume());
+        // freebuff accepted `--continue` and still opened an empty chat, so its
+        // restart must hand the task over again.
+        assert!(HarnessKind::Freebuff.retypes_task_on_resume());
+        for kind in [
+            HarnessKind::Claude,
+            HarnessKind::Codex,
+            HarnessKind::Prime,
+            HarnessKind::Omp,
+            HarnessKind::Pi,
+            HarnessKind::Custom,
+        ] {
+            assert!(!kind.retypes_task_on_resume(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_free_harnesses_report_a_login_file() {
+        assert!(HarnessKind::Freepi.login_check().is_some());
+        assert!(HarnessKind::Freebuff.login_check().is_some());
+        assert!(HarnessKind::Claude.login_check().is_none());
+        assert!(HarnessKind::Pi.login_check().is_none());
+        assert!(HarnessKind::Custom.login_check().is_none());
     }
 }

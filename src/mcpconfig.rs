@@ -197,7 +197,7 @@ pub fn capability_cli_lines() -> Vec<String> {
     vec![
         "- Start one with:".to_string(),
         "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
-        "- HARNESS is claude, codex, prime, pi or omp; NAME is a short role name.".to_string(),
+        "- HARNESS is claude, codex, prime, pi, omp, freepi or freebuff; NAME is a short role name.".to_string(),
         "- Add `--sandbox PROFILE` to run it inside bubblewrap, and `--mx-tools".to_string(),
         "  parent-only` to let it answer you and nothing else.".to_string(),
     ]
@@ -218,7 +218,7 @@ pub fn capability_tool_lines() -> Vec<String> {
 /// applies to a reader that has the MCP tools at all.
 pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
     let allowed = tool_inventory(policy);
-    let mut lines = vec!["- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(), allowed];
+    let mut lines = vec!["- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi, OMP, free-pi and Freebuff:".to_string(), allowed];
     lines.push(
         "- If something is broken, missing or confusing, call `report_feedback` with".to_string(),
     );
@@ -667,6 +667,10 @@ pub(crate) fn pi_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, Str
 /// Path Pi reads for project-scoped MCP servers, relative to the project root.
 const PI_MCP_FILE: &str = ".pi/mcp.json";
 
+/// Path freebuff reads for project MCP servers. It scans `.agents` directories
+/// (this project, its parent, then `$HOME`) for a `mcp.json`.
+const FREEBUFF_MCP_FILE: &str = ".agents/mcp.json";
+
 pub(crate) fn write_pi_extension(path: &Path, mx: &str) -> Result<(), String> {
     // Pi loads this file with -e; the placeholder only needs JavaScript
     // string escaping, not shell quoting.
@@ -779,6 +783,200 @@ pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, Stri
 
 fn object_get_mut<'a>(items: &'a mut [(String, Json)], key: &str) -> Option<&'a mut Json> {
     items.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+/// Where free-pi keeps its agent state. The CLI hardcodes the path next to its
+/// own home, so mx must not invent one: `$HOME/.free-pi/agent` holds the MCP
+/// server list, the settings and the project trust store.
+pub(crate) fn freepi_agent_dir() -> PathBuf {
+    crate::util::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".free-pi")
+        .join("agent")
+}
+
+/// freebuff's credential file, under the directory its launcher uses for
+/// everything else (binary, logs, `credentials.json`).
+pub(crate) fn freebuff_credentials_path() -> PathBuf {
+    let dir = std::env::var_os("FREEBUFF_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::util::config_dir()
+                .parent()
+                .map(|parent| parent.join("manicode"))
+                .unwrap_or_else(|| PathBuf::from(".config/manicode"))
+        });
+    dir.join("credentials.json")
+}
+
+/// free-pi reads project resources (`.pi/mcp.json`, extensions, settings) only
+/// after the folder is trusted, and a worker inside tmux cannot answer the
+/// trust prompt: the pane would sit on it forever. Record the answer the user
+/// would give when launching mx in their own checkout.
+pub(crate) fn trust_freepi_project(root: &Path) -> Result<PathBuf, String> {
+    trust_freepi_project_in(&freepi_agent_dir(), root)
+}
+
+/// The trust write, with the agent directory named explicitly so a test never
+/// touches the real `$HOME`.
+fn trust_freepi_project_in(agent_dir: &Path, root: &Path) -> Result<PathBuf, String> {
+    let path = agent_dir.join("trust.json");
+    let key = std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .display()
+        .to_string();
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut parsed = if existing.trim().is_empty() {
+        Json::Object(Vec::new())
+    } else {
+        // The store is `{path: true|false|null}`. Anything else is a file mx
+        // does not understand; leave it alone rather than replace it.
+        Json::parse(&existing).map_err(|e| {
+            format!(
+                "{}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e, false)
+            )
+        })?
+    };
+    let entries = parsed.as_object_mut().ok_or_else(|| {
+        format!(
+            "{}: expected a JSON object",
+            display_safe(&path.display().to_string(), false)
+        )
+    })?;
+    if entries.iter().any(|(k, v)| k == &key && v.as_bool() == Some(true)) {
+        return Ok(path);
+    }
+    match object_get_mut(entries, &key) {
+        Some(slot) => *slot = Json::Bool(true),
+        None => entries.push((key, Json::Bool(true))),
+    }
+    // free-pi writes this file sorted; match it so a later edit is a one-line
+    // diff instead of a reshuffle.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(dir) = path.parent() {
+        crate::util::ensure_dir(dir).map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&dir.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    }
+    let body = format!("{}\n", json_pretty(&parsed, 0));
+    atomic_write(&path, &body).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(path)
+}
+
+/// free-pi's wiring. MCP is the whole integration: free-pi rejects `-e` and
+/// `--append-system-prompt` before Pi's parser runs, so the extension Pi loads
+/// is unavailable here, and the project MCP file is what carries the tools.
+pub(crate) fn freepi_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
+    let file = write_pi_mcp_config(ctx.root, &ctx.mx())?;
+    // Written on every launch: a user who declines once, or a fresh checkout
+    // that never answered, must not leave every worker stuck at the prompt.
+    let trust = trust_freepi_project(ctx.root)?;
+    Ok(McpSetup {
+        args: vec![],
+        files: vec![file, trust],
+    })
+}
+
+/// freebuff's MCP file lives in `.agents/mcp.json`, the only place its loader
+/// reads project servers from. `--trust-agents` (see the shipped harness
+/// config) is what skips its trust prompt.
+pub(crate) fn write_freebuff_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, String> {
+    let path = root.join(FREEBUFF_MCP_FILE);
+    if let Some(dir) = path.parent() {
+        crate::util::ensure_dir(dir).map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&dir.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    }
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut parsed = if existing.trim().is_empty() {
+        Json::Object(Vec::new())
+    } else {
+        Json::parse(&existing).map_err(|e| {
+            format!(
+                "{}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e, false)
+            )
+        })?
+    };
+    let top = parsed.as_object_mut().ok_or_else(|| {
+        format!(
+            "{}: expected a JSON object",
+            display_safe(&path.display().to_string(), false)
+        )
+    })?;
+    let servers = match object_get_mut(top, "mcpServers") {
+        Some(value) => value.as_object_mut().ok_or_else(|| {
+            format!(
+                "{}: expected \"mcpServers\" to be an object",
+                display_safe(&path.display().to_string(), false)
+            )
+        })?,
+        None => {
+            top.push(("mcpServers".into(), Json::Object(Vec::new())));
+            object_get_mut(top, "mcpServers")
+                .and_then(Json::as_object_mut)
+                .expect("mcpServers was just inserted as an object")
+        }
+    };
+    let entry = freebuff_mcp_entry(mx, root);
+    match object_get_mut(servers, "mx") {
+        Some(slot) => *slot = entry,
+        None => servers.push(("mx".into(), entry)),
+    }
+    let body = format!("{}\n", json_pretty(&parsed, 0));
+    atomic_write(&path, &body).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(path)
+}
+
+/// freebuff's stdio entry. Its schema is strict: `type`, `command`, `args` and
+/// `env` only, no `cwd` and no `timeout`. Identity stays implicit in the
+/// environment the worker already exports.
+fn freebuff_mcp_entry(mx: &str, root: &Path) -> Json {
+    Json::Object(vec![
+        ("type".into(), Json::String("stdio".into())),
+        ("command".into(), Json::String(mx.to_string())),
+        (
+            "args".into(),
+            Json::Array(vec![
+                Json::String("mcp".into()),
+                Json::String("--root".into()),
+                Json::String(root.display().to_string()),
+            ]),
+        ),
+        ("env".into(), Json::Object(Vec::new())),
+    ])
+}
+
+pub(crate) fn freebuff_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
+    let file = write_freebuff_mcp_config(ctx.root, &ctx.mx())?;
+    Ok(McpSetup {
+        args: vec![],
+        files: vec![file],
+    })
 }
 
 /// Two-space JSON, matching what `pi mcp add` writes. Kept local because the
@@ -1201,8 +1399,27 @@ pub(crate) fn install_for(
             files.push(write_instructions(root, "AGENTS.md")?);
             Ok(files)
         }
+        "freepi" => {
+            // free-pi refuses `-e`, so there is no extension to install. The
+            // project MCP file is the whole wiring, plus the trust entry
+            // without which free-pi ignores that file after asking.
+            let mcp_file = write_pi_mcp_config(root, &mx_binary().display().to_string())?;
+            let trust = trust_freepi_project(root)?;
+            let mut files = vec![mcp_file, trust];
+            files.push(write_instructions(root, "AGENTS.md")?);
+            Ok(files)
+        }
+        "freebuff" => {
+            // Freebuff warns about untrusted `.agents` files; users run
+            // `mx install freebuff` on purpose, so trust the checkout and write
+            // the server list it loads from `.agents/mcp.json`.
+            let mcp_file = write_freebuff_mcp_config(root, &mx_binary().display().to_string())?;
+            let mut files = vec![mcp_file];
+            files.push(write_instructions(root, "AGENTS.md")?);
+            Ok(files)
+        }
         _ => Err(format!(
-            "`mx install {}` is not supported yet (claude, codex, prime, pi and omp only)",
+            "`mx install {}` is not supported yet (claude, codex, prime, pi, freepi, freebuff and omp only)",
             crate::util::display_safe(&name.to_ascii_lowercase(), false)
         )),
     }
@@ -1466,6 +1683,101 @@ mod tests {
         assert!(args.iter().any(|a| a == "--root"));
         // Identity stays implicit: Pi expands ${VAR} in env values, not args.
         assert!(!args.iter().any(|a| a.contains("${")), "{args:?}");
+    }
+
+    #[test]
+    fn freepi_setup_uses_the_pi_project_file_without_an_extension() {
+        // free-pi's own parser exits on `-e`, so the launch must add no
+        // arguments at all; the project MCP file is the whole wiring.
+        let root = crate::util::TempRoot::new("mcppfreepi");
+        std::fs::create_dir_all(&root).unwrap();
+        let agent_dir = root.join("agent");
+        let mcp = write_pi_mcp_config(&root, "/opt/mx").unwrap();
+        let trust = trust_freepi_project_in(&agent_dir, &root).unwrap();
+        assert_eq!(mcp, root.join(PI_MCP_FILE));
+        assert_eq!(trust, agent_dir.join("trust.json"));
+        let stored = std::fs::read_to_string(&trust).unwrap();
+        let key = std::fs::canonicalize(&root).unwrap().display().to_string();
+        assert!(stored.contains(&format!("\"{}\": true", key)), "{stored}");
+
+        // A second spawn returns the same path and leaves the entry alone.
+        let trust_again = trust_freepi_project_in(&agent_dir, &root).unwrap();
+        assert_eq!(trust_again, trust);
+        let stored_again = std::fs::read_to_string(&trust).unwrap();
+        assert_eq!(stored, stored_again);
+    }
+
+    #[test]
+    fn freepi_trust_keeps_other_projects_and_declined_entries() {
+        let root = crate::util::TempRoot::new("mcpptrust");
+        let agent_dir = root.join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("trust.json"),
+            "{\"/somewhere/else\": false, \"/third\": true}\n",
+        )
+        .unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = trust_freepi_project_in(&agent_dir, &project).unwrap();
+        let parsed = Json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entries = parsed.as_object().unwrap();
+        assert!(entries.iter().any(|(k, v)| k == "/third" && v.as_bool() == Some(true)));
+        assert!(entries
+            .iter()
+            .any(|(k, v)| k == "/somewhere/else" && v.as_bool() == Some(false)));
+        let added = std::fs::canonicalize(&project).unwrap().display().to_string();
+        assert!(entries.iter().any(|(k, v)| k == &added && v.as_bool() == Some(true)));
+    }
+
+    #[test]
+    fn freebuff_mcp_entry_matches_its_strict_schema() {
+        let root = crate::util::TempRoot::new("mcppfb");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = write_freebuff_mcp_config(&root, "/opt/mx").unwrap();
+        assert_eq!(path, root.join(FREEBUFF_MCP_FILE));
+        let parsed = Json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let servers = parsed
+            .as_object()
+            .and_then(|top| top.iter().find(|(k, _)| k == "mcpServers"))
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        let mx = servers
+            .iter()
+            .find(|(k, _)| k == "mx")
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        // freebuff's schema is a strict object: an unknown key is ignored at
+        // best and an invalid file is skipped at worst, so it must hold exactly
+        // type, command, args and env.
+        let keys: Vec<&str> = mx.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["type", "command", "args", "env"]);
+        assert_eq!(mx[0].1.as_str(), Some("stdio"));
+        assert_eq!(mx[1].1.as_str(), Some("/opt/mx"));
+        let args = mx[2].1.as_array_strings().unwrap();
+        assert_eq!(args[0], "mcp");
+        assert!(args.iter().any(|a| a == "--root"));
+    }
+
+    #[test]
+    fn freebuff_mcp_config_keeps_other_servers() {
+        let root = crate::util::TempRoot::new("mcppfbm");
+        std::fs::create_dir_all(root.join(".agents")).unwrap();
+        std::fs::write(
+            root.join(FREEBUFF_MCP_FILE),
+            r#"{"mcpServers":{"docs":{"type":"http","url":"https://example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        write_freebuff_mcp_config(&root, "/opt/mx").unwrap();
+        let parsed = Json::parse(&std::fs::read_to_string(root.join(FREEBUFF_MCP_FILE)).unwrap())
+            .unwrap();
+        let servers = parsed
+            .as_object()
+            .and_then(|top| top.iter().find(|(k, _)| k == "mcpServers"))
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        assert!(servers.iter().any(|(k, _)| k == "docs"));
+        assert!(servers.iter().any(|(k, _)| k == "mx"));
     }
 
     #[test]

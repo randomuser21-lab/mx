@@ -71,7 +71,8 @@ Usage:
   mx config                  show the project root, config files and harnesses
   mx mcp                     run the MCP server on stdio (used by harnesses)
   mx mcp install             prepare native MCP wiring for each harness
-  mx install claude|codex|prime|pi|omp  install mx into the harness's own config
+  mx install claude|codex|prime|pi|omp|freepi|freebuff
+                                        install mx into the harness's own config
   mx restore                 recreate workers lost to a reboot
   mx sandbox --help          explain [sandboxes.NAME] isolation profiles
   mx orchestrator-prompt     print notes meant for the orchestrator
@@ -148,7 +149,8 @@ Options:
   --name, -n NAME      worker name, unique in this project (max 48 characters)
   --harness, -H NAME   configured harness name; defaults to
                        general.default_harness. Built-ins are claude, codex,
-                       pi, prime and omp; "mx config" lists what is configured.
+                       prime, pi, omp, freepi and freebuff; "mx config" lists
+                       what is configured.
   --task, -t TEXT      the work to do; also accepted as the first free
                        argument. Empty opens the harness interactively.
   --dir, -d DIR        working directory (default: the project root)
@@ -549,11 +551,12 @@ An existing valid config is kept. If the file no longer parses, mx saves a
 config.toml.invalid backup and writes a fresh one.
 "#;
 
-const INSTALL_HELP: &str = r#"mx install claude|codex|prime|pi|omp
+const INSTALL_HELP: &str = r#"mx install claude|codex|prime|pi|omp|freepi|freebuff
 
 Writes mx's wiring into that harness's own configuration, so mx works outside
 a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
-for Codex, the user-level settings.json for Prime, .pi/ for Pi and
+for Codex, the user-level settings.json for Prime, .pi/ for Pi, .pi/mcp.json
+plus a free-pi trust entry for free-pi, .agents/mcp.json for Freebuff and
 .omp/extensions/ for OMP.
 "#;
 
@@ -1273,17 +1276,17 @@ fn cmd_restore(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, String> {
 
 fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
     let Some(harness) = args.first() else {
-        return Err("usage: mx install claude|codex|prime|pi|omp".to_string());
+        return Err("usage: mx install claude|codex|prime|pi|omp|freepi|freebuff".to_string());
     };
     if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
         return Err(format!(
-            "unknown option '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp",
+            "unknown option '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff",
             util::display_safe(option, false)
         ));
     }
     if let Some(extra) = args.get(1) {
         return Err(format!(
-            "unexpected argument '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp",
+            "unexpected argument '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff",
             util::display_safe(extra, false)
         ));
     }
@@ -1306,6 +1309,12 @@ fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
                     )
                 }
                 "pi" => println!("  restart pi in this project, then check with `pi mcp list`"),
+                "freepi" => println!(
+                    "  restart free-pi in this project, then check with `/mcp` (the project is trusted)"
+                ),
+                "freebuff" => println!(
+                    "  restart freebuff in this project, then check its server list (`.agents/mcp.json`)"
+                ),
                 _ => println!("  restart omp in this project, then check with `/tools`"),
             }
             Ok(0)
@@ -3488,6 +3497,20 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
                 if required {
                     problems += 1;
                 }
+            }
+        }
+        // A harness that is installed but signed out starts a worker that can
+        // only ask the user to log in. Report the missing credential file, and
+        // never fail doctor for it: the binary is what the launch needs.
+        if let Some(check) = crate::harness::HarnessKind::from_name(&h.name).login_check() {
+            if check.path.is_file() {
+                println!("login       {:<8} ok", util::display_safe(&h.name, false));
+            } else {
+                println!(
+                    "login       {:<8} signed out  {}",
+                    util::display_safe(&h.name, false),
+                    check.hint
+                );
             }
         }
         // Codex stalls on its first shell command when it is launched with an

@@ -414,7 +414,17 @@ pub fn spawn(
         objective: &objective_slug,
         objective_text: &objective_doc,
     };
-    let command = if prime_resume {
+    // `resume_args` is the configured resume mode, except for Prime: it resumes
+    // only once a session file was discovered, and a missing one must fall back
+    // to a fresh launch instead of `--resume ''`.
+    let resume_command = request.resume
+        && !request.fresh
+        && if kind.status_source() == crate::harness::StatusSource::PrimeRoster {
+            prime_resume
+        } else {
+            !harness.resume_args.is_empty()
+        };
+    let command = if resume_command {
         harness.build_resume_command(&vars)
     } else {
         harness.build_command(&vars)
@@ -485,7 +495,7 @@ pub fn spawn(
     let agent = Worker {
         name: name.into(),
         harness: harness.name.clone().into(),
-        task: task.into(),
+        task: task.clone().into(),
         dir: dir.clone().into(),
         session: session.clone().into(),
         created: request.created.unwrap_or(now),
@@ -546,6 +556,26 @@ pub fn spawn(
         if let Err(e) = tmux.bind_return_key(cfg.general.return_key.trim(), &orchestrator) {
             warnings.push(format!(
                 "could not bind tmux return key: {}",
+                display_safe(&e, false)
+            ));
+        }
+    }
+    // A harness whose CLI refuses a positional prompt gets its task typed into
+    // the pane instead. Skipped on a resume: the saved conversation already
+    // contains the original task, and typing it again would duplicate it.
+    if kind.task_delivery() == crate::harness::TaskDelivery::Keys
+        && !task.is_empty()
+        && (!(request.resume && !request.fresh) || kind.retypes_task_on_resume())
+    {
+        let text = if brief_text.trim().is_empty() {
+            task.clone()
+        } else {
+            format!("{}\n\nYour first task:\n{}", brief_text.trim_end(), task)
+        };
+        if let Err(e) = deliver_task_by_keys(tmux, &session, &text) {
+            warnings.push(format!(
+                "could not type the task into `{}`: {}",
+                display_safe(&harness.name, false),
                 display_safe(&e, false)
             ));
         }
@@ -1739,9 +1769,9 @@ fn respawn_record(
             display_safe(&old.harness, false)
         )
     })?;
+    let kind = crate::harness::HarnessKind::from_name(&harness.name);
     let prime_resume = !fresh
-        && crate::harness::HarnessKind::from_name(&harness.name).status_source()
-            == crate::harness::StatusSource::PrimeRoster
+        && kind.status_source() == crate::harness::StatusSource::PrimeRoster
         && old
             .prime_session_file
             .as_ref()
@@ -1756,12 +1786,21 @@ fn respawn_record(
         SpawnRequest {
             name: old.name.to_string(),
             harness: harness.name.clone(),
-            // A resumed OMP conversation already contains the original task;
-            // sending it again would duplicate the prompt.
+            // A resumed conversation already contains the original task;
+            // sending it again would duplicate the prompt. That covers OMP,
+            // Prime, and any harness whose configured `resume_args` replace the
+            // prompt. The typed harnesses are handled after the session starts:
+            // they keep the task in the record for the dashboard but nothing is
+            // typed again.
             task: if resume
                 && !fresh
-                && (crate::harness::HarnessKind::from_name(&harness.name).is_omp()
-                    || prime_resume)
+                && !kind.retypes_task_on_resume()
+                && (kind.is_omp()
+                    || prime_resume
+                    // Prime is excluded: its fallback to a fresh launch must
+                    // keep the task.
+                    || (kind.status_source() != crate::harness::StatusSource::PrimeRoster
+                        && !harness.resume_args.is_empty()))
             {
                 String::new()
             } else {
@@ -2367,6 +2406,46 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
+/// Type a task into a harness that has no prompt argument.
+///
+/// Keys sent before the TUI switches the terminal to raw mode are echoed to the
+/// shell and lost, and there is no readiness signal to wait for. This waits for
+/// the pane to paint, then for it to go quiet, and sends anyway after a bounded
+/// grace period: a harness that animates its splash screen must not stall the
+/// spawn forever.
+fn deliver_task_by_keys(tmux: &Tmux, session: &str, text: &str) -> Result<(), String> {
+    wait_for_pane_ready(tmux, session);
+    tmux.send_text(session, text)
+}
+
+fn wait_for_pane_ready(tmux: &Tmux, session: &str) {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let mut first_paint: Option<Instant> = None;
+    let mut previous = String::new();
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let pane = tmux.capture(session, 60).unwrap_or_default();
+        if !pane.trim().is_empty() && first_paint.is_none() {
+            first_paint = Some(Instant::now());
+        }
+        if let Some(paint) = first_paint {
+            let quiet = pane == previous;
+            if (quiet && paint.elapsed() >= Duration::from_millis(900))
+                || paint.elapsed() >= Duration::from_millis(3500)
+            {
+                return;
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(15) {
+            // A harness that draws nothing must not block the spawn: the task
+            // is typed anyway, and `mx worker capture` shows what happened.
+            return;
+        }
+        previous = pane;
     }
 }
 

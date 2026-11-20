@@ -73,6 +73,9 @@ case "$1" in
   # session, which is the previous worker from the second spawn on.
   display-message) case "$*" in *#{{session_name}}*) tail -n 1 {state} 2>/dev/null ;; *#S*) tail -n 1 {state} 2>/dev/null ;; esac; exit 0 ;;
   send-keys|paste-buffer) printf '%s %s\n' "$(date +%s%N)" "$*" >> {stamps}; exit 0 ;;
+  # The multiline path loads the text into a tmux buffer; record the payload so
+  # a test can assert what was typed, not just that a paste happened.
+  load-buffer) printf '%s\n' "$(cat)" >> {buffers}; exit 0 ;;
   kill-session) name="${{3#=}}"; grep -v "^$name$" {state} > {state}.tmp 2>/dev/null; mv {state}.tmp {state} 2>/dev/null; exit 0 ;;
   *) exit 0 ;;
 esac
@@ -82,6 +85,7 @@ esac
             sockets = shell_quote(&dir.join("sockets").display().to_string()),
             state = shell_quote(&dir.join("sessions").display().to_string()),
             stamps = shell_quote(&dir.join("stamps.log").display().to_string()),
+            buffers = shell_quote(&dir.join("buffers.log").display().to_string()),
         );
         fs::write(&fake, script).unwrap();
         let mut perms = fs::metadata(&fake).unwrap().permissions();
@@ -4776,4 +4780,138 @@ fn feedback_cli_reports_and_reads_the_global_box() {
     assert!(ok, "{err}");
     assert!(out.contains("second"), "{out}");
     assert!(!out.contains("line one"), "{out}");
+}
+
+/// The two "free" harnesses reject a positional prompt on their command line,
+/// so mx types the task into the pane. These tests pin both halves: the launch
+/// argv carries no task, and the send does. Multiline sends travel through a
+/// tmux buffer, so the payload is read from the file the fake tmux recorded.
+fn sent_texts(p: &Project) -> String {
+    let stamps = fs::read_to_string(p.dir.join("stamps.log")).unwrap_or_default();
+    let buffers = fs::read_to_string(p.dir.join("buffers.log")).unwrap_or_default();
+    format!("{stamps}\n{buffers}")
+}
+
+#[test]
+fn freepi_spawn_wires_pi_files_trusts_the_project_and_types_the_task() {
+    let p = Project::new("freepi-spawn");
+    // The default config, so the shipped command and resume flag are pinned.
+    let home = p.dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let home_s = home.to_str().unwrap().to_string();
+    let task = "summarise the parser";
+    let (ok, _, err) = p.run_env(
+        &[
+            "worker", "spawn", "--name", "alpha", "--harness", "freepi", "--task", task,
+        ],
+        &[("HOME", &home_s)],
+    );
+    assert!(ok, "{err}");
+
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    // free-pi is started through npx, and no prompt is appended to argv.
+    assert!(command.contains("npx"), "{command}");
+    assert!(command.contains("-y free-pi-cli@latest"), "{command}");
+    assert!(!command.contains(task), "{command}");
+    // free-pi exits on `-e`, so no extension argument may be invented.
+    assert!(!command.contains(" -e "), "{command}");
+
+    // The per-worker MCP file is Pi's, and the trust entry is what stops
+    // free-pi from asking a question a worker cannot answer.
+    let mcp = fs::read_to_string(p.dir.join(".pi/mcp.json")).unwrap();
+    assert!(mcp.contains("\"mx\""), "{mcp}");
+    let trust = fs::read_to_string(home.join(".free-pi/agent/trust.json")).unwrap();
+    let root = fs::canonicalize(&p.dir).unwrap().display().to_string();
+    assert!(trust.contains(&root), "{trust}");
+
+    let sends = sent_texts(&p);
+    assert!(sends.contains(task), "{sends}");
+
+    // A resume reuses the saved conversation: `--continue` in argv and no
+    // second copy of the task typed into the pane.
+    let (ok, _, err) = p.run_env(&["worker", "restart", "alpha"], &[("HOME", &home_s)]);
+    assert!(ok, "{err}");
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(command.contains("--continue"), "{command}");
+    assert_eq!(sent_texts(&p).matches(task).count(), 1, "{}", sent_texts(&p));
+    let (_, json, _) = p.run_env(&["worker", "list", "--json"], &[("HOME", &home_s)]);
+    // The record keeps the original task for the dashboard, but a resumed
+    // worker starts waiting: its conversation already has the prompt.
+    assert!(json.contains(task), "{json}");
+    assert!(json.contains("\"status\":\"waiting\""), "{json}");
+}
+
+#[test]
+fn freebuff_spawn_trusts_agents_writes_its_mcp_file_and_types_the_task() {
+    let p = Project::new("freebuff-spawn");
+    let task = "port the vendored crate";
+    let (ok, _, err) = p.run_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "beta",
+            "--harness",
+            "freebuff",
+            "--task",
+            task,
+        ],
+        &[],
+    );
+    assert!(ok, "{err}");
+
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(command.contains("freebuff"), "{command}");
+    // Without this freebuff stops on a trust prompt the worker cannot answer.
+    assert!(command.contains("--trust-agents"), "{command}");
+    assert!(!command.contains(task), "{command}");
+
+    // freebuff only reads project servers from `.agents/mcp.json`, and its
+    // schema is strict: no cwd, no timeout.
+    let mcp = fs::read_to_string(p.dir.join(".agents/mcp.json")).unwrap();
+    assert!(mcp.contains("\"mcpServers\""), "{mcp}");
+    assert!(mcp.contains("\"type\": \"stdio\""), "{mcp}");
+    assert!(!mcp.contains("cwd"), "{mcp}");
+    assert!(sent_texts(&p).contains(task), "{}", sent_texts(&p));
+
+    let (ok, _, err) = p.run(&["worker", "restart", "beta"]);
+    assert!(ok, "{err}");
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(command.contains("--continue"), "{command}");
+    // freebuff accepted `--continue` and still opened an empty chat, so the
+    // restart types the task again instead of leaving the worker idle.
+    assert_eq!(
+        sent_texts(&p).matches(task).count(),
+        2,
+        "{}",
+        sent_texts(&p)
+    );
+}
+
+#[test]
+fn install_wires_freepi_and_freebuff() {
+    let p = Project::new("free-install");
+    let home = p.dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let home_s = home.to_str().unwrap().to_string();
+
+    let (ok, out, err) = p.run_env(&["install", "freepi"], &[("HOME", &home_s)]);
+    assert!(ok, "{err}");
+    assert!(out.contains(".pi/mcp.json"), "{out}");
+    assert!(
+        home.join(".free-pi/agent/trust.json").is_file(),
+        "{out}"
+    );
+    assert!(p.dir.join("AGENTS.md").is_file());
+
+    let (ok, out, err) = p.run(&["install", "freebuff"]);
+    assert!(ok, "{err}");
+    assert!(out.contains(".agents/mcp.json"), "{out}");
+    let mcp = fs::read_to_string(p.dir.join(".agents/mcp.json")).unwrap();
+    assert!(mcp.contains("\"mx\""), "{mcp}");
+
+    // The generated instruction block names both harnesses.
+    let instructions = fs::read_to_string(p.dir.join("AGENTS.md")).unwrap();
+    assert!(instructions.contains("freepi"), "{instructions}");
+    assert!(instructions.contains("freebuff"), "{instructions}");
 }

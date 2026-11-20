@@ -14,10 +14,10 @@ harness.
   watch or steer it, or when it needs its own context window.
 - Start one with:
     mx worker spawn --name NAME --harness HARNESS --task "..."
-- HARNESS is claude, codex, prime, pi or omp; NAME is a short role name.
+- HARNESS is claude, codex, prime, pi, omp, freepi or freebuff; NAME is a short role name.
 - Add `--sandbox PROFILE` to run it inside bubblewrap, and `--mx-tools
   parent-only` to let it answer you and nothing else.
-- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi and OMP:
+- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi, OMP, free-pi and Freebuff:
   spawn_worker, spawn_team, wait_workers, list_workers, read_worker, message_worker, message_parent, message_children, message_objective, set_worker_status.
 - If something is broken, missing or confusing, call `report_feedback` with
   what happened and the context you had. It is always available, even under

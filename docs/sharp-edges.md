@@ -81,6 +81,31 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - Editing `tools/mx-omp.ts` changes the extension fingerprint and refreshes installed
   copies on spawn; keep the `__MX_BIN__` first-occurrence replacement semantics.
 
+## Free-pi and Freebuff
+
+- free-pi parses its own argv before Pi's parser runs and exits 2 on anything it
+  does not document: `-e`, `--append-system-prompt`, `--session-dir` and a
+  positional prompt are all "unknown argument". Never add Pi flags to the
+  `freepi` harness; the launch carries none.
+- free-pi reads `.pi/mcp.json` only after the folder is trusted
+  (`~/.free-pi/agent/trust.json`, a boolean per canonical path). A worker inside
+  tmux cannot answer that prompt, so the driver writes the entry at spawn. That
+  file is machine state: never commit it, and do not expect `mx install freepi`
+  to leave the project self-contained.
+- freebuff's positional argument accepts only `login` and `doctor`, so the task
+  is typed into its TUI. `--trust-agents` is what skips its `.agents`/`mcp.json`
+  trust question; without it a worker sits on the prompt.
+- freebuff reads project servers from `.agents/mcp.json` and its schema is a
+  strict object: `type`, `command`, `args`, `env`. An extra `cwd` or `timeout`
+  makes the file invalid, and the whole file is then skipped with only a debug
+  line.
+- Both harnesses get the task through `send_text` after the pane paints. The
+  wait is bounded (15 s) and not a readiness signal: if the harness opens a
+  consent, login or "resume?" prompt, the typed text lands there instead. Check
+  `mx worker capture NAME` and the `login` rows of `mx doctor` first.
+- `npx -y free-pi-cli@latest` resolves and may self-update on every spawn: the
+  worker's launch is network-dependent, unlike the other built-ins.
+
 ## Prime Agent
 
 - mx persists `prime_session_file` / `prime_session_id`, resolves `activeSessionId` from the

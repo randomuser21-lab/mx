@@ -42,7 +42,9 @@ depth from that one list; three separate listings used to cost 170 ms of a
 of one per environment variable, and a successful `list-panes` probe stands in
 for the closing `has-session`. The record is written first, so a crash leaves a
 restorable record; if the session cannot be created the record is removed. A
-later Prime identity save is best-effort and reported as a warning. A status
+harness whose CLI rejects a positional prompt (`freepi`, `freebuff`) gets its
+brief and task typed into the pane after it paints, since argv cannot carry
+them. A later Prime identity save is best-effort and reported as a warning. A status
 change is computed only in `worker.rs`; the dashboard and MCP read the same
 records. Which source decides a worker is finished comes from
 `HarnessDriver::status_source`: tmux for every harness, the Prime daemon roster
@@ -60,7 +62,7 @@ around the function, not the file.
 | `src/registry.rs` | 2325 | `Worker` record, JSON store, flock, tree order, legacy records | changing the record shape, listing, ordering, or persistence |
 | `src/tmux.rs` | 503 | every tmux call: exact targets, new session, capture, send, panes, liveness | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/config.rs` | 1767 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding an arg, placeholder, or config key |
-| `src/harness.rs` | 378 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source | adding a built-in harness or changing what one of them needs at launch |
+| `src/harness.rs` | 378 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source, task delivery, login marker | adding a built-in harness or changing what one of them needs at launch |
 | `src/tui.rs` + `src/term.rs` | 3707 + 645 | row-composed `Frame` + `paint` diffing, key handling, raw `/dev/tty` (ioctl size, `poll` wait), ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
 | `src/mcp.rs` | ~1220 | `mx mcp` stdio JSON-RPC server, the ten gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
 | `src/feedback.rs` | ~250 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
@@ -303,9 +305,10 @@ the previous dashboard produced no frame at all within 6 s.
   {prime_session_id} {home}`. Unknown placeholders stay literal.
 - **A built-in harness is one `HarnessKind` arm plus one `HarnessDriver`**
   (`src/harness.rs`). Lifecycle code asks the driver (`spawn_plan`,
-  `setup_mcp`, `install`, `status_source`) instead of comparing names; the name
-  match lives only in `HarnessKind::from_name`, and matching happens at a word
-  boundary so a custom harness named `company` never inherits OMP behaviour.
+  `setup_mcp`, `install`, `status_source`, `task_delivery`) instead of comparing
+  names; the name match lives only in `HarnessKind::from_name`, and matching
+  happens at a word boundary so a custom harness named `company` never inherits
+  OMP behaviour.
   The argv order is fixed: harness command and args, MCP args, spawn-plan args,
   brief args, prompt (or `resume_args`, which replace the prompt).
 - **No machine-specific absolute paths in tracked files.** Use `MX_BIN`,

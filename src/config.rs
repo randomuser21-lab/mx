@@ -236,6 +236,33 @@ impl Default for Config {
                     brief_args: vec![],
                     resume_args: Vec::new(),
                 },
+                Harness {
+                    name: "freepi".into(),
+                    label: "free-pi".into(),
+                    // npx keeps the harness on the published CLI, which is what
+                    // the user asked for; the pinned `--continue` resume flag is
+                    // the one free-pi itself documents.
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "free-pi-cli@latest".into()],
+                    // free-pi's own parser refuses a positional prompt, so mx
+                    // types the task into its TUI after the pane paints.
+                    prompt: String::new(),
+                    brief_args: Vec::new(),
+                    resume_args: vec!["--continue".into()],
+                },
+                Harness {
+                    name: "freebuff".into(),
+                    label: "Freebuff".into(),
+                    command: "freebuff".into(),
+                    // Without this freebuff stops on a trust prompt for the
+                    // project's `.agents` files and its MCP server list.
+                    args: vec!["--trust-agents".into()],
+                    // Same as free-pi: the positional argument only accepts
+                    // `login` or `doctor`.
+                    prompt: String::new(),
+                    brief_args: Vec::new(),
+                    resume_args: vec!["--continue".into()],
+                },
             ],
             sandboxes: Vec::new(),
         }
@@ -1182,7 +1209,17 @@ pub fn default_config_text() -> String {
         // --no-alt-screen. Writing a blanket `args = []` silently dropped
         // them for every project created by `mx init`.
         out.push_str(&format!("args = {}\n", toml_string_array(&h.args)));
-        out.push_str("prompt = \"{task}\"   # empty string = open interactively\n");
+        // Same for the prompt: free-pi and freebuff reject a positional task
+        // and must keep `prompt = ""`, or every worker spawned from a generated
+        // config dies on an unknown argument.
+        if h.prompt == "{task}" {
+            out.push_str("prompt = \"{task}\"   # empty string = open interactively\n");
+        } else {
+            out.push_str(&format!(
+                "prompt = \"{}\"   # empty string = open interactively\n",
+                h.prompt.replace('"', "\\\"")
+            ));
+        }
         if h.brief_args.is_empty() {
             out.push_str("brief_args = []\n");
         } else {
@@ -1764,6 +1801,19 @@ mod tests {
             cfg.harness("codex").unwrap().args,
             vec!["-a", "never", "-s", "workspace-write", "--no-alt-screen"]
         );
+        // The generated file must keep the two free harnesses launchable: their
+        // prompt stays empty (their CLI rejects a positional task), and their
+        // resume flag survives the round trip.
+        for name in ["freepi", "freebuff"] {
+            let harness = cfg.harness(name).unwrap();
+            assert_eq!(harness.prompt, "", "{name}");
+            assert_eq!(harness.resume_args, vec!["--continue"], "{name}");
+        }
+        assert_eq!(
+            cfg.harness("freepi").unwrap().args,
+            vec!["-y", "free-pi-cli@latest"]
+        );
+        assert_eq!(cfg.harness("freebuff").unwrap().args, vec!["--trust-agents"]);
     }
 
     #[test]
