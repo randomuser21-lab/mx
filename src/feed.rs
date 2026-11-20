@@ -29,8 +29,6 @@ pub struct Feed {
     pub name: String,
     /// Lines in the outbox plus lines in the message log.
     pub lines: u64,
-    /// Bytes across both files.
-    pub bytes: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -133,7 +131,6 @@ impl Counter {
             feed.push(Feed {
                 name: worker.name.to_string(),
                 lines: channels.outbox.lines + channels.messages.lines,
-                bytes: channels.outbox.bytes + channels.messages.bytes,
             });
         }
         if self.counted.len() != workers.len() {
@@ -290,14 +287,12 @@ mod tests {
         let mut counter = Counter::new();
         let first = counter.scan(&tmp, &[w.clone()]);
         assert_eq!(first[0].lines, 2);
-        assert_eq!(first[0].bytes, 8);
 
         let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
         use std::io::Write;
         file.write_all(b"three\n").unwrap();
         let second = counter.scan(&tmp, &[w]);
         assert_eq!(second[0].lines, 3, "only the appended line is counted");
-        assert_eq!(second[0].bytes, 14);
     }
 
     #[test]
@@ -324,7 +319,6 @@ mod tests {
         fs::write(&outbox, "fresh\n").unwrap();
         let after = counter.scan(&tmp, &[w]);
         assert_eq!(after[0].lines, 1, "a rotated file starts over");
-        assert_eq!(after[0].bytes, 6);
     }
 
     #[test]
@@ -438,6 +432,5 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let feed = Counter::new().scan(&tmp, &[w]);
         assert_eq!(feed[0].lines, 0);
-        assert_eq!(feed[0].bytes, 0);
     }
 }

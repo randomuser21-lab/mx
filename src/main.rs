@@ -672,8 +672,8 @@ fn command_help(path: &[&str]) -> Option<String> {
         ("worker" | "workers", Some("kill" | "rm" | "delete")) => WORKER_KILL_HELP,
         ("worker" | "workers", _) => WORKER_HELP,
         ("sandbox", _) => SANDBOX_HELP,
-        ("objective", _) => OBJECTIVE_HELP,
-        ("feedback", _) => FEEDBACK_HELP,
+        ("objective" | "objectives", _) => OBJECTIVE_HELP,
+        ("feedback" | "feedbacks", _) => FEEDBACK_HELP,
         ("spawn" | "new", _) => WORKER_SPAWN_HELP,
         ("list" | "ls", _) => WORKER_LIST_HELP,
         ("open" | "attach" | "go", _) => WORKER_OPEN_HELP,
@@ -766,7 +766,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         log::init(&root);
         let cfg = Config::load(&root)?;
         let socket = socket_for(&cfg, &root, None);
-        return run_tui(Some(root), Some(Tmux::new(&socket)));
+        return run_tui(root, Tmux::new(&socket));
     }
     if matches!(args[0].as_str(), "-h" | "--help") {
         println!("{}", HELP);
@@ -907,12 +907,12 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     let socket = socket_for(&cfg, &root, socket_arg);
     let tmux = Tmux::new(&socket);
     let Some(command) = rest.first() else {
-        return run_tui(Some(root), Some(tmux));
+        return run_tui(root, tmux);
     };
     let command = command.as_str();
     let tail = &rest[1..];
     match command {
-        "tui" | "dashboard" => run_tui(Some(root), Some(tmux)),
+        "tui" | "dashboard" => run_tui(root, tmux),
         "restore" => cmd_restore(&root, &cfg, &tmux),
         "config" => cmd_config(&root, &cfg),
         // sandbox is dispatched before the config loads: its page must be
@@ -3117,7 +3117,6 @@ const PROBE_HARNESS: &str = "mx-sandbox-probe";
 struct SandboxCheck {
     label: String,
     ok: bool,
-    detail: String,
 }
 
 /// What a probe observed for a single profile.
@@ -3156,10 +3155,9 @@ impl SandboxReport {
             let mark = if check.ok { "ok" } else { "failed" };
             let _ = writeln!(
                 out,
-                "    {:<28} {} {}",
+                "    {:<28} {}",
                 crate::util::display_safe(&check.label, false),
-                mark,
-                crate::util::display_safe(&check.detail, false)
+                mark
             );
         }
         out
@@ -3171,10 +3169,9 @@ impl SandboxReport {
             .iter()
             .map(|check| {
                 format!(
-                    r#"{{"name":{},"ok":{},"detail":{}}}"#,
+                    r#"{{"name":{},"ok":{}}}"#,
                     registry::json_string(&check.label),
-                    check.ok,
-                    registry::json_string(&check.detail)
+                    check.ok
                 )
             })
             .collect();
@@ -3301,17 +3298,14 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
         SandboxCheck {
             label: "worker dir writable".to_string(),
             ok: output.contains("mxprobe-cwd=yes"),
-            detail: String::new(),
         },
         SandboxCheck {
             label: ".multiplexeur read-only".to_string(),
             ok: output.contains("mxprobe-state=readonly"),
-            detail: String::new(),
         },
         SandboxCheck {
             label: "status channel writable".to_string(),
             ok: channel_ok,
-            detail: String::new(),
         },
     ];
     let _ = worker::kill(root, tmux, &name, true);
@@ -3590,7 +3584,7 @@ fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
     let workers = registry::list(root)?;
     // One snapshot instead of one subprocess per worker.
     let live_sessions: std::collections::HashSet<String> =
-        tmux.sessions().into_iter().map(|s| s.name).collect();
+        tmux.sessions().into_iter().collect();
     let live = workers
         .iter()
         .filter(|a| live_sessions.contains(&*a.session))
@@ -3687,17 +3681,12 @@ fn refresh_tmux_statuses(root: &Path, tmux: &Tmux, workers: &mut [Worker]) {
     worker::refresh_statuses(root, None, tmux, workers);
 }
 
-fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
-    let root = match root {
-        Some(r) => r,
-        None => resolve_root(None)?,
-    };
+fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
     let cfg = Config::load(&root)?;
-    let tmux = tmux.unwrap_or_else(|| Tmux::new(&cfg.general.socket));
     if !tmux.available() {
         return Err("tmux is required but was not found in PATH".to_string());
     }
-    // After a reboot the tmux server is empty but the state directory is not.
+
     let mut restore_note = None;
     if cfg.general.restore_on_start {
         match worker::restore(&root, &cfg, &tmux) {

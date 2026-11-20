@@ -88,14 +88,19 @@ pub fn is_finished_status(status: &str) -> bool {
     is_terminal_status(status) || status == "exited"
 }
 
-/// A harness whose real state lives in a daemon roster needs the Prime
-/// snapshot machinery; every other harness is judged by its tmux pane.
-fn needs_prime_roster(w: &Worker) -> bool {
-    crate::harness::HarnessKind::from_name(&w.harness)
+/// True for a harness (built-in or alias) whose real state lives in the
+/// Prime daemon roster rather than its tmux pane.
+fn is_prime_harness(name: &str) -> bool {
+    crate::harness::HarnessKind::from_name(name)
         .driver()
         .status_source()
         == crate::harness::StatusSource::PrimeRoster
-        && crate::prime::has_identity(w)
+}
+
+/// A harness whose real state lives in a daemon roster needs the Prime
+/// snapshot machinery; every other harness is judged by its tmux pane.
+fn needs_prime_roster(w: &Worker) -> bool {
+    is_prime_harness(&w.harness) && crate::prime::has_identity(w)
 }
 
 fn inherited_tools(root: &Path, parent: &str) -> Result<crate::policy::ToolPolicy, String> {
@@ -255,7 +260,7 @@ pub fn spawn(
     // classifier as the built-in name; an exact match skipped identity
     // tracking and resume for every alias.
     let kind = crate::harness::HarnessKind::from_name(&harness.name);
-    let is_prime = kind.status_source() == crate::harness::StatusSource::PrimeRoster;
+    let is_prime = is_prime_harness(&harness.name);
     // A record can outlive its transcript (user cleanup, a different agent
     // dir, or a daemon-only fixture). Probe the path, but keep the identity:
     // the file may be materialized between this check and the daemon open.
@@ -426,7 +431,7 @@ pub fn spawn(
         .as_deref()
         .map(str::to_string)
         .unwrap_or_else(|| cfg.general.default_sandbox.clone());
-    let socket_dir = crate::sandbox::socket_dir(cfg, tmux);
+    let socket_dir = crate::sandbox::socket_dir();
     // Clear any leftover self-report before the sandbox resolves: a stale
     // channel from an earlier worker with this name must not be merged into
     // the new record, and sandbox::wrap recreates the channel it binds.
@@ -848,9 +853,7 @@ pub fn spawn_team(
         // Prime spawns drop the registry lock while they poll the daemon, so
         // they cannot be part of a batch that promises one coordinated
         // creation. One at a time is slower but honest.
-        if crate::harness::HarnessKind::from_name(&request.harness).status_source()
-            == crate::harness::StatusSource::PrimeRoster
-        {
+        if is_prime_harness(&request.harness) {
             return Err(format!(
                 "worker {} (`{}`) uses the Prime harness, which cannot be part of a \
                  team: spawn it on its own with spawn_worker",
@@ -1386,9 +1389,7 @@ pub fn adopt_prime_identities(
         }
     }
     for worker in workers.iter_mut() {
-        if crate::harness::HarnessKind::from_name(&worker.harness).status_source()
-            != crate::harness::StatusSource::PrimeRoster
-        {
+        if !is_prime_harness(&worker.harness) {
             continue;
         }
         // Each alias can point at a different daemon. Adopting an id from
@@ -1613,16 +1614,13 @@ pub fn refresh_statuses(
     if let Some(cfg) = cfg {
         let mut harnesses: Vec<String> = workers
             .iter()
-            .filter(|w| {
-                crate::harness::HarnessKind::from_name(&w.harness).status_source()
-                    == crate::harness::StatusSource::PrimeRoster
-            })
+            .filter(|w| is_prime_harness(&w.harness))
             .map(|w| w.harness.to_string())
             .collect();
         harnesses.sort();
         harnesses.dedup();
         for name in harnesses {
-            let Some(snapshot) = prime_snapshot(cfg, &name, false) else {
+            let Some(snapshot) = prime_snapshot(cfg, &name) else {
                 continue;
             };
             if warning.is_none() {
@@ -1678,17 +1676,9 @@ pub fn refresh_statuses(
 /// Load the Prime roster for a worker's own harness. Two aliases can point
 /// at two different daemons, so a single snapshot for the whole project
 /// would read (and later stop) the wrong installation.
-pub fn prime_snapshot(
-    cfg: &Config,
-    harness_name: &str,
-    fresh: bool,
-) -> Option<crate::prime::Snapshot> {
+pub fn prime_snapshot(cfg: &Config, harness_name: &str) -> Option<crate::prime::Snapshot> {
     let harness = cfg.harness(harness_name)?;
-    Some(if fresh {
-        crate::prime::snapshot_fresh(harness)
-    } else {
-        crate::prime::snapshot(harness)
-    })
+    Some(crate::prime::snapshot(harness))
 }
 
 /// Recreate a worker from its saved record, without touching a live session.
@@ -1736,8 +1726,7 @@ fn respawn_record(
         )
     })?;
     let prime_resume = !fresh
-        && crate::harness::HarnessKind::from_name(&harness.name).status_source()
-            == crate::harness::StatusSource::PrimeRoster
+        && is_prime_harness(&harness.name)
         && old
             .prime_session_file
             .as_ref()
@@ -2152,7 +2141,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
         for w in known.iter().filter(|w| wants_prime(w)) {
             prime_snapshots
                 .entry(w.harness.to_string())
-                .or_insert_with(|| prime_snapshot(cfg, &w.harness, false));
+                .or_insert_with(|| prime_snapshot(cfg, &w.harness));
         }
     }
     let mut last_prime_state: HashMap<String, (String, std::time::Instant)> = HashMap::new();
@@ -2179,7 +2168,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
             if let Some(cfg) = prime_cfg.as_ref() {
                 for w in workers.iter().filter(|w| wants_prime(w)) {
                     prime_snapshots
-                        .insert(w.harness.to_string(), prime_snapshot(cfg, &w.harness, false));
+                        .insert(w.harness.to_string(), prime_snapshot(cfg, &w.harness));
                 }
             }
         }
@@ -2531,7 +2520,6 @@ fn unmanaged_session(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
     let mut candidates: Vec<String> = tmux
         .sessions()
         .into_iter()
-        .map(|s| s.name)
         .filter(|name| !name.starts_with(prefix) && !known.iter().any(|k| k.session.as_ref() == name))
         .collect();
     if candidates.len() == 1 {

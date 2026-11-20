@@ -8,13 +8,14 @@ pub struct Tmux {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct SessionInfo {
-    pub name: String,
-}
-
-#[derive(Clone, Debug, Default)]
 pub struct PaneInfo {
     pub dead: bool,
+}
+
+/// Sanitized stderr of a failed tmux call. Every fallible method reports
+/// through this one pipe so untrusted server text stays sanitized.
+fn stderr_of(out: &Output) -> String {
+    crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
 }
 
 impl Tmux {
@@ -85,7 +86,7 @@ impl Tmux {
         {
             Ok(false)
         } else {
-            Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false))
+            Err(stderr_of(&out))
         }
     }
 
@@ -116,7 +117,7 @@ impl Tmux {
         // exits immediately destroys the session before options are applied.
         let out = self.run(["new-session", "-d", "-s", name, "-c", dir])?;
         if !out.status.success() {
-            return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
+            return Err(stderr_of(&out));
         }
         let target = format!("={}:", name);
         let session_target = format!("={}", name);
@@ -134,7 +135,7 @@ impl Tmux {
                     return Err(format!(
                         "cannot set {}: {}",
                         crate::util::display_safe(k, false),
-                        crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
+                        stderr_of(&out)
                     ));
                 }
             }
@@ -171,7 +172,7 @@ impl Tmux {
             let out = self.run(["respawn-pane", "-k", "-t", &target, "-c", dir, command])?;
             if !out.status.success() {
                 let _ = self.run(["kill-session", "-t", &session_target]);
-                return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
+                return Err(stderr_of(&out));
             }
             // remain-on-exit needs a few milliseconds to take effect, and a
             // harness that fails instantly still shows pane_dead=0 on the very
@@ -179,7 +180,6 @@ impl Tmux {
             // live reading, otherwise a missing binary looks like a success.
             let started = std::time::Instant::now();
             let mut dead = false;
-            let mut status_out = None;
             // A successful `list-panes -t =NAME:` already proves the session
             // outlived its harness, so the closing `has-session` is only
             // needed when every probe in the loop failed.
@@ -191,7 +191,6 @@ impl Tmux {
                         let sample_dead = String::from_utf8_lossy(&status.stdout)
                             .lines()
                             .any(|line| line.trim() == "1");
-                        status_out = Some(status);
                         if sample_dead {
                             dead = true;
                             break;
@@ -204,22 +203,19 @@ impl Tmux {
                     break;
                 }
             }
-            if let Some(status) = status_out {
-                let _ = &status;
-                if dead {
-                    let output = self.capture(name, 40).unwrap_or_default();
-                    let _ = self.run(["kill-session", "-t", &session_target]);
-                    return Err(format!(
-                        "harness exited immediately in `{}`{}{}",
-                        crate::util::display_safe(name, false),
-                        if output.trim().is_empty() { "" } else { ": " },
-                        crate::util::sanitize_terminal_text(&output)
-                            .lines()
-                            .take(4)
-                            .collect::<Vec<_>>()
-                            .join(" | ")
-                    ));
-                }
+            if dead {
+                let output = self.capture(name, 40).unwrap_or_default();
+                let _ = self.run(["kill-session", "-t", &session_target]);
+                return Err(format!(
+                    "harness exited immediately in `{}`{}{}",
+                    crate::util::display_safe(name, false),
+                    if output.trim().is_empty() { "" } else { ": " },
+                    crate::util::sanitize_terminal_text(&output)
+                        .lines()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                ));
             }
             if observed {
                 return Ok(());
@@ -259,7 +255,7 @@ impl Tmux {
         if out.status.success() {
             Ok(())
         } else {
-            Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false))
+            Err(stderr_of(&out))
         }
     }
 
@@ -274,7 +270,7 @@ impl Tmux {
         if out.status.success() {
             Ok(())
         } else {
-            Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false))
+            Err(stderr_of(&out))
         }
     }
 
@@ -302,7 +298,7 @@ impl Tmux {
         if out.status.success() || matches!(self.session_state(session), Ok(false)) {
             Ok(())
         } else {
-            Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false))
+            Err(stderr_of(&out))
         }
     }
 
@@ -332,17 +328,17 @@ impl Tmux {
                 .wait_with_output()
                 .map_err(|e| format!("cannot load tmux buffer: {}", crate::util::display_safe(&e.to_string(), false)))?;
             if !loaded.status.success() {
-                return Err(crate::util::display_safe(String::from_utf8_lossy(&loaded.stderr).trim(), false));
+                return Err(stderr_of(&loaded));
             }
             let out = self.run(["paste-buffer", "-d", "-p", "-b", &buffer, "-t", &target])?;
             if !out.status.success() {
                 let _ = self.run(["delete-buffer", "-b", &buffer]);
-                return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
+                return Err(stderr_of(&out));
             }
         } else if !text.is_empty() {
             let out = self.run(["send-keys", "-t", &target, "-l", "--", text])?;
             if !out.status.success() {
-                return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
+                return Err(stderr_of(&out));
             }
         }
         // A harness TUI that reads the text and the Enter in the same batch
@@ -356,7 +352,7 @@ impl Tmux {
         }
         let out = self.run(["send-keys", "-t", &target, "Enter"])?;
         if !out.status.success() {
-            return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
+            return Err(stderr_of(&out));
         }
         Ok(())
     }
@@ -400,7 +396,7 @@ impl Tmux {
         String::from_utf8_lossy(&out.stdout).trim().parse().ok()
     }
 
-    pub fn sessions(&self) -> Vec<SessionInfo> {
+    pub fn sessions(&self) -> Vec<String> {
         let format = "#{session_name}";
         let out = match self.run(["list-sessions", "-F", format]) {
             Ok(o) if o.status.success() => o,
@@ -412,7 +408,7 @@ impl Tmux {
             if name.is_empty() {
                 continue;
             }
-            sessions.push(SessionInfo { name });
+            sessions.push(name);
         }
         sessions
     }
