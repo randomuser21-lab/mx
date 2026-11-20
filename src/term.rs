@@ -180,7 +180,7 @@ fn stty(args: &[&str]) -> io::Result<()> {
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::new(io::ErrorKind::Other, "stty failed"))
+        Err(io::Error::other("stty failed"))
     }
 }
 

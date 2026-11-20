@@ -60,11 +60,12 @@ pub fn wrap(
             display_safe(&profile.name, false)
         ));
     }
-    let mut args = Vec::new();
-    args.push("--die-with-parent".to_string());
-    args.push("--unshare-pid".to_string());
-    args.push("--unshare-ipc".to_string());
-    args.push("--unshare-uts".to_string());
+    let mut args = vec![
+        "--die-with-parent".to_string(),
+        "--unshare-pid".to_string(),
+        "--unshare-ipc".to_string(),
+        "--unshare-uts".to_string(),
+    ];
     // `network = "filtered"` with an empty allowlist has nothing to allow,
     // so it behaves exactly like `network = false`.
     let filtered = profile.network.is_filtered() && !profile.allow_domains.is_empty();
@@ -760,7 +761,7 @@ mod filter {
             "network = \"filtered\" needs CAP_NET_ADMIN; `{} {}` failed: {}",
             display_safe(&binary.display().to_string(), false),
             display_safe(&args.join(" "), false),
-            display_safe(&String::from_utf8_lossy(&out.stderr).trim().to_string(), false)
+            display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
         ))
     }
 

@@ -711,7 +711,7 @@ fn draw_box(rows: &mut [String], width: usize, x: usize, y: usize, w: usize, h: 
     }
 }
 
-fn put_row(rows: &mut Vec<String>, index: usize, line: Line) {
+fn put_row(rows: &mut [String], index: usize, line: Line) {
     if let Some(slot) = rows.get_mut(index) {
         *slot = line.finish("");
     }
@@ -746,7 +746,7 @@ fn push_num(buf: &mut String, mut n: usize) {
 
 /// The list pane. Fills exactly `height` rows so the composed frame always
 /// covers the previous one, and never leaves a stale line behind.
-fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
+fn draw_agents(rows: &mut [String], app: &App, width: usize, height: usize) {
     for row in rows.iter_mut() {
         *row = blank_row(width, "");
     }
@@ -1184,7 +1184,7 @@ fn tree_rows_filtered(workers: &[Worker], shown: &[usize]) -> Vec<TreeRow> {
 
 /// The preview pane: what the selected worker is, what it was asked to do,
 /// and the tail of its terminal. Fills exactly `height` rows.
-fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
+fn draw_preview(rows: &mut [String], app: &App, width: usize, height: usize) {
     if rows.is_empty() || width < 8 {
         return;
     }
@@ -1335,15 +1335,13 @@ fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) 
         } else {
             agent.task.to_string()
         };
-        let mut row = plan.task_rule + 1;
-        for part in wrap(&task, width) {
+        for (row, part) in (plan.task_rule + 1..).zip(wrap(&task, width)) {
             if row >= plan.task_limit {
                 break;
             }
             let mut line = Line::new(width);
             line.push(FG, &part);
             put_row(rows, row, line);
-            row += 1;
         }
     }
     if plan.output_rule > 0 {
@@ -1506,7 +1504,7 @@ fn preview_note(available: usize, scroll: usize, len: usize) -> String {
 }
 
 /// A section label: `─ label ─────` across the pane.
-fn put_rule(rows: &mut Vec<String>, row: usize, width: usize, label: &str) -> usize {
+fn put_rule(rows: &mut [String], row: usize, width: usize, label: &str) -> usize {
     let mut line = Line::new(width);
     line.push(FAINT, "─ ");
     line.push(MUTED, label);
@@ -3081,10 +3079,6 @@ fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, height: usiz
     set_box_row(frame.rows_mut(), y + h - 4, fw, x, w, actions);
 }
 
-/// The `?` overlay: every browse key in one box, dismissible with `?`, `esc`
-/// or `q` — never quitting. The box is clamped to the frame so a short
-/// terminal still shows the top of the list rather than indexing past it.
-
 /// Lines the log overlay loads. `log::read_tail` runs once when the overlay
 /// opens, so this is a read budget for that one call, never a per-frame one.
 pub const LOG_LINES: usize = 200;
@@ -3197,6 +3191,9 @@ fn draw_log(frame: &mut Frame, app: &App, width: usize, height: usize) {
     set_box_row(frame.rows_mut(), y + h - 2, fw, x, w, actions);
 }
 
+/// The `?` overlay: every browse key in one box, dismissible with `?`, `esc`
+/// or `q` — never quitting. The box is clamped to the frame so a short
+/// terminal still shows the top of the list rather than indexing past it.
 fn draw_help(frame: &mut Frame, width: usize, height: usize) {
     // (key, meaning) pairs; keys come straight from `handle_key`'s Browse arm.
     // Order matters: a small box clips the tail, so the keys a new reader needs

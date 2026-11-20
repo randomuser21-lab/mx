@@ -1062,14 +1062,14 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     return Err(format!("{} harness(es) could not be configured", failed));
                 }
                 Ok(0)
-            } else if let Some(other) = unknown_mcp_arg(&tail) {
+            } else if let Some(other) = unknown_mcp_arg(tail) {
                 // `mx mcp` with no argument is the stdio server, but a typo
                 // like `mx mcp installl` must not look like a success.
-                return Err(format!(
+                Err(format!(
                     "unknown mcp subcommand `{}`\n\n{}",
                     util::display_safe(&other, false),
                     MCP_HELP
-                ));
+                ))
             } else {
                 // Codex does not pass the worker environment to MCP children,
                 // so the spawn site states the parent explicitly.
@@ -1134,9 +1134,11 @@ pub fn project_socket(root: &Path) -> String {
     format!("mx-{}-{:08x}", name, hash as u32)
 }
 
-fn extract_globals(
-    args: &[String],
-) -> Result<(Option<String>, Option<String>, Vec<String>), String> {
+/// Parsed globals: the `--root` and `--socket` options and the remaining
+/// argv (command and its arguments).
+type Globals = (Option<String>, Option<String>, Vec<String>);
+
+fn extract_globals(args: &[String]) -> Result<Globals, String> {
     let mut root = None;
     let mut socket = None;
     let mut rest = Vec::new();
@@ -1517,7 +1519,7 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let mut workers = registry::list(root)?;
     if let Some(name) = objective.as_deref() {
         let slug = crate::objective::slug(name);
-        workers.retain(|w| &*w.objective == slug);
+        workers.retain(|w| *w.objective == slug);
     }
     // Only Prime consumers need the config at this point; a project without
     // Prime workers must keep listing even if the file has become invalid.
@@ -1548,8 +1550,8 @@ fn cmd_list(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     println!(
-        "{:<22} {:<9} {:<9} {:<7} {}",
-        "NAME", "HARNESS", "STATUS", "AGE", "TASK"
+        "{:<22} {:<9} {:<9} {:<7} TASK",
+        "NAME", "HARNESS", "STATUS", "AGE"
     );
     for a in &workers {
         let task = a.task.lines().next().unwrap_or("");
@@ -1614,14 +1616,14 @@ fn cmd_children(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String
             // reported before it had a knob. Distinguishing that case keeps
             // the old answer exact even if the parent links contain a loop.
             if depth == 1 {
-                return &*w.parent == me;
+                return *w.parent == me;
             }
             let mut current = w.name.clone();
             for _ in 0..depth {
                 let Some(worker) = all.iter().find(|a| a.name == current) else {
                     return false;
                 };
-                if &*worker.parent == me {
+                if *worker.parent == me {
                     return true;
                 }
                 if worker.parent.is_empty() {
@@ -1944,7 +1946,7 @@ fn caller_from_pane(root: &Path) -> Option<String> {
     registry::list(root)
         .ok()?
         .into_iter()
-        .find(|w| &*w.session == session)
+        .find(|w| *w.session == session)
         .map(|w| w.name.to_string())
 }
 
@@ -2035,7 +2037,7 @@ fn enforce_worker_policy_for(
     Ok(())
 }
 
-fn status_target<'a>(args: &'a [String]) -> Option<&'a str> {
+fn status_target(args: &[String]) -> Option<&str> {
     const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
     match (args.first(), args.get(1)) {
         (Some(name), Some(_)) => Some(name.as_str()),
@@ -2795,7 +2797,7 @@ fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             if !entries.is_empty() {
-                println!("{:<28} {:<8} {}", "OBJECTIVE", "WORKERS", "FILE");
+                println!("{:<28} {:<8} FILE", "OBJECTIVE", "WORKERS");
                 for (slug, path) in &entries {
                     let count = workers.iter().filter(|w| &*w.objective == slug.as_str()).count();
                     println!(
@@ -2923,10 +2925,8 @@ fn cmd_back(cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let target = args.first().cloned().unwrap_or_else(|| {
         if !cfg.general.orchestrator_session.trim().is_empty() {
             cfg.general.orchestrator_session.trim().to_string()
-        } else if let Ok(v) = env::var("MX_ORCHESTRATOR") {
-            v
         } else {
-            String::new()
+            env::var("MX_ORCHESTRATOR").unwrap_or_default()
         }
     });
     if target.trim().is_empty() {
