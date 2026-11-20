@@ -339,10 +339,8 @@ pub enum Key {
     CtrlS,
     CtrlU,
     CtrlW,
-    CtrlK,
     CtrlA,
     CtrlE,
-    CtrlL,
     Unknown,
 }
 
@@ -449,8 +447,6 @@ impl KeyParser {
                 0x03 => Key::CtrlC,
                 0x01 => Key::CtrlA,
                 0x05 => Key::CtrlE,
-                0x0b => Key::CtrlK,
-                0x0c => Key::CtrlL,
                 0x15 => Key::CtrlU,
                 0x17 => Key::CtrlW,
                 _ => Key::Unknown,
