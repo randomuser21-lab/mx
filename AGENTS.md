@@ -19,6 +19,9 @@ harness.
   parent-only` to let it answer you and nothing else.
 - Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi and OMP:
   spawn_worker, spawn_team, wait_workers, list_workers, read_worker, message_worker, message_parent, message_children, message_objective, set_worker_status.
+- If something is broken, missing or confusing, call `report_feedback` with
+  what happened and the context you had. It is always available, even under
+  a restricted tool policy.
 - Prime Agent reaches them through `await mcp.call_tool("mx", name, args)`.
 - Wait for workers with the `wait_workers` tool, not by polling `list_workers`
   in a loop.

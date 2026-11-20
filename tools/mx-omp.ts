@@ -542,6 +542,36 @@ export default function mxExtension(pi: ExtensionAPI) {
     },
   });
 
+  // The feedback box is the one tool registered outside the policy filter: a
+  // worker with `--mx-tools none` must still be able to report a broken harness.
+  // It is a native tool here (not an MCP round-trip) because every other OMP
+  // tool in this extension calls the CLI too.
+  const feedbackTool = {
+    name: "report_feedback",
+    label: "Report a problem to mx",
+    description:
+      "Report a problem, a missing capability or confusing behaviour to the human running mx. " +
+      "Always available, even under a restricted tool policy. Include what happened and the " +
+      "context you had; mx adds your worker, parent, project, session and harness.",
+    parameters: z.object({
+      feedback: z.string().describe("What went wrong, in your own words"),
+      context: z.string().optional().describe("Task, files, exact error and what you tried"),
+    }),
+    approval: { tier: "write", policy: "allow" },
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const args = [...rootArgs(), "feedback", "report", "--feedback", params.feedback];
+      if (params.context) args.push("--context", params.context);
+      const result = await runMx(args, ctx.cwd || base, signal);
+      return {
+        content: [{ type: "text", text: result.output || "feedback saved" }],
+        isError: result.code !== 0,
+      };
+    },
+  };
+  registered.push(feedbackTool.name);
+  pi.registerTool(feedbackTool);
+
   // Inject the mx capability into the system prompt itself, so the model knows
   // about these tools even when the project has no AGENTS.md or CLAUDE.md.
   //

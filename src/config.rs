@@ -1275,7 +1275,12 @@ Native tools: {}.
 
 Configuration: .multiplexeur/config.toml
 "#,
-        crate::mcpconfig::TOOL_NAMES.join(", ")
+        crate::mcpconfig::TOOL_NAMES
+            .iter()
+            .copied()
+            .chain(std::iter::once(crate::mcpconfig::FEEDBACK_TOOL))
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 
@@ -1707,7 +1712,11 @@ mod tests {
         };
         let brief_text = brief(&vars, &crate::policy::ToolPolicy::all());
         let instructions = orchestrator_instructions();
-        for name in crate::mcpconfig::TOOL_NAMES {
+        for name in crate::mcpconfig::TOOL_NAMES
+            .iter()
+            .copied()
+            .chain(std::iter::once(crate::mcpconfig::FEEDBACK_TOOL))
+        {
             assert!(brief_text.contains(name), "{} missing from brief", name);
             assert!(
                 instructions.contains(name),

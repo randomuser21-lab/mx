@@ -18,6 +18,7 @@ fn scrub_worker_env(command: &mut Command) {
         "MX_BIN",
         "MX_BRIEF",
         "MX_DEPTH",
+        "MX_FEEDBACK_FILE",
         "MX_ORCHESTRATOR",
         "MX_PARENT",
         "MX_PROJECT",
@@ -738,6 +739,8 @@ fn mcp_hides_and_refuses_tools_outside_the_policy() {
     assert!(listed.contains("message_parent"), "{listed}");
     assert!(!listed.contains("spawn_worker"), "{listed}");
     assert!(!listed.contains("list_workers"), "{listed}");
+    // The feedback box is never gated, not even for a parent-only worker.
+    assert!(listed.contains("report_feedback"), "{listed}");
     let refused = mcp_call(
         &p,
         &env,
@@ -2024,7 +2027,7 @@ fn omp_extension_carries_the_brief_and_headless_approvals() {
     );
     // `message_objective` adds a seventh approved tool: every registered
     // tool must carry an explicit headless approval.
-    assert_eq!(source.matches("approval: { tier:").count(), 7);
+    assert_eq!(source.matches("approval: { tier:").count(), 8);
     // The prompt must list what this session registered. A hand-written
     // inventory here named tools the worker's policy refuses (and would drift
     // from `TOOL_NAMES` the moment one is added).
@@ -2044,6 +2047,7 @@ fn omp_extension_carries_the_brief_and_headless_approvals() {
         "message_children",
         "message_objective",
         "set_worker_status",
+        "report_feedback",
     ] {
         let declaration = source
             .split(&format!("name: \"{}\"", tool))
@@ -2794,9 +2798,10 @@ fn set_worker_status_self_is_enforced_on_both_surfaces() {
     assert!(!listed.contains("list_workers"), "{listed}");
     assert_eq!(
         listed.matches("\"inputSchema\"").count(),
-        1,
-        "tools/list must expose exactly the allowed tool: {listed}"
+        2,
+        "tools/list must expose the allowed tool plus the always-on feedback box: {listed}"
     );
+    assert!(listed.contains("report_feedback"), "{listed}");
     let self_ok = mcp_call(
         &p,
         &env,
@@ -2881,7 +2886,15 @@ fn mcp_policy_survives_a_bogus_mx_tools_and_a_deleted_record() {
         &[("MX_AGENT", "child")],
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
     );
-    assert!(emptied.contains("\"tools\":[]"), "{emptied}");
+    assert!(
+        emptied.contains("report_feedback"),
+        "a worker with no tools must still be able to report a problem: {emptied}"
+    );
+    assert_eq!(
+        emptied.matches("\"inputSchema\"").count(),
+        1,
+        "the feedback box must be the only tool left: {emptied}"
+    );
 }
 
 /// Silently reporting nothing pending hid a typo for the whole timeout.
@@ -4644,4 +4657,123 @@ fn a_broadcast_overlaps_its_sends_instead_of_serialising_the_gaps() {
             "the text sends must precede the first Enter:\n{texts:?}\n{enters:?}"
         );
     }
+}
+
+/// The feedback tool writes one machine-wide line with the report, the context
+/// the agent gave, and the identity mx knows. It is served even when the
+/// calling worker's policy allows no tools at all.
+#[test]
+fn report_feedback_stores_report_and_context_for_any_policy() {
+    let p = Project::new("feedback-mcp");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let file_arg = file.to_str().unwrap();
+
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "api", "--task", "y"],
+        &[("MX_AGENT", "lead")],
+    );
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "mute", "--task", "z", "--mx-tools", "none",
+    ]);
+    assert!(ok, "{err}");
+
+    let env = [
+        ("MX_AGENT", "api"),
+        ("MX_PARENT", "lead"),
+        ("MX_FEEDBACK_FILE", file_arg),
+    ];
+    let out = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"report_feedback\",\"arguments\":{\"feedback\":\"save button hangs\",\"context\":\"clicked twice after login\"}}}\n",
+    );
+    assert!(out.contains("\"isError\":false"), "{out}");
+
+    // A `none` worker still reaches the tool: it is outside the gate.
+    let mute = [
+        ("MX_AGENT", "mute"),
+        ("MX_FEEDBACK_FILE", file_arg),
+    ];
+    let out = mcp_call(
+        &p,
+        &mute,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"report_feedback\",\"arguments\":{\"feedback\":\"no tools work\",\"context\":\"policy none\"}}}\n",
+    );
+    assert!(out.contains("\"isError\":false"), "{out}");
+
+    let raw = fs::read_to_string(&file).unwrap();
+    assert_eq!(raw.lines().count(), 2, "{raw}");
+    assert!(raw.contains("save button hangs"), "{raw}");
+    assert!(raw.contains("clicked twice after login"), "{raw}");
+    assert!(raw.contains("\"worker\":\"api\""), "{raw}");
+    assert!(raw.contains("\"parent\":\"lead\""), "{raw}");
+    assert!(raw.contains(&format!("\"root\":\"{}\"", p.dir.display())), "{raw}");
+    assert!(raw.contains("\"harness\":"), "{raw}");
+    assert!(raw.contains("no tools work"), "{raw}");
+
+    // An empty report is a business error, not a silent append.
+    let out = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"report_feedback\",\"arguments\":{\"feedback\":\"   \"}}}\n",
+    );
+    assert!(out.contains("\"isError\":true"), "{out}");
+    assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 2);
+}
+
+/// The CLI is the other end of the same channel: report, list and path.
+#[test]
+fn feedback_cli_reports_and_reads_the_global_box() {
+    let p = Project::new("feedback-cli");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let file_arg = file.to_str().unwrap();
+    let env = [
+        ("MX_FEEDBACK_FILE", file_arg),
+        ("MX_AGENT", "writer"),
+        ("MX_PARENT", "lead"),
+    ];
+
+    let (ok, out, err) = p.run_env(
+        &[
+            "feedback", "report", "--feedback", "line one\nline two", "--context", "after deploy",
+        ],
+        &env,
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains(file_arg), "{out}");
+
+    let (ok, out, err) = p.run_env(&["feedback", "list", "--json"], &env);
+    assert!(ok, "{err}");
+    assert!(out.starts_with('['), "{out}");
+    assert!(out.contains("line one\\nline two"), "{out}");
+    assert!(out.contains("after deploy"), "{out}");
+    assert!(out.contains("\"worker\":\"writer\""), "{out}");
+    assert!(out.contains("\"parent\":\"lead\""), "{out}");
+
+    let (ok, out, err) = p.run_env(&["feedback", "list"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("worker=writer"), "{out}");
+    assert!(out.contains("feedback: line one"), "{out}");
+
+    let (ok, out, err) = p.run_env(&["feedback", "path"], &env);
+    assert!(ok, "{err}");
+    assert_eq!(out.trim(), file_arg);
+
+    // `--limit` keeps only the last N reports.
+    let (ok, _, err) = p.run_env(
+        &["feedback", "report", "--feedback", "second", "--stdin"],
+        &env,
+    );
+    assert!(!ok, "a missing --feedback body with --stdin is empty: {err}");
+    let (ok, _, err) = p.run_env(&["feedback", "report", "--feedback", "second"], &env);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run_env(&["feedback", "list", "--json", "--limit", "1"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("second"), "{out}");
+    assert!(!out.contains("line one"), "{out}");
 }

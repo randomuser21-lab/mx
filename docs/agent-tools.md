@@ -13,12 +13,15 @@ Three layers stack in every harness started by `mx worker spawn`:
 2. **The ten native mx tools** (`spawn_worker`, `spawn_team`, `wait_workers`,
    `list_workers`, `read_worker`, `message_worker`, `message_parent`,
    `message_children`, `message_objective`, `set_worker_status`), delivered
-   per harness as MCP tools or, for OMP, as in-process tools.
+   per harness as MCP tools or, for OMP, as in-process tools — plus the
+   always-available `report_feedback` tool described below.
 3. **The `mx` CLI**, which the harness can also run from a shell. A restricted
-   worker is gated there too, so it cannot route around the tool policy.
+   worker is gated there too, so it cannot route around the tool policy, except
+   for the feedback box (`mx feedback report`), which is deliberately ungated.
 
 The declaration of record is `TOOL_NAMES` in `src/mcpconfig.rs`; the tool
-schemas are in `src/mcp.rs`; the policy is in `src/policy.rs`.
+schemas are in `src/mcp.rs`; the policy is in `src/policy.rs`. `report_feedback`
+is the one tool outside `TOOL_NAMES` on purpose: it is served by every policy.
 
 ## The ten tools
 
@@ -38,6 +41,7 @@ request is a JSON-RPC `-32602` instead.
 | `message_children` | `message`, `depth` (optional, default 1) | One message to the children of this session: its direct children, or with `depth` N every worker N parent hops below it. |
 | `message_objective` | `message` (required); `objective` or `parent` (one required) | One message to every live worker of a scope: an objective's workers, or the direct children of one worker. The caller and its ancestors are never targets. Runs the sends concurrently (at most 8 at once). |
 | `set_worker_status` | `name`, `status` | Set `running`, `waiting`, `done`, `error`, `paused` or `killed`. |
+| `report_feedback` | `feedback` (required), `context` (optional) | Append a problem report to the machine-wide feedback box. Always available, whatever the policy. |
 
 ### spawn_worker
 
@@ -188,6 +192,28 @@ its own record. Both the MCP tool and the CLI refuse another target with
 `tool set_worker_status:self does not allow setting another worker's status`.
 The two spellings cannot be combined in one policy.
 
+### report_feedback (always available)
+
+An agent that hits a broken harness, a missing capability or a confusing tool
+should call `report_feedback` with what happened and the context it had (task,
+files, exact error, attempts). mx adds the worker name, parent, project root,
+tmux session and harness, then appends one JSON line to a single file on the
+machine:
+
+  $XDG_DATA_HOME/multiplexeur/feedback.jsonl   (else ~/.local/share/…)
+
+The box is machine-wide rather than per project: a worktree can be deleted
+while its feedback survives. It is outside the tool policy on purpose — a
+worker with `--mx-tools none` must still be able to say something is broken —
+so `tools/list` advertises it for every policy, `call_tool` serves it before
+the gate, and the Codex/OMP allowlists add it explicitly. Pi gets it through
+tools/list like the other tools.
+
+The other end is the CLI: `mx feedback report --feedback TEXT [--context TEXT]`
+(or `--stdin`), `mx feedback list [--json] [--limit N]` and `mx feedback path`.
+`MX_FEEDBACK_FILE` overrides the location. Reports are never sent anywhere:
+they stay in that file, newest at the end, with a rotation at 4 MiB.
+
 ## How each harness receives the tools
 
 `mx worker spawn` wires the server per launch, so the user's global harness
@@ -262,7 +288,7 @@ still behaves consistently.
   `mx worker status done` (`set_worker_status` is not in the preset), but it
   can run `mx worker submit-result`, which is gated as `message_parent`; that
   is how such a worker reports instead of settling on the idle timeout.
-- `none` - no mx tools. It is the explicit empty allowlist and is also what a
+- `none` - no gated mx tools (`report_feedback` stays available). It is the explicit empty allowlist and is also what a
   record containing only retired tool names round-trips to.
 - a list - `message_parent,read_worker` and so on; unknown names are rejected
   with the known set.
@@ -343,7 +369,7 @@ target other than the caller is refused after the tool check.
 
 ## Parent and children
 
-- **Same toolset by default.** A parent and every child it spawns get the ten
+- **Same toolset by default.** A parent and every child it spawns get the ten gated tools (plus the always-on feedback tool)
   tools and the CLI. "Parent" is only a position in the tree, recorded as
   `MX_PARENT` and in the child's `parent` field.
 - **The tree follows the caller.** `spawn_worker` sets the caller as parent, and
@@ -461,6 +487,7 @@ report; `mx worker status done` remains refused for it.
 | Share a written objective | `mx worker spawn --objective NAME` | not scriptable; the parent passes the goal in the task |
 | Write the objective document | `mx objective write NAME TEXT` | no (`mx objective` is orchestrator-only) |
 | Report a result | `mx worker submit-result` (`message_parent`) | `mx worker submit-result` |
+| Report a problem to the human | `report_feedback` / `mx feedback report` | same, under any policy |
 | Return to the orchestrator | `mx back` | `mx back` |
 | Native tool wiring | Claude, Codex, Prime, Pi, OMP | same harness as requested at spawn |
 

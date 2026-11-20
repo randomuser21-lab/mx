@@ -161,7 +161,7 @@ fn truncate(text: &mut String, max: usize) {
 /// `2026-11-15T14:57:06Z` from a Unix timestamp. A dependency-free ISO-8601
 /// keeps the log sortable and readable; the civil-date walk is Howard
 /// Hinnant's `civil_from_days`.
-fn iso8601(secs: u64) -> String {
+pub(crate) fn iso8601(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);

@@ -1,5 +1,6 @@
 mod config;
 mod feed;
+mod feedback;
 mod harness;
 mod inbox;
 mod log;
@@ -56,6 +57,10 @@ Usage:
   mx worker submit-result [--ok|--fail] [--summary TEXT]
                              record a result and set the status
   mx objective list|show|write|rm  the shared goal a team answers to
+  mx feedback report --feedback TEXT [--context TEXT]
+                              save an agent's problem report to the machine
+  mx feedback list [--json] [--limit N]  read the machine-wide feedback box
+  mx feedback path            print where the feedback box lives
   mx worker wait [NAME...] [--objective NAME]  wait until they finish
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
                              restart; OMP resumes unless --fresh
@@ -367,6 +372,34 @@ already running. The slug is lowercased, non-alphanumerics become dashes, and
 `--objective` accepts any spelling of the same name.
 "#;
 
+const FEEDBACK_HELP: &str = r#"mx feedback — the machine-wide problem box
+
+Usage:
+  mx feedback report --feedback TEXT [--context TEXT] [--stdin]
+  mx feedback list [--json] [--limit N]
+  mx feedback path
+
+`report_feedback` (MCP) and `mx feedback report` (CLI) are the same channel: one
+JSON line appended to a single file on this machine. Reports from every project
+land there, so they survive a worktree being removed. Each line carries what
+went wrong, the context the agent supplied, and the worker, parent, project,
+session and harness mx already knows.
+
+Options for report:
+  --feedback TEXT   what went wrong (required unless --stdin)
+  --context TEXT    what the agent had at the time: task, files, error, attempt
+  --stdin           read --feedback from standard input (multiline allowed)
+
+Options for list:
+  --json            print a JSON array instead of readable blocks
+  --limit N         show only the last N reports
+
+The file is $XDG_DATA_HOME/multiplexeur/feedback.jsonl, or
+~/.local/share/multiplexeur/feedback.jsonl. `mx feedback path` prints the exact
+path and MX_FEEDBACK_FILE overrides it. This channel is always available, even
+to workers with `--mx-tools none`.
+"#;
+
 const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — report a result to your parent
 
 Usage:
@@ -640,6 +673,7 @@ fn command_help(path: &[&str]) -> Option<String> {
         ("worker" | "workers", _) => WORKER_HELP,
         ("sandbox", _) => SANDBOX_HELP,
         ("objective", _) => OBJECTIVE_HELP,
+        ("feedback", _) => FEEDBACK_HELP,
         ("spawn" | "new", _) => WORKER_SPAWN_HELP,
         ("list" | "ls", _) => WORKER_LIST_HELP,
         ("open" | "attach" | "go", _) => WORKER_OPEN_HELP,
@@ -892,6 +926,10 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             enforce_objective_policy(&root, tail)?;
             cmd_objective(&root, tail)
         }
+        // The feedback box is a machine-wide safety valve, not a worker tool:
+        // it is deliberately outside the mx-tools policy so even a restricted
+        // worker can report a broken harness.
+        "feedback" | "feedbacks" => cmd_feedback(&root, tail),
         "worker" | "workers" => {
             // Help was already answered above: mx worker --help prints the
             // worker overview and mx worker spawn --help prints that
@@ -2584,6 +2622,130 @@ fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
         util::display_safe(&path.display().to_string(), false)
     );
     Ok(0)
+}
+
+/// The machine-wide feedback box. `report` is what agents and the OMP native
+/// tool call; `list` and `path` are for the human collecting the reports.
+fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print!("{}", FEEDBACK_HELP);
+        return Ok(0);
+    };
+    let tail = &args[1..];
+    match sub {
+        "report" | "submit" => {
+            let mut feedback: Option<String> = None;
+            let mut context = String::new();
+            let mut from_stdin = false;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--feedback" | "--message" => {
+                        feedback = Some(
+                            tail.get(i + 1)
+                                .ok_or("mx feedback report --feedback needs text")?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "--context" => {
+                        context = tail
+                            .get(i + 1)
+                            .ok_or("mx feedback report --context needs text")?
+                            .clone();
+                        i += 2;
+                    }
+                    "--stdin" => {
+                        from_stdin = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown feedback report option `{other}`\n\n  mx feedback report --feedback TEXT [--context TEXT] [--stdin]"
+                        ));
+                    }
+                }
+            }
+            if from_stdin {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    .map_err(|e| format!("cannot read feedback from stdin: {e}"))?;
+                feedback = Some(text);
+            }
+            let feedback = feedback.ok_or(
+                "mx feedback report needs --feedback TEXT (or --stdin); see `mx feedback --help`",
+            )?;
+            if feedback.trim().is_empty() {
+                return Err("feedback must not be empty".to_string());
+            }
+            let file = crate::feedback::path();
+            let entry = crate::feedback::new(root, feedback, context);
+            crate::feedback::append(&file, &entry)?;
+            println!(
+                "Feedback saved to {}. Thanks — it is kept on this machine, not in the project.",
+                file.display()
+            );
+            Ok(0)
+        }
+        "list" | "ls" => {
+            let mut json = false;
+            let mut limit: Option<usize> = None;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--limit" => {
+                        let value = tail
+                            .get(i + 1)
+                            .ok_or("mx feedback list --limit needs a number")?;
+                        limit = Some(value.parse().map_err(|_| {
+                            format!("invalid --limit `{value}`; expected a positive integer")
+                        })?);
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown feedback list option `{other}`\n\n  mx feedback list [--json] [--limit N]"
+                        ));
+                    }
+                }
+            }
+            let mut entries = crate::feedback::read(&crate::feedback::path());
+            if let Some(limit) = limit {
+                if entries.len() > limit {
+                    let from = entries.len() - limit;
+                    entries.drain(..from);
+                }
+            }
+            if json {
+                let lines: Vec<String> = entries
+                    .iter()
+                    .map(|entry| entry.to_json_line())
+                    .collect();
+                println!("[{}]", lines.join(","));
+            } else if entries.is_empty() {
+                println!(
+                    "No feedback yet. Agents can report with the `report_feedback` tool or\n`mx feedback report --feedback TEXT --context TEXT`."
+                );
+            } else {
+                for entry in &entries {
+                    print!("{}", entry.display());
+                    println!();
+                }
+            }
+            Ok(0)
+        }
+        "path" => {
+            println!("{}", crate::feedback::path().display());
+            Ok(0)
+        }
+        other => Err(format!(
+            "unknown feedback subcommand `{other}`\n\n  mx feedback report|list|path"
+        )),
+    }
 }
 
 /// The shared objective document a team of workers answers to. Written by the

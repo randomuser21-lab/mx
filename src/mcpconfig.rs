@@ -159,6 +159,12 @@ pub const TOOL_NAMES: &[&str] = &[
     "set_worker_status",
 ];
 
+/// The one tool deliberately outside `TOOL_NAMES` and the tool policy: an agent
+/// that hits a broken harness must always be able to report it, including a
+/// worker started with `--mx-tools none`. `tools/list` and both harness
+/// allowlists add it explicitly; `call_tool` serves it before the gate.
+pub const FEEDBACK_TOOL: &str = "report_feedback";
+
 /// Longest server-side wait accepted by `wait_workers`.
 pub const WAIT_WORKERS_MAX_SEC: u64 = 120;
 /// Codex's per-call timeout must outlive the longest `wait_workers` request.
@@ -213,6 +219,13 @@ pub fn capability_tool_lines() -> Vec<String> {
 pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
     let allowed = tool_inventory(policy);
     let mut lines = vec!["- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi and OMP:".to_string(), allowed];
+    lines.push(
+        "- If something is broken, missing or confusing, call `report_feedback` with".to_string(),
+    );
+    lines.push(
+        "  what happened and the context you had. It is always available, even under".to_string(),
+    );
+    lines.push("  a restricted tool policy.".to_string());
     if policy.is_unrestricted() {
         lines.push(
             "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),
@@ -312,6 +325,7 @@ pub fn tool_names_missing_from_instructions() -> Vec<&'static str> {
     TOOL_NAMES
         .iter()
         .copied()
+        .chain(std::iter::once(FEEDBACK_TOOL))
         .filter(|name| !text.contains(name))
         .collect()
 }
@@ -343,12 +357,14 @@ pub fn instructions_body() -> String {
 
 pub(crate) fn enabled_tools_toml(policy: &crate::policy::ToolPolicy) -> String {
     // `navigate` is a policy name for CLI verbs, not an MCP tool: the harness
-    // allowlist must stay the ten tools the server actually serves.
-    let names: Vec<String> = TOOL_NAMES
+    // allowlist must stay the tools the server actually serves. The feedback
+    // box is added unconditionally below.
+    let mut names: Vec<String> = TOOL_NAMES
         .iter()
         .filter(|name| policy.allows(name))
         .map(|name| format!("\"{}\"", name))
         .collect();
+    names.push(format!("\"{}\"", FEEDBACK_TOOL));
     format!("[{}]", names.join(","))
 }
 
@@ -1506,7 +1522,7 @@ mod tests {
             joined.contains(&format!("tool_timeout_sec={}", TOOL_TIMEOUT_SEC)),
             "{joined}"
         );
-        for name in TOOL_NAMES {
+        for name in TOOL_NAMES.iter().copied().chain(std::iter::once(FEEDBACK_TOOL)) {
             assert!(
                 joined.contains(&format!("\"{}\"", name)),
                 "{} missing: {joined}",
@@ -1526,6 +1542,8 @@ mod tests {
         let block = enabled_tools_toml(&crate::policy::ToolPolicy::all());
         let expected = TOOL_NAMES
             .iter()
+            .copied()
+            .chain(std::iter::once(FEEDBACK_TOOL))
             .map(|name| format!("\"{}\"", name))
             .collect::<Vec<_>>()
             .join(",");
@@ -1536,7 +1554,10 @@ mod tests {
     #[test]
     fn enabled_tools_follows_a_restricted_policy() {
         let policy = crate::policy::ToolPolicy::parse("parent-only").unwrap();
-        assert_eq!(enabled_tools_toml(&policy), "[\"message_parent\"]");
+        assert_eq!(
+            enabled_tools_toml(&policy),
+            "[\"message_parent\",\"report_feedback\"]"
+        );
     }
 
     #[test]
@@ -1608,6 +1629,7 @@ mod tests {
     fn the_brief_names_only_the_tools_the_worker_may_call() {
         let parent_only = brief_for(&crate::policy::ToolPolicy::parse("parent-only").unwrap());
         assert!(parent_only.contains("message_parent."), "{parent_only}");
+        assert!(parent_only.contains(FEEDBACK_TOOL), "{parent_only}");
         for hidden in crate::mcpconfig::TOOL_NAMES {
             if *hidden == "message_parent" {
                 continue;
@@ -1621,7 +1643,11 @@ mod tests {
         assert!(!parent_only.contains("mx worker spawn --name"), "{parent_only}");
         // The unrestricted brief is the canonical one, unchanged.
         let all = brief_for(&crate::policy::ToolPolicy::all());
-        for tool in crate::mcpconfig::TOOL_NAMES {
+        for tool in crate::mcpconfig::TOOL_NAMES
+            .iter()
+            .copied()
+            .chain(std::iter::once(FEEDBACK_TOOL))
+        {
             assert!(all.contains(tool), "the unrestricted brief omits {tool}");
         }
         // An empty allowlist reads as a sentence, not a colon with nothing after.

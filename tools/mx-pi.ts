@@ -41,6 +41,7 @@ export default function mxPiExtension(pi) {
     timeout: TOOL_TIMEOUT_SEC,
     description:
       "mx workers: spawn, wait for, list, read, message and update persistent " +
-      "tmux sessions that run their own coding harness",
+      "tmux sessions that run their own coding harness; report_feedback saves " +
+      "a problem report to the machine and is always available",
   });
 }

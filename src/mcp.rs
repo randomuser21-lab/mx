@@ -140,15 +140,20 @@ impl Server {
                 // restricted worker gets exactly the names `tools/list` will
                 // serve, because naming a tool every call refuses is what made
                 // a model keep retrying a hidden one.
-                let available = self
+                let mut names = self
                     .policy
                     .names()
                     .into_iter()
                     // `navigate` is a policy name for the CLI verbs, not an
                     // MCP tool, so it must not appear in a tools sentence.
                     .filter(|name| *name != crate::policy::NAVIGATE)
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .collect::<Vec<_>>();
+                // The feedback box is never policy-gated; name it even for a
+                // `none` worker, or it will never think to report a problem.
+                if !names.contains(&crate::mcpconfig::FEEDBACK_TOOL) {
+                    names.push(crate::mcpconfig::FEEDBACK_TOOL);
+                }
+                let available = names.join(", ");
                 let instructions = if self.policy.is_unrestricted() {
                     format!("The mx worker tools are available in this session: {available}.")
                 } else if available.is_empty() {
@@ -224,6 +229,12 @@ impl Server {
         name: &str,
         args: Option<&Vec<(String, Value)>>,
     ) -> Result<String, String> {
+        // The feedback box is a safety valve: even a `none` worker must be able
+        // to say that something is broken. It is served before the allowlist,
+        // and `tools/list` advertises it for every policy for the same reason.
+        if name == crate::mcpconfig::FEEDBACK_TOOL {
+            return self.report_feedback(args);
+        }
         // The allowlist is enforced here, not only in `tools/list`: a harness
         // or script that calls a hidden tool by name must be refused.
         if !self.policy.allows(name) {
@@ -672,6 +683,24 @@ impl Server {
             other => Err(format!("unknown tool `{}`", other)),
         }
     }
+
+    /// Append one report to the machine-wide feedback box. The context is
+    /// whatever the agent chose to include; the identity is mx's, so the human
+    /// reading the box knows which worker and project to look at.
+    fn report_feedback(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+        let feedback = string_arg(args, "feedback")?;
+        if feedback.trim().is_empty() {
+            return Err("argument `feedback` must not be empty".to_string());
+        }
+        let context = optional_string_arg(args, "context")?.unwrap_or_default();
+        let file = crate::feedback::path();
+        let entry = crate::feedback::new(&self.root, feedback, context);
+        crate::feedback::append(&file, &entry)?;
+        Ok(format!(
+            "Feedback saved to {}. It is kept on this machine, not in the project.",
+            file.display()
+        ))
+    }
 }
 
 fn find(root: &Path, name: &str) -> Result<registry::Worker, String> {
@@ -825,12 +854,17 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
     debug_assert_eq!(tools.len(), crate::mcpconfig::TOOL_NAMES.len());
     // Keep the declaration and the policy in the same order so a filtered
     // list is stable across calls and easy to compare in tests.
-    let selected = crate::mcpconfig::TOOL_NAMES
+    let mut selected = crate::mcpconfig::TOOL_NAMES
         .iter()
         .zip(tools.iter())
         .filter(|(name, _)| policy.allows(name))
         .map(|(_, spec)| *spec)
         .collect::<Vec<_>>();
+    // Always last, always present: a restricted worker still needs a way to
+    // say that its harness or a tool is broken.
+    selected.push(
+        r#"{"name":"report_feedback","description":"Report a problem, a missing capability or confusing behaviour to the human running mx. Use it when something is broken or when the available tools do not fit the task. Always available, even under a restricted tool policy. Store what happened and the context you had (task, files, error, what you tried); mx adds your worker, parent, project, session and harness.","inputSchema":{"type":"object","properties":{"feedback":{"type":"string","description":"What went wrong, in your own words"},"context":{"type":"string","description":"Context you had at the time: the task, the files, the exact error and what you already tried"}},"required":["feedback"]}}"#,
+    );
     format!("{{\"tools\":[{}]}}", selected.join(","))
 }
 
@@ -879,8 +913,32 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        assert_eq!(names, crate::mcpconfig::TOOL_NAMES);
+        let mut expected = crate::mcpconfig::TOOL_NAMES.to_vec();
+        expected.push(crate::mcpconfig::FEEDBACK_TOOL);
+        assert_eq!(names, expected);
         assert!(!names.contains(&"back_to_orchestrator"));
+    }
+
+    #[test]
+    fn feedback_tool_is_advertised_under_every_policy() {
+        for spec in ["all", "parent-only", "none"] {
+            let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::parse(spec).unwrap())).unwrap();
+            // `tool()` panics when the name is missing: that is the assertion.
+            let _ = tool(&list, crate::mcpconfig::FEEDBACK_TOOL);
+            let props = obj_get(
+                schema(&list, crate::mcpconfig::FEEDBACK_TOOL)
+                    .as_object()
+                    .unwrap(),
+                "properties",
+            )
+            .unwrap();
+            for key in ["feedback", "context"] {
+                assert!(
+                    obj_get(props.as_object().unwrap(), key).is_some(),
+                    "report_feedback schema lacks `{key}` under {spec}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1049,23 +1107,24 @@ mod tests {
         // The tool a model cannot see must not be named: `tools/list` serves
         // the allowed subset, and every call to a hidden tool is refused.
         for (spec, expected) in [
-            ("parent-only", "This worker may call only these mx tools: message_parent."),
-            ("none", "This worker may call no mx tools."),
+            ("parent-only", "This worker may call only these mx tools: message_parent, report_feedback."),
+            ("none", "This worker may call only these mx tools: report_feedback."),
             (
                 // Canonical `TOOL_NAMES` order, not the order the flag listed.
                 "message_parent,read_worker",
-                "This worker may call only these mx tools: read_worker, message_parent.",
+                "This worker may call only these mx tools: read_worker, message_parent, report_feedback.",
             ),
             (
                 // The narrowed form is what the record and `MX_TOOLS` carry,
                 // so it is what the model must be told.
                 "set_worker_status:self",
-                "This worker may call only these mx tools: set_worker_status:self.",
+                "This worker may call only these mx tools: set_worker_status:self, report_feedback.",
             ),
             (
-                // `navigate` is a CLI policy name, not an MCP tool.
+                // `navigate` is a CLI policy name, not an MCP tool; the
+                // feedback box is advertised even for an empty allowlist.
                 "navigate",
-                "This worker may call no mx tools.",
+                "This worker may call only these mx tools: report_feedback.",
             ),
         ] {
             let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());

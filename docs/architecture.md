@@ -62,7 +62,8 @@ around the function, not the file.
 | `src/config.rs` | 1767 | dependency-free TOML subset, defaults < global < project, placeholders, harness command building, built-in harnesses | adding an arg, placeholder, or config key |
 | `src/harness.rs` | 378 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source | adding a built-in harness or changing what one of them needs at launch |
 | `src/tui.rs` + `src/term.rs` | 3707 + 645 | row-composed `Frame` + `paint` diffing, key handling, raw `/dev/tty` (ioctl size, `poll` wait), ANSI/width handling | changing the dashboard, keys, layout, or terminal input |
-| `src/mcp.rs` | 1197 | `mx mcp` stdio JSON-RPC server and the ten worker tools | changing a tool's schema, result shape, or dispatch |
+| `src/mcp.rs` | ~1220 | `mx mcp` stdio JSON-RPC server, the ten gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
+| `src/feedback.rs` | ~250 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
 | `src/mcpconfig.rs` | 1998 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy.rs` | 406 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
 | `src/sandbox.rs` | 1046 | bubblewrap profile parsing and argv construction | changing isolation, mounts, network, or socket masking |
@@ -98,6 +99,7 @@ new cycles to the leaves.
 | Change tmux behavior | `src/tmux.rs` | - | command tests |
 | Add a harness or built-in args | `src/config.rs` for the launch command, `src/harness.rs` for the driver (args, wiring, install, status source) | `mx doctor`, `docs/agent-tools.md` | config + harness tests |
 | Add/modify an MCP tool | `src/mcp.rs` | `src/policy.rs`, `src/mcpconfig.rs`, both `tools/*.ts` if native | policy + MCP tests |
+| Change the feedback box | `src/feedback.rs` | `src/mcp.rs` (tool), `src/main.rs` (`mx feedback`), docs | feedback unit + integration tests |
 | Change the dashboard | `src/tui.rs` (compose/paint), `src/term.rs` | `src/main.rs` loop and its refresh thread | tui injection + `paint_only_rewrites_changed_rows` |
 | Change sandbox profiles | `src/sandbox.rs` | `mx sandbox --help` text | sandbox tests |
 | Change worker inbox or a result report | `src/inbox.rs` | `src/main.rs` `submit-result`, `src/registry.rs` `has_outbox` field | inbox and submit-result tests |
@@ -279,6 +281,11 @@ the previous dashboard produced no frame at all within 6 s.
 
 - **Zero third-party dependencies.** `Cargo.toml` lists none. Do not add one for
   a helper that belongs in `util.rs`.
+- **The feedback box is outside the tool policy.** `report_feedback` is not in
+  `TOOL_NAMES`; `tools/list`, `call_tool` and both harness allowlists add it for
+  every policy so a `none` worker can still report a broken harness. Its file is
+  machine-wide (`XDG_DATA_HOME`, else `~/.local/share`, overridable by
+  `MX_FEEDBACK_FILE`), never inside a project's `.multiplexeur`.
 - **Static help is the interface.** A missing flag is answered by `src/main.rs`
   help text, not by guessing from the parser. Update both together.
 - **Status transitions live only in `worker.rs`.** Persistable statuses:
