@@ -4826,6 +4826,16 @@ fn freepi_spawn_wires_pi_files_trusts_the_project_and_types_the_task() {
 
     let sends = sent_texts(&p);
     assert!(sends.contains(task), "{sends}");
+    // free-pi is typed as one literal line, never as a bracketed paste (that
+    // wedged its editor), and gets a burst of Enters: it drops the first one
+    // after painting its TUI.
+    assert!(!p.logged().contains("paste-buffer"), "{}", p.logged());
+    let enters = p
+        .logged()
+        .lines()
+        .filter(|line| line.ends_with("Enter"))
+        .count();
+    assert!(enters >= 3, "expected a burst of Enters, saw {enters}");
 
     // A resume reuses the saved conversation: `--continue` in argv and no
     // second copy of the task typed into the pane.
@@ -4873,6 +4883,13 @@ fn freebuff_spawn_trusts_agents_writes_its_mcp_file_and_types_the_task() {
     assert!(mcp.contains("\"type\": \"stdio\""), "{mcp}");
     assert!(!mcp.contains("cwd"), "{mcp}");
     assert!(sent_texts(&p).contains(task), "{}", sent_texts(&p));
+    // freebuff takes the prompt as one bracketed paste and needs no burst.
+    let enters = p
+        .logged()
+        .lines()
+        .filter(|line| line.ends_with("Enter"))
+        .count();
+    assert_eq!(enters, 2, "freebuff gets two Enters, saw {enters}");
 
     let (ok, _, err) = p.run(&["worker", "restart", "beta"]);
     assert!(ok, "{err}");

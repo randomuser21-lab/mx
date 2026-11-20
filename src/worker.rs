@@ -572,7 +572,7 @@ pub fn spawn(
         } else {
             format!("{}\n\nYour first task:\n{}", brief_text.trim_end(), task)
         };
-        if let Err(e) = deliver_task_by_keys(tmux, &session, &text) {
+        if let Err(e) = deliver_task_by_keys(tmux, &session, &text, kind) {
             warnings.push(format!(
                 "could not type the task into `{}`: {}",
                 display_safe(&harness.name, false),
@@ -2416,9 +2416,72 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
 /// the pane to paint, then for it to go quiet, and sends anyway after a bounded
 /// grace period: a harness that animates its splash screen must not stall the
 /// spawn forever.
-fn deliver_task_by_keys(tmux: &Tmux, session: &str, text: &str) -> Result<(), String> {
+///
+/// The brief makes this the biggest paste mx sends. free-pi applies a bracketed
+/// paste asynchronously and dropped the Enter that followed one, so the task
+/// stayed parked in the composer; the wide gap and the confirming second Enter
+/// (an empty composer ignores it) are what make the launch deliver itself.
+fn deliver_task_by_keys(
+    tmux: &Tmux,
+    session: &str,
+    text: &str,
+    kind: crate::harness::HarnessKind,
+) -> Result<(), String> {
+    use std::time::Duration;
     wait_for_pane_ready(tmux, session);
-    tmux.send_text(session, text)
+    // Newlines travel as one bracketed paste. That is the readable form, but a
+    // harness that cannot finish a paste would never see the Enter.
+    let payload = if kind.multiline_keys() {
+        text.to_string()
+    } else {
+        collapse_to_one_line(text)
+    };
+    tmux.type_text(session, &payload)?;
+    wait_for_pane_quiet(tmux, session, Duration::from_millis(2000));
+    // free-pi drops the first Enter it receives after painting its TUI, and a
+    // layout-based "did it send?" probe is unreliable on a screen that rotates
+    // an ad and a credit counter. Press a measured number of times instead: the
+    // editor discards a control character it cannot bind, and an empty composer
+    // ignores Enter, so the presses after a successful submit change nothing.
+    let presses = kind.submit_presses();
+    for press in 0..presses {
+        if press > 0 {
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+        tmux.press_enter(session)?;
+    }
+    Ok(())
+}
+
+/// Fold a multiline prompt into one line for a harness that must not see a
+/// bracketed paste. Paragraph and line breaks become single spaces.
+fn collapse_to_one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for word in text.split_whitespace() {
+        if pending_space {
+            out.push(' ');
+        }
+        out.push_str(word);
+        pending_space = true;
+    }
+    out
+}
+
+/// Wait until the pane stops changing, so the paste is fully applied before the
+/// Enter is sent. Bounded: a harness that animates forever must not hold the
+/// spawn.
+fn wait_for_pane_quiet(tmux: &Tmux, session: &str, cap: std::time::Duration) {
+    let started = std::time::Instant::now();
+    let mut previous = String::new();
+    while started.elapsed() < cap {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let pane = tmux.capture(session, 60).unwrap_or_default();
+        if !pane.is_empty() && pane == previous {
+            return;
+        }
+        previous = pane;
+    }
 }
 
 fn wait_for_pane_ready(tmux: &Tmux, session: &str) {

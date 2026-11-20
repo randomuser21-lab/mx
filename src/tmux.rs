@@ -307,6 +307,23 @@ impl Tmux {
     }
 
     pub fn send_text(&self, session: &str, text: &str) -> Result<(), String> {
+        self.type_text(session, text)?;
+        // A harness TUI that reads the text and the Enter in the same batch
+        // can drop the Enter: the message stays parked in the composer while
+        // mx reports success. Measured on codex 0.169: back-to-back text and
+        // Enter lost 1 send in 6, and 5 of 13 sends parked over one session;
+        // a gap of 50 ms or more never failed. Keep the two in separate
+        // reads instead of letting the harness coalesce them.
+        if !text.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.press_enter(session)
+    }
+
+    /// Type text into the session's pane without submitting it. A newline in
+    /// the payload is pasted as one bracketed block, so a multiline prompt is
+    /// not run fragment by fragment.
+    pub fn type_text(&self, session: &str, text: &str) -> Result<(), String> {
         // send-keys addresses a pane, so target the session's active pane.
         let target = format!("={}:", session);
         if text.contains('\n') {
@@ -345,15 +362,13 @@ impl Tmux {
                 return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));
             }
         }
-        // A harness TUI that reads the text and the Enter in the same batch
-        // can drop the Enter: the message stays parked in the composer while
-        // mx reports success. Measured on codex 0.169: back-to-back text and
-        // Enter lost 1 send in 6, and 5 of 13 sends parked over one session;
-        // a gap of 50 ms or more never failed. Keep the two in separate
-        // reads instead of letting the harness coalesce them.
-        if !text.is_empty() {
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        Ok(())
+    }
+
+    /// Submit whatever is in the session's composer. An empty composer ignores
+    /// it, so this is safe as a retry.
+    pub fn press_enter(&self, session: &str) -> Result<(), String> {
+        let target = format!("={}:", session);
         let out = self.run(["send-keys", "-t", &target, "Enter"])?;
         if !out.status.success() {
             return Err(crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false));

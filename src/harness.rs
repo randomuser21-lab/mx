@@ -119,6 +119,16 @@ impl HarnessKind {
         self.driver().retypes_task_on_resume()
     }
 
+    /// Whether a typed task may keep its newlines.
+    pub fn multiline_keys(self) -> bool {
+        self.driver().multiline_keys()
+    }
+
+    /// How many Enter presses a typed task gets before mx stops trying.
+    pub fn submit_presses(self) -> u8 {
+        self.driver().submit_presses()
+    }
+
     /// The login marker `mx doctor` reports, if this harness has one.
     pub fn login_check(self) -> Option<LoginCheck> {
         self.driver().login_check()
@@ -277,6 +287,21 @@ pub trait HarnessDriver: Sync {
     /// when its history is not local, so a restart there has to be re-tasked.
     fn retypes_task_on_resume(&self) -> bool {
         false
+    }
+
+    /// A typed task keeps its newlines by default; mx sends it as one bracketed
+    /// paste. A driver whose editor can wedge in paste mode says no, and the
+    /// task goes in as a single line instead.
+    fn multiline_keys(&self) -> bool {
+        true
+    }
+
+    /// A harness that takes the first Enter needs no second one. Raise this for
+    /// a TUI that ignores Enter for the seconds after it paints: the editor
+    /// discards a control character it cannot bind and an empty composer
+    /// ignores Enter, so extra presses are free.
+    fn submit_presses(&self) -> u8 {
+        2
     }
 
     /// Where this harness keeps its credentials, for `mx doctor`.
@@ -445,6 +470,23 @@ impl HarnessDriver for FreepiDriver {
         TaskDelivery::Keys
     }
 
+    fn multiline_keys(&self) -> bool {
+        // free-pi's editor buffers every key after a bracketed-paste start until
+        // it sees the end marker, and the paste tmux sends here never delivers
+        // one: the editor then swallows the Enter and the task stays in the
+        // composer. A single-line payload skips the paste path entirely.
+        false
+    }
+
+    fn submit_presses(&self) -> u8 {
+        // Measured on free-pi 0.6.25: the first Enter that lands after the TUI
+        // paints is dropped (free-pi relaunches itself, and input reaching the
+        // previous process goes nowhere), and submission arrived around seven
+        // seconds after the spawn. Ten presses at 1.1 s cover that window with
+        // margin; every one after the successful submit is a no-op.
+        10
+    }
+
     fn login_check(&self) -> Option<LoginCheck> {
         Some(LoginCheck {
             path: crate::mcpconfig::freepi_agent_dir().join("credentials.json"),
@@ -543,6 +585,22 @@ mod tests {
             HarnessKind::Custom,
         ] {
             assert!(!kind.retypes_task_on_resume(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn freepi_gets_a_single_line_and_a_burst_of_enters() {
+        // A bracketed paste wedges free-pi's editor, and the first Enter after
+        // its TUI paints is dropped, so it needs both deviations.
+        assert!(!HarnessKind::Freepi.multiline_keys());
+        assert!(HarnessKind::Freepi.submit_presses() >= 3);
+        for kind in [
+            HarnessKind::Freebuff,
+            HarnessKind::Claude,
+            HarnessKind::Pi,
+        ] {
+            assert!(kind.multiline_keys(), "{kind:?}");
+            assert_eq!(kind.submit_presses(), 2, "{kind:?}");
         }
     }
 

@@ -237,7 +237,10 @@ configuration is not required and worker identity is exact.
 accepts `login` or `doctor`). Their harness entries therefore ship
 `prompt = ""`, and `worker::spawn` types the brief and the task into the pane
 once it has painted (bounded wait, never longer than 15 s), which is the same
-path `mx worker send` uses. A restart resumes the saved conversation with
+path `mx worker send` uses. free-pi is typed one line and pressed Enter ten
+times over ~10 s, because it wedges on a bracketed paste and drops the first
+Enter after painting; a `freepi` spawn therefore takes ~12 s, a `freebuff` one
+~5 s. See `docs/sharp-edges.md`. A restart resumes the saved conversation with
 `resume_args = ["--continue"]` and sends nothing: the record keeps the original
 task for the dashboard, and the worker restarts `waiting`.
 

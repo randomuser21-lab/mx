@@ -103,6 +103,20 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   wait is bounded (15 s) and not a readiness signal: if the harness opens a
   consent, login or "resume?" prompt, the typed text lands there instead. Check
   `mx worker capture NAME` and the `login` rows of `mx doctor` first.
+- free-pi is typed **one line**, never a bracketed paste: after a paste start
+  its editor buffers every key, including Enter, until it sees the end marker,
+  and the paste tmux sends here never delivers one. The prompt stays in the
+  composer forever. `multiline_keys()` is false for it for this reason.
+- free-pi also **drops the first Enter** it receives after painting its TUI (it
+  relaunches itself, and input reaching the previous process goes nowhere), so
+  the task sat parked through one Enter and even two. `submit_presses()` is 10
+  with a 1.1 s gap, which covers the ~7 s observed before a turn starts; every
+  press after a successful submit is a no-op because the editor discards an
+  unbound control character and an empty composer ignores Enter. This is why a
+  `freepi` spawn takes ~12 s and a `freebuff` one ~5 s.
+- Do not try to detect the submit from the pane: free-pi rotates an ad box and a
+  credit counter, so the screen changes on its own and a "the pane moved"
+  signal fires while the prompt is still parked.
 - `npx -y free-pi-cli@latest` resolves and may self-update on every spawn: the
   worker's launch is network-dependent, unlike the other built-ins.
 
