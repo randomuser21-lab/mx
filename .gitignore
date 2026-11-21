@@ -9,4 +9,10 @@
 /.multiplexeur/mx.log.1
 /.freebuff/
 
+# Written into the project by `mx install <harness>`; never part of the source.
+/CLAUDE.md
+/.mcp.json
+/.pi/
+/.agents/
+
 /.multiplexeur/workers.lock
