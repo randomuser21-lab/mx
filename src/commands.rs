@@ -491,11 +491,11 @@ pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
         None
     };
     if let Some(cfg) = cfg.as_ref() {
-        if let Some(warning) = refresh_statuses(root, Some(cfg), &mut workers) {
+        if let Some(warning) = refresh_statuses(root, Some(cfg), &mut workers, false) {
             log::warning("status", &warning);
         }
     } else {
-        refresh_statuses(root, None, &mut workers);
+        refresh_statuses(root, None, &mut workers, false);
     }
     if json {
         // Reuse the registry serializer: a hand-written subset silently lost
@@ -594,7 +594,7 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
         })
         .cloned()
         .collect();
-    refresh_statuses(root, None, &mut children);
+    refresh_statuses(root, None, &mut children, false);
     if json {
         let items: Vec<String> = children.iter().map(registry::to_json_line).collect();
         println!("[{}]", items.join(","));

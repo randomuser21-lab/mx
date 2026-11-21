@@ -193,6 +193,10 @@ impl NewAgentForm {
 /// One answer from the background refresh: the worker list as the registry
 /// sees it now, plus any transport warning worth showing as a toast.
 pub struct Refresh {
+    /// Generation of the registry pass that produced `workers`. The dashboard
+    /// hands lists back to the refresher and this tells it whether a record may
+    /// be reused or has to be re-read.
+    pub pass: u32,
     pub workers: Vec<Worker>,
     pub warning: Option<String>,
     /// Channel line counts, measured by the refresh thread's `feed::Counter`.
@@ -2308,6 +2312,29 @@ mod tests {
                 assert_rows_exact(app, label, width, height);
             }
         }
+    }
+
+    #[test]
+    fn a_long_name_cannot_erase_the_status_word() {
+        let mut app = app_with(Screen::Browse);
+        app.workers = vec![worker_named(&"n".repeat(60), "running")];
+        let frame = compose(&app, 48, 12);
+        let mut seen = false;
+        for row in 0..12 {
+            let text = strip_escapes(frame.row(row));
+            if text.contains("running") {
+                seen = true;
+                assert!(
+                    crate::util::display_width(&text) <= 48,
+                    "row {row} is {} wide with the status kept: {text:?}",
+                    crate::util::display_width(&text)
+                );
+            }
+        }
+        assert!(
+            seen,
+            "a 60-character name pushed `running` off a 48-wide row"
+        );
     }
 }
 

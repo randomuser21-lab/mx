@@ -421,6 +421,13 @@ fn push_num(buf: &mut String, mut n: usize) {
         buf.push(digits[i] as char);
     }
 }
+/// Columns a worker's name starts at on the first list row: the margin, the
+/// selection bar, one three-column guide per ancestor, one elbow when nested,
+/// then the status dot and the space after it.
+fn name_indent(depth: usize, selected: bool) -> usize {
+    1 + selected as usize + 3 * depth + if depth > 0 { 3 } else { 0 } + 2
+}
+
 /// The list pane. Fills exactly `height` rows so the composed frame always
 /// covers the previous one, and never leaves a stale line behind.
 fn draw_agents(
@@ -531,8 +538,12 @@ fn draw_agents(
         let agent = &app.workers[i];
         let is_sel = i == selected;
         let bg = if is_sel { SEL_BG } else { "" };
-        let (dot, color) = status_style(agent.status_label());
-        let right = format!("{} · {}", agent.harness, human_age(agent.updated));
+        let status = agent.status_label();
+        let (dot, color) = status_style(status);
+        // The age is when the worker was created, the same clock the preview
+        // shows. `updated` moves on every status write, so using it here made
+        // the column jump back to "now" each time an agent reported anything.
+        let right = format!("{} · {}", agent.harness, human_age(agent.created));
         let mut line = Line::new(width);
         let info = tree_at(i);
         line.push(bg, " ");
@@ -570,19 +581,21 @@ fn draw_agents(
         } else {
             display_width(&badge) + 1
         };
-        // Reserve the right column, the badge and their separating spaces
-        // before the name, so a long name can never push either off the row.
-        let room = width.saturating_sub(line.used + right_w + 3 + badge_w);
+        // Reserve the right column, the badge, their separating spaces and the
+        // status word before the name, so a long name can never push any of
+        // them off the row.
+        let status_w = display_width(status) + 1;
+        let room = width.saturating_sub(line.used + right_w + 3 + badge_w + status_w);
         let mut name = Line::new(room);
         name.push_data(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &agent.name);
-        // Show the status word, not just the dot, so a stuck or failed
-        // worker is legible even without colour; error and exited rows use
-        // the existing attribute constants — no new palette.
-        name.push_data(
-            &format!("{}{}", bg, color),
-            &format!(" {}", agent.status_label()),
-        );
         line.append(name);
+        // Show the status word, not just the dot, so a stuck or failed worker
+        // is legible even without colour; error and exited rows use the
+        // existing attribute constants — no new palette. It gets its own
+        // budget: the name shrinks to nothing before this word is cut.
+        let mut state = Line::new(status_w);
+        state.push_data(&format!("{}{}", bg, color), &format!(" {}", status));
+        line.append(state);
         if !badge.is_empty() {
             line.push(bg, " ");
             line.push_data(&format!("{}{}", bg, ACCENT), &badge);
@@ -595,7 +608,10 @@ fn draw_agents(
         if is_sel && row < last_row {
             let first = agent.task.lines().next().unwrap_or("");
             let mut line = Line::new(width);
-            line.push(SEL_BG, "   ");
+            // Start the task under the name, not at a fixed three spaces:
+            // margin, selection bar, one guide column per ancestor, the elbow,
+            // when nested, then the dot and its trailing space.
+            line.push(SEL_BG, &" ".repeat(name_indent(depth, is_sel)));
             line.push_data(
                 &format!("{}{}", SEL_BG, FAINT),
                 if first.trim().is_empty() {

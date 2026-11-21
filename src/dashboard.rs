@@ -28,8 +28,9 @@ pub(crate) fn refresh_statuses(
     root: &Path,
     cfg: Option<&Config>,
     workers: &mut [Worker],
+    complete: bool,
 ) -> Option<String> {
-    worker::refresh_statuses(root, cfg, workers)
+    worker::refresh_statuses(root, cfg, workers, complete)
 }
 
 pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
@@ -58,7 +59,7 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
         }
     }
     let mut workers = registry::list(&root)?;
-    let warning = refresh_statuses(&root, Some(&cfg), &mut workers);
+    let warning = refresh_statuses(&root, Some(&cfg), &mut workers, true);
     let mut app = App {
         root: root.clone(),
         cfg,
@@ -116,13 +117,13 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
     // measured against a dashboard without any of it (main), this one sits
     // 0.5-1.2 MB lower at 1000 and 2000 records despite the extra list. What
     // it buys is a steady-state pass that parses zero records.
-    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<registry::Worker>>(1);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<registry::Listing>(1);
     let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<tui::Refresh, String>>();
     let refresh_thread = {
         let root = root.clone();
         let cfg = app.cfg.clone();
         std::thread::spawn(move || {
-            let mut previous: Option<Vec<registry::Worker>> = None;
+            let mut previous: Option<registry::Listing> = None;
             // Line counts memo, kept here so a pass stats each channel and
             // reads only the bytes appended since the previous one.
             let mut counter = crate::feed::Counter::new();
@@ -134,11 +135,13 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
                 }
                 // The parse scratch for a large registry would otherwise stay
                 // resident in this thread's malloc arena between passes.
-                let outcome = registry::list_reusing(&root, previous.take()).map(|mut workers| {
-                    let warning = refresh_statuses(&root, Some(&cfg), &mut workers);
-                    let feed = counter.scan(&root, &workers);
+                let outcome = registry::list_snapshot(&root, previous.take()).map(|mut listing| {
+                    let warning =
+                        refresh_statuses(&root, Some(&cfg), &mut listing.workers, true);
+                    let feed = counter.scan(&root, &listing.workers);
                     tui::Refresh {
-                        workers,
+                        pass: listing.pass,
+                        workers: listing.workers,
                         warning,
                         feed,
                     }
@@ -156,6 +159,12 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
     let mut last_refresh = Instant::now() - Duration::from_secs(10);
     let mut last_preview = Instant::now() - Duration::from_secs(10);
     let mut preview_tick: u64 = 0;
+    // Generation of the list currently in `app.workers`. A list replaced by an
+    // action (restart, kill, delete) was read at an unknown generation, so it is
+    // held at 0: the next pass then parses instead of recycling a possible stale
+    // record.
+    let mut held_pass: u32 = 0;
+
     let mut last_size = (0usize, 0usize);
     let mut last_screen = u8::MAX;
     let mut painted: Option<tui::Frame> = None;
@@ -206,8 +215,10 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
                         // steady-state refresh allocates no worker strings.
                         let old = std::mem::replace(&mut app.workers, refresh.workers);
                         if !old.is_empty() {
-                            let _ = recycle_tx.try_send(old);
+                            let _ = recycle_tx
+                                .try_send(registry::Listing { pass: held_pass, workers: old });
                         }
+                        held_pass = refresh.pass;
                         // Counts arrive with the list they describe: a badge
                         // is a subtraction between these two maps, done at
                         // paint time, so nothing here touches the filesystem.
@@ -362,12 +373,27 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
                 }
                 for key in parser.push(&bytes) {
                     if let Some(action) = tui::handle_key(&mut app, key) {
+                        // Restart, kill, delete, status and spawn each assign
+                        // a freshly read `app.workers`: that list's generation
+                        // is unknown here, so it must not be recycled as if it
+                        // came from a tagged pass.
+                        let replaced = matches!(
+                            &action,
+                            Action::Spawn { .. }
+                                | Action::Restart(_)
+                                | Action::Kill(_)
+                                | Action::Delete(_)
+                                | Action::Status(..)
+                        );
                         match handle_action(&mut app, &root, &tmux, &mut terminal, action)? {
                             ActionFlow::Continue => {}
                             ActionFlow::Quit => {
                                 app.quit = true;
                                 break;
                             }
+                        }
+                        if replaced {
+                            held_pass = 0;
                         }
                     }
                     dirty = true;
@@ -512,7 +538,7 @@ fn handle_action(
                 }
             }
             let mut list = registry::list(root)?;
-            if let Some(warning) = refresh_statuses(root, Some(&app.cfg), &mut list) {
+            if let Some(warning) = refresh_statuses(root, Some(&app.cfg), &mut list, true) {
                 app.toast = Some((warning, now_secs()));
             }
             app.workers = list;
@@ -528,7 +554,7 @@ fn handle_action(
                 }
             }
             let mut list = registry::list(root)?;
-            if let Some(warning) = refresh_statuses(root, Some(&app.cfg), &mut list) {
+            if let Some(warning) = refresh_statuses(root, Some(&app.cfg), &mut list, true) {
                 app.toast = Some((warning, now_secs()));
             }
             app.workers = list;

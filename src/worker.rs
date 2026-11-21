@@ -1616,13 +1616,14 @@ pub fn refresh_statuses(
     root: &Path,
     cfg: Option<&Config>,
     workers: &mut [Worker],
+    complete: bool,
 ) -> Option<String> {
     use std::collections::{HashMap, HashSet};
     // Sandboxed workers report through a writable channel because their
     // records are read-only. Merge those reports before computing anything.
     // The caller already holds the records, so merging in place avoids a
     // second full registry parse on every refresh.
-    crate::registry::merge_status_channels_into(root, workers);
+    crate::registry::merge_status_channels_into(root, workers, complete);
     // Query each recorded server once. A record with an empty socket is the
     // pre-migration shared server, not whatever socket this process resolved.
     let mut sockets: Vec<String> = workers.iter().map(|w| tmux_for(w).socket).collect();
@@ -2217,7 +2218,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         let mut workers = crate::registry::list(root)?;
         // Keep the final summary and the pending set on the same statuses the
         // dashboard and `list` show; a dead pane must not read "running".
-        let _ = refresh_statuses(root, prime_cfg.as_ref(), &mut workers);
+        let _ = refresh_statuses(root, prime_cfg.as_ref(), &mut workers, true);
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &*w.name == name));
             if !unknown.is_empty() && started.elapsed() >= std::time::Duration::from_secs(2) {

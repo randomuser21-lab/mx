@@ -233,7 +233,7 @@ thread_local! {
     /// Bumped once per pass. A record whose `seen` is behind is gone, and the
     /// memo drops it; that costs one integer per record instead of the
     /// `PathBuf` clone a "paths seen this pass" set would need.
-    static PASS: Cell<u64> = const { Cell::new(0) };
+    static PASS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// One record file as the last pass left it.
@@ -259,7 +259,13 @@ struct Remembered {
     /// a parsed record carries its capacity along.
     name: Box<str>,
     canonical: bool,
-    seen: u64,
+    /// The generation (`PASS`) of the pass that read and decoded this file.
+    /// A record may only be reused when the caller's list was produced by a
+    /// pass at least this recent: a list older than the parse would put the
+    /// stale value back a pass later, and a status that never changed on disk
+    /// would oscillate forever.
+    parsed: u32,
+    seen: u32,
 }
 
 impl Remembered {
@@ -297,7 +303,7 @@ impl Memo {
 
     /// Keep only what this pass saw, then fold in the entries it parsed. The
     /// stale check runs first so a steady-state pass does no walk at all.
-    fn finish(&mut self, pass: u64) {
+    fn finish(&mut self, pass: u32) {
         if self.entries.iter().any(|e| e.seen != pass) {
             self.entries.retain(|e| e.seen == pass);
         }
@@ -317,21 +323,45 @@ impl Memo {
     }
 }
 
+/// One pass over the registry, tagged with the generation that produced it.
+///
+/// The tag is what makes recycling correct: a caller may hand an old listing
+/// back, and a record changed since that listing was parsed must be read again
+/// rather than moved across as if its file had not moved.
+#[derive(Clone)]
+pub struct Listing {
+    /// Generation (`PASS`) of the pass that produced this list.
+    pub pass: u32,
+    pub workers: Vec<Worker>,
+}
+
 pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
-    list_reusing(root, None)
+    Ok(list_snapshot(root, None)?.workers)
 }
 
 /// List the registry, moving unchanged records out of `previous` instead of
-/// re-reading and re-parsing them. The caller hands back the list it has just
+/// re-reading and re-parsing them. The caller hands back the listing it has just
 /// finished rendering, so a steady-state refresh allocates nothing for a
 /// record nobody touched: it stats the file, finds the same stamp, and moves
 /// the existing `Worker` into the new list.
-pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Worker>, String> {
+///
+/// `previous.pass` is part of the comparison, not just the stamps: the caller's
+/// list may be older than the memo's parse of that file, and reusing it would
+/// put a stale value back on screen a pass later. That bounce is what made a
+/// status oscillate between two words without anything changing on disk.
+pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, String> {
+    // A list produced by an older pass than the memo's parse is not a reuse
+    // candidate: only a record the memo parsed no later than the caller's last
+    // pass can be moved across unchanged.
+    let (previous_pass, previous_workers) = match previous {
+        Some(listing) => (listing.pass, listing.workers),
+        None => (0, Vec::new()),
+    };
     // The previous list, sorted by name: `names` is the search key and `slots`
     // holds the records, so an unchanged record is moved out by index instead
     // of being read, decoded and allocated again. Records whose file changed
     // (or that the last pass never saw) are the only ones parsed.
-    let mut previous = previous.unwrap_or_default();
+    let mut previous = previous_workers;
     previous.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let mut slots: Vec<Option<Worker>> = previous.into_iter().map(Some).collect();
     // Find a record by name without keeping a second copy of every name: the
@@ -411,7 +441,7 @@ pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Wo
                 // Still here this pass: it must not be dropped as stale.
                 entry.seen = pass;
                 canonical = entry.canonical;
-                if entry.stamp == stamp {
+                if entry.stamp == stamp && previous_pass >= entry.parsed {
                     found = position(&slots, &entry.name);
                 }
             });
@@ -440,6 +470,7 @@ pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Wo
                     stamp,
                     name: parsed.name.clone(),
                     canonical,
+                    parsed: pass,
                     seen: pass,
                 };
                 RECORD_STAMPS.with(|memo| {
@@ -490,7 +521,7 @@ pub fn list_reusing(root: &Path, previous: Option<Vec<Worker>>) -> Result<Vec<Wo
             }
         }
     }
-    Ok(workers)
+    Ok(Listing { pass, workers })
 }
 
 pub fn find(root: &Path, name: &str) -> Result<Option<Worker>, String> {
@@ -600,7 +631,13 @@ pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(),
 /// record, so they report through `<root>/.multiplexeur/status/<stem>.status`
 /// and the host applies it here. One pass: the caller has already paid for the
 /// listing. Returns how many records were updated.
-pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker]) -> usize {
+///
+/// `complete` says whether `workers` is the whole registry. Only then may a
+/// channel with no matching record be dropped: a caller handed one worker
+/// (`read_worker`, an MCP objective filter) would otherwise delete every
+/// other worker's pending report. An incomplete list still *applies* what it
+/// can match and leaves the rest on disk for the pass that reads them.
+pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete: bool) -> usize {
     let dir = project_state_dir(root).join("status");
     let Ok(entries) = fs::read_dir(&dir) else {
         return 0;
@@ -634,7 +671,12 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker]) -> usize 
             continue;
         };
         let Some(&i) = index.get(stem) else {
-            let _ = fs::remove_file(&path);
+            // Not in this caller's slice. Only a full listing can conclude the
+            // record is gone; a filtered one must leave the report for the
+            // pass that does hold it.
+            if complete {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         };
         let updated = lines
@@ -1918,7 +1960,7 @@ mod tests {
         save(&root, &worker).unwrap();
         write_status_channel(&root, "sandboxed", "done").unwrap();
         let mut workers = list(&root).unwrap();
-        merge_status_channels_into(&root, &mut workers);
+        merge_status_channels_into(&root, &mut workers, true);
         let merged = find(&root, "sandboxed").unwrap().unwrap();
         assert_eq!(merged.status, "done".into());
         // The channel carries a status only: the policy in the record is not
@@ -1955,14 +1997,14 @@ mod tests {
         save(&root, &make("beta")).unwrap();
         write_status_channel(&root, "alpha", "done").unwrap();
         let mut workers = list(&root).unwrap();
-        assert_eq!(merge_status_channels_into(&root, &mut workers), 1);
+        assert_eq!(merge_status_channels_into(&root, &mut workers, true), 1);
         assert_eq!(find(&root, "alpha").unwrap().unwrap().status, "done".into());
         assert_eq!(find(&root, "beta").unwrap().unwrap().status, "waiting".into());
         assert!(!status_channel(&root, "alpha").exists());
         // The channel was consumed: a second pass over a fresh listing is a
         // no-op, so a report is never applied twice.
         let mut again = list(&root).unwrap();
-        assert_eq!(merge_status_channels_into(&root, &mut again), 0);
+        assert_eq!(merge_status_channels_into(&root, &mut again, true), 0);
     }
 
     #[test]
@@ -2140,12 +2182,12 @@ mod tests {
         for i in 0..2000 {
             save(&root, &sample(&format!("w{:04}", i), 1)).unwrap();
         }
-        let cold = list(&root).unwrap();
-        assert_eq!(cold.len(), 2000);
+        let cold = list_snapshot(&root, None).unwrap();
+        assert_eq!(cold.workers.len(), 2000);
         let cold_bytes = memo_bytes();
         // A steady-state pass must not grow the memo.
-        let warm = list_reusing(&root, Some(cold)).unwrap();
-        assert_eq!(warm.len(), 2000);
+        let warm = list_snapshot(&root, Some(cold)).unwrap();
+        assert_eq!(warm.workers.len(), 2000);
         let warm_bytes = memo_bytes();
         eprintln!(
             "record memo: {} bytes for 2000 records ({} B/record)",
@@ -2166,20 +2208,20 @@ mod tests {
             worker.parent = if i == 2 { "alpha".into() } else { "".into() };
             save(&root, &worker).unwrap();
         }
-        let cold = list(&root).unwrap();
+        let cold = list_snapshot(&root, None).unwrap();
         // A second pass with the same list handed back must move the records,
         // not re-derive them: the outcome still has to be identical.
-        let warm = list_reusing(&root, Some(cold.clone())).unwrap();
+        let warm = list_snapshot(&root, Some(cold.clone())).unwrap();
         let key = |list: &[Worker]| {
             list.iter()
                 .map(|w| (w.name.clone(), w.task.clone(), w.updated, w.parent.clone()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(key(&cold), key(&warm));
+        assert_eq!(key(&cold.workers), key(&warm.workers));
         // And a third pass in the other direction (cold list again) still
         // agrees, which catches a memo that latched onto a stale name.
-        let warm_again = list_reusing(&root, Some(warm)).unwrap();
-        assert_eq!(key(&cold), key(&warm_again));
+        let warm_again = list_snapshot(&root, Some(warm)).unwrap();
+        assert_eq!(key(&cold.workers), key(&warm_again.workers));
     }
 
     #[test]
@@ -2188,12 +2230,12 @@ mod tests {
         ensure_state(&root).unwrap();
         save(&root, &sample("alpha", 1)).unwrap();
         save(&root, &sample("beta", 1)).unwrap();
-        let before = list(&root).unwrap();
+        let before = list_snapshot(&root, None).unwrap();
         let mut touched = sample("alpha", 2);
         touched.task = "rewritten".into();
         save(&root, &touched).unwrap();
-        let after = list_reusing(&root, Some(before)).unwrap();
-        let alpha = after.iter().find(|w| w.name == "alpha".into()).unwrap();
+        let after = list_snapshot(&root, Some(before)).unwrap();
+        let alpha = after.workers.iter().find(|w| w.name == "alpha".into()).unwrap();
         assert_eq!(alpha.task, "rewritten".into());
         assert_eq!(alpha.updated, 2);
     }
@@ -2204,16 +2246,16 @@ mod tests {
         ensure_state(&root).unwrap();
         save(&root, &sample("alpha", 1)).unwrap();
         save(&root, &sample("beta", 1)).unwrap();
-        let before = list(&root).unwrap();
+        let before = list_snapshot(&root, None).unwrap();
         remove(&root, "beta").unwrap();
-        let after = list_reusing(&root, Some(before.clone())).unwrap();
-        assert_eq!(after.len(), 1);
-        assert_eq!(after[0].name, "alpha".into());
+        let after = list_snapshot(&root, Some(before.clone())).unwrap();
+        assert_eq!(after.workers.len(), 1);
+        assert_eq!(after.workers[0].name, "alpha".into());
         // Re-creating beta under a fresh inode must parse it rather than
         // resurrecting the record from a memo that outlived the file.
         save(&root, &sample("beta", 5)).unwrap();
-        let again = list_reusing(&root, Some(after)).unwrap();
-        let beta = again.iter().find(|w| w.name == "beta".into()).unwrap();
+        let again = list_snapshot(&root, Some(after)).unwrap();
+        let beta = again.workers.iter().find(|w| w.name == "beta".into()).unwrap();
         assert_eq!(beta.updated, 5);
     }
 
@@ -2228,12 +2270,12 @@ mod tests {
             to_json(&sample("odd name", 3)),
         )
         .unwrap();
-        let before = list(&root).unwrap();
-        assert_eq!(before[0].name, "odd name".into());
-        let after = list_reusing(&root, Some(before)).unwrap();
-        assert_eq!(after.len(), 1);
-        assert_eq!(after[0].name, "odd name".into());
-        assert_eq!(after[0].updated, 3);
+        let before = list_snapshot(&root, None).unwrap();
+        assert_eq!(before.workers[0].name, "odd name".into());
+        let after = list_snapshot(&root, Some(before)).unwrap();
+        assert_eq!(after.workers.len(), 1);
+        assert_eq!(after.workers[0].name, "odd name".into());
+        assert_eq!(after.workers[0].updated, 3);
     }
 
     #[test]
@@ -2277,5 +2319,54 @@ mod tests {
         assert_eq!(listed[0].updated, 1);
         let found = find(&root, "dup").unwrap().unwrap();
         assert_eq!(found.updated, 1);
+    }
+
+    #[test]
+    fn a_list_older_than_the_parse_does_not_revive_a_stale_record() {
+        let root = TempRoot::new("regstale");
+        ensure_state(&root).unwrap();
+        save(&root, &sample("alpha", 1)).unwrap();
+        let old = list_snapshot(&root, None).unwrap();
+
+        let mut done = sample("alpha", 2);
+        done.status = "done".into();
+        save(&root, &done).unwrap();
+        let mid = list_snapshot(&root, Some(old.clone())).unwrap();
+        assert_eq!(mid.workers[0].status, "done".into());
+
+        // The dashboard applied `old` (one pass behind), so the next refresh
+        // hands `old` back even though the memo parsed the file during `mid`.
+        // Reusing the caller's record here would show `running` again and make
+        // the word oscillate once a second with nothing changing on disk.
+        let after = list_snapshot(&root, Some(old)).unwrap();
+        assert_eq!(after.workers[0].status, "done".into());
+    }
+
+    #[test]
+    fn a_filtered_merge_leaves_other_workers_channels_alone() {
+        let root = TempRoot::new("regpartial");
+        ensure_state(&root).unwrap();
+        save(&root, &sample("alpha", 1)).unwrap();
+        save(&root, &sample("beta", 1)).unwrap();
+        write_status_channel(&root, "beta", "done").unwrap();
+
+        let mut only_alpha: Vec<Worker> = list(&root)
+            .unwrap()
+            .into_iter()
+            .filter(|w| &*w.name == "alpha")
+            .collect();
+        assert_eq!(
+            merge_status_channels_into(&root, &mut only_alpha, false),
+            0
+        );
+        // beta was not in the slice: its report must survive for the pass that
+        // does hold it, and the record must not have been touched.
+        assert!(status_channel(&root, "beta").exists());
+        assert_eq!(find(&root, "beta").unwrap().unwrap().status, "running".into());
+
+        // A full listing owns the whole status directory and may drop a
+        // channel whose record is gone.
+        merge_status_channels_into(&root, &mut only_alpha, true);
+        assert!(!status_channel(&root, "beta").exists());
     }
 }
