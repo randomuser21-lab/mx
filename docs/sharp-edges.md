@@ -56,8 +56,11 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `default` server, so pre-migration workers stay killable and restartable.
 - `spawn_worker` records the calling worker as the new record's parent; that link is
   what the dashboard tree, `depth` and `MX_PARENT` are drawn from.
-- `mx worker wait` treats six seconds of unchanged output as finished and clamps
-  `--timeout` to 1..120s.
+- `mx worker wait` treats six seconds of unchanged output as an early end to
+  the wait, not as completion: the worker stays in `pending` with an `(idle)`
+  note while its status is still running. Every explicit scope (names,
+  `--objective`, `--parent`) starts with `--no-idle`; pass `--idle` to opt in.
+  `--timeout` is clamped to 1..120s.
 - `send_text` always waits 100 ms between the text keys and Enter: codex 0.169
   lost 1 in 6 back-to-back sends below 50 ms, so the gap is load-bearing. A
   `message_objective` broadcast therefore fans its sends out on at most 8
@@ -113,7 +116,12 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   with a 1.1 s gap, which covers the ~7 s observed before a turn starts; every
   press after a successful submit is a no-op because the editor discards an
   unbound control character and an empty composer ignores Enter. This is why a
-  `freepi` spawn takes ~12 s and a `freebuff` one ~5 s.
+  `freepi` spawn takes ~12 s and a `freebuff` one ~5 s. mx also turns tmux's
+  `extended-keys` on for the pane (best effort: older tmux rejects it) because
+  free-pi warns that modified Enter keys are lost otherwise. If the task is
+  still on the input line after the whole burst, mx logs a warning and retypes
+  it once: that is the recovery an operator used to apply by hand with
+  `mx worker send NAME "..."`.
 - Do not try to detect the submit from the pane: free-pi rotates an ad box and a
   credit counter, so the screen changes on its own and a "the pane moved"
   signal fires while the prompt is still parked.

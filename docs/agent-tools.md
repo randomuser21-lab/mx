@@ -93,20 +93,21 @@ it afterwards.
 
 ### wait_workers
 
-A worker counts as finished when its status is `done`, `error` or `killed`, or
-when its captured output has been stable for six seconds - a harness that
-answered keeps its pane alive, so status alone would make callers poll forever.
-The result is `finished: <names>. pending: <names>. statuses: <name=status,...>`,
-with `(idle)` marking workers that settled on output rather than status.
-An unknown requested name is an error, not a silent timeout. `timeout_seconds`
-is clamped to 1-120, matching the schema and Codex's 130 s tool timeout.
+A worker counts as finished when its status is `done`, `error` or `killed`.
+The result is `finished: <names>. pending: <names>. statuses: <name=status,...>`.
+Stable output for six seconds (with `idle_settle`) only ends the wait early: an
+idle worker stays in `pending`, with `(idle)` in `statuses`, because its status
+is still running. A false "finished" would invite a second wave over live
+workers. An unknown requested name is an error, not a silent timeout.
+`timeout_seconds` is clamped to 1-120, matching the schema and Codex's 130 s
+tool timeout.
 
 `names` is an explicit list. `objective` and `parent` are *selectors*, resolved
 against the registry on every check, so a worker spawned while you wait joins
-the watch instead of being missed. A scoped wait (objective or parent) turns
-the six-second idle rule **off**: an idle worker of a wave is usually one that
-is thinking, and reporting a wave as done while half of it is still working is
-the mistake the rule causes. Pass `idle_settle: true` to get it back, or
+the watch instead of being missed. Every explicit selector - names, objective
+or parent - turns the six-second idle rule **off**: a quiet worker is usually
+one that is thinking, and reporting it as finished while it is still running
+is the mistake the rule causes. Pass `idle_settle: true` to get it back, or
 `--idle` on the CLI. A scope that matches no worker at all is an error rather
 than a quiet success.
 

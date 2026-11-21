@@ -1961,11 +1961,13 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
             }
         }
     }
-    // A scoped wait defaults to the strict rule: only a reported status ends
-    // it. A false idle join would report a whole wave as done.
-    let scoped = !objective.trim().is_empty() || parent.is_some();
-    let idle_settle = idle_settle.unwrap_or(!scoped);
     let names = if names.is_empty() { None } else { Some(names) };
+    // A scoped wait - by name, objective or parent - defaults to the strict
+    // rule: only a reported status ends it. An explicit list of names is a
+    // scope too: a quiet model that is merely thinking must not be reported
+    // as finished while its status is still running.
+    let scoped = names.is_some() || !objective.trim().is_empty() || parent.is_some();
+    let idle_settle = idle_settle.unwrap_or(!scoped);
     let report = worker::wait(
         root,
         &worker::WaitRequest {

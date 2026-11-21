@@ -364,9 +364,13 @@ fn prime_wait_does_not_finish_while_the_session_is_busy() {
         prime_session("sess-8", &p.dir, &created, "idle")
     );
     p.with_prime(&idle, &idle);
-    let (ok, out, err) = p.run(&["worker", "wait", "w", "--timeout", "8"]);
+    // Prime idle settling is opt-in for a named wait, and even then the
+    // worker only ends the wait early - it is still pending, not finished.
+    let (ok, out, err) = p.run(&["worker", "wait", "w", "--idle", "--timeout", "8"]);
     assert!(ok, "{err}");
-    assert!(out.contains("finished: w"), "{out}");
+    assert!(out.contains("finished: none"), "{out}");
+    assert!(out.contains("pending: w"), "{out}");
+    assert!(out.contains("w (idle)="), "{out}");
 }
 
 #[test]

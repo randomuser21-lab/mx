@@ -199,6 +199,15 @@ fn freepi_spawn_wires_pi_files_trusts_the_project_and_types_the_task() {
         .filter(|line| line.ends_with("Enter"))
         .count();
     assert!(enters >= 3, "expected a burst of Enters, saw {enters}");
+    // free-pi warns about modified Enter keys when tmux has extended-keys
+    // off, so the option is enabled for its pane before the burst.
+    assert!(
+        p.logged()
+            .lines()
+            .any(|line| line.contains("extended-keys on")),
+        "{}",
+        p.logged()
+    );
 
     // A resume reuses the saved conversation: `--continue` in argv and no
     // second copy of the task typed into the pane.

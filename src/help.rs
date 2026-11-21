@@ -367,6 +367,10 @@ Options for report:
   --context TEXT    what the agent had at the time: task, files, error, attempt
   --stdin           read --feedback from standard input (multiline allowed)
 
+Both values are opaque: text beginning with `--` inside them is stored as-is.
+Quote a value with spaces or a whole command line, e.g.
+`--context "wait failed: mx worker wait --objective de-risk"`.
+
 Options for list:
   --json            print a JSON array instead of readable blocks
   --limit N         show only the last N reports
@@ -410,10 +414,11 @@ const WORKER_WAIT_HELP: &str = r#"mx worker wait [NAME...] [--objective NAME] [-
 Usage:
   mx worker wait [NAME...] [--objective NAME] [--parent NAME] [--timeout SEC]
 
-Waits for the named workers (all workers when none are named) until they stop
-changing: a worker counts as finished when its status is done/error/killed, or
-when its terminal output has been idle for six seconds. SEC defaults to 45 and
-is capped at 120.
+Waits for the named workers (all workers when none are named). A worker counts
+as finished when its status is done/error/killed. With --idle, six seconds of
+unchanged terminal output also ends the wait early, but an idle worker is still
+reported as pending, never as finished: its status is still running. SEC
+defaults to 45 and is capped at 120.
 
   --objective, -O NAME   wait for every worker of that objective, resolved on
                          each check, so a member spawned while you wait joins
@@ -422,11 +427,11 @@ is capped at 120.
                          string waits for the root workers
   --idle / --no-idle     allow or forbid the six-second idle rule
 
-A scoped wait (--objective or --parent) starts with --no-idle: an idle worker
-of a wave is usually one that is thinking, and reporting a wave as done while
-half of it is still working is the mistake the rule causes. Pass --idle to get
-the old behaviour back. A scope that matches no worker at all is an error, not
-a quiet success.
+Every explicit scope - named workers, --objective or --parent - starts with
+--no-idle: a quiet worker is usually one that is thinking, and reporting it as
+finished while it is still running invites a second wave over live workers.
+Pass --idle to get the idle rule back. A scope that matches no worker at all
+is an error, not a quiet success.
 "#;
 
 const WORKER_RESTART_HELP: &str = r#"mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC]
