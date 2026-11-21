@@ -15,6 +15,7 @@ mod policy;
 mod prime;
 mod registry;
 mod sandbox;
+mod skill;
 mod term;
 mod tmux;
 mod tui;
@@ -31,8 +32,8 @@ use crate::commands::{
 use crate::config::Config;
 use crate::dashboard::run_tui;
 use crate::help::{
-    HELP, MCP_HELP, SANDBOX_HELP, command_help, command_path, help_request, unknown_mcp_arg,
-    unimplemented_worker_hint,
+    HELP, MCP_HELP, ORCHESTRATOR_SKILL_HELP, SANDBOX_HELP, command_help, command_path, help_request,
+    unknown_mcp_arg, unimplemented_worker_hint,
 };
 use crate::tmux::Tmux;
 use std::env;
@@ -187,6 +188,27 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             // so it must answer before Config::load can fail.
             "log" | "logs" => return cmd_log(&root, &rest[1..]),
             "install" => return cmd_install(&root, &rest[1..]),
+            // The playbook is baked into the binary, not read from the project:
+            // a broken config must not hide the guidance, and every harness
+            // reaches the same text through the same command.
+            "orchestrator-skill" | "supervision" => {
+                let tail = &rest[1..];
+                if let Some(flag) = tail.iter().find(|a| a.starts_with('-')) {
+                    if flag.as_str() != "--checklist" {
+                        return Err(format!(
+                            "unknown option `{}`\n\n{}",
+                            flag, ORCHESTRATOR_SKILL_HELP
+                        ));
+                    }
+                }
+                let text = if tail.iter().any(|a| a == "--checklist") {
+                    skill::checklist()
+                } else {
+                    skill::playbook()
+                };
+                print!("{}", text);
+                return Ok(0);
+            }
             "sandbox" => {
                 if rest.get(1).is_some_and(|c| c == "test") {
                     return cmd_sandbox_test(&root, socket_arg, &rest[2..]);

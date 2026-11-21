@@ -10,8 +10,10 @@ workers do the work in their own tmux sessions and context windows. Your job is
 to supervise, not to redo the work inline.
 
 Load this playbook **before your first `mx worker spawn`** and follow it for
-every team, not only the first one. If you reached this file directly because
-your harness has no `skill` tool, the rules are identical.
+every team, not only the first one. The same text ships inside mx: any harness
+can print it with `mx orchestrator-skill`, and `mx orchestrator-skill --checklist`
+prints the deeper reference. If you reached this file directly because your
+harness has no `skill` tool, the rules are identical.
 
 ## When a worker is the right tool
 

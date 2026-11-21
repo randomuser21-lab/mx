@@ -1407,11 +1407,10 @@ You are the orchestrator. Instead of running subagents inline, give each one
 its own tmux session and coding harness, then keep the main session for
 coordination.
 
-Before your first `mx worker spawn`, load the `orchestrator-supervision` skill
-(the `skill` tool with id `orchestrator-supervision`; if your harness has no
-skill tool, read `.opencode/skills/orchestrator-supervision/SKILL.md`). It is the
-playbook for delegating, waiting, steering and reading results — use it for
-every team, not only the first one.
+Before your first `mx worker spawn`, run `mx orchestrator-skill` and follow the
+supervision playbook; `mx orchestrator-skill --checklist` prints the full
+reference. It ships inside mx, so the same text works in every harness. OpenCode
+also advertises it as the `orchestrator-supervision` skill.
 
 Create an agent:
 
@@ -1956,8 +1955,12 @@ mod tests {
             "the skill pointer must precede the first spawn example"
         );
         assert!(
-            notes.contains(".opencode/skills/orchestrator-supervision/SKILL.md"),
-            "harnesses without a skill tool need the direct path"
+            notes.contains("mx orchestrator-skill"),
+            "every harness needs the universal command, not an OpenCode skill ID"
+        );
+        assert!(
+            notes.contains("mx orchestrator-skill --checklist"),
+            "the deeper reference must be reachable without the skill file"
         );
     }
 

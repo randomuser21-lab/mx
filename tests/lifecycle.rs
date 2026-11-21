@@ -540,6 +540,38 @@ fn orchestrator_prompt_has_a_help_page() {
         "{out}"
     );
 }
+/// The playbook is compiled into mx, so a harness that has no skill tool still
+/// reaches the same text with a plain shell command.
+#[test]
+fn orchestrator_skill_is_printable_from_any_harness() {
+    let p = Project::new("skill-help");
+    let (ok, out, err) = p.run(&["help", "orchestrator-skill"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("mx orchestrator-skill"), "{out}");
+
+    let (ok, out, err) = p.run(&["orchestrator-skill", "--help"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("--checklist"), "{out}");
+
+    let (ok, out, err) = p.run(&["orchestrator-skill"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("# Orchestrator supervision"), "{out}");
+    assert!(!out.starts_with("---"), "frontmatter leaked into stdout: {out}");
+    assert!(out.contains("mx orchestrator-skill"), "{out}");
+
+    let (ok, out, err) = p.run(&["supervision"]);
+    assert!(ok, "{err}");
+    assert_eq!(out, p.run(&["orchestrator-skill"]).1);
+
+    let (ok, out, err) = p.run(&["orchestrator-skill", "--checklist"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Anti-patterns"), "{out}");
+
+    let (ok, _, err) = p.run(&["orchestrator-skill", "--bogus"]);
+    assert!(!ok, "an unknown flag must not print the playbook silently");
+    assert!(err.contains("unknown option"), "{err}");
+}
+
 #[test]
 fn worker_children_returns_only_direct_children() {
     let p = Project::new("children");

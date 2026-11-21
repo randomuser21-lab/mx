@@ -244,6 +244,16 @@ pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<Stri
     lines.push("  `mx worker --help` print the exact options. `mx sandbox --help` also".to_string());
     lines.push("  lists what that surface does not implement yet, so read it before".to_string());
     lines.push("  working around a missing feature.".to_string());
+    // The playbook is compiled into mx, so this pointer reaches every harness
+    // through the brief, the project context file and the Codex note. A harness
+    // skill ID would only work in OpenCode.
+    lines.push(
+        "- Before spawning your first worker, run `mx orchestrator-skill` to read".to_string(),
+    );
+    lines.push(
+        "  the supervision playbook (`mx orchestrator-skill --checklist` for the".to_string(),
+    );
+    lines.push("  full reference). It ships inside mx, so it works in any harness.".to_string());
     lines
 }
 
