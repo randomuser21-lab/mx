@@ -29,15 +29,19 @@ harness.
   `mx worker --help` print the exact options. `mx sandbox --help` also
   lists what that surface does not implement yet, so read it before
   working around a missing feature.
+- Before spawning your first worker, run `mx orchestrator-skill` to read
+  the supervision playbook (`mx orchestrator-skill --checklist` for the
+  full reference). It ships inside mx, so it works in any harness.
 - Each worker records its parent, so the dashboard shows the tree.
 <!-- mx:end -->
 
 ## Orchestrator supervision
 
-If you are the orchestrator (the session coordinating workers), load the
-`orchestrator-supervision` skill before your first `mx worker spawn` and follow
-it for every team. If your harness has no skill tool, read
-`.opencode/skills/orchestrator-supervision/SKILL.md` directly.
+If you are the orchestrator (the session coordinating workers), run
+`mx orchestrator-skill` before your first `mx worker spawn` and follow it for
+every team; `mx orchestrator-skill --checklist` prints the full reference. The
+playbook is compiled into mx, so it is available in every harness. OpenCode also
+loads the same text as the `orchestrator-supervision` skill.
 
 # multiplexeur
 

@@ -140,6 +140,7 @@ mod install_tests {
             (&["init", "--help"], "config.toml.invalid"),
             (&["restore", "--help"], "restore_on_start"),
             (&["mcp", "--help"], "spawn_worker"),
+            (&["orchestrator-skill", "--help"], "--checklist"),
         ];
         for (args, needle) in cases {
             let args = strings(args);

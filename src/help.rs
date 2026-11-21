@@ -44,6 +44,8 @@ Usage:
   mx restore                 recreate workers lost to a reboot
   mx sandbox --help          explain [sandboxes.NAME] isolation profiles
   mx orchestrator-prompt     print notes meant for the orchestrator
+  mx orchestrator-skill      print the supervision playbook; --checklist
+                              prints the full reference
 
 Global options:
   --root DIR                 project root (default: current directory)
@@ -644,9 +646,30 @@ Usage:
   mx prompt                  alias
 
 Prints the delegation notes mx would give your orchestrator session: how to
-spawn workers, how to read them back, where to find the orchestrator-supervision
-skill, and what the dashboard shows. `mx init` writes the same text to
-.multiplexeur/ORCHESTRATOR.md.
+spawn workers, how to read them back, where to find the supervision playbook
+(`mx orchestrator-skill`), and what the dashboard shows. `mx init` writes the
+same text to .multiplexeur/ORCHESTRATOR.md.
+"#;
+
+/// Page for `mx orchestrator-skill`. Unlike a harness skill, this text ships
+/// inside the binary: Claude, Codex, Prime, Pi, OMP, free-pi and Freebuff agents
+/// all read the same playbook from the same command.
+pub(crate) const ORCHESTRATOR_SKILL_HELP: &str = r#"mx orchestrator-skill — print the orchestrator supervision playbook
+
+Usage:
+  mx orchestrator-skill
+  mx orchestrator-skill --checklist
+  mx supervision                     alias
+
+Prints the playbook for supervising mx workers: one concern per worker,
+shallow lead hierarchy, least privilege at spawn, wait_workers instead of
+polling, steering with messages and results read from the inbox. The text is
+compiled into mx, so it is available in every harness and every project,
+with no harness-specific skill file to install. `--checklist` prints the
+deeper reference (delegation, failure recovery, anti-patterns).
+
+OpenCode also advertises the same text as the `orchestrator-supervision`
+skill, which loads it into the conversation automatically.
 "#;
 
 /// Map a command path to its help page. "None" means the path is not a
@@ -700,6 +723,7 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("tui" | "dashboard", _) => DASHBOARD_HELP,
         ("back" | "home", _) => BACK_HELP,
         ("orchestrator-prompt" | "prompt", _) => ORCHESTRATOR_PROMPT_HELP,
+        ("orchestrator-skill" | "supervision", _) => ORCHESTRATOR_SKILL_HELP,
         _ => return None,
     };
     Some(page.to_string())
