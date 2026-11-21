@@ -644,8 +644,9 @@ Usage:
   mx prompt                  alias
 
 Prints the delegation notes mx would give your orchestrator session: how to
-spawn workers, how to read them back, and what the dashboard shows. `mx init`
-writes the same text to .multiplexeur/ORCHESTRATOR.md.
+spawn workers, how to read them back, where to find the orchestrator-supervision
+skill, and what the dashboard shows. `mx init` writes the same text to
+.multiplexeur/ORCHESTRATOR.md.
 "#;
 
 /// Map a command path to its help page. "None" means the path is not a

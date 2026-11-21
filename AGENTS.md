@@ -32,6 +32,13 @@ harness.
 - Each worker records its parent, so the dashboard shows the tree.
 <!-- mx:end -->
 
+## Orchestrator supervision
+
+If you are the orchestrator (the session coordinating workers), load the
+`orchestrator-supervision` skill before your first `mx worker spawn` and follow
+it for every team. If your harness has no skill tool, read
+`.opencode/skills/orchestrator-supervision/SKILL.md` directly.
+
 # multiplexeur
 
 mx is a tmux-native dashboard and CLI for coding harnesses. One Rust crate, one

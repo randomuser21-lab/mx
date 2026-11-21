@@ -1407,6 +1407,12 @@ You are the orchestrator. Instead of running subagents inline, give each one
 its own tmux session and coding harness, then keep the main session for
 coordination.
 
+Before your first `mx worker spawn`, load the `orchestrator-supervision` skill
+(the `skill` tool with id `orchestrator-supervision`; if your harness has no
+skill tool, read `.opencode/skills/orchestrator-supervision/SKILL.md`). It is the
+playbook for delegating, waiting, steering and reading results — use it for
+every team, not only the first one.
+
 Create an agent:
 
     mx worker spawn --name reviewer --harness claude --task "Review the auth changes"
@@ -1930,6 +1936,46 @@ mod tests {
         }
         assert!(!brief_text.contains("mx status done"));
         assert!(!instructions.contains("mx status done"));
+    }
+
+    #[test]
+    fn orchestrator_instructions_point_at_the_supervision_skill() {
+        let notes = orchestrator_instructions();
+        assert!(
+            notes.contains("orchestrator-supervision"),
+            "the orchestrator must be told about the supervision skill"
+        );
+        let pointer = notes
+            .find("Before your first `mx worker spawn`")
+            .expect("the pointer must land before the first spawn");
+        let example = notes
+            .find("Create an agent:")
+            .expect("the spawn example must still be there");
+        assert!(
+            pointer < example,
+            "the skill pointer must precede the first spawn example"
+        );
+        assert!(
+            notes.contains(".opencode/skills/orchestrator-supervision/SKILL.md"),
+            "harnesses without a skill tool need the direct path"
+        );
+    }
+
+    #[test]
+    fn supervision_skill_is_discoverable_and_names_real_tools() {
+        const SKILL: &str = include_str!("../.opencode/skills/orchestrator-supervision/SKILL.md");
+        assert!(SKILL.starts_with("---\n"), "skill needs YAML frontmatter");
+        assert!(
+            SKILL.contains("description:"),
+            "skills without a description are not advertised"
+        );
+        for tool in ["spawn_worker", "wait_workers", "read_worker", "message_worker"] {
+            assert!(SKILL.contains(tool), "skill omits the {} tool", tool);
+        }
+        assert!(
+            SKILL.contains("references/supervision-checklist.md"),
+            "the deep checklist must be reachable from the skill"
+        );
     }
 
     #[test]
