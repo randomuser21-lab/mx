@@ -1093,13 +1093,30 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// One-line JSON for `--json` consumers. The on-disk format stays readable,
-/// but line-delimited consumers (CLI scripts, the OMP extension) need a single
-/// line per record.
-pub fn to_json_line(w: &Worker) -> String {
-    let mut out = String::from("{");
-    let optional = |value: Option<String>| value.unwrap_or_else(|| "null".to_string());
-    let fields: [(&str, String); 18] = [
+/// The record's JSON fields in a fixed order, shared by the on-disk format
+/// and the `--json` line output so a new field cannot go into one and miss
+/// the other. `presentation` selects the `--json` view: the status goes
+/// through `status_label()` and the derived `has_outbox` probe is appended
+/// before `objective`, which must stay last because `mx worker list --json`
+/// and the MCP `list_workers` tool share this array.
+fn json_fields(w: &Worker, presentation: bool) -> Vec<(&'static str, String)> {
+    let optional_string =
+        |value: Option<&str>| value.map(json_string).unwrap_or_else(|| "null".to_string());
+    let mx_tools = w
+        .mx_tools
+        .as_ref()
+        .map(|names| {
+            format!(
+                "[{}]",
+                names
+                    .iter()
+                    .map(|n| json_string(n))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .unwrap_or_else(|| "null".to_string());
+    let mut fields = vec![
         ("name", json_string(&w.name)),
         ("harness", json_string(&w.harness)),
         ("task", json_string(&w.task)),
@@ -1107,45 +1124,49 @@ pub fn to_json_line(w: &Worker) -> String {
         ("session", json_string(&w.session)),
         ("created", w.created.to_string()),
         ("updated", w.updated.to_string()),
-        ("status", json_string(w.status_label())),
+        (
+            "status",
+            json_string(if presentation {
+                w.status_label()
+            } else {
+                &w.status
+            }),
+        ),
         ("orchestrator", json_string(&w.orchestrator)),
         ("parent", json_string(&w.parent)),
         ("depth", w.depth.to_string()),
         ("socket", json_string(&w.socket)),
         (
             "prime_session_file",
-            optional(
+            optional_string(
                 w.prime_session_file
                     .as_ref()
-                    .map(|p| json_string(&p.to_string_lossy())),
+                    .map(|p| p.to_string_lossy())
+                    .as_deref(),
             ),
         ),
         (
             "prime_session_id",
-            optional(w.prime_session_id.as_ref().map(|s| json_string(s))),
+            optional_string(w.prime_session_id.as_deref()),
         ),
         ("sandbox", json_string(&w.sandbox)),
-        (
-            "mx_tools",
-            optional(w.mx_tools.as_ref().map(|names| {
-                format!(
-                    "[{}]",
-                    names
-                        .iter()
-                        .map(|n| json_string(n))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            })),
-        ),
+        ("mx_tools", mx_tools),
+    ];
+    if presentation {
         // Lets `mx worker inbox --all` and its consumers see which workers
         // have an outbox without probing the filesystem per record.
-        ("has_outbox", crate::inbox::has_outbox(w).to_string()),
-        // Appended last: `mx worker list --json` and the MCP `list_workers`
-        // tool share this array, so an existing field must never move.
-        ("objective", json_string(&w.objective)),
-    ];
-    for (i, (k, v)) in fields.iter().enumerate() {
+        fields.push(("has_outbox", crate::inbox::has_outbox(w).to_string()));
+    }
+    fields.push(("objective", json_string(&w.objective)));
+    fields
+}
+
+/// One-line JSON for `--json` consumers. The on-disk format stays readable,
+/// but line-delimited consumers (CLI scripts, the OMP extension) need a single
+/// line per record.
+pub fn to_json_line(w: &Worker) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v)) in json_fields(w, true).iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -1155,68 +1176,21 @@ pub fn to_json_line(w: &Worker) -> String {
     out
 }
 
+/// The on-disk record, pretty-printed and storing the raw status: the file
+/// is what `parse` reads back, so it keeps the lifecycle value as recorded
+/// rather than its presentation label.
 pub fn to_json(worker: &Worker) -> String {
-    let optional_string =
-        |value: Option<&str>| value.map(json_string).unwrap_or_else(|| "null".to_string());
-    format!(
-        concat!(
-            "{{\n",
-            "  \"name\": {},\n",
-            "  \"harness\": {},\n",
-            "  \"task\": {},\n",
-            "  \"dir\": {},\n",
-            "  \"session\": {},\n",
-            "  \"created\": {},\n",
-            "  \"updated\": {},\n",
-            "  \"status\": {},\n",
-            "  \"orchestrator\": {},\n",
-            "  \"parent\": {},\n",
-            "  \"depth\": {},\n",
-            "  \"socket\": {},\n",
-            "  \"prime_session_file\": {},\n",
-            "  \"prime_session_id\": {},\n",
-            "  \"sandbox\": {},\n",
-            "  \"mx_tools\": {},\n",
-            "  \"objective\": {}\n",
-            "}}\n"
-        ),
-        json_string(&worker.name),
-        json_string(&worker.harness),
-        json_string(&worker.task),
-        json_string(&worker.dir.to_string_lossy()),
-        json_string(&worker.session),
-        worker.created,
-        worker.updated,
-        json_string(&worker.status),
-        json_string(&worker.orchestrator),
-        json_string(&worker.parent),
-        worker.depth,
-        json_string(&worker.socket),
-        optional_string(
-            worker
-                .prime_session_file
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        ),
-        optional_string(worker.prime_session_id.as_deref()),
-        json_string(&worker.sandbox),
-        worker
-            .mx_tools
-            .as_ref()
-            .map(|names| {
-                format!(
-                    "[{}]",
-                    names
-                        .iter()
-                        .map(|n| json_string(n))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            })
-            .unwrap_or_else(|| "null".to_string()),
-        json_string(&worker.objective),
-    )
+    let mut out = String::from("{\n");
+    let fields = json_fields(worker, false);
+    for (i, (k, v)) in fields.iter().enumerate() {
+        out.push_str(&format!("  \"{}\": {}", k, v));
+        if i + 1 < fields.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("}\n");
+    out
 }
 
 /// Workers ordered depth-first, so the dashboard can render a tree.

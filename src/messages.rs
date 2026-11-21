@@ -12,9 +12,9 @@
 //!
 //! A failed send writes nothing: the log records deliveries, not intents.
 
-use crate::inbox::{Cursor, InboxLine, Options, Outcome};
-use crate::registry::{self, Json, Worker};
-use crate::util::{atomic_write, display_safe, ensure_dir};
+use crate::inbox::{Options, Outcome};
+use crate::registry::{self, Worker};
+use crate::util::{display_safe, ensure_dir};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -116,189 +116,21 @@ pub fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf
 /// empty read rather than an error, and `persist` moves the stored cursor
 /// under the project lock.
 pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
-    let path = log_path(root, &worker.name);
-    if !path.is_file() {
-        // Nobody has ever messaged this worker: a normal state, not an error.
-        return Ok(Outcome {
-            path,
-            present: false,
-            cursor: None,
-            lines: Vec::new(),
-            skipped: 0,
-            warnings: Vec::new(),
-        });
-    }
-    read_at(root, &worker.name, &path, options)
+    crate::inbox::read_channel(
+        root,
+        &log_path(root, &worker.name),
+        &cursor_path(root, &worker.name),
+        "messages",
+        options,
+    )
 }
 
-/// The scan itself, shared by this read and the tests. Lives on the log
-/// path rather than the outbox path.
-fn read_at(
-    root: &Path,
-    name: &str,
-    path: &Path,
-    options: &Options,
-) -> Result<Outcome, String> {
-    // A consuming read is a read-modify-write of the cursor file: it needs
-    // the same project lock as the inbox, or two concurrent readers could
-    // return the same message twice and a `kill --forget` mid-read could
-    // have the cursor it deleted written back afterwards.
-    let _lock = if options.persist {
-        Some(registry::lock(root)?)
-    } else {
-        None
-    };
-    let mut warnings = Vec::new();
-    let (mut start, warning) = match options.since {
-        Some(since) => (since, None),
-        None if options.reset => (Cursor::zero(), None),
-        None => load_cursor(root, name),
-    };
-    warnings.extend(warning);
-    let mut file = fs::File::open(path).map_err(|e| {
-        format!(
-            "cannot open {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
-    let size = file
-        .metadata()
-        .map_err(|e| {
-            format!(
-                "cannot stat {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?
-        .len();
-    if start.byte_offset > size {
-        // The file shrank under the cursor (an operator pruned a runaway
-        // log by hand): the stored position means nothing, restart.
-        warnings.push(format!(
-            "{}: truncated, cursor reset",
-            display_safe(&path.display().to_string(), false)
-        ));
-        start = Cursor::zero();
-    }
-    use std::io::{Read, Seek, SeekFrom};
-    file.seek(SeekFrom::Start(start.byte_offset))
-        .map_err(|e| {
-            format!(
-                "cannot seek {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    let mut buffer = Vec::new();
-    file.read_to_end(&mut buffer).map_err(|e| {
-        format!(
-            "cannot read {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
-    // Only a complete line counts; the tail after the last newline waits
-    // for the append that finishes it.
-    let complete = match buffer.iter().rposition(|b| *b == b'\n') {
-        Some(last) => last + 1,
-        None => 0,
-    };
-    let mut lines = Vec::new();
-    let mut number = start.last_line + 1;
-    for chunk in buffer[..complete].split_inclusive(|b| *b == b'\n') {
-        let text = String::from_utf8_lossy(&chunk[..chunk.len() - 1])
-            .trim_end_matches('\r')
-            .to_string();
-        let parsed = Json::parse(&text).ok();
-        lines.push(InboxLine {
-            number,
-            text,
-            parsed,
-        });
-        number += 1;
-    }
-    let end = Cursor {
-        byte_offset: start.byte_offset + complete as u64,
-        last_line: number - 1,
-    };
-    if options.persist {
-        save_cursor(root, name, end)?;
-    }
-    let skipped = lines.iter().filter(|l| l.parsed.is_none()).count();
-    Ok(Outcome {
-        path: path.to_path_buf(),
-        present: true,
-        cursor: Some(end.encode()),
-        lines,
-        skipped,
-        warnings,
-    })
-}
-
-fn load_cursor(root: &Path, name: &str) -> (Cursor, Option<String>) {
-    let path = cursor_path(root, name);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Cursor::zero(), None),
-        Err(e) => {
-            return (
-                Cursor::zero(),
-                Some(format!(
-                    "cannot read {}: {}",
-                    display_safe(&path.display().to_string(), false),
-                    display_safe(&e.to_string(), false)
-                )),
-            )
-        }
-    };
-    let parsed = Json::parse(&text)
-        .ok()
-        .filter(|value| value.as_object().is_some());
-    let cursor = parsed.and_then(|value| {
-        let obj = value.as_object()?;
-        let field = |key: &str| {
-            obj.iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v)
-                .and_then(Json::as_u64)
-        };
-        Some(Cursor {
-            byte_offset: field("byte_offset")?,
-            last_line: field("last_line").unwrap_or(0),
-        })
-    });
-    match cursor {
-        Some(cursor) => (cursor, None),
-        None => (
-            Cursor::zero(),
-            Some(format!(
-                "{}: unreadable messages cursor, reading from the start",
-                display_safe(&path.display().to_string(), false)
-            )),
-        ),
-    }
-}
-
-fn save_cursor(root: &Path, name: &str, cursor: Cursor) -> Result<(), String> {
-    registry::ensure_state(root)?;
-    let path = cursor_path(root, name);
-    let text = format!(
-        "{{\n  \"byte_offset\": {},\n  \"last_line\": {}\n}}\n",
-        cursor.byte_offset, cursor.last_line
-    );
-    atomic_write(&path, &text).map_err(|e| {
-        format!(
-            "cannot write {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inbox::{Cursor, InboxLine};
+    use crate::registry::Json;
     use crate::util::TempRoot;
 
     fn temp_root(tag: &str) -> TempRoot {

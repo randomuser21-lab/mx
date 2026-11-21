@@ -1585,14 +1585,13 @@ pub fn restart_with(
     result
 }
 
-/// Recompute statuses from one tmux snapshot and, when a config is given, the
+/// Recompute statuses from tmux snapshots and, when a config is given, the
 /// Prime daemon roster. The CLI, the dashboard and the MCP server all call
 /// this, so the same record does not read "running" on one surface and
 /// "exited" on another.
 pub fn refresh_statuses(
     root: &Path,
     cfg: Option<&Config>,
-    _tmux: &Tmux,
     workers: &mut [Worker],
 ) -> Option<String> {
     use std::collections::{HashMap, HashSet};
@@ -2126,7 +2125,7 @@ impl Default for WaitRequest {
 
 /// Wait for workers to finish. Shared by the MCP tool and `mx worker wait`,
 /// so both surfaces behave identically.
-pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, String> {
+pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
     use std::collections::{HashMap, HashSet};
     let timeout = request.timeout_secs.clamp(1, 120);
     // An empty list means "all workers", matching the CLI and the tool schema.
@@ -2203,7 +2202,7 @@ pub fn wait(root: &Path, _tmux: &Tmux, request: &WaitRequest) -> Result<String, 
         let mut workers = crate::registry::list(root)?;
         // Keep the final summary and the pending set on the same statuses the
         // dashboard and `list` show; a dead pane must not read "running".
-        let _ = refresh_statuses(root, prime_cfg.as_ref(), _tmux, &mut workers);
+        let _ = refresh_statuses(root, prime_cfg.as_ref(), &mut workers);
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &*w.name == name));
             if !unknown.is_empty() && started.elapsed() >= std::time::Duration::from_secs(2) {

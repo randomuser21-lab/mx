@@ -1,0 +1,717 @@
+//! The static help pages. They answer before any config loads or filesystem
+//! access, so a broken project cannot hide the documentation an agent asked
+//! for.
+pub(crate) const HELP: &str = r#"mx — workers in isolated harness sessions
+
+Usage:
+  mx                         open the worker dashboard
+  mx init                    create .multiplexeur/config.toml
+  mx worker list [--json]    list workers and their sessions
+  mx worker spawn --name NAME [--harness H] [--task TEXT] [-d DIR]
+                    [--sandbox PROFILE] [--mx-tools all|parent-only|none|LIST]
+                    [--objective NAME] [--open]
+  mx worker spawn-team --file SPEC.json  start a whole team from one spec
+  mx worker open NAME       jump into a worker session
+  mx worker send NAME TEXT  send a prompt to a worker
+  mx worker capture NAME    read a worker terminal
+  mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
+                             read what workers wrote to their OUTBOX.jsonl
+  mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
+                             read what callers messaged to workers
+  mx worker broadcast --objective|--parent NAME MESSAGE
+                             one message to every live worker of a scope
+  mx worker status NAME STATE  running|waiting|done|error|paused|killed
+  mx worker status done     (from a worker: uses MX_AGENT)
+  mx worker submit-result [--ok|--fail] [--summary TEXT]
+                             record a result and set the status
+  mx objective list|show|write|rm  the shared goal a team answers to
+  mx feedback report --feedback TEXT [--context TEXT]
+                              save an agent's problem report to the machine
+  mx feedback list [--json] [--limit N]  read the machine-wide feedback box
+  mx feedback path            print where the feedback box lives
+  mx worker wait [NAME...] [--objective NAME]  wait until they finish
+  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
+                             restart; OMP resumes unless --fresh
+  mx worker kill NAME [--forget]  close it; --forget deletes the record
+  mx back                    return to the orchestrator session
+  mx doctor                  check tmux, harness commands and config
+  mx log [--lines N]         read the project diagnostics log
+  mx config                  show the project root, config files and harnesses
+  mx mcp                     run the MCP server on stdio (used by harnesses)
+  mx mcp install             prepare native MCP wiring for each harness
+  mx install claude|codex|prime|pi|omp|freepi|freebuff
+                                        install mx into the harness's own config
+  mx restore                 recreate workers lost to a reboot
+  mx sandbox --help          explain [sandboxes.NAME] isolation profiles
+  mx orchestrator-prompt     print notes meant for the orchestrator
+
+Global options:
+  --root DIR                 project root (default: current directory)
+  --socket NAME              tmux socket
+  --version, -V              print the build identity
+
+Examples:
+  mx worker spawn --name auth --harness claude --task "Audit the auth flow"
+  mx worker spawn --name tests --harness codex --task "Add tests for parser.rs"
+  mx worker spawn --name audit --sandbox strict --mx-tools parent-only \
+      --task "Read the config and report to me"
+  mx objective write de-risk-mx "Harden the spawn path" --force
+  mx worker spawn --name api --objective de-risk-mx --task "Audit spawn"
+  mx worker open auth
+
+Sandbox profiles live in [sandboxes.NAME]; see `mx init`. `--mx-tools`
+limits which mx tools the worker may call: `all`, `parent-only`, or a
+comma-separated list such as `message_parent,read_worker`.
+
+The old top-level spellings still work as aliases: `mx list` (or `ls`),
+`mx spawn` (or `new`), `mx open` (or `attach`, `go`), `mx send`,
+`mx capture` (or `tail`), `mx read`, `mx message`, `mx wait`, `mx status`,
+`mx restart`, `mx kill` (or `rm`, `delete`) and `mx back` (or `home`).
+`mx inbox`, `mx children`, `mx submit-result` and `mx spawn-team` have no
+top-level alias; use `mx worker inbox|children|submit-result|spawn-team`.
+
+Every command answers --help: mx worker spawn --help prints that command's
+options, mx sandbox --help explains the [sandboxes.NAME] profiles, and
+mx help COMMAND prints the same page.
+"#;
+
+/// Worker overview, printed for "mx worker --help" and whenever a help flag
+/// appears in a payload position where a precise page cannot be inferred.
+const WORKER_HELP: &str = r#"mx worker — manage workers in their own tmux sessions
+
+Usage:
+  mx worker list [--json]                    list workers and their sessions
+  mx worker children [--json] [--depth N]     list this worker's children
+  mx worker spawn ...                        start a worker (see below)
+  mx worker spawn-team --file SPEC.json      start a whole team from one spec
+  mx worker open NAME                        attach to a worker's session
+  mx worker send NAME TEXT                   type a message into a worker
+  mx worker capture NAME [--lines N] [--json]
+                                             read a worker's terminal
+  mx worker inbox [NAME] [--all] [--json]    read what workers reported
+  mx worker messages [NAME] [--all] [--json] read what was messaged to workers
+  mx worker broadcast --objective|--parent NAME MESSAGE
+                                             one message to a whole scope
+  mx worker status NAME STATE                running|waiting|done|error|paused|killed
+  mx worker submit-result [--ok|--fail] ...  record a result and set the status
+  mx worker wait [NAME...] [--objective NAME] [--parent NAME]
+                                             wait for workers to finish
+  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
+                                             restart; OMP and Prime resume
+  mx worker kill NAME [--forget]             close it; --forget drops the record
+
+Run "mx worker <subcommand> --help" for one command's options.
+"#;
+
+/// The page an agent reads before spawning. It must list every option the
+/// parser accepts: the generic index here is what sent agents into mx's
+/// source tree to find out whether a flag exists.
+const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker in its own tmux session
+
+Usage:
+  mx worker spawn --name NAME [--harness HARNESS] [--task TEXT] [-d DIR]
+                  [--sandbox PROFILE] [--mx-tools all|parent-only|none|LIST]
+                  [--objective NAME] [--open]
+
+Options:
+  --name, -n NAME      worker name, unique in this project (max 48 characters)
+  --harness, -H NAME   configured harness name; defaults to
+                       general.default_harness. Built-ins are claude, codex,
+                       prime, pi, omp, freepi and freebuff; "mx config" lists
+                       what is configured.
+  --task, -t TEXT      the work to do; also accepted as the first free
+                       argument. Empty opens the harness interactively.
+  --dir, -d DIR        working directory (default: the project root)
+  --sandbox, -S NAME   run inside a [sandboxes.NAME] profile; see
+                       "mx sandbox --help". "none" disables it for this worker.
+  --mx-tools SPEC      which mx tools the worker may call: all, parent-only,
+                       none, or a comma-separated list such as
+                       message_parent,read_worker. `set_worker_status:self`
+                       allows a worker to report only its own status, and
+                       `navigate` allows `mx back` / `mx worker open`. A child
+                       can only narrow its parent's policy, never widen it.
+  --objective, -O NAME shared objective this worker belongs to. The slug goes
+                       on the record and the text of
+                       .multiplexeur/objectives/NAME.md is folded into the
+                       brief, so a whole team starts from the same goal.
+                       "mx objective --help" writes and lists them.
+  --open               attach to the new session after starting it
+
+Examples:
+  mx worker spawn --name auth --harness claude --task "Audit the auth flow"
+  mx worker spawn --name audit --sandbox strict --mx-tools parent-only --task "Read the config"
+  mx worker spawn --name api --objective de-risk-mx --task "Harden the spawn path"
+
+Afterwards:
+  mx worker list --json    machine-readable state
+  mx worker capture auth   what its terminal shows now
+  mx worker wait auth      block until it finishes
+"#;
+
+const WORKER_SPAWN_TEAM_HELP: &str = r#"mx worker spawn-team — start several workers from one spec
+
+Usage:
+  mx worker spawn-team --file SPEC.json [--open]
+  mx worker spawn-team SPEC.json
+
+The spec is the same object the MCP `spawn_team` tool accepts, so a team an
+agent describes can be replayed by hand and a team written by hand can be
+handed to an agent unchanged:
+
+  {
+    "objective": "de-risk-mx",
+    "directory": "/path/to/tree",
+    "sandbox": "strict",
+    "mx_tools": "parent-only",
+    "workers": [
+      {"name": "spawn-audit", "task": "Audit the spawn path", "harness": "omp"},
+      {"name": "protocol", "task": "Check the report channel", "mx_tools": "none"}
+    ]
+  }
+
+Only "workers" is required; each member needs a "name" and a "task". A member
+that names no harness gets general.default_harness. A member may set its own
+"mx_tools", which must be narrower than the team's.
+
+Every member is checked before the first tmux session starts, so a bad name, a
+repeated name, two names that map to the same session, an unknown harness or a
+Prime member fails the whole call and starts nothing. tmux sessions cannot be
+rolled back, so a failure after that point leaves the earlier members running;
+the report names exactly which ones.
+
+The report is one JSON object on stdout:
+
+  {"created":[{"name":…,"session":…,"harness":…}],
+   "failed":[{"name":…,"error":…}],
+   "warnings":[{"name":…,"warning":…}]}
+
+Exit status is 0 when at least one member started, 1 when none did.
+
+Options:
+  --file, -f PATH      path to the JSON spec
+  --open               attach to the first created session
+
+Afterwards:
+  mx worker list --objective de-risk-mx     the team and its statuses
+  mx worker wait --objective de-risk-mx     block until the team is done
+  mx objective show de-risk-mx              the goal they started from
+"#;
+
+const WORKER_LIST_HELP: &str = r#"mx worker list — list workers in this project
+
+Usage:
+  mx worker list [--json] [--objective NAME]
+
+Without --json: one line per worker (name, harness, status, age, task).
+With --json: an array with every field per worker: name, harness, task, dir,
+session, created, updated, status, orchestrator, parent, depth, socket,
+prime_session_file, prime_session_id, sandbox, mx_tools, has_outbox and
+objective. --objective keeps only the workers of that team.
+"#;
+
+const WORKER_CHILDREN_HELP: &str = r#"mx worker children — list the workers below this one
+
+Usage:
+  mx worker children [--json] [--depth N]
+
+Prints the workers whose parent is this session (MX_AGENT, or MX_WORKER).
+--depth N walks N parent hops down, so --depth 2 includes grandchildren;
+1 is the direct children and the default.
+
+--json prints the same records as `mx worker list --json`. This is the read
+behind the message_children tool, and it is gated as message_children.
+"#;
+
+const WORKER_OPEN_HELP: &str = r#"mx worker open NAME — attach to the worker's tmux session
+
+Usage:
+  mx worker open NAME
+
+Use "mx back" inside a worker to return to the orchestrator session.
+"#;
+
+const WORKER_SEND_HELP: &str = r#"mx worker send NAME TEXT — type a message into a worker
+
+Usage:
+  mx worker send NAME TEXT
+
+TEXT is sent as keys followed by enter, so it can answer a harness that is
+waiting on a prompt.
+"#;
+
+const WORKER_CAPTURE_HELP: &str = r#"mx worker capture NAME [--lines N] [--json] — read a worker's terminal
+
+Usage:
+  mx worker capture NAME [--lines N] [--json]
+
+--lines N (default 80) limits how much scrollback is read. The capture still
+works after the harness exits: remain-on-exit keeps the final output visible.
+--json returns name, session, status and output.
+"#;
+
+const WORKER_INBOX_HELP: &str = r#"mx worker inbox — read what a worker wrote to its outbox
+
+Usage:
+  mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
+
+A sandboxed worker appends one JSON value per line to
+<dir>/sandbox/<name>/OUTBOX.jsonl. The inbox returns the complete lines that
+appeared since the last read and stores its position in
+.multiplexeur/workers/<stem>.inbox.cursor, so nothing is returned twice.
+
+  --all     every worker that has an outbox; --json returns a dict per worker
+  --json    machine-readable output
+  --since   replay from a cursor without moving the stored one
+  --reset   start over from the beginning
+
+A half-written line (no newline yet) waits. A malformed line comes back with
+"json": null and raises "skipped". A missing file reads as empty, and a
+truncated one resets the cursor with a warning.
+"#;
+
+const WORKER_MESSAGES_HELP: &str = r#"mx worker messages — read what callers messaged a worker
+
+Usage:
+  mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
+
+Every message `mx worker send` (and every mx messaging tool) delivers to a
+worker is appended to .multiplexeur/workers/<stem>.messages.jsonl, one JSON
+line per message: {"ts":..., "from":..., "to":..., "text":..., "kind":"message"}.
+This reads that log back. The cursor discipline is the inbox's: a plain read
+advances the stored position (.multiplexeur/workers/<stem>.messages.cursor),
+--since replays from a cursor without consuming, --reset starts over.
+
+  --all     every worker that has a message log; --json returns a dict per worker
+  --json    machine-readable output
+  --since   replay from a cursor without moving the stored one
+  --reset   start over from the beginning
+
+A failed send writes nothing: the log records deliveries, not intents. Run
+inside a worker, it is gated like read_worker (the `messages` arm of the
+CLI gate).
+"#;
+
+const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — one message to every live worker of a scope
+
+Usage:
+  mx worker broadcast --objective NAME MESSAGE
+  mx worker broadcast --parent NAME MESSAGE
+
+--objective addresses every live worker spawned for that objective;
+--parent addresses every live direct child of that worker. The caller and
+its ancestors are never targets (run from a worker, the caller is excluded
+by name; the orchestrator's plain CLI has no exclusion). A scope that
+matches nothing is an error, matching wait_workers. Dead workers are
+reported as "NAME: not running" in the Failed list instead of being
+skipped. The per-worker sends run concurrently (at most 8 at a time), so a
+wide fan-out does not pay the per-message Enter gap serially.
+
+The report is "Delivered to: ... Failed: ..."; exit code 1 when nothing was
+delivered. Run inside a worker, it is gated like message_objective.
+"#;
+
+const WORKER_STATUS_HELP: &str = r#"mx worker status — update a worker's status
+
+Usage:
+  mx worker status NAME STATE      running|waiting|done|error|paused|killed
+  mx worker status STATE           from inside a worker: uses MX_AGENT/MX_WORKER
+
+A worker reports completion with: mx worker status done
+
+This sets a status and nothing else. To report a result your parent can read
+back, use `mx worker submit-result` instead: it records the status and appends
+one structured line to your outbox.
+"#;
+
+pub(crate) const OBJECTIVE_HELP: &str = r#"mx objective — the shared goal a set of workers answers to
+
+Usage:
+  mx objective list [--json]         list objectives and how many workers share them
+  mx objective show NAME             print one objective's document
+  mx objective write NAME [TEXT...]  create or replace it (--stdin to pipe, --force)
+  mx objective rm NAME               delete the document (workers keep the slug)
+
+An objective is a slug plus one Markdown file:
+  .multiplexeur/objectives/<slug>.md
+
+`mx worker spawn --objective NAME` records the slug on the worker and folds the
+document into its brief, so every worker of a team starts from the same text
+instead of from a task string repeated by hand. The file is written by the
+orchestrator and read at spawn time: rewriting it does not change a team that is
+already running. The slug is lowercased, non-alphanumerics become dashes, and
+`--objective` accepts any spelling of the same name.
+"#;
+
+pub(crate) const FEEDBACK_HELP: &str = r#"mx feedback — the machine-wide problem box
+
+Usage:
+  mx feedback report --feedback TEXT [--context TEXT] [--stdin]
+  mx feedback list [--json] [--limit N]
+  mx feedback path
+
+`report_feedback` (MCP) and `mx feedback report` (CLI) are the same channel: one
+JSON line appended to a single file on this machine. Reports from every project
+land there, so they survive a worktree being removed. Each line carries what
+went wrong, the context the agent supplied, and the worker, parent, project,
+session and harness mx already knows.
+
+Options for report:
+  --feedback TEXT   what went wrong (required unless --stdin)
+  --context TEXT    what the agent had at the time: task, files, error, attempt
+  --stdin           read --feedback from standard input (multiline allowed)
+
+Options for list:
+  --json            print a JSON array instead of readable blocks
+  --limit N         show only the last N reports
+
+The file is $XDG_DATA_HOME/multiplexeur/feedback.jsonl, or
+~/.local/share/multiplexeur/feedback.jsonl. `mx feedback path` prints the exact
+path and MX_FEEDBACK_FILE overrides it. This channel is always available, even
+to workers with `--mx-tools none`.
+"#;
+
+const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — report a result to your parent
+
+Usage:
+  mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B]
+                          [--blocked TEXT] [--stdin]
+  mx worker submit-result NAME ...        report about another worker
+
+Appends one line to the worker's outbox
+(<dir>/sandbox/<name>/OUTBOX.jsonl) and sets the status: `--ok` (the default)
+sets `done`, `--fail` sets `error`. The parent reads it with
+`mx worker inbox NAME` (or the `read_worker` tool with `inbox: true`), which
+returns each line exactly once.
+
+Options:
+  --ok, --fail         whether the work succeeded (default: --ok)
+  --summary TEXT       what you did, in one line
+  --files A,B          files you changed, comma separated
+  --blocked TEXT       what stopped you, if anything
+  --stdin              read --summary from standard input (multiline allowed)
+
+The line is JSON: {"kind":"result","ok":true,"status":"done","summary":...,
+"files":[...],"blocked":"","at":<epoch>}. A newline inside it is rejected, so
+--stdin collapses line breaks into spaces.
+
+From inside a worker the name is optional: MX_AGENT (or MX_WORKER) is used.
+"#;
+
+const WORKER_WAIT_HELP: &str = r#"mx worker wait [NAME...] [--objective NAME] [--parent NAME]
+                [--idle|--no-idle] [--timeout SEC] — wait until workers finish
+
+Usage:
+  mx worker wait [NAME...] [--objective NAME] [--parent NAME] [--timeout SEC]
+
+Waits for the named workers (all workers when none are named) until they stop
+changing: a worker counts as finished when its status is done/error/killed, or
+when its terminal output has been idle for six seconds. SEC defaults to 45 and
+is capped at 120.
+
+  --objective, -O NAME   wait for every worker of that objective, resolved on
+                         each check, so a member spawned while you wait joins
+                         the watch
+  --parent NAME          wait for the direct children of that worker; an empty
+                         string waits for the root workers
+  --idle / --no-idle     allow or forbid the six-second idle rule
+
+A scoped wait (--objective or --parent) starts with --no-idle: an idle worker
+of a wave is usually one that is thinking, and reporting a wave as done while
+half of it is still working is the mistake the rule causes. Pass --idle to get
+the old behaviour back. A scope that matches no worker at all is an error, not
+a quiet success.
+"#;
+
+const WORKER_RESTART_HELP: &str = r#"mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC]
+
+Usage:
+  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC]
+
+Restarts the worker's harness in the same session. An OMP worker resumes its
+last conversation and a Prime worker resumes its session file; --fresh starts
+a new conversation instead. Omitted options keep the recorded sandbox and tool
+policy; `--sandbox none` lifts the sandbox and `--mx-tools all` restores an
+unrestricted policy where the parent allows it. A child can never widen its
+parent's policy, so a request that would do so fails before the worker is
+stopped. `--mx-tools none` gives the worker no mx tools at all.
+"#;
+
+const WORKER_KILL_HELP: &str = r#"mx worker kill NAME [--forget] — close a worker's session
+
+Usage:
+  mx worker kill NAME [--forget]
+
+Closes the tmux session; the record stays listed until --forget removes it.
+Children of the worker are closed with it. A Prime worker has its resident
+session stopped first.
+"#;
+
+pub(crate) const SANDBOX_HELP: &str = r#"mx sandbox — bubblewrap isolation profiles for workers
+
+A sandbox profile is a [sandboxes.NAME] table in .multiplexeur/config.toml.
+Select one per launch:
+
+  mx worker spawn --name audit --sandbox strict --task "Read the config"
+
+or apply it to every worker with general.default_sandbox. "mx worker spawn
+--sandbox none" launches a single worker without isolation.
+
+   mx sandbox test [NAME] [--json]   start a throwaway worker in every
+                                     profile (or NAME) and report what the
+                                     isolation actually does
+
+  [sandboxes.strict]
+  command = "bwrap"
+  read_only = ["/"]
+  writable = ["{dir}", "{home}/.codex"]
+  network = true
+  # network = "filtered"     # own namespace + egress allowlist
+  # allow_domains = ["pypi.org", "files.pythonhosted.org"]
+  devices = true
+  unshare_user = false
+  unshare_cgroup = false
+  mask_sockets = true
+  protect_repo = true
+  extra_args = []
+
+mx always mounts the worker's directory and the tmux socket read-write, and
+.multiplexeur read-only; list the harness state directories a worker needs in
+writable. A worker's record (and its mx_tools policy) therefore cannot be
+edited from inside the sandbox. The only writable exception is the caller's
+own status channel, used by `mx worker status done`; the host merges it.
+Placeholders: {dir}, {root}, {home}, {session}, {name}, {uid}, {runtime}.
+A profile with network = false is checked before tmux starts, so a host that
+forbids network namespaces fails the launch with an explicit message instead
+of running unsandboxed. network = "filtered" gives the worker its own
+namespace plus a veth pair and an nftables table that allow TCP:443 only to
+the resolved addresses of allow_domains, plus DNS to the host resolver; a
+connection to loopback, RFC1918 or link-local space is dropped. An empty
+allow_domains behaves exactly like network = false. The filter needs `ip`,
+`nft` and CAP_NET_ADMIN and is removed when the worker is killed.
+mx doctor reports the wrapper binary and the network probe for every profile.
+
+Two protections are on by default. mask_sockets mounts over the host sockets
+that hand out privileges (the systemd/D-Bus user bus, docker, podman,
+containerd, the system bus): "systemd-run --user" otherwise runs a command on
+the host, outside the sandbox. protect_repo keeps .git/config, .git/hooks, a
+worktree's .git file and .env files read-only inside every writable directory,
+so a worker cannot leave a hook or a config for the next command the user runs
+there. Masking only touches paths that exist: bubblewrap creates a missing
+mount point and leaves it behind on the host.
+
+devices mounts bubblewrap's private /dev and a private /proc after the
+recursive read-only bind (mounts are applied in order; mounted earlier they
+are replaced by the host's). unshare_user adds --unshare-user
+--disable-userns so a worker cannot build a user namespace inside the
+sandbox; it is off by default because it also stops bubblewrap itself from
+running inside the sandbox, and some harnesses wrap their own commands.
+unshare_cgroup adds --unshare-cgroup-try. --new-session stays off: it closes
+TIOCSTI but also removes /dev/tty, which harnesses need.
+
+Not implemented yet: --deadline/--warn-at, mx worker spawn --brief, and purging
+a worker's files (mx worker rm --purge).
+mx sandbox test and "mx doctor" are the checks that exist today.
+"#;
+
+const INIT_HELP: &str = r#"mx init — write .multiplexeur/config.toml and .multiplexeur/ORCHESTRATOR.md
+
+An existing valid config is kept. If the file no longer parses, mx saves a
+config.toml.invalid backup and writes a fresh one.
+"#;
+
+const INSTALL_HELP: &str = r#"mx install claude|codex|prime|pi|omp|freepi|freebuff
+
+Writes mx's wiring into that harness's own configuration, so mx works outside
+a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
+for Codex, the user-level settings.json for Prime, .pi/ for Pi, .pi/mcp.json
+plus a free-pi trust entry for free-pi, .agents/mcp.json for Freebuff and
+.omp/extensions/ for OMP.
+"#;
+
+const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, sandbox wrappers and worker state
+"#;
+
+const LOG_HELP: &str = r#"mx log — read the project diagnostics log
+
+Usage:
+  mx log [--lines N] [--json] [--path]
+
+Every failure mx reports — a command that exits non-zero, a warning from a
+spawn or an inbox read, a dashboard action that did not stick, an MCP tool
+error — is appended to .multiplexeur/mx.log, one line per event:
+
+  2026-11-15T14:57:06Z pid=4242 v=0.1.0 cmd=worker spawn error spawn tmux ...
+
+The file rotates to mx.log.1 at 1 MiB, so the newest problems are always the
+ones present. The log is written only when .multiplexeur already exists.
+
+  --lines N (default 40)  how many trailing entries to print
+  --json                  {"path": ..., "lines": [...]}
+  --path                  print the log file path only
+"#;
+
+const CONFIG_HELP: &str = r#"mx config — show the project root, the config files and every harness
+
+Prints the project root, the project and global config.toml paths, the default
+harness and session prefix, then one row per configured harness with its
+label, whether its command is installed and that command.
+"#;
+
+const RESTORE_HELP: &str = r#"mx restore — recreate workers whose tmux session vanished
+
+Sessions that are still alive are left untouched, and done/killed records are
+skipped. Parents are restored before their children, so the dashboard tree is
+rebuilt in order. Set general.restore_on_start to run it with the dashboard.
+"#;
+
+pub(crate) const MCP_HELP: &str = r#"mx mcp — mx's MCP server and its wiring
+
+Usage:
+  mx mcp          run the MCP server on stdio (harnesses start this themselves)
+  mx mcp install  prepare the MCP wiring for every configured harness
+
+The tools are spawn_worker, spawn_team, wait_workers, list_workers,
+read_worker, message_worker, message_parent, message_children and
+set_worker_status.
+spawn_worker accepts name, task, harness, directory, sandbox, mx_tools and
+objective. spawn_team accepts the same spec-level arguments plus a workers array
+and starts the whole team in one call. read_worker takes inbox: true to read a
+worker's reports instead of its terminal, and wait_workers takes an objective or
+a parent to join a whole group.
+"#;
+
+const DASHBOARD_HELP: &str = r#"mx — the worker dashboard
+
+j/k move, enter attaches to a session, / filters the list by name, harness,
+status or task, enter applies the filter and esc clears it, ? shows the keys,
+n creates a worker, r restarts, d marks done, p pauses, x closes the session
+(history stays listed), X deletes the record permanently, q quits. The preview
+keeps the whole capture: pgup/pgdn scroll it a page and home/end jump to the
+oldest line and back to the live tail. L opens .multiplexeur/mx.log, the
+dashboard's own log, with the same scroll keys; L, esc or q closes it. It
+refreshes every two seconds.
+"#;
+
+const BACK_HELP: &str = r#"mx back — return to the orchestrator session
+
+Usage:
+  mx back [SESSION]
+
+Inside a worker, mx back switches to general.orchestrator_session (or the
+MX_ORCHESTRATOR the worker was launched with). The tmux return key does the
+same.
+"#;
+
+/// Page for `mx orchestrator-prompt`. Its alias `prompt` had none, so
+/// `mx help prompt` printed the generic overview while `mx prompt --help`
+/// silently ran the command and dumped the notes instead of answering.
+const ORCHESTRATOR_PROMPT_HELP: &str = r#"mx orchestrator-prompt — print notes meant for the orchestrator
+
+Usage:
+  mx orchestrator-prompt
+  mx prompt                  alias
+
+Prints the delegation notes mx would give your orchestrator session: how to
+spawn workers, how to read them back, and what the dashboard shows. `mx init`
+writes the same text to .multiplexeur/ORCHESTRATOR.md.
+"#;
+
+/// Map a command path to its help page. "None" means the path is not a
+/// command mx knows, and the caller falls back to the generic overview.
+pub(crate) fn command_help(path: &[&str]) -> Option<String> {
+    let first = path.first().copied()?;
+    let second = path.get(1).copied();
+    let page = match (first, second) {
+        ("worker" | "workers", Some("spawn" | "new" | "start")) => WORKER_SPAWN_HELP,
+        ("worker" | "workers", Some("spawn-team" | "spawn_team" | "team")) => {
+            WORKER_SPAWN_TEAM_HELP
+        }
+        ("worker" | "workers", Some("list" | "ls")) => WORKER_LIST_HELP,
+        ("worker" | "workers", Some("children")) => WORKER_CHILDREN_HELP,
+        ("worker" | "workers", Some("open" | "attach" | "go")) => WORKER_OPEN_HELP,
+        ("worker" | "workers", Some("send" | "message")) => WORKER_SEND_HELP,
+        ("worker" | "workers", Some("capture" | "tail" | "read")) => WORKER_CAPTURE_HELP,
+        ("worker" | "workers", Some("inbox")) => WORKER_INBOX_HELP,
+        ("worker" | "workers", Some("messages")) => WORKER_MESSAGES_HELP,
+        ("worker" | "workers", Some("broadcast")) => WORKER_BROADCAST_HELP,
+        ("worker" | "workers", Some("status")) => WORKER_STATUS_HELP,
+        ("worker" | "workers", Some("submit-result" | "submit_result" | "submit")) => {
+            WORKER_SUBMIT_HELP
+        }
+        ("worker" | "workers", Some("wait")) => WORKER_WAIT_HELP,
+        ("worker" | "workers", Some("restart")) => WORKER_RESTART_HELP,
+        ("worker" | "workers", Some("kill" | "rm" | "delete")) => WORKER_KILL_HELP,
+        ("worker" | "workers", _) => WORKER_HELP,
+        ("sandbox", _) => SANDBOX_HELP,
+        ("objective", _) => OBJECTIVE_HELP,
+        ("feedback", _) => FEEDBACK_HELP,
+        ("spawn" | "new", _) => WORKER_SPAWN_HELP,
+        ("list" | "ls", _) => WORKER_LIST_HELP,
+        ("open" | "attach" | "go", _) => WORKER_OPEN_HELP,
+        ("send", _) => WORKER_SEND_HELP,
+        ("capture" | "tail", _) => WORKER_CAPTURE_HELP,
+        ("read", _) => WORKER_CAPTURE_HELP,
+        ("message", _) => WORKER_SEND_HELP,
+        ("status", _) => WORKER_STATUS_HELP,
+        ("wait", _) => WORKER_WAIT_HELP,
+        ("restart", _) => WORKER_RESTART_HELP,
+        ("kill" | "rm" | "delete", _) => WORKER_KILL_HELP,
+        ("init", _) => INIT_HELP,
+        ("log" | "logs", _) => LOG_HELP,
+        ("install", _) => INSTALL_HELP,
+        ("doctor", _) => DOCTOR_HELP,
+        ("config", _) => CONFIG_HELP,
+        ("restore", _) => RESTORE_HELP,
+        ("mcp", _) => MCP_HELP,
+        ("tui" | "dashboard", _) => DASHBOARD_HELP,
+        ("back" | "home", _) => BACK_HELP,
+        ("orchestrator-prompt" | "prompt", _) => ORCHESTRATOR_PROMPT_HELP,
+        _ => return None,
+    };
+    Some(page.to_string())
+}
+
+pub(crate) fn command_path(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// `mx mcp` consumes only `--self NAME` and `--parent NAME`; anything else is a
+/// typo, and starting a stdio server for `mx mcp installl` would look like a
+/// success while doing nothing.
+pub(crate) fn unknown_mcp_arg(tail: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--self" | "--parent" => i += 2,
+            _ => return Some(tail[i].clone()),
+        }
+    }
+    None
+}
+
+/// Explain the subcommands agents expect from the broader mx specification.
+/// Answering "unknown subcommand" alone reads like a typo; naming the feature
+/// as not-yet-implemented is what stops a source dive.
+pub(crate) fn unimplemented_worker_hint(sub: &str) -> &'static str {
+    match sub {
+        "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
+        "test" => "\n\n  not implemented; check a profile with mx sandbox test PROFILE",
+        _ => "",
+    }
+}
+
+/// "mx COMMAND --help" is how an agent learns the real option list. Answering
+/// with the generic index instead is what sent agents into mx's source tree.
+/// "mx help COMMAND" is handled separately, at the top of run().
+pub(crate) fn help_request(args: &[String]) -> Option<String> {
+    let flag = args.iter().position(|a| a == "--help" || a == "-h")?;
+    match args[..flag].len() {
+        // "mx --root DIR --help": the flag is the whole request.
+        0 => Some(HELP.to_string()),
+        // The flag must sit directly after a command path. Past that it is
+        // payload text: "mx worker send NAME --help" is a message, not a query.
+        1 | 2 => command_help(&command_path(&args[..flag])),
+        _ => None,
+    }
+}
+

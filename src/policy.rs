@@ -282,6 +282,10 @@ pub fn tool_for_command<'a>(
             (Some(target), Some(parent)) if target == parent => Some("message_parent"),
             _ => Some("message_worker"),
         },
+        // restart and kill have no MCP tool (the MCP surface deliberately has
+        // neither a restart nor a fresh flag), so there is nothing to gate
+        // them as: a restricted worker must not stop or relaunch its parent's
+        // sessions. They fall through to `None` like the unmapped verbs.
         _ => None,
     }
 }

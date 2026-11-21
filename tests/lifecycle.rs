@@ -1,0 +1,700 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use common::*;
+#[test]
+fn spawn_never_records_a_worker_as_orchestrator() {
+    let p = Project::new("orchestrator");
+    write_config(&p.dir);
+    // The user's own session, which mx does not manage.
+    fs::write(p.dir.join("sessions"), "work\n").unwrap();
+    let tmux_env = [("TMUX", "/tmp/tmux-1000/default,1,0")];
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "lead", "--task", "x"],
+        &tmux_env,
+    );
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "second", "--task", "y"],
+        &tmux_env,
+    );
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"orchestrator\":\"work\""), "{json}");
+    assert!(!json.contains("\"orchestrator\":\"mx-lead\""), "{json}");
+    assert!(!json.contains("\"orchestrator\":\"mx-second\""), "{json}");
+}
+
+/// `mx worker send` reports success once tmux accepted the bytes, but a
+/// harness TUI reads the text and the Enter in the same batch and drops the
+/// Enter: the message parks in the composer while mx exits 0. Measured on
+/// codex 0.169: one send in six lost back-to-back, five of thirteen in one
+/// session. The regression guard is the gap between the text and the Enter.
+#[test]
+fn send_keeps_text_and_enter_in_separate_reads() {
+    let p = Project::new("send-gap");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let stamps = |dir: &Path| -> Vec<String> {
+        fs::read_to_string(dir.join("stamps.log"))
+            .unwrap()
+            .lines()
+            .map(|l| l.to_string())
+            .collect()
+    };
+    let gap_ms = |a: &str, b: &str| -> u128 {
+        let at = |line: &str| {
+            line.split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<u128>()
+                .unwrap()
+        };
+        (at(b) - at(a)) / 1_000_000
+    };
+
+    let (ok, _, err) = p.run(&["worker", "send", "lead", "ping"]);
+    assert!(ok, "{err}");
+    let log = p.logged();
+    assert!(log.contains("send-keys -t =mx-lead: -l -- ping"), "{log}");
+    let lines = stamps(&p.dir);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("ping"), "{lines:?}");
+    assert!(lines[1].ends_with("Enter"), "{lines:?}");
+    let gap = gap_ms(&lines[0], &lines[1]);
+    assert!(
+        gap >= 50,
+        "text and Enter hit the pane {gap} ms apart: {lines:?}"
+    );
+
+    // The multiline path pastes a bracketed block; the submitting Enter must
+    // stay a separate read there too, or the block parks unsent.
+    let (ok, _, err) = p.run(&["worker", "send", "lead", "one\ntwo"]);
+    assert!(ok, "{err}");
+    let log = p.logged();
+    assert!(log.contains("paste-buffer -d -p -b"), "{log}");
+    let lines = stamps(&p.dir);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[2].contains("paste-buffer"), "{lines:?}");
+    assert!(lines[3].ends_with("Enter"), "{lines:?}");
+    let gap = gap_ms(&lines[2], &lines[3]);
+    assert!(
+        gap >= 50,
+        "paste and Enter hit the pane {gap} ms apart: {lines:?}"
+    );
+}
+
+#[test]
+fn spawn_is_idempotent_and_validates_names() {
+    let p = Project::new("validation");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "same", "--task", "one"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["spawn", "--name", "same", "--task", "two"]);
+    assert!(!ok);
+    assert!(err.contains("already exists"));
+    let (ok, _, err) = p.run(&["spawn", "--name", "x", "--harness", "nope"]);
+    assert!(!ok);
+    assert!(err.contains("unknown harness"));
+    let (ok, _, err) = p.run(&["status", "same", "bogus"]);
+    assert!(!ok);
+    assert!(err.contains("invalid status"));
+}
+
+#[test]
+fn restart_recreates_the_same_agent() {
+    let p = Project::new("restart");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "worker", "--task", "do it"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["restart", "worker"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("worker restarted"));
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert_eq!(out.matches("\"name\":\"worker\"").count(), 1);
+    assert!(p.logged().matches("new-session -d -s mx-worker").count() >= 2);
+}
+
+#[test]
+fn list_json_exposes_the_parent_tree_shape() {
+    let p = Project::new("json-parent");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let out = Command::new(mx())
+        .args(["worker", "spawn", "--name", "child", "--task", "y"])
+        .current_dir(&p.dir)
+        .env_remove("MX_TOOLS")
+        .env_remove("MX_PARENT")
+        .env_remove("MX_TMUX_SOCKET")
+        .env(
+            "PATH",
+            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("MX_AGENT", "lead")
+        .env("MX_PROJECT", &p.dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    let parsed = Command::new("python3")
+        .args(["-c", "import json,sys; json.load(sys.stdin)"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(json.as_bytes())?;
+            child.wait()
+        })
+        .unwrap();
+    assert!(parsed.success(), "invalid JSON: {json}");
+    assert!(json.contains("\"parent\":\"lead\""), "{json}");
+    assert!(json.contains("\"depth\":1"), "{json}");
+    assert!(json.contains("\"socket\":"), "{json}");
+}
+
+#[test]
+fn status_done_can_infer_agent_from_environment() {
+    let p = Project::new("env");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "envagent", "--task", "x"]);
+    assert!(ok, "{err}");
+    let out = Command::new(mx())
+        .args(["status", "done"])
+        .current_dir(&p.dir)
+        .env_remove("MX_TOOLS")
+        .env_remove("MX_PARENT")
+        .env_remove("MX_TMUX_SOCKET")
+        .env("MX_AGENT", "envagent")
+        .env("MX_PROJECT", &p.dir)
+        .env(
+            "PATH",
+            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert!(out.contains("\"status\":\"done\""));
+}
+
+#[test]
+fn kill_without_forget_keeps_the_record_and_forget_removes_it() {
+    let p = Project::new("forget");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "gone", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    let (ok, _, err) = p.run(&["kill", "gone"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert!(out.contains("\"name\":\"gone\""));
+    assert!(out.contains("\"status\":\"killed\""));
+
+    let (ok, _, err) = p.run(&["spawn", "--name", "gone2", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["kill", "gone2", "--forget"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert!(!out.contains("\"name\":\"gone2\""));
+    assert!(!p
+        .dir
+        .join(".multiplexeur/workers")
+        .read_dir()
+        .unwrap()
+        .any(|e| {
+            e.ok()
+                .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("gone2")))
+                .unwrap_or(false)
+        }));
+}
+
+#[test]
+fn deleting_a_parent_deletes_its_children() {
+    let p = Project::new("cascade");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let parent_env = [("MX_AGENT", "lead")];
+    for name in ["child", "grand"] {
+        let mut cmd = Command::new(mx());
+        cmd.args(["worker", "spawn", "--name", name, "--task", "x"])
+            .current_dir(&p.dir)
+            .env_remove("MX_TOOLS")
+            .env_remove("MX_TMUX_SOCKET")
+            .env(
+                "PATH",
+                format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("MX_PROJECT", &p.dir)
+            .env("MX_AGENT", if name == "child" { "lead" } else { "child" });
+        let _ = &parent_env;
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.is_empty());
+    let (ok, _, err) = p.run(&["worker", "kill", "lead", "--forget"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"lead\""), "{json}");
+    assert!(!json.contains("\"name\":\"child\""), "{json}");
+    assert!(!json.contains("\"name\":\"grand\""), "{json}");
+}
+
+/// A worker that spawns another must be its direct parent. Reading the
+/// caller parent instead attached the grandchild to the lead.
+#[test]
+fn restore_keeps_a_root_worker_rooted() {
+    let p = Project::new("restore-root");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "child", "--task", "x"],
+        &[("MX_AGENT", "lead")],
+    );
+    assert!(ok, "{err}");
+    // Simulate a reboot, then restore while an unrelated worker identity is
+    // present in the environment (as it would be inside a harness session).
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let (ok, out, err) = p.run_env(&["restore"], &[("MX_WORKER", "child")]);
+    assert!(ok, "{err}\n{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    let lead = json
+        .split("{\"name\":\"lead\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("lead missing: {json}"));
+    assert!(lead.contains("\"parent\":\"\""), "{lead}");
+    assert!(lead.contains("\"depth\":0"), "{lead}");
+}
+
+#[test]
+fn restore_recreates_only_missing_live_workers() {
+    let p = Project::new("restore");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alive", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "dead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "finished", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "status", "finished", "done"]);
+    assert!(ok, "{err}");
+
+    // Simulate a reboot: the tmux server lost every session except one.
+    fs::write(p.dir.join("sessions"), "mx-alive\n").unwrap();
+    let (ok, out, err) = p.run(&["restore"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("dead"), "{out}");
+    assert!(!out.contains("alive"), "{out}");
+    assert!(!out.contains("finished"), "{out}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(sessions.contains("mx-dead"));
+    assert!(!sessions.contains("mx-finished"));
+    let log = p.logged();
+    assert_eq!(log.matches("new-session -d -s mx-alive").count(), 1);
+}
+
+#[test]
+fn forget_removes_a_record_whose_filename_was_renamed() {
+    let p = Project::new("renamed");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "legacy", "--task", "x"]);
+    assert!(ok, "{err}");
+    let dir = p.dir.join(".multiplexeur/workers");
+    let original = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_str().unwrap().starts_with("legacy"))
+        .unwrap()
+        .path();
+    std::fs::rename(&original, dir.join("unrelated-name.json")).unwrap();
+
+    let (ok, _, err) = p.run(&["kill", "legacy", "--forget"]);
+    assert!(ok, "{err}");
+    assert!(!dir.join("unrelated-name.json").exists());
+}
+
+#[test]
+fn long_names_do_not_collide_on_session_names() {
+    let p = Project::new("collision");
+    write_config(&p.dir);
+    let a = "reviewer-with-a-very-long-shared-prefix-alpha";
+    let b = "reviewer-with-a-very-long-shared-prefix-bravo";
+    let (ok, out_a, err) = p.run(&["spawn", "--name", a, "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, out_b, err) = p.run(&["spawn", "--name", b, "--task", "y"]);
+    assert!(ok, "{err}");
+    assert_ne!(
+        out_a.split_whitespace().next(),
+        out_b.split_whitespace().next()
+    );
+    let (_, json, _) = p.run(&["list", "--json"]);
+    assert_eq!(json.matches("\"name\":").count(), 2);
+}
+
+#[test]
+fn explicit_status_survives_a_stopped_session() {
+    let p = Project::new("status");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "finished", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["status", "finished", "done"]);
+    assert!(ok, "{err}");
+    // Simulate the session disappearing outside mx (crash, manual kill).
+    std::fs::write(p.dir.join("sessions"), "").unwrap();
+    let (_, out, _) = p.run(&["list", "--json"]);
+    assert!(out.contains("\"status\":\"done\""), "{out}");
+}
+
+/// A harness subagent can lose MX_AGENT but keeps MX_WORKER. Reporting
+/// completion must still resolve the worker instead of failing usage.
+#[test]
+fn status_done_falls_back_to_mx_worker() {
+    let p = Project::new("status-worker-env");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "solo", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run_env(&["worker", "status", "done"], &[("MX_WORKER", "solo")]);
+    assert!(ok, "{err}");
+    assert!(out.contains("solo done"), "{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"done\""), "{json}");
+}
+
+#[test]
+fn kill_flag_before_the_name_still_forgets() {
+    let p = Project::new("forget-order");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "ghost", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "kill", "--forget", "ghost"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!out.contains("\"name\":\"ghost\""), "{out}");
+    assert!(
+        !p.dir
+            .join(".multiplexeur/workers")
+            .read_dir()
+            .unwrap()
+            .any(|e| e
+                .ok()
+                .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("ghost")))
+                .unwrap_or(false)),
+        "the record file survived"
+    );
+}
+
+/// The legacy spellings used to dispatch straight to cmd_list/cmd_kill, so a
+/// restricted worker could read and kill through them.
+#[test]
+fn wait_rejects_an_unknown_worker_name() {
+    let p = Project::new("wait-unknown");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "known", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "wait", "typo", "--timeout", "1"]);
+    assert!(!ok);
+    assert!(err.contains("unknown worker"), "{err}");
+}
+
+/// `--root=/dir` was treated as an unknown command.
+#[test]
+fn root_equals_form_is_accepted() {
+    let p = Project::new("root-eq");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[&format!("--root={}", p.dir.display()), "worker", "list"]);
+    assert!(ok, "{err}");
+}
+
+/// Non-Latin names slugify to nothing, so without a hash suffix the second
+/// spawn collided on the tmux session of the first.
+#[test]
+fn non_latin_names_do_not_share_a_session() {
+    let p = Project::new("unicode-slug");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "日本語", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "中文", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert_eq!(json.matches("mx-agent-").count(), 2, "{json}");
+}
+
+/// The options scan used to reject `kill --weird` outright, so a worker
+/// whose name starts with two dashes could never be closed.
+#[test]
+fn kill_accepts_a_worker_name_that_starts_with_dashes() {
+    let p = Project::new("kill-dash");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "--weird", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "kill", "--weird"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"killed\""), "{json}");
+    // The flag-first order must still work for such a name too.
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "--weird2", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "kill", "--forget", "--weird2"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("--weird2"), "{json}");
+}
+
+/// `--root=/path` inside a --task used to be stripped from the tail and
+/// silently moved the project the worker was created in.
+#[test]
+fn task_text_containing_the_root_flag_stays_payload() {
+    let p = Project::new("task-root");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "t1",
+        "--task",
+        "--root=/tmp/other",
+    ]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"--root=/tmp/other\""), "{json}");
+    // And the record stayed in this project rather than /tmp/other.
+    assert!(json.contains(p.dir.to_str().unwrap()), "{json}");
+}
+
+/// The grace period must expire: a typo fails after ~2s, not after the
+/// whole timeout, and a name that appears while waiting succeeds.
+#[test]
+fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
+    let p = Project::new("wait-grace");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "known", "--task", "x"]);
+    assert!(ok, "{err}");
+    let started = std::time::Instant::now();
+    let (ok, _, err) = p.run(&["worker", "wait", "typo", "--timeout", "30"]);
+    assert!(!ok);
+    assert!(err.contains("unknown worker"), "{err}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "typo took {:?}",
+        started.elapsed()
+    );
+    // A worker spawned while the wait is running is accepted.
+    let dir = p.dir.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let state = std::fs::read_to_string(dir.join("sessions")).unwrap_or_default();
+        std::fs::write(dir.join("sessions"), format!("{state}mx-late\n")).unwrap();
+        let mut record = dir.join(".multiplexeur/workers/late-0000000000000000.json");
+        if let Ok(entries) = dir.join(".multiplexeur/workers").read_dir() {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("late") {
+                    record = entry.path();
+                }
+            }
+        }
+        std::fs::write(
+            &record,
+            r#"{"name":"late","harness":"claude","task":"x","dir":"/tmp","session":"mx-late","created":1,"updated":1,"status":"waiting","orchestrator":"","parent":"","depth":0,"socket":"","sandbox":"","mx_tools":null}"#,
+        )
+        .unwrap();
+    });
+    let (ok, out, err) = p.run(&["worker", "wait", "late", "--timeout", "20"]);
+    handle.join().unwrap();
+    assert!(ok, "{err}");
+    assert!(!err.contains("unknown worker"), "{err}");
+    assert!(out.contains("late"), "{out}");
+}
+
+/// `mx help prompt` printed the generic overview while `mx prompt --help`
+/// silently ran the command. Both must answer with the page now.
+#[test]
+fn orchestrator_prompt_has_a_help_page() {
+    let p = Project::new("prompt-help");
+    let (ok, out, err) = p.run(&["help", "prompt"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("orchestrator-prompt"), "{out}");
+    let (ok, out, err) = p.run(&["orchestrator-prompt", "--help"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("Usage:") && out.contains("orchestrator-prompt"),
+        "{out}"
+    );
+}
+#[test]
+fn worker_children_returns_only_direct_children() {
+    let p = Project::new("children");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let lead = [("MX_AGENT", "lead")];
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "child", "--task", "y"],
+        &lead,
+    );
+    assert!(ok, "{err}");
+    let child = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "grand", "--task", "z"],
+        &child,
+    );
+    assert!(ok, "{err}");
+    let (ok, json, err) = p.run_env(&["worker", "children", "--json"], &lead);
+    assert!(ok, "{err}");
+    assert!(json.contains("\"name\":\"child\""), "{json}");
+    assert!(!json.contains("\"name\":\"grand\""), "{json}");
+    let (ok, _, err) = p.run_env(&["worker", "children"], &[("MX_AGENT", "child")]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "restricted",
+            "--task",
+            "w",
+            "--mx-tools",
+            "message_parent",
+        ],
+        &lead,
+    );
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(&["worker", "children"], &[("MX_AGENT", "restricted")]);
+    assert!(!ok);
+    assert!(err.contains("message_children"), "{err}");
+}
+
+/// An empty allowlist must survive serialization, the env channel and a
+/// restart: the record keeps `[]` and the CLI gate denies every tool.
+#[test]
+fn mx_tools_none_is_an_explicit_empty_policy() {
+    let p = Project::new("policy-none");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "quiet",
+        "--task",
+        "x",
+        "--mx-tools",
+        "none",
+    ]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"mx_tools\":[]"), "{json}");
+    assert!(p.logged().contains("MX_TOOLS none"), "{}", p.logged());
+
+    let env = [("MX_AGENT", "quiet")];
+    let (ok, _, err) = p.run_env(&["worker", "list"], &env);
+    assert!(!ok);
+    assert!(err.contains("restricted to: none"), "{err}");
+
+    let (ok, _, err) = p.run(&["worker", "restart", "quiet"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"mx_tools\":[]"), "{json}");
+}
+
+/// The launch wiring must pin the tmux socket for Claude (inside its generated
+/// MCP file) and Codex (inline in `-c`), so a non-default `--socket` works.
+#[test]
+fn failed_restart_validates_before_stopping_and_keeps_the_record() {
+    let p = Project::new("restart-validate");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "keep", "--task", "x"]);
+    assert!(ok, "{err}");
+    let before = p.logged();
+    let (ok, _, err) = p.run(&["worker", "restart", "keep", "--sandbox", "typo"]);
+    assert!(!ok);
+    assert!(err.contains("unknown sandbox"), "{err}");
+    assert_eq!(before, p.logged(), "a failed restart touched tmux");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"name\":\"keep\""), "{json}");
+    assert!(!json.contains("typo"), "{json}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(sessions.contains("mx-keep"), "{sessions}");
+}
+
+#[test]
+fn restore_skips_a_paused_worker() {
+    let p = Project::new("restore-paused");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "pausedw", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "status", "pausedw", "paused"]);
+    assert!(ok, "{err}");
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let (ok, out, err) = p.run(&["restore"]);
+    assert!(ok, "{err}\n{out}");
+    assert!(!out.contains("pausedw"), "{out}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(!sessions.contains("mx-pausedw"), "{sessions}");
+}
+
+/// A vanished session is finished, not a quiet success with a `running` label.
+#[test]
+fn wait_reports_an_exited_worker_as_finished() {
+    let p = Project::new("wait-exited");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "gone", "--task", "x"]);
+    assert!(ok, "{err}");
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let (ok, out, err) = p.run(&["worker", "wait", "gone", "--timeout", "2"]);
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("gone=exited"), "{out}");
+    assert!(out.contains("finished: gone"), "{out}");
+    assert!(!out.contains("gone=running"), "{out}");
+}
+
+#[test]
+fn forget_removes_the_omp_session_directory() {
+    let p = Project::new("omp-forget");
+    write_omp_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alpha", "--task", "x"]);
+    assert!(ok, "{err}");
+    let dir = p.dir.join(".multiplexeur/omp/sessions/mx-alpha");
+    assert!(dir.is_dir(), "OMP session directory was not created");
+    let (ok, _, err) = p.run(&["worker", "kill", "alpha", "--forget"]);
+    assert!(ok, "{err}");
+    assert!(!dir.exists(), "OMP session directory survived --forget");
+}
+
+/// A crash between session creation and the record write leaves an untracked
+/// session. `kill --forget NAME` should still close the derived session.
+#[test]
+fn forget_closes_an_untracked_session_with_no_record() {
+    let p = Project::new("forget-untracked");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "orphan", "--task", "x"]);
+    assert!(ok, "{err}");
+    let workers = p.dir.join(".multiplexeur/workers");
+    for entry in fs::read_dir(&workers).unwrap().flatten() {
+        if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let (ok, _, err) = p.run(&["worker", "kill", "orphan", "--forget"]);
+    assert!(ok, "{err}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(!sessions.contains("mx-orphan"), "{sessions}");
+}

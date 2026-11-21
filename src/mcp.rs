@@ -356,7 +356,7 @@ impl Server {
                 // Same status calculation as `mx worker list --json`. A
                 // tmux-only copy reported a Prime worker as exited when its
                 // daemon session was still working.
-                worker::refresh_statuses(&self.root, Some(&self.cfg), &self.tmux, &mut workers);
+                worker::refresh_statuses(&self.root, Some(&self.cfg), &mut workers);
                 // Same serializer as the CLI list: a second, hand-written
                 // subset silently drifted from the registry and hid
                 // depth/socket from every MCP consumer.
@@ -382,12 +382,8 @@ impl Server {
                 // Refresh before reporting: the registry record alone said
                 // "running" for a dead or vanished session, so a client
                 // checking isError saw success on a worker that was gone.
-                worker::refresh_statuses(
-                    &self.root,
-                    Some(&self.cfg),
-                    &self.tmux,
-                    std::slice::from_mut(&mut a),
-                );
+                worker::refresh_statuses(&self.root, Some(&self.cfg), std::slice::from_mut(&mut a));
+
                 // `inbox: true` reads the structured reports a worker
                 // appended to its OUTBOX.jsonl instead of its terminal. Only
                 // complete new lines come back, and the cursor advances, so a
@@ -670,7 +666,6 @@ impl Server {
                 };
                 crate::worker::wait(
                     &self.root,
-                    &self.tmux,
                     &crate::worker::WaitRequest {
                         names,
                         objective,
@@ -819,9 +814,14 @@ fn policy_for(root: &Path, agent: &str) -> crate::policy::ToolPolicy {
 /// a worker and a built-in subagent. Composed from the canonical rule
 /// (`crate::mcpconfig`) rather than a hand-written paraphrase that could
 /// contradict the brief in the same context window.
+///
+/// The MCP surface has no restart tool and no `--fresh` argument: the handler
+/// always starts a new worker with `fresh: false`. The old sentence pointing
+/// models at `--fresh` sent them hunting for an option that only
+/// `mx worker restart` accepts.
 pub(crate) fn spawn_worker_description() -> String {
     format!(
-        "Start an mx worker. {} For an OMP worker, a restart resumes its conversation unless you pass --fresh.",
+        "Start an mx worker. {}",
         crate::mcpconfig::capability_rule_paragraph()
     )
 }
