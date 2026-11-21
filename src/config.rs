@@ -195,6 +195,10 @@ impl Default for Config {
                     prompt: "{task}".into(),
                     brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
                     resume_args: Vec::new(),
+                    // Claude's documented aliases, newest first.
+                    model_args: vec!["--model".into(), "{model}".into()],
+                    models: vec!["sonnet".into(), "opus".into(), "haiku".into()],
+                    models_command: Vec::new(),
                 },
                 Harness {
                     name: "codex".into(),
@@ -1638,6 +1642,9 @@ mod tests {
             prompt: String::new(),
             brief_args: vec![],
             resume_args: vec![],
+            model_args: vec![],
+            models: vec![],
+            models_command: vec![],
         };
         let vars = Vars {
             name: "r",
