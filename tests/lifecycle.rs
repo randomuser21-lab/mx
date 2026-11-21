@@ -698,3 +698,58 @@ fn forget_closes_an_untracked_session_with_no_record() {
     let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
     assert!(!sessions.contains("mx-orphan"), "{sessions}");
 }
+
+/// `--model` is a spawn-time pin: it must reach the harness command line and
+/// be kept in the record so a restart relaunches the same model.
+#[test]
+fn spawn_pins_the_model_on_the_command_line_and_in_the_record() {
+    let p = Project::new("model-flag");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "alpha", "--model", "sonnet", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(command.contains("--model sonnet"), "{command}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"model\":\"sonnet\""), "{json}");
+
+    // A harness whose launch command takes no model must refuse the flag
+    // instead of silently dropping it.
+    let config = p.dir.join(".multiplexeur/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("\n[harnesses.plain]\ncommand = \"echo\"\nprompt = \"\"\n");
+    fs::write(&config, text).unwrap();
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "beta", "--harness", "plain", "--model", "sonnet",
+        "--task", "y",
+    ]);
+    assert!(!ok, "a model on a harness without model_args must fail");
+    assert!(err.contains("model_args"), "{err}");
+}
+
+/// Model discovery: the static list and the command-driven list both answer,
+/// and an unknown harness fails loudly.
+#[test]
+fn models_lists_a_harness_from_its_command_then_its_static_list() {
+    let p = Project::new("models-cmd");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run(&["models", "claude", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.trim(), r#"{"harness":"claude","models":["sonnet","opus","haiku"]}"#);
+
+    let config = p.dir.join(".multiplexeur/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "\n[harnesses.plain]\ncommand = \"echo\"\nprompt = \"\"\n\
+         models_command = [\"printf\", \"a\\\\nb\\\\n\"]\n",
+    );
+    fs::write(&config, text).unwrap();
+    let (ok, out, err) = p.run(&["models", "plain"]);
+    assert!(ok, "{err}");
+    assert_eq!(out, "a\nb\n");
+
+    let (ok, _, err) = p.run(&["models", "nope"]);
+    assert!(!ok);
+    assert!(err.contains("nope"), "{err}");
+}

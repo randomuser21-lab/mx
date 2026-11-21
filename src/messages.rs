@@ -127,6 +127,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         }
     }

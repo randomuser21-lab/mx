@@ -110,7 +110,8 @@ const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker in its own
 
 Usage:
   mx worker spawn --name NAME [--harness HARNESS] [--task TEXT] [-d DIR]
-                  [--sandbox PROFILE] [--mx-tools all|parent-only|none|LIST]
+                  [--model NAME] [--sandbox PROFILE]
+                  [--mx-tools all|parent-only|none|LIST]
                   [--objective NAME] [--open]
 
 Options:
@@ -122,6 +123,12 @@ Options:
   --task, -t TEXT      the work to do; also accepted as the first free
                        argument. Empty opens the harness interactively.
   --dir, -d DIR        working directory (default: the project root)
+  --model, -m NAME     pin the model this worker runs, e.g. sonnet or opus.
+                       The flag is placed where the harness's model_args
+                       template says, and kept on the record so a restart
+                       relaunches the same model. "mx models HARNESS" lists
+                       what a harness offers. A harness with no model_args
+                       rejects the flag instead of dropping it.
   --sandbox, -S NAME   run inside a [sandboxes.NAME] profile; see
                        "mx sandbox --help". "none" disables it for this worker.
   --mx-tools SPEC      which mx tools the worker may call: all, parent-only,
@@ -557,6 +564,24 @@ harness and session prefix, then one row per configured harness with its
 label, whether its command is installed and that command.
 "#;
 
+const MODELS_HELP: &str = r#"mx models — list the models a harness offers
+
+Usage:
+  mx models [HARNESS] [--json]
+
+Prints the model names for HARNESS (default: general.default_harness), one per
+line. The list comes from the harness's models_command when configured, else
+from its static models list in .multiplexeur/config.toml:
+
+  [harnesses.claude]
+  model_args = ["--model", "{model}"]      # how to pin a model at spawn
+  models = ["sonnet", "opus", "haiku"]     # static names for mx models
+  models_command = ["some-cli", "models"]  # or ask the harness itself
+
+Pin a model with `mx worker spawn --model NAME`; a harness without model_args
+refuses the flag instead of ignoring it.
+"#;
+
 const RESTORE_HELP: &str = r#"mx restore — recreate workers whose tmux session vanished
 
 Sessions that are still alive are left untouched, and done/killed records are
@@ -571,13 +596,15 @@ Usage:
   mx mcp install  prepare the MCP wiring for every configured harness
 
 The tools are spawn_worker, spawn_team, wait_workers, list_workers,
-read_worker, message_worker, message_parent, message_children and
-set_worker_status.
-spawn_worker accepts name, task, harness, directory, sandbox, mx_tools and
-objective. spawn_team accepts the same spec-level arguments plus a workers array
-and starts the whole team in one call. read_worker takes inbox: true to read a
-worker's reports instead of its terminal, and wait_workers takes an objective or
-a parent to join a whole group.
+list_models, read_worker, message_worker, message_parent, message_children
+and set_worker_status.
+spawn_worker accepts name, task, harness, model, directory, sandbox, mx_tools
+and objective; list_models returns the model names a harness offers, so an
+agent can pick one before spawning. spawn_team accepts the same spec-level
+arguments plus a workers array and starts the whole team in one call.
+read_worker takes inbox: true to read a worker's reports instead of its
+terminal, and wait_workers takes an objective or a parent to join a whole
+group.
 "#;
 
 const DASHBOARD_HELP: &str = r#"mx — the worker dashboard
@@ -662,6 +689,7 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("doctor", _) => DOCTOR_HELP,
         ("config", _) => CONFIG_HELP,
         ("restore", _) => RESTORE_HELP,
+        ("models", _) => MODELS_HELP,
         ("mcp", _) => MCP_HELP,
         ("tui" | "dashboard", _) => DASHBOARD_HELP,
         ("back" | "home", _) => BACK_HELP,

@@ -161,6 +161,8 @@ pub struct NewAgentForm {
     pub name: Field,
     pub task: Field,
     pub harness_idx: usize,
+    /// Model pinned on the harness command line, blank for its default.
+    pub model: Field,
     /// Index into `app.cfg.sandboxes`; 0 is "none" and the profiles follow.
     pub sandbox_idx: usize,
     pub mx_tools: Field,
@@ -174,6 +176,7 @@ impl NewAgentForm {
             name: Field::new(""),
             task: Field::new(""),
             harness_idx: cfg.harness_index(&cfg.general.default_harness),
+            model: Field::new(""),
             sandbox_idx: cfg
                 .sandboxes
                 .iter()
@@ -835,16 +838,16 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 None
             }
             Key::Tab => {
-                form.focus = (form.focus + 1) % 5;
+                form.focus = (form.focus + 1) % 6;
                 None
             }
             Key::BackTab => {
-                form.focus = (form.focus + 4) % 5;
+                form.focus = (form.focus + 5) % 6;
                 None
             }
             // Enter in the task field inserts a newline: tasks are often
             // multi-line. Ctrl-S creates the worker from any field.
-            Key::Enter if form.focus == 3 => {
+            Key::Enter if form.focus == 4 => {
                 form.task.insert('\n');
                 None
             }
@@ -861,6 +864,7 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 };
                 let harness = harness.name.clone();
                 let task = form.task.text.trim().to_string();
+                let model = form.model.text.trim().to_string();
                 // Index 0 is an explicit "none": it must override
                 // `general.default_sandbox`, not fall back to it.
                 let sandbox = match form.sandbox_idx.checked_sub(1) {
@@ -873,7 +877,7 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 } else {
                     if let Err(e) = crate::policy::ToolPolicy::parse(&tools_text) {
                         form.error = Some(e);
-                        form.focus = 4;
+                        form.focus = 5;
                         return None;
                     }
                     Some(tools_text)
@@ -898,24 +902,25 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                     task,
                     sandbox,
                     mx_tools,
+                    model,
                 })
             }
-            Key::Left if form.focus == 2 => {
+            Key::Left if form.focus == 3 => {
                 let n = app.cfg.sandboxes.len() + 1;
                 form.sandbox_idx = (form.sandbox_idx + n - 1) % n;
                 None
             }
-            Key::Right if form.focus == 2 => {
+            Key::Right if form.focus == 3 => {
                 let n = app.cfg.sandboxes.len() + 1;
                 form.sandbox_idx = (form.sandbox_idx + 1) % n;
                 None
             }
-            Key::Char('h') if form.focus == 2 => {
+            Key::Char('h') if form.focus == 3 => {
                 let n = app.cfg.sandboxes.len() + 1;
                 form.sandbox_idx = (form.sandbox_idx + n - 1) % n;
                 None
             }
-            Key::Char('l') if form.focus == 2 => {
+            Key::Char('l') if form.focus == 3 => {
                 let n = app.cfg.sandboxes.len() + 1;
                 form.sandbox_idx = (form.sandbox_idx + 1) % n;
                 None
@@ -955,8 +960,9 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
             _ => {
                 let field = match form.focus {
                     0 => &mut form.name,
-                    3 => &mut form.task,
-                    4 => &mut form.mx_tools,
+                    2 => &mut form.model,
+                    4 => &mut form.task,
+                    5 => &mut form.mx_tools,
                     _ => return None,
                 };
                 form.error = None;
@@ -1026,6 +1032,7 @@ pub enum Action {
         task: String,
         sandbox: Option<String>,
         mx_tools: Option<String>,
+        model: String,
     },
     Restart(String),
     Kill(String),
@@ -1181,6 +1188,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         });
         let frame = frame_text(&app, 100, 30, false);
@@ -1211,6 +1219,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         });
         for height in [18, 19, 20, 24] {
@@ -1242,6 +1251,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "de-risk-mx".into(),
         });
         let frame = frame_text(&app, 100, 30, false);
@@ -1674,6 +1684,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         };
         let mut app = app_with(Screen::Browse);
@@ -1714,6 +1725,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         };
         let mut app = app_with(Screen::Browse);
@@ -1816,6 +1828,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         });
         for screen in [
@@ -1940,6 +1953,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         }
     }

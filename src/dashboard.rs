@@ -441,6 +441,7 @@ fn handle_action(
             task,
             sandbox,
             mx_tools,
+            model,
         } => {
             match worker::spawn(
                 root,
@@ -461,6 +462,7 @@ fn handle_action(
                     sandbox,
                     mx_tools,
                     objective: String::new(),
+                    model,
                 },
             ) {
                 Ok(spawned) => {

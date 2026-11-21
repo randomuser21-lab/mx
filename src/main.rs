@@ -23,9 +23,10 @@ mod worker;
 
 use crate::commands::{
     cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_doctor, cmd_feedback,
-    cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list, cmd_log, cmd_messages, cmd_objective,
-    cmd_open, cmd_restart, cmd_restore, cmd_sandbox_test, cmd_send, cmd_spawn, cmd_spawn_team,
-    cmd_status, cmd_submit_result, cmd_wait, enforce_objective_policy, enforce_worker_policy,
+    cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list, cmd_log, cmd_messages, cmd_models,
+    cmd_objective, cmd_open, cmd_restart, cmd_restore, cmd_sandbox_test, cmd_send, cmd_spawn,
+    cmd_spawn_team, cmd_status, cmd_submit_result, cmd_wait, enforce_objective_policy,
+    enforce_worker_policy,
 };
 use crate::config::Config;
 use crate::dashboard::run_tui;
@@ -208,6 +209,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         "tui" | "dashboard" => run_tui(root, tmux),
         "restore" => cmd_restore(&root, &cfg, &tmux),
         "config" => cmd_config(&root, &cfg),
+        "models" => cmd_models(&cfg, tail),
         // sandbox is dispatched before the config loads: its page must be
         // readable while a profile is the thing that is broken.
         "sandbox" => unreachable!("sandbox is handled before config loading"),

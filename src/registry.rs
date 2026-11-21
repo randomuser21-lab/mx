@@ -42,6 +42,9 @@ pub struct Worker {
     /// it answers to nobody but its parent. A slug, not a path: the text lives
     /// in `.multiplexeur/objectives/<slug>.md` and is read at spawn time.
     pub objective: Box<str>,
+    /// Model pinned at spawn, empty for the harness default. Recorded so a
+    /// restart rebuilds the same command line.
+    pub model: Box<str>,
 }
 
 impl Worker {
@@ -713,6 +716,7 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
     let mut sandbox = None;
     let mut mx_tools = None;
     let mut objective = None;
+    let mut model = None;
     let mut first = true;
     loop {
         scan.ws();
@@ -753,6 +757,7 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
             "sandbox" if sandbox.is_none() => sandbox = Some(scan.string()?),
             "mx_tools" if mx_tools.is_none() => mx_tools = scan.string_array()?,
             "objective" if objective.is_none() => objective = Some(scan.string()?),
+            "model" if model.is_none() => model = Some(scan.string()?),
             _ => scan.skip_value(0)?,
         }
     }
@@ -786,6 +791,7 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
         sandbox: sandbox.unwrap_or_default().into(),
         mx_tools,
         objective: objective.unwrap_or_default().into(),
+        model: model.unwrap_or_default().into(),
     })
 }
 
@@ -1158,6 +1164,7 @@ fn json_fields(w: &Worker, presentation: bool) -> Vec<(&'static str, String)> {
         fields.push(("has_outbox", crate::inbox::has_outbox(w).to_string()));
     }
     fields.push(("objective", json_string(&w.objective)));
+    fields.push(("model", json_string(&w.model)));
     fields
 }
 
@@ -1721,6 +1728,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         };
         let text = to_json(&worker);
@@ -1788,6 +1796,7 @@ mod tests {
             prime_session_id: Some("01a1d1a4-bf7b-76ac-beb0-05463bc29971".into()),
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         };
         save(&root, &worker).unwrap();
@@ -1871,6 +1880,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         };
         save(&root, &worker).unwrap();
@@ -1902,6 +1912,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "strict".into(),
             mx_tools: Some(vec!["message_parent".into()]),
+            model: "".into(),
             objective: "".into(),
         };
         save(&root, &worker).unwrap();
@@ -1937,6 +1948,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         };
         save(&root, &make("alpha")).unwrap();
@@ -1974,6 +1986,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         };
         std::thread::scope(|scope| {
@@ -2008,6 +2021,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         };
         let agents = vec![
@@ -2043,6 +2057,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         }
     }
@@ -2074,9 +2089,10 @@ mod tests {
     }
 
     /// The dashboard holds two worker lists between refreshes, so the size of
-    /// a record is paid twice. Boxed fields make each one 256 bytes instead of
-    /// the 360 a `String`/`PathBuf` record cost: 208 kB less to keep at 2000
-    /// workers, and no `String` capacity to grow in place.
+    /// a record is paid twice. Boxed fields keep each one near 272 bytes
+    /// instead of the 360 a `String`/`PathBuf` record cost: 176 kB less to
+    /// keep at 2000 workers, and no `String` capacity to grow in place.
+    /// The pinned model (one `Box<str>` pair) is what the extra 16 buy.
     #[test]
     fn a_record_stays_within_its_size_budget() {
         let worker = sample("alpha", 1);
@@ -2087,7 +2103,7 @@ mod tests {
             struct_bytes, text_bytes
         );
         assert!(
-            struct_bytes <= 256,
+            struct_bytes <= 288,
             "a record grew to {} bytes of struct",
             struct_bytes
         );
@@ -2241,6 +2257,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: "".into(),
         };
         save(&root, &worker).unwrap();

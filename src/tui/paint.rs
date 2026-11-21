@@ -922,14 +922,14 @@ fn put_rule(rows: &mut Vec<String>, row: usize, width: usize, label: &str) -> us
 
 fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize, height: usize) {
     let fw = frame.width();
-    // The form grew two rows for sandbox and mx tools; below this the info
-    // line and the error line would overlap the border.
-    if height < 21 || width < 50 {
+    // The form grew two rows for sandbox, mx tools and the model field;
+    // below this the info line and the error line would overlap the border.
+    if height < 23 || width < 50 {
         let room = width.saturating_sub(4);
         let mut line = Line::new(room);
         line.push(
             &format!("{}{}", BG_DIM, YELLOW),
-            "terminal too small for the new-worker form (need 50x21)",
+            "terminal too small for the new-worker form (need 50x23)",
         );
         set_overlay_row(frame.rows_mut(), height / 2 - 1, fw, 3, room, line, BG_DIM);
         let mut hint = Line::new(room);
@@ -946,9 +946,9 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
         return;
     }
     let w = 78.min(width.saturating_sub(4)).max(50);
-    let h = 19;
-    let x = (width.saturating_sub(w)) / 2 + 1;
+    let h = 21;
     let y = (height.saturating_sub(h)) / 2 + 1;
+    let x = (width.saturating_sub(w)) / 2 + 1;
     // The interior is narrower than the box: a border, a space, the text,
     // a space, a border.
     let inner = w.saturating_sub(4);
@@ -976,7 +976,7 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
     header.push(MUTED, "   isolated harness session");
     stamp(frame, y, header);
 
-    let labels = ["name", "harness", "sandbox", "task", "mx tools"];
+    let labels = ["name", "harness", "model", "sandbox", "task", "mx tools"];
     for (idx, label) in labels.iter().enumerate() {
         let fy = y + 3 + idx * 2;
         let focused = form.focus == idx;
@@ -993,6 +993,14 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
                 row.append(value);
             }
             2 => {
+                let placeholder = if harness.model_args.is_empty() {
+                    "harness default (no model_args)"
+                } else {
+                    "harness default"
+                };
+                row.append(field_line(&form.model, field, focused, placeholder));
+            }
+            3 => {
                 // Index 0 is "no sandbox"; the configured profiles follow.
                 let name = form
                     .sandbox_idx
@@ -1011,7 +1019,7 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
                 }
                 row.append(value);
             }
-            3 => row.append(field_line(
+            4 => row.append(field_line(
                 &form.task,
                 field,
                 focused,
@@ -1030,7 +1038,7 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
         // so the marker sits under the value and nothing shifts sideways.
         let arrows = match idx {
             1 if focused => Some(ACCENT),
-            2 if focused && !app.cfg.sandboxes.is_empty() => Some(ACCENT),
+            3 if focused && !app.cfg.sandboxes.is_empty() => Some(ACCENT),
             _ => None,
         };
         if let Some(color) = arrows {
@@ -1051,7 +1059,14 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
                 .collect::<Vec<_>>()
                 .join(" / ")
         ),
-        2 => format!(
+        2 if harness.model_args.is_empty() => {
+            "this harness takes no model on its command line (no model_args)".to_string()
+        }
+        2 if harness.models.is_empty() => {
+            "model: harness default · configure models = [...] to list choices".to_string()
+        }
+        2 => format!("models: {}", harness.models.join(" / ")),
+        3 => format!(
             "sandboxes: {}",
             if app.cfg.sandboxes.is_empty() {
                 "none configured".to_string()
@@ -1064,7 +1079,7 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
                     .join(" / ")
             }
         ),
-        4 => "mx tools: blank inherits from the parent; parent-only = message_parent".to_string(),
+        5 => "mx tools: blank inherits from the parent; parent-only = message_parent".to_string(),
         _ => format!(
             "starts {} in a new tmux session · leave task empty to open it interactively",
             harness.label
@@ -1073,13 +1088,13 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
     for (offset, part) in wrap(&info, inner).into_iter().take(2).enumerate() {
         let mut line = Line::new(inner);
         line.push(FAINT, &part);
-        stamp(frame, y + 12 + offset, line);
+        stamp(frame, y + 15 + offset, line);
     }
 
     if let Some(err) = &form.error {
         let mut line = Line::new(inner);
         line.push(RED, err);
-        stamp(frame, y + 15, line);
+        stamp(frame, y + 17, line);
     }
 
     let mut actions = Line::new(inner);

@@ -15,6 +15,16 @@ pub struct Harness {
     /// Arguments used instead of the task prompt when resuming a saved
     /// conversation. Empty means the harness has no resume mode.
     pub resume_args: Vec<String>,
+    /// Arguments that pin a model, expanded with `{model}`. Empty means the
+    /// harness cannot take a model on its command line; spawning one with
+    /// `--model` is then an error instead of a silently ignored flag.
+    pub model_args: Vec<String>,
+    /// Model names this harness documents. `mx models` prints them when the
+    /// harness has no `models_command` of its own.
+    pub models: Vec<String>,
+    /// Command whose stdout lists the harness's models, one per line. An argv
+    /// array, not a shell string, so nothing is interpreted twice.
+    pub models_command: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +158,9 @@ struct HarnessLayer {
     prompt: Option<String>,
     brief_args: Option<Vec<String>>,
     resume_args: Option<Vec<String>>,
+    model_args: Option<Vec<String>>,
+    models: Option<Vec<String>>,
+    models_command: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -205,6 +218,11 @@ impl Default for Config {
                     // so Codex does not warn about embedded mode.
                     brief_args: vec!["-c".into(), "developer_instructions={brief}".into()],
                     resume_args: Vec::new(),
+                    // Codex takes -m/--model on the command line; it lists no
+                    // models itself, so none are shipped here.
+                    model_args: vec!["--model".into(), "{model}".into()],
+                    models: Vec::new(),
+                    models_command: Vec::new(),
                 },
                 Harness {
                     name: "pi".into(),
@@ -214,6 +232,9 @@ impl Default for Config {
                     prompt: "{task}".into(),
                     brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
                     resume_args: Vec::new(),
+                    model_args: Vec::new(),
+                    models: Vec::new(),
+                    models_command: Vec::new(),
                 },
                 Harness {
                     name: "prime".into(),
@@ -223,6 +244,9 @@ impl Default for Config {
                     prompt: "{task}".into(),
                     brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
                     resume_args: vec!["--resume".into(), "{prime_session_file}".into()],
+                    model_args: Vec::new(),
+                    models: Vec::new(),
+                    models_command: Vec::new(),
                 },
                 Harness {
                     name: "omp".into(),
@@ -235,6 +259,9 @@ impl Default for Config {
                     // extension receives the brief through MX_BRIEF.
                     brief_args: vec![],
                     resume_args: Vec::new(),
+                    model_args: Vec::new(),
+                    models: Vec::new(),
+                    models_command: Vec::new(),
                 },
                 Harness {
                     name: "freepi".into(),
@@ -249,6 +276,9 @@ impl Default for Config {
                     prompt: String::new(),
                     brief_args: Vec::new(),
                     resume_args: vec!["--continue".into()],
+                    model_args: Vec::new(),
+                    models: Vec::new(),
+                    models_command: Vec::new(),
                 },
                 Harness {
                     name: "freebuff".into(),
@@ -262,6 +292,9 @@ impl Default for Config {
                     prompt: String::new(),
                     brief_args: Vec::new(),
                     resume_args: vec!["--continue".into()],
+                    model_args: Vec::new(),
+                    models: Vec::new(),
+                    models_command: Vec::new(),
                 },
             ],
             sandboxes: Vec::new(),
@@ -340,6 +373,15 @@ impl Config {
                 if let Some(v) = h.resume_args {
                     existing.resume_args = v;
                 }
+                if let Some(v) = h.model_args {
+                    existing.model_args = v;
+                }
+                if let Some(v) = h.models {
+                    existing.models = v;
+                }
+                if let Some(v) = h.models_command {
+                    existing.models_command = v;
+                }
             } else {
                 let command = h.command.unwrap_or_else(|| h.name.clone());
                 self.harnesses.push(Harness {
@@ -350,6 +392,9 @@ impl Config {
                     prompt: h.prompt.unwrap_or_else(|| "{task}".to_string()),
                     brief_args: h.brief_args.unwrap_or_default(),
                     resume_args: h.resume_args.unwrap_or_default(),
+                    model_args: h.model_args.unwrap_or_default(),
+                    models: h.models.unwrap_or_default(),
+                    models_command: h.models_command.unwrap_or_default(),
                 });
             }
         }
@@ -536,6 +581,10 @@ pub struct Vars<'a> {
     /// Project root, distinct from `dir` which is the worker's cwd.
     pub root: &'a str,
     pub brief: &'a str,
+    /// Model requested at spawn, empty for the harness default. Consumed by
+    /// `model_args` only; `{model}` in other templates stays literal so a
+    /// task text can never leak the model name.
+    pub model: &'a str,
     pub mcp_args: &'a [String],
     pub prime_session_file: &'a str,
     pub prime_session_id: &'a str,
@@ -576,6 +625,7 @@ pub fn expand(template: &str, vars: &Vars) -> String {
             "orchestrator" => Some(vars.orchestrator),
             "parent" => Some(vars.parent),
             "brief" => Some(vars.brief),
+            "model" => Some(vars.model),
             "prime_session_file" => Some(vars.prime_session_file),
             "prime_session_id" => Some(vars.prime_session_id),
             "home" => Some(vars.home),
@@ -613,6 +663,14 @@ impl Harness {
         parts.push(shell_quote(&expand(self.command.trim(), vars)));
         for arg in &self.args {
             parts.push(shell_quote(&expand(arg, vars)));
+        }
+        // Model flags sit with the harness args, before the injected MCP
+        // arguments and the prompt: every documented CLI parses its own
+        // options up to the first positional, and OMP stops at the message.
+        if !vars.model.trim().is_empty() {
+            for arg in &self.model_args {
+                parts.push(shell_quote(&expand(arg, vars)));
+            }
         }
         for arg in vars.mcp_args {
             parts.push(shell_quote(arg));
@@ -877,9 +935,24 @@ fn apply_value(
                         parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
                     )
                 }
+                "model_args" => {
+                    h.model_args = Some(
+                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "models" => {
+                    h.models = Some(
+                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
+                "models_command" => {
+                    h.models_command = Some(
+                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args, resume_args)",
+                        "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args, resume_args, model_args, models, models_command)",
                         line_no, display_safe(other, false), display_safe(name, false)
                     ))
                 }
@@ -1470,6 +1543,7 @@ mod tests {
             runtime: "",
             objective: "",
             objective_text: "",
+            model: "",
         };
         let cmd = h.build_command(&vars);
         assert_eq!(cmd, "claude 'fix it'\\''s $HOME `now`'");
@@ -1496,6 +1570,7 @@ mod tests {
             runtime: "",
             objective: "",
             objective_text: "",
+            model: "",
         };
         assert_eq!(h.build_command(&vars), "pi");
     }
@@ -1519,6 +1594,7 @@ mod tests {
             runtime: "",
             objective: "",
             objective_text: "",
+            model: "",
         };
         assert_eq!(expand("{task}", &vars), "document {dir} and {name}");
         assert_eq!(
@@ -1546,6 +1622,7 @@ mod tests {
             runtime: "",
             objective: "",
             objective_text: "",
+            model: "",
         };
         assert_eq!(expand("a {unknown} b {name}", &vars), "a {unknown} b r");
         assert_eq!(expand("unterminated {name", &vars), "unterminated {name");
@@ -1579,6 +1656,7 @@ mod tests {
             runtime: "",
             objective: "",
             objective_text: "",
+            model: "",
         };
         assert_eq!(h.build_command(&vars), "'/opt/My Tools/agent'");
     }
@@ -1721,6 +1799,7 @@ mod tests {
             runtime: "",
             objective: "",
             objective_text: "",
+            model: "",
         };
         assert_eq!(expand("{home}/.codex", &vars), "/home/u/.codex");
         // A task that mentions {home} must stay literal.
@@ -1746,6 +1825,7 @@ mod tests {
             runtime: "",
             objective: "",
             objective_text: "",
+            model: "",
         };
         let brief_text = brief(&vars, &crate::policy::ToolPolicy::all());
         let instructions = orchestrator_instructions();

@@ -151,6 +151,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "spawn_team",
     "wait_workers",
     "list_workers",
+    "list_models",
     "read_worker",
     "message_worker",
     "message_parent",
@@ -1930,6 +1931,7 @@ mod tests {
             runtime: "",
             objective: "",
             objective_text: "",
+            model: "",
         };
         crate::config::brief(&vars, policy)
     }
@@ -2018,6 +2020,7 @@ mod tests {
             runtime: "",
             objective: "",
             objective_text: "",
+            model: "",
         };
         for (surface, text) in [
             ("brief", crate::config::brief(&vars, &crate::policy::ToolPolicy::all())),

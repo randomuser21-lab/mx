@@ -840,6 +840,7 @@ mod tests {
             runtime: "/run/user/1000",
             objective: "",
             objective_text: "",
+            model: "",
         }
     }
 

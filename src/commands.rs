@@ -277,6 +277,131 @@ pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> Result<i32, String> {
     Ok(0)
 }
 
+/// `mx models [HARNESS] [--json]`: the harness's model names, from its
+/// `models_command` when configured, else its static `models` list.
+pub(crate) fn cmd_models(cfg: &Config, args: &[String]) -> Result<i32, String> {
+    let mut json = false;
+    let mut harness = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && harness.is_none() => {
+                harness = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument `{}`; usage: mx models [HARNESS] [--json]",
+                    util::display_safe(other, false)
+                ))
+            }
+        }
+    }
+    let name = harness.unwrap_or_else(|| cfg.general.default_harness.clone());
+    let harness = resolve_harness(cfg, &name)?;
+    let models = harness_models(harness)?;
+    if json {
+        let list = models
+            .iter()
+            .map(|m| registry::json_string(m))
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            r#"{{"harness":{},"models":[{}]}}"#,
+            registry::json_string(&harness.name),
+            list
+        );
+        return Ok(0);
+    }
+    if models.is_empty() {
+        println!(
+            "{}: no models known; {}",
+            util::display_safe(&harness.name, false),
+            if harness.models_command.is_empty() {
+                "set models = [\"...\"] or models_command = [\"...\"] in its [harnesses.NAME] table"
+            } else {
+                "its models_command printed nothing"
+            }
+        );
+        return Ok(0);
+    }
+    for model in &models {
+        println!("{}", sanitize_terminal_text(model));
+    }
+    Ok(0)
+}
+/// Resolve a harness by name, listing the known ones when it is unknown.
+pub(crate) fn resolve_harness<'a>(
+    cfg: &'a Config,
+    name: &str,
+) -> Result<&'a crate::config::Harness, String> {
+    cfg.harness(name).ok_or_else(|| {
+        format!(
+            "no harness `{}` configured (known: {})",
+            util::display_safe(name, false),
+            cfg.harnesses
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
+/// A harness's model names: its models_command output when configured and
+/// non-empty, else its static list.
+pub(crate) fn harness_models(harness: &crate::config::Harness) -> Result<Vec<String>, String> {
+    if harness.models_command.is_empty() {
+        Ok(harness.models.clone())
+    } else {
+        Ok(run_models_command(&harness.models_command)?.unwrap_or_else(|| harness.models.clone()))
+    }
+}
+
+/// Run a harness's `models_command` and return its stdout lines. stderr is
+/// only surfaced on failure: harness CLIs chatter, and `mx models` reports
+/// names. An argv array, so no shell ever re-splits it.
+fn run_models_command(argv: &[String]) -> Result<Option<Vec<String>>, String> {
+    let Some((binary, rest)) = argv.split_first() else {
+        return Ok(None);
+    };
+    let output = std::process::Command::new(binary)
+        .args(rest)
+        .output()
+        .map_err(|e| {
+            format!(
+                "cannot run `{}`: {}",
+                util::display_safe(binary, false),
+                e
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "`{}` failed: {}",
+            util::display_safe(binary, false),
+            sanitize_terminal_text(&String::from_utf8_lossy(&output.stderr))
+                .lines()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        ));
+    }
+    let models: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if models.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(models))
+    }
+}
+
 pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
     let json = args.iter().any(|a| a == "--json");
     let mut objective = None;
@@ -452,6 +577,7 @@ pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String])
     let mut sandbox = None;
     let mut mx_tools = None;
     let mut objective = String::new();
+    let mut model = String::new();
     let mut open = false;
     let mut i = 0;
     while i < args.len() {
@@ -492,6 +618,13 @@ pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String])
                 objective = args
                     .get(i + 1)
                     .ok_or("--objective needs a name; see `mx objective list`")?
+                    .clone();
+                i += 2;
+            }
+            "--model" | "-m" => {
+                model = args
+                    .get(i + 1)
+                    .ok_or("--model needs a model name; see `mx models`")?
                     .clone();
                 i += 2;
             }
@@ -559,6 +692,7 @@ pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String])
             sandbox,
             mx_tools,
             objective,
+            model,
         },
     )?;
     for warning in &spawned.warnings {
@@ -2024,6 +2158,9 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
         prompt: "{task}".to_string(),
         brief_args: Vec::new(),
         resume_args: Vec::new(),
+        model_args: Vec::new(),
+        models: Vec::new(),
+        models_command: Vec::new(),
     });
     let spawned = match worker::spawn(
         root,
@@ -2044,6 +2181,7 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
             sandbox: Some(profile.to_string()),
             mx_tools: Some("none".to_string()),
             objective: String::new(),
+            model: String::new(),
         },
     ) {
         Ok(spawned) => spawned,

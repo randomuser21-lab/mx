@@ -33,6 +33,10 @@ pub struct SpawnRequest {
     pub mx_tools: Option<String>,
     /// Shared objective slug this worker belongs to. Empty means none.
     pub objective: String,
+    /// Model pinned on the harness command line. Empty means the harness
+    /// default; a non-empty value requires `model_args` in the harness config
+    /// and fails the spawn otherwise instead of being dropped.
+    pub model: String,
 }
 
 pub struct Spawned {
@@ -255,6 +259,13 @@ pub fn spawn(
                 .join(", ")
         )
     })?;
+    if !request.model.trim().is_empty() && harness.model_args.is_empty() {
+        return Err(format!(
+            "harness `{}` takes no model on its command line; add model_args = [\"--model\", \"{{model}}\"] to its [harnesses.{}] table, or drop --model",
+            display_safe(&harness.name, false),
+            display_safe(&harness.name, false)
+        ));
+    }
     let task = request.task.trim().to_string();
     // Configured aliases such as `prime-fast` resolve through the same
     // classifier as the built-in name; an exact match skipped identity
@@ -346,6 +357,7 @@ pub fn spawn(
                 parent: &parent,
                 root: root.to_str().unwrap_or(""),
                 brief: "",
+                model: "",
                 mcp_args: &[],
                 prime_session_file: "",
                 prime_session_id: "",
@@ -406,6 +418,7 @@ pub fn spawn(
         parent: &parent,
         root: root.to_str().unwrap_or(""),
         brief: &brief_text,
+        model: &request.model,
         // Session options belong before the prompt: OMP stops parsing its
         // flags after the positional message.
         mcp_args: &command_args,
@@ -519,6 +532,7 @@ pub fn spawn(
             Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
         },
         objective: objective_slug.clone().into(),
+        model: request.model.trim().into(),
     };
     // Write the record before creating the session: a crash between the two
     // leaves a restorable record instead of a tmux session mx cannot see.
@@ -708,6 +722,7 @@ pub struct TeamMember {
     pub task: String,
     pub harness: Option<String>,
     pub mx_tools: Option<String>,
+    pub model: Option<String>,
 }
 
 /// A parsed `spawn_team` specification: the fields shared by every member,
@@ -749,6 +764,7 @@ impl TeamSpec {
                 // none inherits the team's.
                 mx_tools: member.mx_tools.or_else(|| self.mx_tools.clone()),
                 objective: self.objective.clone(),
+                model: member.model.unwrap_or_default(),
             })
             .collect()
     }
@@ -803,6 +819,7 @@ pub fn team_spec_from_json(
             task: task.to_string(),
             harness: optional("harness")?,
             mx_tools: optional("mx_tools")?,
+            model: optional("model")?,
         });
     }
     // Referenced so an unused default harness is still a compile-time part of
@@ -1059,6 +1076,7 @@ mod tests {
             prime_session_id: None,
             sandbox: "".into(),
             mx_tools: None,
+            model: "".into(),
             objective: crate::objective::slug(objective).into(),
         }
     }
@@ -1818,6 +1836,7 @@ fn respawn_record(
                 None => "all".to_string(),
             }),
             objective: old.objective.to_string(),
+            model: old.model.to_string(),
         },
     );
     match result {
