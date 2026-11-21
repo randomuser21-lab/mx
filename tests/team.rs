@@ -314,7 +314,8 @@ fn a_scoped_wait_settles_on_idle_output_only_when_asked() {
     assert!(out.contains("pending: one, two"), "{out}");
     assert!(!out.contains("(idle)"), "{out}");
 
-    // Asking for the idle rule brings it back.
+    // Asking for the idle rule ends the wait early, but the panes are still
+    // alive: the workers stay in `pending` and are not called finished.
     let (ok, out, err) = p.run(&[
         "worker",
         "wait",
@@ -325,8 +326,26 @@ fn a_scoped_wait_settles_on_idle_output_only_when_asked() {
         "9",
     ]);
     assert!(ok, "{err}");
-    assert!(out.contains("finished: one, two"), "{out}");
+    assert!(out.contains("finished: none"), "{out}");
+    assert!(out.contains("pending: one, two"), "{out}");
     assert!(out.contains("(idle)"), "{out}");
+}
+
+#[test]
+fn a_named_wait_does_not_settle_on_idle_output_by_default() {
+    let p = Project::new("wait-names-idle");
+    for name in ["one", "two"] {
+        let (ok, _, err) = p.run(&["worker", "spawn", "--name", name, "--task", "x"]);
+        assert!(ok, "{err}");
+    }
+    // An explicit name list is a scope too. Quiet panes whose status is still
+    // running must stay pending: reporting them finished invites an
+    // orchestrator to launch the next wave on top of live workers.
+    let (ok, out, err) = p.run(&["worker", "wait", "one", "two", "--timeout", "1"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("finished: none"), "{out}");
+    assert!(out.contains("pending: one, two"), "{out}");
+    assert!(!out.contains("(idle)"), "{out}");
 }
 
 #[test]

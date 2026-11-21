@@ -361,6 +361,14 @@ impl Tmux {
         Ok(())
     }
 
+    /// Best-effort: free-pi warns that modified Enter keys may not work while
+    /// tmux has `extended-keys` off. Older tmux servers reject the option, so
+    /// the result is deliberately ignored; the harness still gets plain Enter.
+    pub fn enable_extended_keys(&self, session: &str) {
+        let target = format!("={}:", session);
+        let _ = self.run(["set-option", "-w", "-t", &target, "extended-keys", "on"]);
+    }
+
     /// Submit whatever is in the session's composer. An empty composer ignores
     /// it, so this is safe as a retry.
     pub fn press_enter(&self, session: &str) -> Result<(), String> {

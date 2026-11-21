@@ -1082,6 +1082,14 @@ mod tests {
     }
 
     #[test]
+    fn a_task_tail_survives_a_long_wrapped_prompt() {
+        let prompt = format!("{}FINAL-MARKER-42", "x".repeat(500));
+        assert_eq!(task_tail(&prompt), prompt[prompt.len() - 32..]);
+        assert_eq!(task_tail("short"), "short");
+        assert!(task_tail("   ").trim().is_empty());
+    }
+
+    #[test]
     fn an_objective_scope_selects_only_its_workers() {
         let all = vec![
             worker("alpha", "", "ship it"),
@@ -2104,9 +2112,11 @@ pub fn descendants(root: &Path, name: &str) -> Result<Vec<Worker>, String> {
 /// while we wait joins the watch instead of being missed. `idle_settle` keeps
 /// the output-stability heuristic: a harness that answered keeps its pane
 /// alive, so its status never clears on its own and stable terminal output is
-/// treated as finished after a short delay. A scoped wait (by objective or
-/// parent) turns it off, because a false join there reports a whole wave as
-/// done when only its quieter half went idle.
+/// treated as finished after a short delay. An explicit scope (names,
+/// objective or parent) turns it off, because a false join there reports live
+/// workers as done. Even with the rule on, an idle worker is only an early end
+/// to the wait: it stays in `pending`, never in `finished`, while its status
+/// is still running.
 #[derive(Debug, Clone)]
 pub struct WaitRequest {
     pub names: Option<Vec<String>>,
@@ -2355,11 +2365,21 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                         .join(", ")
                 ));
             }
+            // The idle rule only ends the wait early; it is not a completion
+            // report. Never put a worker whose status is still running in
+            // `finished`: a false join invites the caller to launch the next
+            // wave over live workers. Idle workers stay in `pending`, with the
+            // "(idle)" note in `statuses` explaining the early return.
             let finished: Vec<String> = workers
                 .iter()
                 .filter(|w| selected(w))
-                .filter(|w| is_finished_status(&w.status) || settled.contains(&w.name))
+                .filter(|w| is_finished_status(&w.status))
                 .map(|w| w.name.to_string())
+                .collect();
+            let reported_pending: Vec<String> = pending
+                .iter()
+                .filter(|name| !finished.iter().any(|f| f.as_str() == name.as_str()))
+                .cloned()
                 .collect();
             let summary: Vec<String> = workers
                 .iter()
@@ -2401,10 +2421,10 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 } else {
                     finished.join(", ")
                 },
-                if still_working.is_empty() {
+                if reported_pending.is_empty() {
                     "none".to_string()
                 } else {
-                    still_working.join(", ")
+                    reported_pending.join(", ")
                 },
                 summary.join(", ")
             ));
@@ -2433,6 +2453,11 @@ fn deliver_task_by_keys(
 ) -> Result<(), String> {
     use std::time::Duration;
     wait_for_pane_ready(tmux, session);
+    // free-pi prints "extended-keys is off" when tmux cannot carry its modified
+    // keys. Plain Enter still works, but the option is cheap and best-effort.
+    if kind == crate::harness::HarnessKind::Freepi {
+        tmux.enable_extended_keys(session);
+    }
     // Newlines travel as one bracketed paste. That is the readable form, but a
     // harness that cannot finish a paste would never see the Enter.
     let payload = if kind.multiline_keys() {
@@ -2454,7 +2479,58 @@ fn deliver_task_by_keys(
         }
         tmux.press_enter(session)?;
     }
+    // The blind burst covers the measured ~7 s window, but free-pi can keep
+    // relaunching itself past it: the task then sits in the composer while mx
+    // reports a successful spawn and `wait_workers` never resolves. Recover
+    // the way an operator would - retype and submit once - but only when the
+    // text is still visible on the input line.
+    if kind == crate::harness::HarnessKind::Freepi && composer_holds(tmux, session, &payload) {
+        crate::log::warning(
+            "spawn",
+            &format!(
+                "task still parked in `{}` after {} submit presses; retrying once",
+                crate::util::display_safe(session, false),
+                presses
+            ),
+        );
+        std::thread::sleep(Duration::from_millis(1100));
+        tmux.type_text(session, &payload)?;
+        std::thread::sleep(Duration::from_millis(100));
+        tmux.press_enter(session)?;
+    }
     Ok(())
+}
+
+/// True when the tail of the task is still on the pane's input line. Only the
+/// last non-empty line is checked: a wrapped long prompt keeps its last
+/// characters at the cursor, while free-pi rotates an ad and a credit counter
+/// elsewhere on the screen.
+fn composer_holds(tmux: &Tmux, session: &str, payload: &str) -> bool {
+    let tail = task_tail(payload);
+    if tail.trim().is_empty() {
+        return false;
+    }
+    let Ok(capture) = tmux.capture(session, 12) else {
+        return false;
+    };
+    crate::util::sanitize_terminal_text(&capture)
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.contains(&tail))
+}
+
+/// The last 32 characters of a prompt, in order. That fragment sits at the
+/// cursor even when the rest of a long prompt wrapped across the pane.
+fn task_tail(payload: &str) -> String {
+    payload
+        .chars()
+        .rev()
+        .take(32)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
 }
 
 /// Fold a multiline prompt into one line for a harness that must not see a

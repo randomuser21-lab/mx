@@ -384,3 +384,48 @@ fn feedback_cli_reports_and_reads_the_global_box() {
     assert!(out.contains("second"), "{out}");
     assert!(!out.contains("line one"), "{out}");
 }
+
+/// A value is opaque: an agent quoting a command in its report must not lose
+/// the `--flags` it contains. This is the regression the feedback box was
+/// reported for, even though the truncation happened before mx saw the value.
+#[test]
+fn feedback_values_keep_option_looking_tokens() {
+    let p = Project::new("feedback-opaque-cli");
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    let context = "wait: mx worker wait rv1 --objective de-risk --root /tmp/demo --no-idle";
+    let (ok, _, err) = p.run_env(
+        &[
+            "feedback",
+            "report",
+            "--feedback",
+            "tokens --feedback --stdin stay",
+            "--context",
+            context,
+        ],
+        &env,
+    );
+    assert!(ok, "{err}");
+
+    let raw = fs::read_to_string(&file).unwrap();
+    assert!(raw.contains("tokens --feedback --stdin stay"), "{raw}");
+    assert!(raw.contains(context), "{raw}");
+}
+
+#[test]
+fn mcp_feedback_values_keep_option_looking_tokens() {
+    let p = Project::new("feedback-opaque-mcp");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    let out = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"report_feedback\",\"arguments\":{\"feedback\":\"--objective --parent stay\",\"context\":\"cmd: mx worker wait --objective\"}}}\n",
+    );
+    assert!(out.contains("\"isError\":false"), "{out}");
+
+    let raw = fs::read_to_string(&file).unwrap();
+    assert!(raw.contains("--objective --parent stay"), "{raw}");
+    assert!(raw.contains("cmd: mx worker wait --objective"), "{raw}");
+}
