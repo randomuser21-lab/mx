@@ -2,7 +2,7 @@
 # This file is safe to commit with your project.
 
 [general]
-default_harness = "claude"
+default_harness = "codex"
 session_prefix = "mx-"
 return_key = "O"   # prefix key in worker sessions
 status_hint = true      # show a return hint in worker status bars
@@ -19,7 +19,7 @@ command = "claude"
 args = []
 prompt = "{task}"   # empty string = open interactively
 brief_args = ["--append-system-prompt", "{brief}"]
-
+enabled = false     # Claude Code is not installed on this machine
 [harnesses.codex]
 label = "Codex"
 command = "codex"

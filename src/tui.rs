@@ -858,7 +858,8 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                     form.focus = 0;
                     return None;
                 }
-                let Some(harness) = app.cfg.harnesses.get(form.harness_idx) else {
+                let pickable = app.cfg.pickable_harnesses();
+                let Some(harness) = pickable.get(form.harness_idx) else {
                     form.error = Some("No harness is configured.".to_string());
                     return None;
                 };
@@ -925,36 +926,19 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
                 form.sandbox_idx = (form.sandbox_idx + 1) % n;
                 None
             }
-            Key::Left if form.focus == 1 => {
-                let n = app.cfg.harnesses.len();
-                if n == 0 {
-                    return None;
+            key @ (Key::Left | Key::Right | Key::Char('h') | Key::Char('l'))
+                if form.focus == 1 =>
+            {
+                let n = app.cfg.pickable_harnesses().len();
+                if n > 0 {
+                    // Left/h go back, right/l go forward; a disabled harness
+                    // never appears, so the index always names a real target.
+                    form.harness_idx = if matches!(key, Key::Left | Key::Char('h')) {
+                        (form.harness_idx + n - 1) % n
+                    } else {
+                        (form.harness_idx + 1) % n
+                    };
                 }
-                form.harness_idx = (form.harness_idx + n - 1) % n;
-                None
-            }
-            Key::Right if form.focus == 1 => {
-                let n = app.cfg.harnesses.len();
-                if n == 0 {
-                    return None;
-                }
-                form.harness_idx = (form.harness_idx + 1) % n;
-                None
-            }
-            Key::Char('h') if form.focus == 1 => {
-                let n = app.cfg.harnesses.len();
-                if n == 0 {
-                    return None;
-                }
-                form.harness_idx = (form.harness_idx + n - 1) % n;
-                None
-            }
-            Key::Char('l') if form.focus == 1 => {
-                let n = app.cfg.harnesses.len();
-                if n == 0 {
-                    return None;
-                }
-                form.harness_idx = (form.harness_idx + 1) % n;
                 None
             }
             _ => {

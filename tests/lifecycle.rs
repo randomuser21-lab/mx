@@ -753,3 +753,40 @@ fn models_lists_a_harness_from_its_command_then_its_static_list() {
     assert!(!ok);
     assert!(err.contains("nope"), "{err}");
 }
+
+/// A harness that prints its catalog as JSON declares the key to collect;
+/// `enabled = false` removes a harness from spawn and from `mx doctor`.
+#[test]
+fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
+    let p = Project::new("models-json");
+    write_config(&p.dir);
+    let config = p.dir.join(".multiplexeur/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "\n[harnesses.jsony]\ncommand = \"echo\"\nprompt = \"\"\n\
+         models_command = [\"printf\", \"{\\\"models\\\":[{\\\"selector\\\":\\\"a/1\\\"},{\\\"selector\\\":\\\"b/2\\\"}]}\"]\n\
+         models_json_key = \"selector\"\n",
+    );
+    fs::write(&config, text).unwrap();
+    let (ok, out, err) = p.run(&["models", "jsony", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        out.trim(),
+        r#"{"harness":"jsony","models":["a/1","b/2"]}"#
+    );
+
+    // Disabling the default harness makes the bare spawn fail loudly rather
+    // than fall back to a harness the machine cannot run.
+    let mut text = fs::read_to_string(&config).unwrap();
+    text = text.replace(
+        "[harnesses.claude]",
+        "[harnesses.claude]\nenabled = false",
+    );
+    fs::write(&config, text).unwrap();
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok || !err.is_empty());
+    assert!(!out.contains("claude"), "{out}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "d", "--harness", "claude", "--task", "x"]);
+    assert!(!ok, "a disabled harness must not spawn");
+    assert!(err.contains("claude"), "{err}");
+}

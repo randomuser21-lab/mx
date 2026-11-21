@@ -22,9 +22,16 @@ pub struct Harness {
     /// Model names this harness documents. `mx models` prints them when the
     /// harness has no `models_command` of its own.
     pub models: Vec<String>,
-    /// Command whose stdout lists the harness's models, one per line. An argv
-    /// array, not a shell string, so nothing is interpreted twice.
+    /// Command whose stdout lists the harness's models, one per line, or a
+    /// JSON document when `models_json_key` is set. An argv array, not a
+    /// shell string, so nothing is interpreted twice.
     pub models_command: Vec<String>,
+    /// Object key to collect from `models_command` JSON output, in document
+    /// order, for harnesses that print a model table as JSON (OMP: "selector").
+    pub models_json_key: String,
+    /// False removes the harness from this machine: spawn, restart, `mx models`
+    /// and `mx doctor` act as if it were not configured.
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -161,6 +168,8 @@ struct HarnessLayer {
     model_args: Option<Vec<String>>,
     models: Option<Vec<String>>,
     models_command: Option<Vec<String>>,
+    models_json_key: Option<String>,
+    enabled: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -199,6 +208,8 @@ impl Default for Config {
                     model_args: vec!["--model".into(), "{model}".into()],
                     models: vec!["sonnet".into(), "opus".into(), "haiku".into()],
                     models_command: Vec::new(),
+                    models_json_key: String::new(),
+                    enabled: true,
                 },
                 Harness {
                     name: "codex".into(),
@@ -227,6 +238,8 @@ impl Default for Config {
                     model_args: vec!["--model".into(), "{model}".into()],
                     models: Vec::new(),
                     models_command: Vec::new(),
+                    models_json_key: String::new(),
+                    enabled: true,
                 },
                 Harness {
                     name: "pi".into(),
@@ -239,6 +252,8 @@ impl Default for Config {
                     model_args: Vec::new(),
                     models: Vec::new(),
                     models_command: Vec::new(),
+                    models_json_key: String::new(),
+                    enabled: true,
                 },
                 Harness {
                     name: "prime".into(),
@@ -251,6 +266,8 @@ impl Default for Config {
                     model_args: Vec::new(),
                     models: Vec::new(),
                     models_command: Vec::new(),
+                    models_json_key: String::new(),
+                    enabled: true,
                 },
                 Harness {
                     name: "omp".into(),
@@ -263,9 +280,13 @@ impl Default for Config {
                     // extension receives the brief through MX_BRIEF.
                     brief_args: vec![],
                     resume_args: Vec::new(),
-                    model_args: Vec::new(),
+                    // OMP takes `--model=<value>` (fuzzy names, or
+                    // provider/name) and prints its catalog as JSON.
+                    model_args: vec!["--model={model}".into()],
                     models: Vec::new(),
-                    models_command: Vec::new(),
+                    models_command: vec!["omp".into(), "models".into(), "--json".into()],
+                    models_json_key: "selector".into(),
+                    enabled: true,
                 },
                 Harness {
                     name: "freepi".into(),
@@ -283,6 +304,8 @@ impl Default for Config {
                     model_args: Vec::new(),
                     models: Vec::new(),
                     models_command: Vec::new(),
+                    models_json_key: String::new(),
+                    enabled: true,
                 },
                 Harness {
                     name: "freebuff".into(),
@@ -299,6 +322,8 @@ impl Default for Config {
                     model_args: Vec::new(),
                     models: Vec::new(),
                     models_command: Vec::new(),
+                    models_json_key: String::new(),
+                    enabled: true,
                 },
             ],
             sandboxes: Vec::new(),
@@ -386,6 +411,12 @@ impl Config {
                 if let Some(v) = h.models_command {
                     existing.models_command = v;
                 }
+                if let Some(v) = h.models_json_key {
+                    existing.models_json_key = v;
+                }
+                if let Some(v) = h.enabled {
+                    existing.enabled = v;
+                }
             } else {
                 let command = h.command.unwrap_or_else(|| h.name.clone());
                 self.harnesses.push(Harness {
@@ -399,6 +430,8 @@ impl Config {
                     model_args: h.model_args.unwrap_or_default(),
                     models: h.models.unwrap_or_default(),
                     models_command: h.models_command.unwrap_or_default(),
+                    models_json_key: h.models_json_key.unwrap_or_default(),
+                    enabled: h.enabled.unwrap_or(true),
                 });
             }
         }
@@ -559,8 +592,22 @@ impl Config {
         Ok(())
     }
 
+    /// A configured, enabled harness. A harness disabled in config is treated
+    /// as absent everywhere: spawn, restart, `mx models` and `mx doctor`.
     pub fn harness(&self, name: &str) -> Option<&Harness> {
-        self.harnesses.iter().find(|h| h.name == name)
+        self.harnesses
+            .iter()
+            .find(|h| h.name == name && h.enabled)
+    }
+
+    /// Every harness a user can pick, in config order.
+    pub fn enabled_harnesses(&self) -> impl Iterator<Item = &Harness> {
+        self.harnesses.iter().filter(|h| h.enabled)
+    }
+
+    /// The new-worker form cycles through this list; `harness_idx` indexes it.
+    pub fn pickable_harnesses(&self) -> Vec<&Harness> {
+        self.enabled_harnesses().collect()
     }
 
     pub fn sandbox(&self, name: &str) -> Option<&Sandbox> {
@@ -954,9 +1001,15 @@ fn apply_value(
                         parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
                     )
                 }
+                "models_json_key" => h.models_json_key = Some(string(value)?),
+                "enabled" => {
+                    h.enabled = Some(
+                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
+                    )
+                }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args, resume_args, model_args, models, models_command)",
+                        "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args, resume_args, model_args, models, models_command, models_json_key, enabled)",
                         line_no, display_safe(other, false), display_safe(name, false)
                     ))
                 }
@@ -1527,6 +1580,31 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_harness_disappears_from_every_lookup() {
+        let layer = parse(
+            r#"
+            [harnesses.claude]
+            enabled = false
+
+            [harnesses.mine]
+            command = "mine-agent"
+            models_json_key = "selector"
+            "#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        assert!(cfg.harnesses.iter().any(|h| h.name == "claude" && !h.enabled));
+        assert!(cfg.harness("claude").is_none());
+        assert!(!cfg
+            .pickable_harnesses()
+            .iter()
+            .any(|h| h.name == "claude"));
+        assert_eq!(cfg.harness("mine").unwrap().models_json_key, "selector");
+    }
+
+    #[test]
     fn commands_quote_user_text() {
         let cfg = Config::default();
         let h = cfg.harness("claude").unwrap();
@@ -1645,6 +1723,8 @@ mod tests {
             model_args: vec![],
             models: vec![],
             models_command: vec![],
+            models_json_key: String::new(),
+            enabled: true,
         };
         let vars = Vars {
             name: "r",

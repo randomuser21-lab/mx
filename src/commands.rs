@@ -264,8 +264,13 @@ pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> Result<i32, String> {
     );
     println!();
     for h in &cfg.harnesses {
-        let found = which(&first_token(&h.command));
-        let mark = if found.is_some() { "ok" } else { "missing" };
+        let mark = if !h.enabled {
+            "disabled"
+        } else if which(&first_token(&h.command)).is_some() {
+            "ok"
+        } else {
+            "missing"
+        };
         println!(
             "{:<10} {:<14} {:<8} {}",
             util::display_safe(&h.name, false),
@@ -343,8 +348,7 @@ pub(crate) fn resolve_harness<'a>(
         format!(
             "no harness `{}` configured (known: {})",
             util::display_safe(name, false),
-            cfg.harnesses
-                .iter()
+            cfg.enabled_harnesses()
                 .map(|h| h.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -352,20 +356,73 @@ pub(crate) fn resolve_harness<'a>(
     })
 }
 
-/// A harness's model names: its models_command output when configured and
-/// non-empty, else its static list.
+/// A harness's model names: its `models_command` output when configured and
+/// non-empty, else its static list. A `models_json_key` turns the output into
+/// JSON and collects that object key in document order (OMP's `models --json`
+/// prints a table of objects, each with a `selector`).
 pub(crate) fn harness_models(harness: &crate::config::Harness) -> Result<Vec<String>, String> {
     if harness.models_command.is_empty() {
-        Ok(harness.models.clone())
-    } else {
-        Ok(run_models_command(&harness.models_command)?.unwrap_or_else(|| harness.models.clone()))
+        return Ok(harness.models.clone());
     }
+    let Some(stdout) = run_models_command(&harness.models_command)? else {
+        return Ok(harness.models.clone());
+    };
+    let models = if harness.models_json_key.is_empty() {
+        stdout
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+    } else {
+        json_key_values(&stdout, &harness.models_json_key)
+    };
+    Ok(if models.is_empty() {
+        harness.models.clone()
+    } else {
+        models
+    })
 }
 
-/// Run a harness's `models_command` and return its stdout lines. stderr is
-/// only surfaced on failure: harness CLIs chatter, and `mx models` reports
-/// names. An argv array, so no shell ever re-splits it.
-fn run_models_command(argv: &[String]) -> Result<Option<Vec<String>>, String> {
+/// Every string value stored under `key` in a JSON document, in document
+/// order, at any depth. A document mx cannot parse yields no names rather
+/// than an error: the harness's own table is not a contract.
+fn json_key_values(text: &str, key: &str) -> Vec<String> {
+    fn walk(value: &registry::Json, key: &str, out: &mut Vec<String>) {
+        match value {
+            registry::Json::Object(items) => {
+                if let Some(s) = items
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .and_then(|(_, v)| v.as_str())
+                {
+                    if !out.iter().any(|seen| seen == s) {
+                        out.push(s.to_string());
+                    }
+                }
+                for (_, child) in items {
+                    walk(child, key, out);
+                }
+            }
+            registry::Json::Array(items) => {
+                for child in items {
+                    walk(child, key, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Ok(value) = registry::Json::parse(text.trim()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    walk(&value, key, &mut out);
+    out
+}
+
+/// Run a harness's `models_command` and return its stdout. stderr is only
+/// surfaced on failure: harness CLIs chatter, and `mx models` reports names.
+/// An argv array, so no shell ever re-splits it.
+fn run_models_command(argv: &[String]) -> Result<Option<String>, String> {
     let Some((binary, rest)) = argv.split_first() else {
         return Ok(None);
     };
@@ -390,16 +447,12 @@ fn run_models_command(argv: &[String]) -> Result<Option<Vec<String>>, String> {
                 .join(" | ")
         ));
     }
-    let models: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if models.is_empty() {
-        Ok(None)
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    Ok(if stdout.trim().is_empty() {
+        None
     } else {
-        Ok(Some(models))
-    }
+        Some(stdout)
+    })
 }
 
 pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
@@ -2161,6 +2214,8 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
         model_args: Vec::new(),
         models: Vec::new(),
         models_command: Vec::new(),
+        models_json_key: String::new(),
+        enabled: true,
     });
     let spawned = match worker::spawn(
         root,
@@ -2378,7 +2433,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         println!("tmux        missing");
         problems += 1;
     }
-    for h in &cfg.harnesses {
+    for h in cfg.enabled_harnesses() {
         let bin = first_token(&h.command);
         let bin = bin.trim().trim_matches('"').trim_matches('\'').to_string();
         let required = h.name == cfg.general.default_harness;
