@@ -55,7 +55,7 @@ pub fn depth_in(agents: &[Worker], name: &str) -> usize {
     // record can form a two-node cycle and would otherwise count to the cap.
     let mut seen = std::collections::HashSet::new();
     while seen.insert(current.clone()) {
-        let Some(agent) = agents.iter().find(|a| &*a.name == current) else {
+        let Some(agent) = agents.iter().find(|a| *a.name == current) else {
             break;
         };
         if agent.parent.is_empty() {
@@ -88,14 +88,19 @@ pub fn is_finished_status(status: &str) -> bool {
     is_terminal_status(status) || status == "exited"
 }
 
-/// A harness whose real state lives in a daemon roster needs the Prime
-/// snapshot machinery; every other harness is judged by its tmux pane.
-fn needs_prime_roster(w: &Worker) -> bool {
-    crate::harness::HarnessKind::from_name(&w.harness)
+/// True for a harness (built-in or alias) whose real state lives in the
+/// Prime daemon roster rather than its tmux pane.
+fn is_prime_harness(name: &str) -> bool {
+    crate::harness::HarnessKind::from_name(name)
         .driver()
         .status_source()
         == crate::harness::StatusSource::PrimeRoster
-        && crate::prime::has_identity(w)
+}
+
+/// A harness whose real state lives in a daemon roster needs the Prime
+/// snapshot machinery; every other harness is judged by its tmux pane.
+fn needs_prime_roster(w: &Worker) -> bool {
+    is_prime_harness(&w.harness) && crate::prime::has_identity(w)
 }
 
 fn inherited_tools(root: &Path, parent: &str) -> Result<crate::policy::ToolPolicy, String> {
@@ -211,7 +216,7 @@ pub fn spawn(
     if existing.iter().any(|a| &*a.name == name) {
         return Err(format!("worker `{}` already exists", name));
     }
-    if let Some(occupant) = existing.iter().find(|a| &*a.session == session) {
+    if let Some(occupant) = existing.iter().find(|a| *a.session == session) {
         return Err(format!(
             "session `{}` is already used by `{}`; choose a more distinctive name",
             display_safe(&session, false),
@@ -255,7 +260,7 @@ pub fn spawn(
     // classifier as the built-in name; an exact match skipped identity
     // tracking and resume for every alias.
     let kind = crate::harness::HarnessKind::from_name(&harness.name);
-    let is_prime = kind.status_source() == crate::harness::StatusSource::PrimeRoster;
+    let is_prime = is_prime_harness(&harness.name);
     // A record can outlive its transcript (user cleanup, a different agent
     // dir, or a daemon-only fixture). Probe the path, but keep the identity:
     // the file may be materialized between this check and the daemon open.
@@ -436,7 +441,7 @@ pub fn spawn(
         .as_deref()
         .map(str::to_string)
         .unwrap_or_else(|| cfg.general.default_sandbox.clone());
-    let socket_dir = crate::sandbox::socket_dir(cfg, tmux);
+    let socket_dir = crate::sandbox::socket_dir();
     // Clear any leftover self-report before the sandbox resolves: a stale
     // channel from an earlier worker with this name must not be merged into
     // the new record, and sandbox::wrap recreates the channel it binds.
@@ -878,9 +883,7 @@ pub fn spawn_team(
         // Prime spawns drop the registry lock while they poll the daemon, so
         // they cannot be part of a batch that promises one coordinated
         // creation. One at a time is slower but honest.
-        if crate::harness::HarnessKind::from_name(&request.harness).status_source()
-            == crate::harness::StatusSource::PrimeRoster
-        {
+        if is_prime_harness(&request.harness) {
             return Err(format!(
                 "worker {} (`{}`) uses the Prime harness, which cannot be part of a \
                  team: spawn it on its own with spawn_worker",
@@ -928,7 +931,7 @@ pub fn spawn_team(
                 "worker {} (`{}`) maps to session `{}`, already used by `{}`",
                 i + 1,
                 display_safe(requests[i].name.trim(), false),
-                display_safe(&session, false),
+                display_safe(session, false),
                 display_safe(&occupant.name, false)
             ));
         }
@@ -1020,7 +1023,7 @@ pub const MAX_TEAM: usize = 12;
 fn within(all: &[Worker], ancestor: &str, name: &str, depth: u64) -> bool {
     let mut current = name.to_string();
     for _ in 0..depth {
-        let Some(worker) = all.iter().find(|w| &*w.name == current) else {
+        let Some(worker) = all.iter().find(|w| *w.name == current) else {
             return false;
         };
         if &*worker.parent == ancestor {
@@ -1199,10 +1202,7 @@ pub fn exclusion_set(all: &[Worker], caller: &str) -> std::collections::HashSet<
     }
     excluded.insert(caller.to_string());
     let mut current = caller.to_string();
-    loop {
-        let Some(w) = all.iter().find(|w| &*w.name == current) else {
-            break;
-        };
+    while let Some(w) = all.iter().find(|w| *w.name == current) {
         if w.parent.is_empty() || excluded.contains(&*w.parent) {
             break;
         }
@@ -1219,7 +1219,7 @@ pub fn in_scope(scope: &BroadcastScope, w: &Worker) -> bool {
     match scope {
         BroadcastScope::All => true,
         BroadcastScope::Objective(objective) => {
-            !objective.trim().is_empty() && &*w.objective == crate::objective::slug(objective)
+            !objective.trim().is_empty() && *w.objective == crate::objective::slug(objective)
         }
         BroadcastScope::Parent(parent) => !parent.trim().is_empty() && &*w.parent == parent.as_str(),
     }
@@ -1419,9 +1419,7 @@ pub fn adopt_prime_identities(
         }
     }
     for worker in workers.iter_mut() {
-        if crate::harness::HarnessKind::from_name(&worker.harness).status_source()
-            != crate::harness::StatusSource::PrimeRoster
-        {
+        if !is_prime_harness(&worker.harness) {
             continue;
         }
         // Each alias can point at a different daemon. Adopting an id from
@@ -1527,8 +1525,8 @@ pub fn restart_with(
             display_safe(&candidate.harness, false)
         ));
     }
-    if !candidate.sandbox.trim().is_empty() && candidate.sandbox.trim() != "none" {
-        if cfg.sandbox(candidate.sandbox.trim()).is_none() {
+    if !candidate.sandbox.trim().is_empty() && candidate.sandbox.trim() != "none"
+        && cfg.sandbox(candidate.sandbox.trim()).is_none() {
             return Err(format!(
                 "unknown sandbox `{}` (available: {})",
                 display_safe(candidate.sandbox.trim(), false),
@@ -1543,7 +1541,6 @@ pub fn restart_with(
                 }
             ));
         }
-    }
     let inherited = inherited_tools(root, &candidate.parent)?;
     let requested = policy_for_record(&candidate);
     if !requested.is_subset_of(&inherited) {
@@ -1646,16 +1643,13 @@ pub fn refresh_statuses(
     if let Some(cfg) = cfg {
         let mut harnesses: Vec<String> = workers
             .iter()
-            .filter(|w| {
-                crate::harness::HarnessKind::from_name(&w.harness).status_source()
-                    == crate::harness::StatusSource::PrimeRoster
-            })
+            .filter(|w| is_prime_harness(&w.harness))
             .map(|w| w.harness.to_string())
             .collect();
         harnesses.sort();
         harnesses.dedup();
         for name in harnesses {
-            let Some(snapshot) = prime_snapshot(cfg, &name, false) else {
+            let Some(snapshot) = prime_snapshot(cfg, &name) else {
                 continue;
             };
             if warning.is_none() {
@@ -1711,17 +1705,9 @@ pub fn refresh_statuses(
 /// Load the Prime roster for a worker's own harness. Two aliases can point
 /// at two different daemons, so a single snapshot for the whole project
 /// would read (and later stop) the wrong installation.
-pub fn prime_snapshot(
-    cfg: &Config,
-    harness_name: &str,
-    fresh: bool,
-) -> Option<crate::prime::Snapshot> {
+pub fn prime_snapshot(cfg: &Config, harness_name: &str) -> Option<crate::prime::Snapshot> {
     let harness = cfg.harness(harness_name)?;
-    Some(if fresh {
-        crate::prime::snapshot_fresh(harness)
-    } else {
-        crate::prime::snapshot(harness)
-    })
+    Some(crate::prime::snapshot(harness))
 }
 
 /// Recreate a worker from its saved record, without touching a live session.
@@ -1770,7 +1756,7 @@ fn respawn_record(
     })?;
     let kind = crate::harness::HarnessKind::from_name(&harness.name);
     let prime_resume = !fresh
-        && kind.status_source() == crate::harness::StatusSource::PrimeRoster
+        && is_prime_harness(&harness.name)
         && old
             .prime_session_file
             .as_ref()
@@ -2079,7 +2065,7 @@ pub fn descendants(root: &Path, name: &str) -> Result<Vec<Worker>, String> {
             if !seen.insert(worker.name.to_string()) {
                 continue;
             }
-            walk(all, &*worker.name, seen, out);
+            walk(all, &worker.name, seen, out);
             out.push(worker.clone());
         }
     }
@@ -2182,7 +2168,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
     // Only a Prime worker needs the config: a project with a broken config
     // must still be able to wait on its plain tmux workers.
     let wants_prime = |w: &Worker| needs_prime_roster(w) && selected(w);
-    let prime_cfg = if known.iter().any(|w| wants_prime(w)) {
+    let prime_cfg = if known.iter().any(&wants_prime) {
         Some(Config::load(root)?)
     } else {
         None
@@ -2194,7 +2180,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         for w in known.iter().filter(|w| wants_prime(w)) {
             prime_snapshots
                 .entry(w.harness.to_string())
-                .or_insert_with(|| prime_snapshot(cfg, &w.harness, false));
+                .or_insert_with(|| prime_snapshot(cfg, &w.harness));
         }
     }
     let mut last_prime_state: HashMap<String, (String, std::time::Instant)> = HashMap::new();
@@ -2216,12 +2202,12 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 ));
             }
         }
-        let has_prime = workers.iter().any(|w| wants_prime(w));
+        let has_prime = workers.iter().any(&wants_prime);
         if has_prime {
             if let Some(cfg) = prime_cfg.as_ref() {
                 for w in workers.iter().filter(|w| wants_prime(w)) {
                     prime_snapshots
-                        .insert(w.harness.to_string(), prime_snapshot(cfg, &w.harness, false));
+                        .insert(w.harness.to_string(), prime_snapshot(cfg, &w.harness));
                 }
             }
         }
@@ -2676,7 +2662,6 @@ fn unmanaged_session(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
     let mut candidates: Vec<String> = tmux
         .sessions()
         .into_iter()
-        .map(|s| s.name)
         .filter(|name| !name.starts_with(prefix) && !known.iter().any(|k| k.session.as_ref() == name))
         .collect();
     if candidates.len() == 1 {

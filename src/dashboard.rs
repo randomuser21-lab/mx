@@ -6,7 +6,6 @@ use crate::commands::worker_tmux;
 use crate::config::Config;
 use crate::log;
 use crate::registry::{self, Worker};
-use crate::resolve_root;
 use crate::term::{KeyParser, Terminal};
 use crate::tmux::{self, Tmux};
 use crate::tui::{self, Action, App, Screen};
@@ -33,13 +32,8 @@ pub(crate) fn refresh_statuses(
     worker::refresh_statuses(root, cfg, workers)
 }
 
-pub(crate) fn run_tui(root: Option<PathBuf>, tmux: Option<Tmux>) -> Result<i32, String> {
-    let root = match root {
-        Some(r) => r,
-        None => resolve_root(None)?,
-    };
+pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
     let cfg = Config::load(&root)?;
-    let tmux = tmux.unwrap_or_else(|| Tmux::new(&cfg.general.socket));
     if !tmux.available() {
         return Err("tmux is required but was not found in PATH".to_string());
     }

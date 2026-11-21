@@ -2215,7 +2215,7 @@ pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) 
                     let delim = &rest[..3];
                     let closed = rest.len() > 3 && rest[3..].contains(delim);
                     if !closed {
-                        while let Some(next) = lines.next() {
+                        for next in lines.by_ref() {
                             if next.contains(delim) {
                                 break;
                             }

@@ -59,7 +59,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         log::init(&root);
         let cfg = Config::load(&root)?;
         let socket = socket_for(&cfg, &root, None);
-        return run_tui(Some(root), Some(Tmux::new(&socket)));
+        return run_tui(root, Tmux::new(&socket));
     }
     if matches!(args[0].as_str(), "-h" | "--help") {
         println!("{}", HELP);
@@ -200,12 +200,12 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     let socket = socket_for(&cfg, &root, socket_arg);
     let tmux = Tmux::new(&socket);
     let Some(command) = rest.first() else {
-        return run_tui(Some(root), Some(tmux));
+        return run_tui(root, tmux);
     };
     let command = command.as_str();
     let tail = &rest[1..];
     match command {
-        "tui" | "dashboard" => run_tui(Some(root), Some(tmux)),
+        "tui" | "dashboard" => run_tui(root, tmux),
         "restore" => cmd_restore(&root, &cfg, &tmux),
         "config" => cmd_config(&root, &cfg),
         // sandbox is dispatched before the config loads: its page must be

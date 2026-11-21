@@ -706,8 +706,13 @@ fn caller_name(root: &Path) -> Option<String> {
     if let Some(name) = caller_from_pane(root) {
         return Some(name);
     }
-    // MX_AGENT can disappear inside a harness subagent; MX_WORKER is the
-    // stable fallback mx sets for exactly that case.
+    env_agent()
+}
+
+/// The worker identity from the environment alone. MX_AGENT can disappear
+/// inside a harness subagent; MX_WORKER is the stable fallback mx sets for
+/// exactly that case.
+fn env_agent() -> Option<String> {
     env::var("MX_AGENT")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -1271,12 +1276,7 @@ pub(crate) fn cmd_broadcast(root: &Path, tmux: &Tmux, args: &[String]) -> Result
 
 pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
-    // MX_AGENT is lost in some harness subagent environments; MX_WORKER is
-    // the stable fallback mx sets for exactly that case.
-    let env_agent = env::var("MX_AGENT")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()));
+    let env_agent = env_agent();
     let (name, status) =
         match (args.first(), args.get(1), env_agent.as_deref()) {
             (Some(a), Some(s), _) => (a.clone(), s.clone()),
@@ -1307,10 +1307,7 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     let mut files: Vec<String> = Vec::new();
     let mut blocked: Option<String> = None;
     let mut from_stdin = false;
-    let env_agent = env::var("MX_AGENT")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()));
+    let env_agent = env_agent();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1898,7 +1895,6 @@ const PROBE_HARNESS: &str = "mx-sandbox-probe";
 struct SandboxCheck {
     label: String,
     ok: bool,
-    detail: String,
 }
 
 /// What a probe observed for a single profile.
@@ -1937,10 +1933,9 @@ impl SandboxReport {
             let mark = if check.ok { "ok" } else { "failed" };
             let _ = writeln!(
                 out,
-                "    {:<28} {} {}",
+                "    {:<28} {}",
                 crate::util::display_safe(&check.label, false),
-                mark,
-                crate::util::display_safe(&check.detail, false)
+                mark
             );
         }
         out
@@ -1952,10 +1947,9 @@ impl SandboxReport {
             .iter()
             .map(|check| {
                 format!(
-                    r#"{{"name":{},"ok":{},"detail":{}}}"#,
+                    r#"{{"name":{},"ok":{}}}"#,
                     registry::json_string(&check.label),
-                    check.ok,
-                    registry::json_string(&check.detail)
+                    check.ok
                 )
             })
             .collect();
@@ -2082,17 +2076,14 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
         SandboxCheck {
             label: "worker dir writable".to_string(),
             ok: output.contains("mxprobe-cwd=yes"),
-            detail: String::new(),
         },
         SandboxCheck {
             label: ".multiplexeur read-only".to_string(),
             ok: output.contains("mxprobe-state=readonly"),
-            detail: String::new(),
         },
         SandboxCheck {
             label: "status channel writable".to_string(),
             ok: channel_ok,
-            detail: String::new(),
         },
     ];
     let _ = worker::kill(root, tmux, &name, true);
@@ -2385,7 +2376,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
     let workers = registry::list(root)?;
     // One snapshot instead of one subprocess per worker.
     let live_sessions: std::collections::HashSet<String> =
-        tmux.sessions().into_iter().map(|s| s.name).collect();
+        tmux.sessions().into_iter().collect();
     let live = workers
         .iter()
         .filter(|a| live_sessions.contains(&*a.session))

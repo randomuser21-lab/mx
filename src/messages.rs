@@ -14,10 +14,10 @@
 
 use crate::inbox::{Options, Outcome};
 use crate::registry::{self, Worker};
-use crate::util::{display_safe, ensure_dir};
+use crate::util::display_safe;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+
 
 /// `<root>/.multiplexeur/workers/<stem>.messages.jsonl`.
 pub fn log_path(root: &Path, name: &str) -> PathBuf {
@@ -76,38 +76,7 @@ pub fn line(from: &str, to: &str, text: &str) -> String {
 /// file by byte offset and a rewrite would shift it. Called only after a
 /// send succeeded, so the log records what landed, not what was aimed.
 pub fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf, String> {
-    let path = log_path(root, name);
-    // The workers dir exists for any recorded worker, but `send` may target
-    // a session-named worker the registry knows only by that derived path,
-    // and a fresh project must not fail its first message.
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent).map_err(|e| {
-            format!(
-                "cannot create {}: {}",
-                display_safe(&parent.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    }
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| {
-            format!(
-                "cannot open {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    writeln!(file, "{}", line(from, name, text)).map_err(|e| {
-        format!(
-            "cannot append to {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
-    Ok(path)
+    crate::inbox::append_line_path(&log_path(root, name), &line(from, name, text))
 }
 
 /// Read the messages delivered to this worker since the cursor. The same
@@ -125,13 +94,14 @@ pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, 
     )
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::inbox::{Cursor, InboxLine};
     use crate::registry::Json;
     use crate::util::TempRoot;
+    use std::io::Write;
+
 
     fn temp_root(tag: &str) -> TempRoot {
         let root = TempRoot::new(&format!("messages-{}", tag));

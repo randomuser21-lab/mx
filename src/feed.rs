@@ -288,13 +288,11 @@ mod tests {
         let first = counter.scan(&tmp, &[w.clone()]);
         assert_eq!(first[0].lines, 2);
 
-
         let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
         use std::io::Write;
         file.write_all(b"three\n").unwrap();
         let second = counter.scan(&tmp, &[w]);
         assert_eq!(second[0].lines, 3, "only the appended line is counted");
-
     }
 
     #[test]
@@ -321,7 +319,6 @@ mod tests {
         fs::write(&outbox, "fresh\n").unwrap();
         let after = counter.scan(&tmp, &[w]);
         assert_eq!(after[0].lines, 1, "a rotated file starts over");
-
     }
 
     #[test]
@@ -435,6 +432,5 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let feed = Counter::new().scan(&tmp, &[w]);
         assert_eq!(feed[0].lines, 0);
-
     }
 }

@@ -425,8 +425,7 @@ fn walk_cluster<I: Iterator<Item = char>>(
     }
     let mut w = char_width(base);
     let mut joined = false;
-    loop {
-        let Some(next) = walk.peek(0) else { break };
+    while let Some(next) = walk.peek(0) {
         let n = next as u32;
         if n == 0xfe0f {
             if w == 1 {

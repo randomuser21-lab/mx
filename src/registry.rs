@@ -1273,7 +1273,6 @@ pub fn json_string(s: &str) -> String {
 
 /// Shared lightweight JSON value, used by the state files and the MCP server.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // readers exist in the MCP/settings code
 pub enum Json {
     Null,
     Bool(bool),
@@ -1341,7 +1340,6 @@ impl Json {
         }
     }
 
-    #[allow(dead_code)]
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(b) => Some(*b),
@@ -1351,7 +1349,6 @@ impl Json {
 
     /// Serialize a value as compact JSON. Used to rewrite settings files that
     /// mx only partially owns, so untouched keys keep their exact meaning.
-    #[allow(dead_code)]
     pub fn to_json(&self) -> String {
         match self {
             Json::Null => "null".to_string(),

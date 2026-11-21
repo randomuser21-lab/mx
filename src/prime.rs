@@ -35,7 +35,6 @@ pub struct SessionRow {
     pub is_streaming: bool,
     pub attached_clients: u64,
     pub created: Option<String>,
-    pub first_message: Option<String>,
     /// True for a row returned by `sessions --json`, which is a resident
     /// daemon worker. `list --all --json` also includes saved/archived rows.
     pub resident: bool,
@@ -272,9 +271,6 @@ fn parse_rows(text: &str, resident: bool) -> Result<Vec<SessionRow>, String> {
             created: field(fields, "created")
                 .and_then(Json::as_str)
                 .map(str::to_string),
-            first_message: field(fields, "firstMessage")
-                .and_then(Json::as_str)
-                .map(str::to_string),
             resident,
         });
     }
@@ -293,10 +289,8 @@ fn merge_rows(resident: Vec<SessionRow>, catalog: Vec<SessionRow>) -> Vec<Sessio
         }) {
             // The resident row is fresher for routing and activity. Keep
             // catalog-only metadata when the resident row omitted it.
-            let first_message = existing.first_message.clone();
             let created = existing.created.clone().or_else(|| row.created.clone());
             *existing = row;
-            existing.first_message = existing.first_message.clone().or(first_message);
             existing.created = created;
         } else {
             rows.push(row);
@@ -783,7 +777,6 @@ mod tests {
             is_streaming: streaming,
             attached_clients: 0,
             created: None,
-            first_message: None,
             resident: true,
         };
         assert_eq!(

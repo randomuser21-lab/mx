@@ -62,8 +62,10 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         let preview_width = width - list_width - 2;
         let mut left = vec![String::new(); body_height];
         let mut right = vec![String::new(); body_height];
-        draw_agents(&mut left, app, list_width, body_height);
-        draw_preview(&mut right, app, preview_width, body_height);
+        let shown = shown_indices(app);
+        let shown = shown.as_deref();
+        draw_agents(&mut left, app, list_width, body_height, shown);
+        draw_preview(&mut right, app, preview_width, body_height, shown);
         for (offset, (l, r)) in left.into_iter().zip(right).enumerate() {
             frame.put_panes(body_top + offset, l, r);
         }
@@ -421,31 +423,32 @@ fn push_num(buf: &mut String, mut n: usize) {
 }
 /// The list pane. Fills exactly `height` rows so the composed frame always
 /// covers the previous one, and never leaves a stale line behind.
-fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
+fn draw_agents(
+    rows: &mut Vec<String>,
+    app: &App,
+    width: usize,
+    height: usize,
+    shown: Option<&[usize]>,
+) {
     for row in rows.iter_mut() {
         *row = blank_row(width, "");
     }
     if rows.is_empty() {
         return;
     }
-    // The shown set: the whole list when no filter is active, the matching
-    // rows otherwise. Only the filtered path allocates.
-    let shown = shown_indices(app);
     let total = app.workers.len();
-    let shown_len = shown.as_ref().map_or(total, Vec::len);
+    let shown_len = shown.map_or(total, <[usize]>::len);
     let mut title = Line::new(width);
     title.push(BOLD, "WORKERS");
     if !app.workers.is_empty() {
         title.push(FAINT, &format!("  {}", app.workers.len()));
     }
-    let mut teams: Vec<&str> = app
+    let teams: std::collections::HashSet<&str> = app
         .workers
         .iter()
         .map(|w| &*w.objective)
         .filter(|name| !name.is_empty())
         .collect();
-    teams.sort_unstable();
-    teams.dedup();
     if !teams.is_empty() {
         title.push(FAINT, &format!("  ·  {}", teams.len()));
         title.push(
@@ -458,7 +461,7 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
         );
     }
     // The active-filter cue: what is typed and how many rows still match.
-    if let Some(shown) = &shown {
+    if let Some(shown) = shown {
         title.push(ACCENT, "  filter ");
         title.push_data(ACCENT, &format!("\"{}\"", app.filter.text));
         title.push(FAINT, &format!("  {}/{}", shown.len(), total));
@@ -485,26 +488,26 @@ fn draw_agents(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
         put_row(rows, 2, line);
         return;
     }
-    let shown_pos = shown.as_ref().map(|s| {
+    let shown_pos = shown.map(|s| {
         s.iter()
             .position(|&i| i == app.selected.min(total.saturating_sub(1)))
             .unwrap_or(0)
     });
     let selected_pos = shown_pos.unwrap_or(app.selected);
-    let tree = match &shown {
+    let tree = match shown {
         Some(s) => tree_rows_filtered(&app.workers, s),
         None => tree_rows(&app.workers),
     };
     let tree = &tree;
     // Map a row offset in the pane to its worker index.
     let at = |pos: usize| -> usize {
-        match &shown {
+        match shown {
             Some(s) => s.get(pos).copied().unwrap_or(*s.last().unwrap_or(&0)),
             None => pos,
         }
     };
     let tree_at = |i: usize| -> Option<&TreeRow> {
-        match &shown {
+        match shown {
             Some(s) => s.iter().position(|&x| x == i).and_then(|p| tree.get(p)),
             None => tree.get(i),
         }
@@ -671,7 +674,13 @@ fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
 }
 /// The preview pane: what the selected worker is, what it was asked to do,
 /// and the tail of its terminal. Fills exactly `height` rows.
-fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) {
+fn draw_preview(
+    rows: &mut Vec<String>,
+    app: &App,
+    width: usize,
+    height: usize,
+    shown: Option<&[usize]>,
+) {
     if rows.is_empty() || width < 8 {
         return;
     }
@@ -683,11 +692,8 @@ fn draw_preview(rows: &mut Vec<String>, app: &App, width: usize, height: usize) 
     // worker (or matches nothing at all) the preview is cleared and a hint
     // takes its place.
     let selected = app.selected.min(app.workers.len().saturating_sub(1));
-    let shown = shown_indices(app);
-    let hidden = shown
-        .as_ref()
-        .is_some_and(|s| !s.is_empty() && !s.contains(&selected));
-    let no_match = shown.as_ref().is_some_and(|s| s.is_empty());
+    let hidden = shown.is_some_and(|s| !s.is_empty() && !s.contains(&selected));
+    let no_match = shown.is_some_and(<[usize]>::is_empty);
     if no_match {
         let hints = [
             "No worker matches the filter.",

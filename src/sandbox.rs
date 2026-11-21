@@ -6,7 +6,7 @@
 //! worker can still use the dashboard, its MCP wiring and nested mx calls
 //! without being able to rewrite its record or its tool policy.
 use crate::config::{expand, Config, Vars};
-use crate::util::{display_safe, home_dir, shell_quote, which};
+use crate::util::{display_safe, shell_quote, which};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -60,11 +60,12 @@ pub fn wrap(
             display_safe(&profile.name, false)
         ));
     }
-    let mut args = Vec::new();
-    args.push("--die-with-parent".to_string());
-    args.push("--unshare-pid".to_string());
-    args.push("--unshare-ipc".to_string());
-    args.push("--unshare-uts".to_string());
+    let mut args = vec![
+        "--die-with-parent".to_string(),
+        "--unshare-pid".to_string(),
+        "--unshare-ipc".to_string(),
+        "--unshare-uts".to_string(),
+    ];
     // `network = "filtered"` with an empty allowlist has nothing to allow,
     // so it behaves exactly like `network = false`.
     let filtered = profile.network.is_filtered() && !profile.allow_domains.is_empty();
@@ -182,10 +183,15 @@ pub fn wrap(
             push_self_bind(&mut args, &path);
         }
     }
-    args.push("--dev".to_string());
-    args.push("/dev".to_string());
-    args.push("--proc".to_string());
-    args.push("/proc".to_string());
+    if profile.devices {
+        // The recursive read-only bind above covers the host's /dev and
+        // /proc; these private mounts replace them after it, and only make
+        // sense under bubblewrap (the help says as much).
+        args.push("--dev".to_string());
+        args.push("/dev".to_string());
+        args.push("--proc".to_string());
+        args.push("/proc".to_string());
+    }
     args.push("--chdir".to_string());
     args.push(vars.dir.to_string());
     for extra in &profile.extra_args {
@@ -267,7 +273,7 @@ pub fn runtime_dir() -> String {
 /// Directory holding the tmux socket. `bwrap` cannot create the socket file on
 /// a read-only `/tmp`, so the directory has to stay writable for the harness
 /// and its MCP children.
-pub fn socket_dir(_cfg: &Config, _tmux: &crate::tmux::Tmux) -> Option<PathBuf> {
+pub fn socket_dir() -> Option<PathBuf> {
     // tmux places its per-user sockets under TMPDIR (usually /tmp) in a
     // directory named after the uid. Keeping that directory writable is enough
     // for both the shared server and a `-L` socket.
@@ -389,20 +395,20 @@ fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 fn expand_path(template: &str, vars: &Vars) -> Result<PathBuf, String> {
-    let template = if template.contains("{home}") {
-        let home = home_dir().ok_or_else(|| {
+    // `expand` substitutes `{home}` itself; the explicit check keeps the loud
+    // failure for an unset HOME instead of a path that silently loses its
+    // prefix.
+    if template.contains("{home}") && vars.home.is_empty() {
+        return Err(
             "HOME is not set; replace `{home}` with an absolute path in the sandbox profile"
-                .to_string()
-        })?;
-        template.replace("{home}", &home.display().to_string())
-    } else {
-        template.to_string()
-    };
-    let expanded = expand(&template, vars);
+                .to_string(),
+        );
+    }
+    let expanded = expand(template, vars);
     if expanded.trim().is_empty() {
         return Err(format!(
             "sandbox path `{}` expanded to nothing",
-            display_safe(&template, false)
+            display_safe(template, false)
         ));
     }
     let path = PathBuf::from(expanded);
@@ -760,7 +766,7 @@ mod filter {
             "network = \"filtered\" needs CAP_NET_ADMIN; `{} {}` failed: {}",
             display_safe(&binary.display().to_string(), false),
             display_safe(&args.join(" "), false),
-            display_safe(&String::from_utf8_lossy(&out.stderr).trim().to_string(), false)
+            display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
         ))
     }
 
