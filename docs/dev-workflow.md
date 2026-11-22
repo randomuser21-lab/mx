@@ -112,7 +112,7 @@ cargo test --offline <filter>                     # one unit test
 
 The integration suite uses a fake tmux script and asserts on the argv it logged.
 If you change a command line, an env var, a launch flag or a JSON shape, update
-`tests/integration.rs`: the log is the contract.
+the matching test under `tests/`: the log is the contract.
 
 ### 6. Review the diff before finishing
 
@@ -178,7 +178,7 @@ this order and stop as soon as the task is clear:
 3. Only the modules the router names for the task, and only the function:
    `rg -n "fn name|struct Name|const HELP" src/`, then read a window around the
    match (for example `offset` + `limit` ~150 lines), not a 2000-line file whole.
-4. `tests/integration.rs` only for the test that pins the shape you change.
+4. `tests/` only for the test that pins the shape you change.
 
 Rules that prevent wasted exploration:
 
@@ -220,7 +220,7 @@ registry expects the naming and the flock.
 | A worker is missing from the dashboard | Dashboard and worker are in different worktrees | Compare `pwd`, `MX_PROJECT`, `mx worker list --json` |
 | A spawn uses the wrong build | Global harness config pins another binary | `command =` in `~/.codex/config.toml`; `MX_BIN` in the worker env |
 | A `freepi`/`freebuff` worker sits idle | The typed task landed in a login, trust or resume prompt | `mx worker capture NAME`; the `login` rows of `mx doctor` |
-| Tests pin an old argv | `tests/integration.rs` expectation not updated | Read the fake tmux log assertion for that test |
+| Tests pin an old argv | The matching `tests/` expectation was not updated | Read the fake tmux log assertion for that test |
 | A worktree cannot be removed | Dirty or untracked files inside it | `git status` in the worktree; commit or discard useful work first |
 | `git branch -d` refuses | The branch is not merged, or still checked out | `git worktree list`; `-D` only for abandoned work |
 

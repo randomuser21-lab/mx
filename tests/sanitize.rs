@@ -169,12 +169,8 @@ fn inbox_sanitizes_name_and_outbox_lines() {
     fs::write(
         &outbox,
         format!(
-            "{}\n{}\n",
-            format!(
-                "{{\"kind\":\"note\",\"text\":{}}}",
-                json_lit(&format!("hello{evil}world"))
-            ),
-            format!("oops{evil}}}"),
+            "{{\"kind\":\"note\",\"text\":{}}}\noops{evil}}}\n",
+            json_lit(&format!("hello{evil}world"))
         ),
     )
     .unwrap();
@@ -512,7 +508,7 @@ fn argv_and_root_paths_cannot_forge_or_leak() {
     fs::create_dir_all(&agent_dir).unwrap();
     fs::write(
         agent_dir.join("settings.json"),
-        "{\"mcpServers\": \"\\u0\n\n\nx\"}".to_string(),
+        "{\"mcpServers\": \"\\u0\n\n\nx\"}",
     )
     .unwrap();
     let (ok, out, err) = p.run(&["install", "prime"]);

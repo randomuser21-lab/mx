@@ -95,90 +95,6 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
     }
 }
 
-#[cfg(test)]
-mod install_tests {
-    use super::*;
-    use crate::help::{HELP, command_help, command_path, help_request, unimplemented_worker_hint};
-
-    #[test]
-    fn install_rejects_unknown_options() {
-        let root = Path::new("/tmp");
-        for args in [
-            vec!["--dry-run".to_string()],
-            vec!["codex".to_string(), "--dry-run".to_string()],
-            vec!["codex".to_string(), "extra".to_string()],
-        ] {
-            let err = cmd_install(root, &args).unwrap_err();
-            assert!(
-                err.contains("usage: mx install claude|codex|prime|pi|omp"),
-                "{}",
-                err
-            );
-        }
-        assert!(cmd_install(root, &["--dry-run".to_string()])
-            .unwrap_err()
-            .contains("unknown option '--dry-run'"));
-    }
-
-    fn strings(args: &[&str]) -> Vec<String> {
-        args.iter().map(|a| a.to_string()).collect()
-    }
-
-    #[test]
-    fn every_help_flag_answers_without_the_generic_index() {
-        // Each pair must reach the command's own page: a generic index here
-        // is what made agents read mx's source to find out which flags exist.
-        let cases: &[(&[&str], &str)] = &[
-            (&["worker", "spawn", "--help"], "--mx-tools SPEC"),
-            (&["worker", "list", "--help"], "prime_session_file"),
-            (&["worker", "inbox", "--help"], "--since CURSOR"),
-            (&["worker", "--help"], "mx worker capture NAME"),
-            (&["sandbox", "--help"], "[sandboxes.NAME]"),
-            (&["spawn", "--help"], "--sandbox"),
-            (&["help", "worker", "spawn"], "--harness, -H NAME"),
-            (&["help", "sandbox"], "network = false"),
-            (&["init", "--help"], "config.toml.invalid"),
-            (&["restore", "--help"], "restore_on_start"),
-            (&["mcp", "--help"], "spawn_worker"),
-            (&["orchestrator-skill", "--help"], "--checklist"),
-        ];
-        for (args, needle) in cases {
-            let args = strings(args);
-            let page = if args.first().map(String::as_str) == Some("help") {
-                command_help(&command_path(&args[1..])).unwrap_or_else(|| HELP.to_string())
-            } else {
-                help_request(&args).unwrap_or_else(|| panic!("{args:?} was not answered"))
-            };
-            assert!(page.contains(needle), "{args:?} lacks {needle}:\n{page}");
-        }
-    }
-
-    #[test]
-    fn help_flags_in_payload_positions_are_left_alone() {
-        // A worker name or a message is not a command path: treating these as
-        // queries would swallow the user's text instead of sending it.
-        for args in [
-            strings(&["worker", "send", "reviewer", "--help"]),
-            strings(&["worker", "capture", "reviewer", "-h"]),
-            strings(&["worker", "spawn", "--name", "x", "--task", "fix --help"]),
-        ] {
-            assert!(help_request(&args).is_none(), "{args:?} was hijacked");
-        }
-    }
-
-    #[test]
-    fn undocumented_capabilities_name_themselves_as_missing() {
-        // inbox and log graduated from gap notes to real subcommands; the
-        // remaining gaps still name themselves.
-        assert!(unimplemented_worker_hint("purge").contains("not implemented"));
-        assert!(unimplemented_worker_hint("log").is_empty());
-        assert!(unimplemented_worker_hint("inbox").is_empty());
-        // The generic path stays empty: an unknown word should read like a
-        // typo, not like a feature promise.
-        assert!(unimplemented_worker_hint("bogus").is_empty());
-    }
-}
-
 pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
     ensure_dir(&project_state_dir(root))
         .map_err(|e| format!("cannot create .multiplexeur: {}", e))?;
@@ -478,7 +394,7 @@ pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut workers = registry::list(root)?;
     if let Some(name) = objective.as_deref() {
         let slug = crate::objective::slug(name);
-        workers.retain(|w| &*w.objective == slug);
+        workers.retain(|w| *w.objective == slug);
     }
     // Only Prime consumers need the config at this point; a project without
     // Prime workers must keep listing even if the file has become invalid.
@@ -509,8 +425,8 @@ pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     println!(
-        "{:<22} {:<9} {:<9} {:<7} {}",
-        "NAME", "HARNESS", "STATUS", "AGE", "TASK"
+        "{:<22} {:<9} {:<9} {:<7} TASK",
+        "NAME", "HARNESS", "STATUS", "AGE"
     );
     for a in &workers {
         let task = a.task.lines().next().unwrap_or("");
@@ -575,14 +491,14 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
             // reported before it had a knob. Distinguishing that case keeps
             // the old answer exact even if the parent links contain a loop.
             if depth == 1 {
-                return &*w.parent == me;
+                return *w.parent == me;
             }
             let mut current = w.name.clone();
             for _ in 0..depth {
                 let Some(worker) = all.iter().find(|a| a.name == current) else {
                     return false;
                 };
-                if &*worker.parent == me {
+                if *worker.parent == me {
                     return true;
                 }
                 if worker.parent.is_empty() {
@@ -882,19 +798,12 @@ pub(crate) fn enforce_worker_policy(root: &Path, sub: &str, args: &[String]) -> 
     enforce_worker_policy_for(root, sub, args, parent.as_deref())
 }
 
-/// The worker driving this CLI process.
-///
-/// The tmux pane wins over the environment: a sandboxed worker that unsets
-/// MX_AGENT/MX_WORKER is still the session its pane belongs to, and the tmux
-/// server answers that lookup. A pane that does not belong to a recorded
-/// worker (the orchestrator's own shell, a plain terminal) is not a worker
-/// identity, so the environment remains the fallback for harnesses that run
-/// mx without a pane.
+/// The worker driving this CLI process, resolved from its tmux pane (or its
+/// controlling pty) before any environment variable. See
+/// `worker::caller_identity`: an unset environment must not read as "the
+/// orchestrator" for a restricted worker.
 fn caller_name(root: &Path) -> Option<String> {
-    if let Some(name) = caller_from_pane(root) {
-        return Some(name);
-    }
-    env_agent()
+    crate::worker::caller_identity(root)
 }
 
 /// The worker identity from the environment alone. MX_AGENT can disappear
@@ -907,21 +816,6 @@ fn env_agent() -> Option<String> {
         .or_else(|| env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()))
 }
 
-fn caller_from_pane(root: &Path) -> Option<String> {
-    let socket = env::var("MX_TMUX_SOCKET")
-        .ok()
-        .filter(|v| !v.trim().is_empty())?;
-    let pane = env::var("TMUX_PANE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())?;
-    let tmux = Tmux::new(socket.trim());
-    let session = tmux.display_message(pane.trim(), "#{session_name}")?;
-    registry::list(root)
-        .ok()?
-        .into_iter()
-        .find(|w| &*w.session == session)
-        .map(|w| w.name.to_string())
-}
 
 /// The orchestrator (no identity) is never restricted, and records without a
 /// policy keep the historical unrestricted behaviour. A restricted worker is
@@ -1010,7 +904,7 @@ fn enforce_worker_policy_for(
     Ok(())
 }
 
-fn status_target<'a>(args: &'a [String]) -> Option<&'a str> {
+fn status_target(args: &[String]) -> Option<&str> {
     const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
     match (args.first(), args.get(1)) {
         (Some(name), Some(_)) => Some(name.as_str()),
@@ -1762,7 +1656,7 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
                 return Ok(0);
             }
             if !entries.is_empty() {
-                println!("{:<28} {:<8} {}", "OBJECTIVE", "WORKERS", "FILE");
+                println!("{:<28} {:<8} FILE", "OBJECTIVE", "WORKERS");
                 for (slug, path) in &entries {
                     let count = workers.iter().filter(|w| &*w.objective == slug.as_str()).count();
                     println!(
@@ -1890,10 +1784,8 @@ pub(crate) fn cmd_back(cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32
     let target = args.first().cloned().unwrap_or_else(|| {
         if !cfg.general.orchestrator_session.trim().is_empty() {
             cfg.general.orchestrator_session.trim().to_string()
-        } else if let Ok(v) = env::var("MX_ORCHESTRATOR") {
-            v
         } else {
-            String::new()
+            env::var("MX_ORCHESTRATOR").unwrap_or_default()
         }
     });
     if target.trim().is_empty() {
@@ -1989,6 +1881,7 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String
     let mut fresh = false;
     let mut sandbox = None;
     let mut mx_tools = None;
+    let mut model = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -2012,9 +1905,17 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String
                 );
                 i += 2;
             }
+            "--model" => {
+                model = Some(
+                    args.get(i + 1)
+                        .ok_or("--model needs a name (an empty value clears it)")?
+                        .clone(),
+                );
+                i += 2;
+            }
             other if other.starts_with('-') => {
                 return Err(format!(
-                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh] [--sandbox NAME|none] [--mx-tools all|parent-only|none|LIST]",
+                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh] [--sandbox NAME|none] [--mx-tools all|parent-only|none|LIST] [--model NAME]",
                     util::display_safe(other, false)
                 ))
             }
@@ -2028,7 +1929,13 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String
         }
     }
     let name = name.ok_or("mx worker restart needs an agent name")?;
-    let agent = worker::restart_with(root, cfg, tmux, &name, fresh, sandbox, mx_tools)?;
+    let options = worker::RestartOptions {
+        fresh,
+        sandbox,
+        mx_tools,
+        model,
+    };
+    let agent = worker::restart_with(root, cfg, tmux, &name, options)?;
     println!(
         "{} restarted in {}",
         util::display_safe(&agent.name, false),
@@ -2644,5 +2551,89 @@ fn enter_session(session: &str, tmux: &Tmux) -> Result<(), String> {
         tmux.attach(session)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    use crate::help::{HELP, command_help, command_path, help_request, unimplemented_worker_hint};
+
+    #[test]
+    fn install_rejects_unknown_options() {
+        let root = Path::new("/tmp");
+        for args in [
+            vec!["--dry-run".to_string()],
+            vec!["codex".to_string(), "--dry-run".to_string()],
+            vec!["codex".to_string(), "extra".to_string()],
+        ] {
+            let err = cmd_install(root, &args).unwrap_err();
+            assert!(
+                err.contains("usage: mx install claude|codex|prime|pi|omp"),
+                "{}",
+                err
+            );
+        }
+        assert!(cmd_install(root, &["--dry-run".to_string()])
+            .unwrap_err()
+            .contains("unknown option '--dry-run'"));
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn every_help_flag_answers_without_the_generic_index() {
+        // Each pair must reach the command's own page: a generic index here
+        // is what made agents read mx's source to find out which flags exist.
+        let cases: &[(&[&str], &str)] = &[
+            (&["worker", "spawn", "--help"], "--mx-tools SPEC"),
+            (&["worker", "list", "--help"], "prime_session_file"),
+            (&["worker", "inbox", "--help"], "--since CURSOR"),
+            (&["worker", "--help"], "mx worker capture NAME"),
+            (&["sandbox", "--help"], "[sandboxes.NAME]"),
+            (&["spawn", "--help"], "--sandbox"),
+            (&["help", "worker", "spawn"], "--harness, -H NAME"),
+            (&["help", "sandbox"], "network = false"),
+            (&["init", "--help"], "config.toml.invalid"),
+            (&["restore", "--help"], "restore_on_start"),
+            (&["mcp", "--help"], "spawn_worker"),
+            (&["orchestrator-skill", "--help"], "--checklist"),
+        ];
+        for (args, needle) in cases {
+            let args = strings(args);
+            let page = if args.first().map(String::as_str) == Some("help") {
+                command_help(&command_path(&args[1..])).unwrap_or_else(|| HELP.to_string())
+            } else {
+                help_request(&args).unwrap_or_else(|| panic!("{args:?} was not answered"))
+            };
+            assert!(page.contains(needle), "{args:?} lacks {needle}:\n{page}");
+        }
+    }
+
+    #[test]
+    fn help_flags_in_payload_positions_are_left_alone() {
+        // A worker name or a message is not a command path: treating these as
+        // queries would swallow the user's text instead of sending it.
+        for args in [
+            strings(&["worker", "send", "reviewer", "--help"]),
+            strings(&["worker", "capture", "reviewer", "-h"]),
+            strings(&["worker", "spawn", "--name", "x", "--task", "fix --help"]),
+        ] {
+            assert!(help_request(&args).is_none(), "{args:?} was hijacked");
+        }
+    }
+
+    #[test]
+    fn undocumented_capabilities_name_themselves_as_missing() {
+        // inbox and log graduated from gap notes to real subcommands; the
+        // remaining gaps still name themselves.
+        assert!(unimplemented_worker_hint("purge").contains("not implemented"));
+        assert!(unimplemented_worker_hint("log").is_empty());
+        assert!(unimplemented_worker_hint("inbox").is_empty());
+        // The generic path stays empty: an unknown word should read like a
+        // typo, not like a feature promise.
+        assert!(unimplemented_worker_hint("bogus").is_empty());
+    }
 }
 

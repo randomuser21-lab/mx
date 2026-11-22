@@ -32,18 +32,12 @@ pub struct Server {
 
 impl Server {
     pub fn new(root: PathBuf, cfg: Config, tmux: Tmux) -> Server {
-        // MX_AGENT can disappear in a harness subagent; MX_WORKER is mx's
-        // stable fallback. Reading only MX_AGENT made list_workers report
-        // "orchestrator" while spawn recorded a parent.
-        let agent = std::env::var("MX_AGENT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("MX_WORKER")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
-            .unwrap_or_default();
+        // The pane (or controlling pty) is the authority, not MX_AGENT: a
+        // worker can unset the environment, and a blank identity used to mean
+        // "orchestrator" with every tool allowed. `caller_identity` reads the
+        // tmux session first and only falls back to the environment when the
+        // process has no terminal at all.
+        let agent = crate::worker::caller_identity(&root).unwrap_or_default();
         let parent = std::env::var("MX_PARENT").unwrap_or_default();
         let policy = policy_for(&root, &agent);
         Server {

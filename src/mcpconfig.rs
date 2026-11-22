@@ -2101,7 +2101,7 @@ mod tests {
 
     #[test]
     fn codex_timeout_outlives_wait_workers() {
-        assert!(TOOL_TIMEOUT_SEC > WAIT_WORKERS_MAX_SEC);
+        const _: () = assert!(TOOL_TIMEOUT_SEC > WAIT_WORKERS_MAX_SEC);
     }
 
     #[test]

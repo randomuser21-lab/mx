@@ -717,6 +717,16 @@ pub fn file_stem(name: &str) -> String {
 }
 
 fn read_worker(path: &Path) -> Result<Worker, String> {
+    // Records are written by mx and are a few hundred bytes. Refuse a symlink
+    // or an oversized file: a hostile checkout could otherwise point a record
+    // at /dev/zero or a multi-GB file and hang the 2 s dashboard refresh.
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > 1 << 20 {
+        return Err(format!("record is too large ({} bytes)", meta.len()));
+    }
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     read_worker_text(&text).map_err(|e| {
         format!(
@@ -1312,7 +1322,9 @@ pub fn json_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -2368,5 +2380,18 @@ mod tests {
         // channel whose record is gone.
         merge_status_channels_into(&root, &mut only_alpha, true);
         assert!(!status_channel(&root, "beta").exists());
+    }
+}
+
+#[cfg(test)]
+mod escaping_tests {
+    use super::json_string;
+
+    #[test]
+    fn json_string_escapes_c1_controls() {
+        let out = json_string("ok\u{9b}2J\u{9d}");
+        assert!(!out.contains('\u{9b}'), "raw CSI survived: {out:?}");
+        assert!(out.contains("\\u009b"), "{out}");
+        assert!(out.contains("\\u009d"), "{out}");
     }
 }

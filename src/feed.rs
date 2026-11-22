@@ -274,7 +274,7 @@ mod tests {
     }
 
     fn outbox_of(tmp: &crate::util::TempRoot, name: &str) -> std::path::PathBuf {
-        let path = inbox::outbox_path(&worker(&tmp, name));
+        let path = inbox::outbox_path(&worker(tmp, name));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         path
     }
@@ -286,7 +286,7 @@ mod tests {
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\ntwo\n").unwrap();
         let mut counter = Counter::new();
-        let first = counter.scan(&tmp, &[w.clone()]);
+        let first = counter.scan(&tmp, std::slice::from_ref(&w));
         assert_eq!(first[0].lines, 2);
 
         let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
@@ -303,7 +303,7 @@ mod tests {
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\n").unwrap();
         let mut counter = Counter::new();
-        let first = counter.scan(&tmp, &[w.clone()]);
+        let first = counter.scan(&tmp, std::slice::from_ref(&w));
         let second = counter.scan(&tmp, &[w]);
         assert_eq!(first, second);
     }
@@ -315,7 +315,7 @@ mod tests {
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\ntwo\nthree\n").unwrap();
         let mut counter = Counter::new();
-        assert_eq!(counter.scan(&tmp, &[w.clone()])[0].lines, 3);
+        assert_eq!(counter.scan(&tmp, std::slice::from_ref(&w))[0].lines, 3);
 
         fs::write(&outbox, "fresh\n").unwrap();
         let after = counter.scan(&tmp, &[w]);
@@ -395,7 +395,7 @@ mod tests {
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\n").unwrap();
         let mut counter = Counter::new();
-        counter.scan(&tmp, &[w.clone()]);
+        counter.scan(&tmp, std::slice::from_ref(&w));
         assert_eq!(
             counter.cost(),
             Cost {

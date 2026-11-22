@@ -10,9 +10,10 @@ Three layers stack in every harness started by `mx worker spawn`:
 1. **The harness's own tools.** Untouched. Claude's subagents, Codex's shell,
    Pi's and OMP's built-in tools all still work. mx workers are an *extra*
    capability, not a replacement.
-2. **The ten native mx tools** (`spawn_worker`, `spawn_team`, `wait_workers`,
-   `list_workers`, `read_worker`, `message_worker`, `message_parent`,
-   `message_children`, `message_objective`, `set_worker_status`), delivered
+2. **The eleven native mx tools** (`spawn_worker`, `spawn_team`, `wait_workers`,
+   `list_workers`, `list_models`, `read_worker`, `message_worker`,
+   `message_parent`, `message_children`, `message_objective`,
+   `set_worker_status`), delivered
    per harness as MCP tools or, for OMP, as in-process tools — plus the
    always-available `report_feedback` tool described below.
 3. **The `mx` CLI**, which the harness can also run from a shell. A restricted
@@ -23,7 +24,7 @@ The declaration of record is `TOOL_NAMES` in `src/mcpconfig.rs`; the tool
 schemas are in `src/mcp.rs`; the policy is in `src/policy.rs`. `report_feedback`
 is the one tool outside `TOOL_NAMES` on purpose: it is served by every policy.
 
-## The ten tools
+## The eleven tools
 
 Every tool returns text (MCP wraps it in one `text` content block). Business
 errors come back as `isError: true` results, not JSON-RPC errors; a malformed
@@ -31,10 +32,11 @@ request is a JSON-RPC `-32602` instead.
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `sandbox`, `mx_tools`, `objective` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
-| `spawn_team` | `workers` (required array of `{name, task, harness?, mx_tools?}`); `objective`, `directory`, `sandbox`, `mx_tools` (optional) | Start a whole team in one call: every member shares the parent, the directory, the objective and the default tool policy. Returns `{"created": [...], "failed": [...]}`; see below for the partial-failure contract. |
+| `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `model`, `sandbox`, `mx_tools`, `objective` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
+| `spawn_team` | `workers` (required array of `{name, task, harness?, mx_tools?, model?}`); `objective`, `directory`, `sandbox`, `mx_tools` (optional) | Start a whole team in one call: every member shares the parent, the directory, the objective and the default tool policy. Returns `{"created": [...], "failed": [...]}`; see below for the partial-failure contract. |
 | `wait_workers` | `names` (string array, optional), `objective`, `parent`, `idle_settle` (optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
 | `list_workers` | `objective`, `parent` (optional) | Every worker in the project as JSON, with refreshed statuses. Either filter narrows the list before the status probe, so a big team does not pay for the members you did not ask about. |
+| `list_models` | `harness` (optional) | The model names a harness offers, from its `models_command` or static list. Omit `harness` for `general.default_harness`. |
 | `read_worker` | `name` (required); `inbox`, `messages`, `since` (optional) | The last 80 lines of a worker's terminal, sanitized. With `inbox: true`, the result lines it appended to its outbox since the stored cursor - each returned once. With `messages: true`, the messages delivered to it since that cursor, from the log `send` appends to. |
 | `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. |
 | `message_parent` | `message` | Message the worker that spawned this session, without knowing its name. |
@@ -55,6 +57,10 @@ request is a JSON-RPC `-32602` instead.
 - `directory` defaults to the project root; `sandbox` selects a
   `[sandboxes.NAME]` profile (or `none`), otherwise `general.default_sandbox`
   applies.
+- `model` pins a model on the harness command line. The flag lands where the
+  harness's `model_args` template says; a harness without `model_args` rejects
+  it. `list_models` reports what a harness offers, and the record keeps the
+  choice for a restart.
 - `mx_tools` narrows the child's policy (`all`, `parent-only`, `none`, or a
   comma-separated list). It may only be a subset of the caller's policy.
 - `objective` names the shared goal this worker belongs to. The slug is
@@ -117,9 +123,17 @@ Returns `{"calling_agent": ..., "parent": ..., "workers": [...]}` where each
 worker carries the same fields as `mx worker list --json`: `name`, `harness`,
 `task`, `dir`, `session`, `created`, `updated`, `status`, `orchestrator`,
 `parent`, `depth`, `socket`, `prime_session_file`, `prime_session_id`,
-`sandbox`, `mx_tools`, `has_outbox` and `objective`. Statuses are refreshed before the
-listing, using the same code as the CLI, so a Prime worker reports the state of
-its daemon session rather than a stale record.
+`sandbox`, `mx_tools`, `has_outbox`, `objective` and `model`. Statuses are
+refreshed before the listing, using the same code as the CLI, so a Prime worker
+reports the state of its daemon session rather than a stale record.
+
+### list_models
+
+Returns `{"harness": ..., "models": [...]}` for one harness: the names come
+from its `models_command` when configured, else its static `models` list in
+`.multiplexeur/config.toml`. With no `harness` argument it answers for
+`general.default_harness`. This is the discovery path for `spawn_worker`'s
+`model` argument; `mx models` prints the same list.
 
 ### read_worker
 
@@ -387,9 +401,10 @@ target other than the caller is refused after the tool check.
 
 ## Parent and children
 
-- **Same toolset by default.** A parent and every child it spawns get the ten gated tools (plus the always-on feedback tool)
-  tools and the CLI. "Parent" is only a position in the tree, recorded as
-  `MX_PARENT` and in the child's `parent` field.
+- **Same toolset by default.** A parent and every child it spawns get the
+  eleven gated tools plus the always-on feedback tool, and the CLI. "Parent"
+  is only a position in the tree, recorded as `MX_PARENT` and in the child's
+  `parent` field.
 - **The tree follows the caller.** `spawn_worker` sets the caller as parent, and
   a child's `spawn_worker` sets *that* child as the parent of its own children,
   so `depth` and the dashboard tree stay correct at any depth.
@@ -521,4 +536,4 @@ report; `mx worker status done` remains refused for it.
 | Launch environment, depth limit, parent inference | `src/worker.rs` |
 | Native OMP/Pi tools | `tools/mx-omp.ts`, `tools/mx-pi.ts` |
 | Inbox/outbox | `src/inbox.rs` |
-| Contract tests | `src/mcp.rs` (`#[cfg(test)]`), `tests/integration.rs` |
+| Contract tests | `src/mcp.rs` (`#[cfg(test)]`), `tests/` |

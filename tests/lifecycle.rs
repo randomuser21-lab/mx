@@ -731,8 +731,9 @@ fn forget_closes_an_untracked_session_with_no_record() {
     assert!(!sessions.contains("mx-orphan"), "{sessions}");
 }
 
-/// `--model` is a spawn-time pin: it must reach the harness command line and
-/// be kept in the record so a restart relaunches the same model.
+/// `--model` reaches the harness command line and the record, at spawn and on
+/// restart; an empty value clears it, and a harness without `model_args`
+/// refuses it before a live worker is touched.
 #[test]
 fn spawn_pins_the_model_on_the_command_line_and_in_the_record() {
     let p = Project::new("model-flag");
@@ -756,6 +757,29 @@ fn spawn_pins_the_model_on_the_command_line_and_in_the_record() {
         "worker", "spawn", "--name", "beta", "--harness", "plain", "--model", "sonnet",
         "--task", "y",
     ]);
+    assert!(!ok, "a model on a harness without model_args must fail");
+    assert!(err.contains("model_args"), "{err}");
+
+    // Restart can change the pin, and the new launch uses it.
+    let (ok, _, err) = p.run(&["worker", "restart", "alpha", "--model", "opus"]);
+    assert!(ok, "{err}");
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(command.contains("--model opus"), "{command}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"model\":\"opus\""), "{json}");
+
+    // An empty value clears the pin and the launch stops carrying the flag.
+    let (ok, _, err) = p.run(&["worker", "restart", "alpha", "--model", ""]);
+    assert!(ok, "{err}");
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(!command.contains("--model"), "{command}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"model\":\"\""), "{json}");
+
+    // A harness without model_args refuses the option before stopping anything.
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "gamma", "--harness", "plain", "--task", "z"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "restart", "gamma", "--model", "sonnet"]);
     assert!(!ok, "a model on a harness without model_args must fail");
     assert!(err.contains("model_args"), "{err}");
 }

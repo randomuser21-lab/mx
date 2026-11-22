@@ -26,7 +26,7 @@ pub fn wrap(
     cfg: &Config,
     profile_name: &str,
     vars: &Vars,
-    socket_dir: Option<&Path>,
+    socket_file: Option<&Path>,
 ) -> Result<Option<Resolved>, String> {
     let profile_name = profile_name.trim();
     if profile_name.is_empty() || profile_name == "none" {
@@ -123,9 +123,9 @@ pub fn wrap(
             .canonicalize()
             .unwrap_or_else(|_| PathBuf::from(vars.dir)),
     );
-    if let Some(dir) = socket_dir {
-        push_unique(&mut writable, dir.to_path_buf());
-    }
+    // The socket file is bound below, not its directory: binding
+    // /tmp/tmux-<uid> rw gave the sandbox every tmux server on the machine,
+    // including the orchestrator's, which is a host escape.
     for path in &writable {
         if !path.exists() {
             crate::util::ensure_dir(path).map_err(|e| {
@@ -140,6 +140,27 @@ pub fn wrap(
         args.push("--bind".to_string());
         args.push(path.display().to_string());
         args.push(path.display().to_string());
+    }
+    if let Some(socket) = socket_file {
+        // The harness and its MCP children must reach this project's server.
+        // The file exists by the time bwrap runs: the tmux server creates it
+        // before executing the session command that contains this wrapper.
+        args.push("--bind".to_string());
+        args.push(socket.display().to_string());
+        args.push(socket.display().to_string());
+        // Other servers' sockets stay visible through the read-only root but
+        // are replaced by /dev/null, so a worker cannot steer a foreign pane
+        // or the orchestrator's shell.
+        if let Some(dir) = socket.parent() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path != socket {
+                        push_mask(&mut args, &path);
+                    }
+                }
+            }
+        }
     }
     // `.multiplexeur` is read-only even when a writable directory above it
     // (the worker's own cwd) would otherwise expose it. A worker that could
@@ -270,18 +291,34 @@ pub fn runtime_dir() -> String {
         .unwrap_or_default()
 }
 
-/// Directory holding the tmux socket. `bwrap` cannot create the socket file on
-/// a read-only `/tmp`, so the directory has to stay writable for the harness
-/// and its MCP children.
+/// Directory holding the per-user tmux sockets.
+///
+/// The sandbox binds one socket file from it (see `socket_file`), never the
+/// directory: the same folder holds every other tmux server the user runs.
 pub fn socket_dir() -> Option<PathBuf> {
     // tmux places its per-user sockets under TMPDIR (usually /tmp) in a
-    // directory named after the uid. Keeping that directory writable is enough
-    // for both the shared server and a `-L` socket.
+    // directory named after the uid.
     let base = std::env::var_os("TMPDIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     Some(base.join(format!("tmux-{}", uid())))
+}
+
+/// The file this project's tmux server listens on.
+///
+/// Only this one socket is bound into a sandbox: the same directory holds the
+/// `default` server and every other project's, and handing those to a worker
+/// would let it drive the host's panes.
+pub fn socket_file(socket: &str) -> Option<PathBuf> {
+    let name = match socket.trim() {
+        "" => "default",
+        name => name,
+    };
+    if name.contains('/') {
+        return None;
+    }
+    Some(socket_dir()?.join(name))
 }
 
 /// Host sockets that hand out privileges over the sandbox. The systemd/D-Bus
@@ -1026,7 +1063,7 @@ mod tests {
         std::fs::write(dir.join(".git/config"), b"[core]\n").unwrap();
         std::fs::write(dir.join(".env"), b"SECRET=x\n").unwrap();
         std::fs::write(dir.join("notes.md"), b"# notes\n").unwrap();
-        let protected = protect_paths(&[dir.clone()]);
+        let protected = protect_paths(std::slice::from_ref(&*dir));
         assert!(protected.contains(&dir.join(".git/hooks")), "{protected:?}");
         assert!(
             protected.contains(&dir.join(".git/config")),
@@ -1041,7 +1078,106 @@ mod tests {
         let dir = crate::util::TempRoot::new("worktree");
         crate::util::ensure_dir(&dir).unwrap();
         std::fs::write(dir.join(".git"), b"gitdir: /elsewhere\n").unwrap();
-        let protected = protect_paths(&[dir.clone()]);
+        let protected = protect_paths(std::slice::from_ref(&*dir));
         assert!(protected.contains(&dir.join(".git")), "{protected:?}");
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::socket_file;
+
+    #[test]
+    fn a_socket_name_is_one_file_in_the_socket_dir() {
+        let path = socket_file("mx-project-1a2b").unwrap();
+        assert_eq!(path.file_name().unwrap(), "mx-project-1a2b");
+        assert!(path
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("tmux-"));
+        assert_eq!(
+            socket_file("").unwrap().file_name().unwrap(),
+            "default",
+            "the shared server's socket file is named default"
+        );
+        assert!(socket_file("../evil").is_none(), "a separator is refused");
+    }
+}
+
+#[cfg(test)]
+mod socket_bind_tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn profile() -> Config {
+        let mut cfg = Config::default();
+        cfg.sandboxes.push(crate::config::Sandbox {
+            name: "box".into(),
+            command: "bwrap".into(),
+            read_only: vec!["/".into()],
+            writable: Vec::new(),
+            network: crate::config::NetworkMode::Shared,
+            allow_domains: Vec::new(),
+            devices: true,
+            unshare_user: true,
+            unshare_cgroup: true,
+            mask_sockets: false,
+            protect_repo: false,
+            extra_args: Vec::new(),
+        });
+        cfg
+    }
+
+    #[test]
+    fn only_the_project_socket_is_bound_and_siblings_are_masked() {
+        let root = crate::util::TempRoot::new("sock-bind");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let sockets = root.join("sockets");
+        std::fs::create_dir_all(&sockets).unwrap();
+        let mine = sockets.join("mx-project");
+        let foreign = sockets.join("default");
+        std::fs::write(&mine, "").unwrap();
+        std::fs::write(&foreign, "").unwrap();
+        let dir = work.display().to_string();
+        let root_text = root.display().to_string();
+        let vars = crate::config::Vars {
+            name: "audit",
+            task: "x",
+            dir: &dir,
+            session: "mx-audit",
+            orchestrator: "main",
+            parent: "",
+            root: &root_text,
+            brief: "",
+            model: "",
+            mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
+            home: "/home/tester",
+            uid: "1000",
+            runtime: "/run/user/1000",
+            objective: "",
+            objective_text: "",
+        };
+        let resolved = wrap(root.as_path(), &profile(), "box", &vars, Some(&mine))
+            .unwrap()
+            .expect("a profile must resolve");
+        let args = resolved.args.join(" ");
+        assert!(
+            args.contains(&format!("--bind {} {}", mine.display(), mine.display())),
+            "this project's socket is not bound: {args}"
+        );
+        assert!(
+            !args.contains(&format!("--bind {} {}", sockets.display(), sockets.display())),
+            "the whole socket directory was handed to the sandbox: {args}"
+        );
+        assert!(
+            args.contains(&format!("--ro-bind /dev/null {}", foreign.display())),
+            "the default server's socket leaks in: {args}"
+        );
     }
 }

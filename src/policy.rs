@@ -282,6 +282,9 @@ pub fn tool_for_command<'a>(
             (Some(target), Some(parent)) if target == parent => Some("message_parent"),
             _ => Some("message_worker"),
         },
+        // `restore` recreates dead harnesses and `sandbox test` starts probe
+        // workers: both are spawns under another name.
+        "restore" | "sandbox-test" => Some("spawn_worker"),
         // restart and kill have no MCP tool (the MCP surface deliberately has
         // neither a restart nor a fresh flag), so there is nothing to gate
         // them as: a restricted worker must not stop or relaunch its parent's

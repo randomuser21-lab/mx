@@ -234,8 +234,13 @@ impl Tmux {
         // Session option, not a global one: `-g` would append the hint to the
         // server-wide status-right, leaking it into every session on the
         // server and growing without bound on each spawn.
+        // tmux expands `#(...)` and `#[...]` in an option value, and the
+        // orchestrator name comes from a config file or a record. Doubling
+        // every `#` makes the hint literal text: without this, a name such as
+        // `x#(sh -c ...)` runs a shell command on the next status redraw.
+        let text = escape_status_text(text);
         let target = format!("={}:", session);
-        let _ = self.run(["set-option", "-a", "-t", &target, "status-right", text]);
+        let _ = self.run(["set-option", "-a", "-t", &target, "status-right", &text]);
     }
 
     pub fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
@@ -515,8 +520,55 @@ impl Tmux {
             Some(text)
         }
     }
+
+    /// Every pane of every session on this server as `(tty, session name)`.
+    ///
+    /// Identity resolution needs the pane's controlling terminal: a worker can
+    /// unset `TMUX_PANE` and `MX_AGENT`, but `/proc/self/stat` still names the
+    /// tty its harness was started on, and this query maps that tty back to
+    /// the session (and so to the worker record).
+    pub fn pane_ttys(&self) -> Option<Vec<(String, String)>> {
+        let out = self
+            .run(["list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}"])
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let (tty, session) = line.split_once('\t')?;
+                    Some((tty.trim().to_string(), session.trim().to_string()))
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Make a status-right fragment literal.
+///
+/// tmux expands `#(...)` (a shell command) and `#[...]` (style) in an option
+/// value. The hint embeds an orchestrator name that comes from a config file
+/// or a record, so doubling every `#` is what stops a crafted name from
+/// running a command on the next status redraw.
+pub fn escape_status_text(text: &str) -> String {
+    crate::util::display_safe(text, false).replace('#', "##")
 }
 
 pub fn inside_tmux() -> bool {
     env::var_os("TMUX").map(|v| !v.is_empty()).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_status_text;
+
+    #[test]
+    fn status_text_cannot_expand_tmux_format() {
+        let out = escape_status_text("mx | returns to x#(touch /tmp/pwned) #[fg=red]\x1b[2J");
+        assert!(out.contains("##("), "{out}");
+        assert!(out.contains("##[fg=red]"), "{out}");
+        assert!(!out.contains('\x1b'), "control character survived: {out:?}");
+    }
 }

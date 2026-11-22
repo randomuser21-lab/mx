@@ -7,8 +7,10 @@ Usage:
   mx                         open the worker dashboard
   mx init                    create .multiplexeur/config.toml
   mx worker list [--json]    list workers and their sessions
+  mx worker children [--json] [--depth N]  list this worker's children
   mx worker spawn --name NAME [--harness H] [--task TEXT] [-d DIR]
-                    [--sandbox PROFILE] [--mx-tools all|parent-only|none|LIST]
+                    [--model NAME] [--sandbox PROFILE]
+                    [--mx-tools all|parent-only|none|LIST]
                     [--objective NAME] [--open]
   mx worker spawn-team --file SPEC.json  start a whole team from one spec
   mx worker open NAME       jump into a worker session
@@ -31,7 +33,7 @@ Usage:
   mx feedback path            print where the feedback box lives
   mx worker wait [NAME...] [--objective NAME]  wait until they finish
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
-                             restart; OMP resumes unless --fresh
+                             [--model N]  restart; OMP resumes unless --fresh
   mx worker kill NAME [--forget]  close it; --forget deletes the record
   mx back                    return to the orchestrator session
   mx doctor                  check tmux, harness commands and config
@@ -39,6 +41,7 @@ Usage:
   mx config                  show the project root, config files and harnesses
   mx mcp                     run the MCP server on stdio (used by harnesses)
   mx mcp install             prepare native MCP wiring for each harness
+  mx models [HARNESS] [--json]  list the models a harness offers
   mx install claude|codex|prime|pi|omp|freepi|freebuff
                                         install mx into the harness's own config
   mx restore                 recreate workers lost to a reboot
@@ -99,7 +102,7 @@ Usage:
   mx worker wait [NAME...] [--objective NAME] [--parent NAME]
                                              wait for workers to finish
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
-                                             restart; OMP and Prime resume
+                                             [--model N]  restart; OMP and Prime resume
   mx worker kill NAME [--forget]             close it; --forget drops the record
 
 Run "mx worker <subcommand> --help" for one command's options.
@@ -436,18 +439,20 @@ Pass --idle to get the idle rule back. A scope that matches no worker at all
 is an error, not a quiet success.
 "#;
 
-const WORKER_RESTART_HELP: &str = r#"mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC]
+const WORKER_RESTART_HELP: &str = r#"mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC] [--model NAME]
 
 Usage:
-  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC]
+  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC] [--model NAME]
 
 Restarts the worker's harness in the same session. An OMP worker resumes its
 last conversation and a Prime worker resumes its session file; --fresh starts
 a new conversation instead. Omitted options keep the recorded sandbox and tool
-policy; `--sandbox none` lifts the sandbox and `--mx-tools all` restores an
-unrestricted policy where the parent allows it. A child can never widen its
-parent's policy, so a request that would do so fails before the worker is
-stopped. `--mx-tools none` gives the worker no mx tools at all.
+policy, as does the pinned model; `--sandbox none` lifts the sandbox and
+`--mx-tools all` restores an unrestricted policy where the parent allows it.
+`--model NAME` pins a new model (an empty value clears it) and needs a harness
+with `model_args`. A child can never widen its parent's policy, so a request
+that would do so fails before the worker is stopped. `--mx-tools none` gives
+the worker no mx tools at all.
 "#;
 
 const WORKER_KILL_HELP: &str = r#"mx worker kill NAME [--forget] — close a worker's session
@@ -775,6 +780,51 @@ pub(crate) fn help_request(args: &[String]) -> Option<String> {
         // payload text: "mx worker send NAME --help" is a message, not a query.
         1 | 2 => command_help(&command_path(&args[..flag])),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HELP;
+
+    /// The index is the only discovery surface before config loads. A command
+    /// that dispatch answers but the index omits is invisible to an agent, so
+    /// pin every primary command here.
+    #[test]
+    fn the_index_names_every_command() {
+        for needle in [
+            "mx init",
+            "mx worker list",
+            "mx worker children",
+            "mx worker spawn",
+            "mx worker spawn-team",
+            "mx worker open",
+            "mx worker send",
+            "mx worker capture",
+            "mx worker inbox",
+            "mx worker messages",
+            "mx worker broadcast",
+            "mx worker status",
+            "mx worker submit-result",
+            "mx worker wait",
+            "mx worker restart",
+            "mx worker kill",
+            "mx objective",
+            "mx feedback",
+            "mx back",
+            "mx doctor",
+            "mx log",
+            "mx config",
+            "mx mcp",
+            "mx install",
+            "mx restore",
+            "mx sandbox",
+            "mx orchestrator-prompt",
+            "mx orchestrator-skill",
+            "mx models",
+        ] {
+            assert!(HELP.contains(needle), "HELP index lost `{needle}`");
+        }
     }
 }
 

@@ -60,7 +60,7 @@ contract. Detail lives in `docs/`; read only the page your task names.
 
 Do not explore `target/`, `.git/`, `~/.codex`, `~/.claude`, the home directory or
 sibling checkouts unless the task is explicitly about global wiring. Source plus
-tests are ~15.5k lines: a targeted `rg` plus the module map beats reading files
+tests are ~32k lines: a targeted `rg` plus the module map beats reading files
 end to end.
 
 ## Commands
@@ -73,7 +73,7 @@ cargo build --release --offline     # fat LTO, ~25s; only for a deliberate insta
 ```
 
 `cargo test` needs no tmux and no real harness: `Project::new`
-(tests/integration.rs) puts a fake tmux script on PATH and asserts on the argv it
+(`tests/common/mod.rs`) puts a fake tmux script on PATH and asserts on the argv it
 logged (the log is the contract). `mx` with no arguments opens the dashboard and
 needs `/dev/tty`; `mx doctor` is the fastest environment probe.
 
@@ -120,8 +120,8 @@ from the main checkout, after merge, on purpose.
 - A diagnostic that only reaches stderr dies with the shell. Failures and
   warnings go through `src/log.rs` (`log::error`, `log::warning`), which also
   prints; `mx log` reads the trail back.
-- Commit or update `tests/integration.rs` when you change argv construction, JSON
-  shapes, or launch flags: those inputs are pinned by the fake tmux log.
+- Commit or update `tests/` when you change argv construction, JSON shapes, or
+  launch flags: those inputs are pinned by the fake tmux log.
 - Never hardcode machine-specific absolute paths in tracked files (use `MX_BIN`,
   `<lab-dir>`, or a sentinel such as `__MX_BIN__`).
 - Stay inside the current worktree. Do not edit the main checkout, a sibling
@@ -149,7 +149,7 @@ from the main checkout, after merge, on purpose.
 | slugs, hashing, atomic writes, shell quoting, sanitizing, widths | `src/util.rs` |
 | project diagnostics log (`.multiplexeur/mx.log`) and `mx log` | `src/log.rs` |
 | extension templates embedded with `include_str!` | `tools/mx-omp.ts`, `tools/mx-pi.ts` |
-| the contract for argv and JSON | `tests/integration.rs` |
+| the contract for argv and JSON | `tests/` |
 
 `docs/architecture.md` has the full module table, data flow, invariants and a
 task-to-file router.
@@ -157,7 +157,7 @@ task-to-file router.
 ## Done means
 
 - `cargo test --offline` is green.
-- Changed argv, launch flags or JSON shapes have updated `tests/integration.rs`
+- Changed argv, launch flags or JSON shapes have updated `tests/`
   expectations.
 - The change runs from `./target/debug/mx`; no global install was performed.
 - You report the commands you ran and anything you could not verify.

@@ -612,13 +612,6 @@ pub fn after_capture(app: &mut App, before: usize) {
             .saturating_add(after.saturating_sub(before));
     }
 }
-
-
-
-/// The `?` overlay: every browse key in one box, dismissible with `?`, `esc`
-/// or `q` — never quitting. The box is clamped to the frame so a short
-/// terminal still shows the top of the list rather than indexing past it.
-
 /// Lines the log overlay loads. `log::read_tail` runs once when the overlay
 /// opens, so this is a read budget for that one call, never a per-frame one.
 pub const LOG_LINES: usize = 200;
@@ -1502,10 +1495,10 @@ mod tests {
         let text = rows.join("\n");
         assert!(text.contains("mx.log"), "no box title: {text}");
         assert!(
-            text.contains(&format!("line 200")),
+            text.contains("line 200"),
             "the newest line must be on screen: {text}"
         );
-        assert!(text.contains(&format!("of 200")), "no window readout: {text}");
+        assert!(text.contains("of 200"), "no window readout: {text}");
         assert!(
             text.contains(&format!("{}-200 of 200", 200 - available + 1)),
             "tail window is wrong: {text}"
@@ -1682,7 +1675,7 @@ mod tests {
             Some(Action::None)
         ));
         assert!(matches!(app.screen, Screen::ConfirmDelete(ref n) if n == "old"));
-        assert!(matches!(handle_key(&mut app, Key::Esc), None));
+        assert!(handle_key(&mut app, Key::Esc).is_none());
         assert!(matches!(app.screen, Screen::Browse));
     }
 

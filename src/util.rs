@@ -705,8 +705,14 @@ pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
     // A unique temp name keeps concurrent mx processes from writing the same
     // file. sync_all means a crash leaves either the old or the new state.
     let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_id()));
+    let mode = fs::metadata(path).ok().map(|m| m.permissions());
     let result = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
+        if let Some(mode) = mode.clone() {
+            // A 0600 file (provider keys live in some of these) must not
+            // widen to 0644 just because mx rewrote it.
+            fs::set_permissions(&tmp, mode)?;
+        }
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
@@ -951,9 +957,7 @@ mod tests {
                     w = 2;
                 }
                 j += 1;
-            } else if next == 0xfe0e {
-                j += 1;
-            } else if (0x1f3fb..=0x1f3ff).contains(&next) {
+            } else if next == 0xfe0e || (0x1f3fb..=0x1f3ff).contains(&next) {
                 j += 1;
             } else if next == 0x200d && j + 1 < chars.len() {
                 let after = chars[j + 1];
@@ -1094,5 +1098,22 @@ mod tests {
                 line.clear();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn atomic_write_keeps_an_existing_files_mode() {
+        let dir = TempRoot::new("mode");
+        let path = dir.join("settings.json");
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write(&path, "{\"x\":1}").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a private file was widened on rewrite");
     }
 }

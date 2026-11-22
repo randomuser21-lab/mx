@@ -586,6 +586,39 @@ fn the_tmux_pane_keeps_a_restricted_worker_identified() {
     assert!(err.contains("list_workers"), "{err}");
 }
 
+/// `restore`, `install`, `init`, `mcp install` and `sandbox test` are spawns or
+/// project writers with no MCP tool behind them. A restricted worker must not
+/// reach the ones that fall through the policy map, and must not recreate dead
+/// sessions (`restore`) or probe new ones (`sandbox test`) either.
+#[test]
+fn restricted_worker_cannot_install_restore_or_probe() {
+    let p = Project::new("policy-admin");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "x",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
+    for args in [
+        vec!["restore"],
+        vec!["install", "codex"],
+        vec!["init"],
+        vec!["mcp", "install"],
+        vec!["sandbox", "test", "box"],
+    ] {
+        let (ok, _, err) = p.run_env(&args, &env);
+        assert!(!ok, "{args:?} must be refused for a restricted worker");
+        assert!(err.contains("restricted to"), "{args:?}: {err}");
+    }
+}
+
 /// F3: `mx back` and `mx worker open` are one `navigate` capability.
 #[test]
 fn back_and_open_require_the_navigate_tool() {

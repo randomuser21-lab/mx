@@ -134,12 +134,28 @@ impl Outcome {
     }
 }
 
-/// `<worker dir>/sandbox/<worker name>/OUTBOX.jsonl`.
+/// `<worker dir>/sandbox/<component>/OUTBOX.jsonl`.
+///
+/// The name is a path component, and `check_name` deliberately allows `/` (a
+/// team may name members `api/v1`). Such a name would let the inbox and
+/// `submit-result` read or write outside the worker's directory, so anything
+/// that is not already a single safe component is replaced by the registry's
+/// derived file stem: unique per name and free of separators.
 pub fn outbox_path(worker: &Worker) -> PathBuf {
+    let name = &*worker.name;
+    let component = if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+    {
+        crate::registry::file_stem(name)
+    } else {
+        name.to_string()
+    };
     worker
         .dir
         .join("sandbox")
-        .join(&*worker.name)
+        .join(component)
         .join("OUTBOX.jsonl")
 }
 
@@ -738,5 +754,23 @@ mod tests {
             "each line must be delivered exactly once ({first} + {second})"
         );
         assert!(read_now(&root, &w).lines.is_empty());
+    }
+
+    #[test]
+    fn an_outbox_path_cannot_leave_the_sandbox_directory() {
+        let root = Path::new("/proj");
+        for name in ["../../tmp/evil", "..", "a/b"] {
+            let path = outbox_path(&worker(root, name));
+            assert!(
+                path.starts_with("/proj/sandbox/"),
+                "`{name}` climbed out: {}",
+                path.display()
+            );
+            assert_eq!(path.file_name().unwrap(), "OUTBOX.jsonl");
+        }
+        assert_eq!(
+            outbox_path(&worker(root, "alpha")),
+            Path::new("/proj/sandbox/alpha/OUTBOX.jsonl")
+        );
     }
 }

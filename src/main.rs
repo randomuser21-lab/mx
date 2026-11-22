@@ -183,11 +183,17 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     // isolation profiles while a profile is broken.
     if let Some(command) = rest.first() {
         match command.as_str() {
-            "init" => return cmd_init(&root),
+            "init" => {
+                enforce_worker_policy(&root, "init", &[])?;
+                return cmd_init(&root);
+            }
             // The log is what you read when the config is the broken thing,
             // so it must answer before Config::load can fail.
             "log" | "logs" => return cmd_log(&root, &rest[1..]),
-            "install" => return cmd_install(&root, &rest[1..]),
+            "install" => {
+                enforce_worker_policy(&root, "install", &[])?;
+                return cmd_install(&root, &rest[1..]);
+            }
             // The playbook is baked into the binary, not read from the project:
             // a broken config must not hide the guidance, and every harness
             // reaches the same text through the same command.
@@ -211,6 +217,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             }
             "sandbox" => {
                 if rest.get(1).is_some_and(|c| c == "test") {
+                    enforce_worker_policy(&root, "sandbox-test", &rest[2..])?;
                     return cmd_sandbox_test(&root, socket_arg, &rest[2..]);
                 }
                 print!("{}", SANDBOX_HELP);
@@ -229,7 +236,10 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     let tail = &rest[1..];
     match command {
         "tui" | "dashboard" => run_tui(root, tmux),
-        "restore" => cmd_restore(&root, &cfg, &tmux),
+        "restore" => {
+            enforce_worker_policy(&root, "restore", tail)?;
+            cmd_restore(&root, &cfg, &tmux)
+        }
         "config" => cmd_config(&root, &cfg),
         "models" => cmd_models(&cfg, tail),
         // sandbox is dispatched before the config loads: its page must be
@@ -278,7 +288,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "wait" => cmd_wait(&root, sub_args),
                 "kill" | "rm" | "delete" => cmd_kill(&root, &tmux, sub_args),
                 other => Err(format!(
-                    "unknown worker subcommand `{}`{}\n\n  mx worker list|spawn|open|send|capture|inbox|messages|broadcast|status|wait|restart|kill\n  mx worker --help shows every subcommand\n",
+                    "unknown worker subcommand `{}`{}\n\n  mx worker list|children|spawn|spawn-team|open|send|capture|inbox|messages|broadcast|status|submit-result|wait|restart|kill\n  mx worker --help shows every subcommand\n",
                     util::display_safe(other, false),
                     unimplemented_worker_hint(other)
                 )),
@@ -346,6 +356,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         "doctor" => unreachable!("doctor is dispatched before config loading"),
         "mcp" => {
             if tail.first().is_some_and(|c| c == "install") {
+                enforce_worker_policy(&root, "install", &[])?;
                 let mut failed = 0;
                 for (name, result) in mcpconfig::install(&root, &cfg) {
                     match result {
@@ -379,14 +390,14 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     return Err(format!("{} harness(es) could not be configured", failed));
                 }
                 Ok(0)
-            } else if let Some(other) = unknown_mcp_arg(&tail) {
+            } else if let Some(other) = unknown_mcp_arg(tail) {
                 // `mx mcp` with no argument is the stdio server, but a typo
                 // like `mx mcp installl` must not look like a success.
-                return Err(format!(
+                Err(format!(
                     "unknown mcp subcommand `{}`\n\n{}",
                     util::display_safe(&other, false),
                     MCP_HELP
-                ));
+                ))
             } else {
                 // Codex does not pass the worker environment to MCP children,
                 // so the spawn site states the parent explicitly.
@@ -451,9 +462,9 @@ pub fn project_socket(root: &Path) -> String {
     format!("mx-{}-{:08x}", name, hash as u32)
 }
 
-fn extract_globals(
-    args: &[String],
-) -> Result<(Option<String>, Option<String>, Vec<String>), String> {
+type Globals = (Option<String>, Option<String>, Vec<String>);
+
+fn extract_globals(args: &[String]) -> Result<Globals, String> {
     let mut root = None;
     let mut socket = None;
     let mut rest = Vec::new();

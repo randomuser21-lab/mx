@@ -169,6 +169,97 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The worker driving this process, resolved without trusting its environment.
+///
+/// A worker can unset `MX_AGENT`, `MX_WORKER`, `TMUX_PANE` and
+/// `MX_TMUX_SOCKET`; an unset identity used to look like the orchestrator and
+/// lift every tool gate. The tmux pane is the durable link: the harness runs on
+/// a pty, and `/proc/self/stat` still names that pty after every variable is
+/// gone. So the controlling tty is looked up across the tmux servers of this
+/// user, then its session is matched against a record.
+///
+/// The environment is only a fallback for a process with no controlling tty
+/// (a pipe, a non-Linux host): there the pane cannot be identified at all.
+/// `None` means "the orchestrator, or a plain terminal": not a worker.
+pub fn caller_identity(root: &Path) -> Option<String> {
+    if let Some(name) = caller_from_pane_or_tty(root) {
+        return Some(name);
+    }
+    if controlling_tty().is_some() {
+        return None;
+    }
+    env_nonempty("MX_AGENT").or_else(|| env_nonempty("MX_WORKER"))
+}
+
+fn env_nonempty(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn caller_from_pane_or_tty(root: &Path) -> Option<String> {
+    // Fast path: the session the caller already names, verified against a
+    // record so a spoofed pane or socket cannot invent an identity.
+    if let (Some(socket), Some(pane)) = (env_nonempty("MX_TMUX_SOCKET"), env_nonempty("TMUX_PANE"))
+    {
+        if let Some(session) = Tmux::new(&socket).display_message(&pane, "#{session_name}") {
+            if let Some(name) = worker_for_session(root, &session) {
+                return Some(name);
+            }
+        }
+    }
+    let tty = controlling_tty()?;
+    let dir = crate::sandbox::socket_dir()?;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Some(socket) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(panes) = Tmux::new(&socket).pane_ttys() else {
+            continue;
+        };
+        for (pane_tty, session) in panes {
+            if pane_tty == tty {
+                if let Some(name) = worker_for_session(root, &session) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn worker_for_session(root: &Path, session: &str) -> Option<String> {
+    crate::registry::list(root)
+        .ok()?
+        .into_iter()
+        .find(|w| *w.session == *session)
+        .map(|w| w.name.to_string())
+}
+
+/// The pty this process is attached to, from `/proc/self/stat`.
+///
+/// Field 7 is the controlling terminal's device number in Linux `dev_t`
+/// encoding. Only a Unix98 pty (`/dev/pts/N`, major 136) can be a tmux pane;
+/// a process with no controlling terminal reports 0.
+fn controlling_tty() -> Option<String> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The comm field is parenthesised and may contain spaces or `)`, so the
+    // fields after it start only at the last `) `.
+    let rest = stat.rsplit_once(") ")?.1;
+    let tty_nr: u32 = rest.split_whitespace().nth(4)?.parse().ok()?;
+    if tty_nr == 0 {
+        return None;
+    }
+    let major = (tty_nr >> 8) & 0xfff;
+    let minor = (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00);
+    if major == 136 {
+        Some(format!("/dev/pts/{minor}"))
+    } else {
+        None
+    }
+}
+
 /// Work out the parent of a worker that did not name one explicitly.
 ///
 /// `Some("")` is an explicit root: restore and restart pass the saved parent
@@ -454,12 +545,12 @@ pub fn spawn(
         .as_deref()
         .map(str::to_string)
         .unwrap_or_else(|| cfg.general.default_sandbox.clone());
-    let socket_dir = crate::sandbox::socket_dir();
+    let socket_file = crate::sandbox::socket_file(&tmux.socket);
     // Clear any leftover self-report before the sandbox resolves: a stale
     // channel from an earlier worker with this name must not be merged into
     // the new record, and sandbox::wrap recreates the channel it binds.
     let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
-    let wrapped = crate::sandbox::wrap(root, cfg, &sandbox_name, &vars, socket_dir.as_deref())?;
+    let wrapped = crate::sandbox::wrap(root, cfg, &sandbox_name, &vars, socket_file.as_deref())?;
     let command = match &wrapped {
         Some(profile) => {
             let binary = cfg
@@ -1091,7 +1182,7 @@ mod tests {
 
     #[test]
     fn an_objective_scope_selects_only_its_workers() {
-        let all = vec![
+        let all = [
             worker("alpha", "", "ship it"),
             worker("beta", "alpha", "ship it"),
             worker("gamma", "", "other goal"),
@@ -1113,7 +1204,7 @@ mod tests {
 
     #[test]
     fn a_parent_scope_selects_only_direct_children() {
-        let all = vec![
+        let all = [
             worker("lead", "", ""),
             worker("kid", "lead", ""),
             worker("grandkid", "kid", ""),
@@ -1496,6 +1587,15 @@ pub fn adopt_prime_identities(
     }
     let _ = cfg;
 }
+/// What a restart may replace. `None`/`false` keeps the recorded value.
+#[derive(Default)]
+pub struct RestartOptions {
+    pub fresh: bool,
+    pub sandbox: Option<String>,
+    pub mx_tools: Option<String>,
+    pub model: Option<String>,
+}
+
 pub fn restart(
     root: &Path,
     cfg: &Config,
@@ -1503,20 +1603,28 @@ pub fn restart(
     name: &str,
     fresh: bool,
 ) -> Result<Worker, String> {
-    restart_with(root, cfg, tmux, name, fresh, None, None)
+    let options = RestartOptions {
+        fresh,
+        ..RestartOptions::default()
+    };
+    restart_with(root, cfg, tmux, name, options)
 }
 
-/// Restart a worker, optionally replacing its sandbox or tool policy. An
-/// omitted option keeps the recorded value.
+/// Restart a worker with the requested replacements. An omitted option keeps
+/// the recorded value; a failure leaves the live harness running.
 pub fn restart_with(
     root: &Path,
     cfg: &Config,
     _tmux: &Tmux,
     name: &str,
-    fresh: bool,
-    sandbox: Option<String>,
-    mx_tools: Option<String>,
+    options: RestartOptions,
 ) -> Result<Worker, String> {
+    let RestartOptions {
+        fresh,
+        sandbox,
+        mx_tools,
+        model,
+    } = options;
     let lock = crate::registry::lock(root)?;
     let original = crate::registry::find(root, name)?.ok_or_else(|| {
         format!("worker `{}` does not exist", display_safe(name, false))
@@ -1550,6 +1658,16 @@ pub fn restart_with(
             "harness `{}` is no longer configured; edit .multiplexeur/config.toml",
             display_safe(&candidate.harness, false)
         ));
+    }
+    if let Some(model) = model {
+        let harness = cfg.harness(&candidate.harness).expect("harness checked above");
+        if harness.model_args.is_empty() {
+            return Err(format!(
+                "harness `{}` has no model_args; it cannot take --model",
+                display_safe(&candidate.harness, false)
+            ));
+        }
+        candidate.model = model.trim().into();
     }
     if !candidate.sandbox.trim().is_empty() && candidate.sandbox.trim() != "none"
         && cfg.sandbox(candidate.sandbox.trim()).is_none() {

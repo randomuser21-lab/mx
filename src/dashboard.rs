@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 /// How many lines of a worker's pane the dashboard previews. `App.preview`
 /// holds the whole capture and the painter windows it, so this is the depth of
 /// scrollback the dashboard offers rather than the size of one screen.
-
 const PREVIEW_CAPTURE_LINES: usize = 600;
 
 /// Status refresh shared by `list` and the dashboard. `cfg` is `None` when
@@ -272,6 +271,9 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
                         // differ from the last capture: re-read on a slow
                         // cadence so the preview can never stay stale.
                         preview_tick += 1;
+                        // `is_multiple_of` is stable only past this
+                        // toolchain (1.85); keep the modulo and the allow.
+                        #[allow(clippy::manual_is_multiple_of)]
                         let resync = preview_tick % 4 == 0;
                         match preview_tmux.activity(&session) {
                             None => {
