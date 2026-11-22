@@ -7,6 +7,7 @@
 //! without being able to rewrite its record or its tool policy.
 use crate::config::{expand, Config, Vars};
 use crate::util::{display_safe, shell_quote, which};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -16,6 +17,11 @@ pub struct Resolved {
     /// `Some` when the sandbox joins a prepared network namespace through
     /// `ip netns exec`; `args` are then the wrapper's arguments only.
     pub netns: Option<String>,
+    /// Shell snippet the caller must prepend to the harness command: it starts
+    /// one `mx sandbox bridge-in` per loopback port before the harness runs.
+    /// Empty when nothing is bridged, so a profile without `loopback` produces
+    /// exactly the command it produced before bridges existed.
+    pub prefix: String,
 }
 
 /// Build the wrapper prefix for a worker, or `None` when no sandbox applies.
@@ -175,6 +181,25 @@ pub fn wrap(
         )
     })?;
     push_self_bind(&mut args, &state);
+    // The state directory itself stays read-only, but each harness that
+    // persists state under it needs its own directory writable. These binds
+    // must come *after* the read-only state bind: bwrap applies mounts in
+    // order, and a writable bind of a child made before it was overwritten by
+    // the recursive read-only bind of the parent. Without them OMP logged
+    // `EROFS` on every conversation write and never started.
+    for path in crate::harness::state_paths(root, vars.session) {
+        crate::util::ensure_dir(&path).map_err(|e| {
+            format!(
+                "sandbox `{}` needs the harness state directory {} but it cannot be created: {}",
+                display_safe(&profile.name, false),
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+        args.push("--bind".to_string());
+        args.push(path.display().to_string());
+        args.push(path.display().to_string());
+    }
     // The one exception is the caller's own status channel: a self-report
     // only, never the policy. Worker records stay unwritable. It must be a
     // regular file: binding a symlink would hand the worker its target as a
@@ -228,11 +253,352 @@ pub fn wrap(
         args.push(plan.hosts.display().to_string());
         args.push("/etc/hosts".to_string());
     }
+    // Each declared port is reached over a unix socket, not by sharing the
+    // network namespace: `--share-net` would hand the worker the host's whole
+    // network (every service, every interface), while the hole must be exactly
+    // the ports named in the profile. `spawn_bridge` has already created the
+    // socket files; bind them writable after the read-only state bind, for
+    // the reason given above.
+    let mut prefix = String::new();
+    for port in &profile.loopback {
+        let socket = bridge_socket(root, vars.session, *port);
+        args.push("--bind".to_string());
+        args.push(socket.display().to_string());
+        args.push(socket.display().to_string());
+        // The bridge runs inside the sandbox, so it is the worker's own
+        // `MX_BIN` that must start it: that variable is the mx that owns the
+        // worker, and it is the only path guaranteed to exist inside the
+        // sandbox. Quoted, because a checkout path can hold spaces.
+        let mx = if std::env::var("MX_BIN").is_ok_and(|v| !v.trim().is_empty()) {
+            "\"$MX_BIN\""
+        } else {
+            "mx"
+        };
+        prefix.push_str(&format!(
+            "{} sandbox bridge-in --socket {} --port {} >/dev/null 2>&1 & ",
+            mx,
+            shell_quote(&socket.display().to_string()),
+            port
+        ));
+    }
     Ok(Some(Resolved {
         name: profile.name.clone(),
         args,
         netns: filtering.map(|plan| plan.netns),
+        prefix,
     }))
+}
+
+/// Unix socket one loopback port is bridged through, outside the sandbox.
+///
+/// Predictable, because the host binds it before the sandbox starts and the
+/// sandbox binds the same file inside: both sides must compute the same path.
+/// The worker and the port keep two workers, and two ports of one worker,
+/// apart.
+fn bridge_socket(root: &Path, session: &str, port: u16) -> PathBuf {
+    crate::util::project_state_dir(root)
+        .join("sockets")
+        .join(format!("mx-{}-{}.sock", session, port))
+}
+
+/// A running `mx sandbox bridge-out` for one loopback port.
+///
+/// One bridge per port, because the socket path carries the port.
+pub struct Bridge {
+    pub socket: PathBuf,
+}
+
+impl Bridge {
+    /// Remove the socket file.
+    ///
+    /// The detached `bridge-out` has no parent to watch, so this file is how
+    /// it learns that its worker is gone: unlinking it makes the next accept
+    /// return instead of relaying into a dead sandbox.
+    pub fn kill(&self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// Remove every relay socket of one worker.
+///
+/// A `bridge-out` is detached and has no parent to watch, so the socket file is
+/// its only stop signal: unlinking it makes the next accept return instead of
+/// relaying into a sandbox that is gone. `kill` calls this because it holds no
+/// `Bridge` handle from the spawn that created them.
+pub fn kill_bridges(root: &Path, session: &str) {
+    let dir = crate::util::project_state_dir(root).join("sockets");
+    let prefix = format!("mx-{}-", session);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(&prefix) && name.ends_with(".sock") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Start relaying `port` from the sandbox's loopback to the host's.
+///
+/// `mx sandbox bridge-out` binds the unix socket and dials the host's
+/// `127.0.0.1:port` for each connection; inside the sandbox `bridge-in` turns
+/// that socket back into a listener on the sandbox's own loopback. Only the
+/// named ports cross, and only as TCP to the host loopback.
+pub fn spawn_bridge(root: &Path, session: &str, port: u16) -> Result<Bridge, String> {
+    let socket = bridge_socket(root, session, port);
+    let dir = socket
+        .parent()
+        .expect("a socket under the state directory has a parent");
+    crate::util::ensure_dir(dir).map_err(|e| {
+        format!(
+            "cannot create the bridge directory {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    // A socket file from a worker that died between spawn and kill would
+    // make `UnixListener::bind` fail with EADDRINUSE.
+    let _ = std::fs::remove_file(&socket);
+    let binary = crate::mcpconfig::mx_binary();
+    std::process::Command::new(&binary)
+        .arg("sandbox")
+        .arg("bridge-out")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--port")
+        .arg(port.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "cannot start the sandbox bridge for port {}: {}",
+                port,
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    // `bwrap` refuses a `--bind` whose source does not exist, and it runs as
+    // soon as tmux starts the session: wait for the child to create the socket
+    // instead of letting the worker start against a mount that fails.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !socket.exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the sandbox bridge for port {} did not create {}",
+                port,
+                display_safe(&socket.display().to_string(), false)
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(Bridge { socket })
+}
+
+/// `mx sandbox bridge-out|bridge-in` — the two halves of a loopback hole.
+///
+/// `bridge-out` runs on the host: it binds a unix socket, accepts one
+/// connection and relays it to the host's `127.0.0.1:port`. `bridge-in` runs
+/// inside the sandbox: it listens on the sandbox's own loopback and relays each
+/// connection over the socket. Neither is a general proxy: no other port and
+/// no other destination is reachable through them.
+pub fn bridge_main(args: &[String]) -> Result<i32, String> {
+    let usage = "usage: mx sandbox bridge-out|bridge-in --socket PATH --port N";
+    // A caller that hands over the whole tail of `mx sandbox bridge-out …`
+    // includes the command word. It is not the mode.
+    let args = match args.first() {
+        Some(first) if first == "sandbox" => &args[1..],
+        _ => args,
+    };
+    let mut mode: Option<&str> = None;
+    let mut socket: Option<PathBuf> = None;
+    let mut port: Option<u16> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return Err(format!("--socket needs a path\n\n{usage}"));
+                };
+                if value.trim().is_empty() {
+                    return Err(format!("--socket needs a path\n\n{usage}"));
+                }
+                socket = Some(PathBuf::from(value));
+            }
+            "--port" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return Err(format!("--port needs a number\n\n{usage}"));
+                };
+                port = Some(crate::config::parse_port(value)?);
+            }
+            other if mode.is_none() && !other.starts_with('-') => mode = Some(other),
+            other => {
+                return Err(format!(
+                    "unexpected argument `{}` in `{}`",
+                    display_safe(other, false),
+                    usage
+                ))
+            }
+        }
+        i += 1;
+    }
+    let mode = mode.ok_or_else(|| usage.to_string())?;
+    let socket = socket.ok_or_else(|| usage.to_string())?;
+    let port = port.ok_or_else(|| usage.to_string())?;
+    match mode {
+        "bridge-out" => bridge_out(&socket, port),
+        "bridge-in" => bridge_in(&socket, port),
+        other => Err(format!(
+            "unknown bridge mode `{}` (expected bridge-out or bridge-in)",
+            display_safe(other, false)
+        )),
+    }
+}
+
+/// Host half: unix connections in, TCP connections to the host's loopback,
+/// pumped both ways.
+///
+/// `accept` is non-blocking with a short sleep because the process is detached
+/// and has no parent to watch: `Bridge::kill` unlinks the socket file, and
+/// that disappearing file is the only signal it gets that its worker is gone.
+///
+/// It serves connections in a loop, one thread each, exactly as `bridge-in`
+/// does: an HTTP client that pools and then reconnects would find no listener
+/// behind the socket if the bridge exited after the first exchange.
+fn bridge_out(socket: &Path, port: u16) -> Result<i32, String> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+    let listener = std::os::unix::net::UnixListener::bind(socket).map_err(|e| {
+        format!(
+            "cannot listen on {}: {}",
+            display_safe(&socket.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    // The socket is reachable by anything that can open the file; it must stay
+    // the sandbox's alone.
+    let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+    listener.set_nonblocking(true).map_err(|e| {
+        format!(
+            "cannot listen on {}: {}",
+            display_safe(&socket.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if !socket.exists() {
+                    return Ok(0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot accept on {}: {}",
+                    display_safe(&socket.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                ))
+            }
+        };
+        // A stream accepted by a non-blocking listener keeps the flag on some
+        // platforms, and a non-blocking pump would spin on WouldBlock.
+        let _ = stream.set_nonblocking(false);
+        std::thread::spawn(move || {
+            let forwarded = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(forwarded) => forwarded,
+                // A provider that is not listening yet must not take the
+                // bridge down with it: the harness retries, and so can we.
+                Err(_) => return,
+            };
+            pump(stream, forwarded);
+        });
+    }
+}
+
+/// Sandbox half: a listener on the sandbox's own loopback, one unix
+/// connection per TCP connection. Ends when the listener fails, which is what
+/// a dead parent (`--die-with-parent`) looks like from here.
+fn bridge_in(socket: &Path, port: u16) -> Result<i32, String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
+        format!(
+            "cannot listen on 127.0.0.1:{} inside the sandbox: {}",
+            port,
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    loop {
+        let (stream, _) = listener.accept().map_err(|e| {
+            format!(
+                "the bridge listener stopped on 127.0.0.1:{}: {}",
+                port,
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+        let path = socket.to_path_buf();
+        std::thread::spawn(move || {
+            if let Ok(remote) = std::os::unix::net::UnixStream::connect(&path) {
+                pump(stream, remote);
+            }
+        });
+    }
+}
+
+/// A stream that can be duplicated and shut down from either side.
+/// `pump` is generic over the two ends because a bridge joins a TCP socket to
+/// a unix socket in both directions.
+trait Duplex: std::io::Read + std::io::Write + Send + Sized + 'static {
+    fn dup(&self) -> std::io::Result<Self>;
+    fn shut_down(&self);
+}
+
+impl Duplex for std::net::TcpStream {
+    fn dup(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shut_down(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+impl Duplex for std::os::unix::net::UnixStream {
+    fn dup(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shut_down(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Copy both directions until either side closes.
+///
+/// When the direction on this thread ends, dropping the two streams closes
+/// the sockets, so the other thread's copy fails on a closed descriptor
+/// instead of waiting on a half-open connection.
+fn pump<A: Duplex, B: Duplex>(a: A, b: B) {
+    let (mut a_in, mut b_out) = match (a.dup(), b.dup()) {
+        (Ok(a_in), Ok(b_out)) => (a_in, b_out),
+        _ => return,
+    };
+    let up = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut a_in, &mut b_out);
+    });
+    let (mut a, mut b) = (a, b);
+    let _ = std::io::copy(&mut b, &mut a);
+    // One direction ended, so nothing more can be relayed: shutting both
+    // sockets down is what releases the other thread. Without it the bridge
+    // sits on a half-open connection until the harness exits.
+    a.shut_down();
+    b.shut_down();
+    let _ = up.join();
 }
 
 /// Wrap an already quoted harness command. The command goes through a shell so
@@ -891,6 +1257,7 @@ mod tests {
             writable: writable.into_iter().map(str::to_string).collect(),
             network,
             allow_domains: Vec::new(),
+            loopback: Vec::new(),
             devices: true,
             unshare_user: true,
             unshare_cgroup: true,
@@ -947,25 +1314,157 @@ mod tests {
 
     #[test]
     fn the_state_directory_is_never_writable() {
+        // `.multiplexeur` is read-only: a worker that could rewrite its record
+        // could clear its own `mx_tools` policy. The one exception is each
+        // harness's own state directory (OMP conversations, the jcode daemon
+        // socket), which is a per-worker path bound *after* the read-only
+        // bind, plus the caller's own status channel.
+        let root = crate::util::TempRoot::new("state-ro");
+        let dir = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
         let cfg = config_with(vec!["/"], vec!["{dir}"], crate::config::NetworkMode::Shared);
-        let v = vars("/tmp", "/tmp");
-        let resolved = wrap(Path::new("/tmp"), &cfg, "strict", &v, None)
+        let v = vars(dir.to_str().unwrap(), root.path().to_str().unwrap());
+        let resolved = wrap(root.as_path(), &cfg, "strict", &v, None)
             .unwrap()
             .expect("a profile is configured");
-        let state = crate::util::project_state_dir(Path::new("/tmp"));
-        let mut i = 0;
-        let mut rw_state = false;
-        while i + 2 < resolved.args.len() {
-            if resolved.args[i] == "--bind" && resolved.args[i + 1] == state.display().to_string() {
-                rw_state = true;
+        let state = crate::util::project_state_dir(root.as_path());
+        let args: Vec<&str> = resolved.args.iter().map(String::as_str).collect();
+        // The state directory itself is mounted read-only, never read-write.
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == state.display().to_string()),
+            "{:?}",
+            resolved.args
+        );
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| w[0] == "--bind" && w[1] == state.display().to_string()),
+            "the state directory itself must stay read-only: {:?}",
+            resolved.args
+        );
+        // Every writable entry under it is a per-worker path: the harness state
+        // directories this session owns, or this worker's own status channel.
+        let channel = crate::registry::status_channel(root.as_path(), v.name);
+        for pair in args.windows(3) {
+            if pair[0] != "--bind" {
+                continue;
             }
-            i += 1;
+            let path = std::path::Path::new(pair[1]);
+            if !path.starts_with(&state) {
+                continue;
+            }
+            let allowed = crate::harness::state_paths(root.as_path(), v.session)
+                .iter()
+                .any(|per_worker| path == per_worker.as_path())
+                || path == channel.as_path();
+            assert!(
+                allowed,
+                "{} is writable but is not a per-worker path: {:?}",
+                path.display(),
+                resolved.args
+            );
         }
-        assert!(!rw_state, "{:?}", resolved.args);
-        assert!(resolved
+    }
+
+    #[test]
+    fn per_worker_state_dirs_are_bound_after_the_read_only_state_bind() {
+        // bwrap applies mounts in argument order, so a writable bind of a
+        // child of the state directory only takes effect after the recursive
+        // read-only bind of the state directory itself.
+        let root = crate::util::TempRoot::new("state-bind");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let cfg = config_with(vec!["/"], vec!["{dir}"], crate::config::NetworkMode::Shared);
+        let v = vars(work.to_str().unwrap(), root.path().to_str().unwrap());
+        let resolved = wrap(root.as_path(), &cfg, "strict", &v, None)
+            .unwrap()
+            .expect("a profile is configured");
+        let state = crate::util::project_state_dir(root.as_path());
+        let state_text = state.display().to_string();
+        // Both lookups scan argument *triples*: `--ro-bind` and `--bind` are
+        // flags, so a bare `position` would stop at the first unrelated
+        // mount (the read-only root, the worker's own directory).
+        let state_ro = resolved
             .args
             .windows(3)
-            .any(|w| w[0] == "--ro-bind" && w[1] == state.display().to_string()));
+            .position(|w| w[0] == "--ro-bind" && w[1] == state_text)
+            .expect("the state directory is mounted read-only");
+        for path in crate::harness::state_paths(root.as_path(), v.session) {
+            let text = path.display().to_string();
+            let bind = resolved
+                .args
+                .windows(3)
+                .position(|w| w[0] == "--bind" && w[1] == text)
+                .unwrap_or_else(|| panic!("{text} is not bound: {:?}", resolved.args));
+            assert!(
+                bind > state_ro,
+                "{text} is bound before the state directory: {:?}",
+                resolved.args
+            );
+            assert!(path.is_dir(), "{} was not created on the host", text);
+        }
+    }
+
+    #[test]
+    fn a_loopback_port_binds_a_socket_and_prefixes_the_bridge() {
+        let root = crate::util::TempRoot::new("loopback");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        // Shared networking keeps this off the `bwrap --unshare-net` probe;
+        // the bind and the prefix do not depend on the network mode.
+        let mut cfg = config_with(vec!["/"], vec!["{dir}"], crate::config::NetworkMode::Shared);
+        cfg.sandboxes[0].loopback = vec![8080];
+        let v = vars(work.to_str().unwrap(), root.path().to_str().unwrap());
+        let resolved = wrap(root.as_path(), &cfg, "strict", &v, None)
+            .unwrap()
+            .expect("a profile is configured");
+        let socket = bridge_socket(root.as_path(), v.session, 8080);
+        let text = socket.display().to_string();
+        assert!(
+            resolved
+                .args
+                .windows(3)
+                .any(|w| w[0] == "--bind" && w[1] == text && w[2] == text),
+            "the bridge socket is not bound writable: {:?}",
+            resolved.args
+        );
+        // One bridge per port, started before the harness, silenced.
+        assert!(
+            resolved
+                .prefix
+                .contains(&format!("sandbox bridge-in --socket {} --port 8080", text)),
+            "{:?}",
+            resolved.prefix
+        );
+        assert!(resolved.prefix.ends_with("2>&1 & "), "{:?}", resolved.prefix);
+        // The prefix is prepended to the harness command, so it ends in `&`
+        // and leaves the command itself intact.
+        assert!(resolved.prefix.trim_end().ends_with('&'), "{:?}", resolved.prefix);
+        // The socket's name is short enough for sun_path (108 bytes) even
+        // when the project root is long.
+        assert!(text.len() < 108, "{text}");
+    }
+
+    #[test]
+    fn without_loopback_the_wrapper_is_unchanged() {
+        // A profile without `loopback` must produce no prefix and no extra
+        // bind: the bridge is the only new thing, and it must stay invisible
+        // when it is not asked for.
+        let root = crate::util::TempRoot::new("no-loopback");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let cfg = config_with(vec!["/"], vec!["{dir}"], crate::config::NetworkMode::Shared);
+        let v = vars(work.to_str().unwrap(), root.path().to_str().unwrap());
+        let resolved = wrap(root.as_path(), &cfg, "strict", &v, None)
+            .unwrap()
+            .expect("a profile is configured");
+        assert!(resolved.prefix.is_empty(), "{:?}", resolved.prefix);
+        assert!(
+            !resolved.args.iter().any(|a| a.contains("bridge-in")),
+            "{:?}",
+            resolved.args
+        );
     }
 
     #[test]
@@ -1078,6 +1577,44 @@ mod tests {
         let protected = protect_paths(std::slice::from_ref(&*dir));
         assert!(protected.contains(&dir.join(".git")), "{protected:?}");
     }
+
+    #[test]
+    fn a_malformed_bridge_argument_is_an_error_not_a_panic() {
+        // `bridge-out` is spawned by mx and its output goes to /dev/null, so a
+        // bad argument has to come back as a message the parent can log.
+        let cases: Vec<Vec<&str>> = vec![
+            vec![],
+            vec!["bridge-in"],
+            vec!["bridge-in", "--socket", "/tmp/mx-bridge.sock"],
+            vec!["bridge-out", "--port", "8080"],
+            vec!["bridge-out", "--socket", "/tmp/mx-bridge.sock", "--port", "0"],
+            vec!["bridge-out", "--socket", "/tmp/mx-bridge.sock", "--port", "65536"],
+            vec!["bridge-out", "--socket", "/tmp/mx-bridge.sock", "--port", "http"],
+            vec!["bridge-out", "--socket"],
+            vec!["bridge-out", "--port"],
+            vec!["relay", "--socket", "/tmp/mx-bridge.sock", "--port", "8080"],
+        ];
+        for case in cases {
+            let args: Vec<String> = case.iter().map(|s| s.to_string()).collect();
+            assert!(bridge_main(&args).is_err(), "{case:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn bridge_sockets_are_deterministic_and_per_worker() {
+        let root = crate::util::TempRoot::new("bridge-socket");
+        let mine = bridge_socket(root.as_path(), "mx-a", 8080);
+        // The host and the sandbox compute this path separately; it has to be
+        // the same file for both, and one file per worker and port.
+        assert_eq!(mine, bridge_socket(root.as_path(), "mx-a", 8080));
+        assert_ne!(mine, bridge_socket(root.as_path(), "mx-b", 8080));
+        assert_ne!(mine, bridge_socket(root.as_path(), "mx-a", 9090));
+        assert!(
+            mine.ends_with("sockets/mx-mx-a-8080.sock"),
+            "{}",
+            mine.display()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1118,6 +1655,7 @@ mod socket_bind_tests {
             writable: Vec::new(),
             network: crate::config::NetworkMode::Shared,
             allow_domains: Vec::new(),
+            loopback: Vec::new(),
             devices: true,
             unshare_user: true,
             unshare_cgroup: true,

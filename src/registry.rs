@@ -45,6 +45,16 @@ pub struct Worker {
     /// Model pinned at spawn, empty for the harness default. Recorded so a
     /// restart rebuilds the same command line.
     pub model: Box<str>,
+    /// Liveness of the harness as of the last `refresh_statuses` pass.
+    ///
+    /// Presentation only: it is not part of the record (see `json_fields`), so
+    /// the on-disk bytes stay identical and `respawn_record`'s record compare
+    /// is unaffected. A wedged harness keeps `status: "running"`; this is what
+    /// tells the two apart.
+    pub health: crate::worker::Health,
+    /// Seconds since the pane last wrote, `None` when tmux reported no
+    /// activity timestamp or this thread never refreshed.
+    pub last_output_secs: Option<u64>,
 }
 
 impl Worker {
@@ -897,6 +907,9 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
         mx_tools,
         objective: objective.unwrap_or_default().into(),
         model: model.unwrap_or_default().into(),
+        // Not in the record: a parsed worker has not been judged yet.
+        health: crate::worker::Health::Unknown,
+        last_output_secs: None,
     })
 }
 
@@ -1270,6 +1283,19 @@ fn json_fields(w: &Worker, presentation: bool) -> Vec<(&'static str, String)> {
     }
     fields.push(("objective", json_string(&w.objective)));
     fields.push(("model", json_string(&w.model)));
+    if presentation {
+        // Liveness comes from the last `refresh_statuses` pass, not from the
+        // record: a wedged harness keeps `status: "running"`, and `wait` must
+        // be able to tell the two apart. `unknown` means nobody refreshed this
+        // record yet.
+        fields.push(("health", json_string(w.health.as_str())));
+        fields.push((
+            "last_output_secs",
+            w.last_output_secs
+                .map(|secs| secs.to_string())
+                .unwrap_or_else(|| "null".to_string()),
+        ));
+    }
     fields
 }
 
@@ -1837,6 +1863,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         };
         let text = to_json(&worker);
         let parsed = Json::parse(&text).unwrap();
@@ -1856,6 +1884,45 @@ mod tests {
         let line = to_json_line(&worker);
         assert!(line.contains("\"prime_session_file\":null"), "{}", line);
         assert!(line.contains("\"prime_session_id\":null"), "{}", line);
+    }
+
+    /// The record is what `respawn_record` compares to detect a concurrent
+    /// edit, so presentation-only liveness must not change a single byte of
+    /// it — including across a write, read and second write.
+    #[test]
+    fn a_write_read_write_round_trip_is_byte_identical() {
+        let root = TempRoot::new("regroundtrip");
+        ensure_state(&root).unwrap();
+        let mut worker = sample("round trip", 7);
+        worker.health = crate::worker::Health::Stalled;
+        worker.last_output_secs = Some(320);
+        save(&root, &worker).unwrap();
+        let loaded = find(&root, "round trip").unwrap().unwrap();
+        let text = to_json(&loaded);
+        save(&root, &loaded).unwrap();
+        let again = find(&root, "round trip").unwrap().unwrap();
+        assert_eq!(to_json(&again), text);
+        assert!(!text.contains("health"), "{text}");
+        assert!(!text.contains("last_output_secs"), "{text}");
+    }
+
+    /// `list --json` is the only place a wedged harness becomes visible: the
+    /// record still says `running`, so the health word and the age of the last
+    /// output are appended to the presentation line.
+    #[test]
+    fn liveness_is_presentation_only() {
+        let mut worker = sample("wedged", 1);
+        assert!(
+            to_json_line(&worker).contains("\"health\":\"unknown\""),
+            "{}",
+            to_json_line(&worker)
+        );
+        worker.health = crate::worker::Health::Stalled;
+        worker.last_output_secs = Some(320);
+        let line = to_json_line(&worker);
+        assert!(line.contains("\"health\":\"stalled\""), "{line}");
+        assert!(line.contains("\"last_output_secs\":320"), "{line}");
+        assert!(!to_json(&worker).contains("health"), "{}", to_json(&worker));
     }
 
     #[test]
@@ -1905,6 +1972,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         };
         save(&root, &worker).unwrap();
         let loaded = find(&root, "prime").unwrap().unwrap();
@@ -1989,6 +2058,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         };
         save(&root, &worker).unwrap();
         drop(outer);
@@ -2021,6 +2092,8 @@ mod tests {
             mx_tools: Some(vec!["message_parent".into()]),
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         };
         save(&root, &worker).unwrap();
         write_status_channel(&root, "sandboxed", "done").unwrap();
@@ -2057,6 +2130,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         };
         save(&root, &make("alpha")).unwrap();
         save(&root, &make("beta")).unwrap();
@@ -2095,6 +2170,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         };
         std::thread::scope(|scope| {
             for t in 0..4 {
@@ -2130,6 +2207,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         };
         let agents = vec![
             make("lead", ""),
@@ -2166,6 +2245,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         }
     }
 
@@ -2199,7 +2280,14 @@ mod tests {
     /// a record is paid twice. Boxed fields keep each one near 272 bytes
     /// instead of the 360 a `String`/`PathBuf` record cost: 176 kB less to
     /// keep at 2000 workers, and no `String` capacity to grow in place.
-    /// The pinned model (one `Box<str>` pair) is what the extra 16 buy.
+    ///
+    /// Liveness is the exception: `health` (24, a `String` payload for the
+    /// reason) and `last_output_secs` (16, `Option<u64>`) are presentation-only
+    /// but still live in the record, so the budget moves to 320. Boxing them
+    /// would mean `Option<Box<Health>>` plus a second "unknown" state at every
+    /// call site; 40 bytes per record is 160 kB at the 2000-worker ceiling,
+    /// which is the same order as the boxing above saved. The 1 MiB record read
+    /// limit is untouched by any of this.
     #[test]
     fn a_record_stays_within_its_size_budget() {
         let worker = sample("alpha", 1);
@@ -2210,7 +2298,7 @@ mod tests {
             struct_bytes, text_bytes
         );
         assert!(
-            struct_bytes <= 288,
+            struct_bytes <= 320,
             "a record grew to {} bytes of struct",
             struct_bytes
         );
@@ -2366,6 +2454,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         };
         save(&root, &worker).unwrap();
         // A legacy copy with the same canonical filename and a much newer
@@ -2473,6 +2563,8 @@ mod status_tests {
             mx_tools: None,
             model: String::new().into(),
             objective: String::new().into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         }
     }
 

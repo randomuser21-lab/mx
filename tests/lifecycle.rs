@@ -740,6 +740,53 @@ fn wait_reports_an_exited_worker_as_finished() {
     assert!(!out.contains("gone=running"), "{out}");
 }
 
+/// A wedged harness keeps its pane alive and its status `running`, so `wait`
+/// blocked on it forever. The pane's last output is the only thing that tells
+/// the two apart: past the threshold the `--json` line reads `stalled`, and a
+/// tail that names a cause reads `error` without touching `status`.
+#[test]
+fn a_wedged_worker_is_stalled_in_list_json() {
+    let p = Project::new("wedged");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "wedged", "--task", "x"]);
+    assert!(ok, "{err}");
+    let old = (epoch_secs() - 600).to_string();
+    let (ok, json, err) = p.run_env(&["worker", "list", "--json"], &[("MX_FAKE_ACTIVITY", &old)]);
+    assert!(ok, "{err}");
+    assert!(json.contains("\"health\":\"stalled\""), "{json}");
+    assert!(json.contains("\"last_output_secs\":"), "{json}");
+    // Still running: liveness never rewrites the status.
+    assert!(json.contains("\"status\":\"running\""), "{json}");
+
+    // The same worker with tmux reporting a current stamp is healthy.
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(json.contains("\"health\":\"ok\""), "{json}");
+}
+
+/// `deepseek-v4.1-flash-1017` is the case that was reported three times: the
+/// provider answers 404 on every request, the pane stays alive, and `list`
+/// said `running` with nothing to explain it.
+#[test]
+fn a_404_tail_is_an_error_without_relabelling_the_worker() {
+    let p = Project::new("wedged-404");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "p2-codex", "--task", "x"]);
+    assert!(ok, "{err}");
+    let old = (epoch_secs() - 900).to_string();
+    let tail = "unexpected status 404 Not Found: Provider error 404 \
+                {\"error\":{\"message\":\"Model 'deepseek-v4.1-flash-1017' not found\"}} \
+                url: http://127.0.0.1:10100/v1/responses";
+    let (ok, json, err) = p.run_env(
+        &["worker", "list", "--json"],
+        &[("MX_FAKE_ACTIVITY", &old), ("MX_FAKE_PANE", tail)],
+    );
+    assert!(ok, "{err}");
+    assert!(json.contains("\"health\":\"error\""), "{json}");
+    assert!(json.contains("\"status\":\"running\""), "{json}");
+    assert!(json.contains("\"last_output_secs\":"), "{json}");
+}
+
 #[test]
 fn forget_removes_the_omp_session_directory() {
     let p = Project::new("omp-forget");
@@ -930,3 +977,135 @@ fn a_status_write_cannot_set_killed() {
     let (ok, _, err) = p.run(&["worker", "kill", "kid"]);
     assert!(ok, "{err}");
 }
+
+/// `mx worker children` took no name, so the only parent it could ever list
+/// was the caller's: a human at the orchestrator prompt had no way to ask for
+/// another worker's subtree while `message_children(parent=…)` could. The name
+/// is optional, the default is still the caller, and the walk is the one the
+/// MCP tool already uses.
+#[test]
+fn worker_children_named_parent_reaches_a_grandchild() {
+    let p = Project::new("children-named");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let lead = [("MX_AGENT", "lead")];
+    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "child", "--task", "y"], &lead);
+    assert!(ok, "{err}");
+    let child = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
+    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "grand", "--task", "z"], &child);
+    assert!(ok, "{err}");
+
+    // From the orchestrator: no MX_AGENT to infer, the name carries the read.
+    let (ok, json, err) = p.run(&["worker", "children", "lead", "--json", "--depth", "2"]);
+    assert!(ok, "{err}");
+    assert!(json.contains("\"name\":\"child\""), "{json}");
+    assert!(json.contains("\"name\":\"grand\""), "{json}");
+
+    // One hop is still the direct children.
+    let (ok, json, err) = p.run(&["worker", "children", "lead", "--json"]);
+    assert!(ok, "{err}");
+    assert!(json.contains("\"name\":\"child\""), "{json}");
+    assert!(!json.contains("\"name\":\"grand\""), "{json}");
+
+    // The human form takes the name too.
+    let (ok, out, err) = p.run(&["worker", "children", "lead", "--depth", "2"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("grand"), "{out}");
+
+    // A name nobody owns is a typo, not an empty tree.
+    let (ok, _, err) = p.run(&["worker", "children", "nobody"]);
+    assert!(!ok);
+    assert!(err.contains("unknown worker `nobody`"), "{err}");
+
+    // One name only, and the usage line says so.
+    let (ok, _, err) = p.run(&["worker", "children", "lead", "child"]);
+    assert!(!ok);
+    assert!(err.contains("mx worker children [NAME]"), "{err}");
+
+    // Without a name and without an identity the old error stays.
+    let (ok, _, err) = p.run(&["worker", "children"]);
+    assert!(!ok);
+    assert!(err.contains("needs MX_AGENT or MX_WORKER"), "{err}");
+}
+
+/// Reading one worker's state was a usage error: `mx worker status NAME` was
+/// parsed as `NAME STATE` with the state missing, so the orchestrator's only
+/// option was `list --json` and grep. The read prints the state, the harness
+/// and, when something is wrong, the liveness the record already carries.
+#[test]
+fn worker_status_name_reads_a_diagnosis() {
+    let p = Project::new("status-read");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "p2-inbox", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    let (ok, out, err) = p.run(&["worker", "status", "p2-inbox"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("p2-inbox running ("), "{out}");
+    assert!(out.contains("old)"), "{out}");
+    assert!(out.contains("harness claude"), "{out}");
+    // A healthy worker says nothing about its health.
+    assert!(!out.contains("health"), "{out}");
+
+    // A wedged harness keeps its status and names the cause.
+    let old = (epoch_secs() - 900).to_string();
+    let tail = "unexpected status 404 Not Found: Provider error 404 {\"error\":{\"message\":\"Model 'deepseek-v4.1-flash-1017' not found\"}}";
+    let (ok, out, err) = p.run_env(
+        &["worker", "status", "p2-inbox"],
+        &[("MX_FAKE_ACTIVITY", &old), ("MX_FAKE_PANE", tail)],
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("health error"), "{out}");
+    assert!(out.contains("deepseek-v4.1-flash-1017"), "{out}");
+    assert!(out.contains("running"), "{out}");
+
+    // The write form still writes, and the read shows what it wrote.
+    let (ok, _, err) = p.run(&["worker", "status", "p2-inbox", "waiting"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["worker", "status", "p2-inbox"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("p2-inbox waiting"), "{out}");
+
+    // An unknown name is an error, not an empty diagnosis.
+    let (ok, _, err) = p.run(&["worker", "status", "nobody"]);
+    assert!(!ok);
+    assert!(err.contains("unknown worker `nobody`"), "{err}");
+
+    // From the orchestrator with no argument there is still nothing to read.
+    let (ok, _, err) = p.run(&["worker", "status"]);
+    assert!(!ok);
+    assert!(err.contains("usage: mx worker status"), "{err}");
+}
+
+/// Reading a status is not writing one: a `parent-only` worker holds exactly
+/// `message_parent` and no `set_worker_status`, and `mx worker status NAME`
+/// must still answer it. The write form stays gated.
+#[test]
+fn reading_a_status_is_not_gated_by_the_status_policy() {
+    let p = Project::new("status-read-policy");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "y",
+        "--mx-tools",
+        "message_parent",
+    ]);
+    assert!(ok, "{err}");
+    let child = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
+
+    let (ok, out, err) = p.run_env(&["worker", "status", "lead"], &child);
+    assert!(ok, "a read is not a write: {err}");
+    assert!(out.contains("lead"), "{out}");
+
+    let (ok, _, err) = p.run_env(&["worker", "status", "lead", "done"], &child);
+    assert!(!ok);
+    assert!(err.contains("set_worker_status"), "{err}");
+}
+

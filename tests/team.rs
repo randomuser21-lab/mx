@@ -386,3 +386,30 @@ fn spawn_team_json_carries_a_parked_task_warning() {
     assert!(out.contains("\"warnings\":["), "{out}");
     assert!(out.contains("task still parked"), "{out}");
 }
+
+/// `mx worker wait` used to block for the whole timeout on a wedged worker and
+/// then report it under `pending`, which reads exactly like "still working".
+/// The error health settles the wait, and the worker is reported under
+/// `errors:` with the reason — never under `finished:`, which stays reserved
+/// for terminal statuses.
+#[test]
+fn a_wait_settles_on_a_wedged_worker_and_names_the_error() {
+    let p = Project::new("wait-wedged");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "wedged", "--task", "x"]);
+    assert!(ok, "{err}");
+    let old = (epoch_secs() - 900).to_string();
+    let tail = "unexpected status 404 Not Found: Provider error 404 \
+                {\"error\":{\"message\":\"Model 'deepseek-v4.1-flash-1017' not found\"}}";
+    // A timeout longer than the test would tolerate: a hang fails here.
+    let (ok, out, err) = p.run_env(
+        &["worker", "wait", "wedged", "--timeout", "10"],
+        &[("MX_FAKE_ACTIVITY", &old), ("MX_FAKE_PANE", tail)],
+    );
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("finished: none"), "{out}");
+    assert!(out.contains("errors: wedged ("), "{out}");
+    assert!(out.contains("deepseek-v4.1-flash-1017"), "{out}");
+    assert!(!out.contains("finished: wedged"), "{out}");
+    assert!(out.contains("wedged (error)=running"), "{out}");
+}

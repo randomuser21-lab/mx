@@ -257,6 +257,7 @@ fn recount(path: &Path, previous: Counted, mut cost: Cost) -> (Counted, Cost) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::Health;
 
     fn worker(dir: &Path, name: &str) -> Worker {
         Worker {
@@ -278,6 +279,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: Health::Unknown,
+            last_output_secs: None,
         }
     }
 

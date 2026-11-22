@@ -7,7 +7,7 @@ Usage:
   mx                         open the worker dashboard
   mx init                    create .multiplexeur/config.toml
   mx worker list [--json]    list workers and their sessions
-  mx worker children [--json] [--depth N]  list this worker's children
+  mx worker children [NAME] [--json] [--depth N]  list a worker's children
   mx worker spawn --name NAME [--harness H] [--task TEXT] [-d DIR]
                     [--model NAME] [--sandbox PROFILE]
                     [--mx-tools all|parent-only|none|LIST]
@@ -22,6 +22,7 @@ Usage:
                              read what callers messaged to workers
   mx worker broadcast --objective|--parent NAME MESSAGE
                              one message to every live worker of a scope
+  mx worker status NAME       read one worker's status, harness and health
   mx worker status NAME STATE  running|waiting|done|error|paused
   mx worker status done     (from a worker: uses MX_AGENT)
   mx worker submit-result [--ok|--fail] [--summary TEXT]
@@ -30,6 +31,8 @@ Usage:
   mx feedback report --feedback TEXT [--context TEXT]
                               save an agent's problem report to the machine
   mx feedback list [--json] [--limit N]  read the machine-wide feedback box
+  mx feedback prune (--before DATE | --worker NAME) [--dry-run]
+                             drop old reports from the feedback box
   mx feedback path            print where the feedback box lives
   mx worker wait [NAME...] [--objective NAME]  wait until they finish
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
@@ -86,7 +89,7 @@ const WORKER_HELP: &str = r#"mx worker — manage workers in their own tmux sess
 
 Usage:
   mx worker list [--json]                    list workers and their sessions
-  mx worker children [--json] [--depth N]     list this worker's children
+  mx worker children [NAME] [--json] [--depth N] list a worker's children
   mx worker spawn ...                        start a worker (see below)
   mx worker spawn-team --file SPEC.json      start a whole team from one spec
   mx worker open NAME                        attach to a worker's session
@@ -97,7 +100,8 @@ Usage:
   mx worker messages [NAME] [--all] [--json] read what was messaged to workers
   mx worker broadcast --objective|--parent NAME MESSAGE
                                              one message to a whole scope
-  mx worker status NAME STATE                running|waiting|done|error|paused
+  mx worker status NAME                        read status, harness and health
+  mx worker status NAME STATE                  running|waiting|done|error|paused
   mx worker submit-result [--ok|--fail] ...  record a result and set the status
   mx worker wait [NAME...] [--objective NAME] [--parent NAME]
                                              wait for workers to finish
@@ -218,16 +222,25 @@ Usage:
 Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
-prime_session_file, prime_session_id, sandbox, mx_tools, has_outbox and
-objective. --objective keeps only the workers of that team.
+prime_session_file, prime_session_id, sandbox, mx_tools, has_outbox, objective,
+model, health and last_output_secs. --objective keeps only the workers of that
+team.
+
+health is "ok", "stalled" (the pane is alive but its harness has not written
+for three minutes), "error" (the pane's tail names a cause that will not
+recover: a 404 naming a model, an unreachable provider, a read-only sandbox
+mount, an exhausted quota) or "unknown" (nothing has looked at tmux yet).
+last_output_secs is how long ago the pane last wrote, or null. health never
+changes status: a wedged harness still reads "running".
 "#;
 
-const WORKER_CHILDREN_HELP: &str = r#"mx worker children — list the workers below this one
+const WORKER_CHILDREN_HELP: &str = r#"mx worker children [NAME] — list the workers below a parent
 
 Usage:
-  mx worker children [--json] [--depth N]
+  mx worker children [NAME] [--json] [--depth N]
 
-Prints the workers whose parent is this session (MX_AGENT, or MX_WORKER).
+Prints the workers whose parent is this session (MX_AGENT, or MX_WORKER), or the
+worker NAME when one is given.
 --depth N walks N parent hops down, so --depth 2 includes grandchildren;
 1 is the direct children and the default.
 
@@ -272,10 +285,15 @@ A sandboxed worker appends one JSON value per line to
 appeared since the last read and stores its position in
 .multiplexeur/workers/<stem>.inbox.cursor, so nothing is returned twice.
 
-  --all     every worker that has an outbox; --json returns a dict per worker
+  --all     every worker in your subtree that has an outbox; --json returns a dict per worker
   --json    machine-readable output
   --since   replay from a cursor without moving the stored one
   --reset   start over from the beginning
+
+Inside a worker, NAME defaults to that worker's own outbox, and both --all and
+NAME stop at its subtree: its own reports and its descendants'. A sibling or an
+uncle is refused by name, with the names that are in range. The orchestrator
+(no worker identity) reads every worker, as before.
 
 A half-written line (no newline yet) waits. A malformed line comes back with
 "json": null and raises "skipped". A missing file reads as empty, and a
@@ -294,10 +312,14 @@ This reads that log back. The cursor discipline is the inbox's: a plain read
 advances the stored position (.multiplexeur/workers/<stem>.messages.cursor),
 --since replays from a cursor without consuming, --reset starts over.
 
-  --all     every worker that has a message log; --json returns a dict per worker
+  --all     every worker in your subtree that has a message log; --json returns a dict per worker
   --json    machine-readable output
   --since   replay from a cursor without moving the stored one
   --reset   start over from the beginning
+
+Inside a worker, NAME defaults to that worker's own log, and both --all and NAME
+stop at its subtree, exactly like the inbox: a sibling's or an uncle's log is
+refused by name, with the names that are in range.
 
 A failed send writes nothing: the log records deliveries, not intents. Run
 inside a worker, it is gated like read_worker (the `messages` arm of the
@@ -323,11 +345,18 @@ The report is "Delivered to: ... Failed: ..."; exit code 1 when nothing was
 delivered. Run inside a worker, it is gated like message_objective.
 "#;
 
-const WORKER_STATUS_HELP: &str = r#"mx worker status — update a worker's status
+const WORKER_STATUS_HELP: &str = r#"mx worker status NAME [STATE] — read or update a worker's status
 
 Usage:
-  mx worker status NAME STATE      running|waiting|done|error|paused
-  mx worker status STATE           from inside a worker: uses MX_AGENT/MX_WORKER
+  mx worker status NAME           print one worker's status, harness and health
+  mx worker status                inside a worker: print this worker's status
+  mx worker status NAME STATE     running|waiting|done|error|paused
+  mx worker status STATE          from inside a worker: uses MX_AGENT/MX_WORKER
+
+The read is one line, e.g.
+  p2-inbox running (3m old), harness omp, health error (model `x` does not exist for the provider)
+and it adds the health clause only when the harness is not healthy, so a wedged
+worker (status still "running") is distinguishable from a working one.
 
 A worker reports completion with: mx worker status done
 
@@ -337,6 +366,10 @@ one structured line to your outbox.
 
 `killed` is not a status you can write: it is the record of a closed tmux
 session, so use `mx worker kill NAME`.
+
+Inside a worker a one-word argument is the self-write shorthand, so a worker
+literally named `done` cannot be read as `mx worker status done`: use
+`mx worker list --json` for that one.
 "#;
 
 pub(crate) const OBJECTIVE_HELP: &str = r#"mx objective — the shared goal a set of workers answers to
@@ -363,6 +396,7 @@ pub(crate) const FEEDBACK_HELP: &str = r#"mx feedback — the machine-wide probl
 Usage:
   mx feedback report --feedback TEXT [--context TEXT] [--stdin]
   mx feedback list [--json] [--limit N]
+  mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]
   mx feedback path
 
 `report_feedback` (MCP) and `mx feedback report` (CLI) are the same channel: one
@@ -383,6 +417,20 @@ Quote a value with spaces or a whole command line, e.g.
 Options for list:
   --json            print a JSON array instead of readable blocks
   --limit N         show only the last N reports
+
+Options for prune:
+  --before DATE     drop reports older than DATE: YYYY-MM-DD (midnight UTC) or
+                    an RFC 3339 stamp, e.g. 2026-11-22T17:16:26Z
+  --worker NAME     drop the reports filed by NAME
+  --dry-run         print what would go and write nothing
+  --json            print {"kept":K,"dropped":D,"path":"…"} instead
+
+`--before` or `--worker` is required: a prune with no filter would empty the
+box. The two filters narrow each other, so `--before 2026-11-22 --worker alice`
+drops alice's reports from before the 22nd and keeps everyone else's. The
+rewrite is atomic (the file keeps its mode) and the rotation file
+feedback.jsonl.1 is never touched. Only the orchestrator prunes: a worker may
+report, never erase what other projects filed.
 
 The file is $XDG_DATA_HOME/multiplexeur/feedback.jsonl, or
 ~/.local/share/multiplexeur/feedback.jsonl. `mx feedback path` prints the exact
@@ -445,6 +493,12 @@ Every explicit scope - named workers, --objective or --parent - starts with
 finished while it is still running invites a second wave over live workers.
 Pass --idle to get the idle rule back. A scope that matches no worker at all
 is an error, not a quiet success.
+
+A worker whose pane is alive and silent for three minutes, and whose tail
+names a cause that will not recover, ends the wait and is reported under
+errors: with its reason. It is never counted as finished, because its harness
+is still running. The report line is
+"finished: ... . pending: ... . errors: ... . statuses: ...".
 "#;
 
 const WORKER_RESTART_HELP: &str = r#"mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC] [--model NAME]
@@ -495,6 +549,7 @@ or apply it to every worker with general.default_sandbox. "mx worker spawn
   network = true
   # network = "filtered"     # own namespace + egress allowlist
   # allow_domains = ["pypi.org", "files.pythonhosted.org"]
+  # loopback = [8080]        # reach host 127.0.0.1 ports, one hole per port
   devices = true
   unshare_user = false
   unshare_cgroup = false
@@ -503,10 +558,13 @@ or apply it to every worker with general.default_sandbox. "mx worker spawn
   extra_args = []
 
 mx always mounts the worker's directory and the tmux socket read-write, and
-.multiplexeur read-only; list the harness state directories a worker needs in
-writable. A worker's record (and its mx_tools policy) therefore cannot be
-edited from inside the sandbox. The only writable exception is the caller's
-own status channel, used by `mx worker status done`; the host merges it.
+.multiplexeur read-only. Two things under it stay writable: the caller's own
+status channel, used by `mx worker status done` and merged by the host, and the
+worker's own harness state directory (`omp/sessions/<session>`, the jcode socket
+directory), created by mx and bound read-write after the read-only bind -
+without it omp and jcode log EROFS on every write and omp never starts. A
+worker's record (and its mx_tools policy) still cannot be edited from inside the
+sandbox.
 Placeholders: {dir}, {root}, {home}, {session}, {name}, {uid}, {runtime}.
 A profile with network = false is checked before tmux starts, so a host that
 forbids network namespaces fails the launch with an explicit message instead
@@ -516,6 +574,11 @@ the resolved addresses of allow_domains, plus DNS to the host resolver; a
 connection to loopback, RFC1918 or link-local space is dropped. An empty
 allow_domains behaves exactly like network = false. The filter needs `ip`,
 `nft` and CAP_NET_ADMIN and is removed when the worker is killed.
+An isolated network also isolates the worker from a provider that answers on
+the host's 127.0.0.1: `loopback = [PORT, ...]` reopens exactly those ports, over
+a unix socket mx binds into the sandbox (one host-side relay per port, no egress
+added). Without it a local provider reads as `connection refused`, and the
+worker now reports `health: "error"` instead of idling silently.
 mx doctor reports the wrapper binary and the network probe for every profile.
 
 Two protections are on by default. mask_sockets mounts over the host sockets

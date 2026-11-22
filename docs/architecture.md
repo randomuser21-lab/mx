@@ -74,7 +74,7 @@ around the function, not the file.
 | `src/feedback.rs` | 304 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
 | `src/mcpconfig.rs` | 2330 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy.rs` | 413 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
-| `src/sandbox.rs` | 1180 | bubblewrap profile parsing and argv construction; binds one tmux socket and one status channel | changing isolation, mounts, network, or socket masking |
+| `src/sandbox.rs` | 1500 | bubblewrap profile parsing and argv construction; binds one tmux socket, one status channel and the per-worker harness state dir; `loopback` relay (`bridge-in` inside, `bridge-out` on the host) | changing isolation, mounts, network, or socket masking |
 | `src/inbox.rs` | 1039 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor, path-safe channel names | changing worker reporting or cursor semantics |
 | `src/messages.rs` | 780 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a sandboxed sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
 | `src/feed.rs` | 459 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |

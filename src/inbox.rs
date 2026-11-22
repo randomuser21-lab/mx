@@ -658,6 +658,7 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::Health;
 
     fn project(tag: &str) -> crate::util::TempRoot {
         let root = crate::util::TempRoot::new(&format!("inbox-{}", tag));
@@ -685,6 +686,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: Health::Unknown,
+            last_output_secs: None,
         }
     }
 

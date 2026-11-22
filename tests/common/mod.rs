@@ -67,6 +67,16 @@ case "$1" in
   new-session) name=""; prev=""; for a in "$@"; do if [ "$prev" = "-s" ]; then name="$a"; fi; prev="$a"; done; echo "$name" >> {state}; exit 0 ;;
   list-sessions) cat {state} 2>/dev/null; exit 0 ;;
   list-panes) case "$*" in
+    # The liveness snapshot asks for command and activity too: four columns,
+    # both for `-a` and for a single `-t <name>` target.
+    *pane_current_command*)
+      target=""; prev=""; for a in "$@"; do if [ "$prev" = "-t" ]; then target="${{a#=}}"; target="${{target%:}}"; fi; prev="$a"; done
+      cmd="${{MX_FAKE_CMD:-omp}}"; act="${{MX_FAKE_ACTIVITY:-$(date +%s)}}"
+      if [ -n "$target" ]; then
+        if grep -qx "$target" {state} 2>/dev/null; then printf '%s\t0\t%s\t%s\n' "$target" "$cmd" "$act"; else printf '%s\t1\t%s\t%s\n' "$target" "$cmd" "$act"; fi
+      else
+        while IFS= read -r s; do [ -z "$s" ] && continue; printf '%s\t0\t%s\t%s\n' "$s" "$cmd" "$act"; done < {state} 2>/dev/null
+      fi ;;
     *pane_dead*) target=""; prev=""; for a in "$@"; do if [ "$prev" = "-t" ]; then target="${{a#=}}"; target="${{target%:}}"; fi; prev="$a"; done; if [ -n "$target" ]; then if grep -qx "$target" {state}; then printf '0
 '; else printf '1
 '; fi; else sed 's/$/\t0/' {state} 2>/dev/null; fi ;;
@@ -266,6 +276,16 @@ pub fn stamp() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos()
+}
+
+/// Current unix time in seconds, the unit `window_activity` reports. A test
+/// passes `epoch_secs() - 400` as `MX_FAKE_ACTIVITY` to make a live worker
+/// look wedged without waiting four minutes.
+pub fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn shell_quote(s: &str) -> String {

@@ -124,3 +124,106 @@ fn kill_reports_a_tmux_failure_instead_of_marking_the_worker_killed() {
     let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
     assert!(sessions.contains("mx-alive"), "{sessions}");
 }
+
+/// root -> {kid -> grand, other}: the shape both scope tests need.
+fn spawn_scope_tree(p: &Project) {
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "root", "--task", "x"]);
+    assert!(ok, "{err}");
+    // `spawn` takes the parent from the caller's identity (MX_AGENT), the same
+    // way a real worker's child gets its parent - MX_PARENT is not an input.
+    for (name, parent) in [("kid", "root"), ("other", "root"), ("grand", "kid")] {
+        let (ok, _, err) = p.run_env(
+            &["worker", "spawn", "--name", name, "--task", "x"],
+            &[("MX_AGENT", parent)],
+        );
+        assert!(ok, "{err}");
+    }
+}
+
+/// One `read_worker` call through the real MCP server, as `who`.
+///
+/// `parent` is what the server was started with, not what the call carries:
+/// the scope is the caller's own subtree either way.
+fn read_worker_call(
+    p: &Project,
+    who: &str,
+    parent: &str,
+    name: &str,
+    flags: &str,
+) -> (bool, String, String) {
+    let mut request = String::from(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
+    );
+    request.push_str("\"name\":\"read_worker\",\"arguments\":{\"name\":\"");
+    request.push_str(name);
+    request.push('"');
+    request.push_str(flags);
+    request.push_str("}}}\n");
+    p.run_stdin(&["mcp", "--self", who, "--parent", parent], &request, &[])
+}
+
+/// `read_worker` with `inbox: true` reads a channel, so it stops at the
+/// caller's subtree: a child reads its own outbox and its descendants', never a
+/// sibling's. The refusal names the sibling and what the caller may read.
+#[test]
+fn mcp_read_worker_inbox_is_scoped_to_the_callers_subtree() {
+    let p = Project::new("mcp-inbox-scope");
+    write_config(&p.dir);
+    spawn_scope_tree(&p);
+    for (name, who) in [("kid", "kid"), ("grand", "grand"), ("other", "other")] {
+        outbox_append(&p, name, &format!("{{\"who\":\"{who}\"}}\n"));
+    }
+
+    // Its own outbox, and its child's.
+    let (ok, out, err) = read_worker_call(&p, "kid", "root", "kid", ",\"inbox\":true");
+    assert!(ok, "{err}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    // The report text is a JSON string, so its own quotes come back escaped.
+    assert!(out.contains("\\\"who\\\":\\\"kid\\\""), "{out}");
+    let (ok, out, err) = read_worker_call(&p, "kid", "root", "grand", ",\"inbox\":true");
+    assert!(ok, "{err}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("\\\"who\\\":\\\"grand\\\""), "{out}");
+
+    // A sibling's is refused, and the refusal says what is in range.
+    let (ok, out, err) = read_worker_call(&p, "kid", "root", "other", ",\"inbox\":true");
+    assert!(ok, "the call itself must succeed: {err}");
+    assert!(out.contains("\"isError\":true"), "{out}");
+    assert!(out.contains("outside your subtree"), "{out}");
+    assert!(out.contains("kid"), "{out}");
+
+    // The refused read drained nothing: the root still gets `other`'s report.
+    let (ok, out, err) = read_worker_call(&p, "root", "", "other", ",\"inbox\":true");
+    assert!(ok, "{err}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("\\\"who\\\":\\\"other\\\""), "{out}");
+}
+
+/// `read_worker` with `messages: true` is the same channel read with the same
+/// scope. A child reading a sibling's message log was reading another team's
+/// conversation, and the refusal must leave the log unread.
+#[test]
+fn mcp_read_worker_messages_is_scoped_to_the_callers_subtree() {
+    let p = Project::new("mcp-messages-scope");
+    write_config(&p.dir);
+    spawn_scope_tree(&p);
+    let (ok, _, err) = p.run(&["worker", "send", "other", "root secret"]);
+    assert!(ok, "{err}");
+
+    // A sibling's log is refused.
+    let (ok, out, err) = read_worker_call(&p, "kid", "root", "other", ",\"messages\":true");
+    assert!(ok, "the call itself must succeed: {err}");
+    assert!(out.contains("\"isError\":true"), "{out}");
+    assert!(out.contains("outside your subtree"), "{out}");
+
+    // The worker's own log is always readable.
+    let (ok, out, err) = read_worker_call(&p, "kid", "root", "kid", ",\"messages\":true");
+    assert!(ok, "{err}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+
+    // The refusal drained nothing: the root still reads the message.
+    let (ok, out, err) = read_worker_call(&p, "root", "", "other", ",\"messages\":true");
+    assert!(ok, "{err}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("root secret"), "{out}");
+}

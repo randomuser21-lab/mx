@@ -17,6 +17,7 @@ use crate::util::{
     sanitize_terminal_text, shorten_path, which,
 };
 use crate::worker::{self, SpawnRequest};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -459,12 +460,17 @@ pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-/// List the direct children of the calling worker. The native extensions use
-/// this instead of `mx worker list`, so a `message_children`-only policy does
-/// not need the broader `list_workers` capability.
+/// List the workers below a parent: the calling worker by default, or the one
+/// named on the command line. The native extensions use this instead of
+/// `mx worker list`, so a `message_children`-only policy does not need the
+/// broader `list_workers` capability.
+///
+/// The walk is `worker::subtree`, the same one the MCP `message_children` tool
+/// uses, so both surfaces answer identically at every depth.
 pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut json = false;
     let mut depth: u64 = 1;
+    let mut name: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -476,7 +482,7 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
                 let raw = args.get(i + 1).ok_or("--depth needs a number")?;
                 depth = raw.parse().map_err(|_| {
                     format!(
-                        "invalid depth `{}`\n\n  usage: mx worker children [--json] [--depth N]",
+                        "invalid depth `{}`\n\n  usage: mx worker children [NAME] [--json] [--depth N]",
                         util::display_safe(raw, false)
                     )
                 })?;
@@ -485,48 +491,46 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
                 }
                 i += 2;
             }
-            other => {
+            other if other.starts_with('-') => {
                 return Err(format!(
-                "unknown children option `{}`\n\n  usage: mx worker children [--json] [--depth N]",
-                util::display_safe(other, false)
-            ))
+                    "unknown children option `{}`\n\n  usage: mx worker children [NAME] [--json] [--depth N]",
+                    util::display_safe(other, false)
+                ))
+            }
+            other => {
+                if name.is_some() {
+                    return Err(
+                        "mx worker children takes one worker name\n\n  usage: mx worker children [NAME] [--json] [--depth N]"
+                            .to_string(),
+                    );
+                }
+                // Naming a parent is what makes the read reachable from a
+                // human shell: the default stays the caller, the only parent
+                // an mx process can infer.
+                name = Some(other.to_string());
+                i += 1;
             }
         }
     }
-    let me = worker::infer_parent(None);
-    if me.trim().is_empty() {
+    let parent = match name {
+        Some(name) => name,
+        None => worker::infer_parent(None),
+    };
+    if parent.trim().is_empty() {
         return Err(
             "mx worker children needs MX_AGENT or MX_WORKER; run it from inside a worker"
                 .to_string(),
         );
     }
-    let all = registry::list(root)?;
-    let mut children: Vec<Worker> = all
-        .iter()
-        .filter(|w| {
-            // depth 1 means the direct children, which is what this command
-            // reported before it had a knob. Distinguishing that case keeps
-            // the old answer exact even if the parent links contain a loop.
-            if depth == 1 {
-                return *w.parent == me;
-            }
-            let mut current = w.name.clone();
-            for _ in 0..depth {
-                let Some(worker) = all.iter().find(|a| a.name == current) else {
-                    return false;
-                };
-                if *worker.parent == me {
-                    return true;
-                }
-                if worker.parent.is_empty() {
-                    return false;
-                }
-                current = worker.parent.clone();
-            }
-            false
-        })
-        .cloned()
-        .collect();
+    // A parent nobody can name is a typo, not an empty tree: an empty list
+    // would read as "this worker has no children".
+    if registry::find(root, &parent)?.is_none() {
+        return Err(format!(
+            "unknown worker `{}`",
+            util::display_safe(&parent, false)
+        ));
+    }
+    let mut children = worker::subtree(root, &parent, depth)?;
     refresh_statuses(root, None, &mut children, false);
     if json {
         let items: Vec<String> = children.iter().map(registry::to_json_line).collect();
@@ -833,6 +837,88 @@ fn env_agent() -> Option<String> {
         .or_else(|| env::var("MX_WORKER").ok().filter(|v| !v.trim().is_empty()))
 }
 
+/// The worker this CLI process belongs to, for scoping a channel read.
+///
+/// `worker::caller_identity` is authoritative but deliberately drops the
+/// environment when the process owns a terminal: a human shell must never be
+/// read as the worker whose name happens to be exported there. That is right
+/// for a person and wrong for a test harness driving the real binary, so
+/// MX_AGENT/MX_WORKER decides when the pane did not. A stale name no record
+/// owns is dropped by `readable_workers`, which leaves that caller
+/// unrestricted.
+fn inbox_caller(root: &Path) -> Option<String> {
+    caller_name(root).or_else(env_agent)
+}
+
+/// The workers whose channel `caller` may read: itself and its whole subtree.
+///
+/// `read_worker` used to reach any record, so a child could read a sibling's
+/// message log and `--all` listed every outbox in the project. A worker's
+/// business is its own reports and its descendants'; the orchestrator, and a
+/// caller no record owns, keep reading everything, which is what every build
+/// before this one did. `None` means unrestricted.
+///
+/// One helper for the three channel readers - `mx worker inbox`, `mx worker
+/// messages` and the MCP `read_worker` tool - so the CLI and the tool cannot
+/// disagree about which workers a caller may read. The caller is a parameter
+/// rather than something this reads from the environment: the MCP server is
+/// started with `--self` precisely because a harness need not forward the
+/// worker environment to it, so an env-only helper would silently stop
+/// scoping the tool.
+///
+/// The registry is listed here because the scope needs its size to bound the
+/// walk: `worker::subtree` follows parent links one hop at a time and a broken
+/// or cyclic chain would otherwise spin, and no chain can be longer than the
+/// records it is drawn from.
+pub(crate) fn readable_workers(
+    root: &Path,
+    caller: &str,
+) -> Result<Option<HashSet<String>>, String> {
+    let caller = caller.trim();
+    let all = registry::list(root)?;
+    if caller.is_empty() || !all.iter().any(|w| &*w.name == caller) {
+        return Ok(None);
+    }
+    // Once per call: `subtree` re-lists the registry, so this must never sit
+    // inside the per-worker loop of `--all`.
+    let mut allowed: HashSet<String> = worker::subtree(root, caller, all.len() as u64)?
+        .into_iter()
+        .map(|w| w.name.into())
+        .collect();
+    allowed.insert(caller.to_string());
+    Ok(Some(allowed))
+}
+
+/// The refusal for a channel read outside the caller's subtree. It names the
+/// worker that was asked for and what the caller may actually read, because a
+/// bare "denied" leaves a parent guessing which of its names are in range.
+pub(crate) fn outside_channel_scope(name: &str, allowed: &HashSet<String>) -> String {
+    const SHOWN: usize = 8;
+    let mut names: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    let mut list: Vec<String> = names
+        .iter()
+        .take(SHOWN)
+        .map(|n| util::display_safe(n, false))
+        .collect();
+    let rest = names.len().saturating_sub(SHOWN);
+    if rest > 0 {
+        list.push(format!("…, {} more", rest));
+    }
+    // The caller is always in its own set, so the list is never empty; the
+    // fallback keeps the sentence readable if that ever stops being true.
+    let readable = if list.is_empty() {
+        "nothing".to_string()
+    } else {
+        list.join(", ")
+    };
+    format!(
+        "worker `{}` is outside your subtree; you may read: {}",
+        util::display_safe(name, false),
+        readable
+    )
+}
+
 
 /// The orchestrator (no identity) is never restricted, and records without a
 /// policy keep the historical unrestricted behaviour. A restricted worker is
@@ -895,6 +981,13 @@ fn enforce_worker_policy_for(
     if matches!(sub, "submit-result" | "submit_result" | "submit") {
         return Ok(());
     }
+    // Reading a status is not writing one: `mx worker status` and
+    // `mx worker status NAME` look at a record and change nothing, so the
+    // set_worker_status policy must not gate them. Only the two forms that
+    // name a state write.
+    if matches!(sub, "status") && !status_is_write(args) {
+        return Ok(());
+    }
     if policy.is_unrestricted() {
         return Ok(());
     }
@@ -930,13 +1023,28 @@ fn enforce_worker_policy_for(
     Ok(())
 }
 
+/// The name a status write targets, for `set_worker_status:self`.
+///
+/// Only the write forms reach here — `status_is_write` exempted the read forms
+/// above — so a single argument is always the self-write shorthand and has no
+/// target.
 fn status_target(args: &[String]) -> Option<&str> {
-    const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
     match (args.first(), args.get(1)) {
         (Some(name), Some(_)) => Some(name.as_str()),
-        (Some(single), None) if STATES.contains(&single.as_str()) => None,
-        (Some(name), None) => Some(name.as_str()),
         _ => None,
+    }
+}
+
+/// True when this `mx worker status` invocation writes a record: a second
+/// argument (`NAME STATE`), or a lone state word from inside a worker (the
+/// self-write shorthand). Everything else — no argument, or one argument that
+/// is not a state — is a read.
+fn status_is_write(args: &[String]) -> bool {
+    const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
+    match args.first() {
+        Some(_) if args.len() > 1 => true,
+        Some(single) => STATES.contains(&single.as_str()) && env_agent().is_some(),
+        None => false,
     }
 }
 
@@ -1078,9 +1186,22 @@ pub(crate) fn cmd_inbox(root: &Path, args: &[String]) -> Result<i32, String> {
     if since.is_some() && reset {
         return Err("--since and --reset both choose a starting point; use one".to_string());
     }
+    // Every channel read below is bounded by the caller's subtree: a worker's
+    // reports are its own and its descendants', never a sibling's. `None` is
+    // the orchestrator, or a caller no record owns, and stays unrestricted.
+    let caller = inbox_caller(root);
+    let scope = readable_workers(root, caller.as_deref().unwrap_or_default())?;
     if all {
         let mut results = Vec::new();
         for worker in registry::list(root)? {
+            // Out of scope first: a worker whose outbox this caller may not
+            // read is not even stat'ed, let alone drained.
+            if scope
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&*worker.name))
+            {
+                continue;
+            }
             // Only workers that actually have an outbox appear in the dict.
             if !inbox::has_outbox(&worker) {
                 continue;
@@ -1121,7 +1242,7 @@ pub(crate) fn cmd_inbox(root: &Path, args: &[String]) -> Result<i32, String> {
         // Inside a worker the natural default is its own outbox: the CLI is
         // how a worker reads back what it reported, and requiring a name it
         // already carries in MX_AGENT was a papercut.
-        None => env_agent().ok_or("mx worker inbox needs a worker name or --all")?,
+        None => caller.ok_or("mx worker inbox needs a worker name or --all")?,
     };
     let worker = registry::find(root, &name)?.ok_or_else(|| {
         format!(
@@ -1129,6 +1250,11 @@ pub(crate) fn cmd_inbox(root: &Path, args: &[String]) -> Result<i32, String> {
             util::display_safe(&name, false)
         )
     })?;
+    if let Some(allowed) = &scope {
+        if !allowed.contains(&*worker.name) {
+            return Err(outside_channel_scope(&worker.name, allowed));
+        }
+    }
     let outcome = inbox::read(root, &worker, &options)?;
     for warning in &outcome.warnings {
         log::warning("inbox", warning);
@@ -1241,9 +1367,23 @@ pub(crate) fn cmd_messages(root: &Path, args: &[String]) -> Result<i32, String> 
     if since.is_some() && reset {
         return Err("--since and --reset both choose a starting point; use one".to_string());
     }
+    // The same subtree rule as the inbox, with the message log as the reader:
+    // a child reading a sibling's log is exactly the leak the MCP
+    // `read_worker messages: true` closes. `None` is the orchestrator, or a
+    // caller no record owns, and stays unrestricted.
+    let caller = inbox_caller(root);
+    let scope = readable_workers(root, caller.as_deref().unwrap_or_default())?;
     if all {
         let mut results = Vec::new();
         for worker in registry::list(root)? {
+            // Out of scope first: a log this caller may not read is not even
+            // stat'ed, let alone drained.
+            if scope
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&*worker.name))
+            {
+                continue;
+            }
             if !messages::has_log(root, &worker.name) {
                 continue;
             }
@@ -1278,13 +1418,23 @@ pub(crate) fn cmd_messages(root: &Path, args: &[String]) -> Result<i32, String> 
         }
         return Ok(0);
     }
-    let name = name.ok_or("mx worker messages needs a worker name or --all")?;
+    let name = match name {
+        Some(name) => name,
+        // Inside a worker the natural default is its own log, the same way the
+        // inbox defaults to its own outbox.
+        None => caller.ok_or("mx worker messages needs a worker name or --all")?,
+    };
     let worker = registry::find(root, &name)?.ok_or_else(|| {
         format!(
             "unknown worker '{}'",
             util::display_safe(&name, false)
         )
     })?;
+    if let Some(allowed) = &scope {
+        if !allowed.contains(&*worker.name) {
+            return Err(outside_channel_scope(&worker.name, allowed));
+        }
+    }
     let outcome = messages::read(root, &worker, &options)?;
     for warning in &outcome.warnings {
         log::warning("messages", warning);
@@ -1392,18 +1542,81 @@ pub(crate) fn cmd_broadcast(root: &Path, tmux: &Tmux, args: &[String]) -> Result
     Ok(0)
 }
 
+/// The usage of `mx worker status`, printed for the one shape that is still
+/// ambiguous: no argument from the orchestrator.
+const STATUS_USAGE: &str = "usage: mx worker status NAME (read) | mx worker status NAME STATE (write) | inside a worker: mx worker status [STATE]";
+
+/// Print one worker's state, its harness, and — when something is wrong — the
+/// liveness the record already carries. Refreshing that one record first is
+/// what makes the line true in a fresh process instead of `unknown`.
+fn print_status(root: &Path, name: &str) -> Result<i32, String> {
+    let record = registry::find(root, name)?.ok_or_else(|| {
+        format!(
+            "unknown worker `{}`",
+            util::display_safe(name, false)
+        )
+    })?;
+    let mut workers = [record];
+    // The same config `list` reads: a Prime harness's real state lives in the
+    // daemon roster, and a broken config must not hide the record.
+    let cfg = Config::load(root).ok();
+    refresh_statuses(root, cfg.as_ref(), &mut workers, false);
+    let worker = &workers[0];
+    let mut line = format!(
+        "{} {} ({} old), harness {}",
+        util::display_safe(&worker.name, false),
+        util::display_safe(worker.status_label(), false),
+        human_age(worker.updated),
+        util::display_safe(&worker.harness, false)
+    );
+    // `ok` is the quiet case and says nothing: a healthy worker must not read
+    // like a warning. The health is the only thing that tells a wedged harness
+    // (status still `running`) from a working one.
+    match &worker.health {
+        worker::Health::Ok => {}
+        worker::Health::Stalled => match worker.last_output_secs {
+            Some(secs) => line.push_str(&format!(", health stalled (no output for {secs}s)")),
+            None => line.push_str(", health stalled"),
+        },
+        worker::Health::Error(reason) => line.push_str(&format!(
+            ", health error ({})",
+            util::display_safe(reason, false)
+        )),
+        worker::Health::Unknown => line.push_str(", health unknown"),
+    }
+    println!("{line}");
+    Ok(0)
+}
+
+/// `mx worker status NAME STATE` writes; `mx worker status NAME` reads.
+///
+/// One positional argument is ambiguous on purpose: from inside a worker a
+/// state word is the self-write shorthand (`mx worker status done`), so a
+/// worker literally named `done` cannot be read with one argument — the price
+/// of the shorthand is `mx worker list --json` for that case.
 pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
     let env_agent = env_agent();
-    let (name, status) =
-        match (args.first(), args.get(1), env_agent.as_deref()) {
-            (Some(a), Some(s), _) => (a.clone(), s.clone()),
-            (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => (a.to_string(), s.clone()),
-            _ => return Err(
-                "usage: mx worker status NAME STATE (or, inside an agent: mx worker status done)"
-                    .to_string(),
-            ),
-        };
+    let write = match (args.first(), args.get(1), env_agent.as_deref()) {
+        (Some(a), Some(s), _) => Some((a.clone(), s.clone())),
+        (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => {
+            Some((a.to_string(), s.clone()))
+        }
+        _ => None,
+    };
+    let (name, status) = match write {
+        Some(write) => write,
+        None => match args.len() {
+            // Inside a worker the natural default is its own record, the same
+            // way `inbox` defaults to its own outbox.
+            0 => match env_agent.as_deref() {
+                Some(agent) => return print_status(root, agent),
+                None => return Err(STATUS_USAGE.to_string()),
+            },
+            1 => return print_status(root, &args[0]),
+            _ => return Err(STATUS_USAGE.to_string()),
+        },
+    };
     let agent = worker::set_status(root, &name, &status)?;
     println!(
         "{} {}",
@@ -1541,6 +1754,16 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
         return Ok(0);
     };
     let tail = &args[1..];
+    // `report` stays ungated on purpose: a worker with no mx tools must still
+    // be able to say that its harness is broken. Deleting from the same box is
+    // the opposite: it is one machine-wide file shared by every project, so
+    // only the session that owns the box may rewrite it.
+    if sub == "prune" && caller_name(root).is_some() {
+        return Err(
+            "only the orchestrator prunes the feedback box; a worker reports with `mx feedback report`"
+                .to_string(),
+        );
+    }
     match sub {
         "report" | "submit" => {
             let mut feedback: Option<String> = None;
@@ -1651,10 +1874,128 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
             println!("{}", crate::feedback::path().display());
             Ok(0)
         }
+        "prune" => cmd_feedback_prune(tail),
         other => Err(format!(
-            "unknown feedback subcommand `{other}`\n\n  mx feedback report|list|path"
+            "unknown feedback subcommand `{other}`\n\n  mx feedback report|list|prune|path"
         )),
     }
+}
+
+/// `mx feedback prune [--before DATE] [--worker NAME] [--dry-run] [--json]`.
+///
+/// The box is append-only by design and machine-wide, so it only grows: a
+/// report that has been dealt with has no way out except a hand-edited file.
+/// A prune is the same box with the named reports removed, rewritten through
+/// `feedback::prune` in one atomic step.
+///
+/// At least one filter is required. A prune with no filter would mean "empty
+/// the box", which is one typo away from deleting the machine's whole history,
+/// and the command refuses rather than guess. Filters combine as a filter on
+/// the same report: `--before DATE` selects what is older than DATE,
+/// `--worker NAME` what one worker filed, and together they mean "that worker's
+/// old reports".
+fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
+    let mut before: Option<u64> = None;
+    let mut worker: Option<String> = None;
+    let mut dry_run = false;
+    let mut json = false;
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--before" => {
+                let value = tail
+                    .get(i + 1)
+                    .ok_or("mx feedback prune --before needs a date")?;
+                before = Some(crate::feedback::parse_timestamp(value).ok_or_else(|| {
+                    format!(
+                        "invalid --before `{}`; expected YYYY-MM-DD or an RFC 3339 stamp (2026-11-22T17:16:26Z)",
+                        util::display_safe(value, false)
+                    )
+                })?);
+                i += 2;
+            }
+            "--worker" => {
+                worker = Some(
+                    tail.get(i + 1)
+                        .ok_or("mx feedback prune --worker needs a name")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown feedback prune option `{other}`\n\n  usage: mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]"
+                ));
+            }
+        }
+    }
+    if before.is_none() && worker.is_none() {
+        return Err("mx feedback prune needs --before DATE or --worker NAME".to_string());
+    }
+    // The predicate is the drop set, so two filters narrow each other: a
+    // report survives when it fails either one.
+    let doomed = |entry: &crate::feedback::Entry| match (before, worker.as_deref()) {
+        (Some(limit), Some(name)) => entry.ts < limit && entry.worker == name,
+        (Some(limit), None) => entry.ts < limit,
+        (None, Some(name)) => entry.worker == name,
+        (None, None) => false,
+    };
+    let file = crate::feedback::path();
+    if dry_run {
+        let entries = crate::feedback::read(&file);
+        let dropped: Vec<&crate::feedback::Entry> =
+            entries.iter().filter(|entry| doomed(entry)).collect();
+        for entry in &dropped {
+            println!(
+                "would drop {}  worker={}  {}",
+                crate::log::iso8601(entry.ts),
+                util::display_safe(&entry.worker, false),
+                summarize(&entry.feedback)
+            );
+        }
+        if json {
+            println!(
+                "{{\"kept\":{},\"dropped\":{},\"path\":{}}}",
+                entries.len() - dropped.len(),
+                dropped.len(),
+                registry::json_string(&file.display().to_string())
+            );
+        } else {
+            println!(
+                "would prune {} of {} reports (dry run, nothing written)",
+                dropped.len(),
+                entries.len()
+            );
+            println!("{}", file.display());
+        }
+        return Ok(0);
+    }
+    let (kept, dropped) = crate::feedback::prune(&file, |entry| !doomed(entry))?;
+    let total = kept + dropped;
+    if json {
+        println!(
+            "{{\"kept\":{kept},\"dropped\":{dropped},\"path\":{}}}",
+            registry::json_string(&file.display().to_string())
+        );
+    } else {
+        println!("pruned {dropped} of {total} reports");
+        println!("{}", file.display());
+    }
+    Ok(0)
+}
+
+/// One line of a report for `--dry-run`: the first line of the feedback, cut to
+/// the width of a terminal line.
+fn summarize(text: &str) -> String {
+    shorten_path(&util::display_safe(text.lines().next().unwrap_or("").trim(), false), 70)
 }
 
 /// The shared objective document a team of workers answers to. Written by the
@@ -2684,6 +3025,27 @@ mod install_tests {
         // The generic path stays empty: an unknown word should read like a
         // typo, not like a feature promise.
         assert!(unimplemented_worker_hint("bogus").is_empty());
+    }
+
+    /// The refusal names the worker that was asked for and what the caller may
+    /// read, and it caps the list so a parent with a hundred descendants still
+    /// gets one readable line.
+    #[test]
+    fn an_out_of_scope_refusal_names_the_worker_and_caps_the_list() {
+        let allowed: HashSet<String> = (0..12).map(|n| format!("w{n:02}")).collect();
+        let text = outside_channel_scope("sibling", &allowed);
+        assert!(text.contains("`sibling`"), "{text}");
+        assert!(text.contains("w07"), "{text}");
+        assert!(text.contains("…, 4 more"), "{text}");
+        // Sorted, so the eight shown are the first eight names and the rest
+        // are counted, not listed.
+        assert!(!text.contains("w08"), "{text}");
+        // A set with nothing in it still reads as a sentence.
+        let text = outside_channel_scope("sibling", &HashSet::new());
+        assert_eq!(
+            text,
+            "worker `sibling` is outside your subtree; you may read: nothing"
+        );
     }
 }
 

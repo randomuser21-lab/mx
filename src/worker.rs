@@ -92,6 +92,162 @@ pub fn is_finished_status(status: &str) -> bool {
     is_terminal_status(status) || status == "exited"
 }
 
+/// How long a pane may go without writing before mx calls it stalled.
+///
+/// 180 s is above every harness's think time on a normal turn, and below the
+/// point where an orchestrator has already launched the next wave over a
+/// harness that stopped making progress.
+pub const STALL_AFTER_SECS: u64 = 180;
+
+/// Liveness of one worker's harness, derived from its pane.
+///
+/// Presentation only: it never writes back into `status`. A harness whose
+/// provider answers 404 on every request keeps `status: "running"`, and a
+/// transient 404 while a model list loads must not relabel a live worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Health {
+    /// Nothing wrong mx can see: the pane is quiet, dead, or too young to
+    /// judge.
+    Ok,
+    /// The pane is alive and its harness has not written for
+    /// [`STALL_AFTER_SECS`].
+    Stalled,
+    /// The pane's tail names a cause the harness will not recover from.
+    Error(String),
+    /// mx could not look at the pane at all: tmux is unreachable.
+    Unknown,
+}
+
+impl Health {
+    /// The word `mx worker list --json` reports.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Health::Ok => "ok",
+            Health::Stalled => "stalled",
+            Health::Error(_) => "error",
+            Health::Unknown => "unknown",
+        }
+    }
+}
+
+/// One pane as the liveness rules see it, taken from the single
+/// `list-panes -a` snapshot. Indexing panes by session keeps the per-worker
+/// pass a hash hit instead of a rescan of every pane on the server.
+struct Pane {
+    alive: bool,
+    activity: u64,
+    /// `#{pane_current_command}`, quoted in the "binary is missing" reason.
+    command: Box<str>,
+}
+
+/// Judge one worker's pane and record the verdict on the worker itself.
+///
+/// A capture is a fork, so the tail is read only when the pane has been quiet
+/// long enough for the answer to matter: `list` on a healthy project still
+/// costs one `list-panes -a` per socket and nothing else.
+fn set_health(worker: &mut Worker, pane: Option<&Pane>, now: u64) {
+    let Some(pane) = pane else {
+        // No pane: the session is gone, which `status` already reports.
+        worker.health = Health::Ok;
+        worker.last_output_secs = None;
+        return;
+    };
+    let last_output_secs = (pane.activity > 0).then(|| now.saturating_sub(pane.activity));
+    worker.last_output_secs = last_output_secs;
+    let quiet = last_output_secs.is_some_and(|secs| secs >= STALL_AFTER_SECS);
+    if !pane.alive || !quiet || is_terminal_status(&worker.status) {
+        worker.health = Health::Ok;
+        return;
+    }
+    let health = match failing_tail(&tmux_for(worker), &worker.session, &pane.command) {
+        Some(reason) => Health::Error(reason),
+        None => Health::Stalled,
+    };
+    worker.health = health;
+}
+
+/// The terminal signature that explains why a live pane stopped making
+/// progress, with the remedy the user needs, or `None` when the tail says
+/// nothing mx recognises.
+///
+/// The tail is a harness's (or a provider's) text, so it is sanitized before
+/// it is matched and before any of it is quoted back.
+fn failing_tail(tmux: &Tmux, session: &str, command: &str) -> Option<String> {
+    let text = tmux.capture(session, 40).ok()?;
+    let tail = crate::util::sanitize_terminal_text(&text);
+    let lower = tail.to_lowercase();
+    if lower.contains("command not found") {
+        return Some(format!(
+            "the harness command `{}` is not installed",
+            crate::util::display_safe(command, false)
+        ));
+    }
+    if lower.contains("couldn't connect to") || lower.contains("connection refused") {
+        return Some(
+            "the harness cannot reach its provider; a sandboxed worker needs `loopback = [PORT]` \
+             in its sandbox profile, or `network = true`"
+                .to_string(),
+        );
+    }
+    if lower.contains("erofs") || lower.contains("read-only file system") {
+        return Some("the sandbox mounts that path read-only".to_string());
+    }
+    if lower.contains("429") || lower.contains("daily usage limit exceeded") {
+        return Some(match retry_after_secs(&lower) {
+            Some(secs) => format!("provider quota exhausted; retry after {secs}s"),
+            None => "provider quota exhausted".to_string(),
+        });
+    }
+    // A 404 that names a model is the case that started this: every request
+    // fails, the pane stays alive, and the status stays "running".
+    if lower.contains("404") {
+        if let Some(model) = quoted_after(&lower, "model") {
+            return Some(format!(
+                "model `{}` does not exist for the provider",
+                crate::util::display_safe(model, false)
+            ));
+        }
+    }
+    None
+}
+
+/// The seconds a quota tail's `retry-after` carries, when it carries one.
+/// `lower` is the already lowercased tail, so the slice at the hit is ASCII.
+fn retry_after_secs(lower: &str) -> Option<u64> {
+    let at = lower.find("retry-after")?;
+    let rest = &lower[at + "retry-after".len()..];
+    let digits: String = rest
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// The quoted value that follows `word` in an already lowercased tail, e.g.
+/// the model in `Model 'deepseek-v4.1-flash-1017' not found`.
+fn quoted_after<'a>(lower: &'a str, word: &str) -> Option<&'a str> {
+    let rest = lower[lower.find(word)? + word.len()..].trim_start();
+    let quote = rest.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let body = &rest[quote.len_utf8()..];
+    Some(&body[..body.find(quote)?])
+}
+
+/// The `statuses:` note for a worker that is not idle: `(stalled 320s)` when
+/// the pane has been quiet past the threshold, `(error)` when its tail names a
+/// cause. The status word itself is untouched, and the reason is not repeated
+/// here: the `errors:` clause carries it once per worker instead of twice.
+fn health_note(worker: &Worker) -> String {
+    match &worker.health {
+        Health::Stalled => match worker.last_output_secs {
+            Some(secs) => format!(" (stalled {secs}s)"),
+            None => " (stalled)".to_string(),
+        },
+        Health::Error(_) => " (error)".to_string(),
+        _ => String::new(),
+    }
+}
+
 /// True for a harness (built-in or alias) whose real state lives in the
 /// Prime daemon roster rather than its tmux pane.
 fn is_prime_harness(name: &str) -> bool {
@@ -580,7 +736,16 @@ pub fn spawn(
     // the new record, and sandbox::wrap recreates the channel it binds.
     let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
     let wrapped = crate::sandbox::wrap(root, cfg, &sandbox_name, &vars, socket_file.as_deref())?;
-    let command = match &wrapped {
+    // The loopback holes must exist before bwrap runs: it refuses a `--bind`
+    // whose source is missing. Each relay is detached and stops when its socket
+    // file is removed, which is what `kill` does.
+    let mut bridges = Vec::new();
+    if let Some(profile) = cfg.sandbox(&sandbox_name) {
+        for port in &profile.loopback {
+            bridges.push(crate::sandbox::spawn_bridge(root, &session, *port)?);
+        }
+    }
+    let mut command = match &wrapped {
         Some(profile) => {
             let binary = cfg
                 .sandbox(&profile.name)
@@ -595,6 +760,13 @@ pub fn spawn(
         }
         None => command,
     };
+    // The wrapper starts the in-sandbox half of each relay before the harness,
+    // in the same shell: bwrap has no hook to run a second process.
+    if let Some(profile) = &wrapped {
+        if !profile.prefix.is_empty() {
+            command = format!("{}{}", profile.prefix, command);
+        }
+    }
     let sandbox_name = wrapped
         .as_ref()
         .map(|profile| profile.name.clone())
@@ -653,10 +825,17 @@ pub fn spawn(
         },
         objective: objective_slug.clone().into(),
         model: request.model.trim().into(),
+        // Not in the record: a freshly spawned worker has not been judged yet.
+        health: Health::Unknown,
+        last_output_secs: None,
     };
     // Write the record before creating the session: a crash between the two
     // leaves a restorable record instead of a tmux session mx cannot see.
     if let Err(e) = crate::registry::save(root, &agent) {
+        // The session does not exist yet, so nothing would ever close them.
+        for bridge in &bridges {
+            bridge.kill();
+        }
         if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
             crate::sandbox::teardown_network(root, &session);
         }
@@ -667,6 +846,9 @@ pub fn spawn(
     }
     if let Err(e) = tmux.new_session(&session, dir.to_str().unwrap_or(""), &command, &envs) {
         let _ = crate::registry::remove(root, &agent.name);
+        for bridge in &bridges {
+            bridge.kill();
+        }
         if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
             crate::sandbox::teardown_network(root, &session);
         }
@@ -1209,6 +1391,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: crate::objective::slug(objective).into(),
+            health: Health::Unknown,
+            last_output_secs: None,
         }
     }
 
@@ -1829,18 +2013,23 @@ pub fn refresh_statuses(
             }
         }
     }
-    // (socket, session) -> present / live. A session is live when at least one
-    // pane is alive; remain-on-exit keeps the session after the harness exits.
-    let mut present: HashSet<(String, String)> = HashSet::new();
-    let mut live: HashSet<(String, String)> = HashSet::new();
-    for (socket, panes) in &panes_by_socket {
-        for (session, pane) in panes {
-            let key = (socket.clone(), session.clone());
-            present.insert(key.clone());
-            if !pane.dead {
-                live.insert(key);
-            }
+    // Session -> pane, per server. One map replaces the old present/live
+    // pair and carries the activity stamp the liveness rules need, so the
+    // per-worker pass below is a hash hit instead of a rescan.
+    let mut panes: HashMap<String, HashMap<Box<str>, Pane>> = HashMap::new();
+    for (socket, listed) in panes_by_socket {
+        let mut by_session = HashMap::with_capacity(listed.len());
+        for (session, pane) in listed {
+            by_session.insert(
+                session.into(),
+                Pane {
+                    alive: !pane.dead,
+                    activity: pane.activity,
+                    command: pane.command.into(),
+                },
+            );
         }
+        panes.insert(socket, by_session);
     }
     // One snapshot per harness: an alias may point at a different daemon
     // than the built-in Prime one, so a single roster reads the wrong one.
@@ -1869,15 +2058,18 @@ pub fn refresh_statuses(
             adopt_prime_identities(root, cfg, workers, &prime_snapshots);
         }
     }
+    let now = crate::util::now_secs();
     for worker in workers.iter_mut() {
         let socket = tmux_for(worker).socket;
+        let pane = panes.get(&*socket).and_then(|by| by.get(&*worker.session));
         if unavailable.contains(&socket) {
             // An unreachable tmux server is unknown, not exited.
+            worker.health = Health::Unknown;
+            worker.last_output_secs = None;
             continue;
         }
-        let key = (socket, worker.session.to_string());
-        let pane_live = live.contains(&key);
-        let session_present = present.contains(&key);
+        let pane_live = pane.is_some_and(|pane| pane.alive);
+        let session_present = pane.is_some();
         if needs_prime_roster(worker) && !is_terminal_status(&worker.status) {
             if let Some(snapshot) = prime_snapshots
                 .get(&*worker.harness)
@@ -1885,7 +2077,10 @@ pub fn refresh_statuses(
             {
                 if crate::prime::has_identity(worker) {
                     if let Some(status) = snapshot.status_for(worker, pane_live) {
+                        // The daemon owns a Prime session's status; the pane
+                        // only decides liveness.
                         worker.status = status.as_str().into();
+                        set_health(worker, pane, now);
                         continue;
                     }
                 }
@@ -1895,6 +2090,7 @@ pub fn refresh_statuses(
             if !is_terminal_status(&worker.status) {
                 worker.status = "exited".into();
             }
+            set_health(worker, pane, now);
             continue;
         }
         if !pane_live {
@@ -1904,6 +2100,7 @@ pub fn refresh_statuses(
         } else if &*worker.status == "exited" {
             worker.status = "waiting".into();
         }
+        set_health(worker, pane, now);
     }
     warning
 }
@@ -2232,6 +2429,9 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
             // their keep; teardown is a no-op for an isolated/shared profile.
             crate::sandbox::teardown_network(root, &worker.session);
         }
+        // The loopback relays outlive the session by design (they are
+        // detached), so the kill is what tells them their sandbox is gone.
+        crate::sandbox::kill_bridges(root, &worker.session);
         // A status report that raced the kill must not resurrect a live
         // status on the next refresh.
         let _ = std::fs::remove_file(crate::registry::status_channel(root, &worker.name));
@@ -2453,6 +2653,12 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 if is_finished_status(&w.status) {
                     return false;
                 }
+                // A pane whose tail names a cause will not recover on its own.
+                // Counting it as pending is what made `wait` block for the
+                // whole timeout on a wedged harness.
+                if matches!(&w.health, Health::Error(_)) {
+                    return false;
+                }
                 let key = (tmux_for(w).socket, w.session.to_string());
                 if needs_prime_roster(w) {
                     // A Prime session outlives its client pane. Follow the
@@ -2561,14 +2767,25 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 .filter(|name| !finished.iter().any(|f| f.as_str() == name.as_str()))
                 .cloned()
                 .collect();
+            // An errored pane is reported with its reason and never as
+            // finished: the harness is still running, and a false join is what
+            // this clause exists to prevent.
+            let errors: Vec<String> = workers
+                .iter()
+                .filter(|w| selected(w))
+                .filter_map(|w| match &w.health {
+                    Health::Error(reason) => Some(format!("{} ({})", w.name, reason)),
+                    _ => None,
+                })
+                .collect();
             let summary: Vec<String> = workers
                 .iter()
                 .filter(|w| selected(w))
                 .map(|w| {
                     let note = if settled.contains(&w.name) {
-                        " (idle)"
+                        " (idle)".to_string()
                     } else {
-                        ""
+                        health_note(w)
                     };
                     format!("{}{}={}", w.name, note, w.status_label())
                 })
@@ -2595,7 +2812,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 ));
             }
             return Ok(format!(
-                "finished: {}. pending: {}. statuses: {}",
+                "finished: {}. pending: {}. errors: {}. statuses: {}",
                 if finished.is_empty() {
                     "none".to_string()
                 } else {
@@ -2605,6 +2822,11 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                     "none".to_string()
                 } else {
                     reported_pending.join(", ")
+                },
+                if errors.is_empty() {
+                    "none".to_string()
+                } else {
+                    errors.join(", ")
                 },
                 summary.join(", ")
             ));

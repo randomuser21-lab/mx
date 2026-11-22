@@ -96,6 +96,19 @@ pub struct Sandbox {
     /// Host names allowed outbound when `network = "filtered"`. The filter is
     /// IP + TCP:443, so these are resolved when the worker starts.
     pub allow_domains: Vec<String>,
+    /// Host TCP ports this worker may reach through a per-worker bridge socket.
+    ///
+    /// A sandbox with `network = false` gets its own network namespace, and a
+    /// new namespace has its own loopback: a provider that answers on
+    /// `127.0.0.1:8080` is unreachable from inside, so the harness idles
+    /// forever on "connection refused". Each declared port gets a unix socket
+    /// that `sandbox::wrap` binds and `mx sandbox bridge-in`/`bridge-out`
+    /// relay to the host's port. Empty (the default) means no hole.
+    ///
+    /// Only meaningful on a profile that isolates the network: with
+    /// `network = true` the worker already reaches the host loopback, and a
+    /// second listener on the same port would fight the real one.
+    pub loopback: Vec<u16>,
     /// Mount `bwrap`'s private `/dev` and a fresh `/proc` (default `true`).
     /// Turning it off is only for wrappers that are not bubblewrap.
     pub devices: bool,
@@ -149,6 +162,7 @@ struct SandboxLayer {
     writable: Option<Vec<String>>,
     network: Option<NetworkMode>,
     allow_domains: Option<Vec<String>>,
+    loopback: Option<Vec<u16>>,
     devices: Option<bool>,
     unshare_user: Option<bool>,
     unshare_cgroup: Option<bool>,
@@ -500,6 +514,9 @@ impl Config {
                 if let Some(v) = s.allow_domains {
                     existing.allow_domains = v;
                 }
+                if let Some(v) = s.loopback {
+                    existing.loopback = v;
+                }
                 if let Some(v) = s.devices {
                     existing.devices = v;
                 }
@@ -526,6 +543,7 @@ impl Config {
                     writable: s.writable.unwrap_or_default(),
                     network: s.network.unwrap_or_default(),
                     allow_domains: s.allow_domains.unwrap_or_default(),
+                    loopback: s.loopback.unwrap_or_default(),
                     devices: s.devices.unwrap_or(true),
                     unshare_user: s.unshare_user.unwrap_or(false),
                     unshare_cgroup: s.unshare_cgroup.unwrap_or(false),
@@ -980,6 +998,19 @@ fn apply_value(
                     }
                     s.allow_domains = Some(domains);
                 }
+                "loopback" => {
+                    let values = parse_array(value)
+                        .map_err(|e| format!("line {}: {}", line_no, e))?;
+                    let mut ports = Vec::with_capacity(values.len());
+                    for raw in &values {
+                        // A port list is never placeholder-expanded: it is not
+                        // a path, and `{dir}` is not a port.
+                        ports.push(parse_port(raw).map_err(|e| {
+                            format!("{} in sandbox `{}`", e, display_safe(name, false))
+                        })?);
+                    }
+                    s.loopback = Some(ports);
+                }
                 "devices" => {
                     s.devices = Some(
                         parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
@@ -1012,7 +1043,7 @@ fn apply_value(
                 }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, allow_domains, devices, unshare_user, unshare_cgroup, mask_sockets, protect_repo, extra_args)",
+                        "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, allow_domains, loopback, devices, unshare_user, unshare_cgroup, mask_sockets, protect_repo, extra_args)",
                         line_no, display_safe(other, false), display_safe(name, false)
                     ))
                 }
@@ -1263,6 +1294,25 @@ fn parse_network(value: &str) -> Result<NetworkMode, String> {
             display_safe(other, false)
         )),
     }
+}
+
+/// A TCP port a profile may bridge in from the host loopback.
+///
+/// `0` is refused even though it parses: binding port 0 asks the kernel for an
+/// ephemeral port, which is never the port the harness dials. The caller names
+/// the profile; this only names the bad value.
+pub(crate) fn parse_port(value: &str) -> Result<u16, String> {
+    let text = value.trim();
+    let port: u32 = text
+        .parse()
+        .map_err(|_| format!("port `{}` is not a number", display_safe(text, false)))?;
+    if !(1..=u16::MAX as u32).contains(&port) {
+        return Err(format!(
+            "port `{}` is out of range (1-65535)",
+            display_safe(text, false)
+        ));
+    }
+    Ok(port as u16)
 }
 
 /// A host name the filter can resolve. Reject URLs, ports and wildcards here:
@@ -1934,6 +1984,42 @@ mod tests {
         cfg.apply(layer);
         let err = cfg.normalize().unwrap_err();
         assert!(err.contains("network is not \"filtered\""), "{err}");
+    }
+
+    #[test]
+    fn loopback_ports_parse_and_are_validated() {
+        let layer = parse("[sandboxes.netoff]\nnetwork = false\nloopback = [8080, 3000]\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        assert_eq!(cfg.sandbox("netoff").unwrap().loopback, vec![8080, 3000]);
+
+        // 0 is not a port (it asks the kernel for an ephemeral one), and a
+        // port above 65535 does not fit the type. Both errors name the profile
+        // and the value, so the offending line is obvious.
+        for bad in ["0", "65536", "99999"] {
+            let err = parse(&format!(
+                "[sandboxes.netoff]\nnetwork = false\nloopback = [{bad}]\n"
+            ))
+            .unwrap_err();
+            assert!(err.contains("netoff"), "{err}");
+            assert!(err.contains(bad), "{err}");
+        }
+        // A port list is not a path list: a placeholder is never expanded
+        // into a number, it is refused as one.
+        let err = parse("[sandboxes.netoff]\nnetwork = false\nloopback = [\"{dir}\"]\n").unwrap_err();
+        assert!(err.contains("not a number"), "{err}");
+        assert_eq!(65535, parse_port("65535").unwrap());
+        assert!(parse_port("-1").is_err());
+    }
+
+    #[test]
+    fn a_profile_without_loopback_has_no_bridge() {
+        let layer = parse("[sandboxes.strict]\nread_only = [\"/\"]\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        assert!(cfg.sandbox("strict").unwrap().loopback.is_empty());
     }
 
     #[test]

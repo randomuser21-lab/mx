@@ -306,7 +306,7 @@ fn inbox_without_a_name_defaults_to_the_callers_own_outbox() {
     assert!(ok, "{err}");
     let (ok, _, err) = p.run_env(
         &["worker", "spawn", "--name", "kid", "--task", "y"],
-        &[("MX_PARENT", "lead")],
+        &[("MX_AGENT", "lead")],
     );
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "kid"), ("MX_PARENT", "lead")];
@@ -325,4 +325,123 @@ fn inbox_without_a_name_defaults_to_the_callers_own_outbox() {
     let (ok, _, err) = p.run(&["worker", "inbox"]);
     assert!(!ok);
     assert!(err.contains("needs a worker name"), "{err}");
+}
+
+/// A worker's channel reads stop at its own subtree. `kid` reads itself and
+/// its grandchild but never its sibling `other`, and the refusal does not even
+/// drain `other`'s outbox - the leak `p2-scope2` hit was a child listing every
+/// worker in the project except itself and its ancestor.
+#[test]
+fn inbox_reads_are_scoped_to_the_callers_subtree() {
+    let p = Project::new("inbox-scope");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "root", "--task", "x"]);
+    assert!(ok, "{err}");
+    // `spawn` takes the parent from the caller's identity (MX_AGENT): that is
+    // how a real worker's child gets its parent. MX_PARENT is not an input.
+    for (name, parent) in [("kid", "root"), ("other", "root"), ("grand", "kid")] {
+        let (ok, _, err) = p.run_env(
+            &["worker", "spawn", "--name", name, "--task", "x"],
+            &[("MX_AGENT", parent)],
+        );
+        assert!(ok, "{err}");
+    }
+    for name in ["root", "kid", "other", "grand"] {
+        outbox_append(&p, name, &format!("{{\"who\":\"{name}\"}}\n"));
+    }
+    let kid = [("MX_AGENT", "kid"), ("MX_PARENT", "root")];
+
+    // (a) --all lists the caller and its own subtree only.
+    let (ok, out, err) = p.run_env(&["worker", "inbox", "--all", "--json"], &kid);
+    assert!(ok, "{err}");
+    // (d) the envelope is unchanged: {"workers":{…}}.
+    assert!(out.starts_with("{\"workers\":{"), "{out}");
+    assert!(out.contains("\"kid\":{"), "{out}");
+    assert!(out.contains("\"grand\":{"), "{out}");
+    assert!(!out.contains("\"root\":{"), "{out}");
+    assert!(!out.contains("\"other\":{"), "{out}");
+
+    // (b) a sibling is refused by name, with the names that are in range.
+    let (ok, out, err) = p.run_env(&["worker", "inbox", "other"], &kid);
+    assert!(!ok, "a sibling's outbox must not be readable: {out}");
+    assert!(err.contains("other"), "{err}");
+    assert!(err.contains("kid"), "{err}");
+    assert!(out.is_empty(), "{out}");
+
+    // (c) the root still reads the whole project, including the outbox the
+    // refused read above left untouched.
+    let root = [("MX_AGENT", "root")];
+    let (ok, out, err) = p.run_env(&["worker", "inbox", "--all", "--json"], &root);
+    assert!(ok, "{err}");
+    for name in ["root", "kid", "other", "grand"] {
+        assert!(out.contains(&format!("\"{name}\":{{")), "{name}: {out}");
+    }
+    assert!(out.contains("\"who\":\"other\""), "{out}");
+
+    // The orchestrator, with no identity at all, is unrestricted as before.
+    let (ok, out, err) = p.run(&["worker", "inbox", "--all", "--json"]);
+    assert!(ok, "{err}");
+    for name in ["root", "kid", "other", "grand"] {
+        assert!(out.contains(&format!("\"{name}\":{{")), "{name}: {out}");
+    }
+
+    // (e) a bare `mx worker inbox` from the child is its own outbox.
+    outbox_append(&p, "kid", "{\"who\":\"kid-again\"}\n");
+    let (ok, out, err) = p.run_env(&["worker", "inbox"], &kid);
+    assert!(ok, "{err}");
+    assert!(out.contains("kid-again"), "{out}");
+    assert!(!out.contains("other"), "{out}");
+}
+
+/// `mx worker messages` is the CLI twin of `read_worker messages: true`, so it
+/// stops at the same subtree: a child reading a sibling's message log is the
+/// leak the MCP tool now refuses, with a different reader.
+#[test]
+fn messages_reads_are_scoped_to_the_callers_subtree() {
+    let p = Project::new("messages-scope");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "root", "--task", "x"]);
+    assert!(ok, "{err}");
+    for (name, parent) in [("kid", "root"), ("other", "root")] {
+        let (ok, _, err) = p.run_env(
+            &["worker", "spawn", "--name", name, "--task", "x"],
+            &[("MX_AGENT", parent)],
+        );
+        assert!(ok, "{err}");
+    }
+    let root = [("MX_AGENT", "root")];
+    let kid = [("MX_AGENT", "kid"), ("MX_PARENT", "root")];
+
+    // A message for the sibling, and one for the child.
+    for (to, text) in [("other", "root secret"), ("kid", "kid note")] {
+        let (ok, _, err) = p.run(&["worker", "send", to, text]);
+        assert!(ok, "{err}");
+    }
+
+    // A sibling's log is refused by name, with the names that are in range.
+    let (ok, out, err) = p.run_env(&["worker", "messages", "other"], &kid);
+    assert!(!ok, "a sibling's message log must not be readable: {out}");
+    assert!(err.contains("other"), "{err}");
+    assert!(err.contains("kid"), "{err}");
+
+    // The refusal drained nothing: the root still reads the message.
+    let (ok, out, err) = p.run_env(&["worker", "messages", "other", "--json"], &root);
+    assert!(ok, "{err}");
+    assert!(out.contains("root secret"), "{out}");
+
+    // Bare `mx worker messages` from the child is its own log.
+    let (ok, out, err) = p.run_env(&["worker", "messages"], &kid);
+    assert!(ok, "{err}");
+    assert!(out.contains("kid note"), "{out}");
+    assert!(!out.contains("root secret"), "{out}");
+
+    // Without an identity there is still no default, and the orchestrator's
+    // --all still sees every log.
+    let (ok, _, err) = p.run(&["worker", "messages"]);
+    assert!(!ok);
+    assert!(err.contains("needs a worker name"), "{err}");
+    let (ok, out, err) = p.run(&["worker", "messages", "--all", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"other\":{"), "{out}");
+    assert!(out.contains("\"kid\":{"), "{out}");
 }

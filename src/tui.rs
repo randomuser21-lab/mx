@@ -1113,6 +1113,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         });
     }
 
@@ -1253,6 +1255,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         });
         let frame = frame_text(&app, 100, 30, false);
         // Our own styling uses ESC, so look for the injected payloads only.
@@ -1284,6 +1288,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         });
         for height in [18, 19, 20, 24] {
             let frame = frame_text(&app, 100, height, false);
@@ -1316,6 +1322,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "de-risk-mx".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         });
         let frame = frame_text(&app, 100, 30, false);
         // Styling splits the label from the slug, so assert on the parts.
@@ -1749,6 +1757,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);
@@ -1790,6 +1800,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);
@@ -1848,6 +1860,7 @@ mod tests {
             writable: vec!["{dir}".into()],
             network: crate::config::NetworkMode::Shared,
             allow_domains: Vec::new(),
+            loopback: Vec::new(),
             devices: true,
             unshare_user: false,
             unshare_cgroup: false,
@@ -1893,6 +1906,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         });
         for screen in [
             Screen::ConfirmKill("review".into()),
@@ -1922,6 +1937,7 @@ mod tests {
             writable: vec!["{dir}".into()],
             network: crate::config::NetworkMode::Shared,
             allow_domains: Vec::new(),
+            loopback: Vec::new(),
             devices: true,
             unshare_user: false,
             unshare_cgroup: false,
@@ -2018,6 +2034,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
         }
     }
 

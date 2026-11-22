@@ -31,20 +31,26 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   environment, so unsetting MX_AGENT/MX_WORKER does not lift the gate.
 - `MX_TOOLS` is not authoritative: the MCP server and the CLI gate read the policy
   from the host-side worker record. Inside a sandbox `.multiplexeur` is read-only,
-  with one writable status channel per worker.
+  with two writable exceptions: the status channel and the worker's own harness
+  state directory (see "Boundaries and privileges").
 - `network = false` unshares the network namespace, which drops loopback too. A
   harness whose model endpoint is on `127.0.0.1` (OMP's local proxy, for one)
-  cannot reach it and sits idle while its status stays `running`; use
-  `network = true` or a filtered profile for those.
-- `.multiplexeur` is read-only in every sandbox, so a harness that persists under
-  it (OMP writes `.multiplexeur/omp/sessions`) logs `EROFS` and continues without
-  persistence. The per-worker status channel is the only writable path.
+  cannot reach it. `loopback = [PORT, ...]` in the profile reopens exactly those
+  ports over a unix socket (`mx sandbox bridge-out` on the host, `bridge-in`
+  inside); nothing else is reachable and no egress is added. Without the key the
+  worker now reports `health: "error"` with the connection refused instead of
+  idling silently.
 - `mx worker status NAME killed` is refused: `killed` is the record of a closed
   tmux session, and only `mx worker kill` closes one.
 - A harness that stays alive while its model endpoint fails (a 404 model, an
-  unreachable Prime daemon) keeps status `running`/`waiting`: mx has no generic
-  liveness signal for a live pane. Read the terminal (`mx worker capture`) or
-  `mx log`; only an actually dead pane is reported as `exited`.
+  unreachable provider, an exhausted quota) keeps status `running`/`waiting`:
+  `health` is what tells it apart. It is derived from the pane
+  (`#{window_activity}` plus, past three quiet minutes, the sanitized tail), it
+  never writes `status`, and `mx worker wait` reports such a worker under
+  `errors:` rather than blocking until the timeout.
+- The feedback box is one machine-wide file outside the mx-tools policy, so a
+  `--mx-tools none` worker can still `mx feedback report`. `mx feedback prune` is
+  the exception: it rewrites that file, so it is the orchestrator's alone.
 
 ## tmux and sessions
 
@@ -113,11 +119,26 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - `inbox::outbox_path` replaces a name containing `/` (allowed for team names
   such as `api/v1`) with `registry::file_stem`, so the outbox stays inside
   `<dir>/sandbox/`.
-  The per-worker status channel is the only exception to the read-only
-  `.multiplexeur`, so it is prepared as a regular file before a sandbox binds
-  it (a symlink would hand over its target) and merged only when regular and
-  under 4 KiB. Writes truncate that file in place: inside the sandbox its
-  directory is read-only, so a temp file plus rename cannot work.
+  The per-worker status channel and the per-worker harness state directories
+  (`harness::state_paths`: omp's session dir, the jcode socket directory) are
+  the only exceptions to the read-only `.multiplexeur`. They are created on the
+  host and bound read-write *after* the read-only bind of the state dir, because
+  bwrap applies mounts in order and an earlier rw bind is overwritten by the
+  later ro bind. omp and jcode otherwise log EROFS on every write and omp never
+  starts. The status channel is prepared as a regular file before the bind (a
+  symlink would hand over its target) and merged only when regular and under
+  4 KiB. Writes truncate that file in place: inside the sandbox its directory
+  is read-only, so a temp file plus rename cannot work.
+- A profile's `loopback = [PORT, …]` is the only hole in an isolated network,
+  and it is per port: mx binds a unix socket into the sandbox and prefixes the
+  harness command with `mx sandbox bridge-in`, while a host-side
+  `mx sandbox bridge-out` relays that socket to `127.0.0.1:PORT`. No egress is
+  added and `--unshare-net` stays, so a worker can reach exactly the declared
+  local services (its model provider on 8080, say) and nothing else. The socket
+  is unlinked when the relay ends; a stale file is replaced at the next spawn.
+  Without the key, a harness whose provider is on the host loopback fails with
+  `connection refused` and now surfaces as `health: "error"` in `list --json`
+  instead of idling silently.
 - Outbound messages take the same path. `messages::append` writes the shared
   `<stem>.messages.jsonl`; when that is not writable (sandboxed sender) it
   queues the line in the sender's own `sandbox/<name>/MESSAGES.jsonl` beside

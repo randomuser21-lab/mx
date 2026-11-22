@@ -603,6 +603,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::Health;
 
     fn row_json(id: &str, file: &str, cwd: &str, created: &str) -> String {
         format!(
@@ -630,6 +631,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: Health::Unknown,
+            last_output_secs: None,
         }
     }
 

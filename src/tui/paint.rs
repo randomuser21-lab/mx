@@ -556,10 +556,19 @@ fn draw_agents(
         // `push_data` sanitizes on the way to the row, but the columns are
         // reserved from the raw text: a tab or newline in a record would
         // reserve nothing and then render as spaces.
+        // A wedged harness keeps `status: "running"`, so the row says so: the
+        // dot is the status, this suffix is the liveness mx derived from the
+        // pane. Without it a 404 loop and a working worker look identical.
+        let health = match &agent.health {
+            crate::worker::Health::Stalled => " · stalled",
+            crate::worker::Health::Error(_) => " · error",
+            _ => "",
+        };
         let right = format!(
-            "{} · {}",
+            "{} · {}{}",
             crate::util::sanitize_terminal_text(&agent.harness),
-            human_age(agent.created)
+            human_age(agent.created),
+            health
         );
         let mut line = Line::new(width);
         let info = tree_at(i);

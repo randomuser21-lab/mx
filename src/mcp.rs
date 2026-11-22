@@ -672,6 +672,19 @@ impl Server {
         a: &registry::Worker,
         inbox: bool,
     ) -> Result<String, String> {
+        // A channel is scoped to the caller's own subtree, the same set the
+        // CLI's `mx worker inbox` and `mx worker messages` use: the outbox is
+        // where a worker files its reports and the message log is how its
+        // parent talks to it, so a child reading a sibling's was reading
+        // another team's conversation. The caller is `self.agent` - the
+        // `--self` the server was started with - not the environment. The
+        // terminal branch is the `capture` capability and stays unscoped.
+        let scope = crate::commands::readable_workers(&self.root, &self.agent)?;
+        if let Some(allowed) = &scope {
+            if !allowed.contains(&*a.name) {
+                return Err(crate::commands::outside_channel_scope(&a.name, allowed));
+            }
+        }
         let since = optional_string_arg(args, "since")?
             .map(|text| crate::inbox::Cursor::decode(&text))
             .transpose()?;

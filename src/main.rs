@@ -220,6 +220,15 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     enforce_worker_policy(&root, "sandbox-test", &rest[2..])?;
                     return cmd_sandbox_test(&root, socket_arg, &rest[2..]);
                 }
+                // The two halves of a sandbox loopback hole. They run where
+                // the socket lives, so they resolve before the config: a
+                // sandboxed worker may not be able to read it.
+                if matches!(
+                    rest.get(1).map(String::as_str),
+                    Some("bridge-out") | Some("bridge-in")
+                ) {
+                    return crate::sandbox::bridge_main(&rest[1..]);
+                }
                 print!("{}", SANDBOX_HELP);
                 return Ok(0);
             }

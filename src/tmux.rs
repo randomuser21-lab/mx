@@ -7,9 +7,17 @@ pub struct Tmux {
     pub socket: String,
 }
 
+/// One pane as `panes_state` last saw it.
 #[derive(Clone, Debug, Default)]
 pub struct PaneInfo {
     pub dead: bool,
+    /// The program the pane is running, as `#{pane_current_command}` reports
+    /// it. Empty when tmux did not answer that column.
+    pub command: String,
+    /// Unix seconds of the window's last activity, `0` when tmux did not
+    /// report one. A wedged harness stops bumping this while its pane stays
+    /// alive, which is the only liveness signal mx has after a spawn.
+    pub activity: u64,
 }
 
 /// Sanitized stderr of a failed tmux call. Every fallible method reports
@@ -506,8 +514,12 @@ impl Tmux {
     /// Pane snapshot with transport failures preserved. Collapsing a missing
     /// tmux binary or a broken socket into "no sessions" made callers mark
     /// live workers as exited.
+    ///
+    /// The liveness columns ride along in the same format string rather than
+    /// costing a second `list-panes` per refresh.
     pub fn panes_state(&self) -> Result<Vec<(String, PaneInfo)>, String> {
-        let format = "#{session_name}\t#{pane_dead}";
+        let format =
+            "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{window_activity}";
         let out = self.run(["list-panes", "-a", "-F", format])?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
@@ -521,15 +533,22 @@ impl Tmux {
         }
         let mut panes = Vec::new();
         for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut parts = line.split('\t');
-            let session = parts.next().unwrap_or("").to_string();
+            // Column order, not `rsplit`: a tmux that omits a trailing column
+            // must still yield the session, with `""`/`0` for what is missing.
+            let mut columns = line.split('\t');
+            let session = columns.next().unwrap_or("").trim();
             if session.is_empty() {
                 continue;
             }
             panes.push((
-                session,
+                session.to_string(),
                 PaneInfo {
-                    dead: parts.next().map(|s| s == "1").unwrap_or(false),
+                    dead: columns.next().is_some_and(|s| s.trim() == "1"),
+                    command: columns.next().unwrap_or("").to_string(),
+                    activity: columns
+                        .next()
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0),
                 },
             ));
         }

@@ -383,6 +383,7 @@ mod tests {
     use crate::inbox::{Cursor, InboxLine};
     use crate::registry::Json;
     use crate::util::TempRoot;
+    use crate::worker::Health;
     use std::io::Write;
 
 
@@ -412,6 +413,8 @@ mod tests {
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
+            health: Health::Unknown,
+            last_output_secs: None,
         }
     }
 

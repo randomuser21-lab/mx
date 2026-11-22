@@ -155,9 +155,12 @@ an empty array with a null cursor, not an error. The stored cursor advances, so
 a second read returns only what is new; the optional `since` argument replays
 from an explicit cursor without moving the stored position. Gated as
 `read_worker`, same as the terminal read and the `mx worker inbox` CLI verb.
-Inbox reads are project-wide: `read_worker` (and `mx worker inbox --all`) can
-read any worker's outbox, not only the caller's subtree. Inside a worker,
-`mx worker inbox` with no name reads the caller's own outbox.
+Channel reads are scoped to the caller's subtree: `read_worker` with `inbox:` or
+`messages: true`, `mx worker inbox` and `mx worker messages` (with or without
+`--all`) read the caller itself and its descendants at any depth, and refuse a
+sibling or an uncle by name, listing the names that are in range. The
+orchestrator, and a caller no record owns, still reads every worker. Inside a
+worker both verbs default to the caller's own log.
 
 ### message_worker / message_parent / message_children / message_objective
 
@@ -233,9 +236,18 @@ the gate, and the Codex/OMP allowlists add it explicitly. Pi gets it through
 tools/list like the other tools.
 
 The other end is the CLI: `mx feedback report --feedback TEXT [--context TEXT]`
-(or `--stdin`), `mx feedback list [--json] [--limit N]` and `mx feedback path`.
+(or `--stdin`), `mx feedback list [--json] [--limit N]`, `mx feedback prune
+(--before DATE | --worker NAME) [--dry-run] [--json]` and `mx feedback path`.
 `MX_FEEDBACK_FILE` overrides the location. Reports are never sent anywhere:
 they stay in that file, newest at the end, with a rotation at 4 MiB.
+
+`prune` drops reports: `--before` takes `YYYY-MM-DD` as midnight UTC or an RFC
+3339 stamp, the two filters narrow each other, and a prune with neither is
+refused rather than emptying the box. `--dry-run` prints what would go and
+writes nothing; the rewrite is atomic and keeps the file's mode. `report` is
+ungated for every policy, `prune` is the orchestrator's alone: it is one
+machine-wide file, so a worker may add to it and never erase what other
+projects filed.
 
 ## How each harness receives the tools
 
@@ -395,13 +407,14 @@ tool it performs:
 | CLI | Tool |
 |---|---|
 | `mx worker list` | `list_workers` |
-| `mx worker children` | `message_children` |
+| `mx worker children [NAME]` | `message_children` |
 | `mx worker capture`, `tail`, `read` | `read_worker` |
 | `mx worker inbox` | `read_worker` |
 | `mx worker messages` | `read_worker` |
 | `mx worker broadcast` | `message_objective` |
 | `mx worker submit-result` | always allowed (completion channel; own record only) |
-| `mx worker status` | `set_worker_status` |
+| `mx worker status NAME`, `mx worker status` | not gated (a read) |
+| `mx worker status NAME STATE`, `mx worker status STATE` | `set_worker_status` |
 | `mx worker wait` | `wait_workers` |
 | `mx worker spawn`, `new`, `start` | `spawn_worker` |
 | `mx worker spawn-team`, `team` | `spawn_team` |
@@ -433,8 +446,10 @@ target other than the caller is refused after the tool check.
   deliberately no `back_to_orchestrator` tool (it was removed so agents report
   to their actual parent).
 - **Broadcast is one level by default.** `message_children` reaches direct
-  children; `depth: 2` (or `mx worker children --depth 2`) reaches grandchildren
-  through the same upward `parent` walk, cycle-safe at any depth.
+  children; `depth: 2` (or `mx worker children [NAME] --depth 2`; the optional
+  name gives the orchestrator the read the MCP tool's `parent` argument already
+  had) reaches grandchildren through the same upward `parent` walk, cycle-safe
+  at any depth.
 - **Depth limit.** `general.max_depth` (default 4) bounds nesting regardless of
   which harness asks; `0` disables spawning from inside an agent.
 - **Lifecycle is shared.** `mx worker kill NAME` closes the worker and its
@@ -484,8 +499,13 @@ A worker finishes by reporting a result, not just by stopping:
   optional inside a worker, where `MX_AGENT`/`MX_WORKER` supplies it.
 - `mx worker status NAME STATE` sets `running`, `waiting`, `done`, `error` or
   `paused` and nothing else. `killed` is refused: it is the record of a closed
-  tmux session, so `mx worker kill` owns it. A parent that only sees a status
-  has to read the terminal to learn anything.
+  tmux session, so `mx worker kill` owns it.
+- `mx worker status NAME` (or `mx worker status` from inside a worker) is the
+  read: one line with the status, its age and the harness, plus
+  `health stalled (no output for 320s)` or `health error (…)` when the pane is
+  wedged. It is not gated by `set_worker_status`. A parent that only sees a
+  status still has to read the terminal for the answer, but this is the cheap
+  check that says whether it should.
 
 Two channels read a report back, and one reads what was said:
 

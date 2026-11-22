@@ -480,3 +480,240 @@ fn submit_result_refuses_another_workers_record() {
     assert!(!ok);
     assert!(err.contains("may only submit its own result"), "{err}");
 }
+
+/// One report line exactly as `Entry::to_json_line` writes it, so a prune that
+/// keeps a line can be compared byte for byte. The timestamps are fixed
+/// fixture values (2026-11-21 and 2026-11-22 UTC), never `now`, so the test
+/// does not depend on the clock.
+fn feedback_line(ts: u64, worker: &str, text: &str) -> String {
+    format!(
+        "{{\"ts\":{ts},\"worker\":{},\"parent\":\"lead\",\"root\":\"/work\",\"session\":{},\"harness\":\"omp\",\"feedback\":{},\"context\":\"\"}}",
+        json_lit(worker),
+        json_lit(&format!("mx-{worker}")),
+        json_lit(text)
+    )
+}
+
+const NOV_21: u64 = 1_795_219_200;
+const NOV_22: u64 = 1_795_305_600;
+
+/// `--before` is the way back down from an append-only box: the reports older
+/// than the date go and the newer ones survive byte for byte, so the file is
+/// still the same JSONL a reader already parses.
+#[test]
+fn prune_by_before_keeps_the_newer_lines_byte_for_byte() {
+    let p = Project::new("feedback-prune-before");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    let old = feedback_line(NOV_21, "alice", "old report");
+    let fresh = feedback_line(NOV_22, "alice", "new report");
+    fs::write(&file, format!("{old}\n{fresh}\n")).unwrap();
+
+    let (ok, out, err) = p.run_env(&["feedback", "prune", "--before", "2026-11-22"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("pruned 1 of 2 reports"), "{out}");
+    assert!(out.contains(file.to_str().unwrap()), "{out}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), format!("{fresh}\n"));
+
+    // `list` reads the same box, so the effect is visible immediately.
+    let (ok, out, err) = p.run_env(&["feedback", "list", "--json"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("new report"), "{out}");
+    assert!(!out.contains("old report"), "{out}");
+
+    // A full RFC 3339 stamp means the same instant as the bare date.
+    fs::write(&file, format!("{old}\n{fresh}\n")).unwrap();
+    let (ok, out, err) = p.run_env(
+        &["feedback", "prune", "--before", "2026-11-22T00:00:00Z"],
+        &env,
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("pruned 1 of 2 reports"), "{out}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), format!("{fresh}\n"));
+}
+
+/// `--worker` is the other axis: one worker's reports go, everyone else's stay.
+#[test]
+fn prune_by_worker_keeps_the_other_workers() {
+    let p = Project::new("feedback-prune-worker");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    let alice = feedback_line(NOV_21, "alice", "alice report");
+    let bob = feedback_line(NOV_21, "bob", "bob report");
+    fs::write(&file, format!("{alice}\n{bob}\n")).unwrap();
+
+    let (ok, out, err) = p.run_env(&["feedback", "prune", "--worker", "alice"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("pruned 1 of 2 reports"), "{out}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), format!("{bob}\n"));
+}
+
+/// Two filters narrow each other instead of adding up: `--before D --worker W`
+/// drops that worker's old reports and keeps both its newer ones and everyone
+/// else's old ones.
+#[test]
+fn prune_filters_combine() {
+    let p = Project::new("feedback-prune-combine");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    let alice_old = feedback_line(NOV_21, "alice", "alice old");
+    let alice_new = feedback_line(NOV_22, "alice", "alice new");
+    let bob_old = feedback_line(NOV_21, "bob", "bob old");
+    fs::write(&file, format!("{alice_old}\n{alice_new}\n{bob_old}\n")).unwrap();
+
+    let (ok, out, err) = p.run_env(
+        &[
+            "feedback",
+            "prune",
+            "--before",
+            "2026-11-22",
+            "--worker",
+            "alice",
+        ],
+        &env,
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("pruned 1 of 3 reports"), "{out}");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("{alice_new}\n{bob_old}\n")
+    );
+}
+
+/// `--dry-run` is the look before the leap: it names what would go and leaves
+/// the file exactly as it was, in both output shapes.
+#[test]
+fn prune_dry_run_leaves_the_file_alone() {
+    let p = Project::new("feedback-prune-dry");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    let old = feedback_line(NOV_21, "alice", "old report");
+    let fresh = feedback_line(NOV_22, "alice", "new report");
+    let before = format!("{old}\n{fresh}\n");
+    fs::write(&file, &before).unwrap();
+
+    let (ok, out, err) = p.run_env(
+        &["feedback", "prune", "--before", "2026-11-22", "--dry-run"],
+        &env,
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("would drop"), "{out}");
+    assert!(out.contains("old report"), "{out}");
+    assert!(out.contains("would prune 1 of 2 reports"), "{out}");
+    assert!(!out.contains("pruned 1 of 2"), "{out}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
+    let (ok, out, err) = p.run_env(
+        &[
+            "feedback",
+            "prune",
+            "--before",
+            "2026-11-22",
+            "--dry-run",
+            "--json",
+        ],
+        &env,
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("\"kept\":1"), "{out}");
+    assert!(out.contains("\"dropped\":1"), "{out}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+}
+
+/// A missing box is not an error: there is nothing to drop and nothing to
+/// rewrite, so the command exits 0 and does not create the file.
+#[test]
+fn prune_without_a_file_exits_zero() {
+    let p = Project::new("feedback-prune-missing");
+    write_config(&p.dir);
+    let file = p.dir.join("absent.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+
+    let (ok, out, err) = p.run_env(&["feedback", "prune", "--before", "2026-11-22"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("pruned 0 of 0 reports"), "{out}");
+    assert!(!file.exists(), "a prune created a box that was not there");
+}
+
+/// A prune with no filter would empty the machine's whole history, and a bad
+/// date is a typo rather than a silent no-op: both are refused with the option
+/// named, and neither writes.
+#[test]
+fn prune_refuses_an_unfiltered_or_a_bad_prune() {
+    let p = Project::new("feedback-prune-refuse");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    let kept = feedback_line(NOV_21, "alice", "keep me");
+    fs::write(&file, format!("{kept}\n")).unwrap();
+
+    let (ok, _, err) = p.run_env(&["feedback", "prune"], &env);
+    assert!(!ok);
+    assert!(err.contains("needs --before DATE or --worker NAME"), "{err}");
+
+    let (ok, _, err) = p.run_env(&["feedback", "prune", "--before", "last tuesday"], &env);
+    assert!(!ok);
+    assert!(err.contains("--before"), "{err}");
+
+    assert_eq!(fs::read_to_string(&file).unwrap(), format!("{kept}\n"));
+}
+
+/// After a prune the box is still a box: `report` appends a valid line and
+/// `list` reads both reports.
+#[test]
+fn report_after_a_prune_appends_valid_jsonl() {
+    let p = Project::new("feedback-prune-append");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    let alice = feedback_line(NOV_21, "alice", "alice report");
+    let bob = feedback_line(NOV_21, "bob", "bob report");
+    fs::write(&file, format!("{alice}\n{bob}\n")).unwrap();
+
+    let (ok, _, err) = p.run_env(&["feedback", "prune", "--worker", "alice"], &env);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run_env(
+        &["feedback", "report", "--feedback", "after the prune"],
+        &env,
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("Feedback saved"), "{out}");
+
+    let (ok, out, err) = p.run_env(&["feedback", "list", "--json"], &env);
+    assert!(ok, "{err}");
+    assert!(out.starts_with('['), "{out}");
+    assert!(out.contains("after the prune"), "{out}");
+    assert!(out.contains("bob report"), "{out}");
+    assert!(!out.contains("alice report"), "{out}");
+    assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 2);
+}
+
+
+/// The box is one machine-wide file, so only the orchestrator may rewrite it.
+/// A worker still reports (that path is deliberately ungated); it must not be
+/// able to erase what every other project filed.
+#[test]
+fn a_worker_cannot_prune_the_box() {
+    let p = Project::new("feedback-prune-gate");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [
+        ("MX_FEEDBACK_FILE", file.to_str().unwrap()),
+        ("MX_AGENT", "some-worker"),
+    ];
+    let line = feedback_line(NOV_22, "alice", "alice report");
+    fs::write(&file, format!("{line}\n")).unwrap();
+
+    let (ok, _, err) = p.run_env(&["feedback", "prune", "--before", "2026-11-22"], &env);
+    assert!(!ok, "a worker pruned the box");
+    assert!(err.contains("only the orchestrator prunes"), "{err}");
+    assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 1);
+
+    // Reporting stays open to that same worker.
+    let (ok, _, err) = p.run_env(&["feedback", "report", "--feedback", "still a bug"], &env);
+    assert!(ok, "{err}");
+}
