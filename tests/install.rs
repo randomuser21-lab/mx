@@ -304,3 +304,36 @@ fn install_wires_freepi_and_freebuff() {
     assert!(instructions.contains("freepi"), "{instructions}");
     assert!(instructions.contains("freebuff"), "{instructions}");
 }
+
+#[test]
+fn install_wires_fx_and_jcode() {
+    let p = Project::new("fx-jcode-install");
+    let fxhome = p.dir.join("fxhome");
+    fs::create_dir_all(&fxhome).unwrap();
+    let fxhome_s = fxhome.to_str().unwrap().to_string();
+
+    // FX_HOME is where fx looks for mcp.json; HOME is kept in the same temp
+    // tree so the test never touches the real ~/.fx.
+    let (ok, out, err) = p.run_env(
+        &["install", "fx"],
+        &[("FX_HOME", &fxhome_s), ("HOME", &fxhome_s)],
+    );
+    assert!(ok, "{err}");
+    let mcp = fs::read_to_string(fxhome.join("mcp.json")).unwrap();
+    assert!(mcp.contains("\"mx\""), "{mcp}");
+    // fx strips an MCP child's environment, so identity has to travel as
+    // ${VAR:-} references it expands from its own environment.
+    assert!(mcp.contains("${MX_AGENT:-}"), "{mcp}");
+    assert!(p.dir.join("AGENTS.md").is_file(), "{out}");
+
+    let (ok, out, err) = p.run(&["install", "jcode"]);
+    assert!(ok, "{err}");
+    let mcp = fs::read_to_string(p.dir.join(".jcode/mcp.json")).unwrap();
+    assert!(mcp.contains("\"mx\""), "{mcp}");
+    assert!(out.contains(".jcode/mcp.json"), "{out}");
+
+    // The generated instruction block names both harnesses.
+    let instructions = fs::read_to_string(p.dir.join("AGENTS.md")).unwrap();
+    assert!(instructions.contains("fx"), "{instructions}");
+    assert!(instructions.contains("jcode"), "{instructions}");
+}

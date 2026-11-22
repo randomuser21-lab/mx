@@ -42,10 +42,10 @@ depth from that one list; three separate listings used to cost 170 ms of a
 of one per environment variable, and a successful `list-panes` probe stands in
 for the closing `has-session`. The record is written first, so a crash leaves a
 restorable record; if the session cannot be created the record is removed. A
-harness whose CLI rejects a positional prompt (`freepi`, `freebuff`) gets its
-brief and task typed into the pane after it paints, since argv cannot carry
-them. A later Prime identity save is best-effort and reported as a warning. A status
-change is computed only in `worker.rs`; the dashboard and MCP read the same
+harness whose CLI rejects a positional prompt (`freepi`, `freebuff`, `jcode`)
+gets its brief and task typed into the pane after it paints, since argv cannot
+carry them.
+A later Prime identity save is best-effort and reported as a warning. A status change is computed only in `worker.rs`; the dashboard and MCP read the same
 records. Which source decides a worker is finished comes from
 `HarnessDriver::status_source`: tmux for every harness, the Prime daemon roster
 for Prime.

@@ -52,8 +52,8 @@ request is a JSON-RPC `-32602` instead.
 - `task` must be non-empty. An empty task is rejected rather than spawning a
   harness that sits waiting for input.
 - `harness` defaults to `general.default_harness` (built-ins: `claude`,
-  `codex`, `prime`, `pi`, `omp`, `freepi`, `freebuff`; `mx config` lists
-  configured ones).
+  `codex`, `prime`, `pi`, `omp`, `freepi`, `freebuff`, `fx`, `jcode`;
+  `mx config` lists configured ones).
 - `directory` defaults to the project root; `sandbox` selects a
   `[sandboxes.NAME]` profile (or `none`), otherwise `general.default_sandbox`
   applies.
@@ -244,20 +244,25 @@ configuration is not required and worker identity is exact.
 | `omp` | In-process TypeScript extension passed with `-e` - the tracked `.omp/extensions/mx-omp.ts` when present and current, otherwise a private copy under `.multiplexeur/omp/`. Tools are native (no JSON-RPC), registered only if `MX_TOOLS` permits them. | `MX_AGENT`/`MX_WORKER`/`MX_PARENT` in `process.env` |
 | `freepi` | Project entry in `.pi/mcp.json`, the same file Pi reads. No `-e`: free-pi parses its own argv and exits on `-e`, `--append-system-prompt` or a positional prompt before Pi ever runs. `.pi/` only counts after the project is trusted, so the driver also records the project in `~/.free-pi/agent/trust.json` (the prompt it replaces is one a worker cannot answer). | `--self`/`--parent` absent; identity comes from `MX_AGENT`/`MX_PARENT`, which the stdio child inherits |
 | `freebuff` | Project entry in `.agents/mcp.json`, its only project-level server file. The schema is strict (`type`, `command`, `args`, `env`; no `cwd`, no `timeout`). Workers launch with `--trust-agents` so the `.agents` trust prompt never blocks them. | inherited `MX_AGENT`/`MX_PARENT` in the server environment |
+| `fx` | Entry in the user-level `~/.fx/mcp.json` (or `$FX_HOME/mcp.json`). fx's project `.mcp.json` servers need an interactive approval and the global file wins a name collision, so a worker never uses the project file. | `env` references expanded by fx from its own environment: `MX_AGENT`, `MX_PARENT`, `MX_PROJECT`, `MX_TMUX_SOCKET` as `${NAME:-}`, because fx strips an MCP child's environment to HOME/PATH/PWD/TERM/USER |
+| `jcode` | Project entry in `.jcode/mcp.json`. | inherited `MX_AGENT`/`MX_PARENT`; the spawn gives each worker its own daemon socket (`.multiplexeur/jcode/<session>.sock`), because the default daemon's MCP children carry the identity of whichever client started it |
 
 ### Harnesses with no prompt argument
 
-`freepi` and `freebuff` refuse a positional prompt on their command line
-(free-pi exits on anything it does not document; freebuff's argument only
-accepts `login` or `doctor`). Their harness entries therefore ship
+`freepi`, `freebuff` and `jcode` refuse a positional prompt on their command
+line (free-pi exits on anything it does not document; freebuff's argument only
+accepts `login` or `doctor`; jcode's positional slot is a subcommand, and
+`jcode run` exits after one answer). Their harness entries therefore ship
 `prompt = ""`, and `worker::spawn` types the brief and the task into the pane
 once it has painted (bounded wait, never longer than 15 s), which is the same
 path `mx worker send` uses. free-pi is typed one line and pressed Enter ten
 times over ~10 s, because it wedges on a bracketed paste and drops the first
 Enter after painting; a `freepi` spawn therefore takes ~12 s, a `freebuff` one
-~5 s. See `docs/sharp-edges.md`. A restart resumes the saved conversation with
-`resume_args = ["--continue"]` and sends nothing: the record keeps the original
-task for the dashboard, and the worker restarts `waiting`.
+~5 s. See `docs/sharp-edges.md`. A `freepi`/`freebuff` restart resumes the
+saved conversation with `resume_args = ["--continue"]` and sends nothing: the
+record keeps the original task for the dashboard, and the worker restarts
+`waiting`. `jcode` has no usable resume flag (`--resume` without an id opens a
+picker), so its restart launches a new client and types the task again.
 
 Any other configured harness gets no mx wiring (`harness.rs` returns no args and
 no files through the driver defaults); its agent can still use the CLI.

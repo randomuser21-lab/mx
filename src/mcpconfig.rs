@@ -198,7 +198,7 @@ pub fn capability_cli_lines() -> Vec<String> {
     vec![
         "- Start one with:".to_string(),
         "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
-        "- HARNESS is claude, codex, prime, pi, omp, freepi or freebuff; NAME is a short role name.".to_string(),
+        "- HARNESS is claude, codex, prime, pi, omp, freepi, freebuff, fx or jcode; NAME is a short role name.".to_string(),
         "- Add `--sandbox PROFILE` to run it inside bubblewrap, and `--mx-tools".to_string(),
         "  parent-only` to let it answer you and nothing else.".to_string(),
     ]
@@ -219,7 +219,7 @@ pub fn capability_tool_lines() -> Vec<String> {
 /// applies to a reader that has the MCP tools at all.
 pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
     let allowed = tool_inventory(policy);
-    let mut lines = vec!["- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi, OMP, free-pi and Freebuff:".to_string(), allowed];
+    let mut lines = vec!["- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi, OMP, free-pi, Freebuff, fx and Jcode:".to_string(), allowed];
     lines.push(
         "- If something is broken, missing or confusing, call `report_feedback` with".to_string(),
     );
@@ -990,6 +990,133 @@ pub(crate) fn freebuff_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetu
     })
 }
 
+/// fx's user-level MCP file, honouring `$FX_HOME` like the CLI does.
+pub(crate) fn fx_mcp_path() -> Result<PathBuf, String> {
+    if let Some(home) = std::env::var_os("FX_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join("mcp.json"));
+    }
+    crate::util::home_dir()
+        .map(|home| home.join(".fx").join("mcp.json"))
+        .ok_or_else(|| "cannot locate HOME or FX_HOME".to_string())
+}
+
+/// Merge an `mx` server into an `mcpServers` document, keeping every other
+/// server and top-level key. The file is user-owned, so invalid JSON is
+/// reported instead of replaced.
+fn merge_mcp_server(path: &Path, entry: Json) -> Result<PathBuf, String> {
+    if let Some(dir) = path.parent() {
+        crate::util::ensure_dir(dir).map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&dir.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut parsed = if existing.trim().is_empty() {
+        Json::Object(Vec::new())
+    } else {
+        Json::parse(&existing).map_err(|e| {
+            format!(
+                "{}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e, false)
+            )
+        })?
+    };
+    let top = parsed.as_object_mut().ok_or_else(|| {
+        format!(
+            "{}: expected a JSON object",
+            display_safe(&path.display().to_string(), false)
+        )
+    })?;
+    let servers = match object_get_mut(top, "mcpServers") {
+        Some(value) => value.as_object_mut().ok_or_else(|| {
+            format!(
+                "{}: expected \"mcpServers\" to be an object",
+                display_safe(&path.display().to_string(), false)
+            )
+        })?,
+        None => {
+            top.push(("mcpServers".into(), Json::Object(Vec::new())));
+            object_get_mut(top, "mcpServers")
+                .and_then(Json::as_object_mut)
+                .expect("mcpServers was just inserted as an object")
+        }
+    };
+    match object_get_mut(servers, "mx") {
+        Some(slot) => *slot = entry,
+        None => servers.push(("mx".into(), entry)),
+    }
+    let body = format!("{}\n", json_pretty(&parsed, 0));
+    atomic_write(path, &body).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(path.to_path_buf())
+}
+
+/// fx's entry. fx gives an MCP child a *minimal* environment (HOME, PATH,
+/// PWD, TERM, USER), so identity cannot be inherited: `${VAR}` in an `env`
+/// value is expanded by fx's own loader from the fx process's environment,
+/// which is the worker's. `:-` keeps a standalone fx (no mx variables) from
+/// failing the whole server on a missing reference.
+fn fx_mcp_entry(mx: &str) -> Json {
+    let env_var = |name: &str| (name.to_string(), Json::String(format!("${{{name}:-}}")));
+    Json::Object(vec![
+        ("command".into(), Json::String(mx.to_string())),
+        ("args".into(), Json::Array(vec![Json::String("mcp".into())])),
+        (
+            "env".into(),
+            Json::Object(vec![
+                env_var("MX_AGENT"),
+                env_var("MX_PARENT"),
+                env_var("MX_PROJECT"),
+                env_var("MX_TMUX_SOCKET"),
+            ]),
+        ),
+    ])
+}
+
+/// fx reads user-level servers from `~/.fx/mcp.json`; its project `.mcp.json`
+/// servers need an interactive approval, and the global file wins a name
+/// collision, so the worker entry belongs here.
+pub(crate) fn fx_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
+    let file = merge_mcp_server(&fx_mcp_path()?, fx_mcp_entry(&ctx.mx()))?;
+    Ok(McpSetup {
+        args: vec![],
+        files: vec![file],
+    })
+}
+
+/// jcode's entry. jcode forwards its environment to the stdio child, so
+/// identity stays implicit in MX_AGENT and MX_PARENT.
+fn jcode_mcp_entry(mx: &str) -> Json {
+    Json::Object(vec![
+        ("command".into(), Json::String(mx.to_string())),
+        ("args".into(), Json::Array(vec![Json::String("mcp".into())])),
+        ("env".into(), Json::Object(Vec::new())),
+    ])
+}
+
+/// jcode reads project-local servers from `.jcode/mcp.json`. The daemon socket
+/// is isolated per worker by the driver's spawn plan; the shared default daemon
+/// would hand every worker the identity of whichever client started it.
+pub(crate) fn jcode_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
+    let file = merge_mcp_server(
+        &ctx.root.join(".jcode").join("mcp.json"),
+        jcode_mcp_entry(&ctx.mx()),
+    )?;
+    Ok(McpSetup {
+        args: vec![],
+        files: vec![file],
+    })
+}
+
 /// Two-space JSON, matching what `pi mcp add` writes. Kept local because the
 /// registry serializer is deliberately compact for line-framed output.
 fn json_pretty(value: &Json, depth: usize) -> String {
@@ -1429,8 +1556,27 @@ pub(crate) fn install_for(
             files.push(write_instructions(root, "AGENTS.md")?);
             Ok(files)
         }
+        "fx" => {
+            // fx has no approved project server file; the user-level
+            // `~/.fx/mcp.json` is what a plain `fx` session loads without a
+            // prompt.
+            let mx = mx_binary().display().to_string();
+            let entry = fx_mcp_entry(&mx);
+            let mcp_file = merge_mcp_server(&fx_mcp_path()?, entry)?;
+            let mut files = vec![mcp_file];
+            files.push(write_instructions(root, "AGENTS.md")?);
+            Ok(files)
+        }
+        "jcode" => {
+            let mx = mx_binary().display().to_string();
+            let entry = jcode_mcp_entry(&mx);
+            let mcp_file = merge_mcp_server(&root.join(".jcode").join("mcp.json"), entry)?;
+            let mut files = vec![mcp_file];
+            files.push(write_instructions(root, "AGENTS.md")?);
+            Ok(files)
+        }
         _ => Err(format!(
-            "`mx install {}` is not supported yet (claude, codex, prime, pi, freepi, freebuff and omp only)",
+            "`mx install {}` is not supported yet (claude, codex, prime, pi, omp, freepi, freebuff, fx and jcode only)",
             crate::util::display_safe(&name.to_ascii_lowercase(), false)
         )),
     }
@@ -1442,6 +1588,109 @@ mod tests {
 
     fn temp_root(tag: &str) -> crate::util::TempRoot {
         crate::util::TempRoot::new(tag)
+    }
+
+    #[test]
+    fn fx_entry_references_the_worker_environment_and_keeps_other_servers() {
+        // fx strips an MCP child's environment down to HOME/PATH/PWD/TERM/USER
+        // and expands `${VAR}` in env values from its own environment, so the
+        // entry must pass the mx identity that way.
+        let entry = fx_mcp_entry("/opt/mx");
+        let fields = entry.as_object().unwrap();
+        let env = fields
+            .iter()
+            .find(|(k, _)| k == "env")
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        let value = |name: &str| {
+            env.iter()
+                .find(|(k, _)| k == name)
+                .and_then(|(_, v)| v.as_str())
+                .map(str::to_string)
+                .unwrap()
+        };
+        assert_eq!(value("MX_AGENT"), "${MX_AGENT:-}");
+        assert_eq!(value("MX_PARENT"), "${MX_PARENT:-}");
+        assert_eq!(value("MX_PROJECT"), "${MX_PROJECT:-}");
+        assert_eq!(value("MX_TMUX_SOCKET"), "${MX_TMUX_SOCKET:-}");
+
+        // The user-level file is shared with servers mx does not own.
+        let root = temp_root("mcppfx");
+        let path = root.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"other":{"command":"/bin/true"}},"keep":1}"#,
+        )
+        .unwrap();
+        merge_mcp_server(&path, entry).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed = Json::parse(&text).unwrap();
+        let top = parsed.as_object().unwrap();
+        assert!(top.iter().any(|(k, v)| k == "keep" && v.as_u64() == Some(1)));
+        let servers = top
+            .iter()
+            .find(|(k, _)| k == "mcpServers")
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        assert!(servers.iter().any(|(k, _)| k == "other"), "{text}");
+        let mx = servers
+            .iter()
+            .find(|(k, _)| k == "mx")
+            .map(|(_, v)| v)
+            .unwrap();
+        assert_eq!(
+            mx.as_object()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k == "command")
+                .and_then(|(_, v)| v.as_str()),
+            Some("/opt/mx")
+        );
+    }
+
+    #[test]
+    fn jcode_setup_writes_the_project_file_and_leaves_identity_to_env() {
+        let root = temp_root("mcppjc");
+        let setup = setup_in(
+            &root,
+            "jcode",
+            "reviewer",
+            "parent",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
+        // jcode takes no positional prompt: the launch supplies no MCP args and
+        // the task is typed into the TUI.
+        assert!(setup.args.is_empty(), "{:?}", setup.args);
+        assert_eq!(setup.files, vec![root.join(".jcode/mcp.json")]);
+        let text = std::fs::read_to_string(&setup.files[0]).unwrap();
+        let parsed = Json::parse(&text).unwrap();
+        let servers = parsed
+            .as_object()
+            .and_then(|o| o.iter().find(|(k, _)| k == "mcpServers"))
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        let mx = servers
+            .iter()
+            .find(|(k, _)| k == "mx")
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        let args = mx
+            .iter()
+            .find(|(k, _)| k == "args")
+            .and_then(|(_, v)| v.as_array_strings())
+            .unwrap();
+        // jcode forwards its environment to the stdio child, so no --self
+        // argument can go stale when a sibling overwrites a shared file.
+        assert_eq!(args, vec!["mcp".to_string()]);
+        let env = mx
+            .iter()
+            .find(|(k, _)| k == "env")
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        assert!(env.is_empty(), "{text}");
     }
 
     #[test]

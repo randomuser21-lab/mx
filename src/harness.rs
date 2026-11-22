@@ -24,11 +24,13 @@ pub enum HarnessKind {
     Pi,
     Freepi,
     Freebuff,
+    Fx,
+    Jcode,
     Custom,
 }
 
-const BUILTINS: [&str; 7] = [
-    "claude", "codex", "prime", "omp", "pi", "freepi", "freebuff",
+const BUILTINS: [&str; 9] = [
+    "claude", "codex", "prime", "omp", "pi", "freepi", "freebuff", "fx", "jcode",
 ];
 
 impl HarnessKind {
@@ -69,6 +71,8 @@ impl HarnessKind {
             // sees it, so it is not Pi and must not inherit Pi's launch flags.
             "freepi" | "free-pi" | "free_pi" => Some(Self::Freepi),
             "freebuff" => Some(Self::Freebuff),
+            "fx" => Some(Self::Fx),
+            "jcode" | "j-code" | "j_code" => Some(Self::Jcode),
             _ => None,
         }
     }
@@ -83,6 +87,8 @@ impl HarnessKind {
             Self::Pi => "pi",
             Self::Freepi => "freepi",
             Self::Freebuff => "freebuff",
+            Self::Fx => "fx",
+            Self::Jcode => "jcode",
             Self::Custom => "",
         }
     }
@@ -143,6 +149,8 @@ impl HarnessKind {
             Self::Pi => &PI,
             Self::Freepi => &FREEPI,
             Self::Freebuff => &FREEBUFF,
+            Self::Fx => &FX,
+            Self::Jcode => &JCODE,
             Self::Custom => &CUSTOM,
         }
     }
@@ -266,7 +274,7 @@ pub trait HarnessDriver: Sync {
     /// Write the integration into the harness's own configuration.
     fn install(&self, name: &str, _root: &Path) -> Result<Vec<PathBuf>, String> {
         Err(format!(
-            "`mx install {}` is not supported yet (claude, codex, prime, pi, freepi, freebuff and omp only)",
+            "`mx install {}` is not supported yet (claude, codex, prime, pi, omp, freepi, freebuff, fx and jcode only)",
             crate::util::display_safe(&name.to_ascii_lowercase(), false)
         ))
     }
@@ -326,6 +334,8 @@ struct OmpDriver;
 struct PiDriver;
 struct FreepiDriver;
 struct FreebuffDriver;
+struct FxDriver;
+struct JcodeDriver;
 /// A harness mx knows nothing about: no MCP entry, no extra arguments, tmux is
 /// the only truth about its state.
 struct CustomDriver;
@@ -337,6 +347,8 @@ static OMP: OmpDriver = OmpDriver;
 static PI: PiDriver = PiDriver;
 static FREEPI: FreepiDriver = FreepiDriver;
 static FREEBUFF: FreebuffDriver = FreebuffDriver;
+static FX: FxDriver = FxDriver;
+static JCODE: JcodeDriver = JcodeDriver;
 static CUSTOM: CustomDriver = CustomDriver;
 
 impl HarnessDriver for OmpDriver {
@@ -494,6 +506,92 @@ impl HarnessDriver for FreepiDriver {
         })
     }
 }
+impl HarnessDriver for FxDriver {
+    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+        crate::mcpconfig::fx_setup(ctx)
+    }
+
+    fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
+        crate::mcpconfig::install_for(root, name, HarnessKind::Fx)
+    }
+}
+
+impl HarnessDriver for JcodeDriver {
+    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+        crate::mcpconfig::jcode_setup(ctx)
+    }
+
+    fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
+        crate::mcpconfig::install_for(root, name, HarnessKind::Jcode)
+    }
+
+    fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
+        // jcode dials a shared daemon socket by default, and that daemon owns
+        // MCP servers: the first client's environment (its MX_AGENT) would
+        // become every later worker's identity. A socket of its own gives each
+        // worker a daemon that inherited that worker's environment, and the
+        // daemon survives a client restart on the same path.
+        let slug = crate::util::slugify(&crate::mcpconfig::session_key(ctx.session, ctx.root));
+        let mut socket = crate::util::project_state_dir(ctx.root)
+            .join("jcode")
+            .join(format!("{slug}.sock"));
+        // A Unix socket path is capped at 108 bytes (sun_path). A deep project
+        // root plus a long worker name overflows it, so fall back to the
+        // per-user runtime directory with a hashed, short name.
+        if socket.as_os_str().len() > 96 {
+            let key = format!(
+                "{}-{}",
+                crate::util::fnv1a(&ctx.root.display().to_string()),
+                crate::util::fnv1a(ctx.session)
+            );
+            let dir = {
+                let runtime = crate::sandbox::runtime_dir();
+                if runtime.is_empty() {
+                    std::env::temp_dir()
+                } else {
+                    PathBuf::from(runtime)
+                }
+            };
+            crate::util::ensure_dir(&dir).map_err(|e| {
+                format!(
+                    "cannot create Jcode socket directory {}: {}",
+                    crate::util::display_safe(&dir.display().to_string(), false),
+                    crate::util::display_safe(&e.to_string(), false)
+                )
+            })?;
+            socket = dir.join(format!("mx-jcode-{key}.sock"));
+        } else {
+            let dir = socket.parent().expect("a .sock path has a parent");
+            crate::util::ensure_dir(dir).map_err(|e| {
+                format!(
+                    "cannot create Jcode socket directory {}: {}",
+                    crate::util::display_safe(&dir.display().to_string(), false),
+                    crate::util::display_safe(&e.to_string(), false)
+                )
+            })?;
+        }
+        Ok(SpawnPlan {
+            args: vec!["--socket".into(), socket.display().to_string()],
+        })
+    }
+
+    fn task_delivery(&self) -> TaskDelivery {
+        // jcode takes no positional message; `jcode run` streams one answer
+        // and exits. The task has to be typed into its TUI.
+        TaskDelivery::Keys
+    }
+
+    fn login_check(&self) -> Option<LoginCheck> {
+        // `jcode auth status` reads the same store it writes on login.
+        Some(LoginCheck {
+            path: crate::util::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".jcode")
+                .join("auth.json"),
+            hint: "run `jcode login` and pick a provider, or set an API key",
+        })
+    }
+}
 
 impl HarnessDriver for CustomDriver {}
 
@@ -525,6 +623,11 @@ mod tests {
             // The boundary rule also accepts a built-in as the prefix, which is
             // what the pre-refactor classifier did: `pi-an` was Pi, not custom.
             ("pi-an", HarnessKind::Pi),
+            ("fx", HarnessKind::Fx),
+            ("fx-ci", HarnessKind::Fx),
+            ("jcode", HarnessKind::Jcode),
+            ("j-code", HarnessKind::Jcode),
+            ("jcode_fast", HarnessKind::Jcode),
         ] {
             assert_eq!(HarnessKind::from_name(name), kind, "{name}");
             assert_eq!(
@@ -552,16 +655,18 @@ mod tests {
 
     #[test]
     fn a_harness_without_a_prompt_argument_receives_keys() {
-        // The two free harnesses reject a positional prompt, so the spawn has
-        // to type the task; every other built-in keeps it in argv.
+        // The two free harnesses and jcode reject a positional prompt, so the
+        // spawn has to type the task; every other built-in keeps it in argv.
         assert_eq!(HarnessKind::Freepi.task_delivery(), TaskDelivery::Keys);
         assert_eq!(HarnessKind::Freebuff.task_delivery(), TaskDelivery::Keys);
+        assert_eq!(HarnessKind::Jcode.task_delivery(), TaskDelivery::Keys);
         for kind in [
             HarnessKind::Claude,
             HarnessKind::Codex,
             HarnessKind::Prime,
             HarnessKind::Omp,
             HarnessKind::Pi,
+            HarnessKind::Fx,
             HarnessKind::Custom,
         ] {
             assert_eq!(kind.task_delivery(), TaskDelivery::Argv, "{kind:?}");
@@ -582,6 +687,8 @@ mod tests {
             HarnessKind::Prime,
             HarnessKind::Omp,
             HarnessKind::Pi,
+            HarnessKind::Fx,
+            HarnessKind::Jcode,
             HarnessKind::Custom,
         ] {
             assert!(!kind.retypes_task_on_resume(), "{kind:?}");
@@ -605,11 +712,47 @@ mod tests {
     }
 
     #[test]
-    fn only_the_free_harnesses_report_a_login_file() {
+    fn only_the_free_harnesses_and_jcode_report_a_login_file() {
         assert!(HarnessKind::Freepi.login_check().is_some());
         assert!(HarnessKind::Freebuff.login_check().is_some());
+        assert!(HarnessKind::Jcode.login_check().is_some());
         assert!(HarnessKind::Claude.login_check().is_none());
+        assert!(HarnessKind::Fx.login_check().is_none());
         assert!(HarnessKind::Pi.login_check().is_none());
         assert!(HarnessKind::Custom.login_check().is_none());
+    }
+
+    #[test]
+    fn jcode_gets_a_private_daemon_socket() {
+        let root = crate::util::TempRoot::new("hjcode");
+        let policy = crate::policy::ToolPolicy::all();
+        let ctx = HarnessCtx {
+            worker: "w",
+            parent: "p",
+            root: root.path(),
+            dir: root.path(),
+            socket: "mx",
+            policy: &policy,
+            session: "mx-w",
+            resume: false,
+            fresh: false,
+        };
+        let plan = HarnessKind::Jcode.driver().spawn_plan(&ctx).unwrap();
+        assert_eq!(plan.args[0], "--socket");
+        assert!(
+            plan.args[1].starts_with(
+                &crate::util::project_state_dir(root.path())
+                    .join("jcode")
+                    .display()
+                    .to_string()
+            ),
+            "{:?}",
+            plan.args
+        );
+        assert!(plan.args[1].ends_with("mx-w.sock"), "{:?}", plan.args);
+        // A second spawn for the same worker reuses the socket path, so a
+        // restart reattaches to the daemon that inherited its environment.
+        let again = HarnessKind::Jcode.driver().spawn_plan(&ctx).unwrap();
+        assert_eq!(plan.args, again.args);
     }
 }

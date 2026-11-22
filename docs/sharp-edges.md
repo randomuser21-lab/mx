@@ -197,6 +197,41 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - `npx -y free-pi-cli@latest` resolves and may self-update on every spawn: the
   worker's launch is network-dependent, unlike the other built-ins.
 
+## fx and Jcode
+
+- fx reads MCP servers from `~/.fx/mcp.json` (`$FX_HOME/mcp.json` when set) and
+  from a project `.mcp.json` only after an interactive approval recorded in
+  `~/.fx/settings.json`; the global file wins a name collision. The driver
+  therefore writes the `mx` entry to the user-level file, and `mx install fx`
+  does the same, so a plain `fx` session needs no prompt.
+- fx gives a stdio MCP child a **minimal** environment: HOME, LOGNAME, PATH,
+  PWD, TERM, USER. `MX_AGENT` and friends do not arrive that way. fx's loader
+  expands `${VAR}` and `${VAR:-default}` in an `env` value from the fx process's
+  own environment (the worker's), so the entry references `${MX_AGENT:-}`,
+  `${MX_PARENT:-}`, `${MX_PROJECT:-}` and `${MX_TMUX_SOCKET:-}`. A bare
+  `${VAR}` with no default makes fx reject the whole server when the variable
+  is unset. `${VAR}` in `args` is passed literally.
+- `fx "<prompt>"` starts the TUI with a first prompt, so fx keeps the task in
+  argv. `fx -c/--resume` continues the remembered **workspace** session, which
+  every worker in one project shares; `resume_args` stays empty and a restart
+  launches a fresh session and re-sends the task.
+- `fx models` prints a header and ` - name` lines, and `fx models --json` nests
+  the names in an `ids` array; the generic model readers handle neither, so
+  `mx models fx` reports no known models.
+- jcode has no positional prompt: the slot is a subcommand, and `jcode run`
+  exits after one answer. Its task is typed into the TUI like free-pi's.
+- jcode's default daemon (`jcode serve`) owns MCP servers, so its children
+  inherit the environment of whichever client started the daemon. The spawn
+  passes `--socket .multiplexeur/jcode/<session>.sock`, giving each worker a
+  daemon started with that worker's MX_AGENT. The daemon outlives the pane, so a
+  restart dials the same socket.
+- `jcode --resume` without an id lists sessions instead of resuming, and session
+  ids are not stable across spawns. `resume_args` stays empty; a restart starts
+  a fresh client and types the task again.
+- jcode reads project instructions from `AGENTS.md` and servers from
+  `.jcode/mcp.json` (global: `~/.jcode/mcp.json`). `jcode doctor` is the fastest
+  environment probe; `mx doctor` checks `~/.jcode/auth.json` for the login row.
+
 ## Prime Agent
 
 - mx persists `prime_session_file` / `prime_session_id`, resolves `activeSessionId` from the

@@ -147,7 +147,7 @@ banned while a feature is in progress:
 
 1. `install -m 755 target/debug/mx ~/.local/bin/mx` replaces the user's `mx`.
    The next session in any project runs a half-finished build.
-2. `mx install claude|codex|prime|pi|omp|freepi|freebuff` and `mx mcp install`
+2. `mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode` and `mx mcp install`
    write the current binary's path into harness wiring. Codex and Prime entries
    are machine-wide (`~/.codex/config.toml`, the Prime settings file), and
    `mx install freepi` adds a row to free-pi's own trust store

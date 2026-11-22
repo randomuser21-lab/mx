@@ -325,6 +325,53 @@ impl Default for Config {
                     models_json_key: String::new(),
                     enabled: true,
                 },
+                Harness {
+                    name: "fx".into(),
+                    label: "fx".into(),
+                    command: "fx".into(),
+                    args: vec![],
+                    // `fx "<prompt>"` starts an interactive session with a
+                    // first prompt; `fx ask` is the one-shot command a worker
+                    // must not use, since it exits after one message.
+                    prompt: "{task}".into(),
+                    // fx has no system-prompt flag: its project context comes
+                    // from AGENTS.md like the other file-reading harnesses.
+                    brief_args: Vec::new(),
+                    // `-c/--continue` resumes the remembered *workspace*
+                    // session, which several workers in one project would
+                    // share. A restart therefore launches a fresh session and
+                    // hands the task over again.
+                    resume_args: Vec::new(),
+                    model_args: vec!["--model".into(), "{model}".into()],
+                    models: Vec::new(),
+                    // `fx models` prints a header plus ` - name` lines, which
+                    // the line reader would report verbatim, and `--json`
+                    // nests the names in an `ids` array it cannot select.
+                    models_command: Vec::new(),
+                    models_json_key: String::new(),
+                    enabled: true,
+                },
+                Harness {
+                    name: "jcode".into(),
+                    label: "Jcode".into(),
+                    command: "jcode".into(),
+                    args: vec![],
+                    // jcode has no positional prompt: `jcode run` exits after
+                    // one message, which ends the worker. mx types the task
+                    // into the TUI instead.
+                    prompt: String::new(),
+                    brief_args: Vec::new(),
+                    // `--resume [ID]` lists sessions when the id is omitted, so
+                    // it cannot be a restart flag. A restart starts a fresh
+                    // client and re-types the task; the per-worker daemon
+                    // socket in the spawn plan keeps that client's identity.
+                    resume_args: Vec::new(),
+                    model_args: vec!["--model".into(), "{model}".into()],
+                    models: Vec::new(),
+                    models_command: vec!["jcode".into(), "model".into(), "list".into()],
+                    models_json_key: String::new(),
+                    enabled: true,
+                },
             ],
             sandboxes: Vec::new(),
         }
@@ -2066,6 +2113,19 @@ mod tests {
             vec!["-y", "free-pi-cli@latest"]
         );
         assert_eq!(cfg.harness("freebuff").unwrap().args, vec!["--trust-agents"]);
+        // fx keeps the task in argv, so the generated file must not blank it.
+        assert_eq!(cfg.harness("fx").unwrap().prompt, "{task}");
+        assert_eq!(
+            cfg.harness("fx").unwrap().model_args,
+            vec!["--model", "{model}"]
+        );
+        // jcode has no positional prompt and no usable resume flag.
+        assert_eq!(cfg.harness("jcode").unwrap().prompt, "");
+        assert!(cfg.harness("jcode").unwrap().resume_args.is_empty());
+        assert_eq!(
+            cfg.harness("jcode").unwrap().models_command,
+            vec!["jcode", "model", "list"]
+        );
     }
 
     #[test]
