@@ -121,6 +121,8 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   must never let a worker-chosen path turn a 2 s pass into an unbounded read.
   `inbox::append_line_path` also refuses a symlinked parent or grandparent: a
   worker could otherwise point `<dir>/sandbox` at another worker's channel.
+  A cursor is an offset into an append-only file: a rewrite that keeps the
+  same length cannot be told apart and is out of contract.
 - The dashboard header appends the orchestrator name after its width
   accounting, so it is sanitized explicitly; every other row goes through
   `Line::push_data`. `wrap` measures indentation in characters, not bytes: a

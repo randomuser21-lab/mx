@@ -16,6 +16,7 @@ use crate::inbox::{Options, Outcome};
 use crate::registry::{self, Worker};
 use crate::util::display_safe;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 
@@ -143,6 +144,15 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
         if fs::rename(&path, &claimed).is_err() {
             continue;
         }
+        // The rename happens before the read, so the size can have changed
+        // since the check above; refuse to load a queue that grew past the cap.
+        match fs::symlink_metadata(&claimed) {
+            Ok(meta) if meta.file_type().is_file() && meta.len() <= 4 << 20 => {}
+            _ => {
+                let _ = fs::rename(&claimed, &path);
+                continue;
+            }
+        }
         let Ok(mut text) = fs::read_to_string(&claimed) else {
             let _ = fs::remove_file(&claimed);
             continue;
@@ -156,7 +166,14 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
             }
         }
         let mut leftover = String::new();
+        let mut tail = String::new();
         for raw in text.split_inclusive('\n') {
+            if !raw.ends_with('\n') {
+                // Still being written: an unterminated tail is not a message
+                // yet, the same rule the outbox reader follows.
+                tail.push_str(raw);
+                break;
+            }
             let body = raw.trim_end_matches('\n');
             if body.is_empty() {
                 continue;
@@ -174,16 +191,24 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
                 delivered += 1;
             }
         }
-        if !leftover.is_empty()
-            && crate::inbox::append_line_path(&path, &leftover).is_err()
-        {
+        let requeued = leftover.is_empty()
+            || crate::inbox::append_line_path(&path, leftover.trim_end_matches('\n')).is_ok();
+        if !requeued {
             crate::log::warning(
                 "messages",
                 &format!(
-                "could not requeue {} for worker `{}`",
-                leftover.lines().count(),
-                display_safe(&worker.name, false)
-            ));
+                    "could not requeue {} for worker `{}`",
+                    leftover.lines().count(),
+                    display_safe(&worker.name, false)
+                ),
+            );
+        }
+        if !tail.is_empty() {
+            // Write the partial line back without adding a newline, so the
+            // sender finishes it in place instead of delivering half a record.
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = file.write_all(tail.as_bytes());
+            }
         }
         let _ = fs::remove_file(&claimed);
     }
@@ -519,6 +544,25 @@ mod tests {
         let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
         assert!(log.contains("\"from\":\"child\""), "{log}");
         assert!(log.contains("\"text\":\"status?\""), "{log}");
+    }
+
+    #[test]
+    fn an_unfinished_queue_line_waits_for_its_newline() {
+        let root = temp_root("maildrop-partial");
+        let child = worker_in(&root, "child");
+        let lead = worker_in(&root, "lead");
+        let path = maildrop_path(&child);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let whole = line("child", "lead", "done");
+        let (complete, partial) = whole.split_at(10);
+        fs::write(&path, complete).unwrap();
+        assert_eq!(drain_maildrops(&root, &[child.clone(), lead.clone()]), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), complete);
+        // The writer finishes the line: now it is a message.
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(format!("{partial}\n").as_bytes()).unwrap();
+        assert_eq!(drain_maildrops(&root, &[child, lead]), 1);
+        assert!(!path.exists());
     }
 
     #[test]
