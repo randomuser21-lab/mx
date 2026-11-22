@@ -791,10 +791,21 @@ fn draw_preview(
     // Where the parked window sits in the capture, right-aligned on the head
     // row: the offset itself lives in `App`, so this is only the readout.
     let note = preview_note(plan.available, scroll, output.len());
-    if !note.is_empty() {
-        let room = width.saturating_sub(head.used + display_width(&note) + 1);
+    let mut tail = note;
+    if app.input {
+        // The prefix makes the takeover unmissable: keys no longer move the
+        // list, they go to this session.
+        tail = if tail.is_empty() {
+            "INPUT".to_string()
+        } else {
+            format!("{}  INPUT", tail)
+        };
+    }
+    if !tail.is_empty() {
+        let style = if app.input { GREEN } else { FAINT };
+        let room = width.saturating_sub(head.used + display_width(&tail) + 1);
         head.spaces(room);
-        head.push(FAINT, &note);
+        head.push(style, &tail);
     }
     put_row(rows, 0, head);
 
@@ -885,16 +896,25 @@ fn draw_preview(
     }
 
     let mut hint = Line::new(width);
-    hint.push(FAINT, "enter");
-    hint.push(MUTED, " jump into session   ");
-    hint.push(
-        FAINT,
-        if app.preview_for.as_str() == &*agent.session {
-            "refreshing every 2s"
-        } else {
-            "loading preview"
-        },
-    );
+    if app.input {
+        // The one row that must be visible while typing is the way out.
+        hint.push(BOLD, "esc");
+        hint.push(MUTED, " stop typing   ");
+        hint.push(FAINT, "keys go to the session");
+    } else {
+        hint.push(FAINT, "enter");
+        hint.push(MUTED, " jump into session   ");
+        hint.push(FAINT, "i");
+        hint.push(MUTED, " type   ");
+        hint.push(
+            FAINT,
+            if app.preview_for.as_str() == &*agent.session {
+                "refreshing every 2s"
+            } else {
+                "loading preview"
+            },
+        );
+    }
     put_row(rows, hint_row, hint);
 }
 /// The vertical split of the preview pane, computed before anything is drawn so
@@ -1325,12 +1345,13 @@ fn draw_help(frame: &mut Frame, width: usize, height: usize) {
     // (key, meaning) pairs; keys come straight from `handle_key`'s Browse arm.
     // Order matters: a small box clips the tail, so the keys a new reader needs
     // first (move, scroll, filter, help) come before the destructive ones.
-    let rows: [(&str, &str); 15] = [
+    let rows: [(&str, &str); 16] = [
         ("j / k, up / down", "move the selection"),
         ("g / G", "jump to the top / bottom of the list"),
         ("pgup / pgdn", "scroll the preview a page"),
         ("home / end", "oldest / newest preview line"),
         ("enter", "attach to the selected session"),
+        ("i", "type in the preview (esc stops)"),
         ("/", "filter the list"),
         ("?", "this help"),
         ("L", "open the project log"),

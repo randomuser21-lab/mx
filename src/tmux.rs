@@ -18,6 +18,37 @@ fn stderr_of(out: &Output) -> String {
     crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
 }
 
+/// The tmux `send-keys` name for a non-character key, `None` for a key a
+/// terminal cannot express.
+fn key_name(key: crate::term::Key) -> Option<String> {
+    use crate::term::Key;
+    let name = match key {
+        Key::Enter => "Enter",
+        Key::Esc => "Escape",
+        Key::Tab => "Tab",
+        Key::BackTab => "BTab",
+        Key::Up => "Up",
+        Key::Down => "Down",
+        Key::Left => "Left",
+        Key::Right => "Right",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PPage",
+        Key::PageDown => "NPage",
+        Key::Backspace => "BSpace",
+        Key::Delete => "DC",
+        Key::CtrlA => "C-a",
+        Key::CtrlC => "C-c",
+        Key::CtrlE => "C-e",
+        Key::CtrlS => "C-s",
+        Key::CtrlU => "C-u",
+        Key::CtrlW => "C-w",
+        Key::Ctrl(ch) => return Some(format!("C-{}", ch)),
+        Key::Char(_) | Key::Unknown => return None,
+    };
+    Some(name.to_string())
+}
+
 impl Tmux {
     pub fn new(socket: &str) -> Self {
         Tmux {
@@ -385,6 +416,37 @@ impl Tmux {
         Ok(())
     }
 
+    /// Forward one decoded key to the session's pane, the way a terminal
+    /// would. A printable character goes in as literal text (so a layout with
+    /// dead keys still sends what the user typed); every other key uses its
+    /// tmux name.
+    pub fn send_key(&self, session: &str, key: crate::term::Key) -> Result<(), String> {
+        use crate::term::Key;
+        let target = format!("={}:", session);
+        match key {
+            Key::Char(ch) => {
+                let mut buf = [0u8; 4];
+                let text = ch.encode_utf8(&mut buf);
+                let out = self.run(["send-keys", "-t", &target, "-l", "--", text])?;
+                if !out.status.success() {
+                    return Err(stderr_of(&out));
+                }
+                Ok(())
+            }
+            Key::Unknown => Ok(()),
+            other => {
+                let Some(name) = key_name(other) else {
+                    return Ok(());
+                };
+                let out = self.run(["send-keys", "-t", &target, &name])?;
+                if !out.status.success() {
+                    return Err(stderr_of(&out));
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
         // capture-pane addresses a pane, so target the session's active pane.
         let target = format!("={}:", session);
@@ -562,7 +624,8 @@ pub fn inside_tmux() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_status_text;
+    use super::{escape_status_text, key_name};
+    use crate::term::Key;
 
     #[test]
     fn status_text_cannot_expand_tmux_format() {
@@ -570,5 +633,19 @@ mod tests {
         assert!(out.contains("##("), "{out}");
         assert!(out.contains("##[fg=red]"), "{out}");
         assert!(!out.contains('\x1b'), "control character survived: {out:?}");
+    }
+
+    #[test]
+    fn keys_map_to_the_tmux_names_a_terminal_sends() {
+        assert_eq!(key_name(Key::Enter).as_deref(), Some("Enter"));
+        assert_eq!(key_name(Key::PageUp).as_deref(), Some("PPage"));
+        assert_eq!(key_name(Key::PageDown).as_deref(), Some("NPage"));
+        assert_eq!(key_name(Key::Backspace).as_deref(), Some("BSpace"));
+        assert_eq!(key_name(Key::BackTab).as_deref(), Some("BTab"));
+        assert_eq!(key_name(Key::CtrlC).as_deref(), Some("C-c"));
+        assert_eq!(key_name(Key::Ctrl('x')).as_deref(), Some("C-x"));
+        // Printable characters travel as literal text, not as a key name.
+        assert_eq!(key_name(Key::Char('a')), None);
+        assert_eq!(key_name(Key::Unknown), None);
     }
 }

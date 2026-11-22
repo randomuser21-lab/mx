@@ -79,6 +79,7 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
         log_scroll: 0,
         feed: std::collections::HashMap::new(),
         seen: std::collections::HashMap::new(),
+        input: false,
     };
     if let Some(note) = restore_note {
         app.toast = Some((note, now_secs()));
@@ -584,6 +585,27 @@ fn handle_action(
             app.log = lines;
             app.log_scroll = 0;
             app.screen = Screen::Log;
+            Ok(ActionFlow::Continue)
+        }
+        Action::Input(key) => {
+            let Some(worker) = app.workers.get(app.selected).cloned() else {
+                app.input = false;
+                return Ok(ActionFlow::Continue);
+            };
+            let target = worker_tmux(&worker, tmux);
+            match target.send_key(&worker.session, key) {
+                Ok(()) => {
+                    // Recapture on the next tick, not in 1.5 s: the reader
+                    // wants to see the echo of the key they just pressed.
+                    app.preview_for.clear();
+                    app.preview_activity = None;
+                }
+                Err(e) => {
+                    log::error("dashboard input", &e);
+                    app.toast = Some((format!("input: {}", e), now_secs()));
+                    app.input = false;
+                }
+            }
             Ok(ActionFlow::Continue)
         }
         Action::Status(name, status) => {

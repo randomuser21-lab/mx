@@ -66,11 +66,34 @@ end to end.
 ## Commands
 
 ```sh
-cargo build --offline              # target/debug/mx; ~2s warm, ~9s from a fresh target
-cargo test --offline               # unit + integration; ~14s; needs python3 and sh on PATH
-cargo run --offline -- <command>    # same binary as ./target/debug/mx
-cargo build --release --offline     # fat LTO, ~25s; only for a deliberate install
+cargo check --offline                          # iterate here: no codegen, 3-5x faster than build
+cargo build --offline                          # only when the binary itself is needed
+cargo test -p multiplexeur --lib --offline     # targeted unit tests
+cargo test -p multiplexeur --test <name>       # one integration suite
+cargo build --profile dist --offline           # shipped binary: thin LTO, cgu=1, stripped
 ```
+
+## Compilation rules
+
+This machine (RK3588, SD card, shared by several agents) treats compilation as
+the bottleneck. The full rules live in `~/.cargo/build-rules.md`; they apply to
+**every** cargo command and these are the ones that matter here:
+
+- **Iterate with `cargo check`.** A `cargo build` per edit burns the SD card.
+- **Never override** `RUSTFLAGS`, `CARGO_BUILD_JOBS`, `RUSTC_WRAPPER` or
+  `RUSTUP_TOOLCHAIN`: `~/.cargo/config.toml` already sets `target-cpu=native`,
+  `sccache`, `mold`, `jobs = 4`, a fast `release` profile and the `dist` profile.
+  Any other `RUSTFLAGS` is a full rebuild outside the cache.
+- **Use `cargo` from `~/.cargo/bin` (1.99.1)**, never `/usr/bin/cargo` (1.85.1):
+  two toolchains mean two fingerprints and everything recompiles both ways.
+  `~/.cargo/bin` must come first on `PATH`.
+- **One cargo command at a time** in a task, never two in parallel; batch edits
+  and run one check per batch. Prefer `nice -n 10 ionice -c 2 -n 7 cargo check`
+  over blocking, and keep output short (`| tail -40`).
+- **Target everything**: `cargo test -p multiplexeur`, `cargo clippy -p multiplexeur
+  --all-targets`, never `--workspace`; `cargo doc` is off-limits.
+- **No `cargo clean`**, no `--release`/`--profile dist` build without an explicit
+  request. Installing `mx` means `--profile dist`, then copying to `~/.local/bin`.
 
 `cargo test` needs no tmux and no real harness: `Project::new`
 (`tests/common/mod.rs`) puts a fake tmux script on PATH and asserts on the argv it

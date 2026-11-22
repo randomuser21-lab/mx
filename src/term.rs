@@ -341,6 +341,9 @@ pub enum Key {
     CtrlW,
     CtrlA,
     CtrlE,
+    /// Any other control byte: the preview forwards it as `C-x`, so a
+    /// session can receive the keys a terminal would send.
+    Ctrl(char),
     Unknown,
 }
 
@@ -449,6 +452,9 @@ impl KeyParser {
                 0x05 => Key::CtrlE,
                 0x15 => Key::CtrlU,
                 0x17 => Key::CtrlW,
+                0x00 => Key::Ctrl(' '),
+                0x02..=0x1a => Key::Ctrl((b - 1 + b'a') as char),
+                0x1c..=0x1f => Key::Ctrl((b + 0x40) as char),
                 _ => Key::Unknown,
             };
             return Some(Ok(key));

@@ -72,6 +72,9 @@ pub struct App {
     /// The count the dashboard has already shown for each worker: opening a
     /// worker in the preview raises it to `feed`, which clears the badge.
     pub seen: HashMap<String, u64>,
+    /// True while keystrokes go to the selected worker's pane instead of the
+    /// dashboard: the preview becomes a terminal you can type into.
+    pub input: bool,
 }
 
 pub struct Field {
@@ -705,9 +708,25 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         return None;
     }
     app.selected = app.selected.min(app.workers.len().saturating_sub(1));
+    // Typing mode: the preview is the worker's terminal. Esc is the only key
+    // the dashboard keeps, so there is always a way out; CtrlC goes to the
+    // session, where it usually interrupts the running job.
+    if app.input {
+        if matches!(key, Key::Esc) {
+            app.input = false;
+            return None;
+        }
+        return Some(Action::Input(key));
+    }
     match &mut app.screen {
         Screen::Browse => match key {
             Key::Char('q') | Key::CtrlC => Some(Action::Quit),
+            Key::Char('i') => {
+                if app.workers.get(app.selected).is_some() {
+                    app.input = true;
+                }
+                None
+            }
             Key::Char('/') => {
                 app.filtering = true;
                 None
@@ -1003,6 +1022,7 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
     Quit,
@@ -1022,6 +1042,9 @@ pub enum Action {
     /// Read `.multiplexeur/mx.log` once and show it in the overlay. The read
     /// lives outside the tui module: key handling never touches the disk.
     OpenLog,
+    /// Forward this key to the selected worker's pane. Only produced while
+    /// `App::input` is set; the dashboard owns the tmux call.
+    Input(Key),
 }
 
 mod paint;
@@ -1065,9 +1088,68 @@ mod tests {
             log_scroll: 0,
             feed: HashMap::new(),
             seen: HashMap::new(),
+            input: false,
         }
     }
 
+
+    fn one_worker(app: &mut App) {
+        app.workers.push(crate::registry::Worker {
+            name: "w".into(),
+            harness: "omp".into(),
+            task: "build it".into(),
+            dir: std::path::PathBuf::from("/tmp/project").into(),
+            session: "mx-w".into(),
+            created: 0,
+            updated: 0,
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
+            depth: 0,
+            socket: "".into(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: "".into(),
+            mx_tools: None,
+            model: "".into(),
+            objective: "".into(),
+        });
+    }
+
+    #[test]
+    fn typing_mode_forwards_every_key_but_escape() {
+        let mut app = app_with(Screen::Browse);
+        one_worker(&mut app);
+        // `i` is a dashboard key until a worker is selected.
+        assert_eq!(handle_key(&mut app, Key::Char('i')), None);
+        assert!(app.input);
+        assert_eq!(
+            handle_key(&mut app, Key::Char('q')),
+            Some(Action::Input(Key::Char('q')))
+        );
+        assert_eq!(
+            handle_key(&mut app, Key::CtrlC),
+            Some(Action::Input(Key::CtrlC))
+        );
+        assert_eq!(
+            handle_key(&mut app, Key::PageUp),
+            Some(Action::Input(Key::PageUp))
+        );
+        // Esc is the way out and never reaches the session.
+        assert_eq!(handle_key(&mut app, Key::Esc), None);
+        assert!(!app.input);
+        assert_eq!(
+            handle_key(&mut app, Key::Char('q')),
+            Some(Action::Quit)
+        );
+    }
+
+    #[test]
+    fn no_worker_means_no_typing_mode() {
+        let mut app = app_with(Screen::Browse);
+        assert_eq!(handle_key(&mut app, Key::Char('i')), None);
+        assert!(!app.input);
+    }
 
     #[test]
     fn place_never_erases_beyond_the_written_text() {
