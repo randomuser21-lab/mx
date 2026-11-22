@@ -616,16 +616,29 @@ pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(),
             )
         })?;
     }
-    // A worker controls this directory, so the channel may be a symlink it
-    // planted. `atomic_write` renames a fresh file over the path, replacing
-    // the link instead of writing through it.
-    crate::util::atomic_write(&path, &format!("{}\n{}\n", status, now_secs())).map_err(|e| {
-        format!(
-            "cannot write {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })
+    // Inside a sandbox the channel is a bind-mounted regular file, but its
+    // parent directory is still read-only: a temp file plus rename cannot
+    // work there. `prepare_status_channel` has already replaced a symlink
+    // before the bind, so an in-place truncate is the right write.
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if !meta.file_type().is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(format!("{}\n{}\n", status, now_secs()).as_bytes()))
+        .map_err(|e| {
+            format!(
+                "cannot write {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })
 }
 
 /// Make sure the status channel is a regular file before a sandbox binds it
@@ -2499,5 +2512,21 @@ mod status_tests {
         assert_eq!(merge_status_channels_into(&root, &mut workers, true), 0);
         assert_eq!(&*workers[0].status, "running");
         assert!(!channel.exists());
+    }
+
+    #[test]
+    fn a_status_write_works_while_its_directory_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::util::TempRoot::new("status-ro-dir");
+        prepare_status_channel(&root, "alpha").unwrap();
+        let dir = project_state_dir(&root).join("status");
+        let perms = fs::Permissions::from_mode(0o555);
+        fs::set_permissions(&dir, perms).unwrap();
+        // This is the sandbox shape: the channel file is writable, its
+        // directory is not (only the file is bind-mounted read-write).
+        write_status_channel(&root, "alpha", "done").unwrap();
+        let text = fs::read_to_string(status_channel(&root, "alpha")).unwrap();
+        assert_eq!(text.lines().next(), Some("done"));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

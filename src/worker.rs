@@ -2746,7 +2746,12 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
             // worker's channel; the host merges it on the next refresh. Only
             // the caller's own status can be reported this way: no other
             // channel file is writable in the sandbox.
-            crate::registry::write_status_channel(root, name, status).map_err(|_| first.clone())?;
+            crate::registry::write_status_channel(root, name, status).map_err(|e| {
+                format!(
+                    "{} (the shared record could not be updated: {})",
+                    e, first
+                )
+            })?;
             let mut agent = crate::registry::find(root, name)?.ok_or(first)?;
             agent.status = status.into();
             agent.updated = crate::util::now_secs();

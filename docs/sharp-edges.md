@@ -102,7 +102,8 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   The per-worker status channel is the only exception to the read-only
   `.multiplexeur`, so it is prepared as a regular file before a sandbox binds
   it (a symlink would hand over its target) and merged only when regular and
-  under 4 KiB; writes replace the path instead of following a link.
+  under 4 KiB. Writes truncate that file in place: inside the sandbox its
+  directory is read-only, so a temp file plus rename cannot work.
 - Every worker-controlled channel is read defensively: the feed counter refuses
   symlinks and streams recaps in 64 KiB chunks, `inbox::read_channel` refuses a
   non-regular file, and `objective::read` reads at most 64 KiB from a regular
