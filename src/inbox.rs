@@ -334,12 +334,23 @@ pub(crate) fn read_channel(
     // two concurrent readers would start from the same offset and return
     // the same lines twice, and a `kill --forget` finishing mid-read could
     // have the cursor it deleted written back afterwards.
-    let _lock = if options.persist {
-        Some(registry::lock(root)?)
+    let mut warnings = Vec::new();
+    let mut persist = options.persist;
+    let _lock = if persist {
+        match registry::lock(root) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                // A sandboxed reader cannot write the state directory. Read
+                // without moving the cursor instead of failing the read: the
+                // worker still gets the lines, it just replays them next time.
+                persist = false;
+                warnings.push(format!("cursor not saved: {}", display_safe(&e, false)));
+                None
+            }
+        }
     } else {
         None
     };
-    let mut warnings = Vec::new();
     let (mut start, warning) = match options.since {
         Some(since) => (since, None),
         None if options.reset => (Cursor::zero(), None),
@@ -461,7 +472,7 @@ pub(crate) fn read_channel(
         byte_offset: start.byte_offset + complete as u64,
         last_line: number - 1,
     };
-    if options.persist {
+    if persist {
         save_cursor(root, cursor_file, end)?;
     }
     let skipped = lines.iter().filter(|line| line.parsed.is_none()).count();
@@ -801,6 +812,27 @@ mod tests {
             "{:?}",
             outcome.warnings
         );
+    }
+
+    #[test]
+    fn a_read_only_state_directory_reads_without_persisting() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = project("ro-state");
+        let w = worker(&root, "w");
+        append(&w, "{\"n\":1}\n");
+        let state = root.join(".multiplexeur");
+        // The sandbox shape: the lock cannot be created, but the channel is
+        // readable. The read must still return the lines.
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = read_now(&root, &w);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(outcome.lines.len(), 1);
+        assert!(
+            outcome.warnings.iter().any(|w| w.contains("cursor not saved")),
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(!cursor_path(&root, "w").exists());
     }
 
     #[test]
