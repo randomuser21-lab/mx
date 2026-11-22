@@ -149,10 +149,10 @@ fn list_merges_a_status_channel_without_prime_workers() {
 fn sandbox_test_reports_profiles_and_unknown_names() {
     let p = Project::new("sandbox-test");
     write_config(&p.dir);
-    // No profiles yet: an empty sweep is not an error.
+    // No profiles yet: nothing was tested, so the command fails rather than
+    // reporting a pass a script would read as verified isolation.
     let (ok, out, err) = p.run(&["sandbox", "test"]);
-    assert!(ok, "{err}");
-    assert!(out.contains("[sandboxes.NAME]"), "{out}");
+    assert!(!ok, "an empty sweep must not read as a pass: {out} {err}");
     // An unknown profile is a hard error, not a silent skip.
     let (ok, _, err) = p.run(&["sandbox", "test", "nope"]);
     assert!(!ok);
@@ -615,7 +615,8 @@ fn restricted_worker_cannot_install_restore_or_probe() {
     ] {
         let (ok, _, err) = p.run_env(&args, &env);
         assert!(!ok, "{args:?} must be refused for a restricted worker");
-        assert!(err.contains("restricted to"), "{args:?}: {err}");
+        assert!(err.contains("is not allowed"), "{args:?}: {err}");
+        assert!(err.contains("may use: message_parent"), "{args:?}: {err}");
     }
 }
 

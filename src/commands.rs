@@ -888,22 +888,31 @@ fn enforce_worker_policy_for(
             .unwrap_or_else(crate::policy::ToolPolicy::all),
         None => crate::policy::ToolPolicy::from_names(Vec::<String>::new()),
     };
+    // The completion channel is not a tool a policy can take away: a worker
+    // must be able to end, or a `none` worker leaves every wait blocked. The
+    // command may only write the caller's own record (enforced in
+    // cmd_submit_result), so opening it cannot touch a sibling.
+    if matches!(sub, "submit-result" | "submit_result" | "submit") {
+        return Ok(());
+    }
     if policy.is_unrestricted() {
         return Ok(());
     }
+    let describe = || util::display_safe(&policy.describe(), false);
     let tool = crate::policy::tool_for_command(sub, args.first().map(String::as_str), parent);
     let Some(tool) = tool else {
         return Err(format!(
-            "worker is restricted to: {} (not allowed: mx worker {})",
-            util::display_safe(&policy.describe(), false),
-            util::display_safe(sub, false)
+            "mx worker {} is not allowed: it is not part of the mx tool surface (this worker may use: {})",
+            util::display_safe(sub, false),
+            describe()
         ));
     };
     if !policy.allows(tool) {
         return Err(format!(
-            "worker is restricted to: {} (not allowed: {})",
-            util::display_safe(&policy.describe(), false),
-            util::display_safe(tool, false)
+            "mx worker {} is not allowed: it needs the `{}` capability (this worker may use: {})",
+            util::display_safe(sub, false),
+            util::display_safe(tool, false),
+            describe()
         ));
     }
     if tool == "set_worker_status" && policy.status_self_only() {
@@ -947,7 +956,11 @@ pub(crate) fn cmd_send(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     // Accept a session name too, then send through the locked helper so a
     // concurrent kill cannot be resurrected by the status write.
     let agent = find_agent(root, name)?;
-    worker::send(root, tmux, &agent.name, &text)?;
+    // Name the sender when the CLI runs inside a worker: the message log is
+    // how a parent tells several children apart, and an empty `from` made
+    // every child look like the same anonymous caller.
+    let from = caller_name(root).unwrap_or_default();
+    worker::send_as(root, tmux, &agent.name, &from, &text)?;
     Ok(0)
 }
 
@@ -1103,7 +1116,13 @@ pub(crate) fn cmd_inbox(root: &Path, args: &[String]) -> Result<i32, String> {
         }
         return Ok(0);
     }
-    let name = name.ok_or("mx worker inbox needs a worker name or --all")?;
+    let name = match name {
+        Some(name) => name,
+        // Inside a worker the natural default is its own outbox: the CLI is
+        // how a worker reads back what it reported, and requiring a name it
+        // already carries in MX_AGENT was a papercut.
+        None => env_agent().ok_or("mx worker inbox needs a worker name or --all")?,
+    };
     let worker = registry::find(root, &name)?.ok_or_else(|| {
         format!(
             "unknown worker '{}'",
@@ -1164,7 +1183,7 @@ fn print_inbox_lines(name: &str, outcome: &inbox::Outcome, out: &mut impl std::i
 }
 
 /// `mx worker messages NAME`: read what callers messaged this worker, as
-/// `worker::send` appended it to the message log. The same surface as
+/// `worker::send_as` appended it to the message log. The same surface as
 /// `read_worker` with `messages: true`: a stored cursor advances on a plain
 /// read, `--since` replays without consuming, `--reset` starts over.
 pub(crate) fn cmd_messages(root: &Path, args: &[String]) -> Result<i32, String> {
@@ -1478,6 +1497,18 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             )
         }
     };
+    // The completion channel is open to every policy, so it must not become a
+    // way to write another worker's record. A caller with a record may submit
+    // only its own result; the orchestrator has no record and may name one.
+    if let Some(caller) = caller_name(root) {
+        if caller != name {
+            return Err(format!(
+                "worker `{}` may only submit its own result (not `{}`)",
+                util::display_safe(&caller, false),
+                util::display_safe(&name, false)
+            ));
+        }
+    }
     let worker = registry::find(root, &name)?
         .ok_or_else(|| format!("unknown worker `{}`", util::display_safe(&name, false)))?;
     let summary = summary.unwrap_or_default();
@@ -2252,15 +2283,17 @@ pub(crate) fn cmd_sandbox_test(root: &Path, socket_arg: Option<String>, args: &[
         }
     };
     if names.is_empty() {
+        // "Nothing to test" is not a pass: a scripted `mx sandbox test && …`
+        // must not read an absent profile as verified isolation.
         if json {
             println!("[]");
         } else {
             println!(
-                "no [sandboxes.NAME] profiles in {}",
+                "no [sandboxes.NAME] profiles in {}; nothing was tested",
                 util::display_safe(&project_config_path(root).display().to_string(), false)
             );
         }
-        return Ok(0);
+        return Ok(1);
     }
     let reports: Vec<SandboxReport> = names
         .iter()

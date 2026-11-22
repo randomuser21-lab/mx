@@ -281,6 +281,35 @@ pub fn infer_parent(requested: Option<&str>) -> String {
     }
 }
 
+/// Turn a pane shell's "command not found" into the mx-level error a user can
+/// act on. The raw text names a shell and a line number; it does not name the
+/// harness that was resolved or the harnesses that are installed.
+fn missing_harness_hint(
+    error: &str,
+    harness: &crate::config::Harness,
+    available: &[String],
+) -> Option<String> {
+    if !error.contains("command not found") {
+        return None;
+    }
+    let binary = harness.command.split_whitespace().next()?;
+    let binary = binary.trim_matches('"').trim_matches('\'');
+    if binary.is_empty() || !error.contains(binary) {
+        return None;
+    }
+    let available = if available.is_empty() {
+        "none configured".to_string()
+    } else {
+        available.join(", ")
+    };
+    Some(format!(
+        "harness `{}` is not installed: `{}` was not found on PATH (available: {}); install it or pass --harness",
+        display_safe(&harness.name, false),
+        display_safe(binary, false),
+        display_safe(&available, false)
+    ))
+}
+
 pub fn spawn(
     root: &Path,
     cfg: &Config,
@@ -641,10 +670,20 @@ pub fn spawn(
         if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
             crate::sandbox::teardown_network(root, &session);
         }
-        return Err(format!(
-            "cannot create tmux session: {}",
-            display_safe(&e, false)
-        ));
+        // A pane shell reports a missing binary as "command not found: claude",
+        // which names neither the harness nor what is installed. Turn that one
+        // case into the mx-level error `mx doctor` already knows how to state.
+        let available: Vec<String> = cfg
+            .enabled_harnesses()
+            .map(|h| h.name.clone())
+            .collect();
+        let detail = missing_harness_hint(&e, harness, &available).unwrap_or_else(|| {
+            format!(
+                "cannot create tmux session: {}",
+                display_safe(&e, false)
+            )
+        });
+        return Err(detail);
     }
 
     let mut warnings = Vec::new();
@@ -682,12 +721,13 @@ pub fn spawn(
         } else {
             format!("{}\n\nYour first task:\n{}", brief_text.trim_end(), task)
         };
-        if let Err(e) = deliver_task_by_keys(tmux, &session, &text, kind) {
-            warnings.push(format!(
+        match deliver_task_by_keys(tmux, &session, &text, kind) {
+            Ok(mut notes) => warnings.append(&mut notes),
+            Err(e) => warnings.push(format!(
                 "could not type the task into `{}`: {}",
                 display_safe(&harness.name, false),
                 display_safe(&e, false)
-            ));
+            )),
         }
     }
     // Prime discovery polls the daemon for up to ten seconds. Do not hold the
@@ -1262,6 +1302,24 @@ mod tests {
             scope_label(&BroadcastScope::Parent("lead".to_string())),
             "parent `lead`"
         );
+    }
+
+    #[test]
+    fn a_missing_harness_binary_names_the_harness_and_alternatives() {
+        let cfg = Config::default();
+        let harness = cfg.harness("claude").expect("claude is built in");
+        let available: Vec<String> = cfg.harnesses.iter().map(|h| h.name.clone()).collect();
+        let shell = "harness exited immediately in `mx-agent-1`: zsh:1: command not found: claude";
+        let hint = missing_harness_hint(shell, harness, &available).expect("a hint");
+        assert!(hint.contains("harness `claude` is not installed"), "{hint}");
+        assert!(hint.contains("available:"), "{hint}");
+        assert!(hint.contains("omp"), "{hint}");
+        // A different failure keeps its raw text: only the missing-binary case
+        // is rewritten.
+        assert!(missing_harness_hint("pane died", harness, &available).is_none());
+        // A shell that names another command is not this harness.
+        let other = "zsh:1: command not found: codex";
+        assert!(missing_harness_hint(other, harness, &available).is_none());
     }
 }
 
@@ -2572,7 +2630,7 @@ fn deliver_task_by_keys(
     session: &str,
     text: &str,
     kind: crate::harness::HarnessKind,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     use std::time::Duration;
     wait_for_pane_ready(tmux, session);
     // free-pi prints "extended-keys is off" when tmux cannot carry its modified
@@ -2607,20 +2665,20 @@ fn deliver_task_by_keys(
     // the way an operator would - retype and submit once - but only when the
     // text is still visible on the input line.
     if kind == crate::harness::HarnessKind::Freepi && composer_holds(tmux, session, &payload) {
-        crate::log::warning(
-            "spawn",
-            &format!(
-                "task still parked in `{}` after {} submit presses; retrying once",
-                crate::util::display_safe(session, false),
-                presses
-            ),
+        let note = format!(
+            "task still parked in `{}` after {} submit presses; retrying once",
+            crate::util::display_safe(session, false),
+            presses
         );
         std::thread::sleep(Duration::from_millis(1100));
         tmux.type_text(session, &payload)?;
         std::thread::sleep(Duration::from_millis(100));
         tmux.press_enter(session)?;
+        // The note belongs in the spawn report (and its JSON), not only in the
+        // project log: a caller parsing stdout must see the retry it paid for.
+        return Ok(vec![note]);
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 /// True when the tail of the task is still on the pane's input line. Only the
@@ -2743,6 +2801,15 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
             ALLOWED.join(", ")
         ));
     }
+    // `killed` is not a label: it is the record of a closed tmux session. A
+    // status write that only renamed the worker left a live harness that the
+    // dashboard still showed as a session.
+    if status == "killed" {
+        return Err(
+            "status `killed` is set by `mx worker kill NAME`; a status write cannot close the session"
+                .to_string(),
+        );
+    }
     let outcome = (|| -> Result<Worker, String> {
         let _lock = crate::registry::lock(root)?;
         let mut agent = crate::registry::find(root, name)?
@@ -2783,19 +2850,12 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
     }
 }
 
-/// Send a prompt to a worker and mark it running as one locked sequence.
+/// Send a prompt to a worker and mark it running, as one locked sequence.
 ///
-/// Both the CLI `send` and the MCP `message_worker` tool call this: doing
+/// Both the CLI `send` and the MCP message tools call this: doing
 /// `find` + `send_text` + `save` by hand could resurrect a record that a
-/// concurrent kill removed in between. The caller is unattributed (empty
-/// `from`): the message log distinguishes it from a named sender.
-pub fn send(root: &Path, _tmux: &Tmux, name: &str, text: &str) -> Result<Worker, String> {
-    send_as(root, _tmux, name, "", text)
-}
-
-/// Send with the sender named. Every surface that knows who is speaking
-/// calls this instead of [`send`]: the MCP tools pass their agent name, a
-/// broadcast passes the caller, and the bare CLI has nothing to say.
+/// concurrent kill removed in between. `from` names the sender (empty for an
+/// unattributed caller) so the message log tells children apart.
 ///
 /// The sequence is locked at both ends and open in the middle: find and
 /// gate under the lock, `send_text` outside it, then re-find and save
@@ -2805,6 +2865,10 @@ pub fn send(root: &Path, _tmux: &Tmux, name: &str, text: &str) -> Result<Worker,
 /// fan-out. The re-find is the kill guard: a record killed while the text
 /// was typing is gone when we come back, and the send reports `not
 /// running` instead of saving a resurrection.
+///
+/// A settled worker stays settled: delivering a message to a done/error/
+/// paused/killed worker does not flip it back to running, so a broadcast to
+/// a finished team does not un-finish it and hang every wait.
 pub fn send_as(
     root: &Path,
     _tmux: &Tmux,
@@ -2870,7 +2934,13 @@ pub fn send_as(
             display_safe(name, false)
         ));
     }
-    agent.status = "running".into();
+    // A message to a settled worker is not a revival: done/error/paused/killed
+    // are terminal, and marking one running on delivery made a broadcast to a
+    // finished team un-finish every member and hang every wait. The worker may
+    // do the work; it is still the one that reports the new status.
+    if !is_terminal_status(&agent.status) {
+        agent.status = "running".into();
+    }
     agent.updated = crate::util::now_secs();
     crate::registry::save(root, &agent)?;
     // Only a landed send is logged, and the log line lands in the same

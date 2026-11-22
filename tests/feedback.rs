@@ -429,3 +429,54 @@ fn mcp_feedback_values_keep_option_looking_tokens() {
     assert!(raw.contains("--objective --parent stay"), "{raw}");
     assert!(raw.contains("cmd: mx worker wait --objective"), "{raw}");
 }
+
+/// The completion channel is outside the policy: a `none` worker has no tools,
+/// but it must still be able to end, or every wait on it blocks forever.
+#[test]
+fn a_none_worker_can_still_submit_its_result() {
+    let p = Project::new("submit-none");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "mute", "--task", "y", "--mx-tools", "none",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "mute"), ("MX_PARENT", "lead")];
+
+    // The status verb stays gated...
+    let (ok, _, err) = p.run_env(&["worker", "status", "done"], &env);
+    assert!(!ok);
+    assert!(err.contains("set_worker_status"), "{err}");
+    // ...but reporting a result does not.
+    let (ok, out, err) = p.run_env(&["worker", "submit-result", "--summary", "done"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("mute done"), "{out}");
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        json.split("\"name\":\"mute\"")
+            .nth(1)
+            .unwrap()
+            .contains("\"status\":\"done\""),
+        "{json}"
+    );
+}
+
+/// Opening the completion channel to every policy must not let a worker write
+/// another worker's record: the command resolves the caller, not the target.
+#[test]
+fn submit_result_refuses_another_workers_record() {
+    let p = Project::new("submit-other");
+    write_config(&p.dir);
+    for name in ["lead", "other"] {
+        let (ok, _, err) = p.run(&["worker", "spawn", "--name", name, "--task", "x"]);
+        assert!(ok, "{err}");
+    }
+    let (ok, _, err) = p.run_env(
+        &["worker", "submit-result", "other", "--summary", "not mine"],
+        &[("MX_AGENT", "lead")],
+    );
+    assert!(!ok);
+    assert!(err.contains("may only submit its own result"), "{err}");
+}

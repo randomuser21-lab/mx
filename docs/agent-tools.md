@@ -38,11 +38,11 @@ request is a JSON-RPC `-32602` instead.
 | `list_workers` | `objective`, `parent` (optional) | Every worker in the project as JSON, with refreshed statuses. Either filter narrows the list before the status probe, so a big team does not pay for the members you did not ask about. |
 | `list_models` | `harness` (optional) | The model names a harness offers, from its `models_command` or static list. Omit `harness` for `general.default_harness`. |
 | `read_worker` | `name` (required); `inbox`, `messages`, `since` (optional) | The last 80 lines of a worker's terminal, sanitized. With `inbox: true`, the result lines it appended to its outbox since the stored cursor - each returned once. With `messages: true`, the messages delivered to it since that cursor, from the log `send` appends to. |
-| `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. |
+| `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. A settled worker (`done`, `error`, `paused`, `killed`) stays settled: the text is delivered, the record is not revived, so a broadcast to a finished team does not hang every wait. |
 | `message_parent` | `message` | Message the worker that spawned this session, without knowing its name. |
-| `message_children` | `message`, `depth` (optional, default 1) | One message to the children of this session: its direct children, or with `depth` N every worker N parent hops below it. |
+| `message_children` | `message`, `depth` (optional, default 1) | One message to the children of this session: its direct children, or with `depth` N every worker N parent hops below it. The log line names the caller (`from`), so a parent can tell its children apart. |
 | `message_objective` | `message` (required); `objective` or `parent` (one required) | One message to every live worker of a scope: an objective's workers, or the direct children of one worker. The caller and its ancestors are never targets. Runs the sends concurrently (at most 8 at once). |
-| `set_worker_status` | `name`, `status` | Set `running`, `waiting`, `done`, `error`, `paused` or `killed`. |
+| `set_worker_status` | `name`, `status` | Set `running`, `waiting`, `done`, `error` or `paused`. `killed` is not a label: it is the record of a closed tmux session, so only `mx worker kill` sets it. |
 | `report_feedback` | `feedback` (required), `context` (optional) | Append a problem report to the machine-wide feedback box. Always available, whatever the policy. |
 
 ### spawn_worker
@@ -127,6 +127,10 @@ worker carries the same fields as `mx worker list --json`: `name`, `harness`,
 refreshed before the listing, using the same code as the CLI, so a Prime worker
 reports the state of its daemon session rather than a stale record.
 
+`sandbox` is always a string (empty when unset). `mx_tools` is `null` when the
+worker inherits its parent's policy and an array when it carries its own - an
+empty array is the explicit `none`, which is a different thing from inheriting.
+
 ### list_models
 
 Returns `{"harness": ..., "models": [...]}` for one harness: the names come
@@ -151,11 +155,14 @@ an empty array with a null cursor, not an error. The stored cursor advances, so
 a second read returns only what is new; the optional `since` argument replays
 from an explicit cursor without moving the stored position. Gated as
 `read_worker`, same as the terminal read and the `mx worker inbox` CLI verb.
+Inbox reads are project-wide: `read_worker` (and `mx worker inbox --all`) can
+read any worker's outbox, not only the caller's subtree. Inside a worker,
+`mx worker inbox` with no name reads the caller's own outbox.
 
 ### message_worker / message_parent / message_children / message_objective
 
-The first three go through `worker::send`; `message_objective` fans one
-message out through `worker::broadcast`. A send types the text and Enter as
+The first three go through `worker::send_as` with the caller's name in `from`;
+`message_objective` fans one message out through `worker::broadcast`. A send types the text and Enter as
 one locked find+send+save sequence, so a concurrent kill cannot resurrect the
 record; the tmux round-trip itself runs outside the registry lock, which is
 what lets a broadcast send to many workers at once (see `message_objective`).
@@ -322,11 +329,14 @@ still behaves consistently.
 
 - `all` (default) - every mx tool, and every gated CLI verb.
 - `parent-only` - exactly `message_parent`. It cannot run
-  `mx worker status done` (`set_worker_status` is not in the preset), but it
-  can run `mx worker submit-result`, which is gated as `message_parent`; that
-  is how such a worker reports instead of settling on the idle timeout.
-- `none` - no gated mx tools (`report_feedback` stays available). It is the explicit empty allowlist and is also what a
-  record containing only retired tool names round-trips to.
+  `mx worker status done` (`set_worker_status` is not in the preset), but it can
+  always run `mx worker submit-result` (the completion channel is outside the
+  policy); that is how such a worker reports instead of settling on the idle
+  timeout.
+- `none` - no gated mx tools (`report_feedback` and the `submit-result`
+  completion channel stay available; see the rule below). It is the explicit
+  empty allowlist and is also what a record containing only retired tool names
+  round-trips to.
 - a list - `message_parent,read_worker` and so on; unknown names are rejected
   with the known set.
 - `set_worker_status:self` - the status tool, narrowed to the caller's own
@@ -344,9 +354,15 @@ Rules:
   caller's policy, otherwise: "tool policy `...` widens what this worker's
   parent allows (allowed: ...)". A child can never gain a tool its parent
   lacked.
+- **Completion channel.** `mx worker submit-result` is outside the policy for
+  every worker: a worker that cannot report can never settle, and every wait
+  on it blocks. It may only write the caller's own record - a restricted
+  worker naming another worker is refused - and it is not a way to change a
+  status (`mx worker status` stays gated).
 - **Restart keeps it.** `mx worker restart` and `mx restore` reuse the recorded
   policy unless an option is given; `--sandbox none` lifts the sandbox,
-  `--mx-tools all` lifts the policy, and `--mx-tools none` removes every tool.
+  `--mx-tools all` lifts the policy, and `--mx-tools none` removes every gated
+  tool (the completion channel and `report_feedback` stay).
 - **Enforced in five places.** `tools/list` hides disallowed tools; `call_tool`
   refuses them by name; the CLI gate refuses the equivalent `mx worker` verbs
   and `mx back`; the OMP extension filters at registration time; and a sandbox
@@ -384,7 +400,7 @@ tool it performs:
 | `mx worker inbox` | `read_worker` |
 | `mx worker messages` | `read_worker` |
 | `mx worker broadcast` | `message_objective` |
-| `mx worker submit-result` | `message_parent` |
+| `mx worker submit-result` | always allowed (completion channel; own record only) |
 | `mx worker status` | `set_worker_status` |
 | `mx worker wait` | `wait_workers` |
 | `mx worker spawn`, `new`, `start` | `spawn_worker` |
@@ -466,9 +482,10 @@ A worker finishes by reporting a result, not just by stopping:
   A newline inside a line would split one report into two, so `--stdin` folds
   line breaks to spaces and an embedded newline is rejected. The name is
   optional inside a worker, where `MX_AGENT`/`MX_WORKER` supplies it.
-- `mx worker status NAME STATE` sets a status and nothing else. It stays the
-  right command when there is no result to report, but a parent that only sees
-  a status has to read the terminal to learn anything.
+- `mx worker status NAME STATE` sets `running`, `waiting`, `done`, `error` or
+  `paused` and nothing else. `killed` is refused: it is the record of a closed
+  tmux session, so `mx worker kill` owns it. A parent that only sees a status
+  has to read the terminal to learn anything.
 
 Two channels read a report back, and one reads what was said:
 
@@ -490,9 +507,11 @@ Two channels read a report back, and one reads what was said:
   `<stem>.messages.cursor`. Gated as `read_worker`.
 
 The brief tells every worker to finish with `mx worker submit-result`, which is
-what makes `wait_workers` return without waiting for the idle timeout. Because
-reporting is mapped to `message_parent`, a `parent-only` worker can still
-report; `mx worker status done` remains refused for it.
+what makes `wait_workers` return without waiting for the idle timeout. It is the
+completion channel: every policy may run it, even `none`, and it may only write
+the caller's own record (a restricted worker naming another worker is refused).
+`mx worker status done` stays gated for a `parent-only` worker, which reports its
+result instead.
 
 ## Not available
 
@@ -524,7 +543,7 @@ report; `mx worker status done` remains refused for it.
 | Read its own inbox | via `mx worker inbox` | via `mx worker inbox` |
 | Share a written objective | `mx worker spawn --objective NAME` | not scriptable; the parent passes the goal in the task |
 | Write the objective document | `mx objective write NAME TEXT` | no (`mx objective` is orchestrator-only) |
-| Report a result | `mx worker submit-result` (`message_parent`) | `mx worker submit-result` |
+| Report a result | `mx worker submit-result` (any policy) | `mx worker submit-result` (any policy) |
 | Report a problem to the human | `report_feedback` / `mx feedback report` | same, under any policy |
 | Return to the orchestrator | `mx back` | `mx back` |
 | Native tool wiring | Claude, Codex, Prime, Pi, OMP | same harness as requested at spawn |

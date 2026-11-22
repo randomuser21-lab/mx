@@ -15,8 +15,9 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - `mx sandbox test [NAME] [--json]` starts a throwaway worker in every profile (or
   NAME) and reports the launch, the worker directory, the read-only `.multiplexeur`
   and the writable status channel, then removes the worker and its temp directory.
-  `mx doctor` validates the wrapper binary and the network probe; only this proves a
-  profile actually starts.
+  With no profile configured it tests nothing and exits 1, so a script cannot read
+  "no profiles" as verified isolation. `mx doctor` validates the wrapper binary and
+  the network probe; only this proves a profile actually starts.
 - The status channel `.multiplexeur/status/<stem>.status` is created by
   `sandbox::wrap` and bound read-write. `spawn` clears a leftover channel *before*
   the sandbox resolves, never after: deleting it later removes the bind source and
@@ -31,6 +32,19 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - `MX_TOOLS` is not authoritative: the MCP server and the CLI gate read the policy
   from the host-side worker record. Inside a sandbox `.multiplexeur` is read-only,
   with one writable status channel per worker.
+- `network = false` unshares the network namespace, which drops loopback too. A
+  harness whose model endpoint is on `127.0.0.1` (OMP's local proxy, for one)
+  cannot reach it and sits idle while its status stays `running`; use
+  `network = true` or a filtered profile for those.
+- `.multiplexeur` is read-only in every sandbox, so a harness that persists under
+  it (OMP writes `.multiplexeur/omp/sessions`) logs `EROFS` and continues without
+  persistence. The per-worker status channel is the only writable path.
+- `mx worker status NAME killed` is refused: `killed` is the record of a closed
+  tmux session, and only `mx worker kill` closes one.
+- A harness that stays alive while its model endpoint fails (a 404 model, an
+  unreachable Prime daemon) keeps status `running`/`waiting`: mx has no generic
+  liveness signal for a live pane. Read the terminal (`mx worker capture`) or
+  `mx log`; only an actually dead pane is reported as `exited`.
 
 ## tmux and sessions
 

@@ -455,7 +455,10 @@ impl Server {
                 // Same locked send the CLI uses: send_text + status write
                 // must not interleave with a concurrent kill, which would
                 // otherwise resurrect the record it just removed.
-                worker::send(&self.root, &self.tmux, &name, &message)?;
+                // Name the sender: a parent reading its message log must be
+                // able to tell its children apart, and an empty `from` made
+                // every child anonymous.
+                worker::send_as(&self.root, &self.tmux, &name, &self.agent, &message)?;
                 Ok(format!("Message sent to `{}`.", name))
             }
             "message_parent" => {
@@ -471,7 +474,7 @@ impl Server {
                 if !crate::worker::tmux_for(&a).session_live(&a.session) {
                     return Err(format!("parent `{}` is not running", parent));
                 }
-                worker::send(&self.root, &self.tmux, &parent, &message)?;
+                worker::send_as(&self.root, &self.tmux, &parent, &self.agent, &message)?;
                 Ok(format!("Message sent to parent `{}`.", parent))
             }
             "message_children" => {
@@ -514,7 +517,7 @@ impl Server {
                         failed.push(format!("{}: not running", child.name));
                         continue;
                     }
-                    match worker::send(&self.root, &self.tmux, &child.name, &message) {
+                    match worker::send_as(&self.root, &self.tmux, &child.name, &self.agent, &message) {
                         Ok(_) => sent.push(child.name),
                         Err(e) => failed.push(format!("{}: {}", child.name, e)),
                     }
@@ -859,7 +862,7 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop. names picks workers explicitly; every selector (names/objective/parent) starts with idle settling off, so a quiet model that is still running is never reported as finished.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"},"description":"Worker names to wait for; omit to wait for every worker"},"objective":{"type":"string","description":"Wait for every worker of this objective, resolved on each check so a worker spawned mid-wait joins"},"parent":{"type":"string","description":"Wait for the direct children of this worker name; an empty string waits for the root workers"},"idle_settle":{"type":"boolean","description":"Treat stable terminal output as an early end to the wait after a few seconds. Defaults to false for any explicit selector (names/objective/parent), true only when no selector is given. Idle workers are reported as pending, never as finished."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Keep only the workers of this shared objective"},"parent":{"type":"string","description":"Keep only the workers whose parent is this worker; use an empty string for the root workers"}}}}"#,
         r#"{"name":"list_models","description":"List the model names a harness offers, from its models_command when configured else its static models list. Pass harness, or omit it for general.default_harness. Returns JSON: {\"harness\":...,\"models\":[...]}","inputSchema":{"type":"object","properties":{"harness":{"type":"string","description":"Configured harness name; omit for the default harness"}}}}"#,
-        r#"{"name":"read_worker","description":"Read an mx worker: its current terminal output, or with inbox:true the structured result lines it appended to its outbox (each line returned exactly once).","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Worker name"},"inbox":{"type":"boolean","description":"Read the worker's OUTBOX.jsonl reports instead of its terminal"},"since":{"type":"string","description":"Optional inbox cursor from an earlier read; replays from there without advancing the stored position"},"messages":{"type":"boolean","description":"Read what you messaged this worker instead of its terminal: the message log `worker::send` appends to. Same cursor discipline as inbox"}},"required":["name"]}}"#,
+        r#"{"name":"read_worker","description":"Read an mx worker: its current terminal output, or with inbox:true the structured result lines it appended to its outbox (each line returned exactly once).","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Worker name"},"inbox":{"type":"boolean","description":"Read the worker's OUTBOX.jsonl reports instead of its terminal"},"since":{"type":"string","description":"Optional inbox cursor from an earlier read; replays from there without advancing the stored position"},"messages":{"type":"boolean","description":"Read what you messaged this worker instead of its terminal: the message log a send appends to. Same cursor discipline as inbox"}},"required":["name"]}}"#,
         r#"{"name":"message_worker","description":"Send a message to a running mx worker session.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"message":{"type":"string"}},"required":["name","message"]}}"#,
         r#"{"name":"message_parent","description":"Send a message to the worker that spawned this session. Use it to report progress or ask a question without knowing the parent name.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
         r#"{"name":"message_children","description":"Send one message to the workers below this session: its direct children by default, or its whole subtree with depth.","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"depth":{"type":"integer","minimum":1,"description":"How many parent hops down to address; 1 is the direct children (default)"}},"required":["message"]}}"#,

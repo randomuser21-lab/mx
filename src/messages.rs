@@ -1,6 +1,6 @@
 //! Outbound message log: the durable mirror of the outbox.
 //!
-//! `worker::send` types text into a worker's pane and, until now, forgot
+//! `worker::send_as` types text into a worker's pane and, until now, forgot
 //! it: an orchestrator steering six children had no record of what it sent,
 //! to whom or when. Every successful send now appends one JSON line to
 //! `<root>/.multiplexeur/workers/<stem>.messages.jsonl`, and the same

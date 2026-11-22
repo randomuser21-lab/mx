@@ -22,7 +22,7 @@ Usage:
                              read what callers messaged to workers
   mx worker broadcast --objective|--parent NAME MESSAGE
                              one message to every live worker of a scope
-  mx worker status NAME STATE  running|waiting|done|error|paused|killed
+  mx worker status NAME STATE  running|waiting|done|error|paused
   mx worker status done     (from a worker: uses MX_AGENT)
   mx worker submit-result [--ok|--fail] [--summary TEXT]
                              record a result and set the status
@@ -97,7 +97,7 @@ Usage:
   mx worker messages [NAME] [--all] [--json] read what was messaged to workers
   mx worker broadcast --objective|--parent NAME MESSAGE
                                              one message to a whole scope
-  mx worker status NAME STATE                running|waiting|done|error|paused|killed
+  mx worker status NAME STATE                running|waiting|done|error|paused
   mx worker submit-result [--ok|--fail] ...  record a result and set the status
   mx worker wait [NAME...] [--objective NAME] [--parent NAME]
                                              wait for workers to finish
@@ -142,6 +142,7 @@ Options:
                        allows a worker to report only its own status, and
                        `navigate` allows `mx back` / `mx worker open`. A child
                        can only narrow its parent's policy, never widen it.
+                       "none" still allows `mx worker submit-result`.
   --objective, -O NAME shared objective this worker belongs to. The slug goes
                        on the record and the text of
                        .multiplexeur/objectives/NAME.md is folded into the
@@ -325,7 +326,7 @@ delivered. Run inside a worker, it is gated like message_objective.
 const WORKER_STATUS_HELP: &str = r#"mx worker status — update a worker's status
 
 Usage:
-  mx worker status NAME STATE      running|waiting|done|error|paused|killed
+  mx worker status NAME STATE      running|waiting|done|error|paused
   mx worker status STATE           from inside a worker: uses MX_AGENT/MX_WORKER
 
 A worker reports completion with: mx worker status done
@@ -333,6 +334,9 @@ A worker reports completion with: mx worker status done
 This sets a status and nothing else. To report a result your parent can read
 back, use `mx worker submit-result` instead: it records the status and appends
 one structured line to your outbox.
+
+`killed` is not a status you can write: it is the record of a closed tmux
+session, so use `mx worker kill NAME`.
 "#;
 
 pub(crate) const OBJECTIVE_HELP: &str = r#"mx objective — the shared goal a set of workers answers to
@@ -391,7 +395,7 @@ const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — report a result 
 Usage:
   mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B]
                           [--blocked TEXT] [--stdin]
-  mx worker submit-result NAME ...        report about another worker
+  mx worker submit-result NAME ...        report about another worker (orchestrator)
 
 Appends one line to the worker's outbox
 (<dir>/sandbox/<name>/OUTBOX.jsonl) and sets the status: `--ok` (the default)
@@ -411,6 +415,10 @@ The line is JSON: {"kind":"result","ok":true,"status":"done","summary":...,
 --stdin collapses line breaks into spaces.
 
 From inside a worker the name is optional: MX_AGENT (or MX_WORKER) is used.
+
+This is the completion channel: every tool policy may run it, even
+`--mx-tools none`, and it only writes the caller's own record. A worker that
+cannot report can never settle, so a wait on it would block forever.
 "#;
 
 const WORKER_WAIT_HELP: &str = r#"mx worker wait [NAME...] [--objective NAME] [--parent NAME]
@@ -452,7 +460,8 @@ policy, as does the pinned model; `--sandbox none` lifts the sandbox and
 `--model NAME` pins a new model (an empty value clears it) and needs a harness
 with `model_args`. A child can never widen its parent's policy, so a request
 that would do so fails before the worker is stopped. `--mx-tools none` gives
-the worker no mx tools at all.
+the worker no gated mx tools; it can still report its result and use the
+feedback box.
 "#;
 
 const WORKER_KILL_HELP: &str = r#"mx worker kill NAME [--forget] — close a worker's session

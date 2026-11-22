@@ -283,3 +283,52 @@ fn a_broadcast_overlaps_its_sends_instead_of_serialising_the_gaps() {
         );
     }
 }
+
+/// A settled worker is not revived by delivery. Broadcasting to a finished team
+/// used to flip every member back to `running`, so the next wait hung on
+/// workers that had already reported.
+#[test]
+fn a_send_does_not_revive_a_settled_worker() {
+    let p = Project::new("send-settled");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "status", "kid", "done"]);
+    assert!(ok, "{err}");
+
+    let (ok, _, err) = p.run(&["worker", "send", "kid", "one more thing"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.split("\"name\":\"kid\"")
+            .nth(1)
+            .unwrap()
+            .contains("\"status\":\"done\""),
+        "a delivered message changed the status: {out}"
+    );
+}
+
+/// The message log names the sender, so a parent with several children can
+/// tell them apart without a naming convention in the text.
+#[test]
+fn a_send_from_a_worker_names_the_sender() {
+    let p = Project::new("send-from");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "kid", "--task", "y"],
+        &[("MX_PARENT", "lead")],
+    );
+    assert!(ok, "{err}");
+
+    let (ok, _, err) = p.run_env(
+        &["worker", "send", "kid", "status: fine"],
+        &[("MX_AGENT", "lead")],
+    );
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"from\":\"lead\""), "{out}");
+}

@@ -679,7 +679,9 @@ fn mx_tools_none_is_an_explicit_empty_policy() {
     let env = [("MX_AGENT", "quiet")];
     let (ok, _, err) = p.run_env(&["worker", "list"], &env);
     assert!(!ok);
-    assert!(err.contains("restricted to: none"), "{err}");
+    assert!(err.contains("mx worker list is not allowed"), "{err}");
+    assert!(err.contains("list_workers"), "{err}");
+    assert!(err.contains("may use: none"), "{err}");
 
     let (ok, _, err) = p.run(&["worker", "restart", "quiet"]);
     assert!(ok, "{err}");
@@ -901,4 +903,30 @@ fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "d", "--harness", "claude", "--task", "x"]);
     assert!(!ok, "a disabled harness must not spawn");
     assert!(err.contains("claude"), "{err}");
+}
+
+/// `killed` is a closed session, not a label: a status write that only renamed
+/// the record left a live harness the dashboard still showed as a session.
+#[test]
+fn a_status_write_cannot_set_killed() {
+    let p = Project::new("status-killed");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "status", "kid", "killed"]);
+    assert!(!ok);
+    assert!(err.contains("mx worker kill"), "{err}");
+    // The record is untouched...
+    let (ok, out, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.split("\"name\":\"kid\"")
+            .nth(1)
+            .unwrap()
+            .contains("\"status\":\"running\""),
+        "{out}"
+    );
+    // ...and the command that owns the state still works.
+    let (ok, _, err) = p.run(&["worker", "kill", "kid"]);
+    assert!(ok, "{err}");
 }

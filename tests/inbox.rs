@@ -295,3 +295,34 @@ fn inbox_reads_a_killed_worker_and_forget_drops_the_cursor() {
     assert!(!ok);
     assert!(err.contains("unknown worker"), "{err}");
 }
+
+/// Inside a worker, `mx worker inbox` with no name reads its own outbox: the
+/// name is already in MX_AGENT/MX_WORKER, and requiring it again was a papercut.
+#[test]
+fn inbox_without_a_name_defaults_to_the_callers_own_outbox() {
+    let p = Project::new("inbox-self");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "kid", "--task", "y"],
+        &[("MX_PARENT", "lead")],
+    );
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "kid"), ("MX_PARENT", "lead")];
+    let (ok, _, err) = p.run_env(
+        &["worker", "submit-result", "--summary", "all good"],
+        &env,
+    );
+    assert!(ok, "{err}");
+
+    let (ok, out, err) = p.run_env(&["worker", "inbox"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("all good"), "{out}");
+
+    // Without an identity there is still no default: the orchestrator must name
+    // the worker it means.
+    let (ok, _, err) = p.run(&["worker", "inbox"]);
+    assert!(!ok);
+    assert!(err.contains("needs a worker name"), "{err}");
+}

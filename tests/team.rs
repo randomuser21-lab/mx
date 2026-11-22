@@ -176,7 +176,8 @@ fn a_spawn_worker_policy_does_not_grant_spawn_team() {
         &env,
     );
     assert!(!ok, "a spawn_worker-only worker started a team");
-    assert!(err.contains("not allowed: spawn_team"), "{err}");
+    assert!(err.contains("needs the `spawn_team` capability"), "{err}");
+    assert!(err.contains("may use: spawn_worker"), "{err}");
 }
 
 /// depth is the fan-out knob: one hop is the direct children, two reaches the
@@ -357,4 +358,31 @@ fn waiting_on_an_objective_nobody_uses_is_an_error() {
     assert!(!ok, "an empty scope must not read as a clean join");
     assert!(err.contains("no worker matches"), "{err}");
     assert!(err.contains("ghost"), "{err}");
+}
+/// A member whose task stayed parked in the composer is a warning the caller
+/// must see on stdout: the JSON report is the contract, and a stderr-only log
+/// line is invisible to a caller that parses it.
+#[test]
+fn spawn_team_json_carries_a_parked_task_warning() {
+    let p = Project::new("team-parked");
+    write_config(&p.dir);
+    // The brief is prepended to the task, so the composer's last 32 characters
+    // would include the brief. With no brief the tail is the task itself.
+    let config = p.dir.join(".multiplexeur/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("status_hint = false", "status_hint = false\nbrief = false"))
+        .unwrap();
+    let spec = p.dir.join("parked.json");
+    fs::write(
+        &spec,
+        r#"{"workers": [{"name": "free", "task": "park-me", "harness": "freepi"}]}"#,
+    )
+    .unwrap();
+    let (ok, out, err) = p.run_env(
+        &["worker", "spawn-team", "--file", spec.to_str().unwrap()],
+        &[("MX_FAKE_PANE", "park-me")],
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("\"warnings\":["), "{out}");
+    assert!(out.contains("task still parked"), "{out}");
 }
