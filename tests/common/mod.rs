@@ -72,7 +72,9 @@ case "$1" in
 '; fi; else sed 's/$/\t0/' {state} 2>/dev/null; fi ;;
     *) exit 0 ;;
   esac ;;
-  capture-pane) printf 'hello from fake pane\n'; exit 0 ;;
+  # A test that needs a pane holding unsubmitted text sets MX_FAKE_PANE to
+  # that text; every other test keeps the fixed greeting.
+  capture-pane) printf '%s\n' "${{MX_FAKE_PANE:-hello from fake pane}}"; exit 0 ;;
   # No attached client: real tmux answers '#S' with the most recently created
   # session, which is the previous worker from the second spawn on.
   display-message) case "$*" in *#{{session_name}}*) tail -n 1 {state} 2>/dev/null ;; *#S*) tail -n 1 {state} 2>/dev/null ;; esac; exit 0 ;;

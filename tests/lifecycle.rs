@@ -87,6 +87,46 @@ fn send_keeps_text_and_enter_in_separate_reads() {
     );
 }
 
+/// A send is not delivered because tmux accepted the keys: a harness that
+/// repaints can leave the text on its input line while mx reports success.
+/// The message path re-presses Enter once and logs the recovery, so a parked
+/// message is never silently counted as delivered.
+#[test]
+fn a_parked_message_gets_one_more_enter() {
+    let p = Project::new("send-parked");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let keystrokes = |dir: &Path| {
+        fs::read_to_string(dir.join("stamps.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    // The pane still shows the payload: the harness swallowed the Enter.
+    let before = keystrokes(&p.dir);
+    let (ok, _, err) = p.run_env(
+        &["worker", "send", "lead", "ping"],
+        &[("MX_FAKE_PANE", "ping")],
+    );
+    assert!(ok, "{err}");
+    assert_eq!(
+        keystrokes(&p.dir) - before,
+        3,
+        "text, first Enter, recovery Enter"
+    );
+    let trail = fs::read_to_string(p.dir.join(".multiplexeur/mx.log")).unwrap_or_default();
+    assert!(trail.contains("still parked"), "{trail}");
+
+    // An empty composer ignores the recovery Enter, so the ordinary path stays
+    // at two keystrokes and no warning.
+    let before = keystrokes(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "send", "lead", "pong"]);
+    assert!(ok, "{err}");
+    assert_eq!(keystrokes(&p.dir) - before, 2);
+}
+
 #[test]
 fn spawn_is_idempotent_and_validates_names() {
     let p = Project::new("validation");

@@ -2642,6 +2642,26 @@ fn composer_holds(tmux: &Tmux, session: &str, payload: &str) -> bool {
         .is_some_and(|line| line.contains(&tail))
 }
 
+/// Re-press Enter once when the message is still sitting on the pane's input
+/// line, and record it: a send that only reached the composer must not be
+/// reported as delivered. No retype — an extra Enter on an empty composer is
+/// ignored by every harness, while a second copy of the text would be a real
+/// duplicate if `composer_holds` guessed wrong from a transcript echo.
+fn confirm_submitted(tmux: &Tmux, session: &str, payload: &str) {
+    if !composer_holds(tmux, session, payload) {
+        return;
+    }
+    let name = display_safe(session, false);
+    if let Err(e) = tmux.press_enter(session) {
+        crate::log::warning("send", &format!("{}: re-submit failed: {}", name, e));
+        return;
+    }
+    crate::log::warning(
+        "send",
+        &format!("message still parked in `{}` after the submit; pressed Enter again", name),
+    );
+}
+
 /// The last 32 characters of a prompt, in order. That fragment sits at the
 /// cursor even when the rest of a long prompt wrapped across the pane.
 fn task_tail(payload: &str) -> String {
@@ -2821,6 +2841,15 @@ pub fn send_as(
     // No lock held here: the 100 ms gap and the tmux forks of a fan-out
     // all overlap in this window.
     gate.0.send_text(&gate.1, text)?;
+    // tmux accepting the bytes is not the harness having submitted them: the
+    // spawn path already re-checks its composer because a TUI that repaints
+    // can swallow the Enter and leave the prompt parked while mx reports
+    // success. The message path had no such check, so a send that landed in
+    // the composer looked delivered in `message_worker`, in the message log
+    // and in the sender's own transcript. One extra Enter is a no-op on an
+    // empty composer, which is why the recovery is a re-press and not a
+    // retype: retyping would duplicate the message when the guess is wrong.
+    confirm_submitted(&gate.0, &gate.1, text);
     if lock_free {
         if let Err(e) = crate::messages::append(root, name, from, text) {
             eprintln!("warning: {e}");
