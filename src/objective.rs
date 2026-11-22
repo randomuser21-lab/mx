@@ -12,6 +12,7 @@
 
 use crate::util::{atomic_write, display_safe, ensure_dir, project_state_dir, truncate_slug};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Cap on the text folded into a worker's brief. The brief travels as an
@@ -65,8 +66,23 @@ pub fn read(root: &Path, slug: &str) -> Option<String> {
     if slug.trim().is_empty() {
         return None;
     }
-    let text = fs::read_to_string(path(root, slug)).ok()?;
-    let text = text.trim();
+    // The brief travels as an argument and an environment variable, and the
+    // file is read at every spawn; a huge file or a symlink to one must not be
+    // pulled into memory in full or travel into a brief.
+    let path = path(root, slug);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return None;
+    };
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    fs::File::open(&path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let text = raw.trim();
     if text.is_empty() {
         return Some(String::new());
     }
@@ -161,5 +177,16 @@ mod tests {
         assert!(read_back.starts_with(&"x".repeat(100)));
         assert!(read_back.ends_with("[...truncated by mx; read the file in full]"));
         assert!(read_back.chars().count() < text.chars().count());
+    }
+
+    #[test]
+    fn a_symlinked_objective_is_not_read() {
+        let root = crate::util::TempRoot::new("objective-symlink");
+        let dir = dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        let host = root.join("host.txt");
+        fs::write(&host, "host secret").unwrap();
+        std::os::unix::fs::symlink(&host, dir.join("evil.md")).unwrap();
+        assert_eq!(read(&root, "evil"), None);
     }
 }

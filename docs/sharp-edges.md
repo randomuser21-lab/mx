@@ -69,6 +69,46 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   find and save only; the tmux round-trip runs outside it, and the re-find
   before save is what keeps a concurrent kill from resurrecting a record.
 
+## Boundaries and privileges
+
+- Caller identity is the tmux pane, not the environment. `worker::caller_identity`
+  reads the controlling pty from `/proc/self/stat`, maps it to a session with
+  `list-panes -a`, and only then matches a record. A worker that unsets
+  `MX_AGENT`, `MX_WORKER`, `TMUX_PANE` and `MX_TMUX_SOCKET` therefore keeps its
+  `--mx-tools` policy; the environment is consulted only for a process with no
+  controlling tty (pipes, non-Linux). Both the CLI gate and `mx mcp` use this
+  resolver. Residual: a process that fully detaches from its pty (`setsid`) is
+  indistinguishable from an orchestrator. Do not run an untrusted harness
+  outside a sandbox and expect the tool policy to contain it.
+- A sandbox binds one file from `/tmp/tmux-<uid>`: this project's server socket.
+  Every other socket present at launch is masked with `--ro-bind /dev/null`.
+  Binding the whole directory let a worker drive the user's other tmux servers,
+  including the orchestrator's shell. A foreign server started after the
+  sandbox is up is not masked; the read-only root still keeps the directory
+  itself unwritable from inside.
+- `restore`, `init`, `install`, `mcp install` and `sandbox test` have no MCP
+  tool, so the policy map denies them to a restricted worker. `restore` and
+  `sandbox test` are spawns under another name and are gated as `spawn_worker`.
+- `util::atomic_write` keeps the target's mode. Nine provider-key files are the
+  reason: a rewrite must not turn a 0600 file into 0644.
+- `tmux::append_status_hint` runs its text through `escape_status_text`: tmux
+  expands `#(...)` in an option value, and the hint embeds a config-supplied
+  orchestrator name.
+- A worker record is read only when it is a regular file under 1 MiB: a
+  symlinked or huge `workers/*.json` otherwise stalls every 2 s refresh.
+- `inbox::outbox_path` replaces a name containing `/` (allowed for team names
+  such as `api/v1`) with `registry::file_stem`, so the outbox stays inside
+  `<dir>/sandbox/`.
+  The per-worker status channel is the only exception to the read-only
+  `.multiplexeur`, so it is prepared as a regular file before a sandbox binds
+  it (a symlink would hand over its target) and merged only when regular and
+  under 4 KiB; writes replace the path instead of following a link.
+- Every worker-controlled channel is read defensively: the feed counter refuses
+  symlinks and streams recaps in 64 KiB chunks, `inbox::read_channel` refuses a
+  non-regular file, and `objective::read` reads at most 64 KiB from a regular
+  file. The dashboard must never let a worker-chosen path turn a 2 s pass into
+  an unbounded read.
+
 ## Text, slugs, records
 
 - `util::slugify` is ASCII-only (`日本語` becomes `agent`), so worker and tmux names must
@@ -77,8 +117,9 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `util::sanitize_terminal_text` / `display_safe`; `clip` and `display_width` share one
   cluster walk (emoji, ZWJ, flags).
 - Placeholders: `{name} {task} {dir} {root} {session} {orchestrator} {parent} {brief}
-  {prime_session_file} {prime_session_id} {home}`. Expansion is single-pass, and unknown
-  placeholders stay literal.
+  {prime_session_file} {prime_session_id} {home} {model}`. `{model}` is expanded
+  only in `model_args`; elsewhere it stays literal so a task text cannot leak
+  it. Expansion is single-pass, and unknown placeholders stay literal.
 - OMP receives the brief only through MX_BRIEF (`brief_args` stays `[]`; the legacy
   vector is auto-cleared at load).
 - Editing `tools/mx-omp.ts` changes the extension fingerprint and refreshes installed

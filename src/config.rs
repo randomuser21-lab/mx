@@ -655,6 +655,15 @@ pub struct Vars<'a> {
 }
 
 pub fn expand(template: &str, vars: &Vars) -> String {
+    expand_inner(template, vars, false)
+}
+
+/// Expand a `model_args` template. Only this call site may see `{model}`.
+fn expand_model(template: &str, vars: &Vars) -> String {
+    expand_inner(template, vars, true)
+}
+
+fn expand_inner(template: &str, vars: &Vars, with_model: bool) -> String {
     // Single pass: values are never rescanned for placeholders. A task such as
     // "document {dir}" must stay literal instead of turning into a path.
     let mut out = String::with_capacity(template.len());
@@ -676,7 +685,7 @@ pub fn expand(template: &str, vars: &Vars) -> String {
             "orchestrator" => Some(vars.orchestrator),
             "parent" => Some(vars.parent),
             "brief" => Some(vars.brief),
-            "model" => Some(vars.model),
+            "model" if with_model => Some(vars.model),
             "prime_session_file" => Some(vars.prime_session_file),
             "prime_session_id" => Some(vars.prime_session_id),
             "home" => Some(vars.home),
@@ -720,7 +729,7 @@ impl Harness {
         // options up to the first positional, and OMP stops at the message.
         if !vars.model.trim().is_empty() {
             for arg in &self.model_args {
-                parts.push(shell_quote(&expand(arg, vars)));
+                parts.push(shell_quote(&expand_model(arg, vars)));
             }
         }
         for arg in vars.mcp_args {
@@ -1688,6 +1697,33 @@ mod tests {
             expand("{dir}/{task}", &vars),
             "/secret/path/document {dir} and {name}"
         );
+    }
+
+
+    #[test]
+    fn model_is_only_a_model_args_placeholder() {
+        let vars = Vars {
+            name: "r",
+            task: "say {model}",
+            dir: "/tmp",
+            session: "s",
+            orchestrator: "m",
+            parent: "",
+            root: "/tmp",
+            brief: "",
+            mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
+            home: "",
+            uid: "",
+            runtime: "",
+            objective: "",
+            objective_text: "",
+            model: "sonnet",
+        };
+        assert_eq!(expand("{task}", &vars), "say {model}");
+        assert_eq!(expand("{model}", &vars), "{model}");
+        assert_eq!(expand_model("--model={model}", &vars), "--model=sonnet");
     }
 
     #[test]

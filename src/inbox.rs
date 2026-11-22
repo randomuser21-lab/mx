@@ -229,6 +229,16 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
             )
         })?;
     }
+    // A worker controls its outbox directory. Refuse a symlink or any other
+    // non-regular entry instead of appending through it.
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to append to {}: not a regular file",
+                display_safe(&path.display().to_string(), false)
+            ));
+        }
+    }
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -320,6 +330,17 @@ pub(crate) fn read_channel(
         None => load_cursor(cursor_file, label),
     };
     warnings.extend(warning);
+    // A worker writes its own channel, so a symlink there could point the
+    // report reader at any host file it can read and surface it to the parent.
+    // Only the regular file mx appends to is read.
+    if let Ok(meta) = fs::symlink_metadata(read) {
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to read {}: not a regular file",
+                display_safe(&read.display().to_string(), false)
+            ));
+        }
+    }
     let mut file =
         fs::File::open(read).map_err(|e| {
             format!(
@@ -772,5 +793,40 @@ mod tests {
             outbox_path(&worker(root, "alpha")),
             Path::new("/proj/sandbox/alpha/OUTBOX.jsonl")
         );
+    }
+
+    #[test]
+    fn a_symlinked_outbox_is_refused() {
+        let root = project("symlink");
+        let w = worker(&root, "alpha");
+        let path = outbox_path(&w);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let secret = root.join("secret");
+        fs::write(&secret, "{\"kind\":\"note\",\"text\":\"host file\"}\n").unwrap();
+        std::os::unix::fs::symlink(&secret, &path).unwrap();
+        let err = read(
+            &root,
+            &w,
+            &Options {
+                since: None,
+                reset: false,
+                persist: false,
+            },
+        )
+        .err()
+        .expect("a symlink must not be read");
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn append_refuses_a_symlink() {
+        let root = project("append-symlink");
+        let target = root.join("target");
+        fs::write(&target, "keep").unwrap();
+        let link = root.join("OUTBOX.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = append_line_path(&link, "{}").expect_err("a symlink must not be appended to");
+        assert!(err.contains("not a regular file"), "{err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
     }
 }

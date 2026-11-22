@@ -180,9 +180,16 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
         stats: 1,
         ..Cost::default()
     };
-    let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
+    // A worker controls its own outbox. A symlink there (to /dev/zero, or to
+    // another file) must not turn the dashboard's 2 s pass into an unbounded
+    // read; only the regular file mx's own writer appends to is counted.
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return (Counted::default(), cost);
     };
+    if !meta.file_type().is_file() {
+        return (Counted::default(), cost);
+    }
+    let len = meta.len();
     if len == previous.bytes {
         return (previous, cost);
     }
@@ -212,7 +219,7 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
 }
 
 fn recount(path: &Path, len: u64, mut cost: Cost) -> (Counted, Cost) {
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok(file) = fs::File::open(path) else {
         return (
             Counted {
                 bytes: len,
@@ -222,28 +229,33 @@ fn recount(path: &Path, len: u64, mut cost: Cost) -> (Counted, Cost) {
         );
     };
     cost.opened += 1;
-    let mut bytes = Vec::new();
-    match file.read_to_end(&mut bytes) {
-        // Trust the bytes actually read over the `stat` that preceded them:
-        // the file can grow between the two calls.
-        Ok(read) => {
-            cost.bytes_read = read as u64;
-            (
-                Counted {
-                    bytes: read as u64,
-                    lines: bytes.iter().filter(|b| **b == b'\n').count() as u64,
-                },
-                cost,
-            )
+    // Stream, never buffer: the file is worker-controlled and may be large.
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut buf = [0u8; 64 * 1024];
+    let mut bytes = 0u64;
+    let mut lines = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes += n as u64;
+                lines += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
+            }
+            Err(_) => {
+                return (
+                    Counted {
+                        bytes: len,
+                        lines: 0,
+                    },
+                    cost,
+                )
+            }
         }
-        Err(_) => (
-            Counted {
-                bytes: len,
-                lines: 0,
-            },
-            cost,
-        ),
     }
+    // Trust the bytes actually read over the `stat` that preceded them: the
+    // file can grow between the two calls.
+    cost.bytes_read = bytes;
+    (Counted { bytes, lines }, cost)
 }
 
 #[cfg(test)]
@@ -433,5 +445,20 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let feed = Counter::new().scan(&tmp, &[w]);
         assert_eq!(feed[0].lines, 0);
+    }
+
+    #[test]
+    fn a_symlinked_channel_is_not_followed() {
+        let tmp = crate::util::TempRoot::new("symlink");
+        let w = worker(&tmp, "alpha");
+        let path = inbox::outbox_path(&w);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = tmp.join("elsewhere");
+        std::fs::write(&target, "a\nb\nc\n").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut counter = Counter::new();
+        let feed = counter.scan(&tmp, &[w]);
+        assert_eq!(feed[0].lines, 0, "a symlink must not be counted");
+        assert_eq!(counter.cost().bytes_read, 0, "and must not be read");
     }
 }

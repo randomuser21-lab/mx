@@ -176,21 +176,18 @@ pub fn wrap(
     })?;
     push_self_bind(&mut args, &state);
     // The one exception is the caller's own status channel: a self-report
-    // only, never the policy. Worker records stay unwritable.
+    // only, never the policy. Worker records stay unwritable. It must be a
+    // regular file: binding a symlink would hand the worker its target as a
+    // writable host file.
     let channel = crate::registry::status_channel(root, vars.name);
-    if let Some(parent) = channel.parent() {
-        crate::util::ensure_dir(parent).map_err(|e| {
-            format!(
-                "sandbox `{}` cannot create the status channel {}: {}",
-                display_safe(&profile.name, false),
-                display_safe(&channel.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    }
-    if !channel.exists() {
-        let _ = std::fs::write(&channel, b"");
-    }
+    crate::registry::prepare_status_channel(root, vars.name).map_err(|e| {
+        format!(
+            "sandbox `{}` cannot prepare the status channel {}: {}",
+            display_safe(&profile.name, false),
+            display_safe(&channel.display().to_string(), false),
+            display_safe(&e, false)
+        )
+    })?;
     args.push("--bind".to_string());
     args.push(channel.display().to_string());
     args.push(channel.display().to_string());

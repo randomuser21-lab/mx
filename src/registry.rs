@@ -616,14 +616,45 @@ pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(),
             )
         })?;
     }
-    fs::write(&path, format!("{}\n{}\n", status, now_secs()))
-        .map_err(|e| {
-            format!(
-                "cannot write {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })
+    // A worker controls this directory, so the channel may be a symlink it
+    // planted. `atomic_write` renames a fresh file over the path, replacing
+    // the link instead of writing through it.
+    crate::util::atomic_write(&path, &format!("{}\n{}\n", status, now_secs())).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })
+}
+
+/// Make sure the status channel is a regular file before a sandbox binds it
+/// read-write. A symlink here would make `bwrap --bind` hand the linked host
+/// file to the worker as writable; replace it with an empty file instead.
+pub fn prepare_status_channel(root: &Path, name: &str) -> Result<(), String> {
+    let path = status_channel(root, name);
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent).map_err(|e| e.to_string())?;
+    }
+    for _ in 0..3 {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => return Ok(()),
+            Ok(_) => {
+                let _ = fs::remove_file(&path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!(
+        "{} stays a non-regular file",
+        display_safe(&path.display().to_string(), false)
+    ))
 }
 
 /// Merge the pending status channels into an already-loaded worker list and
@@ -651,6 +682,15 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|x| x.to_str()) != Some("status") {
+            continue;
+        }
+        // The channel is worker-writable: refuse a symlink and cap the read so
+        // a planted link to /dev/zero cannot stall the 2 s refresh.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > 4096 {
+            let _ = fs::remove_file(&path);
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else {
@@ -2393,5 +2433,71 @@ mod escaping_tests {
         assert!(!out.contains('\u{9b}'), "raw CSI survived: {out:?}");
         assert!(out.contains("\\u009b"), "{out}");
         assert!(out.contains("\\u009d"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    fn record(name: &str) -> Worker {
+        Worker {
+            name: name.into(),
+            harness: "claude".into(),
+            task: String::new().into(),
+            dir: Path::new("/tmp").into(),
+            session: format!("mx-{name}").into(),
+            created: 1,
+            updated: 1,
+            status: "running".into(),
+            orchestrator: String::new().into(),
+            parent: String::new().into(),
+            depth: 0,
+            socket: String::new().into(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: String::new().into(),
+            mx_tools: None,
+            model: String::new().into(),
+            objective: String::new().into(),
+        }
+    }
+
+    #[test]
+    fn a_symlinked_channel_is_replaced_and_never_written_through() {
+        let root = crate::util::TempRoot::new("status-symlink");
+        let dir = project_state_dir(&root).join("status");
+        fs::create_dir_all(&dir).unwrap();
+        let target = root.join("target");
+        fs::write(&target, "keep me").unwrap();
+        let channel = status_channel(&root, "alpha");
+        std::os::unix::fs::symlink(&target, &channel).unwrap();
+        prepare_status_channel(&root, "alpha").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
+        assert!(fs::symlink_metadata(&channel)
+            .unwrap()
+            .file_type()
+            .is_file());
+        write_status_channel(&root, "alpha", "done").unwrap();
+        assert_eq!(
+            fs::read_to_string(&channel).unwrap().lines().next(),
+            Some("done")
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn a_symlinked_channel_is_not_merged() {
+        let root = crate::util::TempRoot::new("status-merge");
+        let dir = project_state_dir(&root).join("status");
+        fs::create_dir_all(&dir).unwrap();
+        let host = root.join("host");
+        fs::write(&host, "done\n1\n").unwrap();
+        let channel = status_channel(&root, "alpha");
+        std::os::unix::fs::symlink(&host, &channel).unwrap();
+        let mut workers = vec![record("alpha")];
+        assert_eq!(merge_status_channels_into(&root, &mut workers, true), 0);
+        assert_eq!(&*workers[0].status, "running");
+        assert!(!channel.exists());
     }
 }

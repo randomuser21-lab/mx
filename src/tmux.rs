@@ -529,7 +529,7 @@ impl Tmux {
     /// the session (and so to the worker record).
     pub fn pane_ttys(&self) -> Option<Vec<(String, String)>> {
         let out = self
-            .run(["list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}"])
+            .run(["list-panes", "-a", "-F", "#{pane_tty} #{session_name}"])
             .ok()?;
         if !out.status.success() {
             return None;
@@ -538,7 +538,7 @@ impl Tmux {
             String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .filter_map(|line| {
-                    let (tty, session) = line.split_once('\t')?;
+                    let (tty, session) = line.split_once(' ')?;
                     Some((tty.trim().to_string(), session.trim().to_string()))
                 })
                 .collect(),
