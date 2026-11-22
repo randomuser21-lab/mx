@@ -215,9 +215,9 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   argv. `fx -c/--resume` continues the remembered **workspace** session, which
   every worker in one project shares; `resume_args` stays empty and a restart
   launches a fresh session and re-sends the task.
-- `fx models` prints a header and ` - name` lines, and `fx models --json` nests
-  the names in an `ids` array; the generic model readers handle neither, so
-  `mx models fx` reports no known models.
+- `fx models` prints a header plus ` - name` lines, which the line reader
+  cannot use; `mx models fx` runs `fx models --json` and collects the `ids`
+  array through `models_json_key`.
 - jcode has no positional prompt: the slot is a subcommand, and `jcode run`
   exits after one answer. Its task is typed into the TUI like free-pi's.
 - jcode's default daemon (`jcode serve`) owns MCP servers, so its children

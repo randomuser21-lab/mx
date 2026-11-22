@@ -26,8 +26,9 @@ pub struct Harness {
     /// JSON document when `models_json_key` is set. An argv array, not a
     /// shell string, so nothing is interpreted twice.
     pub models_command: Vec<String>,
-    /// Object key to collect from `models_command` JSON output, in document
-    /// order, for harnesses that print a model table as JSON (OMP: "selector").
+    /// Key to collect from `models_command` JSON output, in document order,
+    /// for harnesses that print their catalog as JSON (OMP: one `selector`
+    /// string per model object, fx: one `ids` array of names).
     pub models_json_key: String,
     /// False removes the harness from this machine: spawn, restart, `mx models`
     /// and `mx doctor` act as if it were not configured.
@@ -344,11 +345,11 @@ impl Default for Config {
                     resume_args: Vec::new(),
                     model_args: vec!["--model".into(), "{model}".into()],
                     models: Vec::new(),
-                    // `fx models` prints a header plus ` - name` lines, which
-                    // the line reader would report verbatim, and `--json`
-                    // nests the names in an `ids` array it cannot select.
-                    models_command: Vec::new(),
-                    models_json_key: String::new(),
+                    // `fx models` prints a header plus ` - name` lines; the
+                    // JSON form carries the catalog as one `ids` array, which
+                    // `models_json_key` collects in order.
+                    models_command: vec!["fx".into(), "models".into(), "--json".into()],
+                    models_json_key: "ids".into(),
                     enabled: true,
                 },
                 Harness {
@@ -2119,6 +2120,11 @@ mod tests {
             cfg.harness("fx").unwrap().model_args,
             vec!["--model", "{model}"]
         );
+        assert_eq!(
+            cfg.harness("fx").unwrap().models_command,
+            vec!["fx", "models", "--json"]
+        );
+        assert_eq!(cfg.harness("fx").unwrap().models_json_key, "ids");
         // jcode has no positional prompt and no usable resume flag.
         assert_eq!(cfg.harness("jcode").unwrap().prompt, "");
         assert!(cfg.harness("jcode").unwrap().resume_args.is_empty());

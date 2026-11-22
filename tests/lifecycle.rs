@@ -831,6 +831,22 @@ fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
         r#"{"harness":"jsony","models":["a/1","b/2"]}"#
     );
 
+    // A catalog printed as one array under the key (fx's `ids`) reads in
+    // order, not as nothing.
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "\n[harnesses.arrayy]\ncommand = \"echo\"\nprompt = \"\"\n\
+         models_command = [\"printf\", \"{\\\"kind\\\":\\\"models\\\",\\\"ids\\\":[\\\"a/1\\\",\\\"b/2\\\"]}\"]\n\
+         models_json_key = \"ids\"\n",
+    );
+    fs::write(&config, text).unwrap();
+    let (ok, out, err) = p.run(&["models", "arrayy", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        out.trim(),
+        r#"{"harness":"arrayy","models":["a/1","b/2"]}"#
+    );
+
     // Disabling the default harness makes the bare spawn fail loudly rather
     // than fall back to a harness the machine cannot run.
     let mut text = fs::read_to_string(&config).unwrap();

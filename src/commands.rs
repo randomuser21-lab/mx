@@ -310,16 +310,27 @@ pub(crate) fn harness_models(harness: &crate::config::Harness) -> Result<Vec<Str
 /// order, at any depth. A document mx cannot parse yields no names rather
 /// than an error: the harness's own table is not a contract.
 fn json_key_values(text: &str, key: &str) -> Vec<String> {
+    fn push_unique(out: &mut Vec<String>, value: &str) {
+        if !out.iter().any(|seen| seen == value) {
+            out.push(value.to_string());
+        }
+    }
     fn walk(value: &registry::Json, key: &str, out: &mut Vec<String>) {
         match value {
             registry::Json::Object(items) => {
-                if let Some(s) = items
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .and_then(|(_, v)| v.as_str())
-                {
-                    if !out.iter().any(|seen| seen == s) {
-                        out.push(s.to_string());
+                // The key may hold one string (OMP's per-model `selector`) or
+                // the whole catalog as an array (fx's `ids`).
+                if let Some(value) = items.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
+                    match value {
+                        registry::Json::String(s) => push_unique(out, s),
+                        registry::Json::Array(entries) => {
+                            for entry in entries {
+                                if let Some(s) = entry.as_str() {
+                                    push_unique(out, s);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 for (_, child) in items {
