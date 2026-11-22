@@ -76,13 +76,17 @@ pub fn read(root: &Path, slug: &str) -> Option<String> {
     if !meta.file_type().is_file() {
         return None;
     }
-    let mut raw = String::new();
+    // Bytes, not `read_to_string`: the cap can land inside a multibyte
+    // character, and a strict decode of that prefix fails outright, which
+    // silently dropped the whole objective instead of one character.
+    let mut bytes = Vec::new();
     fs::File::open(&path)
         .ok()?
         .take(64 * 1024)
-        .read_to_string(&mut raw)
+        .read_to_end(&mut bytes)
         .ok()?;
-    let text = raw.trim();
+    let raw = String::from_utf8_lossy(&bytes);
+    let text = raw.trim_end_matches('\u{FFFD}').trim();
     if text.is_empty() {
         return Some(String::new());
     }
@@ -188,5 +192,18 @@ mod tests {
         fs::write(&host, "host secret").unwrap();
         std::os::unix::fs::symlink(&host, dir.join("evil.md")).unwrap();
         assert_eq!(read(&root, "evil"), None);
+    }
+
+    #[test]
+    fn a_cut_inside_a_multibyte_character_keeps_the_objective() {
+        let root = temp("utf8-cut");
+        // 40k two-byte characters overflow the 64 KiB read by exactly one
+        // byte, so the cap lands inside the last `é`.
+        let text = "é".repeat(40_000);
+        write(&root, "wide", &text).unwrap();
+        let read_back = read(&root, "wide").expect("the objective must not vanish");
+        assert!(!read_back.contains('\u{FFFD}'), "a half character survived");
+        assert!(read_back.starts_with("é"));
+        assert!(read_back.contains("truncated by mx"));
     }
 }

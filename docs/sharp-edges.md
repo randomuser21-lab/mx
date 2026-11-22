@@ -109,18 +109,27 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   queues the line in the sender's own `sandbox/<name>/MESSAGES.jsonl` beside
   `OUTBOX.jsonl`, and `messages::drain_maildrops` delivers it on the next host
   refresh. The queue is worker-controlled, so the delivered sender is always
-  the record that owns the queue, never the line's `from`; a line for an
-  unknown recipient stays queued instead of being dropped. `mx worker send`
-  from inside a sandbox also skips the record write (`updated`), because the
-  registry lock is a host-side write.
+  the record that owns the queue, never the line's `from`. A drain claims the
+  queue with a rename, parses at most 4 MiB per pass, skips an unterminated
+  line longer than that, drops lines that can never be delivered (bad JSON,
+  no such worker) with one warning, and leaves a batch it cannot requeue on
+  disk under its claimed name; a queue past 64 MiB is ignored. `mx worker
+  send` from inside a sandbox also skips the record write (`updated`), because
+  the registry lock is a host-side write. An unwritable registry takes the
+  same lock-free path on the host, which loses only that timestamp write.
 - Every worker-controlled channel is read defensively: the feed counter refuses
   symlinks and skips a file over 64 MiB instead of walking it, `read_channel`
-  refuses a non-regular file before and after the open, caps one read at
-  4 MiB, and resets a cursor that does not sit on a newline boundary, and
-  `objective::read` reads at most 64 KiB from a regular file. The dashboard
+  refuses a non-regular file before and after the open, parses at most 4 MiB
+  per pass, skips (and advances past) a line longer than that instead of
+  reporting it forever, and resets a cursor that does not sit on a newline
+  boundary, and `objective::read` reads at most 64 KiB from a regular file
+  (bytes, then a lossy decode, so a cut inside a multibyte character keeps the
+  rest instead of dropping the objective). The dashboard
   must never let a worker-chosen path turn a 2 s pass into an unbounded read.
-  `inbox::append_line_path` also refuses a symlinked parent or grandparent: a
-  worker could otherwise point `<dir>/sandbox` at another worker's channel.
+  `inbox::append_line_path` also refuses a symlinked parent or grandparent
+  under a worker's `sandbox/` tree: a worker could otherwise point
+  `<dir>/sandbox` at another worker's channel. Host-owned paths are not
+  checked, so relocating `.multiplexeur` with a symlink still works.
   A cursor is an offset into an append-only file: a rewrite that keeps the
   same length cannot be told apart and is out of contract.
 - The dashboard header appends the orchestrator name after its width

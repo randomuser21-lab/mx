@@ -16,7 +16,7 @@ use crate::inbox::{Options, Outcome};
 use crate::registry::{self, Worker};
 use crate::util::display_safe;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 
@@ -77,28 +77,34 @@ pub fn line(from: &str, to: &str, text: &str) -> String {
 /// file by byte offset and a rewrite would shift it. Called only after a
 /// send succeeded, so the log records what landed, not what was aimed.
 pub fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf, String> {
-    append_to(root, name, from, text).or_else(|first| {
-        // A sandboxed worker cannot write the shared workers directory. Queue
-        // the message beside its own OUTBOX instead; the host drains the
-        // queue on refresh, so a queued line is a pending delivery, not a
-        // failure. Only a queue write that also fails loses the message.
-        let worker = if from.trim().is_empty() {
-            // The bare CLI names no sender; the caller's own identity decides
-            // which queue is writable.
-            crate::worker::caller_identity(root)
-                .and_then(|who| registry::find(root, &who).ok().flatten())
-        } else {
-            registry::find(root, from).ok().flatten()
-        }
-        .ok_or_else(|| first.clone())?;
-        crate::inbox::append_line_path(&maildrop_path(&worker), &line(from, name, text))
-            .map_err(|_| first)
-    })
+    let first = match append_to(root, name, from, text) {
+        Ok(path) => return Ok(path),
+        Err(first) => first,
+    };
+    // A sandboxed worker cannot write the shared workers directory. Queue the
+    // message beside its own OUTBOX instead; the host drains the queue on
+    // refresh, so a queued line is a pending delivery, not a failure.
+    let worker = if from.trim().is_empty() {
+        // The bare CLI names no sender; the caller's own identity decides
+        // which queue is writable.
+        crate::worker::caller_identity(root)
+            .and_then(|who| registry::find(root, &who).ok().flatten())
+    } else {
+        registry::find(root, from).ok().flatten()
+    };
+    let Some(worker) = worker else {
+        return Err(first);
+    };
+    crate::inbox::append_line_path(&maildrop_path(&worker), &line(from, name, text))
+        .map_err(|queue| format!("{first}; queueing it failed too: {queue}"))
 }
 
 fn append_to(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf, String> {
     crate::inbox::append_line_path(&log_path(root, name), &line(from, name, text))
 }
+
+/// Bytes one drain pass reads from a queue before re-streaming the rest.
+const MAILDROP_READ_CAP: usize = 4 << 20;
 
 /// `<worker dir>/sandbox/<component>/MESSAGES.jsonl`: the outbound queue a
 /// sandboxed worker can write. The host moves each line into the recipient's
@@ -111,8 +117,14 @@ pub fn maildrop_path(worker: &Worker) -> PathBuf {
 ///
 /// The queue is worker-controlled, so the sender is taken from the record
 /// that owns the queue, never from the line: a sandboxed worker cannot forge
-/// a message from another name. A line for an unknown recipient, or a line
-/// that cannot be delivered, stays queued.
+/// a message from another name.
+///
+/// Work per pass is bounded: at most [`MAILDROP_READ_CAP`] bytes are parsed at
+/// a time, an unterminated line longer than that is skipped instead of
+/// wedging the queue, and a queue past [`MAILDROP_MAX`] is ignored entirely.
+/// Lines that can never be delivered (bad JSON, unknown recipient) are
+/// dropped with one warning per pass; only a line whose write into the
+/// recipient log failed is put back.
 pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
     // Two hosts (dashboard plus a CLI) must not deliver the same line twice.
     // A sandboxed caller cannot take the lock, and has no queue of its own to
@@ -126,7 +138,19 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_file() || meta.len() > 4 << 20 {
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.len() > MAILDROP_MAX {
+            warn_once(
+                &path,
+                &format!(
+                    "ignoring {} ({} bytes): past the {} byte maildrop limit",
+                    display_safe(&path.display().to_string(), false),
+                    meta.len(),
+                    MAILDROP_MAX
+                ),
+            );
             continue;
         }
         // Claim the queue with a rename: the sender opens the path afresh for
@@ -144,75 +168,184 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
         if fs::rename(&path, &claimed).is_err() {
             continue;
         }
-        // The rename happens before the read, so the size can have changed
-        // since the check above; refuse to load a queue that grew past the cap.
-        match fs::symlink_metadata(&claimed) {
-            Ok(meta) if meta.file_type().is_file() && meta.len() <= 4 << 20 => {}
-            _ => {
-                let _ = fs::rename(&claimed, &path);
-                continue;
-            }
-        }
-        let Ok(mut text) = fs::read_to_string(&claimed) else {
-            let _ = fs::remove_file(&claimed);
+        let Ok(mut file) = fs::File::open(&claimed) else {
+            let _ = fs::rename(&claimed, &path);
             continue;
         };
-        // A sender that had opened the file before the rename writes into the
-        // claimed inode; pick up that tail before the queue is dropped.
-        for _ in 0..2 {
-            match fs::read_to_string(&claimed) {
-                Ok(later) if later.len() > text.len() => text = later,
-                _ => break,
-            }
+        let Ok(claimed_meta) = file.metadata() else {
+            let _ = fs::rename(&claimed, &path);
+            continue;
+        };
+        if !claimed_meta.file_type().is_file() {
+            let _ = fs::rename(&claimed, &path);
+            continue;
         }
-        let mut leftover = String::new();
-        let mut tail = String::new();
-        for raw in text.split_inclusive('\n') {
-            if !raw.ends_with('\n') {
-                // Still being written: an unterminated tail is not a message
-                // yet, the same rule the outbox reader follows.
-                tail.push_str(raw);
+        let size = claimed_meta.len();
+        let cap = MAILDROP_READ_CAP as u64;
+        let mut offset = 0u64;
+        let mut buffer = Vec::new();
+        let mut requeue: Vec<u8> = Vec::new();
+        let mut dropped = 0usize;
+        let mut oversized = 0usize;
+        let mut read_tail = true;
+        loop {
+            if file.seek(std::io::SeekFrom::Start(offset)).is_err() {
                 break;
             }
-            let body = raw.trim_end_matches('\n');
-            if body.is_empty() {
-                continue;
+            buffer.clear();
+            if (&mut file)
+                .take(cap)
+                .read_to_end(&mut buffer)
+                .is_err()
+            {
+                break;
             }
-            let Some((to, message)) = route(body) else {
-                continue;
+            if buffer.is_empty() {
+                read_tail = false;
+                break;
+            }
+            let complete = match buffer.iter().rposition(|b| *b == b'\n') {
+                Some(last) => last + 1,
+                None => 0,
             };
-            let known = workers.iter().any(|w| w.name.as_ref() == to);
-            if !known || append_to(root, &to, &worker.name, &message).is_err() {
-                leftover.push_str(raw);
-                if !raw.ends_with('\n') {
-                    leftover.push('\n');
+            if complete == 0 {
+                if (buffer.len() as u64) < cap {
+                    // EOF on an unterminated line: the sender is mid-write.
+                    requeue.extend_from_slice(&buffer);
+                    offset += buffer.len() as u64;
+                    read_tail = false;
+                    break;
                 }
-            } else {
-                delivered += 1;
+                // One line longer than the cap. Skip to its newline instead
+                // of requeueing it forever: such a line cannot be a message
+                // this tool wrote.
+                let after = offset + buffer.len() as u64;
+                let skipped = skip_to_newline(&mut file);
+                match skipped {
+                    Some(bytes) => {
+                        offset = after + bytes;
+                        oversized += 1;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            for raw in buffer[..complete].split_inclusive(|b| *b == b'\n') {
+                let body = &raw[..raw.len() - 1];
+                let Some((to, message)) = std::str::from_utf8(body).ok().and_then(route) else {
+                    dropped += 1;
+                    continue;
+                };
+                let known = workers.iter().any(|w| w.name.as_ref() == to);
+                if !known {
+                    dropped += 1;
+                } else if append_to(root, &to, &worker.name, &message).is_ok() {
+                    delivered += 1;
+                } else {
+                    requeue.extend_from_slice(raw);
+                }
+            }
+            offset += complete as u64;
+            if complete < buffer.len() {
+                // A partial line at the end of this window: keep it with its
+                // bytes and let the streamed tail follow it.
+                requeue.extend_from_slice(&buffer[complete..]);
+                offset += (buffer.len() - complete) as u64;
+                break;
             }
         }
-        let requeued = leftover.is_empty()
-            || crate::inbox::append_line_path(&path, leftover.trim_end_matches('\n')).is_ok();
-        if !requeued {
+        if dropped > 0 || oversized > 0 {
             crate::log::warning(
                 "messages",
                 &format!(
-                    "could not requeue {} for worker `{}`",
-                    leftover.lines().count(),
+                    "dropped {} undeliverable and {} oversized line(s) from `{}`",
+                    dropped,
+                    oversized,
                     display_safe(&worker.name, false)
                 ),
             );
         }
-        if !tail.is_empty() {
-            // Write the partial line back without adding a newline, so the
-            // sender finishes it in place instead of delivering half a record.
-            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-                let _ = file.write_all(tail.as_bytes());
+        // Write the unread tail back, then stream whatever the parse loop never
+        // reached. Creating the queue for an empty requeue would leave a
+        // durable empty `MESSAGES.jsonl` behind after every delivered message.
+        let unread = size > offset;
+        let requeued = if requeue.is_empty() && !unread {
+            true
+        } else {
+            match fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                Ok(mut out) => {
+                    let wrote = out.write_all(&requeue).is_ok();
+                    let copied = if unread && read_tail {
+                        file.seek(std::io::SeekFrom::Start(offset)).is_ok()
+                            && std::io::copy(&mut file, &mut out).is_ok()
+                    } else {
+                        unread
+                    };
+                    wrote && copied
+                }
+                Err(_) => false,
             }
+        };
+        if requeued {
+            let _ = fs::remove_file(&claimed);
+        } else if !keep_undelivered(&claimed, &path) {
+            // Put nothing at risk: the undelivered batch stays on disk under
+            // the claimed name and the warning names it.
+            crate::log::warning(
+                "messages",
+                &format!(
+                    "could not requeue `{}`; it was kept as {}",
+                    display_safe(&worker.name, false),
+                    display_safe(&claimed.display().to_string(), false)
+                ),
+            );
         }
-        let _ = fs::remove_file(&claimed);
     }
     delivered
+}
+
+/// Move a claimed batch back to the queue path. `false` when even that fails,
+/// in which case the caller must leave the claimed file alone.
+fn keep_undelivered(claimed: &Path, path: &Path) -> bool {
+    fs::rename(claimed, path).is_ok()
+}
+
+/// Bytes one queue may hold before a drain refuses to touch it.
+const MAILDROP_MAX: u64 = 64 << 20;
+
+/// Consume bytes from `file` until (and including) the next newline.
+/// `None` when EOF arrives first.
+fn skip_to_newline(file: &mut fs::File) -> Option<u64> {
+    let mut probe = [0u8; 64 * 1024];
+    let mut skipped = 0u64;
+    loop {
+        let n = file.read(&mut probe).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(pos) = probe[..n].iter().position(|b| *b == b'\n') {
+            return Some(skipped + pos as u64 + 1);
+        }
+        skipped += n as u64;
+    }
+}
+
+/// Warn about one path at most once per process: the dashboard drains on
+/// every refresh, and a permanent condition must not spam the log.
+fn warn_once(path: &Path, message: &str) {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    thread_local! {
+        static WARNED: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+    }
+    let first = WARNED.with(|seen| seen.borrow_mut().insert(path.to_path_buf()));
+    if first {
+        crate::log::warning("messages", message);
+    }
 }
 
 /// `(recipient, text)` from one queued line, or `None` when it is malformed.
@@ -547,6 +680,31 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_past_the_read_cap_drains_in_batches() {
+        let root = temp_root("maildrop-big");
+        let child = worker_in(&root, "child");
+        let lead = worker_in(&root, "lead");
+        let path = maildrop_path(&child);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = "x".repeat(1_500_000);
+        let mut queue = String::new();
+        for n in 0..3 {
+            queue.push_str(&line("child", "lead", &format!("{n}{body}")));
+            queue.push('\n');
+        }
+        fs::write(&path, &queue).unwrap();
+        // One pass reads at most MAILDROP_READ_CAP and re-streams the rest.
+        let first = drain_maildrops(&root, &[child.clone(), lead.clone()]);
+        assert_eq!(first, 2, "only whole lines inside the cap are delivered");
+        assert!(path.exists(), "the unread tail stays queued");
+        let second = drain_maildrops(&root, &[child, lead]);
+        assert_eq!(second, 1);
+        assert!(!path.exists());
+        let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+        assert_eq!(log.lines().count(), 3, "no line lost or duplicated");
+    }
+
+    #[test]
     fn an_unfinished_queue_line_waits_for_its_newline() {
         let root = temp_root("maildrop-partial");
         let child = worker_in(&root, "child");
@@ -584,7 +742,26 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_recipient_stays_queued() {
+    fn a_batch_that_cannot_be_requeued_is_kept_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("maildrop-requeue-fail");
+        let dir = root.join("sandbox/child");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MESSAGES.jsonl");
+        let claimed = dir.join(".draining");
+        fs::write(&claimed, "pending line\n").unwrap();
+        // The directory turns read-only, so neither the queue open nor this
+        // rename can succeed: the caller falls back to warning with the path.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let kept = keep_undelivered(&claimed, &path);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!kept, "the rename must report failure");
+        assert_eq!(fs::read_to_string(&claimed).unwrap(), "pending line\n");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_undeliverable_line_is_dropped_so_the_queue_can_shrink() {
         let root = temp_root("maildrop-unknown");
         let child = worker_in(&root, "child");
         let path = maildrop_path(&child);
@@ -595,6 +772,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(drain_maildrops(&root, std::slice::from_ref(&child)), 0);
-        assert!(path.exists(), "an undeliverable line must not be dropped");
+        assert!(
+            !path.exists(),
+            "a line for a worker that does not exist can never be delivered"
+        );
     }
 }

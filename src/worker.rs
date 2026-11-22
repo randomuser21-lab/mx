@@ -2812,18 +2812,16 @@ pub fn send_as(
         }
         Ok((target, agent.session.clone(), agent))
     };
-    let mut sandboxed = false;
-    let gate = match crate::registry::lock(root) {
-        Ok(_guard) => locate()?,
-        Err(_) => {
-            sandboxed = true;
-            locate()?
-        }
+    // The lock is a host-side write; inside a sandbox it cannot be taken.
+    // Either branch locates the worker, but only the locked one may save.
+    let (gate, lock_free) = match crate::registry::lock(root) {
+        Ok(_guard) => (locate()?, false),
+        Err(_) => (locate()?, true),
     };
     // No lock held here: the 100 ms gap and the tmux forks of a fan-out
     // all overlap in this window.
     gate.0.send_text(&gate.1, text)?;
-    if sandboxed {
+    if lock_free {
         if let Err(e) = crate::messages::append(root, name, from, text) {
             eprintln!("warning: {e}");
         }

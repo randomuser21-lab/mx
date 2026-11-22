@@ -229,18 +229,27 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
             )
         })?;
     }
-    // A worker controls its outbox directory and could point it at another
-    // worker's channel with a directory symlink: the final path would then be
-    // a regular file and every other guard would pass. Refuse a symlinked
-    // parent or grandparent (the `sandbox/<component>` shape).
+    // A worker controls its own `sandbox/<component>` directory and could
+    // point it at another worker's channel with a directory symlink: the
+    // final path would then be a regular file and every other guard would
+    // pass. Refuse that shape only: `<root>/.multiplexeur/workers` is
+    // host-owned, and an operator who relocated the state directory with a
+    // symlink must keep a working message log.
     if let Some(parent) = path.parent() {
-        for dir in [Some(parent), parent.parent()].into_iter().flatten() {
-            if let Ok(meta) = fs::symlink_metadata(dir) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "refusing to append through the symlinked directory {}",
-                        display_safe(&dir.display().to_string(), false)
-                    ));
+        let in_worker_sandbox = parent
+            .parent()
+            .and_then(|grand| grand.file_name())
+            .map(|name| name == "sandbox")
+            .unwrap_or(false);
+        if in_worker_sandbox {
+            for dir in [Some(parent), parent.parent()].into_iter().flatten() {
+                if let Ok(meta) = fs::symlink_metadata(dir) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing to append through the symlinked directory {}",
+                            display_safe(&dir.display().to_string(), false)
+                        ));
+                    }
                 }
             }
         }
@@ -418,38 +427,80 @@ pub(crate) fn read_channel(
             start = Cursor::zero();
         }
     }
-    file.seek(SeekFrom::Start(start.byte_offset))
-        .map_err(|e| {
-            format!(
-                "cannot seek {}: {}",
-                display_safe(&read.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
     // Bounded read: a worker controls this file, and a 4 GiB line with no
-    // newline would otherwise be buffered on the host. A line longer than the
-    // cap is reported instead of silently reading nothing.
+    // newline must not be buffered on the host. A line longer than the cap is
+    // skipped rather than reported forever: leaving the cursor on it made one
+    // oversized report hide every later line and froze the unread badge.
+    const MAX_SKIPS: usize = 64;
     let mut buffer = Vec::new();
-    (&mut file)
-        .take(CHANNEL_READ_CAP)
-        .read_to_end(&mut buffer)
-        .map_err(|e| {
-            format!(
-                "cannot read {}: {}",
+    let mut complete = 0;
+    let mut saw_oversized = false;
+    for _ in 0..MAX_SKIPS {
+        buffer.clear();
+        file.seek(SeekFrom::Start(start.byte_offset))
+            .map_err(|e| {
+                format!(
+                    "cannot seek {}: {}",
+                    display_safe(&read.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )
+            })?;
+        (&mut file)
+            .take(CHANNEL_READ_CAP)
+            .read_to_end(&mut buffer)
+            .map_err(|e| {
+                format!(
+                    "cannot read {}: {}",
+                    display_safe(&read.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )
+            })?;
+        complete = match buffer.iter().rposition(|b| *b == b'\n') {
+            Some(last) => last + 1,
+            None => 0,
+        };
+        if complete > 0 || buffer.len() as u64 <= CHANNEL_READ_CAP / 2 {
+            break;
+        }
+        // The whole prefix is one unterminated line: swallow it, up to the
+        // next newline, in fixed-size chunks.
+        let mut skipped = 0u64;
+        let mut found = false;
+        let mut probe = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut probe).map_err(|e| {
+                format!(
+                    "cannot read {}: {}",
+                    display_safe(&read.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            if let Some(pos) = probe[..n].iter().position(|b| *b == b'\n') {
+                skipped += pos as u64 + 1;
+                found = true;
+                break;
+            }
+            skipped += n as u64;
+        }
+        if !found {
+            // EOF inside the oversized line: there is nothing after it yet.
+            warnings.push(format!(
+                "{}: the next line is longer than {} bytes and has no end; nothing read",
                 display_safe(&read.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    let capped = (start.byte_offset + buffer.len() as u64) < size;
-    // A line counts only once its newline arrived: the writer may be halfway
-    // through writing the last one.
-    let complete = match buffer.iter().rposition(|b| *b == b'\n') {
-        Some(last) => last + 1,
-        None => 0,
-    };
-    if capped && complete == 0 && !buffer.is_empty() {
+                CHANNEL_READ_CAP
+            ));
+            break;
+        }
+        start.byte_offset += buffer.len() as u64 + skipped;
+        start.last_line += 1;
+        saw_oversized = true;
+    }
+    if saw_oversized {
         warnings.push(format!(
-            "{}: the next line is longer than {} bytes; nothing read",
+            "{}: skipped a line longer than {} bytes",
             display_safe(&read.display().to_string(), false),
             CHANNEL_READ_CAP
         ));
@@ -782,6 +833,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replay.lines.len(), 2);
+        assert!(read_now(&root, &w).lines.is_empty());
+    }
+
+    #[test]
+    fn an_oversized_line_is_skipped_not_wedged() {
+        let root = project("oversized");
+        let w = worker(&root, "w");
+        let mut big = String::from("{\"n\":0,\"blob\":\"");
+        big.push_str(&"x".repeat(CHANNEL_READ_CAP as usize));
+        big.push_str("\"}\n");
+        append(&w, &big);
+        append(&w, "{\"n\":1}\n");
+        let outcome = read_now(&root, &w);
+        assert_eq!(outcome.lines.len(), 1, "{:?}", outcome.warnings);
+        assert_eq!(outcome.lines[0].text, "{\"n\":1}");
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("skipped a line longer")),
+            "{:?}",
+            outcome.warnings
+        );
+        // The cursor moved past the oversized line: a second read has nothing.
         assert!(read_now(&root, &w).lines.is_empty());
     }
 

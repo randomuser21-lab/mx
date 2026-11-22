@@ -52,7 +52,8 @@ struct Channels {
 /// recording it costs no allocation on the per-worker path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cost {
-    /// `stat` calls (`fs::metadata`), one per channel per worker by design.
+    /// `lstat` calls (`fs::symlink_metadata`), one per channel per worker by
+    /// design: the path itself must be checked, not only its target.
     pub stats: usize,
     /// Files actually opened, including the whole-file read of a recount.
     pub opened: usize,
