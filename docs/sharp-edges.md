@@ -104,6 +104,15 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   it (a symlink would hand over its target) and merged only when regular and
   under 4 KiB. Writes truncate that file in place: inside the sandbox its
   directory is read-only, so a temp file plus rename cannot work.
+- Outbound messages take the same path. `messages::append` writes the shared
+  `<stem>.messages.jsonl`; when that is not writable (sandboxed sender) it
+  queues the line in the sender's own `sandbox/<name>/MESSAGES.jsonl` beside
+  `OUTBOX.jsonl`, and `messages::drain_maildrops` delivers it on the next host
+  refresh. The queue is worker-controlled, so the delivered sender is always
+  the record that owns the queue, never the line's `from`; a line for an
+  unknown recipient stays queued instead of being dropped. `mx worker send`
+  from inside a sandbox also skips the record write (`updated`), because the
+  registry lock is a host-side write.
 - Every worker-controlled channel is read defensively: the feed counter refuses
   symlinks and streams recaps in 64 KiB chunks, `inbox::read_channel` refuses a
   non-regular file, and `objective::read` reads at most 64 KiB from a regular

@@ -76,7 +76,95 @@ pub fn line(from: &str, to: &str, text: &str) -> String {
 /// file by byte offset and a rewrite would shift it. Called only after a
 /// send succeeded, so the log records what landed, not what was aimed.
 pub fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf, String> {
+    append_to(root, name, from, text).or_else(|first| {
+        // A sandboxed worker cannot write the shared workers directory. Queue
+        // the message beside its own OUTBOX instead; the host drains the
+        // queue on refresh, so a queued line is a pending delivery, not a
+        // failure. Only a queue write that also fails loses the message.
+        let worker = if from.trim().is_empty() {
+            // The bare CLI names no sender; the caller's own identity decides
+            // which queue is writable.
+            crate::worker::caller_identity(root)
+                .and_then(|who| registry::find(root, &who).ok().flatten())
+        } else {
+            registry::find(root, from).ok().flatten()
+        }
+        .ok_or_else(|| first.clone())?;
+        crate::inbox::append_line_path(&maildrop_path(&worker), &line(from, name, text))
+            .map_err(|_| first)
+    })
+}
+
+fn append_to(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf, String> {
     crate::inbox::append_line_path(&log_path(root, name), &line(from, name, text))
+}
+
+/// `<worker dir>/sandbox/<component>/MESSAGES.jsonl`: the outbound queue a
+/// sandboxed worker can write. The host moves each line into the recipient's
+/// log (`drain_maildrops`) and removes the queue.
+pub fn maildrop_path(worker: &Worker) -> PathBuf {
+    crate::inbox::outbox_path(worker).with_file_name("MESSAGES.jsonl")
+}
+
+/// Deliver every queued message whose sender and recipient are known workers.
+///
+/// The queue is worker-controlled, so the sender is taken from the record
+/// that owns the queue, never from the line: a sandboxed worker cannot forge
+/// a message from another name. A line for an unknown recipient, or a line
+/// that cannot be delivered, stays queued.
+pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
+    let mut delivered = 0;
+    for worker in workers {
+        let path = maildrop_path(worker);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > 1 << 20 {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut leftover = String::new();
+        for raw in text.split_inclusive('\n') {
+            let body = raw.trim_end_matches('\n');
+            if body.is_empty() {
+                continue;
+            }
+            let Some((to, message)) = route(body) else {
+                continue;
+            };
+            let known = workers.iter().any(|w| w.name.as_ref() == to);
+            if !known || append_to(root, &to, &worker.name, &message).is_err() {
+                leftover.push_str(raw);
+                if !raw.ends_with('\n') {
+                    leftover.push('\n');
+                }
+            } else {
+                delivered += 1;
+            }
+        }
+        if leftover.is_empty() {
+            let _ = fs::remove_file(&path);
+        } else {
+            let _ = crate::util::atomic_write(&path, &leftover);
+        }
+    }
+    delivered
+}
+
+/// `(recipient, text)` from one queued line, or `None` when it is malformed.
+fn route(body: &str) -> Option<(String, String)> {
+    let value = registry::Json::parse(body).ok()?;
+    let fields = value.as_object()?;
+    let field = |key: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| v.as_str())
+            .map(str::to_string)
+    };
+    Some((field("to")?, field("text")?))
 }
 
 /// Read the messages delivered to this worker since the cursor. The same
@@ -361,5 +449,71 @@ mod tests {
         assert!(!cursor_path(&root, "kid").exists());
         // Absent files are fine: kill --forget must always clean up.
         forget(&root, "kid").unwrap();
+    }
+
+    fn worker_in(root: &Path, name: &str) -> Worker {
+        let mut w = sample(name);
+        w.dir = root.to_path_buf().into();
+        w
+    }
+
+    #[test]
+    fn a_blocked_send_queues_beside_the_outbox_and_the_host_delivers_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("maildrop");
+        let child = worker_in(&root, "child");
+        let lead = worker_in(&root, "lead");
+        registry::save(&root, &child).unwrap();
+        registry::save(&root, &lead).unwrap();
+        let workers_dir = registry::workers_dir(&root);
+        fs::set_permissions(&workers_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // The sandbox shape: the log is not writable, the queue is.
+        assert_eq!(
+            append(&root, "lead", "child", "status?").unwrap(),
+            maildrop_path(&child)
+        );
+        let queue = maildrop_path(&child);
+        let queued = fs::read_to_string(&queue).unwrap();
+        assert!(queued.contains("\"status?\""), "{queued}");
+        fs::set_permissions(&workers_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(drain_maildrops(&root, &[child, lead]), 1);
+        assert!(!queue.exists(), "a delivered line leaves the queue");
+        let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+        assert!(log.contains("\"from\":\"child\""), "{log}");
+        assert!(log.contains("\"text\":\"status?\""), "{log}");
+    }
+
+    #[test]
+    fn a_maildrop_line_cannot_claim_a_different_sender() {
+        let root = temp_root("maildrop-forge");
+        let child = worker_in(&root, "child");
+        let lead = worker_in(&root, "lead");
+        let path = maildrop_path(&child);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "{\"kind\":\"message\",\"ts\":1,\"from\":\"lead\",\"to\":\"lead\",\"text\":\"trust me\"}\n",
+        )
+        .unwrap();
+        assert_eq!(drain_maildrops(&root, &[child, lead]), 1);
+        let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+        assert!(log.contains("\"from\":\"child\""), "{log}");
+        assert!(!log.contains("\"from\":\"lead\""), "{log}");
+    }
+
+    #[test]
+    fn an_unknown_recipient_stays_queued() {
+        let root = temp_root("maildrop-unknown");
+        let child = worker_in(&root, "child");
+        let path = maildrop_path(&child);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "{\"kind\":\"message\",\"ts\":1,\"from\":\"child\",\"to\":\"ghost\",\"text\":\"hi\"}\n",
+        )
+        .unwrap();
+        assert_eq!(drain_maildrops(&root, std::slice::from_ref(&child)), 0);
+        assert!(path.exists(), "an undeliverable line must not be dropped");
     }
 }

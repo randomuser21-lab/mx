@@ -1742,6 +1742,9 @@ pub fn refresh_statuses(
     // The caller already holds the records, so merging in place avoids a
     // second full registry parse on every refresh.
     crate::registry::merge_status_channels_into(root, workers, complete);
+    // A sandboxed worker queues outbound messages beside its OUTBOX; deliver
+    // them now that the caller has the records to validate the recipient.
+    crate::messages::drain_maildrops(root, workers);
     // Query each recorded server once. A record with an empty socket is the
     // pre-migration shared server, not whatever socket this process resolved.
     let mut sockets: Vec<String> = workers.iter().map(|w| tmux_for(w).socket).collect();
@@ -2792,8 +2795,11 @@ pub fn send_as(
     if text.trim().is_empty() {
         return Err("message cannot be empty".to_string());
     }
-    let gate = {
-        let _lock = crate::registry::lock(root)?;
+    // Inside a sandbox the state directory is read-only, so the lock cannot
+    // be taken. That is the shape of a worker messaging its parent: fall back
+    // to a lock-free send that leaves the record alone and queues the log
+    // line in the worker's maildrop (see `messages::append`).
+    let locate = || -> Result<(Tmux, Box<str>, Worker), String> {
         let agent = crate::registry::find(root, name)?.ok_or_else(|| {
             format!("worker `{}` does not exist", display_safe(name, false))
         })?;
@@ -2804,11 +2810,25 @@ pub fn send_as(
                 display_safe(&agent.name, false)
             ));
         }
-        (target, agent.session.clone())
+        Ok((target, agent.session.clone(), agent))
+    };
+    let mut sandboxed = false;
+    let gate = match crate::registry::lock(root) {
+        Ok(_guard) => locate()?,
+        Err(_) => {
+            sandboxed = true;
+            locate()?
+        }
     };
     // No lock held here: the 100 ms gap and the tmux forks of a fan-out
     // all overlap in this window.
     gate.0.send_text(&gate.1, text)?;
+    if sandboxed {
+        if let Err(e) = crate::messages::append(root, name, from, text) {
+            eprintln!("warning: {e}");
+        }
+        return Ok(gate.2);
+    }
     let _lock = crate::registry::lock(root)?;
     let mut agent = crate::registry::find(root, name)?.ok_or_else(|| {
         // Killed while the text was typing. The text may be sitting in a
