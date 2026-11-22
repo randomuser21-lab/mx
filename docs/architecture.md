@@ -1,6 +1,6 @@
 # Architecture
 
-mx is a dependency-free Rust binary (~26.6k lines across `src/`, plus a ~5.1k-line
+mx is a dependency-free Rust binary (~27.5k lines across `src/`, plus a ~5.2k-line
 integration suite) that starts and supervises coding harnesses in tmux and
 renders a dashboard above them. This page is the map: read the flow, then only
 the module your task names. You should not need to read a source file end to
@@ -63,7 +63,7 @@ around the function, not the file.
 | `src/skill.rs` | 49 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
 | `src/dashboard.rs` | 601 | the dashboard loop: refresh thread, recycle channel, preview timing, key/action bridge | changing what a tick does or how the list is refreshed |
 | `src/tui.rs` | 2333 | dashboard `App` state, `handle_key`, filter/confirm/new/log screens, preview scroll | changing keys, state, or screen flow |
-| `src/tui/paint.rs` | 1438 | `compose`/`paint`, every row and overlay painter, `Frame` diffing | changing the dashboard layout or styling |
+| `src/tui/paint.rs` | 1490 | `compose`/`paint`, every row and overlay painter, `Frame` diffing | changing the dashboard layout or styling |
 | `src/term.rs` | 641 | raw `/dev/tty`: ioctl size, `poll` wait, ANSI/width handling | changing terminal input and output |
 | `src/worker.rs` | 2911 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; lock-free send for a sandboxed caller; caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
 | `src/registry.rs` | 2532 | `Worker` record, JSON store, flock, tree order, legacy records, status channels | changing the record shape, listing, ordering, persistence, or self-reports |
@@ -75,9 +75,9 @@ around the function, not the file.
 | `src/mcpconfig.rs` | 2330 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy.rs` | 413 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
 | `src/sandbox.rs` | 1180 | bubblewrap profile parsing and argv construction; binds one tmux socket and one status channel | changing isolation, mounts, network, or socket masking |
-| `src/inbox.rs` | 832 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor, path-safe channel names | changing worker reporting or cursor semantics |
-| `src/messages.rs` | 519 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a sandboxed sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
-| `src/feed.rs` | 464 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |
+| `src/inbox.rs` | 932 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor, path-safe channel names | changing worker reporting or cursor semantics |
+| `src/messages.rs` | 556 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a sandboxed sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
+| `src/feed.rs` | 459 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |
 | `src/objective.rs` | 192 | shared objective document: slug, `.multiplexeur/objectives/<slug>.md`, bounded brief text | changing how a team shares one goal |
 | `src/prime.rs` | 803 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
 | `src/util.rs` | 1119 | slug, fnv1a, atomic write (mode-preserving), shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |

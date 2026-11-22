@@ -22,6 +22,8 @@ use crate::registry::Worker;
 /// more than this between two refreshes costs one full recount instead of a
 /// longer read, so a runaway file cannot stall the refresh thread.
 const MAX_DELTA: u64 = 1 << 20;
+/// A recount walks the whole file; beyond this it is not a feed.
+const MAX_RECOUNT: u64 = 64 << 20;
 
 /// One worker's channels, as the refresh pass reports them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,15 +195,20 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     if len == previous.bytes {
         return (previous, cost);
     }
+    // A file this large is not a feed mx wrote; refuse to walk it on a 2 s
+    // pass rather than stall the dashboard on a 10 GiB log.
+    if len > MAX_RECOUNT {
+        return (previous, cost);
+    }
     if len < previous.bytes || (len - previous.bytes) > MAX_DELTA {
-        return recount(path, len, cost);
+        return recount(path, previous, cost);
     }
     let Ok(mut file) = fs::File::open(path) else {
         return (previous, cost);
     };
     cost.opened += 1;
     if file.seek(SeekFrom::Start(previous.bytes)).is_err() {
-        return recount(path, len, cost);
+        return recount(path, previous, cost);
     }
     let delta = len - previous.bytes;
     let mut added = Vec::with_capacity(delta as usize);
@@ -218,15 +225,11 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     )
 }
 
-fn recount(path: &Path, len: u64, mut cost: Cost) -> (Counted, Cost) {
+fn recount(path: &Path, previous: Counted, mut cost: Cost) -> (Counted, Cost) {
+    // A failed open or read must not be memoised: caching `len` with zero
+    // lines would hide the worker's unread badge until the file grew again.
     let Ok(file) = fs::File::open(path) else {
-        return (
-            Counted {
-                bytes: len,
-                lines: 0,
-            },
-            cost,
-        );
+        return (previous, cost);
     };
     cost.opened += 1;
     // Stream, never buffer: the file is worker-controlled and may be large.
@@ -241,15 +244,7 @@ fn recount(path: &Path, len: u64, mut cost: Cost) -> (Counted, Cost) {
                 bytes += n as u64;
                 lines += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
             }
-            Err(_) => {
-                return (
-                    Counted {
-                        bytes: len,
-                        lines: 0,
-                    },
-                    cost,
-                )
-            }
+            Err(_) => return (previous, cost),
         }
     }
     // Trust the bytes actually read over the `stat` that preceded them: the

@@ -114,10 +114,17 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   from inside a sandbox also skips the record write (`updated`), because the
   registry lock is a host-side write.
 - Every worker-controlled channel is read defensively: the feed counter refuses
-  symlinks and streams recaps in 64 KiB chunks, `inbox::read_channel` refuses a
-  non-regular file, and `objective::read` reads at most 64 KiB from a regular
-  file. The dashboard must never let a worker-chosen path turn a 2 s pass into
-  an unbounded read.
+  symlinks and skips a file over 64 MiB instead of walking it, `read_channel`
+  refuses a non-regular file before and after the open, caps one read at
+  4 MiB, and resets a cursor that does not sit on a newline boundary, and
+  `objective::read` reads at most 64 KiB from a regular file. The dashboard
+  must never let a worker-chosen path turn a 2 s pass into an unbounded read.
+  `inbox::append_line_path` also refuses a symlinked parent or grandparent: a
+  worker could otherwise point `<dir>/sandbox` at another worker's channel.
+- The dashboard header appends the orchestrator name after its width
+  accounting, so it is sanitized explicitly; every other row goes through
+  `Line::push_data`. `wrap` measures indentation in characters, not bytes: a
+  U+3000 indent was swallowing the first words of a task line.
 
 ## Text, slugs, records
 

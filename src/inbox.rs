@@ -229,6 +229,22 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
             )
         })?;
     }
+    // A worker controls its outbox directory and could point it at another
+    // worker's channel with a directory symlink: the final path would then be
+    // a regular file and every other guard would pass. Refuse a symlinked
+    // parent or grandparent (the `sandbox/<component>` shape).
+    if let Some(parent) = path.parent() {
+        for dir in [Some(parent), parent.parent()].into_iter().flatten() {
+            if let Ok(meta) = fs::symlink_metadata(dir) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to append through the symlinked directory {}",
+                        display_safe(&dir.display().to_string(), false)
+                    ));
+                }
+            }
+        }
+    }
     // A worker controls its outbox directory. Refuse a symlink or any other
     // non-regular entry instead of appending through it.
     if let Ok(meta) = fs::symlink_metadata(path) {
@@ -349,16 +365,22 @@ pub(crate) fn read_channel(
                 display_safe(&e.to_string(), false)
             )
         })?;
-    let size = file
-        .metadata()
-        .map_err(|e| {
-            format!(
-                "cannot stat {}: {}",
-                display_safe(&read.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?
-        .len();
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "cannot stat {}: {}",
+            display_safe(&read.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    // The path was checked before the open; check the opened inode too, so a
+    // swap to a device between the two calls cannot stream it.
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to read {}: not a regular file",
+            display_safe(&read.display().to_string(), false)
+        ));
+    }
+    let size = meta.len();
     if start.byte_offset > size {
         // The file was replaced or truncated: the stored position no
         // longer means anything, so restart from the beginning.
@@ -368,6 +390,23 @@ pub(crate) fn read_channel(
         ));
         start = Cursor::zero();
     }
+    if 0 < start.byte_offset && start.byte_offset <= size {
+        // An opaque cursor from another channel, or a hand-edited one, can
+        // land mid-line. Starting there fabricates a record out of the tail of
+        // the previous line, so only a newline boundary is a usable position.
+        let mut probe = [0u8; 1];
+        let edge = file
+            .seek(SeekFrom::Start(start.byte_offset - 1))
+            .and_then(|_| file.read_exact(&mut probe))
+            .is_ok();
+        if edge && probe[0] != b'\n' {
+            warnings.push(format!(
+                "{}: cursor is not at a line boundary, reset",
+                display_safe(&read.display().to_string(), false)
+            ));
+            start = Cursor::zero();
+        }
+    }
     file.seek(SeekFrom::Start(start.byte_offset))
         .map_err(|e| {
             format!(
@@ -376,8 +415,13 @@ pub(crate) fn read_channel(
                 display_safe(&e.to_string(), false)
             )
         })?;
+    // Bounded read: a worker controls this file, and a 4 GiB line with no
+    // newline would otherwise be buffered on the host. A line longer than the
+    // cap is reported instead of silently reading nothing.
     let mut buffer = Vec::new();
-    file.read_to_end(&mut buffer)
+    (&mut file)
+        .take(CHANNEL_READ_CAP)
+        .read_to_end(&mut buffer)
         .map_err(|e| {
             format!(
                 "cannot read {}: {}",
@@ -385,12 +429,20 @@ pub(crate) fn read_channel(
                 display_safe(&e.to_string(), false)
             )
         })?;
+    let capped = (start.byte_offset + buffer.len() as u64) < size;
     // A line counts only once its newline arrived: the writer may be halfway
     // through writing the last one.
     let complete = match buffer.iter().rposition(|b| *b == b'\n') {
         Some(last) => last + 1,
         None => 0,
     };
+    if capped && complete == 0 && !buffer.is_empty() {
+        warnings.push(format!(
+            "{}: the next line is longer than {} bytes; nothing read",
+            display_safe(&read.display().to_string(), false),
+            CHANNEL_READ_CAP
+        ));
+    }
     let mut lines = Vec::new();
     let mut number = start.last_line + 1;
     for chunk in buffer[..complete].split_inclusive(|b| *b == b'\n') {
@@ -484,6 +536,10 @@ fn save_cursor(root: &Path, cursor_file: &Path, cursor: Cursor) -> Result<(), St
 
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Most bytes one channel read will pull in: enough for thousands of result
+/// lines, small enough that a hostile file cannot exhaust the host.
+const CHANNEL_READ_CAP: u64 = 4 << 20;
 
 fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -719,6 +775,35 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_inside_a_line_restarts_from_zero() {
+        let root = project("midline");
+        let w = worker(&root, "w");
+        append(&w, "{\"n\":1}\n{\"n\":2}\n");
+        // Offset 2 lands inside the first record: a hand-edited or foreign
+        // cursor. Reading from there would fabricate a partial line.
+        let outcome = read(
+            &root,
+            &w,
+            &Options {
+                since: Some(Cursor {
+                    byte_offset: 2,
+                    last_line: 1,
+                }),
+                reset: false,
+                persist: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.lines.len(), 2);
+        assert_eq!(outcome.lines[0].number, 1);
+        assert!(
+            outcome.warnings.iter().any(|w| w.contains("line boundary")),
+            "{:?}",
+            outcome.warnings
+        );
+    }
+
+    #[test]
     fn a_corrupt_cursor_file_starts_over_with_a_warning() {
         let root = project("corrupt");
         let w = worker(&root, "w");
@@ -828,5 +913,20 @@ mod tests {
         let err = append_line_path(&link, "{}").expect_err("a symlink must not be appended to");
         assert!(err.contains("not a regular file"), "{err}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn append_refuses_a_symlinked_parent_directory() {
+        let root = project("append-dirlink");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let sandbox = root.join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        let child = sandbox.join("alpha");
+        std::os::unix::fs::symlink(&elsewhere, &child).unwrap();
+        let err = append_line_path(&child.join("OUTBOX.jsonl"), "{}")
+            .expect_err("a symlinked directory must not be appended through");
+        assert!(err.contains("symlinked directory"), "{err}");
+        assert!(!elsewhere.join("OUTBOX.jsonl").exists());
     }
 }

@@ -90,10 +90,16 @@ fn draw_header(frame: &mut Frame, app: &App, width: usize) {
     left.push_data(&format!("{}{}", BOLD, ACCENT), "multiplexeur");
     left.push(MUTED, "  ");
     left.push_data(MUTED, &shorten_path(&app.root.display().to_string(), width / 3));
+    // The orchestrator name comes from config, the environment or a tmux
+    // session name; it is appended below `Line::finish`, after the width
+    // accounting, so an embedded escape would reach the terminal verbatim.
     let right = if app.orchestrator.is_empty() {
         format!("workers {}", app.workers.len())
     } else {
-        format!("orchestrator {}", app.orchestrator)
+        format!(
+            "orchestrator {}",
+            crate::util::sanitize_terminal_text(&app.orchestrator)
+        )
     };
     let right_w = display_width(&right);
     // Only show the right-hand label when it cannot collide with the path.
@@ -540,10 +546,21 @@ fn draw_agents(
         let bg = if is_sel { SEL_BG } else { "" };
         let status = agent.status_label();
         let (dot, color) = status_style(status);
+        // An unknown status comes straight from the record, so it can carry a
+        // tab or a newline that `push_data` will render as spaces; measure the
+        // text it will actually draw.
+        let status = crate::util::sanitize_terminal_text(status);
         // The age is when the worker was created, the same clock the preview
         // shows. `updated` moves on every status write, so using it here made
         // the column jump back to "now" each time an agent reported anything.
-        let right = format!("{} · {}", agent.harness, human_age(agent.created));
+        // `push_data` sanitizes on the way to the row, but the columns are
+        // reserved from the raw text: a tab or newline in a record would
+        // reserve nothing and then render as spaces.
+        let right = format!(
+            "{} · {}",
+            crate::util::sanitize_terminal_text(&agent.harness),
+            human_age(agent.created)
+        );
         let mut line = Line::new(width);
         let info = tree_at(i);
         line.push(bg, " ");
@@ -584,7 +601,7 @@ fn draw_agents(
         // Reserve the right column, the badge, their separating spaces and the
         // status word before the name, so a long name can never push any of
         // them off the row.
-        let status_w = display_width(status) + 1;
+        let status_w = display_width(&status) + 1;
         let room = width.saturating_sub(line.used + right_w + 3 + badge_w + status_w);
         let mut name = Line::new(room);
         name.push_data(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &agent.name);
@@ -1379,13 +1396,17 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
             continue;
         }
         // Preserve indentation: tasks often contain code blocks and lists.
-        let indent_len = expanded.len() - expanded.trim_start().len();
+        // Measure in characters, not bytes: a U+3000 or a no-break space is
+        // several bytes but one character, and slicing by the byte offset
+        // swallowed the first words of the line.
+        let trimmed = expanded.trim_start();
+        let indent_len = expanded.chars().count() - trimmed.chars().count();
         let indent: String = expanded
             .chars()
             .take(indent_len.min(width.saturating_sub(1)))
             .collect();
         let indent_w = display_width(&indent);
-        let body = expanded[indent.len()..].trim_end();
+        let body = trimmed.trim_end();
         let mut line = indent.clone();
         let mut used = indent_w;
         for word in body.split_whitespace() {
@@ -1436,4 +1457,35 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_multibyte_indent_keeps_every_word() {
+        // U+3000 is three bytes and one character: measuring the indent in
+        // bytes made `wrap` treat the first two characters of the body as
+        // indentation and glue the words together.
+        assert_eq!(wrap("\u{3000}ab cd", 40), vec!["\u{3000}ab cd".to_string()]);
+    }
+
+    #[test]
+    fn an_ascii_indent_is_preserved() {
+        assert_eq!(wrap("    one two", 40), vec!["    one two".to_string()]);
+    }
+
+    #[test]
+    fn a_long_indent_does_not_hide_the_body() {
+        // A body token wider than the room left after the indent is split
+        // across rows, but no character may go missing.
+        let wrapped = wrap("        deep", 6);
+        let joined: String = wrapped
+            .join("")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(joined.ends_with("deep"), "{wrapped:?}");
+    }
 }

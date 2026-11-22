@@ -113,18 +113,48 @@ pub fn maildrop_path(worker: &Worker) -> PathBuf {
 /// a message from another name. A line for an unknown recipient, or a line
 /// that cannot be delivered, stays queued.
 pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
+    // Two hosts (dashboard plus a CLI) must not deliver the same line twice.
+    // A sandboxed caller cannot take the lock, and has no queue of its own to
+    // drain, so it simply skips.
+    let Ok(_lock) = crate::registry::lock(root) else {
+        return 0;
+    };
     let mut delivered = 0;
-    for worker in workers {
+    for (index, worker) in workers.iter().enumerate() {
         let path = maildrop_path(worker);
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_file() || meta.len() > 1 << 20 {
+        if !meta.file_type().is_file() || meta.len() > 4 << 20 {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
+        // Claim the queue with a rename: the sender opens the path afresh for
+        // every line, so anything it appends after this point lands in a new
+        // file and is left for the next drain. Reading and then rewriting the
+        // shared path instead lost any line appended in between.
+        let claimed = path.with_file_name(format!(
+            ".{}.draining-{}-{}",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            std::process::id(),
+            index
+        ));
+        if fs::rename(&path, &claimed).is_err() {
+            continue;
+        }
+        let Ok(mut text) = fs::read_to_string(&claimed) else {
+            let _ = fs::remove_file(&claimed);
             continue;
         };
+        // A sender that had opened the file before the rename writes into the
+        // claimed inode; pick up that tail before the queue is dropped.
+        for _ in 0..2 {
+            match fs::read_to_string(&claimed) {
+                Ok(later) if later.len() > text.len() => text = later,
+                _ => break,
+            }
+        }
         let mut leftover = String::new();
         for raw in text.split_inclusive('\n') {
             let body = raw.trim_end_matches('\n');
@@ -144,11 +174,18 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
                 delivered += 1;
             }
         }
-        if leftover.is_empty() {
-            let _ = fs::remove_file(&path);
-        } else {
-            let _ = crate::util::atomic_write(&path, &leftover);
+        if !leftover.is_empty()
+            && crate::inbox::append_line_path(&path, &leftover).is_err()
+        {
+            crate::log::warning(
+                "messages",
+                &format!(
+                "could not requeue {} for worker `{}`",
+                leftover.lines().count(),
+                display_safe(&worker.name, false)
+            ));
         }
+        let _ = fs::remove_file(&claimed);
     }
     delivered
 }
