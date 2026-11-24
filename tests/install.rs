@@ -397,6 +397,38 @@ fn opencode_spawn_writes_a_per_worker_config_and_types_the_task() {
     assert!(!p.dir.join("opencode.json").exists());
 }
 
+/// OpenCode discovers configuration by walking up from the directory it starts
+/// in, so a worker started with `-d DIR` in another tree must get its server
+/// entry there. Writing it at the project root left that worker with no mx
+/// tools at all.
+#[test]
+fn opencode_worker_in_another_directory_gets_its_own_config() {
+    let p = Project::new("opencode-dir");
+    let other = p.dir.join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    let dir = other.to_str().unwrap();
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "oc",
+        "--harness",
+        "opencode",
+        "--task",
+        "x",
+        "-d",
+        dir,
+    ]);
+    assert!(ok, "{err}");
+    let cfg = other.join(".opencode/opencode.json");
+    let text = fs::read_to_string(&cfg).unwrap_or_else(|e| panic!("{}: {e}", cfg.display()));
+    assert!(text.contains("{env:MX_AGENT}"), "{text}");
+    assert!(text.contains(&other.display().to_string()), "{text}");
+    // The project root is not this worker's working directory: no config there.
+    assert!(!p.dir.join(".opencode/opencode.json").exists());
+    assert!(!p.dir.join("opencode.json").exists());
+}
+
 #[test]
 fn install_help_names_opencode() {
     let p = Project::new("opencode-help");

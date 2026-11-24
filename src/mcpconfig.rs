@@ -1140,13 +1140,8 @@ pub(crate) fn opencode_config_home() -> PathBuf {
 /// to the first one's identity. Identity therefore rides in `environment`,
 /// which each worker's own process fills in, and `command` carries only
 /// `--root`.
-fn opencode_mcp_entry(mx: &str, root: &Path) -> Json {
-    let env_var = |name: &str, value: &str| {
-        (
-            name.to_string(),
-            Json::String(format!("{value}{{env:{name}}}")),
-        )
-    };
+fn opencode_mcp_entry(mx: &str, root: &Path, dir: &Path) -> Json {
+    let env_var = |name: &str| (name.to_string(), Json::String(format!("{{env:{name}}}")));
     Json::Object(vec![
         ("type".into(), Json::String("local".into())),
         (
@@ -1158,9 +1153,10 @@ fn opencode_mcp_entry(mx: &str, root: &Path) -> Json {
                 Json::String(root.display().to_string()),
             ]),
         ),
-        // A worker's own directory, which is where it works; OpenCode resolves
-        // a relative cwd from the workspace anyway.
-        ("cwd".into(), Json::String(root.display().to_string())),
+        // The directory the worker works in, which is where OpenCode looks for
+        // configuration: a worker started with `-d DIR` in another tree must
+        // still resolve this entry.
+        ("cwd".into(), Json::String(dir.display().to_string())),
         (
             "environment".into(),
             Json::Object(vec![
@@ -1168,11 +1164,11 @@ fn opencode_mcp_entry(mx: &str, root: &Path) -> Json {
                 // environment, which is the worker's: a spawn exports all of
                 // these, and a plain `opencode` session has none of them, so
                 // the reference resolves empty instead of failing the server.
-                env_var("MX_PROJECT", ""),
-                env_var("MX_AGENT", ""),
-                env_var("MX_PARENT", ""),
-                env_var("MX_TMUX_SOCKET", ""),
-                env_var("MX_TOOLS", ""),
+                env_var("MX_PROJECT"),
+                env_var("MX_AGENT"),
+                env_var("MX_PARENT"),
+                env_var("MX_TMUX_SOCKET"),
+                env_var("MX_TOOLS"),
             ]),
         ),
         // `wait_workers` blocks server-side for up to 120 s, so a shorter
@@ -1244,8 +1240,12 @@ const OPENCODE_PROJECT_CONFIG: &str = ".opencode/opencode.json";
 /// project's shared `opencode.json` — and the entry is identical for every
 /// worker anyway, since identity travels through the environment.
 pub(crate) fn opencode_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
-    let file = ctx.root.join(OPENCODE_PROJECT_CONFIG);
-    write_opencode_config(&file, &ctx.mx(), ctx.root)?;
+    // OpenCode reads the configuration of the directory it starts in and does
+    // not walk up (measured on 2.3.2: a worker in `sub/dir` sees no
+    // `opencode.json` at the project root), so the file belongs beside the
+    // worker's own working directory: `-d DIR` may point anywhere.
+    let file = ctx.dir.join(OPENCODE_PROJECT_CONFIG);
+    write_opencode_config(&file, &ctx.mx(), ctx.root, ctx.dir)?;
     Ok(McpSetup {
         args: vec![],
         files: vec![file],
@@ -1258,7 +1258,12 @@ pub(crate) fn opencode_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetu
 /// same document. No identity is baked in, because OpenCode replaces a
 /// same-named server wholesale and the entry is shared: it points at
 /// `{env:...}`, which each worker's own environment fills in.
-pub(crate) fn write_opencode_config(file: &Path, mx: &str, root: &Path) -> Result<(), String> {
+pub(crate) fn write_opencode_config(
+    file: &Path,
+    mx: &str,
+    root: &Path,
+    dir: &Path,
+) -> Result<(), String> {
     crate::util::ensure_dir(file.parent().expect("a config path has a parent")).map_err(|e| {
         format!(
             "cannot create {}: {}",
@@ -1267,7 +1272,7 @@ pub(crate) fn write_opencode_config(file: &Path, mx: &str, root: &Path) -> Resul
         )
     })?;
     let existing = std::fs::read_to_string(file).unwrap_or_default();
-    let body = merge_opencode_config(&existing, opencode_mcp_entry(mx, root))?;
+    let body = merge_opencode_config(&existing, opencode_mcp_entry(mx, root, dir))?;
     atomic_write(file, &body).map_err(|e| {
         format!(
             "cannot write {}: {}",
@@ -1741,7 +1746,7 @@ pub(crate) fn install_for(
             // install writes the project file a plain `opencode` session loads.
             // Same document the per-worker wiring writes, minus the worker.
             let file = root.join("opencode.json");
-            write_opencode_config(&file, &mx_binary().display().to_string(), root)?;
+            write_opencode_config(&file, &mx_binary().display().to_string(), root, root)?;
             let mut files = vec![file];
             // OpenCode has no system-prompt flag and no extension API, so the
             // brief reaches the model through the project context file.
