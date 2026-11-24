@@ -63,10 +63,10 @@ echo "$@" >> {log}
 echo "tmux $*" >> {timeline}
 case "$1" in
   -V) echo "tmux 3.8"; exit 0 ;;
-  has-session) if [ -n "$MX_FAKE_TMUX_FAIL" ]; then echo "error connecting to server" >&2; exit 1; fi; target="${{3#=}}"; if grep -qx "$target" {state}; then exit 0; else echo "can't find session: $target" >&2; exit 1; fi ;;
-  new-session) name=""; prev=""; for a in "$@"; do if [ "$prev" = "-s" ]; then name="$a"; fi; prev="$a"; done; echo "$name" >> {state}; exit 0 ;;
+  has-session) if [ -n "$MX_FAKE_TMUX_REBOOT" ] && [ ! -f {reboot} ]; then echo "error connecting to /tmp/tmux-1000/mx-it (No such file or directory)" >&2; exit 1; fi; if [ -n "$MX_FAKE_TMUX_FAIL" ]; then echo "error connecting to server" >&2; exit 1; fi; target="${{3#=}}"; if grep -qx "$target" {state}; then exit 0; else echo "can't find session: $target" >&2; exit 1; fi ;;
+  new-session) name=""; prev=""; for a in "$@"; do if [ "$prev" = "-s" ]; then name="$a"; fi; prev="$a"; done; echo "$name" >> {state}; if [ -n "$MX_FAKE_TMUX_REBOOT" ]; then touch {reboot}; fi; exit 0 ;;
   list-sessions) cat {state} 2>/dev/null; exit 0 ;;
-  list-panes) case "$*" in
+  list-panes) if [ -n "$MX_FAKE_TMUX_REBOOT" ] && [ ! -f {reboot} ]; then echo "error connecting to /tmp/tmux-1000/mx-it (No such file or directory)" >&2; exit 1; fi; case "$*" in
     # The liveness snapshot asks for command and activity too: four columns,
     # both for `-a` and for a single `-t <name>` target.
     *pane_current_command*)
@@ -102,6 +102,7 @@ esac
             state = shell_quote(&dir.join("sessions").display().to_string()),
             stamps = shell_quote(&dir.join("stamps.log").display().to_string()),
             buffers = shell_quote(&dir.join("buffers.log").display().to_string()),
+            reboot = shell_quote(&dir.join("reboot-socket-gone").display().to_string()),
         );
         fs::write(&fake, script).unwrap();
         let mut perms = fs::metadata(&fake).unwrap().permissions();

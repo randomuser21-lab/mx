@@ -122,11 +122,24 @@ impl Tmux {
         if err.contains("can't find session")
             || err.contains("session not found")
             || err.contains("no server running")
+            // A reboot clears /tmp, so the socket file is gone and tmux
+            // answers `error connecting to <path> (No such file or
+            // directory)`. Nothing is listening, so the session is absent and
+            // a restart must be allowed to recreate the server.
+            || self.socket_is_gone(&out)
         {
             Ok(false)
         } else {
             Err(stderr_of(&out))
         }
+    }
+
+    /// True when tmux could not find its socket file at all, which is what a
+    /// reboot leaves behind. Any other connect failure - a permission error, a
+    /// wedged server - stays a real error.
+    fn socket_is_gone(&self, out: &Output) -> bool {
+        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        err.contains("error connecting to") && err.contains("no such file or directory")
     }
 
     /// True while the session exists and at least one pane is alive. With
@@ -525,8 +538,12 @@ impl Tmux {
             let err = String::from_utf8_lossy(&out.stderr);
             let lower = err.to_lowercase();
             // A server that is not running has no sessions; that is a real
-            // empty snapshot. Any other failure is an unknown state.
-            if lower.contains("no server running") || lower.contains("no sessions") {
+            // empty snapshot. A socket file a reboot removed is the same
+            // thing. Any other failure is an unknown state.
+            if lower.contains("no server running")
+                || lower.contains("no sessions")
+                || self.socket_is_gone(&out)
+            {
                 return Ok(Vec::new());
             }
             return Err(crate::util::display_safe(err.trim(), false));

@@ -158,6 +158,29 @@ fn restart_recreates_the_same_agent() {
     assert!(p.logged().matches("new-session -d -s mx-worker").count() >= 2);
 }
 
+/// A reboot wipes /tmp, so the tmux socket file is gone and `has-session`
+/// answers `error connecting to <path> (No such file or directory)` instead of
+/// `can't find session`. Reading that as a transport error made `r` in the
+/// dashboard and `mx restore` refuse to restart anything after a reboot.
+#[test]
+fn restart_recreates_a_session_whose_server_died_with_the_machine() {
+    let p = Project::new("restart-reboot");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "worker", "--task", "do it"]);
+    assert!(ok, "{err}");
+    // The server is gone: every tmux call fails to connect. The dashboard
+    // refresh must read that as an empty server, not as an unknown state.
+    let (ok, _out, err) = p.run_env(&["worker", "list"], &[("MX_FAKE_TMUX_REBOOT", "1")]);
+    assert!(ok, "{err}");
+    assert!(!err.contains("unavailable"), "{err}");
+    let (ok, out, err) =
+        p.run_env(&["worker", "restart", "worker"], &[("MX_FAKE_TMUX_REBOOT", "1")]);
+    assert!(ok, "{err}");
+    assert!(out.contains("worker restarted"), "{out}");
+    let log = p.logged();
+    assert!(log.matches("new-session -d -s mx-worker").count() >= 2, "{log}");
+}
+
 #[test]
 fn list_json_exposes_the_parent_tree_shape() {
     let p = Project::new("json-parent");
