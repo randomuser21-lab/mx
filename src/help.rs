@@ -45,7 +45,7 @@ Usage:
   mx mcp                     run the MCP server on stdio (used by harnesses)
   mx mcp install             prepare native MCP wiring for each harness
   mx models [HARNESS] [--json]  list the models a harness offers
-  mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode
+  mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode
                                         install mx into the harness's own config
   mx restore                 recreate workers lost to a reboot
   mx sandbox --help          explain [sandboxes.NAME] isolation profiles
@@ -127,8 +127,8 @@ Options:
   --name, -n NAME      worker name, unique in this project (max 48 characters)
   --harness, -H NAME   configured harness name; defaults to
                        general.default_harness. Built-ins are claude, codex,
-                       prime, pi, omp, freepi, freebuff, fx and jcode; "mx config" lists
-                       what is configured.
+                       prime, pi, omp, freepi, freebuff, fx, jcode and opencode;
+                       "mx config" lists what is configured.
   --task, -t TEXT      the work to do; also accepted as the first free
                        argument. Empty opens the harness interactively.
   --dir, -d DIR        working directory (default: the project root)
@@ -610,14 +610,14 @@ An existing valid config is kept. If the file no longer parses, mx saves a
 config.toml.invalid backup and writes a fresh one.
 "#;
 
-const INSTALL_HELP: &str = r#"mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode
+const INSTALL_HELP: &str = r#"mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode
 
 Writes mx's wiring into that harness's own configuration, so mx works outside
 a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
 for Codex, the user-level settings.json for Prime, .pi/ for Pi, .pi/mcp.json
 plus a free-pi trust entry for free-pi, .agents/mcp.json for Freebuff,
-.omp/extensions/ for OMP, the user-level mcp.json for fx and .jcode/mcp.json
-for Jcode.
+.omp/extensions/ for OMP, the user-level mcp.json for fx, .jcode/mcp.json
+for Jcode and opencode.json for OpenCode.
 "#;
 
 const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, sandbox wrappers and worker state

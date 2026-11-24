@@ -26,11 +26,12 @@ pub enum HarnessKind {
     Freebuff,
     Fx,
     Jcode,
+    Opencode,
     Custom,
 }
 
-const BUILTINS: [&str; 9] = [
-    "claude", "codex", "prime", "omp", "pi", "freepi", "freebuff", "fx", "jcode",
+const BUILTINS: [&str; 10] = [
+    "claude", "codex", "prime", "omp", "pi", "freepi", "freebuff", "fx", "jcode", "opencode",
 ];
 
 impl HarnessKind {
@@ -73,6 +74,7 @@ impl HarnessKind {
             "freebuff" => Some(Self::Freebuff),
             "fx" => Some(Self::Fx),
             "jcode" | "j-code" | "j_code" => Some(Self::Jcode),
+            "opencode" | "open-code" | "open_code" => Some(Self::Opencode),
             _ => None,
         }
     }
@@ -89,6 +91,7 @@ impl HarnessKind {
             Self::Freebuff => "freebuff",
             Self::Fx => "fx",
             Self::Jcode => "jcode",
+            Self::Opencode => "opencode",
             Self::Custom => "",
         }
     }
@@ -151,6 +154,7 @@ impl HarnessKind {
             Self::Freebuff => &FREEBUFF,
             Self::Fx => &FX,
             Self::Jcode => &JCODE,
+            Self::Opencode => &OPENCODE,
             Self::Custom => &CUSTOM,
         }
     }
@@ -274,7 +278,7 @@ pub trait HarnessDriver: Sync {
     /// Write the integration into the harness's own configuration.
     fn install(&self, name: &str, _root: &Path) -> Result<Vec<PathBuf>, String> {
         Err(format!(
-            "`mx install {}` is not supported yet (claude, codex, prime, pi, omp, freepi, freebuff, fx and jcode only)",
+            "`mx install {}` is not supported yet (claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode and opencode only)",
             crate::util::display_safe(&name.to_ascii_lowercase(), false)
         ))
     }
@@ -389,6 +393,7 @@ struct FreepiDriver;
 struct FreebuffDriver;
 struct FxDriver;
 struct JcodeDriver;
+struct OpencodeDriver;
 /// A harness mx knows nothing about: no MCP entry, no extra arguments, tmux is
 /// the only truth about its state.
 struct CustomDriver;
@@ -402,6 +407,7 @@ static FREEPI: FreepiDriver = FreepiDriver;
 static FREEBUFF: FreebuffDriver = FreebuffDriver;
 static FX: FxDriver = FxDriver;
 static JCODE: JcodeDriver = JcodeDriver;
+static OPENCODE: OpencodeDriver = OpencodeDriver;
 static CUSTOM: CustomDriver = CustomDriver;
 
 impl HarnessDriver for OmpDriver {
@@ -615,6 +621,41 @@ impl HarnessDriver for JcodeDriver {
     }
 }
 
+impl HarnessDriver for OpencodeDriver {
+    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+        crate::mcpconfig::opencode_setup(ctx)
+    }
+
+    fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
+        crate::mcpconfig::install_for(root, name, HarnessKind::Opencode)
+    }
+
+    fn task_delivery(&self) -> TaskDelivery {
+        // `opencode <text>` reads the text as the directory to start in, and
+        // `opencode run <text>` streams one answer and exits. The TUI is the
+        // only surface that stays open, so the task is typed into it.
+        TaskDelivery::Keys
+    }
+
+    fn submit_presses(&self) -> u8 {
+        // Measured on opencode 2.3.2: the TUI repaints and grabs the keyboard
+        // for about a second after it starts, and the first Enter that lands
+        // inside that window is dropped, leaving the task in the composer.
+        // Six presses at 1.1 s cover the window; each one after the submit is
+        // a no-op on an empty composer.
+        6
+    }
+
+    fn login_check(&self) -> Option<LoginCheck> {
+        // `opencode auth login` writes this store; it is the same one the TUI
+        // reads, so an absent file means a worker can only ask for a login.
+        Some(LoginCheck {
+            path: crate::mcpconfig::opencode_config_home().join("auth.json"),
+            hint: "run `opencode auth login` and pick a provider",
+        })
+    }
+}
+
 impl HarnessDriver for CustomDriver {}
 
 #[cfg(test)]
@@ -650,6 +691,9 @@ mod tests {
             ("jcode", HarnessKind::Jcode),
             ("j-code", HarnessKind::Jcode),
             ("jcode_fast", HarnessKind::Jcode),
+            ("opencode", HarnessKind::Opencode),
+            ("open-code", HarnessKind::Opencode),
+            ("opencode_fast", HarnessKind::Opencode),
         ] {
             assert_eq!(HarnessKind::from_name(name), kind, "{name}");
             assert_eq!(
@@ -677,11 +721,13 @@ mod tests {
 
     #[test]
     fn a_harness_without_a_prompt_argument_receives_keys() {
-        // The two free harnesses and jcode reject a positional prompt, so the
-        // spawn has to type the task; every other built-in keeps it in argv.
+        // The two free harnesses, jcode and OpenCode reject a positional
+        // prompt, so the spawn has to type the task; every other built-in
+        // keeps it in argv.
         assert_eq!(HarnessKind::Freepi.task_delivery(), TaskDelivery::Keys);
         assert_eq!(HarnessKind::Freebuff.task_delivery(), TaskDelivery::Keys);
         assert_eq!(HarnessKind::Jcode.task_delivery(), TaskDelivery::Keys);
+        assert_eq!(HarnessKind::Opencode.task_delivery(), TaskDelivery::Keys);
         for kind in [
             HarnessKind::Claude,
             HarnessKind::Codex,
@@ -734,10 +780,26 @@ mod tests {
     }
 
     #[test]
-    fn only_the_free_harnesses_and_jcode_report_a_login_file() {
+    fn opencode_keeps_its_multiline_task_and_presses_enter_repeatedly() {
+        // OpenCode's editor takes a bracketed paste, but its TUI drops the
+        // first Enter after it paints: one press left the task in the composer.
+        assert!(HarnessKind::Opencode.multiline_keys());
+        assert!(
+            HarnessKind::Opencode.submit_presses() >= 3,
+            "{}",
+            HarnessKind::Opencode.submit_presses()
+        );
+    }
+
+    #[test]
+    fn only_the_free_harnesses_jcode_and_opencode_report_a_login_file() {
         assert!(HarnessKind::Freepi.login_check().is_some());
         assert!(HarnessKind::Freebuff.login_check().is_some());
         assert!(HarnessKind::Jcode.login_check().is_some());
+        // OpenCode keeps its credentials in its config home; the check is what
+        // tells `mx doctor` that a worker can only ask for a login.
+        let check = HarnessKind::Opencode.login_check().unwrap();
+        assert!(check.path.ends_with("opencode/auth.json"), "{:?}", check.path);
         assert!(HarnessKind::Claude.login_check().is_none());
         assert!(HarnessKind::Fx.login_check().is_none());
         assert!(HarnessKind::Pi.login_check().is_none());

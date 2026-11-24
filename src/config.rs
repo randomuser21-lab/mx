@@ -387,6 +387,30 @@ impl Default for Config {
                     models_json_key: String::new(),
                     enabled: true,
                 },
+                Harness {
+                    name: "opencode".into(),
+                    label: "OpenCode".into(),
+                    command: "opencode".into(),
+                    args: vec![],
+                    // OpenCode's TUI takes no positional prompt: `opencode
+                    // <message>` treats the first free argument as the
+                    // directory to start in, and `opencode run <message>`
+                    // exits after one answer. mx types the task into the TUI.
+                    prompt: String::new(),
+                    // The TUI has no system-prompt flag, so the brief reaches
+                    // the model through the project AGENTS.md that the spawn
+                    // writes.
+                    brief_args: Vec::new(),
+                    // `--session ID` is only a restart flag together with a
+                    // session id mx does not record; a restart therefore starts
+                    // a fresh session and re-types the task.
+                    resume_args: Vec::new(),
+                    model_args: vec!["--model".into(), "{model}".into()],
+                    models: Vec::new(),
+                    models_command: vec!["opencode".into(), "models".into()],
+                    models_json_key: String::new(),
+                    enabled: true,
+                },
             ],
             sandboxes: Vec::new(),
         }
@@ -2217,6 +2241,17 @@ mod tests {
         assert_eq!(
             cfg.harness("jcode").unwrap().models_command,
             vec!["jcode", "model", "list"]
+        );
+        // OpenCode takes no positional prompt and no resume flag, but it does
+        // take --model and lists its own catalog.
+        let opencode = cfg.harness("opencode").unwrap();
+        assert_eq!(opencode.prompt, "");
+        assert!(opencode.resume_args.is_empty());
+        assert!(opencode.brief_args.is_empty());
+        assert_eq!(opencode.model_args, vec!["--model", "{model}"]);
+        assert_eq!(
+            opencode.models_command,
+            vec!["opencode", "models"]
         );
     }
 

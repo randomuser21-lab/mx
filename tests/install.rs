@@ -337,3 +337,71 @@ fn install_wires_fx_and_jcode() {
     assert!(instructions.contains("fx"), "{instructions}");
     assert!(instructions.contains("jcode"), "{instructions}");
 }
+
+/// OpenCode has no per-launch MCP flag: the server list is `mcp.servers` in
+/// `opencode.json`. `mx install opencode` writes the project file plus the
+/// AGENTS.md that carries the brief, because the TUI has no system-prompt flag.
+#[test]
+fn install_wires_opencode() {
+    let p = Project::new("opencode-install");
+    let (ok, out, err) = p.run(&["install", "opencode"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("opencode.json"), "{out}");
+    let text = fs::read_to_string(p.dir.join("opencode.json")).unwrap();
+    assert!(text.contains("\"servers\""), "{text}");
+    assert!(text.contains("\"local\""), "{text}");
+    // Identity travels through the environment, not a per-worker command line.
+    assert!(text.contains("{env:MX_AGENT}"), "{text}");
+    assert!(p.dir.join("AGENTS.md").is_file(), "{out}");
+
+    // A second install must update the entry, not stack a second server.
+    let (ok, _out, err) = p.run(&["install", "opencode"]);
+    assert!(ok, "{err}");
+    let text = fs::read_to_string(p.dir.join("opencode.json")).unwrap();
+    assert_eq!(text.matches("\"mx\"").count(), 1, "{text}");
+}
+
+/// A worker of this harness gets its config in `.opencode/opencode.json`,
+/// which OpenCode loads with the highest precedence; the shared project file is
+/// left alone, and the task is typed because `opencode <text>` reads a directory.
+#[test]
+fn opencode_spawn_writes_a_per_worker_config_and_types_the_task() {
+    let p = Project::new("opencode-spawn");
+    let task = "repair the parser";
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "oc", "--harness", "opencode", "--task", task,
+    ]);
+    assert!(ok, "{err}");
+
+    // No prompt in argv: the first free argument is the directory to start in,
+    // and the fake tmux logs the whole respawn command line.
+    let logged = p.logged();
+    let command = respawn_commands(&logged).pop().unwrap();
+    assert!(command.ends_with(" opencode"), "{command}");
+    assert!(!command.contains(task), "{command}");
+    assert!(!command.contains(" --session "), "{command}");
+    assert!(!command.contains(" --model "), "{command}");
+
+    // The task is typed into the pane as one bracketed paste (the multiline
+    // path tmux needs), and never as a literal `send-keys` payload.
+    let sends = sent_texts(&p);
+    assert!(sends.contains(task), "{sends}");
+    assert!(logged.contains("paste-buffer"), "{logged}");
+
+    // The document OpenCode actually loads, and a spawn never writes the
+    // shared project file beside it.
+    let cfg = p.dir.join(".opencode/opencode.json");
+    let text = fs::read_to_string(&cfg).unwrap_or_else(|e| panic!("{}: {e}", cfg.display()));
+    assert!(text.contains("\"servers\""), "{text}");
+    assert!(text.contains("{env:MX_AGENT}"), "{text}");
+    assert!(!p.dir.join("opencode.json").exists());
+}
+
+#[test]
+fn install_help_names_opencode() {
+    let p = Project::new("opencode-help");
+    let (ok, out, err) = p.run(&["install", "--help"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("opencode"), "{out}");
+    assert!(out.contains("opencode.json"), "{out}");
+}

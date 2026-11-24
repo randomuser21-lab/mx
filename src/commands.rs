@@ -49,17 +49,17 @@ pub(crate) fn cmd_restore(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32,
 
 pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
     let Some(harness) = args.first() else {
-        return Err("usage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode".to_string());
+        return Err("usage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode".to_string());
     };
     if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
         return Err(format!(
-            "unknown option '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode",
+            "unknown option '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode",
             util::display_safe(option, false)
         ));
     }
     if let Some(extra) = args.get(1) {
         return Err(format!(
-            "unexpected argument '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode",
+            "unexpected argument '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode",
             util::display_safe(extra, false)
         ));
     }
@@ -93,6 +93,9 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
                 ),
                 "jcode" => println!(
                     "  restart jcode in this project, then check with `jcode mcp list`"
+                ),
+                "opencode" => println!(
+                    "  restart opencode in this project, then check with `opencode mcp list`"
                 ),
                 _ => println!("  restart omp in this project, then check with `/tools`"),
             }
