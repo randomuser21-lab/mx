@@ -236,7 +236,7 @@ fn setting_a_status_on_the_host_clears_a_stale_channel() {
     let p = Project::new("status-stale");
     write_config(&p.dir);
     spawn_one(&p, "quiet");
-    let record = fs::read_dir(p.dir.join(".multiplexeur/workers"))
+    let record = fs::read_dir(p.dir.join(".mx/workers"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
@@ -245,7 +245,7 @@ fn setting_a_status_on_the_host_clears_a_stale_channel() {
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
     let channel = p
         .dir
-        .join(".multiplexeur/status")
+        .join(".mx/status")
         .join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     fs::write(&channel, "waiting\n1\n").unwrap();

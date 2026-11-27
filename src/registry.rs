@@ -40,7 +40,7 @@ pub struct Worker {
     pub mx_tools: Option<Vec<String>>,
     /// Slug of the shared objective this worker was spawned for. Empty means
     /// it answers to nobody but its parent. A slug, not a path: the text lives
-    /// in `.multiplexeur/objectives/<slug>.md` and is read at spawn time.
+    /// in `.mx/objectives/<slug>.md` and is read at spawn time.
     pub objective: Box<str>,
     /// Model pinned at spawn, empty for the harness default. Recorded so a
     /// restart rebuilds the same command line.
@@ -682,7 +682,7 @@ pub fn prepare_status_channel(root: &Path, name: &str) -> Result<(), String> {
 
 /// Merge the pending status channels into an already-loaded worker list and
 /// persist the ones that changed. Sandboxed workers cannot write their own
-/// record, so they report through `<root>/.multiplexeur/status/<stem>.status`
+/// record, so they report through `<root>/.mx/status/<stem>.status`
 /// and the host applies it here. One pass: the caller has already paid for the
 /// listing. Returns how many records were updated.
 ///
@@ -777,6 +777,15 @@ pub fn file_stem(name: &str) -> String {
     let hash = crate::util::fnv1a(name);
     // Full 64-bit hash: 32 bits were too easy to collide on for long names.
     format!("{}-{:016x}", slug, hash)
+}
+
+/// Read one worker record from an arbitrary path.
+///
+/// `mx master` walks the global store, where a record's directory — not a
+/// project root it is handed — is what it has, so it cannot go through
+/// [`list`]. The same symlink and size guards as the registry scan apply.
+pub fn read_record(path: &Path) -> Result<Worker, String> {
+    read_worker(path)
 }
 
 fn read_worker(path: &Path) -> Result<Worker, String> {

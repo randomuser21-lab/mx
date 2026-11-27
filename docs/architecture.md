@@ -21,7 +21,7 @@ end to find where a change belongs.
 ```text
 argv
   -> parse globals (--root, --socket)
-  -> resolve root: --root > MX_PROJECT > nearest .git / .multiplexeur
+  -> resolve root: --root > MX_PROJECT > nearest .git / .mx
   -> load config: compiled defaults < global < project
   -> dispatch
        |-- static help page                        (src/help.rs)
@@ -78,10 +78,11 @@ around the function, not the file.
 | `src/inbox.rs` | 1039 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor, path-safe channel names | changing worker reporting or cursor semantics |
 | `src/messages.rs` | 780 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a sandboxed sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
 | `src/feed.rs` | 459 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |
-| `src/objective.rs` | 209 | shared objective document: slug, `.multiplexeur/objectives/<slug>.md`, bounded brief text | changing how a team shares one goal |
+| `src/objective.rs` | 209 | shared objective document: slug, `.mx/objectives/<slug>.md`, bounded brief text | changing how a team shares one goal |
 | `src/prime.rs` | 803 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
 | `src/util.rs` | 1119 | slug, fnv1a, atomic write (mode-preserving), shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
-| `src/log.rs` | 245 | the project diagnostics log: `.multiplexeur/mx.log`, one line per event, 1 MiB rotation, `mx log` reader | adding a failure path that must survive the session, or changing the log format |
+| `src/master.rs` | 380 | `mx master`: cross-project browser over the global store (`state_home()/projects`), grouped by each record's `dir`; `--list`/`--json` and a re-exec selector | adding or changing the master view |
+| `src/log.rs` | 245 | the project diagnostics log: `.mx/mx.log`, one line per event, 1 MiB rotation, `mx log` reader | adding a failure path that must survive the session, or changing the log format |
 | `tests/` | 5198 | fake tmux `PATH` shim (`common/mod.rs`), argv/JSON contract, end-to-end command tests (`lifecycle`, `team`, `prime`, `policy`, `inbox`, `sanitize`, `install`, `mcp`, ...) | changing any argv, env var, launch flag, or JSON shape |
 | `tools/mx-omp.ts`, `tools/mx-pi.ts` | - | extension templates embedded with `include_str!` | changing native OMP/Pi tools; keep `__MX_BIN__` semantics |
 
@@ -172,7 +173,7 @@ repaint what did not change.
   a shown set when a filter is applied.
 - **Unread is measured, not guessed.** A worker reports through two
   append-only channels: its outbox (`OUTBOX.jsonl` beside the session) and its
-  message log (`.multiplexeur/workers/<stem>.messages.jsonl`). `feed::Counter`
+  message log (`.mx/workers/<stem>.messages.jsonl`). `feed::Counter`
   runs inside the refresh thread, keeps the byte length and line count it last
   measured per channel, and on each 2 s pass stats both files and reads only
   the appended bytes to extend the count — two syscalls per file per pass,
@@ -232,7 +233,7 @@ repaint what did not change.
   `log::read_tail(path, LOG_LINES)` once, sanitizes each line through
   `sanitize_terminal_text`, and stores the result in `App.log`; `draw_log` and
   the scroll keys only window that `Vec`. Nothing stats or tails
-  `.multiplexeur/mx.log` per frame, and closing the overlay clears the text so
+  `.mx/mx.log` per frame, and closing the overlay clears the text so
   a later open re-reads it. Like `?`, the overlay is a `Screen` variant, so
   `screen_id` changes on open and close and the loop does a full repaint
   instead of diffing against the dashboard underneath.
@@ -295,7 +296,7 @@ the previous dashboard produced no frame at all within 6 s.
   `TOOL_NAMES`; `tools/list`, `call_tool` and both harness allowlists add it for
   every policy so a `none` worker can still report a broken harness. Its file is
   machine-wide (`XDG_DATA_HOME`, else `~/.local/share`, overridable by
-  `MX_FEEDBACK_FILE`), never inside a project's `.multiplexeur`.
+  `MX_FEEDBACK_FILE`), never inside a project's `.mx`.
 - **Static help is the interface.** A missing flag is answered by `src/main.rs`
   help text, not by guessing from the parser. Update both together.
 - **Status transitions live only in `worker.rs`.** Persistable statuses:
@@ -326,24 +327,24 @@ the previous dashboard produced no frame at all within 6 s.
 
 ## State, config, identity
 
-- Worker records: `<root>/.multiplexeur/workers/<slug>-<16hex-fnv1a>.json`, one
+- Worker records: `<root>/.mx/workers/<slug>-<16hex-fnv1a>.json`, one
   JSON object each, written atomically under an flock on
-  `.multiplexeur/workers.lock`. The filename is derived but not authoritative:
+  `.mx/workers.lock`. The filename is derived but not authoritative:
   listing also matches by content, and legacy records under
-  `.multiplexeur/agents/` are still read.
+  `.mx/agents/` are still read.
 - Worker records are local runtime state, not source. `.gitignore` covers the
   generated `agents/`, `mcp/`, `omp/` and `ORCHESTRATOR.md`; `workers/` and
   `workers.lock` are not ignored, so keep them out of commits explicitly. This
-  repository ships without a `.multiplexeur/` directory, and `mx init` creates
+  repository ships without a `.mx/` directory, and `mx init` creates
   the optional project config when needed.
 - `mx worker list --json` and MCP `list_workers` share one record shape. Change
   both surfaces together.
 - Config layering is per key: compiled defaults < global
   `$XDG_CONFIG_HOME/multiplexeur/config.toml` < project
-  `<root>/.multiplexeur/config.toml`. `args = []` in a project file overrides
+  `<root>/.mx/config.toml`. `args = []` in a project file overrides
   non-empty built-in args.
 - Root resolution: `--root` > `MX_PROJECT` > walk up to the nearest
-  `.multiplexeur/config.toml`, `.git` or `.multiplexeur`.
+  `.mx/config.toml`, `.git` or `.mx`.
 - Socket resolution: `--socket` > `general.socket` > `MX_TMUX_SOCKET` >
   `mx-<dir>-<hash8>`. By default, one tmux server per project root.
 - Session names: `session_prefix` plus the first 36 slug characters, with a
@@ -387,7 +388,7 @@ Sandbox profiles (`[sandboxes.NAME]`, bubblewrap) and tool policies
 policy but never widen it. `network = "filtered"` adds a per-sandbox network
 namespace, veth pair and nftables table that allow TCP:443 only to the
 resolved `allow_domains`; the table and namespace are removed with the worker.
-Inside a sandbox `.multiplexeur` is read-only (records and policies included),
+Inside a sandbox `.mx` is read-only (records and policies included),
 except the worker's own status channel, which the host merges into the record.
 Prime's session model is in `docs/prime-sessions.md`.
 

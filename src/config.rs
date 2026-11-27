@@ -411,6 +411,31 @@ impl Default for Config {
                     models_json_key: String::new(),
                     enabled: true,
                 },
+                Harness {
+                    name: "unharnessed".into(),
+                    label: "Unharnessed".into(),
+                    command: "unharnessed".into(),
+                    args: vec![],
+                    // `unharnessed "<prompt>"` starts an interactive session
+                    // with a first message, so the task rides in argv.
+                    prompt: "{task}".into(),
+                    // The brief reaches the model through
+                    // --append-system-prompt; the project AGENTS.md is also
+                    // discovered, but the mx instructions are session-specific.
+                    brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
+                    // A restart resumes this worker's own session directory
+                    // (set by the driver's spawn plan) with --continue, which
+                    // replaces the task prompt so it is not sent twice.
+                    resume_args: vec!["--continue".into()],
+                    model_args: vec!["--model".into(), "{model}".into()],
+                    models: Vec::new(),
+                    // `unharnessed model list` prints a table, not one name per
+                    // line or JSON, so there is no machine-readable catalog to
+                    // collect; leave it empty and let the user pin a model.
+                    models_command: Vec::new(),
+                    models_json_key: String::new(),
+                    enabled: true,
+                },
             ],
             sandboxes: Vec::new(),
         }
@@ -1576,7 +1601,7 @@ with `mx worker status done` from inside their session. Inspect them with `mx wo
 
 Native tools: {}.
 
-Configuration: .multiplexeur/config.toml
+Configuration: .mx/config.toml
 "#,
         crate::mcpconfig::TOOL_NAMES
             .iter()
@@ -1600,13 +1625,13 @@ fn objective_block(vars: &Vars) -> String {
     );
     if vars.objective_text.is_empty() {
         out.push_str(&format!(
-            "\n  Its document is {}/.multiplexeur/objectives/{}.md (not written yet).",
+            "\n  Its document is {}/.mx/objectives/{}.md (not written yet).",
             vars.root, vars.objective
         ));
         return out;
     }
     out.push_str(&format!(
-        "\n  Objective `{}` ({}/.multiplexeur/objectives/{}.md):",
+        "\n  Objective `{}` ({}/.mx/objectives/{}.md):",
         vars.objective, vars.root, vars.objective
     ));
     for line in vars.objective_text.lines() {
@@ -1667,7 +1692,7 @@ pub fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
         "- When your own task is finished, set your status to done and stop.".to_string(),
         String::new(),
         format!(
-            "Project root: {}. mx state: {}/.multiplexeur",
+            "Project root: {}. mx state: {}/.mx",
             vars.root, vars.root
         ),
         format!("Working directory: {}.", vars.dir),
@@ -2253,6 +2278,19 @@ mod tests {
             opencode.models_command,
             vec!["opencode", "models"]
         );
+        // Unharnessed keeps the task in argv, takes --model and
+        // --append-system-prompt, and resumes through its per-worker session
+        // directory (so resume_args is empty here).
+        let uh = cfg.harness("unharnessed").unwrap();
+        assert_eq!(uh.prompt, "{task}");
+        assert_eq!(uh.resume_args, vec!["--continue"]);
+        assert_eq!(
+            uh.brief_args,
+            vec!["--append-system-prompt", "{brief}"]
+        );
+        assert_eq!(uh.model_args, vec!["--model", "{model}"]);
+        // `unharnessed model list` prints a table, so there is no catalog.
+        assert!(uh.models_command.is_empty());
     }
 
     #[test]

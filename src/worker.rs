@@ -1897,7 +1897,7 @@ pub fn restart_with(
     }
     if cfg.harness(&candidate.harness).is_none() {
         return Err(format!(
-            "harness `{}` is no longer configured; edit .multiplexeur/config.toml",
+            "harness `{}` is no longer configured; edit .mx/config.toml",
             display_safe(&candidate.harness, false)
         ));
     }
@@ -1917,7 +1917,7 @@ pub fn restart_with(
                 "unknown sandbox `{}` (available: {})",
                 display_safe(candidate.sandbox.trim(), false),
                 if cfg.sandboxes.is_empty() {
-                    "none configured; add [sandboxes.NAME] to .multiplexeur/config.toml".to_string()
+                    "none configured; add [sandboxes.NAME] to .mx/config.toml".to_string()
                 } else {
                     cfg.sandboxes
                         .iter()
@@ -2153,7 +2153,7 @@ fn respawn_record(
     }
     let harness = cfg.harness(&old.harness).ok_or_else(|| {
         format!(
-            "harness `{}` is no longer configured; edit .multiplexeur/config.toml",
+            "harness `{}` is no longer configured; edit .mx/config.toml",
             display_safe(&old.harness, false)
         )
     })?;
@@ -3053,7 +3053,7 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
             Ok(agent)
         }
         Err(first) => {
-            // Inside a sandbox `.multiplexeur` is read-only, so even the
+            // Inside a sandbox `.mx` is read-only, so even the
             // registry lock cannot be taken. Leave the self-report in this
             // worker's channel; the host merges it on the next refresh. Only
             // the caller's own status can be reported this way: no other

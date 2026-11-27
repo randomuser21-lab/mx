@@ -15,7 +15,7 @@ fn spawn_records_the_objective_and_passes_it_in_the_brief() {
     assert!(ok, "{err}");
     assert!(p
         .dir
-        .join(".multiplexeur/objectives/de-risk-mx.md")
+        .join(".mx/objectives/de-risk-mx.md")
         .is_file());
 
     // A second write refuses to clobber, and --force replaces.
@@ -122,7 +122,7 @@ fn objective_write_reads_stdin_and_rm_keeps_workers() {
     assert!(shown.contains("line two"), "{shown}");
     let (ok, _, err) = p.run(&["objective", "rm", "piped"]);
     assert!(ok, "{err}");
-    assert!(!p.dir.join(".multiplexeur/objectives/piped.md").is_file());
+    assert!(!p.dir.join(".mx/objectives/piped.md").is_file());
     let (ok, _, err) = p.run(&["objective", "rm", "piped"]);
     assert!(!ok);
     assert!(err.contains("no objective named"), "{err}");

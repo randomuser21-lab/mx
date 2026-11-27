@@ -7,6 +7,7 @@ mod harness;
 mod help;
 mod inbox;
 mod log;
+mod master;
 mod mcp;
 mod mcpconfig;
 mod messages;
@@ -24,7 +25,7 @@ mod worker;
 
 use crate::commands::{
     cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_doctor, cmd_feedback,
-    cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list, cmd_log, cmd_messages, cmd_models,
+    cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list, cmd_log, cmd_messages, cmd_models,
     cmd_objective, cmd_open, cmd_restart, cmd_restore, cmd_sandbox_test, cmd_send, cmd_spawn,
     cmd_spawn_team, cmd_status, cmd_submit_result, cmd_wait, enforce_objective_policy,
     enforce_worker_policy,
@@ -40,9 +41,20 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    let started = std::time::Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
+    // One history line per invocation: the audit trail of every tool launched
+    // through mx, in every project. The matching `exit` line carries the code
+    // and duration, so a report can pair a call with its outcome.
+    log::history("call", &args.join(" "));
     match run(args) {
-        Ok(code) => std::process::exit(code),
+        Ok(code) => {
+            log::history(
+                "exit",
+                &format!("code={} ms={}", code, started.elapsed().as_millis()),
+            );
+            std::process::exit(code)
+        }
         Err(err) => {
             // The error can embed a worker name, a session, a socket or a file
             // path read from a record; keep the usage text's line breaks but
@@ -50,6 +62,10 @@ fn main() {
             let text = util::display_safe(&err, true);
             log::error("cli", &text);
             eprintln!("mx: {}", text);
+            log::history(
+                "exit",
+                &format!("code=1 ms={}", started.elapsed().as_millis()),
+            );
             std::process::exit(1);
         }
     }
@@ -190,6 +206,17 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             // The log is what you read when the config is the broken thing,
             // so it must answer before Config::load can fail.
             "log" | "logs" => return cmd_log(&root, &rest[1..]),
+            // Global audit trail; needs no project state, so it answers before
+            // Config::load like the log does.
+            "history" => return cmd_history(&rest[1..]),
+            // Cross-project browser over the global store: needs no project
+            // config, so it answers before Config::load like history does.
+            // Gated like any worker verb: a restricted worker must not read the
+            // whole machine or attach to a foreign session through it.
+            "master" => {
+                enforce_worker_policy(&root, "master", &rest[1..])?;
+                return master::run(&rest[1..]);
+            }
             "install" => {
                 enforce_worker_policy(&root, "install", &[])?;
                 return cmd_install(&root, &rest[1..]);
@@ -570,9 +597,9 @@ fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
     if explicit.is_none() {
         let mut cur = Some(start.as_path());
         while let Some(dir) = cur {
-            if dir.join(".multiplexeur/config.toml").exists()
+            if dir.join(".mx/config.toml").exists()
                 || dir.join(".git").exists()
-                || dir.join(".multiplexeur").exists()
+                || dir.join(".mx").exists()
             {
                 return Ok(dir.to_path_buf());
             }

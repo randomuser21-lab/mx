@@ -5,7 +5,8 @@ pub(crate) const HELP: &str = r#"mx — workers in isolated harness sessions
 
 Usage:
   mx                         open the worker dashboard
-  mx init                    create .multiplexeur/config.toml
+  mx master                  browse every project's workers from one screen
+  mx init                    create .mx/config.toml
   mx worker list [--json]    list workers and their sessions
   mx worker children [NAME] [--json] [--depth N]  list a worker's children
   mx worker spawn --name NAME [--harness H] [--task TEXT] [-d DIR]
@@ -41,11 +42,12 @@ Usage:
   mx back                    return to the orchestrator session
   mx doctor                  check tmux, harness commands and config
   mx log [--lines N]         read the project diagnostics log
+  mx history [--lines N]     global audit trail of every mx call and error
   mx config                  show the project root, config files and harnesses
   mx mcp                     run the MCP server on stdio (used by harnesses)
   mx mcp install             prepare native MCP wiring for each harness
   mx models [HARNESS] [--json]  list the models a harness offers
-  mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode
+  mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed
                                         install mx into the harness's own config
   mx restore                 recreate workers lost to a reboot
   mx sandbox --help          explain [sandboxes.NAME] isolation profiles
@@ -127,7 +129,8 @@ Options:
   --name, -n NAME      worker name, unique in this project (max 48 characters)
   --harness, -H NAME   configured harness name; defaults to
                        general.default_harness. Built-ins are claude, codex,
-                       prime, pi, omp, freepi, freebuff, fx, jcode and opencode;
+                       prime, pi, omp, freepi, freebuff, fx, jcode, opencode and
+                       unharnessed;
                        "mx config" lists what is configured.
   --task, -t TEXT      the work to do; also accepted as the first free
                        argument. Empty opens the harness interactively.
@@ -149,7 +152,7 @@ Options:
                        "none" still allows `mx worker submit-result`.
   --objective, -O NAME shared objective this worker belongs to. The slug goes
                        on the record and the text of
-                       .multiplexeur/objectives/NAME.md is folded into the
+                       .mx/objectives/NAME.md is folded into the
                        brief, so a whole team starts from the same goal.
                        "mx objective --help" writes and lists them.
   --open               attach to the new session after starting it
@@ -283,7 +286,7 @@ Usage:
 A sandboxed worker appends one JSON value per line to
 <dir>/sandbox/<name>/OUTBOX.jsonl. The inbox returns the complete lines that
 appeared since the last read and stores its position in
-.multiplexeur/workers/<stem>.inbox.cursor, so nothing is returned twice.
+.mx/workers/<stem>.inbox.cursor, so nothing is returned twice.
 
   --all     every worker in your subtree that has an outbox; --json returns a dict per worker
   --json    machine-readable output
@@ -306,10 +309,10 @@ Usage:
   mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
 
 Every message `mx worker send` (and every mx messaging tool) delivers to a
-worker is appended to .multiplexeur/workers/<stem>.messages.jsonl, one JSON
+worker is appended to .mx/workers/<stem>.messages.jsonl, one JSON
 line per message: {"ts":..., "from":..., "to":..., "text":..., "kind":"message"}.
 This reads that log back. The cursor discipline is the inbox's: a plain read
-advances the stored position (.multiplexeur/workers/<stem>.messages.cursor),
+advances the stored position (.mx/workers/<stem>.messages.cursor),
 --since replays from a cursor without consuming, --reset starts over.
 
   --all     every worker in your subtree that has a message log; --json returns a dict per worker
@@ -381,7 +384,7 @@ Usage:
   mx objective rm NAME               delete the document (workers keep the slug)
 
 An objective is a slug plus one Markdown file:
-  .multiplexeur/objectives/<slug>.md
+  .mx/objectives/<slug>.md
 
 `mx worker spawn --objective NAME` records the slug on the worker and folds the
 document into its brief, so every worker of a team starts from the same text
@@ -530,7 +533,7 @@ session stopped first.
 
 pub(crate) const SANDBOX_HELP: &str = r#"mx sandbox — bubblewrap isolation profiles for workers
 
-A sandbox profile is a [sandboxes.NAME] table in .multiplexeur/config.toml.
+A sandbox profile is a [sandboxes.NAME] table in .mx/config.toml.
 Select one per launch:
 
   mx worker spawn --name audit --sandbox strict --task "Read the config"
@@ -558,7 +561,7 @@ or apply it to every worker with general.default_sandbox. "mx worker spawn
   extra_args = []
 
 mx always mounts the worker's directory and the tmux socket read-write, and
-.multiplexeur read-only. Two things under it stay writable: the caller's own
+.mx read-only. Two things under it stay writable: the caller's own
 status channel, used by `mx worker status done` and merged by the host, and the
 worker's own harness state directory (`omp/sessions/<session>`, the jcode socket
 directory), created by mx and bound read-write after the read-only bind -
@@ -604,20 +607,21 @@ a worker's files (mx worker rm --purge).
 mx sandbox test and "mx doctor" are the checks that exist today.
 "#;
 
-const INIT_HELP: &str = r#"mx init — write .multiplexeur/config.toml and .multiplexeur/ORCHESTRATOR.md
+const INIT_HELP: &str = r#"mx init — write .mx/config.toml and .mx/ORCHESTRATOR.md
 
 An existing valid config is kept. If the file no longer parses, mx saves a
 config.toml.invalid backup and writes a fresh one.
 "#;
 
-const INSTALL_HELP: &str = r#"mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode
+const INSTALL_HELP: &str = r#"mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed
 
 Writes mx's wiring into that harness's own configuration, so mx works outside
 a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
 for Codex, the user-level settings.json for Prime, .pi/ for Pi, .pi/mcp.json
 plus a free-pi trust entry for free-pi, .agents/mcp.json for Freebuff,
 .omp/extensions/ for OMP, the user-level mcp.json for fx, .jcode/mcp.json
-for Jcode and opencode.json for OpenCode.
+for Jcode, opencode.json for OpenCode and .unharnessed/settings.json for
+Unharnessed.
 "#;
 
 const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, sandbox wrappers and worker state
@@ -630,16 +634,34 @@ Usage:
 
 Every failure mx reports — a command that exits non-zero, a warning from a
 spawn or an inbox read, a dashboard action that did not stick, an MCP tool
-error — is appended to .multiplexeur/mx.log, one line per event:
+error — is appended to .mx/mx.log, one line per event:
 
   2026-11-15T14:57:06Z pid=4242 v=0.1.0 cmd=worker spawn error spawn tmux ...
 
 The file rotates to mx.log.1 at 1 MiB, so the newest problems are always the
-ones present. The log is written only when .multiplexeur already exists.
+ones present. The log is written only when .mx already exists.
 
   --lines N (default 40)  how many trailing entries to print
   --json                  {"path": ..., "lines": [...]}
   --path                  print the log file path only
+"#;
+
+const HISTORY_HELP: &str = r#"mx history — the global audit trail
+
+Usage:
+  mx history [--lines N] [--json] [--path]
+
+Every mx invocation appends a `call` line to ~/.mx/history.log and a
+matching `exit` line with the exit code and duration; every error mx reports is
+mirrored there too. Unlike `mx log` (per project), this is one cross-project
+trail, so it answers even outside a project and with a broken config.
+
+  2026-11-15T14:57:06Z pid=4242 call worker spawn --name lead --task ...
+  2026-11-15T14:57:07Z pid=4242 exit code=0 ms=812
+
+  --lines N (default 40)  how many trailing entries to print
+  --json                  {"path": ..., "lines": [...]}
+  --path                  print the history file path only
 "#;
 
 const CONFIG_HELP: &str = r#"mx config — show the project root, the config files and every harness
@@ -656,7 +678,7 @@ Usage:
 
 Prints the model names for HARNESS (default: general.default_harness), one per
 line. The list comes from the harness's models_command when configured, else
-from its static models list in .multiplexeur/config.toml:
+from its static models list in .mx/config.toml:
 
   [harnesses.claude]
   model_args = ["--model", "{model}"]      # how to pin a model at spawn
@@ -697,6 +719,24 @@ terminal, and wait_workers takes an objective or a parent to join a whole
 group.
 "#;
 
+const MASTER_HELP: &str = r#"mx master — browse every project's workers
+
+The global state store (~/.mx/projects) holds every project's workers, so one
+screen can list them all. Select a project and press enter to open its
+dashboard, or select a worker to jump into its session.
+
+Usage:
+  mx master                 interactive browser (arrows/j/k, enter, q)
+  mx master --list          plain text, one project per block
+  mx master --json          one JSON array of {root, workers:[...]}
+
+Keys:
+  up/down, k/j   move the selection
+  enter          open the selected project dashboard or worker session
+  r              rescan the store
+  q, esc         quit
+"#;
+
 const DASHBOARD_HELP: &str = r#"mx — the worker dashboard
 
 j/k move, enter attaches to a session, / filters the list by name, harness,
@@ -704,7 +744,7 @@ status or task, enter applies the filter and esc clears it, ? shows the keys,
 n creates a worker, r restarts, d marks done, p pauses, x closes the session
 (history stays listed), X deletes the record permanently, q quits. The preview
 keeps the whole capture: pgup/pgdn scroll it a page and home/end jump to the
-oldest line and back to the live tail. L opens .multiplexeur/mx.log, the
+oldest line and back to the live tail. L opens .mx/mx.log, the
 dashboard's own log, with the same scroll keys; L, esc or q closes it. It
 refreshes every two seconds.
 "#;
@@ -731,7 +771,7 @@ Usage:
 Prints the delegation notes mx would give your orchestrator session: how to
 spawn workers, how to read them back, where to find the supervision playbook
 (`mx orchestrator-skill`), and what the dashboard shows. `mx init` writes the
-same text to .multiplexeur/ORCHESTRATOR.md.
+same text to .mx/ORCHESTRATOR.md.
 "#;
 
 /// Page for `mx orchestrator-skill`. Unlike a harness skill, this text ships
@@ -797,6 +837,7 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("kill" | "rm" | "delete", _) => WORKER_KILL_HELP,
         ("init", _) => INIT_HELP,
         ("log" | "logs", _) => LOG_HELP,
+        ("history", _) => HISTORY_HELP,
         ("install", _) => INSTALL_HELP,
         ("doctor", _) => DOCTOR_HELP,
         ("config", _) => CONFIG_HELP,
@@ -804,6 +845,7 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("models", _) => MODELS_HELP,
         ("mcp", _) => MCP_HELP,
         ("tui" | "dashboard", _) => DASHBOARD_HELP,
+        ("master", _) => MASTER_HELP,
         ("back" | "home", _) => BACK_HELP,
         ("orchestrator-prompt" | "prompt", _) => ORCHESTRATOR_PROMPT_HELP,
         ("orchestrator-skill" | "supervision", _) => ORCHESTRATOR_SKILL_HELP,
@@ -885,6 +927,7 @@ mod tests {
             "mx objective",
             "mx feedback",
             "mx back",
+            "mx master",
             "mx doctor",
             "mx log",
             "mx config",

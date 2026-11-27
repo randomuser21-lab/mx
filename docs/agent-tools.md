@@ -64,7 +64,7 @@ request is a JSON-RPC `-32602` instead.
 - `mx_tools` narrows the child's policy (`all`, `parent-only`, `none`, or a
   comma-separated list). It may only be a subset of the caller's policy.
 - `objective` names the shared goal this worker belongs to. The slug is
-  recorded on the worker and the text of `.multiplexeur/objectives/NAME.md` is
+  recorded on the worker and the text of `.mx/objectives/NAME.md` is
   folded into its brief, so a whole team starts from one document instead of a
   task string repeated by hand. See "Shared objective" below.
 - The MCP server always records the caller as the parent, so a grandchild
@@ -135,7 +135,7 @@ empty array is the explicit `none`, which is a different thing from inheriting.
 
 Returns `{"harness": ..., "models": [...]}` for one harness: the names come
 from its `models_command` when configured, else its static `models` list in
-`.multiplexeur/config.toml`. With no `harness` argument it answers for
+`.mx/config.toml`. With no `harness` argument it answers for
 `general.default_harness`. This is the discovery path for `spawn_worker`'s
 `model` argument; `mx models` prints the same list.
 
@@ -178,7 +178,7 @@ returns `No children to message.` only when the worker has no direct children
 at all.
 
 Every successful send - tool or CLI - also appends one JSON line to the
-worker's message log (`.multiplexeur/workers/<stem>.messages.jsonl`), shaped
+worker's message log (`.mx/workers/<stem>.messages.jsonl`), shaped
 `{"ts", "from", "to", "text", "kind"}` with newlines escaped so a message is
 always one line. A failed send writes nothing. `read_worker` with
 `messages: true` (and `mx worker messages NAME`, same flags as `inbox`)
@@ -256,15 +256,15 @@ configuration is not required and worker identity is exact.
 
 | Harness | Delivery | Identity |
 |---|---|---|
-| `claude` | Per-worker JSON at `.multiplexeur/mcp/claude-<slug>.json`, launched with `--mcp-config=<file> --strict-mcp-config --allowedTools=mcp__mx__*`. Tools are called `mcp__mx__spawn_worker`, etc. | `mx mcp --root R --self NAME [--parent P]` in the entry's args |
+| `claude` | Per-worker JSON at `.mx/mcp/claude-<slug>.json`, launched with `--mcp-config=<file> --strict-mcp-config --allowedTools=mcp__mx__*`. Tools are called `mcp__mx__spawn_worker`, etc. | `mx mcp --root R --self NAME [--parent P]` in the entry's args |
 | `codex` | `-c mcp_servers.mx={...}` on the invocation, with `startup_timeout_sec=10`, `tool_timeout_sec=130`, `enabled_tools=[...]` filtered by the policy and `default_tools_approval_mode="approve"`. Runs embedded (`--no-daemon`) with `approval_policy="never"` and a private `mx-<slug>` profile carrying the project trust entry. | `--self NAME [--parent P]` in the server args, plus the inherited worker environment |
 | `prime` | Entry in Prime's user-level `settings.json` (`$PRIME_AGENT_CODING_AGENT_DIR`, else `$PI_CODING_AGENT_DIR`, else `~/.prime/agent/settings.json`). No pinned `--root` or `cwd`: the entry is global. | `env` references (`{"MX_AGENT": {"env": "MX_AGENT"}}`, including `MX_TMUX_SOCKET`) resolved by Prime in the worker's environment |
 | `pi` | Project entry in `.pi/mcp.json` plus `-e <state>/pi/mx-pi.ts`, which registers the server with `exposure: "direct"` and a 130 s timeout. | `--self NAME [--parent P]` from `MX_AGENT`/`MX_PARENT` in the loaded extension |
-| `omp` | In-process TypeScript extension passed with `-e` - the tracked `.omp/extensions/mx-omp.ts` when present and current, otherwise a private copy under `.multiplexeur/omp/`. Tools are native (no JSON-RPC), registered only if `MX_TOOLS` permits them. | `MX_AGENT`/`MX_WORKER`/`MX_PARENT` in `process.env` |
+| `omp` | In-process TypeScript extension passed with `-e` - the tracked `.omp/extensions/mx-omp.ts` when present and current, otherwise a private copy under `.mx/omp/`. Tools are native (no JSON-RPC), registered only if `MX_TOOLS` permits them. | `MX_AGENT`/`MX_WORKER`/`MX_PARENT` in `process.env` |
 | `freepi` | Project entry in `.pi/mcp.json`, the same file Pi reads. No `-e`: free-pi parses its own argv and exits on `-e`, `--append-system-prompt` or a positional prompt before Pi ever runs. `.pi/` only counts after the project is trusted, so the driver also records the project in `~/.free-pi/agent/trust.json` (the prompt it replaces is one a worker cannot answer). | `--self`/`--parent` absent; identity comes from `MX_AGENT`/`MX_PARENT`, which the stdio child inherits |
 | `freebuff` | Project entry in `.agents/mcp.json`, its only project-level server file. The schema is strict (`type`, `command`, `args`, `env`; no `cwd`, no `timeout`). Workers launch with `--trust-agents` so the `.agents` trust prompt never blocks them. | inherited `MX_AGENT`/`MX_PARENT` in the server environment |
 | `fx` | Entry in the user-level `~/.fx/mcp.json` (or `$FX_HOME/mcp.json`). fx's project `.mcp.json` servers need an interactive approval and the global file wins a name collision, so a worker never uses the project file. | `env` references expanded by fx from its own environment: `MX_AGENT`, `MX_PARENT`, `MX_PROJECT`, `MX_TMUX_SOCKET` as `${NAME:-}`, because fx strips an MCP child's environment to HOME/PATH/PWD/TERM/USER |
-| `jcode` | Project entry in `.jcode/mcp.json`. | inherited `MX_AGENT`/`MX_PARENT`; the spawn gives each worker its own daemon socket (`.multiplexeur/jcode/<session>.sock`), because the default daemon's MCP children carry the identity of whichever client started it |
+| `jcode` | Project entry in `.jcode/mcp.json`. | inherited `MX_AGENT`/`MX_PARENT`; the spawn gives each worker its own daemon socket (`.mx/jcode/<session>.sock`), because the default daemon's MCP children carry the identity of whichever client started it |
 
 ### Harnesses with no prompt argument
 
@@ -378,21 +378,21 @@ Rules:
 - **Enforced in five places.** `tools/list` hides disallowed tools; `call_tool`
   refuses them by name; the CLI gate refuses the equivalent `mx worker` verbs
   and `mx back`; the OMP extension filters at registration time; and a sandbox
-  mounts `.multiplexeur` read-only. A record that names a tool this mx no
+  mounts `.mx` read-only. A record that names a tool this mx no
   longer defines simply allows nothing under that name; the policy serializes
   as `none`, so the extension registers nothing either.
 
 ### Trust model
 
-The policy is stored in the worker's record under `.multiplexeur/workers/`, and
+The policy is stored in the worker's record under `.mx/workers/`, and
 the record is the host-side authority. The MCP server reads it at connection
 setup instead of `MX_TOOLS`, so unsetting the environment does not widen the
 policy. The CLI gate identifies the caller by its tmux pane (`MX_TMUX_SOCKET`
 plus `TMUX_PANE`) and reads the same record; `MX_AGENT`/`MX_WORKER` are only a
 fallback for harnesses that run mx without a pane. Inside a sandbox
-`.multiplexeur` is mounted read-only, so the record, and with it `mx_tools`,
+`.mx` is mounted read-only, so the record, and with it `mx_tools`,
 cannot be rewritten. The one writable exception is the worker's own status
-channel (`.multiplexeur/status/<stem>.status`), which carries a status report
+channel (`.mx/status/<stem>.status`), which carries a status report
 only; the host merges it into the record. A worker whose record was deleted
 while it still runs is restricted to no tools until it is killed.
 
@@ -464,7 +464,7 @@ target other than the caller is refused after the tool check.
 One document, one slug, many workers:
 
 - `mx objective write NAME TEXT` (or `--stdin`, `--force` to replace) stores
-  `.multiplexeur/objectives/<slug>.md`. `mx objective list [--json]` shows the
+  `.mx/objectives/<slug>.md`. `mx objective list [--json]` shows the
   documents and how many workers share each; `show` prints one; `rm` deletes it
   and leaves the workers that carry the slug alone. The slug is
   `util::truncate_slug(name, 40)`, so `De-risk mx` and `de_risk/mx` are the same
@@ -479,7 +479,7 @@ One document, one slug, many workers:
   document does not exist yet, `mx objective list` reports the slug under
   "workers with no document", and the worker still shares the slug so a later
   `mx worker list --objective NAME` finds it.
-- The file lives inside `.multiplexeur`, which a sandbox mounts read-only, so a
+- The file lives inside `.mx`, which a sandbox mounts read-only, so a
   sandboxed worker can read the goal but cannot rewrite it.
 - `mx worker list --objective NAME` filters by slug. `mx worker restart`
   preserves a worker's objective.
@@ -514,7 +514,7 @@ Two channels read a report back, and one reads what was said:
 - `read_worker` with `inbox: true`, or `mx worker inbox [NAME]` - the outbox.
   A worker appends one JSON value per line to
   `<dir>/sandbox/<name>/OUTBOX.jsonl`; the inbox returns complete new lines and
-  stores its cursor in `.multiplexeur/workers/<stem>.inbox.cursor`, so the same
+  stores its cursor in `.mx/workers/<stem>.inbox.cursor`, so the same
   line is returned exactly once. `--all`, `--json`, `--since` and `--reset` are
   available on the CLI, and `since` on the MCP argument replays without moving
   the stored position. Both are gated as `read_worker`, and `has_outbox` in the
@@ -522,7 +522,7 @@ Two channels read a report back, and one reads what was said:
 - `read_worker` with `messages: true`, or `mx worker messages [NAME]` - the
   message log. Every successful send (`message_worker`, `message_parent`,
   `broadcast`, `mx worker send`) appends the delivered text to
-  `.multiplexeur/workers/<stem>.messages.jsonl`; this reads it back with the
+  `.mx/workers/<stem>.messages.jsonl`; this reads it back with the
   same flags and the same cursor discipline as the inbox, cursor held in
   `<stem>.messages.cursor`. Gated as `read_worker`.
 

@@ -1039,7 +1039,7 @@ pub enum Action {
     Kill(String),
     Delete(String),
     Status(String, String),
-    /// Read `.multiplexeur/mx.log` once and show it in the overlay. The read
+    /// Read `.mx/mx.log` once and show it in the overlay. The read
     /// lives outside the tui module: key handling never touches the disk.
     OpenLog,
     /// Forward this key to the selected worker's pane. Only produced while

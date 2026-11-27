@@ -171,7 +171,7 @@ from the main checkout, after merge, on purpose.
 | worker outbox reader and cursor | `src/inbox.rs` |
 | Prime Agent daemon bridge | `src/prime.rs` |
 | slugs, hashing, atomic writes, shell quoting, sanitizing, widths | `src/util.rs` |
-| project diagnostics log (`.multiplexeur/mx.log`) and `mx log` | `src/log.rs` |
+| project diagnostics log (`.mx/mx.log`) and `mx log` | `src/log.rs` |
 | extension templates embedded with `include_str!` | `tools/mx-omp.ts`, `tools/mx-pi.ts` |
 | the contract for argv and JSON | `tests/` |
 

@@ -27,7 +27,7 @@ git status --short          # only your intended changes; no unrelated work in p
 git worktree list           # see what already exists
 ```
 
-Local `.multiplexeur/` runtime state may appear in `git status`; it is not part
+Local `.mx/` runtime state may appear in `git status`; it is not part
 of the feature (see Residual state). Do not use `git stash` to park work: the
 stash is shared by every worktree.
 
@@ -50,7 +50,7 @@ cd ../multiplexeur-<name>
   dependencies, so there is nothing to install. Do not copy or symlink another
   worktree's `target/`.
 - A worktree has no project config of its own: it uses compiled defaults plus
-  the global config. If you rely on a local `.multiplexeur/config.toml`, copy it
+  the global config. If you rely on a local `.mx/config.toml`, copy it
   in yourself; it is not tracked.
 - A cold debug build is ~9s; a warm one ~2s. A release fat-LTO build is ~25s and
   belongs to installation, not to the edit loop.
@@ -72,7 +72,7 @@ cargo build --offline
 worker count. It is faster than debugging a spawn failure.
 
 When a command fails, `./target/debug/mx log` prints the tail of
-`.multiplexeur/mx.log`: every failed command, warning and MCP tool error,
+`.mx/mx.log`: every failed command, warning and MCP tool error,
 one line per event, with the `cmd=` that reproduced it.
 
 ### 4. Work from the local binary
@@ -86,10 +86,10 @@ Every command you would run as `mx` becomes `./target/debug/mx`:
 ./target/debug/mx                 # dashboard preview from this worktree
 ```
 
-`mx` resolves its project root from the nearest `.git` / `.multiplexeur`, and a
+`mx` resolves its project root from the nearest `.git` / `.mx`, and a
 linked worktree has `.git` as a file. So a worktree is its own mx project:
 
-- its own `.multiplexeur/workers/` registry;
+- its own `.mx/workers/` registry;
 - its own tmux socket by default, `mx-<dir>-<hash8>`;
 - its own dashboard and worker tree.
 
@@ -122,7 +122,7 @@ git status --short
 ```
 
 Check `git diff` and `git status`: only the feature, no `target/`, no generated
-harness files, no worktree paths, no probe worker records, no `.multiplexeur/`
+harness files, no worktree paths, no probe worker records, no `.mx/`
 state.
 
 ### 7. Clean up
@@ -200,10 +200,10 @@ Know what is normal before deleting anything:
 | Path | Status | What to do |
 |---|---|---|
 | `target/` | ignored | Build output; never commit, never copy between worktrees |
-| `.multiplexeur/config.toml` | local, created by `mx init` | Project config; don't commit it unless the team explicitly wants it |
-| `.multiplexeur/workers/*.json` | local, not ignored | Worker records; remove a probe with `mx worker kill NAME --forget`; never commit |
-| `.multiplexeur/workers.lock` | local, not ignored | Registry flock; leave it, never commit |
-| `.multiplexeur/agents/`, `mcp/`, `omp/`, `ORCHESTRATOR.md` | ignored | Generated at runtime; safe to leave |
+| `.mx/config.toml` | local, created by `mx init` | Project config; don't commit it unless the team explicitly wants it |
+| `.mx/workers/*.json` | local, not ignored | Worker records; remove a probe with `mx worker kill NAME --forget`; never commit |
+| `.mx/workers.lock` | local, not ignored | Registry flock; leave it, never commit |
+| `.mx/agents/`, `mcp/`, `omp/`, `ORCHESTRATOR.md` | ignored | Generated at runtime; safe to leave |
 | `.mcp.json`, `CLAUDE.md`, `.pi/` | generated, untracked | Written by `mx install` or `mx mcp install`; do not commit from a worktree |
 | `.omp/extensions/mx-omp.ts` | tracked | `mx install omp` rewrites it with an absolute path; don't run that from a worktree |
 | `../multiplexeur-<name>` | outside the repo | Remove with `git worktree remove` |

@@ -43,7 +43,7 @@ pub fn wrap(
             "unknown sandbox `{}` (available: {})",
             display_safe(profile_name, false),
             if cfg.sandboxes.is_empty() {
-                "none configured; add [sandboxes.NAME] to .multiplexeur/config.toml".to_string()
+                "none configured; add [sandboxes.NAME] to .mx/config.toml".to_string()
             } else {
                 cfg.sandboxes
                     .iter()
@@ -168,7 +168,7 @@ pub fn wrap(
             }
         }
     }
-    // `.multiplexeur` is read-only even when a writable directory above it
+    // `.mx` is read-only even when a writable directory above it
     // (the worker's own cwd) would otherwise expose it. A worker that could
     // rewrite its record could clear `mx_tools` and leave its policy.
     let state = crate::util::project_state_dir(root);
@@ -1314,7 +1314,7 @@ mod tests {
 
     #[test]
     fn the_state_directory_is_never_writable() {
-        // `.multiplexeur` is read-only: a worker that could rewrite its record
+        // `.mx` is read-only: a worker that could rewrite its record
         // could clear its own `mx_tools` policy. The one exception is each
         // harness's own state directory (OMP conversations, the jcode daemon
         // socket), which is a per-worker path bound *after* the read-only

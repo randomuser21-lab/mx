@@ -49,17 +49,17 @@ pub(crate) fn cmd_restore(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32,
 
 pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
     let Some(harness) = args.first() else {
-        return Err("usage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode".to_string());
+        return Err("usage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed".to_string());
     };
     if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
         return Err(format!(
-            "unknown option '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode",
+            "unknown option '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed",
             util::display_safe(option, false)
         ));
     }
     if let Some(extra) = args.get(1) {
         return Err(format!(
-            "unexpected argument '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode",
+            "unexpected argument '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed",
             util::display_safe(extra, false)
         ));
     }
@@ -97,6 +97,9 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
                 "opencode" => println!(
                     "  restart opencode in this project, then check with `opencode mcp list`"
                 ),
+                "unharnessed" => println!(
+                    "  restart unharnessed in this project, then check with `unharnessed mcp list`"
+                ),
                 _ => println!("  restart omp in this project, then check with `/tools`"),
             }
             Ok(0)
@@ -107,7 +110,7 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
 
 pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
     ensure_dir(&project_state_dir(root))
-        .map_err(|e| format!("cannot create .multiplexeur: {}", e))?;
+        .map_err(|e| format!("cannot create .mx: {}", e))?;
     let path = project_config_path(root);
     if path.exists() {
         // If the file does not parse, `init` is the repair command: keep the
@@ -928,7 +931,7 @@ pub(crate) fn outside_channel_scope(name: &str, allowed: &HashSet<String>) -> St
 /// checked against its record, never its `MX_TOOLS`, and a pane whose record
 /// was deleted is restricted to nothing.
 /// Gate `mx objective`. Reading the shared goal is always allowed: the
-/// document is world-readable inside `.multiplexeur` and the brief already
+/// document is world-readable inside `.mx` and the brief already
 /// carries its text, so `list` and `show` hand a worker nothing it cannot
 /// already see. Writing is the orchestrator's alone - rewriting the document
 /// mid-flight would move the goal under a team that already read it - so a
@@ -2559,7 +2562,7 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
     }
     let channel_text = std::fs::read_to_string(&channel).unwrap_or_default();
     let channel_ok = channel_text.lines().next().map(str::trim) == Some("done");
-    // A writable `.multiplexeur` is the failure this check looks for; never
+    // A writable `.mx` is the failure this check looks for; never
     // leave the probe file behind when the profile is misconfigured.
     let _ = std::fs::remove_file(state.join("mxprobe-nope"));
     let uid = output
@@ -2573,7 +2576,7 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
             ok: output.contains("mxprobe-cwd=yes"),
         },
         SandboxCheck {
-            label: ".multiplexeur read-only".to_string(),
+            label: ".mx read-only".to_string(),
             ok: output.contains("mxprobe-state=readonly"),
         },
         SandboxCheck {
@@ -2680,6 +2683,49 @@ pub(crate) fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
     }
     // A project that never hit a problem has no file yet; that is not an
     // error, it is the answer.
+    let entries = log::read_tail(&path, lines).unwrap_or_default();
+    if json {
+        let items: Vec<String> = entries.iter().map(|l| registry::json_string(l)).collect();
+        println!(
+            "{{\"path\":{},\"lines\":[{}]}}",
+            registry::json_string(&path.display().to_string()),
+            items.join(",")
+        );
+        return Ok(0);
+    }
+    if entries.is_empty() {
+        println!(
+            "{}  (empty)",
+            util::display_safe(&path.display().to_string(), false)
+        );
+        return Ok(0);
+    }
+    for line in &entries {
+        println!("{}", util::display_safe(line, false));
+    }
+    Ok(0)
+}
+
+/// `mx history` — the global audit trail of every mx invocation and error.
+///
+/// Reads `state_home()/history.log`, the cross-project counterpart to the
+/// per-project `mx log`. Works with no project state and a broken config, so it
+/// sits next to `log` in the early dispatch.
+pub(crate) fn cmd_history(args: &[String]) -> Result<i32, String> {
+    let mut lines = 40usize;
+    if let Some(pos) = args.iter().position(|a| a == "--lines" || a == "-n") {
+        lines = args
+            .get(pos + 1)
+            .and_then(|v| v.parse().ok())
+            .ok_or("--lines needs a number")?;
+    }
+    let json = args.iter().any(|a| a == "--json");
+    let only_path = args.iter().any(|a| a == "--path");
+    let path = log::history_path();
+    if only_path {
+        println!("{}", util::display_safe(&path.display().to_string(), false));
+        return Ok(0);
+    }
     let entries = log::read_tail(&path, lines).unwrap_or_default();
     if json {
         let items: Vec<String> = entries.iter().map(|l| registry::json_string(l)).collect();

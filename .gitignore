@@ -1,12 +1,12 @@
 /target
 /.tmux-test
 /sandbox/
-/.multiplexeur/agents/
-/.multiplexeur/mcp/
-/.multiplexeur/omp/
-/.multiplexeur/ORCHESTRATOR.md
-/.multiplexeur/mx.log
-/.multiplexeur/mx.log.1
+/.mx/agents/
+/.mx/mcp/
+/.mx/omp/
+/.mx/ORCHESTRATOR.md
+/.mx/mx.log
+/.mx/mx.log.1
 /.freebuff/
 
 # Written into the project by `mx install <harness>`; never part of the source.
@@ -15,4 +15,5 @@
 /.pi/
 /.agents/
 
-/.multiplexeur/workers.lock
+/.mx/workers.lock
+/.unharnessed/

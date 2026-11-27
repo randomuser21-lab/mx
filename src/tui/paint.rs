@@ -770,7 +770,7 @@ fn draw_preview(
             "enter   jump into the session",
             "q       quit",
             "",
-            "Harnesses live in .multiplexeur/config.toml",
+            "Harnesses live in .mx/config.toml",
         ];
         for (i, hint) in hints.iter().enumerate() {
             if 1 + i >= hint_row {
@@ -1027,7 +1027,7 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
         line.push(RED, "No harness is configured.");
         stamp(frame, y, line);
         let mut hint = Line::new(inner);
-        hint.push(FAINT, "esc close   edit .multiplexeur/config.toml");
+        hint.push(FAINT, "esc close   edit .mx/config.toml");
         stamp(frame, y + h - 3, hint);
         return;
     };

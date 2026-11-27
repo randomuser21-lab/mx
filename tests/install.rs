@@ -12,7 +12,7 @@ fn install_omp_writes_one_discoverable_extension() {
     assert!(out.contains("installed"));
     let ext = p.dir.join(".omp/extensions/mx-omp.ts");
     assert!(ext.exists());
-    assert!(!p.dir.join(".multiplexeur/omp/mx-omp.ts").exists());
+    assert!(!p.dir.join(".mx/omp/mx-omp.ts").exists());
     let text = fs::read_to_string(&ext).unwrap();
     assert!(text.contains("spawn_worker"));
 }
@@ -436,4 +436,90 @@ fn install_help_names_opencode() {
     assert!(ok, "{err}");
     assert!(out.contains("opencode"), "{out}");
     assert!(out.contains("opencode.json"), "{out}");
+}
+
+/// Unharnessed reads project MCP servers from `.unharnessed/settings.json`,
+/// walking up from its start directory. `mx install unharnessed` writes that
+/// file with no baked identity (a standalone session has no worker) plus the
+/// AGENTS.md that carries the brief.
+#[test]
+fn install_wires_unharnessed() {
+    let p = Project::new("unharnessed-install");
+    let (ok, out, err) = p.run(&["install", "unharnessed"]);
+    assert!(ok, "{err}");
+    assert!(out.contains(".unharnessed/settings.json"), "{out}");
+    let text = fs::read_to_string(p.dir.join(".unharnessed/settings.json")).unwrap();
+    assert!(text.contains("\"mx\""), "{text}");
+    assert!(text.contains("\"type\": \"stdio\""), "{text}");
+    // No worker identity is baked into the persistent install.
+    assert!(!text.contains("--self"), "{text}");
+    assert!(p.dir.join("AGENTS.md").is_file(), "{out}");
+
+    // A second install must update the entry, not stack a second server.
+    let (ok, _out, err) = p.run(&["install", "unharnessed"]);
+    assert!(ok, "{err}");
+    let text = fs::read_to_string(p.dir.join(".unharnessed/settings.json")).unwrap();
+    assert_eq!(text.matches("\"mx\"").count(), 1, "{text}");
+}
+
+/// A worker of this harness gets its server entry in its own
+/// `.unharnessed/settings.json`, with the worker identity baked into argv
+/// (Unharnessed strips an MCP child's environment and has no env default), and
+/// the task is passed positionally. A restart resumes the per-worker session
+/// directory with --continue and does not retype the task.
+#[test]
+fn unharnessed_spawn_bakes_identity_and_resumes_its_session() {
+    let p = Project::new("unharnessed-spawn");
+    // The brief is multi-line and rides in argv for this harness; the fake
+    // tmux logs a command per line, so the brief is disabled here to keep the
+    // task on the same logged line. The default config is otherwise used.
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::write(
+        p.dir.join(".mx/config.toml"),
+        "[general]\nbrief = false\n",
+    )
+    .unwrap();
+    let task = "tune the scheduler";
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "uh", "--harness", "unharnessed", "--task", task,
+    ]);
+    assert!(ok, "{err}");
+
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(command.contains("unharnessed"), "{command}");
+    // The task rides in argv, and a fresh launch carries no --continue.
+    assert!(command.contains(task), "{command}");
+    assert!(command.contains("--session-dir"), "{command}");
+    assert!(!command.contains("--continue"), "{command}");
+
+    // The per-worker settings file bakes this worker's identity into argv.
+    let cfg = p.dir.join(".unharnessed/settings.json");
+    let text = fs::read_to_string(&cfg).unwrap_or_else(|e| panic!("{}: {e}", cfg.display()));
+    assert!(text.contains("\"mx\""), "{text}");
+    assert!(text.contains("--self"), "{text}");
+    assert!(text.contains("uh"), "{text}");
+
+    // A restart resumes the worker's own session and does not retype the task.
+    let (ok, _, err) = p.run(&["worker", "restart", "uh"]);
+    assert!(ok, "{err}");
+    let command = respawn_commands(&p.logged()).pop().unwrap();
+    assert!(command.contains("--continue"), "{command}");
+    // The task is argv-delivered, so nothing is ever typed into the pane; the
+    // resume replaces the prompt with --continue and re-sends no task.
+    assert!(!command.contains(task), "{command}");
+    assert_eq!(
+        sent_texts(&p).matches(task).count(),
+        0,
+        "{}",
+        sent_texts(&p)
+    );
+}
+
+#[test]
+fn install_help_names_unharnessed() {
+    let p = Project::new("unharnessed-help");
+    let (ok, out, err) = p.run(&["install", "--help"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("unharnessed"), "{out}");
+    assert!(out.contains(".unharnessed/settings.json"), "{out}");
 }

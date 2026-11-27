@@ -1,0 +1,369 @@
+//! `mx master` — one screen over every project's workers.
+//!
+//! The global store (`state_home()/projects/<key>/workers/*.json`) is the one
+//! place every project's records live, so a master view reads it directly
+//! instead of going through [`crate::registry::list`], which needs a project
+//! root it does not have. Each record carries its own project root in `dir`, so
+//! the records are grouped by that path: a project is whatever the workers say
+//! it is, and an empty store directory simply has nothing to show.
+//!
+//! The interactive screen is deliberately simpler than the project dashboard:
+//! it lists a snapshot, redraws the whole thing on each key (there are only a
+//! handful of rows), and acts by re-executing `mx` against the chosen root, so
+//! a project dashboard or a worker attach runs in a fresh process with the
+//! right config and socket rather than being rebuilt in place.
+
+use crate::registry::{self, Worker};
+use crate::term::Terminal;
+use crate::util::{display_safe, display_width, push_display, state_home};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+/// One project and the workers that name it as their root.
+pub struct Group {
+    pub root: PathBuf,
+    pub workers: Vec<Worker>,
+}
+
+impl Group {
+    fn name(&self) -> String {
+        self.root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.root.display().to_string())
+    }
+}
+
+/// Scan the global store and group every record by its project root.
+///
+/// A record that will not parse is skipped, the same way the registry scan
+/// skips a corrupt file: one bad record must not hide every other project.
+pub fn scan() -> Vec<Group> {
+    let base = state_home().join("projects");
+    let mut groups: Vec<Group> = Vec::new();
+    let Ok(projects) = fs::read_dir(&base) else {
+        return groups;
+    };
+    for project in projects.flatten() {
+        let workers_dir = project.path().join("workers");
+        let Ok(files) = fs::read_dir(&workers_dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(worker) = registry::read_record(&path) else {
+                continue;
+            };
+            let root: PathBuf = worker.dir.to_path_buf();
+            match groups.iter_mut().find(|g| g.root == root) {
+                Some(group) => group.workers.push(worker),
+                None => groups.push(Group {
+                    root,
+                    workers: vec![worker],
+                }),
+            }
+        }
+    }
+    for group in &mut groups {
+        group
+            .workers
+            .sort_by(|a, b| (a.created, &a.name).cmp(&(b.created, &b.name)));
+    }
+    groups.sort_by_key(|g| g.name());
+    groups
+}
+
+/// A selectable row: a project header, or one of its workers.
+enum Row {
+    Project(usize),
+    Worker(usize, usize),
+}
+
+/// What `enter` does on a row.
+enum Action {
+    Dashboard(PathBuf),
+    Attach(PathBuf, String),
+}
+
+/// `mx master --list`: a plain, scriptable dump with no terminal handling.
+fn print_list(groups: &[Group]) {
+    for group in groups {
+        println!(
+            "{}  {} worker(s)  {}",
+            group.name(),
+            group.workers.len(),
+            group.root.display()
+        );
+        for worker in &group.workers {
+            println!(
+                "  {:<24} {:<10} {:<8} {}",
+                worker.name,
+                worker.harness,
+                worker.status_label(),
+                worker.task.trim()
+            );
+        }
+    }
+}
+
+/// `mx master --json`: the same data as a single JSON array of projects.
+fn print_json(groups: &[Group]) {
+    let mut out = String::from("[");
+    for (gi, group) in groups.iter().enumerate() {
+        if gi > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"root\":");
+        out.push_str(&registry::json_string(&group.root.display().to_string()));
+        out.push_str(",\"workers\":[");
+        for (wi, worker) in group.workers.iter().enumerate() {
+            if wi > 0 {
+                out.push(',');
+            }
+            out.push_str(&registry::to_json(worker));
+        }
+        out.push_str("]}");
+    }
+    out.push(']');
+    println!("{}", out);
+}
+
+pub fn run(args: &[String]) -> Result<i32, String> {
+    if args.iter().any(|a| a == "--json") {
+        print_json(&scan());
+        return Ok(0);
+    }
+    if args.iter().any(|a| a == "--list" || a == "-l") {
+        print_list(&scan());
+        return Ok(0);
+    }
+    interactive()
+}
+
+/// Clip and pad `text` to exactly `width` display columns, sanitising it first
+/// so a worker's task or name cannot type escape codes onto the master screen.
+fn fit(text: &str, width: usize) -> String {
+    let clean = display_safe(text, false);
+    let mut out = String::new();
+    push_display(&mut out, &clean, width);
+    let used = display_width(&out);
+    for _ in used..width {
+        out.push(' ');
+    }
+    out
+}
+
+/// Stable identity for a row, so a rescan keeps the cursor on the same item.
+fn row_key(groups: &[Group], row: &Row) -> String {
+    match row {
+        Row::Project(gi) => format!("p:{}", groups[*gi].root.display()),
+        Row::Worker(gi, wi) => {
+            format!("w:{}#{}", groups[*gi].root.display(), groups[*gi].workers[*wi].name)
+        }
+    }
+}
+
+fn action_for(groups: &[Group], row: &Row) -> Option<Action> {
+    match row {
+        Row::Project(gi) => Some(Action::Dashboard(groups[*gi].root.clone())),
+        Row::Worker(gi, wi) => {
+            let worker = &groups[*gi].workers[*wi];
+            Some(Action::Attach(
+                groups[*gi].root.clone(),
+                worker.name.to_string(),
+            ))
+        }
+    }
+}
+
+/// One line for a row, already padded to `width` and ready to highlight.
+fn render_row(groups: &[Group], row: &Row, width: usize) -> String {
+    match row {
+        Row::Project(gi) => {
+            let group = &groups[*gi];
+            let text = format!(
+                "{}  ({} worker{})  {}",
+                group.name(),
+                group.workers.len(),
+                if group.workers.len() == 1 { "" } else { "s" },
+                group.root.display()
+            );
+            fit(&text, width)
+        }
+        Row::Worker(gi, wi) => {
+            let worker = &groups[*gi].workers[*wi];
+            let text = format!(
+                "  {}  [{}] {}  {}",
+                worker.name,
+                worker.harness,
+                worker.status_label(),
+                worker.task.trim()
+            );
+            fit(&text, width)
+        }
+    }
+}
+
+/// Replace this process with `mx` acting on the chosen root. The terminal has
+/// already been restored by the caller, so the new process starts clean.
+fn exec_action(action: &Action) -> Result<i32, String> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot find the mx binary: {}", e))?;
+    let mut cmd = Command::new(exe);
+    match action {
+        Action::Dashboard(root) => {
+            cmd.arg("--root").arg(root);
+        }
+        Action::Attach(root, name) => {
+            cmd.arg("--root").arg(root).args(["worker", "open", name]);
+        }
+    }
+    let err = cmd.exec();
+    Err(format!("cannot launch mx master action: {}", err))
+}
+
+fn interactive() -> Result<i32, String> {
+    let mut groups = scan();
+    let mut rows: Vec<Row> = Vec::new();
+    let rebuild = |groups: &[Group], rows: &mut Vec<Row>| {
+        rows.clear();
+        for (gi, group) in groups.iter().enumerate() {
+            rows.push(Row::Project(gi));
+            for wi in 0..group.workers.len() {
+                rows.push(Row::Worker(gi, wi));
+            }
+        }
+    };
+    rebuild(&groups, &mut rows);
+
+    let mut term = Terminal::new()?;
+    // Selection is tracked by identity, not index, so a rescan that reorders
+    // rows keeps the cursor on the same project or worker.
+    let mut key = String::new();
+    let mut top = 0usize;
+
+    let result = (|| -> Result<i32, String> {
+        loop {
+            let (cols, height) = term.size();
+            let width = cols.max(20);
+            let list_height = height.saturating_sub(2).max(1);
+            let selected = rows
+                .iter()
+                .position(|r| row_key(&groups, r) == key)
+                .unwrap_or(0);
+            if selected < top {
+                top = selected;
+            }
+            if selected >= top + list_height {
+                top = selected + 1 - list_height;
+            }
+
+            let mut frame = String::from("\x1b[2J\x1b[H");
+            let total: usize = groups.iter().map(|g| g.workers.len()).sum();
+            let title = format!("mx master — {} project(s), {} worker(s)", groups.len(), total);
+            frame.push_str(&fit(&title, width));
+            frame.push_str("\r\n");
+            for (index, row) in rows
+                .iter()
+                .enumerate()
+                .take(top + list_height)
+                .skip(top)
+            {
+                let text = render_row(&groups, row, width);
+                if index == selected {
+                    frame.push_str("\x1b[7m");
+                    frame.push_str(&text);
+                    frame.push_str("\x1b[0m");
+                } else {
+                    frame.push_str(&text);
+                }
+                frame.push_str("\r\n");
+            }
+            if rows.is_empty() {
+                frame.push_str(&fit("no workers in the global store yet", width));
+                frame.push_str("\r\n");
+            }
+            frame.push_str(&fit(
+                "up/down move · enter open · r rescan · q quit",
+                width,
+            ));
+            term.draw(&frame).map_err(|e| e.to_string())?;
+
+            if !term.wait_readable(std::time::Duration::from_millis(500)) {
+                continue;
+            }
+            let bytes = term.read_input();
+            if bytes.is_empty() {
+                continue;
+            }
+            match bytes[0] {
+                b'q' => return Ok(0),
+                b'r' => {
+                    groups = scan();
+                    rebuild(&groups, &mut rows);
+                }
+                b'k' => {
+                    if selected > 0 {
+                        key = row_key(&groups, &rows[selected - 1]);
+                    }
+                }
+                b'j' => {
+                    if selected + 1 < rows.len() {
+                        key = row_key(&groups, &rows[selected + 1]);
+                    }
+                }
+                b'\r' | b'\n' => {
+                    if let Some(action) = rows.get(selected).and_then(|r| action_for(&groups, r)) {
+                        term.suspend();
+                        return exec_action(&action);
+                    }
+                }
+                0x1b => {
+                    // Arrow keys arrive as ESC [ A/B; a bare ESC quits.
+                    if bytes.len() == 1 {
+                        return Ok(0);
+                    }
+                    if bytes.len() >= 3 && bytes[1] == b'[' {
+                        match bytes[2] {
+                            b'A' if selected > 0 => {
+                                key = row_key(&groups, &rows[selected - 1]);
+                            }
+                            b'B' if selected + 1 < rows.len() => {
+                                key = row_key(&groups, &rows[selected + 1]);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    })();
+    // Restore the terminal on any exit path that did not already hand it off
+    // to the re-executed process.
+    term.suspend();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_is_exactly_the_requested_width() {
+        assert_eq!(display_width(&fit("hello", 10)), 10);
+        assert_eq!(display_width(&fit("hello world", 4)), 4);
+    }
+
+    #[test]
+    fn fit_strips_escape_codes() {
+        let row = fit("\x1b[31mred\x1b[0m", 8);
+        assert!(!row.contains('\x1b'));
+        assert_eq!(display_width(&row), 8);
+    }
+}

@@ -368,7 +368,7 @@ fn spawn_team_json_carries_a_parked_task_warning() {
     write_config(&p.dir);
     // The brief is prepended to the task, so the composer's last 32 characters
     // would include the brief. With no brief the tail is the task itself.
-    let config = p.dir.join(".multiplexeur/config.toml");
+    let config = p.dir.join(".mx/config.toml");
     let text = fs::read_to_string(&config).unwrap();
     fs::write(&config, text.replace("status_hint = false", "status_hint = false\nbrief = false"))
         .unwrap();

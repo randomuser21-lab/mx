@@ -84,8 +84,73 @@ pub fn global_config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+/// Where the global (cross-project) state lives.
+///
+/// `MX_STATE_HOME` overrides the root (tests and the rare user who wants the
+/// store elsewhere); otherwise it is `~/.mx`. This is deliberately a
+/// *global* location: a project's workers, transcripts and status survive the
+/// deletion of the project folder, because they never lived inside it.
+pub fn state_home() -> PathBuf {
+    env::var_os("MX_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            // Unit tests exercise error paths that mirror to the global history;
+            // keep them off the real `~/.mx`.
+            if cfg!(test) {
+                Some(env::temp_dir().join("mx-test-state"))
+            } else {
+                home_dir().map(|h| h.join(".mx"))
+            }
+        })
+        .unwrap_or_else(|| PathBuf::from(".mx"))
+}
+
+/// A stable, filesystem-safe key for a project root.
+///
+/// The hash is over the *canonical* path, so deleting and recreating the
+/// project at the same location keeps the same key (and therefore the same
+/// workers). The human slug in front only makes the directory browsable.
+fn project_key(root: &Path) -> String {
+    let abs = root
+        .canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf());
+    let name = abs
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // FNV-1a, inline to keep the zero-dependency rule.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in abs.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let slug = slugify(&name);
+    if slug == "agent" {
+        format!("{:016x}", hash)
+    } else {
+        format!("{}-{:016x}", slug, hash)
+    }
+}
+
+/// The per-project state directory, global unless `MX_STATE_MODE=local`.
+///
+/// In local mode the store is `root/.mx` (the historical layout, kept
+/// for the test suite and for anyone who wants the data to live with the
+/// project). The default is global: `state_home()/projects/<key>`.
 pub fn project_state_dir(root: &Path) -> PathBuf {
-    root.join(".multiplexeur")
+    let local = match env::var_os("MX_STATE_MODE") {
+        Some(v) => v.to_string_lossy() == "local",
+        // Unit tests compile this crate with `cfg(test)` and call this directly
+        // with temp roots: keep them on the historical local layout so they
+        // never touch the real `~/.mx`. The shipped binary (and the
+        // integration tests that run it) default to the global store.
+        None => cfg!(test),
+    };
+    if local {
+        return root.join(".mx");
+    }
+    state_home().join("projects").join(project_key(root))
 }
 
 pub fn project_config_path(root: &Path) -> PathBuf {

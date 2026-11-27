@@ -3,10 +3,10 @@
 //! mx is a short-lived CLI: when a command fails, the reason scrolls away with
 //! the shell and the next session starts blind. Every problem mx reports - an
 //! exit error, a warning, a dashboard action that failed - is appended to
-//! `.multiplexeur/mx.log`, one line per event, so a later session can read
+//! `.mx/mx.log`, one line per event, so a later session can read
 //! what actually happened instead of guessing.
 //!
-//! The log belongs to the project. It is written only when `.multiplexeur`
+//! The log belongs to the project. It is written only when `.mx`
 //! already exists: a failing command must never create the state directory,
 //! because its presence is how `resolve_root` recognises a project root.
 
@@ -30,7 +30,7 @@ struct Context {
 
 static CONTEXT: OnceLock<Option<Context>> = OnceLock::new();
 
-/// Point the log at `root`'s `.multiplexeur/mx.log`. Called once, right after
+/// Point the log at `root`'s `.mx/mx.log`. Called once, right after
 /// the project root is resolved. A root without a state directory logs
 /// nowhere, on purpose: see the module comment.
 pub fn init(root: &Path) {
@@ -64,6 +64,15 @@ pub fn candidate(root: &Path) -> Option<PathBuf> {
 /// Append one event. Never fails and never panics: the log is a diagnostic
 /// aid, and a broken log must not turn a working command into a failing one.
 pub fn record(level: &str, scope: &str, message: &str) {
+    // Every error is mirrored to the global history, even when this root has no
+    // state directory: the history is the cross-project audit trail, and an
+    // error must never be lost just because the project log has nowhere to go.
+    if level == "error" {
+        let cmd = context()
+            .map(|c| c.command.clone())
+            .unwrap_or_else(command_line);
+        history("error", &format!("cmd={} {}: {}", cmd, scope, message));
+    }
     let Some(context) = context() else { return };
     let mut line = String::with_capacity(160 + message.len());
     line.push_str(&iso8601(crate::util::now_secs()));
@@ -103,6 +112,36 @@ pub fn warning(scope: &str, message: &str) {
     let text = crate::util::display_safe(message, false);
     warn(scope, &text);
     eprintln!("warning: {}", text);
+}
+
+/// The global, cross-project history of every mx invocation and every error.
+///
+/// Unlike `mx.log` (per project, and only written once the project has a state
+/// directory), this lives under `state_home()` and is always written: it is the
+/// audit trail the user reads to see what mx was asked to do, in every project,
+/// and what went wrong.
+pub fn history_path() -> PathBuf {
+    crate::util::state_home().join("history.log")
+}
+
+/// Append one event to the global history. Never fails, never panics.
+pub fn history(level: &str, message: &str) {
+    let path = history_path();
+    if let Some(parent) = path.parent() {
+        let _ = crate::util::ensure_dir(parent);
+    }
+    let mut line = String::with_capacity(160 + message.len());
+    line.push_str(&iso8601(crate::util::now_secs()));
+    line.push_str(" pid=");
+    line.push_str(&std::process::id().to_string());
+    line.push(' ');
+    line.push_str(level);
+    line.push(' ');
+    let mut text = crate::util::display_safe(message, false);
+    truncate(&mut text, MAX_MESSAGE);
+    line.push_str(&text);
+    line.push('\n');
+    append(&path, &line);
 }
 
 fn command_line() -> String {
@@ -236,10 +275,10 @@ mod tests {
     fn candidate_needs_an_existing_state_dir() {
         let dir = temp_dir("candidate");
         assert!(candidate(&dir).is_none());
-        std::fs::create_dir_all(dir.join(".multiplexeur")).unwrap();
+        std::fs::create_dir_all(dir.join(".mx")).unwrap();
         assert_eq!(
             candidate(&dir).unwrap(),
-            dir.join(".multiplexeur").join("mx.log")
+            dir.join(".mx").join("mx.log")
         );
     }
 }

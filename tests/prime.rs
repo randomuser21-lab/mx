@@ -10,7 +10,7 @@ fn omp_spawn_isolates_sessions_and_restart_resumes() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alpha", "--task", original]);
     assert!(ok, "{err}");
 
-    let alpha_dir = p.dir.join(".multiplexeur/omp/sessions/mx-alpha");
+    let alpha_dir = p.dir.join(".mx/omp/sessions/mx-alpha");
     assert!(alpha_dir.is_dir(), "OMP session directory was not created");
     let first = respawn_commands(&p.logged());
     assert_eq!(first.len(), 1, "{:?}", first);
@@ -41,7 +41,7 @@ fn omp_spawn_isolates_sessions_and_restart_resumes() {
 
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "beta", "--task", original]);
     assert!(ok, "{err}");
-    let beta_dir = p.dir.join(".multiplexeur/omp/sessions/mx-beta");
+    let beta_dir = p.dir.join(".mx/omp/sessions/mx-beta");
     assert!(beta_dir.is_dir());
     assert_ne!(alpha_dir, beta_dir);
     let commands = respawn_commands(&p.logged());
@@ -270,9 +270,9 @@ fn prime_alias_refreshes_from_its_own_daemon() {
     let mut p = Project::new("prime-alias");
     // Built-in prime points at a binary that does not exist; the alias is the
     // one that owns this worker.
-    fs::create_dir_all(p.dir.join(".multiplexeur")).unwrap();
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
     fs::write(
-        p.dir.join(".multiplexeur/config.toml"),
+        p.dir.join(".mx/config.toml"),
         r#"
 [general]
 default_harness = "prime"

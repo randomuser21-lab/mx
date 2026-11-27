@@ -5,7 +5,7 @@
 //! `<worker dir>/sandbox/<worker name>/OUTBOX.jsonl`, one JSON value per line,
 //! appended from inside the sandbox. `mx worker inbox` returns the complete
 //! lines that appeared since the last read and remembers where it stopped in
-//! `.multiplexeur/workers/<stem>.inbox.cursor`, so a crash or a restart never
+//! `.mx/workers/<stem>.inbox.cursor`, so a crash or a restart never
 //! loses or duplicates a message it already returned. The outbox is
 //! append-only: `mx worker submit-result` adds one line, and nothing here ever
 //! truncates or deletes the file, because the cursor is what records how much
@@ -232,7 +232,7 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
     // A worker controls its own `sandbox/<component>` directory and could
     // point it at another worker's channel with a directory symlink: the
     // final path would then be a regular file and every other guard would
-    // pass. Refuse that shape only: `<root>/.multiplexeur/workers` is
+    // pass. Refuse that shape only: `<root>/.mx/workers` is
     // host-owned, and an operator who relocated the state directory with a
     // symlink must keep a working message log.
     if let Some(parent) = path.parent() {
@@ -285,7 +285,7 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
     Ok(path.to_path_buf())
 }
 
-/// `<root>/.multiplexeur/workers/<stem>.inbox.cursor`.
+/// `<root>/.mx/workers/<stem>.inbox.cursor`.
 pub fn cursor_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.inbox.cursor", registry::file_stem(name)))
 }
@@ -662,7 +662,7 @@ mod tests {
 
     fn project(tag: &str) -> crate::util::TempRoot {
         let root = crate::util::TempRoot::new(&format!("inbox-{}", tag));
-        fs::create_dir_all(root.join(".multiplexeur/workers")).unwrap();
+        fs::create_dir_all(root.join(".mx/workers")).unwrap();
         root
     }
 
@@ -898,7 +898,7 @@ mod tests {
         let root = project("ro-state");
         let w = worker(&root, "w");
         append(&w, "{\"n\":1}\n");
-        let state = root.join(".multiplexeur");
+        let state = root.join(".mx");
         // The sandbox shape: the lock cannot be created, but the channel is
         // readable. The read must still return the lines.
         fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();

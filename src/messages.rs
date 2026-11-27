@@ -3,7 +3,7 @@
 //! `worker::send_as` types text into a worker's pane and, until now, forgot
 //! it: an orchestrator steering six children had no record of what it sent,
 //! to whom or when. Every successful send now appends one JSON line to
-//! `<root>/.multiplexeur/workers/<stem>.messages.jsonl`, and the same
+//! `<root>/.mx/workers/<stem>.messages.jsonl`, and the same
 //! cursor discipline as the inbox reads it back: `--json` hands out an
 //! encoded cursor and `--since` replays from it without moving the stored
 //! position. Like OUTBOX.jsonl the file is append-only, because a stored
@@ -20,12 +20,12 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 
-/// `<root>/.multiplexeur/workers/<stem>.messages.jsonl`.
+/// `<root>/.mx/workers/<stem>.messages.jsonl`.
 pub fn log_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.messages.jsonl", registry::file_stem(name)))
 }
 
-/// `<root>/.multiplexeur/workers/<stem>.messages.cursor`.
+/// `<root>/.mx/workers/<stem>.messages.cursor`.
 pub fn cursor_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.messages.cursor", registry::file_stem(name)))
 }

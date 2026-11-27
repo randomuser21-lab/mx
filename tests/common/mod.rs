@@ -128,6 +128,41 @@ esac
         let mut command = Command::new(mx());
         command.args(args).current_dir(&self.dir).env("PATH", path);
         scrub_worker_env(&mut command);
+    command.env("MX_STATE_MODE", "local");
+    command.env("MX_STATE_HOME", self.dir.join("state-home"));
+        command.env(
+            "PRIME_AGENT_CODING_AGENT_DIR",
+            self.dir.join("prime-agent-dir"),
+        );
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let out = command.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
+    /// Like `run_env`, but in global state mode: the store lives under
+    /// `state_home` (keyed by the project path) instead of `dir/.mx`.
+    /// Used to prove the store survives the project folder being deleted.
+    pub fn run_global(
+        &self,
+        args: &[&str],
+        state_home: &Path,
+        envs: &[(&str, &str)],
+    ) -> (bool, String, String) {
+        let path = format!(
+            "{}:{}",
+            self.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut command = Command::new(mx());
+        command.args(args).current_dir(&self.dir).env("PATH", path);
+        scrub_worker_env(&mut command);
+        command.env("MX_STATE_HOME", state_home);
         command.env(
             "PRIME_AGENT_CODING_AGENT_DIR",
             self.dir.join("prime-agent-dir"),
@@ -166,6 +201,8 @@ esac
         let mut command = StdCommand::new(mx());
         command.args(args).current_dir(&self.dir).env("PATH", path);
         scrub_worker_env(&mut command);
+    command.env("MX_STATE_MODE", "local");
+    command.env("MX_STATE_HOME", self.dir.join("state-home"));
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -204,6 +241,8 @@ esac
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         scrub_worker_env(&mut command);
+    command.env("MX_STATE_MODE", "local");
+    command.env("MX_STATE_HOME", self.dir.join("state-home"));
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -294,9 +333,9 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 pub fn write_config(dir: &Path) {
-    fs::create_dir_all(dir.join(".multiplexeur")).unwrap();
+    fs::create_dir_all(dir.join(".mx")).unwrap();
     fs::write(
-        dir.join(".multiplexeur/config.toml"),
+        dir.join(".mx/config.toml"),
         r#"
 [general]
 default_harness = "claude"
@@ -319,9 +358,9 @@ prompt = ""
 }
 
 pub fn write_omp_config(dir: &Path) {
-    fs::create_dir_all(dir.join(".multiplexeur")).unwrap();
+    fs::create_dir_all(dir.join(".mx")).unwrap();
     fs::write(
-        dir.join(".multiplexeur/config.toml"),
+        dir.join(".mx/config.toml"),
         r#"
 [general]
 default_harness = "omp"
@@ -340,9 +379,9 @@ prompt = "{task}"
 }
 
 pub fn write_prime_config(dir: &Path) {
-    fs::create_dir_all(dir.join(".multiplexeur")).unwrap();
+    fs::create_dir_all(dir.join(".mx")).unwrap();
     fs::write(
-        dir.join(".multiplexeur/config.toml"),
+        dir.join(".mx/config.toml"),
         r#"
 [general]
 default_harness = "prime"
@@ -420,6 +459,8 @@ pub fn mcp_call(p: &Project, envs: &[(&str, &str)], request: &str) -> String {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     scrub_worker_env(&mut command);
+    command.env("MX_STATE_MODE", "local");
+    command.env("MX_STATE_HOME", p.dir.join("state-home"));
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -484,7 +525,7 @@ pub fn write_record(
     task: &str,
     parent: &str,
 ) {
-    fs::create_dir_all(dir.join(".multiplexeur/workers")).unwrap();
+    fs::create_dir_all(dir.join(".mx/workers")).unwrap();
     let record = format!(
         "{{\"name\":{},\"harness\":{},\"task\":{},\"dir\":{},\"session\":{},\"created\":1,\"updated\":1,\"status\":{},\"orchestrator\":\"\",\"parent\":{},\"depth\":0,\"socket\":\"\",\"sandbox\":\"\",\"mx_tools\":null}}",
         json_lit(name),
@@ -495,7 +536,7 @@ pub fn write_record(
         json_lit(status),
         json_lit(parent),
     );
-    fs::write(dir.join(".multiplexeur/workers").join(file), record).unwrap();
+    fs::write(dir.join(".mx/workers").join(file), record).unwrap();
 }
 
 pub fn assert_no_escapes(stream: &str, what: &str) {

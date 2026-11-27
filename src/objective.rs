@@ -1,13 +1,13 @@
 //! The one document a set of workers shares.
 //!
-//! An objective is a slug plus a file: `.multiplexeur/objectives/<slug>.md`
+//! An objective is a slug plus a file: `.mx/objectives/<slug>.md`
 //! holds the goal and the acceptance criteria, and every worker spawned with
 //! `--objective <slug>` gets its text in its brief and carries the slug in its
 //! record. The file is written by the orchestrator, never by mx at spawn time,
 //! so a team that is already running cannot have its shared goal rewritten
 //! under it; re-running `mx objective write` is what changes it.
 //!
-//! `.multiplexeur` is read-only inside a sandbox, so the file is readable from
+//! `.mx` is read-only inside a sandbox, so the file is readable from
 //! a sandboxed worker (and the brief reproduces it in full anyway).
 
 use crate::util::{atomic_write, display_safe, ensure_dir, project_state_dir, truncate_slug};

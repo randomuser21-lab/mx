@@ -116,7 +116,7 @@ fn a_parked_message_gets_one_more_enter() {
         3,
         "text, first Enter, recovery Enter"
     );
-    let trail = fs::read_to_string(p.dir.join(".multiplexeur/mx.log")).unwrap_or_default();
+    let trail = fs::read_to_string(p.dir.join(".mx/mx.log")).unwrap_or_default();
     assert!(trail.contains("still parked"), "{trail}");
 
     // An empty composer ignores the recovery Enter, so the ordinary path stays
@@ -199,6 +199,8 @@ fn list_json_exposes_the_parent_tree_shape() {
         )
         .env("MX_AGENT", "lead")
         .env("MX_PROJECT", &p.dir)
+        .env("MX_STATE_MODE", "local")
+        .env("MX_STATE_HOME", p.dir.join("state-home"))
         .output()
         .unwrap();
     assert!(
@@ -239,6 +241,8 @@ fn status_done_can_infer_agent_from_environment() {
         .env_remove("MX_TMUX_SOCKET")
         .env("MX_AGENT", "envagent")
         .env("MX_PROJECT", &p.dir)
+        .env("MX_STATE_MODE", "local")
+        .env("MX_STATE_HOME", p.dir.join("state-home"))
         .env(
             "PATH",
             format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
@@ -275,7 +279,7 @@ fn kill_without_forget_keeps_the_record_and_forget_removes_it() {
     assert!(!out.contains("\"name\":\"gone2\""));
     assert!(!p
         .dir
-        .join(".multiplexeur/workers")
+        .join(".mx/workers")
         .read_dir()
         .unwrap()
         .any(|e| {
@@ -303,6 +307,8 @@ fn deleting_a_parent_deletes_its_children() {
                 format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
             )
             .env("MX_PROJECT", &p.dir)
+            .env("MX_STATE_MODE", "local")
+        .env("MX_STATE_HOME", p.dir.join("state-home"))
             .env("MX_AGENT", if name == "child" { "lead" } else { "child" });
         let _ = &parent_env;
         let out = cmd.output().unwrap();
@@ -382,7 +388,7 @@ fn forget_removes_a_record_whose_filename_was_renamed() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["spawn", "--name", "legacy", "--task", "x"]);
     assert!(ok, "{err}");
-    let dir = p.dir.join(".multiplexeur/workers");
+    let dir = p.dir.join(".mx/workers");
     let original = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()
@@ -455,7 +461,7 @@ fn kill_flag_before_the_name_still_forgets() {
     assert!(!out.contains("\"name\":\"ghost\""), "{out}");
     assert!(
         !p.dir
-            .join(".multiplexeur/workers")
+            .join(".mx/workers")
             .read_dir()
             .unwrap()
             .any(|e| e
@@ -567,8 +573,8 @@ fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
         std::thread::sleep(std::time::Duration::from_millis(600));
         let state = std::fs::read_to_string(dir.join("sessions")).unwrap_or_default();
         std::fs::write(dir.join("sessions"), format!("{state}mx-late\n")).unwrap();
-        let mut record = dir.join(".multiplexeur/workers/late-0000000000000000.json");
-        if let Ok(entries) = dir.join(".multiplexeur/workers").read_dir() {
+        let mut record = dir.join(".mx/workers/late-0000000000000000.json");
+        if let Ok(entries) = dir.join(".mx/workers").read_dir() {
             for entry in entries.flatten() {
                 if entry.file_name().to_string_lossy().starts_with("late") {
                     record = entry.path();
@@ -816,7 +822,7 @@ fn forget_removes_the_omp_session_directory() {
     write_omp_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alpha", "--task", "x"]);
     assert!(ok, "{err}");
-    let dir = p.dir.join(".multiplexeur/omp/sessions/mx-alpha");
+    let dir = p.dir.join(".mx/omp/sessions/mx-alpha");
     assert!(dir.is_dir(), "OMP session directory was not created");
     let (ok, _, err) = p.run(&["worker", "kill", "alpha", "--forget"]);
     assert!(ok, "{err}");
@@ -831,7 +837,7 @@ fn forget_closes_an_untracked_session_with_no_record() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "orphan", "--task", "x"]);
     assert!(ok, "{err}");
-    let workers = p.dir.join(".multiplexeur/workers");
+    let workers = p.dir.join(".mx/workers");
     for entry in fs::read_dir(&workers).unwrap().flatten() {
         if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
             fs::remove_file(entry.path()).unwrap();
@@ -861,7 +867,7 @@ fn spawn_pins_the_model_on_the_command_line_and_in_the_record() {
 
     // A harness whose launch command takes no model must refuse the flag
     // instead of silently dropping it.
-    let config = p.dir.join(".multiplexeur/config.toml");
+    let config = p.dir.join(".mx/config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str("\n[harnesses.plain]\ncommand = \"echo\"\nprompt = \"\"\n");
     fs::write(&config, text).unwrap();
@@ -906,7 +912,7 @@ fn models_lists_a_harness_from_its_command_then_its_static_list() {
     assert!(ok, "{err}");
     assert_eq!(out.trim(), r#"{"harness":"claude","models":["sonnet","opus","haiku"]}"#);
 
-    let config = p.dir.join(".multiplexeur/config.toml");
+    let config = p.dir.join(".mx/config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(
         "\n[harnesses.plain]\ncommand = \"echo\"\nprompt = \"\"\n\
@@ -928,7 +934,7 @@ fn models_lists_a_harness_from_its_command_then_its_static_list() {
 fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
     let p = Project::new("models-json");
     write_config(&p.dir);
-    let config = p.dir.join(".multiplexeur/config.toml");
+    let config = p.dir.join(".mx/config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(
         "\n[harnesses.jsony]\ncommand = \"echo\"\nprompt = \"\"\n\

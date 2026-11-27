@@ -27,11 +27,22 @@ pub enum HarnessKind {
     Fx,
     Jcode,
     Opencode,
+    Unharnessed,
     Custom,
 }
 
-const BUILTINS: [&str; 10] = [
-    "claude", "codex", "prime", "omp", "pi", "freepi", "freebuff", "fx", "jcode", "opencode",
+const BUILTINS: [&str; 11] = [
+    "claude",
+    "codex",
+    "prime",
+    "omp",
+    "pi",
+    "freepi",
+    "freebuff",
+    "fx",
+    "jcode",
+    "opencode",
+    "unharnessed",
 ];
 
 impl HarnessKind {
@@ -75,6 +86,7 @@ impl HarnessKind {
             "fx" => Some(Self::Fx),
             "jcode" | "j-code" | "j_code" => Some(Self::Jcode),
             "opencode" | "open-code" | "open_code" => Some(Self::Opencode),
+            "unharnessed" | "un-harnessed" | "un_harnessed" => Some(Self::Unharnessed),
             _ => None,
         }
     }
@@ -92,6 +104,7 @@ impl HarnessKind {
             Self::Fx => "fx",
             Self::Jcode => "jcode",
             Self::Opencode => "opencode",
+            Self::Unharnessed => "unharnessed",
             Self::Custom => "",
         }
     }
@@ -155,6 +168,7 @@ impl HarnessKind {
             Self::Fx => &FX,
             Self::Jcode => &JCODE,
             Self::Opencode => &OPENCODE,
+            Self::Unharnessed => &UNHARNESSED,
             Self::Custom => &CUSTOM,
         }
     }
@@ -278,7 +292,7 @@ pub trait HarnessDriver: Sync {
     /// Write the integration into the harness's own configuration.
     fn install(&self, name: &str, _root: &Path) -> Result<Vec<PathBuf>, String> {
         Err(format!(
-            "`mx install {}` is not supported yet (claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode and opencode only)",
+            "`mx install {}` is not supported yet (claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode, opencode and unharnessed only)",
             crate::util::display_safe(&name.to_ascii_lowercase(), false)
         ))
     }
@@ -324,7 +338,7 @@ pub trait HarnessDriver: Sync {
 
 /// Every per-worker path a harness persists under the project state directory.
 ///
-/// A sandboxed worker gets `.multiplexeur` read-only (its record and its
+/// A sandboxed worker gets `.mx` read-only (its record and its
 /// policy must stay out of reach), so a harness that writes there fails on its
 /// first write: OMP logged `EROFS` on every conversation write and never
 /// started. The sandbox re-binds exactly these directories writable, which is
@@ -332,7 +346,11 @@ pub trait HarnessDriver: Sync {
 /// that works sandboxed, and a harness that persists nothing is not listed at
 /// all.
 pub fn state_paths(root: &Path, session: &str) -> Vec<PathBuf> {
-    vec![omp_session_dir(root, session), jcode_socket_dir(root, session)]
+    vec![
+        omp_session_dir(root, session),
+        jcode_socket_dir(root, session),
+        unharnessed_session_dir(root, session),
+    ]
 }
 
 /// Directory holding one worker's OMP conversations, keyed by its tmux session
@@ -340,6 +358,17 @@ pub fn state_paths(root: &Path, session: &str) -> Vec<PathBuf> {
 pub fn omp_session_dir(root: &Path, session: &str) -> PathBuf {
     crate::util::project_state_dir(root)
         .join("omp")
+        .join("sessions")
+        .join(session)
+}
+
+/// Directory holding one worker's Unharnessed conversations, keyed by its
+/// tmux session name. Unharnessed otherwise stores every conversation of a
+/// project in one place, so `--continue` would resume whichever worker last
+/// wrote there; a dedicated directory isolates this worker from its siblings.
+pub fn unharnessed_session_dir(root: &Path, session: &str) -> PathBuf {
+    crate::util::project_state_dir(root)
+        .join("unharnessed")
         .join("sessions")
         .join(session)
 }
@@ -394,6 +423,7 @@ struct FreebuffDriver;
 struct FxDriver;
 struct JcodeDriver;
 struct OpencodeDriver;
+struct UnharnessedDriver;
 /// A harness mx knows nothing about: no MCP entry, no extra arguments, tmux is
 /// the only truth about its state.
 struct CustomDriver;
@@ -408,6 +438,7 @@ static FREEBUFF: FreebuffDriver = FreebuffDriver;
 static FX: FxDriver = FxDriver;
 static JCODE: JcodeDriver = JcodeDriver;
 static OPENCODE: OpencodeDriver = OpencodeDriver;
+static UNHARNESSED: UnharnessedDriver = UnharnessedDriver;
 static CUSTOM: CustomDriver = CustomDriver;
 
 impl HarnessDriver for OmpDriver {
@@ -609,6 +640,13 @@ impl HarnessDriver for JcodeDriver {
         TaskDelivery::Keys
     }
 
+    fn retypes_task_on_resume(&self) -> bool {
+        // A restart starts a fresh client (jcode has no usable resume flag),
+        // so the saved conversation is not reloaded: the task must be typed
+        // again or the restarted worker would sit idle.
+        true
+    }
+
     fn login_check(&self) -> Option<LoginCheck> {
         // `jcode auth status` reads the same store it writes on login.
         Some(LoginCheck {
@@ -646,12 +684,62 @@ impl HarnessDriver for OpencodeDriver {
         6
     }
 
+    fn retypes_task_on_resume(&self) -> bool {
+        // A restart starts a fresh session (OpenCode's --session needs an id mx
+        // does not record), so the task must be typed again or the restarted
+        // worker would sit idle.
+        true
+    }
+
     fn login_check(&self) -> Option<LoginCheck> {
         // `opencode auth login` writes this store; it is the same one the TUI
         // reads, so an absent file means a worker can only ask for a login.
         Some(LoginCheck {
             path: crate::mcpconfig::opencode_config_home().join("auth.json"),
             hint: "run `opencode auth login` and pick a provider",
+        })
+    }
+}
+
+impl HarnessDriver for UnharnessedDriver {
+    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+        crate::mcpconfig::unharnessed_setup(ctx)
+    }
+
+    fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
+        crate::mcpconfig::install_for(root, name, HarnessKind::Unharnessed)
+    }
+
+    fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
+        // Unharnessed otherwise keeps every conversation of a project in one
+        // store, and `--continue` would resume whichever worker last wrote
+        // there. A dedicated session directory isolates this worker from its
+        // siblings, and `--continue` then reloads only this worker's history.
+        let dir = unharnessed_session_dir(ctx.root, ctx.session);
+        crate::util::ensure_dir(&dir).map_err(|e| {
+            format!(
+                "cannot create Unharnessed session directory {}: {}",
+                crate::util::display_safe(&dir.display().to_string(), false),
+                crate::util::display_safe(&e.to_string(), false)
+            )
+        })?;
+        // `--continue` is the configured `resume_args`, so it replaces the
+        // task prompt on a restart (and the task is not re-sent). The session
+        // directory is set on every launch so a resume reloads only this
+        // worker's conversation.
+        let _ = (ctx.resume, ctx.fresh);
+        Ok(SpawnPlan {
+            args: vec!["--session-dir".to_string(), dir.display().to_string()],
+        })
+    }
+
+    fn login_check(&self) -> Option<LoginCheck> {
+        // `unharnessed` keeps its provider credentials in `auth.json` under
+        // its agent directory; an absent file means a worker can only ask for
+        // a login.
+        Some(LoginCheck {
+            path: crate::mcpconfig::unharnessed_agent_dir().join("auth.json"),
+            hint: "run `unharnessed` once and sign in with a provider",
         })
     }
 }
@@ -694,6 +782,9 @@ mod tests {
             ("opencode", HarnessKind::Opencode),
             ("open-code", HarnessKind::Opencode),
             ("opencode_fast", HarnessKind::Opencode),
+            ("unharnessed", HarnessKind::Unharnessed),
+            ("un-harnessed", HarnessKind::Unharnessed),
+            ("unharnessed_fast", HarnessKind::Unharnessed),
         ] {
             assert_eq!(HarnessKind::from_name(name), kind, "{name}");
             assert_eq!(
@@ -735,6 +826,7 @@ mod tests {
             HarnessKind::Omp,
             HarnessKind::Pi,
             HarnessKind::Fx,
+            HarnessKind::Unharnessed,
             HarnessKind::Custom,
         ] {
             assert_eq!(kind.task_delivery(), TaskDelivery::Argv, "{kind:?}");
@@ -749,6 +841,10 @@ mod tests {
         // freebuff accepted `--continue` and still opened an empty chat, so its
         // restart must hand the task over again.
         assert!(HarnessKind::Freebuff.retypes_task_on_resume());
+        // jcode and opencode have no usable resume flag: a restart starts a
+        // fresh client, so the task has to be typed again or the worker idles.
+        assert!(HarnessKind::Jcode.retypes_task_on_resume());
+        assert!(HarnessKind::Opencode.retypes_task_on_resume());
         for kind in [
             HarnessKind::Claude,
             HarnessKind::Codex,
@@ -756,7 +852,7 @@ mod tests {
             HarnessKind::Omp,
             HarnessKind::Pi,
             HarnessKind::Fx,
-            HarnessKind::Jcode,
+            HarnessKind::Unharnessed,
             HarnessKind::Custom,
         ] {
             assert!(!kind.retypes_task_on_resume(), "{kind:?}");
@@ -773,6 +869,7 @@ mod tests {
             HarnessKind::Freebuff,
             HarnessKind::Claude,
             HarnessKind::Pi,
+            HarnessKind::Unharnessed,
         ] {
             assert!(kind.multiline_keys(), "{kind:?}");
             assert_eq!(kind.submit_presses(), 2, "{kind:?}");
@@ -796,6 +893,9 @@ mod tests {
         assert!(HarnessKind::Freepi.login_check().is_some());
         assert!(HarnessKind::Freebuff.login_check().is_some());
         assert!(HarnessKind::Jcode.login_check().is_some());
+        // Unharnessed keeps provider credentials in its agent dir.
+        let uh = HarnessKind::Unharnessed.login_check().unwrap();
+        assert!(uh.path.ends_with(".unharnessed/auth.json"), "{:?}", uh.path);
         // OpenCode keeps its credentials in its config home; the check is what
         // tells `mx doctor` that a worker can only ask for a login.
         let check = HarnessKind::Opencode.login_check().unwrap();
@@ -841,7 +941,7 @@ mod tests {
     }
 
     #[test]
-    fn state_paths_are_exactly_the_omp_and_jcode_directories() {
+    fn state_paths_are_the_omp_jcode_and_unharnessed_directories() {
         let root = crate::util::TempRoot::new("hstate");
         let state = crate::util::project_state_dir(root.path());
         let paths = state_paths(root.path(), "mx-w");
@@ -850,6 +950,7 @@ mod tests {
             vec![
                 state.join("omp").join("sessions").join("mx-w"),
                 state.join("jcode"),
+                state.join("unharnessed").join("sessions").join("mx-w"),
             ],
             "the sandbox binds this list writable; it must not invent paths"
         );
@@ -857,6 +958,100 @@ mod tests {
         // worker cannot be launched with one directory and sandboxed with
         // another.
         assert_eq!(omp_session_dir(root.path(), "mx-w"), paths[0]);
+    }
+
+    #[test]
+    fn unharnessed_gets_a_private_session_directory_on_every_launch() {
+        let root = crate::util::TempRoot::new("huh");
+        let policy = crate::policy::ToolPolicy::all();
+        let ctx = HarnessCtx {
+            worker: "w",
+            parent: "p",
+            root: root.path(),
+            dir: root.path(),
+            socket: "mx",
+            policy: &policy,
+            session: "mx-w",
+            resume: false,
+            fresh: false,
+        };
+        let plan = HarnessKind::Unharnessed.driver().spawn_plan(&ctx).unwrap();
+        assert_eq!(plan.args[0], "--session-dir");
+        assert_eq!(
+            plan.args[1],
+            unharnessed_session_dir(root.path(), "mx-w").display().to_string()
+        );
+        // `--continue` is the configured resume_args, not a spawn-plan flag, so
+        // the plan never carries it (a resume replaces the prompt with it).
+        assert!(!plan.args.contains(&"--continue".to_string()), "{:?}", plan.args);
+        // A resume sets the same private directory, so --continue reloads only
+        // this worker's conversation.
+        let resumed = HarnessCtx { resume: true, ..ctx };
+        let plan = HarnessKind::Unharnessed.driver().spawn_plan(&resumed).unwrap();
+        assert_eq!(
+            plan.args[1],
+            unharnessed_session_dir(root.path(), "mx-w").display().to_string()
+        );
+    }
+
+    #[test]
+    fn the_key_typed_harnesses_that_start_fresh_retype_on_resume() {
+        // jcode and opencode have no usable resume flag, so a restart launches
+        // a fresh client; without retyping, the worker would sit idle. freebuff
+        // retypes because its --continue opens an empty chat. freepi is the
+        // exception: it keeps its conversation across --continue.
+        assert!(HarnessKind::Jcode.retypes_task_on_resume());
+        assert!(HarnessKind::Opencode.retypes_task_on_resume());
+        assert!(HarnessKind::Freebuff.retypes_task_on_resume());
+        assert!(!HarnessKind::Freepi.retypes_task_on_resume());
+    }
+
+    #[test]
+    fn every_builtin_is_fully_wired() {
+        // The static half of "perfectly supported": every built-in name
+        // resolves to a non-Custom driver, round-trips through as_str, has a
+        // default config entry with a non-empty command, and its spawn plan is
+        // well-formed on both a fresh launch and a resume (no panic, and a
+        // resume of an isolating harness carries --continue).
+        let cfg = crate::config::Config::default();
+        for name in BUILTINS {
+            let kind = HarnessKind::from_name(name);
+            assert_ne!(kind, HarnessKind::Custom, "{name} is a built-in");
+            assert_eq!(kind.as_str(), name, "{name} round-trips");
+            let driver = kind.driver();
+            let h = cfg.harness(name).unwrap_or_else(|| panic!("{name} config"));
+            assert!(!h.command.trim().is_empty(), "{name} command");
+
+            let root = crate::util::TempRoot::new("wire");
+            let policy = crate::policy::ToolPolicy::all();
+            let base = HarnessCtx {
+                worker: "w",
+                parent: "p",
+                root: root.path(),
+                dir: root.path(),
+                socket: "mx",
+                policy: &policy,
+                session: "mx-w",
+                resume: false,
+                fresh: false,
+            };
+            // Codex's spawn plan writes a trust profile under CODEX_HOME (the
+            // real home here); the isolated integration suite covers it, so the
+            // static check skips the plan for Codex to avoid touching $HOME.
+            if matches!(kind, HarnessKind::Codex) {
+                continue;
+            }
+            let fresh = driver.spawn_plan(&base).expect("fresh spawn plan");
+            let resumed = driver
+                .spawn_plan(&HarnessCtx { resume: true, ..base })
+                .expect("resume spawn plan");
+            // A resume that isolates a worker's conversation carries --continue
+            // (OMP via the plan; the configured-resume harnesses via argv).
+            if matches!(kind, HarnessKind::Omp) {
+                assert!(resumed.args.contains(&"--continue".to_string()), "{name}");
+                assert!(!fresh.args.contains(&"--continue".to_string()), "{name}");
+            }
+        }
     }
 
     #[test]

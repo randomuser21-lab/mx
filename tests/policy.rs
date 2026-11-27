@@ -10,9 +10,9 @@ fn spawn_records_sandbox_and_tool_policy() {
     write_config(&p.dir);
     // A sandbox profile whose wrapper is `true`: the launch is recorded, not
     // executed, by the fake tmux.
-    let cfg = fs::read_to_string(p.dir.join(".multiplexeur/config.toml")).unwrap();
+    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
     fs::write(
-        p.dir.join(".multiplexeur/config.toml"),
+        p.dir.join(".mx/config.toml"),
         format!("{cfg}\n[sandboxes.box]\ncommand = \"true\"\nread_only = [\"/\"]\nwritable = [\"{{dir}}\"]\n"),
     )
     .unwrap();
@@ -69,9 +69,9 @@ fn spawn_records_sandbox_and_tool_policy() {
 fn sandboxed_spawn_leaves_the_bound_status_channel() {
     let p = Project::new("status-bind");
     write_config(&p.dir);
-    let cfg = fs::read_to_string(p.dir.join(".multiplexeur/config.toml")).unwrap();
+    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
     fs::write(
-        p.dir.join(".multiplexeur/config.toml"),
+        p.dir.join(".mx/config.toml"),
         format!("{cfg}\n[sandboxes.box]\ncommand = \"true\"\nread_only = [\"/\"]\n"),
     )
     .unwrap();
@@ -80,7 +80,7 @@ fn sandboxed_spawn_leaves_the_bound_status_channel() {
     ]);
     assert!(ok, "{err}");
     let command = respawn_commands(&p.logged()).pop().unwrap();
-    let status_dir = p.dir.join(".multiplexeur/status");
+    let status_dir = p.dir.join(".mx/status");
     let channels: Vec<PathBuf> = fs::read_dir(&status_dir)
         .unwrap()
         .flatten()
@@ -107,14 +107,14 @@ fn list_merges_a_status_channel_without_prime_workers() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "quiet", "--task", "x"]);
     assert!(ok, "{err}");
-    let record = fs::read_dir(p.dir.join(".multiplexeur/workers"))
+    let record = fs::read_dir(p.dir.join(".mx/workers"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = p.dir.join(".multiplexeur/status").join(format!("{stem}.status"));
+    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     let future = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -137,6 +137,8 @@ fn list_merges_a_status_channel_without_prime_workers() {
             ),
         );
     scrub_worker_env(&mut command);
+    command.env("MX_STATE_MODE", "local")
+        .env("MX_STATE_HOME", p.dir.join("state-home"));
     let out = command.output().unwrap();
     let json = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(json.contains("\"status\":\"done\""), "{json}");
@@ -158,9 +160,9 @@ fn sandbox_test_reports_profiles_and_unknown_names() {
     assert!(!ok);
     assert!(err.contains("unknown sandbox"), "{err}");
     // A profile that resolves but cannot be verified must report a failure.
-    let cfg = fs::read_to_string(p.dir.join(".multiplexeur/config.toml")).unwrap();
+    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
     fs::write(
-        p.dir.join(".multiplexeur/config.toml"),
+        p.dir.join(".mx/config.toml"),
         format!("{cfg}\n[sandboxes.box]\ncommand = \"true\"\nread_only = [\"/\"]\n"),
     )
     .unwrap();
@@ -359,9 +361,9 @@ fn init_creates_config_and_orchestrator_notes() {
     let (ok, out, err) = p.run(&["init"]);
     assert!(ok, "{}", err);
     assert!(out.contains("created"));
-    assert!(p.dir.join(".multiplexeur/config.toml").exists());
-    assert!(p.dir.join(".multiplexeur/ORCHESTRATOR.md").exists());
-    let cfg = fs::read_to_string(p.dir.join(".multiplexeur/config.toml")).unwrap();
+    assert!(p.dir.join(".mx/config.toml").exists());
+    assert!(p.dir.join(".mx/ORCHESTRATOR.md").exists());
+    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
     assert!(cfg.contains("[harnesses.claude]"));
     assert!(cfg.contains("prompt = \"{task}\""));
     // The generated Codex block must not repeat the silent-stall bug: without
@@ -402,7 +404,7 @@ fn help_is_specific_and_survives_a_bare_project() {
     let (ok, out, _) = p.run(&["objective", "--help"]);
     assert!(ok);
     assert!(out.contains("mx objective write NAME"), "{out}");
-    assert!(out.contains(".multiplexeur/objectives/<slug>.md"), "{out}");
+    assert!(out.contains(".mx/objectives/<slug>.md"), "{out}");
     let (ok, out, _) = p.run(&["objective", "write", "--help"]);
     assert!(ok);
     assert!(out.contains("--force"), "{out}");
@@ -436,7 +438,7 @@ fn help_is_specific_and_survives_a_bare_project() {
 fn failures_land_in_the_project_log_and_mx_log_reads_them() {
     let p = Project::new("log");
     write_config(&p.dir);
-    let log_path = p.dir.join(".multiplexeur/mx.log");
+    let log_path = p.dir.join(".mx/mx.log");
     // A project that has not failed yet has no log; asking is not an error.
     let (ok, out, err) = p.run(&["log"]);
     assert!(ok, "{err}");
@@ -474,7 +476,7 @@ fn failures_land_in_the_project_log_and_mx_log_reads_them() {
     let bare = Project::new("log-bare");
     let (ok, _, _) = bare.run(&["worker", "capture", "ghost"]);
     assert!(!ok);
-    assert!(!bare.dir.join(".multiplexeur").exists());
+    assert!(!bare.dir.join(".mx").exists());
     let (ok, _, err) = bare.run(&["log"]);
     assert!(!ok);
     assert!(err.contains("run mx init"), "{err}");
@@ -487,7 +489,7 @@ fn spawn_list_capture_and_kill() {
     let (ok, out, err) = p.run(&["spawn", "--name", "reviewer", "--task", "check the parser"]);
     assert!(ok, "{err}");
     assert!(out.contains("mx-reviewer"));
-    assert!(p.dir.join(".multiplexeur/workers").exists());
+    assert!(p.dir.join(".mx/workers").exists());
     let log = p.logged();
     assert!(log.contains("new-session -d -s mx-reviewer -c"));
     assert!(

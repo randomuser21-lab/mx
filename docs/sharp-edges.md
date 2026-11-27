@@ -13,12 +13,12 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - Exit codes: 0 on success; errors print `mx: ...` on stderr and exit 1. `mx worker
   rm --purge` exits 1 with guidance.
 - `mx sandbox test [NAME] [--json]` starts a throwaway worker in every profile (or
-  NAME) and reports the launch, the worker directory, the read-only `.multiplexeur`
+  NAME) and reports the launch, the worker directory, the read-only `.mx`
   and the writable status channel, then removes the worker and its temp directory.
   With no profile configured it tests nothing and exits 1, so a script cannot read
   "no profiles" as verified isolation. `mx doctor` validates the wrapper binary and
   the network probe; only this proves a profile actually starts.
-- The status channel `.multiplexeur/status/<stem>.status` is created by
+- The status channel `.mx/status/<stem>.status` is created by
   `sandbox::wrap` and bound read-write. `spawn` clears a leftover channel *before*
   the sandbox resolves, never after: deleting it later removes the bind source and
   every sandboxed launch dies inside bwrap. `mx worker list` and `mx worker children`
@@ -30,7 +30,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   identified by its tmux pane (`MX_TMUX_SOCKET` plus `TMUX_PANE`) before the
   environment, so unsetting MX_AGENT/MX_WORKER does not lift the gate.
 - `MX_TOOLS` is not authoritative: the MCP server and the CLI gate read the policy
-  from the host-side worker record. Inside a sandbox `.multiplexeur` is read-only,
+  from the host-side worker record. Inside a sandbox `.mx` is read-only,
   with two writable exceptions: the status channel and the worker's own harness
   state directory (see "Boundaries and privileges").
 - `network = false` unshares the network namespace, which drops loopback too. A
@@ -121,7 +121,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `<dir>/sandbox/`.
   The per-worker status channel and the per-worker harness state directories
   (`harness::state_paths`: omp's session dir, the jcode socket directory) are
-  the only exceptions to the read-only `.multiplexeur`. They are created on the
+  the only exceptions to the read-only `.mx`. They are created on the
   host and bound read-write *after* the read-only bind of the state dir, because
   bwrap applies mounts in order and an earlier rw bind is overwritten by the
   later ro bind. omp and jcode otherwise log EROFS on every write and omp never
@@ -164,7 +164,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `inbox::append_line_path` also refuses a symlinked parent or grandparent
   under a worker's `sandbox/` tree: a worker could otherwise point
   `<dir>/sandbox` at another worker's channel. Host-owned paths are not
-  checked, so relocating `.multiplexeur` with a symlink still works.
+  checked, so relocating `.mx` with a symlink still works.
   A cursor is an offset into an append-only file: a rewrite that keeps the
   same length cannot be told apart and is out of contract.
 - The dashboard header appends the orchestrator name after its width
@@ -257,7 +257,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   exits after one answer. Its task is typed into the TUI like free-pi's.
 - jcode's default daemon (`jcode serve`) owns MCP servers, so its children
   inherit the environment of whichever client started the daemon. The spawn
-  passes `--socket .multiplexeur/jcode/<session>.sock`, giving each worker a
+  passes `--socket .mx/jcode/<session>.sock`, giving each worker a
   daemon started with that worker's MX_AGENT. The daemon outlives the pane, so a
   restart dials the same socket.
 - `jcode --resume` without an id lists sessions instead of resuming, and session

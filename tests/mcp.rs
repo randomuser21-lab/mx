@@ -44,7 +44,7 @@ fn mcp_wiring_pins_the_worker_tmux_socket() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "sock", "--task", "x"]);
     assert!(ok, "{err}");
-    let mcp_dir = p.dir.join(".multiplexeur/mcp");
+    let mcp_dir = p.dir.join(".mx/mcp");
     let file = fs::read_dir(&mcp_dir)
         .unwrap()
         .flatten()
