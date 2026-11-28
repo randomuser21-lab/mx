@@ -217,8 +217,8 @@ fn bind_return_key(app: &mut App, tmux: &Tmux) {
 /// The refresh helper: one thread that owns the registry scan and the tmux
 /// sweep, so the draw loop never blocks on either.
 struct RefreshThread {
-    request_tx: std::sync::mpsc::Sender<()>,
-    recycle_tx: std::sync::mpsc::SyncSender<registry::Listing>,
+    request_tx: Option<std::sync::mpsc::Sender<()>>,
+    recycle_tx: Option<std::sync::mpsc::SyncSender<registry::Listing>>,
     result_rx: std::sync::mpsc::Receiver<Result<tui::Refresh, String>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -286,8 +286,8 @@ impl RefreshThread {
             })
         };
         Self {
-            request_tx,
-            recycle_tx,
+            request_tx: Some(request_tx),
+            recycle_tx: Some(recycle_tx),
             result_rx,
             handle: Some(handle),
         }
@@ -298,7 +298,12 @@ impl RefreshThread {
         if tick.refreshing || tick.last_refresh.elapsed() < REFRESH_PERIOD {
             return;
         }
-        if self.request_tx.send(()).is_ok() {
+        let sent = self
+            .request_tx
+            .as_ref()
+            .map(|tx| tx.send(()).is_ok())
+            .unwrap_or(false);
+        if sent {
             tick.refreshing = true;
         }
         tick.last_refresh = Instant::now();
@@ -309,7 +314,7 @@ impl RefreshThread {
     /// releasing.
     fn drain(&self, app: &mut App, tick: &mut LoopState) {
         let held_pass = &mut tick.held_pass;
-        let recycle = &self.recycle_tx;
+        let recycle = self.recycle_tx.as_ref();
         let dirty = &mut tick.dirty;
         let mut applied = false;
         while let Ok(outcome) = self.result_rx.try_recv() {
@@ -326,10 +331,12 @@ impl RefreshThread {
                     // steady-state refresh allocates no worker strings.
                     let old = std::mem::replace(&mut app.workers, refresh.workers);
                     if !old.is_empty() {
-                        let _ = recycle.try_send(registry::Listing {
-                            pass: *held_pass,
-                            workers: old,
-                        });
+                        if let Some(recycle) = recycle {
+                            let _ = recycle.try_send(registry::Listing {
+                                pass: *held_pass,
+                                workers: old,
+                            });
+                        }
                     }
                     *held_pass = refresh.pass;
                     // Counts arrive with the list they describe: a badge
@@ -358,8 +365,13 @@ impl RefreshThread {
 
 impl Drop for RefreshThread {
     fn drop(&mut self) {
-        // Dropping the sender ends the helper's `recv`, so the thread exits
-        // before the terminal is restored.
+        // Drop the senders *before* joining: the helper's `recv()` only ends
+        // when every `request_tx` clone is gone, and the fields are not dropped
+        // until after `drop()` returns. Joining first deadlocked the dashboard
+        // on quit — the thread slept in `recv()` while the UI slept in `join()`,
+        // so `q` froze instead of leaving.
+        self.request_tx.take();
+        self.recycle_tx.take();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
