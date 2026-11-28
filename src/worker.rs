@@ -1801,16 +1801,23 @@ mod tests {
 /// `message_children` tool and `mx worker children --depth` read this, so the
 /// two surfaces cannot disagree about who is in the subtree.
 pub fn subtree(root: &Path, ancestor: &str, depth: u64) -> Result<Vec<Worker>, String> {
+    let all = crate::registry::list(root)?;
+    subtree_from(&all, ancestor, depth)
+}
+
+/// [`subtree`] over a registry listing the caller already parsed, so a command
+/// that needs the records itself does not make the walk re-read the store.
+pub fn subtree_from(all: &[Worker], ancestor: &str, depth: u64) -> Result<Vec<Worker>, String> {
     if ancestor.trim().is_empty() || depth == 0 {
         return Ok(Vec::new());
     }
-    let all = crate::registry::list(root)?;
     // The direct-children case is answered exactly, without a walk: a record
     // whose parent link points back into itself must still appear once.
     if depth == 1 {
         return Ok(all
-            .into_iter()
+            .iter()
             .filter(|w| &*w.parent == ancestor)
+            .cloned()
             .collect());
     }
     Ok(all

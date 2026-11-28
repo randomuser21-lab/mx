@@ -880,14 +880,28 @@ pub(crate) fn readable_workers(
     root: &Path,
     caller: &str,
 ) -> Result<Option<HashSet<String>>, String> {
-    let caller = caller.trim();
     let all = registry::list(root)?;
+    readable_workers_from(&all, caller)
+}
+
+/// [`readable_workers`] over a registry listing the caller already parsed.
+///
+/// `mx worker inbox --all` needs the records twice: once to decide what the
+/// caller may read and once to drain each channel. Handing the snapshot in
+/// keeps that to the single parse [`readable_workers`] does, instead of the
+/// three a `--all` invocation used to make (`readable_workers`, `subtree`,
+/// then the drain loop).
+pub(crate) fn readable_workers_from(
+    all: &[Worker],
+    caller: &str,
+) -> Result<Option<HashSet<String>>, String> {
+    let caller = caller.trim();
     if caller.is_empty() || !all.iter().any(|w| &*w.name == caller) {
         return Ok(None);
     }
-    // Once per call: `subtree` re-lists the registry, so this must never sit
-    // inside the per-worker loop of `--all`.
-    let mut allowed: HashSet<String> = worker::subtree(root, caller, all.len() as u64)?
+    // The snapshot is the caller's, so the walk below never re-lists the
+    // registry: it must not sit inside the per-worker loop of `--all` either.
+    let mut allowed: HashSet<String> = worker::subtree_from(all, caller, all.len() as u64)?
         .into_iter()
         .map(|w| w.name.into())
         .collect();
@@ -1240,11 +1254,15 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     // Every channel read below is bounded by the caller's subtree: a worker's
     // reports are its own and its descendants', never a sibling's. `None` is
     // the orchestrator, or a caller no record owns, and stays unrestricted.
+    // One parse of the registry serves the whole command: the scope below and
+    // every worker the `--all` loop drains read this snapshot, so a many-worker
+    // project no longer re-parses the store once per worker.
+    let workers = registry::list(root)?;
     let caller = inbox_caller(root);
-    let scope = readable_workers(root, caller.as_deref().unwrap_or_default())?;
+    let scope = readable_workers_from(&workers, caller.as_deref().unwrap_or_default())?;
     if all {
         let mut results = Vec::new();
-        for worker in registry::list(root)? {
+        for worker in workers {
             // Out of scope first: a worker whose channel this caller may not
             // read is not even stat'ed, let alone drained.
             if scope
