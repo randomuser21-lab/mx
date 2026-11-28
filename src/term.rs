@@ -356,6 +356,13 @@ pub struct KeyParser {
     pasting: bool,
     /// Bytes dropped since the paste started, for that bound.
     pasted: usize,
+    /// An incomplete CSI (ESC[ with no final byte) was parked in `buf` by the
+    /// previous read. A `q` arriving in the next read is a valid final byte
+    /// (0x71 is in 0x40..=0x7e), so without this the introducer would eat it
+    /// as its terminator and the dashboard would freeze with no way to quit.
+    /// The flag makes the next read abandon the parked bytes and re-parse
+    /// them as keys.
+    parked_csi: bool,
 }
 
 const PASTE_START: &[u8] = b"\x1b[200~";
@@ -366,6 +373,10 @@ const PASTE_MAX: usize = 1 << 20;
 
 impl KeyParser {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Key> {
+        // A new read ends the previous one. The ESC of a bare `ESC[` was
+        // already dropped when it was parked; clearing the flag lets the
+        // `[` and this read's bytes re-parse as keys.
+        self.parked_csi = false;
         self.buf.extend_from_slice(bytes);
         let mut keys = Vec::new();
         loop {
@@ -387,7 +398,10 @@ impl KeyParser {
         }
         // A bracketed paste starts with ESC[200~. Wait for a split marker
         // instead of treating its prefix as Escape and the rest as commands.
-        if self.buf.len() >= 2
+        // A bare `ESC[` (len 2) is excluded: it is the introducer of every
+        // CSI, and parking it here would let the next read's first byte
+        // terminate it — the freeze where `q` stopped quitting.
+        if self.buf.len() > 2
             && self.buf.len() < PASTE_START.len()
             && PASTE_START.starts_with(&self.buf)
         {
@@ -405,25 +419,38 @@ impl KeyParser {
                 return Some(Ok(Key::Esc));
             }
             if self.buf[1] == b'[' {
+                // Parameter and intermediate bytes (0x20..=0x3f) may repeat;
+                // the first byte in 0x40..=0x7e is the final byte.
                 let mut i = 2;
                 while i < self.buf.len() {
-                    if (0x40..=0x7e).contains(&self.buf[i]) {
+                    let b = self.buf[i];
+                    if (0x40..=0x7e).contains(&b) {
                         let seq = self.buf[2..=i].to_vec();
                         self.buf.drain(..=i);
                         return Some(Ok(map_csi(&seq)));
                     }
                     // A byte that cannot continue a CSI sequence means the
-                    // introducer was stray (a mouse report, an escape the
-                    // terminal sent while we were away). Drop the ESC and
+                    // introducer was stray (a mouse report's tail, an escape
+                    // the terminal sent while we were away). Drop the ESC and
                     // re-parse from the next byte, so a following `q` still
-                    // reaches the dashboard instead of being swallowed by a
-                    // sequence that never terminates.
-                    if !matches!(self.buf[i], b'0'..=b'?') {
+                    // reaches the dashboard.
+                    if !matches!(b, b'0'..=b'?') {
                         self.buf.remove(0);
                         return Some(Ok(Key::Esc));
                     }
                     i += 1;
                 }
+                // No final byte yet. A bare `ESC[` with nothing after it is a
+                // stray introducer, not a sequence being typed: park it so
+                // the next read re-parses from the `[` instead of letting
+                // its first byte (a `q`, a valid final byte) terminate the
+                // sequence and freeze the dashboard with no way to quit.
+                if self.buf.len() == 2 {
+                    self.buf.remove(0);
+                    self.parked_csi = true;
+                    return None;
+                }
+                // A real sequence split across reads: wait for the rest.
                 if self.buf.len() > 32 {
                     self.buf.clear();
                 }
@@ -616,6 +643,17 @@ mod tests {
         let keys = p.push(b"\x1b[?1000;1;1M");
         assert_eq!(keys, vec![Key::Unknown]);
         assert_eq!(p.push(b"q"), vec![Key::Char('q')]);
+    }
+
+    #[test]
+    fn a_q_after_a_parked_csi_still_quits() {
+        let mut p = KeyParser::default();
+        // The freeze: a stray introducer with no final byte parks in the
+        // buffer; the user's `q` lands in the next read. `q` is 0x71, a
+        // valid CSI final byte, so the old parser ate it as the sequence's
+        // terminator and the dashboard never saw the quit.
+        assert!(p.push(b"\x1b[").is_empty());
+        assert_eq!(p.push(b"q"), vec![Key::Char('['), Key::Char('q')]);
     }
 
     #[test]

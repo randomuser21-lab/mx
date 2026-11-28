@@ -1,0 +1,44 @@
+name: CI
+
+# The checks the repo defines, run on every push and pull request:
+# format, the static check, clippy with warnings denied, and the full test
+# suite. The suite is hermetic (a fake tmux on PATH, assertions on the argv it
+# logged), so it needs no real tmux or harness.
+#
+# Compilation is the bottleneck on the dev box, so the local loop iterates
+# with `cargo check`; CI is where the expensive `clippy --all-targets` and
+# full `test` pass belong.
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch supersedes an in-flight run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: fmt + check + clippy + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The repo pins 1.99.1 in rust-toolchain.toml; the runner installs it.
+      - name: Install the pinned toolchain
+        run: rustup show
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Check
+        run: cargo check --offline
+
+      - name: Clippy
+        run: cargo clippy -p multiplexeur --all-targets --offline -- -D warnings
+
+      - name: Test
+        run: cargo test -p multiplexeur --offline
