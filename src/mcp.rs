@@ -306,6 +306,7 @@ impl Server {
                 mx_tools,
                 objective,
                 model,
+                memory_mb: None,
             },
         )?;
         let parent_label = if self.agent.is_empty() {
@@ -341,6 +342,36 @@ impl Server {
             object.push(("harness".to_string(), value.clone()));
         }
         object.push(("workers".to_string(), Value::Array(workers.clone())));
+        // Streaming budget. Absent means "start everyone at once", which is
+        // what the tool did before; a member may also declare its own
+        // `memory_mb` inside the workers array.
+        for (key, label) in [
+            ("max_in_flight", "max_in_flight"),
+            ("memory_budget_mb", "memory_budget_mb"),
+        ] {
+            if let Some(value) = args.and_then(|a| obj_get(a, key)) {
+                if !matches!(value, Value::Null) {
+                    if value.as_u64().is_none_or(|n| n == 0) {
+                        return Err(format!("argument `{}` must be a positive integer", label));
+                    }
+                    object.push((key.to_string(), value.clone()));
+                }
+            }
+        }
+        // An MCP call is bounded by the tool timeout, so the stream's settle
+        // wait defaults to something that fits inside it instead of the CLI's
+        // generous hour.
+        let settle_secs = match args
+            .and_then(|a| obj_get(a, "stream_timeout_secs"))
+            .and_then(Value::as_u64)
+        {
+            Some(secs) => secs.clamp(1, crate::mcpconfig::WAIT_WORKERS_MAX_SEC),
+            None => 60,
+        };
+        object.push((
+            "stream_timeout_secs".to_string(),
+            Value::Number(settle_secs.to_string()),
+        ));
         // One parser for both surfaces: the CLI reads the same shape
         // from a file, so a spec that works here works there.
         let spec = worker::team_spec_from_json(
@@ -352,8 +383,10 @@ impl Server {
         } else {
             Some(self.agent.clone())
         };
+        // Copy the budget out before `requests` consumes the spec.
+        let budget = spec.budget;
         let requests = spec.requests(parent, &self.cfg.general.default_harness);
-        let team = worker::spawn_team(&self.root, &self.cfg, &self.tmux, requests)?;
+        let team = worker::spawn_team(&self.root, &self.cfg, &self.tmux, requests, budget)?;
         Ok(team.to_json())
     }
 
@@ -917,7 +950,7 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
         // that hid sandbox and mx_tools told agents the feature was missing
         // and sent them into mx's source tree to check.
         spawn_worker.as_str(),
-        r#"{"name":"spawn_team","description":"Start several workers at once for one objective: one call, one batch, one report naming which members were created and which were not. Use it instead of calling spawn_worker in a loop when the work is a fan-out. Every member is checked before the first session starts, so a bad name, a duplicate, an unknown harness or a Prime worker fails the whole call; a failure after that point leaves the earlier members running and says so in `failed`.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Shared objective for the whole team: the text of .mx/objectives/NAME.md is folded into every member's brief. Write one with `mx objective write NAME TEXT`."},"directory":{"type":"string","description":"Working directory shared by every member (default: the project root)"},"sandbox":{"type":"string","description":"Sandbox profile for every member, or none"},"mx_tools":{"type":"string","description":"mx tool policy for every member; a member may override it with its own narrower value"},"harness":{"type":"string","description":"Harness for every member that names none (default: general.default_harness)"},"workers":{"type":"array","description":"One entry per worker","items":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, unique inside the team"},"task":{"type":"string","description":"What this member must do"},"harness":{"type":"string","description":"Harness name (default: general.default_harness)"},"model":{"type":"string","description":"Model pinned on this member's harness command line (see list_models); omit for the harness default. Refused when the member's harness config has no model_args."},"mx_tools":{"type":"string","description":"Narrower mx tool policy for this member only"}},"required":["name","task"]}}},"required":["workers"]}}"#,
+        r#"{"name":"spawn_team","description":"Start several workers for one objective: one call, one report naming which members were created and which were not. With max_in_flight or memory_budget_mb the members start in spec order, at most that many at once and only while their declared memory fits, and the call returns once the whole team is started or the stream times out. Use it instead of calling spawn_worker in a loop when the work is a fan-out. Every member is checked before the first session starts, so a bad name, a duplicate, an unknown harness or a Prime worker fails the whole call; a failure after that point leaves the earlier members running and says so in `failed`.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Shared objective for the whole team: the text of .mx/objectives/NAME.md is folded into every member's brief. Write one with `mx objective write NAME TEXT`."},"directory":{"type":"string","description":"Working directory shared by every member (default: the project root)"},"sandbox":{"type":"string","description":"Sandbox profile for every member, or none"},"mx_tools":{"type":"string","description":"mx tool policy for every member; a member may override it with its own narrower value"},"harness":{"type":"string","description":"Harness for every member that names none (default: general.default_harness)"},"max_in_flight":{"type":"integer","description":"Start at most this many members at once; as one settles the next starts. Omitted means every member starts at once."},"memory_budget_mb":{"type":"integer","description":"Merged ceiling, in MB, on the memory the running members declare. A member declares its own with memory_mb; one that declares none is assumed to cost an even share of the budget. Omitted means no memory limit."},"stream_timeout_secs":{"type":"integer","description":"How long the stream waits for a running member to settle before it stops and reports the members it never started in `deferred` (default 60, at most 120)."},"workers":{"type":"array","description":"One entry per worker","items":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, unique inside the team"},"task":{"type":"string","description":"What this member must do"},"harness":{"type":"string","description":"Harness name (default: general.default_harness)"},"model":{"type":"string","description":"Model pinned on this member's harness command line (see list_models); omit for the harness default. Refused when the member's harness config has no model_args."},"memory_mb":{"type":"integer","description":"Memory this member declares, in MB, for the team's memory_budget_mb. Omit to be assumed an even share of the budget."},"mx_tools":{"type":"string","description":"Narrower mx tool policy for this member only"}},"required":["name","task"]}}},"required":["workers"]}}"#,
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop. names picks workers explicitly; every selector (names/objective/parent) starts with idle settling off, so a quiet model that is still running is never reported as finished.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"},"description":"Worker names to wait for; omit to wait for every worker"},"objective":{"type":"string","description":"Wait for every worker of this objective, resolved on each check so a worker spawned mid-wait joins"},"parent":{"type":"string","description":"Wait for the direct children of this worker name; an empty string waits for the root workers"},"idle_settle":{"type":"boolean","description":"Treat stable terminal output as an early end to the wait after a few seconds. Defaults to false for any explicit selector (names/objective/parent), true only when no selector is given. Idle workers are reported as pending, never as finished."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Keep only the workers of this shared objective"},"parent":{"type":"string","description":"Keep only the workers whose parent is this worker; use an empty string for the root workers"}}}}"#,
         r#"{"name":"list_models","description":"List the model names a harness offers, from its models_command when configured else its static models list. Pass harness, or omit it for general.default_harness. Returns JSON: {\"harness\":...,\"models\":[...]}","inputSchema":{"type":"object","properties":{"harness":{"type":"string","description":"Configured harness name; omit for the default harness"}}}}"#,
@@ -1100,6 +1133,9 @@ mod tests {
             "sandbox",
             "mx_tools",
             "harness",
+            "max_in_flight",
+            "memory_budget_mb",
+            "stream_timeout_secs",
             "workers",
         ] {
             assert!(
