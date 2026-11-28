@@ -30,7 +30,7 @@ Usage:
                              record a result and set the status
   mx objective list|show|write|rm  the shared goal a team answers to
   mx feedback report --feedback TEXT [--context TEXT]
-                              save an agent's problem report to the machine
+                              save a worker's problem report to the machine
   mx feedback list [--json] [--limit N]  read the machine-wide feedback box
   mx feedback prune (--before DATE | --worker NAME) [--dry-run]
                              drop old reports from the feedback box
@@ -175,8 +175,8 @@ Usage:
   mx worker spawn-team SPEC.json
 
 The spec is the same object the MCP `spawn_team` tool accepts, so a team an
-agent describes can be replayed by hand and a team written by hand can be
-handed to an agent unchanged:
+worker describes can be replayed by hand and a team written by hand can be
+handed to a worker unchanged:
 
   {
     "objective": "de-risk-mx",
@@ -405,12 +405,12 @@ Usage:
 `report_feedback` (MCP) and `mx feedback report` (CLI) are the same channel: one
 JSON line appended to a single file on this machine. Reports from every project
 land there, so they survive a worktree being removed. Each line carries what
-went wrong, the context the agent supplied, and the worker, parent, project,
+went wrong, the context the worker supplied, and the worker, parent, project,
 session and harness mx already knows.
 
 Options for report:
   --feedback TEXT   what went wrong (required unless --stdin)
-  --context TEXT    what the agent had at the time: task, files, error, attempt
+  --context TEXT    what the worker had at the time: task, files, error, attempt
   --stdin           read --feedback from standard input (multiline allowed)
 
 Both values are opaque: text beginning with `--` inside them is stored as-is.
@@ -712,7 +712,7 @@ list_models, read_worker, message_worker, message_parent, message_children
 and set_worker_status.
 spawn_worker accepts name, task, harness, model, directory, sandbox, mx_tools
 and objective; list_models returns the model names a harness offers, so an
-agent can pick one before spawning. spawn_team accepts the same spec-level
+worker can pick one before spawning. spawn_team accepts the same spec-level
 arguments plus a workers array and starts the whole team in one call.
 read_worker takes inbox: true to read a worker's reports instead of its
 terminal, and wait_workers takes an objective or a parent to join a whole

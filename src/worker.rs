@@ -344,17 +344,17 @@ pub fn session_slug(name: &str, max: usize) -> String {
 /// exists, because a session cannot be rolled back.
 pub fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
-        return Err("agent name cannot be empty".to_string());
+        return Err("worker name cannot be empty".to_string());
     }
     if name.chars().count() > 48 {
-        return Err("agent name is too long (max 48 characters)".to_string());
+        return Err("worker name is too long (max 48 characters)".to_string());
     }
     if let Some(bad) = name
         .chars()
         .find(|c| !(c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | ':' | '/' | '@')))
     {
         return Err(format!(
-            "invalid character `{}` in agent name; use letters, digits, space, _ - . : / @",
+            "invalid character `{}` in worker name; use letters, digits, space, _ - . : / @",
             bad.escape_default()
         ));
     }
@@ -625,7 +625,7 @@ fn resolve_lineage(
     };
     if depth > cfg.general.max_depth {
         return Err(format!(
-            "agent nesting limit reached (max_depth = {}); ask the orchestrator to spawn this task",
+            "worker nesting limit reached (max_depth = {}); ask the orchestrator to spawn this task",
             cfg.general.max_depth
         ));
     }
@@ -1631,7 +1631,7 @@ pub fn spawn_team(
     };
     if depth > cfg.general.max_depth {
         return Err(format!(
-            "agent nesting limit reached (max_depth = {}); ask the orchestrator to spawn this team",
+            "worker nesting limit reached (max_depth = {}); ask the orchestrator to spawn this team",
             cfg.general.max_depth
         ));
     }

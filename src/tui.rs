@@ -1011,7 +1011,7 @@ fn new_form_key(
 fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
     let name = form.name.text.trim().to_string();
     if name.is_empty() {
-        form.error = Some("Give this agent a name.".to_string());
+        form.error = Some("Give this worker a name.".to_string());
         form.focus = 0;
         return None;
     }

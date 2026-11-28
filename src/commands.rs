@@ -1069,14 +1069,14 @@ fn status_is_write(args: &[String]) -> bool {
 }
 
 pub(crate) fn cmd_open(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
-    let name = args.first().ok_or("mx open needs an agent name")?;
+    let name = args.first().ok_or("mx open needs a worker name")?;
     let agent = find_agent(root, name)?;
     let cfg = Config::load(root)?;
     enter_agent(&agent, &cfg, tmux)
 }
 
 pub(crate) fn cmd_send(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
-    let name = args.first().ok_or("mx send needs an agent name")?;
+    let name = args.first().ok_or("mx send needs a worker name")?;
     let text = args[1..].join(" ");
     if text.trim().is_empty() {
         return Err("mx send needs a message".to_string());
@@ -1093,7 +1093,7 @@ pub(crate) fn cmd_send(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
 }
 
 pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<i32, String> {
-    let name = args.first().ok_or("mx capture needs an agent name")?;
+    let name = args.first().ok_or("mx capture needs a worker name")?;
     let mut lines = 80usize;
     let json = args.iter().any(|a| a == "--json");
     if let Some(pos) = args.iter().position(|a| a == "--lines" || a == "-n") {
@@ -2246,7 +2246,7 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String
             }
         }
     }
-    let name = name.ok_or("mx worker restart needs an agent name")?;
+    let name = name.ok_or("mx worker restart needs a worker name")?;
     let options = worker::RestartOptions {
         fresh,
         sandbox,
@@ -2293,7 +2293,7 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
         // Skip only the flag itself: a worker name may legally start with a
         // single dash, and rejecting it was a regression.
         .find(|a| a.as_str() != "--forget")
-        .ok_or("mx kill needs an agent name")?;
+        .ok_or("mx kill needs a worker name")?;
     worker::kill(root, tmux, name, forget)?;
     if forget {
         println!("{} removed", util::display_safe(name, false));
