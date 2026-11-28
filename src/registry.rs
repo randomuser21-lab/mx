@@ -922,6 +922,152 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
     })
 }
 
+/// Low-level JSON scanning primitives shared by both document readers: the
+/// streaming `Scan` over a worker record and the materialising `JsonParser`
+/// over `settings.json`. They operate on the document bytes plus a
+/// caller-owned cursor, so the escape, UTF-8 and literal rules live in exactly
+/// one place and the two scanners cannot drift apart. Each caller only layers
+/// its own value handling on top (`skip_value` vs `value`).
+fn scan_slice(b: &[u8], start: usize, end: usize) -> Result<&str, String> {
+    std::str::from_utf8(&b[start..end]).map_err(|_| "invalid UTF-8 in string".to_string())
+}
+
+/// Four hex digits of a `\u` escape.
+fn scan_hex4(b: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let mut code = 0u32;
+    for _ in 0..4 {
+        let byte = b.get(*pos).copied().ok_or("truncated unicode escape")?;
+        *pos += 1;
+        let digit = match byte {
+            b'0'..=b'9' => (byte - b'0') as u32,
+            b'a'..=b'f' => (byte - b'a' + 10) as u32,
+            b'A'..=b'F' => (byte - b'A' + 10) as u32,
+            _ => return Err("invalid unicode escape".to_string()),
+        };
+        code = code * 16 + digit;
+    }
+    Ok(code)
+}
+
+/// Match a bare literal (`true`/`false`/`null`) at the cursor, advancing past
+/// it on success.
+fn scan_literal(b: &[u8], pos: &mut usize, word: &[u8]) -> Result<(), String> {
+    if b[*pos..].starts_with(word) {
+        *pos += word.len();
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid literal, expected `{}`",
+            String::from_utf8_lossy(word)
+        ))
+    }
+}
+
+/// Decode a JSON string starting at the cursor into `out`; shared by the kept
+/// and skipped paths of both scanners, since the escape rules are the same and
+/// skipping still has to validate them.
+fn scan_string_into(b: &[u8], pos: &mut usize, out: &mut String) -> Result<(), String> {
+    match b.get(*pos).copied() {
+        Some(found) if found == b'"' => *pos += 1,
+        Some(found) => {
+            return Err(format!(
+                "expected `{}` but found `{}` at char {}",
+                char::from(b'"'),
+                char::from(found),
+                *pos
+            ))
+        }
+        None => return Err(format!("expected `{}` but input ended", char::from(b'"'))),
+    }
+    let mut run = *pos;
+    loop {
+        match b.get(*pos).copied() {
+            None => return Err("unterminated string".to_string()),
+            Some(b'"') => {
+                out.push_str(scan_slice(b, run, *pos)?);
+                *pos += 1;
+                return Ok(());
+            }
+            Some(b'\\') => {
+                out.push_str(scan_slice(b, run, *pos)?);
+                *pos += 1;
+                match b.get(*pos).copied() {
+                    Some(b'n') => {
+                        out.push('\n');
+                        *pos += 1;
+                    }
+                    Some(b'r') => {
+                        out.push('\r');
+                        *pos += 1;
+                    }
+                    Some(b't') => {
+                        out.push('\t');
+                        *pos += 1;
+                    }
+                    Some(b'b') => {
+                        out.push('\u{8}');
+                        *pos += 1;
+                    }
+                    Some(b'f') => {
+                        out.push('\u{c}');
+                        *pos += 1;
+                    }
+                    Some(b'"') => {
+                        out.push('"');
+                        *pos += 1;
+                    }
+                    Some(b'\\') => {
+                        out.push('\\');
+                        *pos += 1;
+                    }
+                    Some(b'/') => {
+                        out.push('/');
+                        *pos += 1;
+                    }
+                    Some(b'u') => {
+                        *pos += 1;
+                        let code = scan_hex4(b, pos)?;
+                        if (0xd800..=0xdbff).contains(&code) {
+                            if b.get(*pos).copied() != Some(b'\\') {
+                                return Err("unpaired surrogate in string".to_string());
+                            }
+                            *pos += 1;
+                            if b.get(*pos).copied() != Some(b'u') {
+                                return Err("unpaired surrogate in string".to_string());
+                            }
+                            *pos += 1;
+                            let low = scan_hex4(b, pos)?;
+                            if !(0xdc00..=0xdfff).contains(&low) {
+                                return Err("invalid surrogate pair".to_string());
+                            }
+                            let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                            out.push(char::from_u32(combined).ok_or("invalid unicode codepoint")?);
+                        } else {
+                            out.push(char::from_u32(code).ok_or("invalid unicode codepoint")?);
+                        }
+                        // `scan_hex4` consumed the digits; the next byte starts
+                        // a fresh raw run.
+                        run = *pos;
+                        continue;
+                    }
+                    Some(byte) => {
+                        return Err(format!("invalid escape `\\{}`", char::from(byte)))
+                    }
+                    None => return Err("unterminated escape".to_string()),
+                }
+                run = *pos;
+            }
+            Some(_) => *pos += 1,
+        }
+    }
+}
+
+fn scan_string(b: &[u8], pos: &mut usize) -> Result<String, String> {
+    let mut out = String::new();
+    scan_string_into(b, pos, &mut out)?;
+    Ok(out)
+}
+
 /// Byte cursor over one record. See `read_worker_text`.
 struct Scan<'a> {
     b: &'a [u8],
@@ -959,100 +1105,19 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn hex4(&mut self) -> Result<u32, String> {
-        let mut code = 0u32;
-        for _ in 0..4 {
-            let byte = self.peek().ok_or("truncated unicode escape")?;
-            self.pos += 1;
-            let digit = match byte {
-                b'0'..=b'9' => (byte - b'0') as u32,
-                b'a'..=b'f' => (byte - b'a' + 10) as u32,
-                b'A'..=b'F' => (byte - b'A' + 10) as u32,
-                _ => return Err("invalid unicode escape".to_string()),
-            };
-            code = code * 16 + digit;
-        }
-        Ok(code)
-    }
-
     /// Decode a JSON string into `out`; used by both the kept and skipped
     /// paths, since the escape rules are the same and skipping still has to
     /// validate them.
     fn string_into(&mut self, out: &mut String) -> Result<(), String> {
-        self.expect(b'"')?;
-        let mut run = self.pos;
-        loop {
-            match self.peek() {
-                None => return Err("unterminated string".to_string()),
-                Some(b'"') => {
-                    out.push_str(self.slice(run, self.pos)?);
-                    self.pos += 1;
-                    return Ok(());
-                }
-                Some(b'\\') => {
-                    out.push_str(self.slice(run, self.pos)?);
-                    self.pos += 1;
-                    match self.peek() {
-                        Some(b'n') => out.push('\n'),
-                        Some(b'r') => out.push('\r'),
-                        Some(b't') => out.push('\t'),
-                        Some(b'b') => out.push('\u{8}'),
-                        Some(b'f') => out.push('\u{c}'),
-                        Some(b'"') => out.push('"'),
-                        Some(b'\\') => out.push('\\'),
-                        Some(b'/') => out.push('/'),
-                        Some(b'u') => {
-                            self.pos += 1;
-                            let code = self.hex4()?;
-                            if (0xd800..=0xdbff).contains(&code) {
-                                if self.peek() != Some(b'\\') {
-                                    return Err("unpaired surrogate in string".to_string());
-                                }
-                                self.pos += 1;
-                                if self.peek() != Some(b'u') {
-                                    return Err("unpaired surrogate in string".to_string());
-                                }
-                                self.pos += 1;
-                                let low = self.hex4()?;
-                                if !(0xdc00..=0xdfff).contains(&low) {
-                                    return Err("invalid surrogate pair".to_string());
-                                }
-                                let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-                                out.push(
-                                    char::from_u32(combined)
-                                        .ok_or("invalid unicode codepoint")?,
-                                );
-                            } else {
-                                out.push(
-                                    char::from_u32(code).ok_or("invalid unicode codepoint")?,
-                                );
-                            }
-                            // `hex4` consumed the digits; the next byte starts
-                            // a fresh raw run.
-                            run = self.pos;
-                            continue;
-                        }
-                        Some(_) => return Err("invalid escape in string".to_string()),
-                        None => return Err("unterminated escape".to_string()),
-                    }
-                    // Single-byte escapes consumed one code unit past `\`.
-                    self.pos += 1;
-                    run = self.pos;
-                }
-                Some(_) => self.pos += 1,
-            }
-        }
+        scan_string_into(self.b, &mut self.pos, out)
     }
 
     fn slice(&self, start: usize, end: usize) -> Result<&'a str, String> {
-        std::str::from_utf8(&self.b[start..end])
-            .map_err(|_| "invalid UTF-8 in string".to_string())
+        scan_slice(self.b, start, end)
     }
 
     fn string(&mut self) -> Result<String, String> {
-        let mut out = String::new();
-        self.string_into(&mut out)?;
-        Ok(out)
+        scan_string(self.b, &mut self.pos)
     }
 
     /// A string value, or `None` for JSON `null`.
@@ -1115,15 +1180,7 @@ impl<'a> Scan<'a> {
     }
 
     fn literal(&mut self, word: &[u8]) -> Result<(), String> {
-        if self.b[self.pos..].starts_with(word) {
-            self.pos += word.len();
-            Ok(())
-        } else {
-            Err(format!(
-                "invalid literal, expected `{}`",
-                String::from_utf8_lossy(word)
-            ))
-        }
+        scan_literal(self.b, &mut self.pos, word)
     }
 
     /// Validate and step over one value without building it.
@@ -1657,12 +1714,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn literal(&mut self, word: &str) -> Result<(), String> {
-        for expected in word.bytes() {
-            if self.next() != Some(expected) {
-                return Err(format!("invalid literal, expected `{}`", word));
-            }
-        }
-        Ok(())
+        scan_literal(self.text, &mut self.pos, word.as_bytes())
     }
 
     fn number(&mut self) -> Result<Json, String> {
@@ -1709,83 +1761,8 @@ impl<'a> JsonParser<'a> {
         Ok(Json::Number(raw))
     }
 
-    /// Four hex digits of a `\u` escape.
-    fn hex4(&mut self) -> Result<u32, String> {
-        let mut code = 0u32;
-        for _ in 0..4 {
-            let byte = self.next().ok_or("truncated unicode escape")?;
-            let digit = match byte {
-                b'0'..=b'9' => (byte - b'0') as u32,
-                b'a'..=b'f' => (byte - b'a' + 10) as u32,
-                b'A'..=b'F' => (byte - b'A' + 10) as u32,
-                _ => return Err("invalid unicode escape".to_string()),
-            };
-            code = code * 16 + digit;
-        }
-        Ok(code)
-    }
-
     fn string(&mut self) -> Result<String, String> {
-        self.expect('"')?;
-        let mut out = String::new();
-        // Copy the run of ordinary bytes between escapes in one slice: the
-        // delimiters are ASCII, so a run is always whole characters.
-        let mut run = self.pos;
-        loop {
-            match self.peek() {
-                None => return Err("unterminated string".to_string()),
-                Some(b'"') => {
-                    out.push_str(self.slice(run, self.pos)?);
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                Some(b'\\') => {
-                    out.push_str(self.slice(run, self.pos)?);
-                    self.pos += 1;
-                    match self.next() {
-                        Some(b'n') => out.push('\n'),
-                        Some(b'r') => out.push('\r'),
-                        Some(b't') => out.push('\t'),
-                        Some(b'b') => out.push('\u{8}'),
-                        Some(b'f') => out.push('\u{c}'),
-                        Some(b'"') => out.push('"'),
-                        Some(b'\\') => out.push('\\'),
-                        Some(b'/') => out.push('/'),
-                        Some(b'u') => {
-                            let code = self.hex4()?;
-                            if (0xd800..=0xdbff).contains(&code) {
-                                // Surrogate pair.
-                                if self.next() != Some(b'\\') || self.next() != Some(b'u') {
-                                    return Err("unpaired surrogate in string".to_string());
-                                }
-                                let low = self.hex4()?;
-                                if !(0xdc00..=0xdfff).contains(&low) {
-                                    return Err("invalid surrogate pair".to_string());
-                                }
-                                let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-                                out.push(
-                                    char::from_u32(combined)
-                                        .ok_or("invalid unicode codepoint")?,
-                                );
-                            } else {
-                                out.push(char::from_u32(code).ok_or("invalid unicode codepoint")?);
-                            }
-                        }
-                        Some(byte) => {
-                            return Err(format!("invalid escape `\\{}`", char::from(byte)))
-                        }
-                        None => return Err("unterminated escape".to_string()),
-                    }
-                    run = self.pos;
-                }
-                Some(_) => self.pos += 1,
-            }
-        }
-    }
-
-    fn slice(&self, start: usize, end: usize) -> Result<&'a str, String> {
-        std::str::from_utf8(&self.text[start..end])
-            .map_err(|_| "invalid UTF-8 in string".to_string())
+        scan_string(self.text, &mut self.pos)
     }
 
     fn array(&mut self) -> Result<Json, String> {
