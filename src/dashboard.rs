@@ -37,13 +37,128 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
     if !tmux.available() {
         return Err("tmux is required but was not found in PATH".to_string());
     }
+    let (mut app, restore_note, warning) = bootstrap(&root, cfg, &tmux)?;
+    let mut terminal = Terminal::new()?;
+    let mut parser = KeyParser::default();
+    bind_return_key(&mut app, &tmux);
+    if let Some(note) = restore_note {
+        app.toast = Some((note, now_secs()));
+    }
+    if let Some(warning) = warning {
+        app.toast = Some((warning, now_secs()));
+    }
+    let refresh = RefreshThread::start(root.clone(), app.cfg.clone());
+    let mut tick = LoopState::new();
+    // The body is a closure only so `?` still returns the loop's error to the
+    // teardown below instead of skipping it.
+    let result = (|| -> Result<i32, String> {
+        loop {
+            if app.quit {
+                break Ok(0);
+            }
+            resize(&mut terminal, &mut app, &mut tick)?;
+            expire_toast(&mut app, &mut tick);
+            refresh.drain(&mut app, &mut tick);
+            refresh.maybe_request(&mut tick);
+            if tick.dirty || tick.refresh_due() || tick.preview_due() {
+                update_preview(&mut app, &mut tick)?;
+                tick.dirty = true;
+            }
+            if tick.dirty {
+                draw(&mut terminal, &app, &mut tick)?;
+            }
+            wait_for_input(&terminal, &app, &tick);
+            let bytes = terminal.read_input();
+            if !bytes.is_empty() {
+                if bytes == b"\x03" {
+                    app.quit = true;
+                    continue;
+                }
+                for key in parser.push(&bytes) {
+                    let replaced = dispatch_key(&mut app, &root, &tmux, &mut terminal, key)?;
+                    if replaced {
+                        tick.held_pass = 0;
+                    }
+                    tick.dirty = true;
+                }
+            }
+        }
+    })();
+    // Dropping the refresh handle ends the helper's `recv`, so the thread
+    // exits before the terminal is restored.
+    drop(refresh);
+    terminal.leave_raw();
+    result
+}
+
+/// Everything the loop carries between ticks: the geometry and paint cache it
+/// keeps for the diff, the refresh cadence, and the generation of the worker
+/// list currently in `app`. Kept out of `App` because it is loop bookkeeping,
+/// not dashboard state.
+struct LoopState {
+    /// Last geometry handed to the painter, and the frame it produced.
+    size: (usize, usize),
+    painted: Option<tui::Frame>,
+    last_screen: u8,
+    dirty: bool,
+    refreshing: bool,
+    last_refresh: Instant,
+    last_preview: Instant,
+    preview_tick: u64,
+    /// Generation of the list in `app.workers`; 0 means "read at an unknown
+    /// generation", so the refresher must parse instead of recycling.
+    held_pass: u32,
+    /// Whether the last pass swapped a list in, which is when the outgoing
+    /// records' pages are released.
+    applied: bool,
+}
+
+impl LoopState {
+    fn new() -> Self {
+        Self {
+            size: (0, 0),
+            painted: None,
+            last_screen: u8::MAX,
+            dirty: true,
+            refreshing: false,
+            // Both timers start long expired so the first tick refreshes and
+            // captures without waiting out a full period.
+            last_refresh: Instant::now() - Duration::from_secs(10),
+            last_preview: Instant::now() - Duration::from_secs(10),
+            preview_tick: 0,
+            held_pass: 0,
+            applied: false,
+        }
+    }
+
+    fn refresh_due(&self) -> bool {
+        self.last_refresh.elapsed() >= REFRESH_PERIOD
+    }
+
+    fn preview_due(&self) -> bool {
+        self.last_preview.elapsed() >= PREVIEW_PERIOD
+    }
+}
+
+/// How often the registry is re-read, and how often the preview is recaptured.
+const REFRESH_PERIOD: Duration = Duration::from_secs(2);
+const PREVIEW_PERIOD: Duration = Duration::from_millis(1500);
+
+/// Build the initial `App`: config, restore note, worker list and the status
+/// warning that goes with it. The notes are returned rather than stuffed into
+/// the toast here because the terminal is not up yet and the toast clock only
+/// starts once it is.
+fn bootstrap(
+    root: &Path,
+    cfg: Config,
+    tmux: &Tmux,
+) -> Result<(App, Option<String>, Option<String>), String> {
     // After a reboot the tmux server is empty but the state directory is not.
-    let mut restore_note = None;
-    if cfg.general.restore_on_start {
-        match worker::restore(&root, &cfg, &tmux) {
+    let restore_note = if cfg.general.restore_on_start {
+        match worker::restore(root, &cfg, tmux) {
             Ok(items) if !items.is_empty() => {
                 let failed = items.iter().filter(|i| i.result.is_err()).count();
-                restore_note = Some(if failed == 0 {
+                Some(if failed == 0 {
                     format!("restored {} worker(s)", items.len())
                 } else {
                     format!(
@@ -51,16 +166,19 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
                         items.len() - failed,
                         failed
                     )
-                });
+                })
             }
-            Ok(_) => {}
-            Err(e) => restore_note = Some(format!("restore failed: {}", e)),
+            Ok(_) => None,
+            Err(e) => Some(format!("restore failed: {}", e)),
         }
-    }
-    let mut workers = registry::list(&root)?;
-    let warning = refresh_statuses(&root, Some(&cfg), &mut workers, true);
-    let mut app = App {
-        root: root.clone(),
+    } else {
+        None
+    };
+    let mut workers = registry::list(root)?;
+    let warning = refresh_statuses(root, Some(&cfg), &mut workers, true);
+    let orchestrator = worker::orchestrator_session_for_tui(tmux, root);
+    let app = App {
+        root: root.to_path_buf(),
         cfg,
         workers,
         selected: 0,
@@ -70,7 +188,7 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
         preview_for: String::new(),
         preview_activity: None,
         toast: None,
-        orchestrator: worker::orchestrator_session_for_tui(&tmux, &root),
+        orchestrator,
         quit: false,
         size: (0, 0),
         filter: crate::tui::Field::new(""),
@@ -81,336 +199,355 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
         seen: std::collections::HashMap::new(),
         input: false,
     };
-    if let Some(note) = restore_note {
-        app.toast = Some((note, now_secs()));
-    }
-    if let Some(warning) = warning {
-        app.toast = Some((warning, now_secs()));
-    }
-    let mut terminal = Terminal::new()?;
-    let mut parser = KeyParser::default();
-    let return_key = app.cfg.general.return_key.trim().to_string();
-    if !return_key.is_empty() && tmux::inside_tmux() {
-        if let Err(e) = tmux.bind_return_key(&return_key, &app.orchestrator) {
-            app.toast = Some((format!("return key not bound: {}", e), now_secs()));
-        }
-    }
-    // The registry scan and the tmux sweep take tens of milliseconds and used
-    // to run inline, stalling input and painting while they did. A helper
-    // thread owns them now: the dashboard asks for a refresh and keeps drawing
-    // whatever it already has until the answer arrives.
-    //
-    // One arena, taken before that thread exists: the parse scratch is the only
-    // reason a second arena would ever hold pages, and limiting it here keeps
-    // the resident set at the single-threaded figure.
-    crate::util::limit_malloc_arenas();
-    let (request_tx, request_rx) = std::sync::mpsc::channel::<()>();
-    // The dashboard hands its previous list back after swapping in a new one,
-    // so the next pass can move the records nobody touched instead of reading
-    // and parsing them again. The channel is bounded and drained with
-    // `try_send`: a stale list is worthless, never a reason to block the UI.
-    //
-    // The cost is resident memory, and measured: between two refreshes two
-    // full record lists are alive, which at 2000 workers is about 1 MB of
-    // struct bytes, plus the 192 kB stat memo it feeds in registry.rs. The
-    // memo and the boxed record text saved more than the second list costs:
-    // measured against a dashboard without any of it (main), this one sits
-    // 0.5-1.2 MB lower at 1000 and 2000 records despite the extra list. What
-    // it buys is a steady-state pass that parses zero records.
-    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<registry::Listing>(1);
-    let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<tui::Refresh, String>>();
-    let refresh_thread = {
-        let root = root.clone();
-        let cfg = app.cfg.clone();
-        std::thread::spawn(move || {
-            let mut previous: Option<registry::Listing> = None;
-            // Line counts memo, kept here so a pass stats each channel and
-            // reads only the bytes appended since the previous one.
-            let mut counter = crate::feed::Counter::new();
-            while request_rx.recv().is_ok() {
-                // Keep only the newest handed-back list; anything older is
-                // already superseded.
-                while let Ok(list) = recycle_rx.try_recv() {
-                    previous = Some(list);
-                }
-                // The parse scratch for a large registry would otherwise stay
-                // resident in this thread's malloc arena between passes.
-                let outcome = registry::list_snapshot(&root, previous.take()).map(|mut listing| {
-                    let warning =
-                        refresh_statuses(&root, Some(&cfg), &mut listing.workers, true);
-                    let feed = counter.scan(&root, &listing.workers);
-                    tui::Refresh {
-                        pass: listing.pass,
-                        workers: listing.workers,
-                        warning,
-                        feed,
-                    }
-                });
-                crate::util::release_free_memory();
-                if result_tx.send(outcome).is_err() {
-                    break;
-                }
-                // Coalesce whatever piled up while this pass ran.
-                while request_rx.try_recv().is_ok() {}
-            }
-        })
-    };
-    let mut refreshing = false;
-    let mut last_refresh = Instant::now() - Duration::from_secs(10);
-    let mut last_preview = Instant::now() - Duration::from_secs(10);
-    let mut preview_tick: u64 = 0;
-    // Generation of the list currently in `app.workers`. A list replaced by an
-    // action (restart, kill, delete) was read at an unknown generation, so it is
-    // held at 0: the next pass then parses instead of recycling a possible stale
-    // record.
-    let mut held_pass: u32 = 0;
+    Ok((app, restore_note, warning))
+}
 
-    let mut last_size = (0usize, 0usize);
-    let mut last_screen = u8::MAX;
-    let mut painted: Option<tui::Frame> = None;
-    let mut dirty = true;
-    let result = (|| -> Result<i32, String> {
-        loop {
-            if app.quit {
-                break Ok(0);
-            }
-            // The window size is an ioctl, not a fork: safe to poll every tick.
-            let size = terminal.size();
-            if size != last_size {
-                last_size = size;
-                app.size = size;
-                // A frame composed for the old geometry says nothing about the
-                // cells the terminal still shows after the resize: diffing
-                // against it would skip the rows that need rewriting, and the
-                // rows outside the new frame would never be touched at all.
-                // Clear and forget the cache, so the next paint covers the
-                // whole screen.
-                terminal
-                    .clear_screen()
-                    .map_err(|e| format!("cannot clear: {}", e))?;
-                painted = None;
-                dirty = true;
-            }
-            // Expire the toast first: it must not keep triggering the
-            // refresh path, or the dashboard never goes quiet again.
-            if let Some((_, until)) = app.toast.as_ref() {
-                if now_secs() > *until + 4 {
-                    app.toast = None;
-                    dirty = true;
-                }
-            }
-            // Collect an answer first: it is the newest worker list there is,
-            // and applying it may itself need a repaint.
-            let mut applied = false;
-            while let Ok(outcome) = result_rx.try_recv() {
-                refreshing = false;
-                match outcome {
-                    Ok(refresh) => {
-                        if let Some(warning) = refresh.warning {
-                            log::warning("dashboard", &warning);
-                            app.toast = Some((warning, now_secs()));
-                        }
-                        // Hand the outgoing list to the refresher: it reuses
-                        // every record whose file it has not touched, so a
-                        // steady-state refresh allocates no worker strings.
-                        let old = std::mem::replace(&mut app.workers, refresh.workers);
-                        if !old.is_empty() {
-                            let _ = recycle_tx
-                                .try_send(registry::Listing { pass: held_pass, workers: old });
-                        }
-                        held_pass = refresh.pass;
-                        // Counts arrive with the list they describe: a badge
-                        // is a subtraction between these two maps, done at
-                        // paint time, so nothing here touches the filesystem.
-                        tui::absorb_feed(&mut app, &refresh.feed);
+/// Bind the return key, if the user asked for one and we are inside tmux. A
+/// failure is a toast, never fatal: the dashboard is still usable.
+fn bind_return_key(app: &mut App, tmux: &Tmux) {
+    let return_key = app.cfg.general.return_key.trim().to_string();
+    if return_key.is_empty() || !tmux::inside_tmux() {
+        return;
+    }
+    if let Err(e) = tmux.bind_return_key(&return_key, &app.orchestrator) {
+        app.toast = Some((format!("return key not bound: {}", e), now_secs()));
+    }
+}
+
+/// The refresh helper: one thread that owns the registry scan and the tmux
+/// sweep, so the draw loop never blocks on either.
+struct RefreshThread {
+    request_tx: std::sync::mpsc::Sender<()>,
+    recycle_tx: std::sync::mpsc::SyncSender<registry::Listing>,
+    result_rx: std::sync::mpsc::Receiver<Result<tui::Refresh, String>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RefreshThread {
+    fn start(root: PathBuf, cfg: Config) -> Self {
+        // The registry scan and the tmux sweep take tens of milliseconds and used
+        // to run inline, stalling input and painting while they did. A helper
+        // thread owns them now: the dashboard asks for a refresh and keeps drawing
+        // whatever it already has until the answer arrives.
+        //
+        // One arena, taken before that thread exists: the parse scratch is the only
+        // reason a second arena would ever hold pages, and limiting it here keeps
+        // the resident set at the single-threaded figure.
+        crate::util::limit_malloc_arenas();
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<()>();
+        // The dashboard hands its previous list back after swapping in a new one,
+        // so the next pass can move the records nobody touched instead of reading
+        // and parsing them again. The channel is bounded and drained with
+        // `try_send`: a stale list is worthless, never a reason to block the UI.
+        //
+        // The cost is resident memory, and measured: between two refreshes two
+        // full record lists are alive, which at 2000 workers is about 1 MB of
+        // struct bytes, plus the 192 kB stat memo it feeds in registry.rs. The
+        // memo and the boxed record text saved more than the second list costs:
+        // measured against a dashboard without any of it (main), this one sits
+        // 0.5-1.2 MB lower at 1000 and 2000 records despite the extra list. What
+        // it buys is a steady-state pass that parses zero records.
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<registry::Listing>(1);
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<tui::Refresh, String>>();
+        let handle = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let mut previous: Option<registry::Listing> = None;
+                // Line counts memo, kept here so a pass stats each channel and
+                // reads only the bytes appended since the previous one.
+                let mut counter = crate::feed::Counter::new();
+                while request_rx.recv().is_ok() {
+                    // Keep only the newest handed-back list; anything older is
+                    // already superseded.
+                    while let Ok(list) = recycle_rx.try_recv() {
+                        previous = Some(list);
                     }
-                    Err(e) => {
-                        log::error("dashboard refresh", &e);
-                        app.toast = Some((e, now_secs()));
-                    }
-                }
-                applied = true;
-                dirty = true;
-            }
-            // The list handed over by the refresh thread drops its predecessor
-            // here, so this is where the old records' pages land. Release them
-            // rather than letting the resident set track the largest list the
-            // dashboard ever held.
-            if applied {
-                crate::util::release_free_memory();
-            }
-            let refresh_due = last_refresh.elapsed() >= Duration::from_secs(2);
-            let preview_due = last_preview.elapsed() >= Duration::from_millis(1500);
-            if refresh_due && !refreshing {
-                if request_tx.send(()).is_ok() {
-                    refreshing = true;
-                }
-                last_refresh = Instant::now();
-            }
-            if dirty || refresh_due || preview_due {
-                if app.selected >= app.workers.len() && !app.workers.is_empty() {
-                    app.selected = app.workers.len() - 1;
-                }
-                // A refresh can drop the selected record or move it out of
-                // the active filter's shown set; keep the selection on a
-                // visible worker so the preview tracks the list.
-                tui::snap_selection(&mut app);
-                let target = app.workers.get(app.selected).cloned();
-                if let Some(selected_worker) = target {
-                    let session = selected_worker.session.clone();
-                    let preview_tmux = worker::tmux_for(&selected_worker);
-                    let retarget = app.preview_for.as_str() != &*session;
-                    if last_preview.elapsed() >= Duration::from_millis(1500) || retarget {
-                        // `window_activity` is tmux's own output clock: it
-                        // moves when the pane writes and stands still when it
-                        // does not, and it reads as absent when the session is
-                        // gone. One call therefore answers both "is it alive"
-                        // and "would a capture say anything new", which is two
-                        // calls fewer than probing and capturing blindly on an
-                        // idle worker. Its resolution is one second, so a pane
-                        // that wrote twice inside the same second could still
-                        // differ from the last capture: re-read on a slow
-                        // cadence so the preview can never stay stale.
-                        preview_tick += 1;
-                        // `is_multiple_of` is stable only past this
-                        // toolchain (1.85); keep the modulo and the allow.
-                        #[allow(clippy::manual_is_multiple_of)]
-                        let resync = preview_tick % 4 == 0;
-                        match preview_tmux.activity(&session) {
-                            None => {
-                                app.preview = format!("session {} is not running", session);
-                                app.preview_activity = None;
+                    // The parse scratch for a large registry would otherwise stay
+                    // resident in this thread's malloc arena between passes.
+                    let outcome =
+                        registry::list_snapshot(&root, previous.take()).map(|mut listing| {
+                            let warning =
+                                refresh_statuses(&root, Some(&cfg), &mut listing.workers, true);
+                            let feed = counter.scan(&root, &listing.workers);
+                            tui::Refresh {
+                                pass: listing.pass,
+                                workers: listing.workers,
+                                warning,
+                                feed,
                             }
-                            Some(activity) => {
-                                let fresh = retarget || resync || app.preview_activity != Some(activity);
-                                if fresh {
-                                    // Follow mode: a parked view stays on the
-                                    // text the reader put it on, so a capture
-                                    // arriving under it must not make that text
-                                    // jump. Only a view already at the tail
-                                    // rides the new output. `after_capture` owns
-                                    // that rule so a test can drive it.
-                                    let before = tui::preview_len(&app);
-                                    match preview_tmux.capture(&session, PREVIEW_CAPTURE_LINES) {
-                                        Ok(raw) => {
-                                            app.preview = sanitize_terminal_text(&raw);
-                                        }
-                                        Err(e) => {
-                                            app.preview = format!("cannot read session: {}", e);
-                                        }
-                                    }
-                                    if retarget {
-                                        app.preview_scroll = 0;
-                                    } else {
-                                        tui::after_capture(&mut app, before);
-                                    }
-                                }
-                                app.preview_activity = Some(activity);
-                            }
-                        }
-                        app.preview_for = session.to_string();
-                        // The preview is showing this worker, so what it has
-                        // written is no longer news: clear its badge the way
-                        // opening an inbox does.
-                        tui::mark_viewed(&mut app, &selected_worker.name);
-                        last_preview = Instant::now();
+                        });
+                    crate::util::release_free_memory();
+                    if result_tx.send(outcome).is_err() {
+                        break;
                     }
-                } else {
-                    app.preview.clear();
-                    tui::invalidate_preview(&mut app);
-                    // With nothing selected there is no capture to wait for;
-                    // leaving the timer stale would keep the loop awake.
-                    last_preview = Instant::now();
+                    // Coalesce whatever piled up while this pass ran.
+                    while request_rx.try_recv().is_ok() {}
                 }
-                dirty = true;
-            }
-            if dirty {
-                let screen = tui::screen_id(&app);
-                if screen != last_screen {
-                    // An overlay changes what the whole screen means: forget
-                    // the cached rows and clear, rather than diffing the old
-                    // picture against the new one.
-                    last_screen = screen;
-                    terminal
-                        .clear_screen()
-                        .map_err(|e| format!("cannot clear: {}", e))?;
-                    painted = None;
-                }
-                let frame = tui::compose(&app, size.0, size.1);
-                let mut out = String::with_capacity(size.0 * 4 + 256);
-                tui::paint(&frame, painted.as_ref(), &mut out);
-                if !out.is_empty() {
-                    terminal
-                        .draw(&out)
-                        .map_err(|e| format!("cannot draw: {}", e))?;
-                }
-                painted = Some(frame);
-                dirty = false;
-            }
-            // Block until the terminal has input or the next refresh is due,
-            // instead of spinning a fixed poll window. The timeout only caps
-            // how long a window resize can go unnoticed; a longer one here
-            // would trade CPU for a laggy resize, which is not a trade worth
-            // making — `poll` costs nothing while it waits.
-            let refresh_in = Duration::from_secs(2)
-                .saturating_sub(last_refresh.elapsed())
-                .min(Duration::from_millis(1500).saturating_sub(last_preview.elapsed()));
-            let mut wait = refresh_in.min(Duration::from_millis(250));
-            if refreshing {
-                // A result may already be waiting on the channel.
-                wait = wait.min(Duration::from_millis(25));
-            }
-            if let Some((_, until)) = app.toast.as_ref() {
-                let toast_in = Duration::from_secs(until + 4)
-                    .saturating_sub(Duration::from_secs(now_secs()));
-                wait = wait.min(toast_in);
-            }
-            if !wait.is_zero() {
-                terminal.wait_readable(wait);
-            }
-            let bytes = terminal.read_input();
-            if !bytes.is_empty() {
-                if bytes == b"\x03" {
-                    app.quit = true;
-                    continue;
-                }
-                for key in parser.push(&bytes) {
-                    if let Some(action) = tui::handle_key(&mut app, key) {
-                        // Restart, kill, delete, status and spawn each assign
-                        // a freshly read `app.workers`: that list's generation
-                        // is unknown here, so it must not be recycled as if it
-                        // came from a tagged pass.
-                        let replaced = matches!(
-                            &action,
-                            Action::Spawn { .. }
-                                | Action::Restart(_)
-                                | Action::Kill(_)
-                                | Action::Delete(_)
-                                | Action::Status(..)
-                        );
-                        match handle_action(&mut app, &root, &tmux, &mut terminal, action)? {
-                            ActionFlow::Continue => {}
-                            ActionFlow::Quit => {
-                                app.quit = true;
-                                break;
-                            }
-                        }
-                        if replaced {
-                            held_pass = 0;
-                        }
-                    }
-                    dirty = true;
-                }
-            }
+            })
+        };
+        Self {
+            request_tx,
+            recycle_tx,
+            result_rx,
+            handle: Some(handle),
         }
-    })();
-    // Dropping the sender ends the helper's `recv`, so the thread exits before
-    // the terminal is restored.
-    drop(request_tx);
-    drop(recycle_tx);
-    let _ = refresh_thread.join();
-    terminal.leave_raw();
-    result
+    }
+
+    /// Ask for a pass if the period elapsed and none is already in flight.
+    fn maybe_request(&self, tick: &mut LoopState) {
+        if tick.refreshing || tick.last_refresh.elapsed() < REFRESH_PERIOD {
+            return;
+        }
+        if self.request_tx.send(()).is_ok() {
+            tick.refreshing = true;
+        }
+        tick.last_refresh = Instant::now();
+    }
+
+    /// Apply every answer waiting on the channel. A landed answer sets
+    /// `tick.applied`, which is when the outgoing records' pages are worth
+    /// releasing.
+    fn drain(&self, app: &mut App, tick: &mut LoopState) {
+        let held_pass = &mut tick.held_pass;
+        let recycle = &self.recycle_tx;
+        let dirty = &mut tick.dirty;
+        let mut applied = false;
+        while let Ok(outcome) = self.result_rx.try_recv() {
+            // A result means no pass is in flight any more.
+            tick.refreshing = false;
+            match outcome {
+                Ok(refresh) => {
+                    if let Some(warning) = refresh.warning {
+                        log::warning("dashboard", &warning);
+                        app.toast = Some((warning, now_secs()));
+                    }
+                    // Hand the outgoing list to the refresher: it reuses
+                    // every record whose file it has not touched, so a
+                    // steady-state refresh allocates no worker strings.
+                    let old = std::mem::replace(&mut app.workers, refresh.workers);
+                    if !old.is_empty() {
+                        let _ = recycle.try_send(registry::Listing {
+                            pass: *held_pass,
+                            workers: old,
+                        });
+                    }
+                    *held_pass = refresh.pass;
+                    // Counts arrive with the list they describe: a badge
+                    // is a subtraction between these two maps, done at
+                    // paint time, so nothing here touches the filesystem.
+                    tui::absorb_feed(app, &refresh.feed);
+                }
+                Err(e) => {
+                    log::error("dashboard refresh", &e);
+                    app.toast = Some((e, now_secs()));
+                }
+            }
+            *dirty = true;
+            applied = true;
+        }
+        // The list handed over by the refresh thread drops its predecessor
+        // here, so this is where the old records' pages land. Release them
+        // rather than letting the resident set track the largest list the
+        // dashboard ever held.
+        tick.applied = applied;
+        if applied {
+            crate::util::release_free_memory();
+        }
+    }
+}
+
+impl Drop for RefreshThread {
+    fn drop(&mut self) {
+        // Dropping the sender ends the helper's `recv`, so the thread exits
+        // before the terminal is restored.
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Poll the window size and repaint from scratch when it moved. A frame
+/// composed for the old geometry says nothing about the cells the terminal
+/// still shows, so the cache is dropped and the screen cleared.
+fn resize(
+    terminal: &mut Terminal,
+    app: &mut App,
+    tick: &mut LoopState,
+) -> Result<(), String> {
+    // The window size is an ioctl, not a fork: safe to poll every tick.
+    let size = terminal.size();
+    if size == tick.size {
+        return Ok(());
+    }
+    tick.size = size;
+    app.size = size;
+    terminal
+        .clear_screen()
+        .map_err(|e| format!("cannot clear: {}", e))?;
+    tick.painted = None;
+    tick.dirty = true;
+    Ok(())
+}
+
+/// Drop the toast once it is well past its deadline. It goes first because a
+/// lingering toast keeps re-triggering the refresh path.
+fn expire_toast(app: &mut App, tick: &mut LoopState) {
+    if let Some((_, until)) = app.toast.as_ref() {
+        if now_secs() > *until + 4 {
+            app.toast = None;
+            tick.dirty = true;
+        }
+    }
+}
+
+/// Recapture the selected worker's pane when it is due or the selection moved.
+fn update_preview(app: &mut App, tick: &mut LoopState) -> Result<(), String> {
+    if app.selected >= app.workers.len() && !app.workers.is_empty() {
+        app.selected = app.workers.len() - 1;
+    }
+    // A refresh can drop the selected record or move it out of the active
+    // filter's shown set; keep the selection on a visible worker so the
+    // preview tracks the list.
+    tui::snap_selection(app);
+    let Some(selected_worker) = app.workers.get(app.selected).cloned() else {
+        app.preview.clear();
+        tui::invalidate_preview(app);
+        // With nothing selected there is no capture to wait for; leaving the
+        // timer stale would keep the loop awake.
+        tick.last_preview = Instant::now();
+        return Ok(());
+    };
+    let session = selected_worker.session.clone();
+    let preview_tmux = worker::tmux_for(&selected_worker);
+    let retarget = app.preview_for.as_str() != &*session;
+    if tick.last_preview.elapsed() < PREVIEW_PERIOD && !retarget {
+        return Ok(());
+    }
+    tick.preview_tick += 1;
+    // `is_multiple_of` is stable only past this toolchain (1.85); keep the
+    // modulo and the allow.
+    #[allow(clippy::manual_is_multiple_of)]
+    let resync = tick.preview_tick % 4 == 0;
+    // `window_activity` is tmux's own output clock: it moves when the pane
+    // writes and stands still when it does not, and it reads as absent when
+    // the session is gone. One call therefore answers both "is it alive"
+    // and "would a capture say anything new", which is two calls fewer than
+    // probing and capturing blindly on an idle worker. Its resolution is one
+    // second, so a pane that wrote twice inside the same second could still
+    // differ from the last capture: re-read on a slow cadence so the preview
+    // can never stay stale.
+    match preview_tmux.activity(&session) {
+        None => {
+            app.preview = format!("session {} is not running", session);
+            app.preview_activity = None;
+        }
+        Some(activity) => {
+            let fresh = retarget || resync || app.preview_activity != Some(activity);
+            if fresh {
+                // Follow mode: a parked view stays on the text the reader put
+                // it on, so a capture arriving under it must not make that
+                // text jump. Only a view already at the tail rides the new
+                // output. `after_capture` owns that rule so a test can drive
+                // it.
+                let before = tui::preview_len(app);
+                match preview_tmux.capture(&session, PREVIEW_CAPTURE_LINES) {
+                    Ok(raw) => app.preview = sanitize_terminal_text(&raw),
+                    Err(e) => app.preview = format!("cannot read session: {}", e),
+                }
+                if retarget {
+                    app.preview_scroll = 0;
+                } else {
+                    tui::after_capture(app, before);
+                }
+            }
+            app.preview_activity = Some(activity);
+        }
+    }
+    app.preview_for = session.to_string();
+    // The preview is showing this worker, so what it has written is no longer
+    // news: clear its badge the way opening an inbox does.
+    tui::mark_viewed(app, &selected_worker.name);
+    tick.last_preview = Instant::now();
+    Ok(())
+}
+
+/// Compose and paint a frame, diffing against the cached one. An overlay
+/// changes what the whole screen means, so a screen change clears and forgets
+/// the cache instead of diffing.
+fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> Result<(), String> {
+    let size = tick.size;
+    let screen = tui::screen_id(app);
+    if screen != tick.last_screen {
+        tick.last_screen = screen;
+        terminal
+            .clear_screen()
+            .map_err(|e| format!("cannot clear: {}", e))?;
+        tick.painted = None;
+    }
+    let frame = tui::compose(app, size.0, size.1);
+    let mut out = String::with_capacity(size.0 * 4 + 256);
+    tui::paint(&frame, tick.painted.as_ref(), &mut out);
+    if !out.is_empty() {
+        terminal
+            .draw(&out)
+            .map_err(|e| format!("cannot draw: {}", e))?;
+    }
+    tick.painted = Some(frame);
+    tick.dirty = false;
+    Ok(())
+}
+
+/// Block until the terminal has input or the next refresh is due, instead of
+/// spinning a fixed poll window. The timeout only caps how long a window
+/// resize can go unnoticed; a longer one here would trade CPU for a laggy
+/// resize, which is not a trade worth making — `poll` costs nothing while it
+/// waits.
+fn wait_for_input(terminal: &Terminal, app: &App, tick: &LoopState) {
+    let refresh_in = REFRESH_PERIOD.saturating_sub(tick.last_refresh.elapsed());
+    let preview_in = PREVIEW_PERIOD.saturating_sub(tick.last_preview.elapsed());
+    let mut wait = refresh_in.min(preview_in).min(Duration::from_millis(250));
+    if tick.refreshing {
+        // A result may already be waiting on the channel.
+        wait = wait.min(Duration::from_millis(25));
+    }
+    if let Some((_, until)) = app.toast.as_ref() {
+        let toast_in =
+            Duration::from_secs(until + 4).saturating_sub(Duration::from_secs(now_secs()));
+        wait = wait.min(toast_in);
+    }
+    if !wait.is_zero() {
+        terminal.wait_readable(wait);
+    }
+}
+
+/// Turn one buffered read into actions. Returns whether the action replaced
+/// `app.workers`, which means the list's generation is unknown.
+fn dispatch_key(
+    app: &mut App,
+    root: &Path,
+    tmux: &Tmux,
+    terminal: &mut Terminal,
+    key: crate::term::Key,
+) -> Result<bool, String> {
+    let Some(action) = tui::handle_key(app, key) else {
+        return Ok(false);
+    };
+    // Restart, kill, delete, status and spawn each assign a freshly read
+    // `app.workers`: that list's generation is unknown here, so it must not
+    // be recycled as if it came from a tagged pass.
+    let replaced = matches!(
+        &action,
+        Action::Spawn { .. }
+            | Action::Restart(_)
+            | Action::Kill(_)
+            | Action::Delete(_)
+            | Action::Status(..)
+    );
+    match handle_action(app, root, tmux, terminal, action)? {
+        ActionFlow::Continue => {}
+        ActionFlow::Quit => app.quit = true,
+    }
+    Ok(replaced)
 }
 
 enum ActionFlow {
