@@ -285,6 +285,28 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
     Ok(path.to_path_buf())
 }
 
+/// Rotate `path` to `path.1` once it has grown to `limit` bytes, the same
+/// bounded treatment `crate::log` gives the diagnostics log.
+///
+/// The message log is append-only for the same reason the outbox is: a stored
+/// cursor points into it by byte offset, so it cannot be truncated in place.
+/// Rotation bounds it without rewriting the live file - the previous file is
+/// one rename away. A reader whose cursor now sits past the fresh file resets
+/// to the start, exactly as `read_channel` already does for a truncated log,
+/// so no reader code changes and no new line is lost. A non-regular path (a
+/// symlink a worker planted) is left untouched rather than renamed.
+pub(crate) fn rotate_past(path: &Path, limit: u64) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_file() && meta.len() >= limit {
+            // Append to the whole name rather than replacing the extension:
+            // "kid.messages.jsonl" -> "kid.messages.jsonl.1".
+            let mut rotated = path.as_os_str().to_owned();
+            rotated.push(".1");
+            let _ = fs::rename(path, PathBuf::from(rotated));
+        }
+    }
+}
+
 /// `<root>/.mx/workers/<stem>.inbox.cursor`.
 pub fn cursor_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.inbox.cursor", registry::file_stem(name)))

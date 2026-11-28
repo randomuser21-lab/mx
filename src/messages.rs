@@ -99,8 +99,23 @@ pub fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf
         .map_err(|queue| format!("{first}; queueing it failed too: {queue}"))
 }
 
+/// Rotate the message log to `.1` before it grows past this, the same
+/// rotate-to-`.1` mechanism `crate::log` uses for the diagnostics log. A
+/// long-lived worker would otherwise accumulate its log without bound.
+///
+/// The cap sits above [`crate::inbox`]'s 4 MiB channel read cap so a single
+/// large maildrop batch (delivered line by line through `append_to`) never
+/// rotates mid-drain: one `.1` slot cannot hold two batches, so rotating
+/// inside one would drop the earlier lines.
+const MESSAGE_LOG_MAX: u64 = 8 << 20;
+
 fn append_to(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf, String> {
-    crate::inbox::append_line_path(&log_path(root, name), &line(from, name, text))
+    let path = log_path(root, name);
+    // Bound the append-only log by rotation: a reader whose cursor the rename
+    // left past the fresh file resets to the start, the same path
+    // `read_channel` already takes for a truncated log.
+    crate::inbox::rotate_past(&path, MESSAGE_LOG_MAX);
+    crate::inbox::append_line_path(&path, &line(from, name, text))
 }
 
 /// Bytes one drain pass reads from a queue before re-streaming the rest.
@@ -429,6 +444,13 @@ mod tests {
             .collect()
     }
 
+    /// `<root>/.mx/workers/<stem>.messages.jsonl.1`, the rotated log.
+    fn rotated_log_path(root: &Path, name: &str) -> PathBuf {
+        let mut rotated = log_path(root, name).as_os_str().to_owned();
+        rotated.push(".1");
+        PathBuf::from(rotated)
+    }
+
     fn append_two(root: &Path, name: &str) {
         append(root, name, "lead", "first").unwrap();
         append(root, name, "lead", "second").unwrap();
@@ -633,6 +655,36 @@ mod tests {
             "{:?}",
             outcome.warnings
         );
+    }
+
+    #[test]
+    fn the_message_log_rotates_past_the_cap() {
+        let root = temp_root("rotate");
+        let w = sample("kid");
+        // One message large enough to push the log to the cap.
+        let filler = "x".repeat(MESSAGE_LOG_MAX as usize - 40);
+        append(&root, "kid", "lead", &filler).unwrap();
+        assert!(
+            fs::metadata(log_path(&root, "kid")).unwrap().len() >= MESSAGE_LOG_MAX,
+            "the log must reach the cap before it can rotate"
+        );
+        assert!(!rotated_log_path(&root, "kid").exists());
+
+        // The next append rotates the full log to `.1` and starts a fresh one.
+        append(&root, "kid", "lead", "after rotate").unwrap();
+        assert!(
+            rotated_log_path(&root, "kid").is_file(),
+            "the previous log must survive as `.1`"
+        );
+        let fresh = fs::read_to_string(log_path(&root, "kid")).unwrap();
+        assert_eq!(fresh.lines().count(), 1, "{fresh}");
+        assert!(fresh.contains("\"after rotate\""), "{fresh}");
+
+        // A reader reads the fresh file from the start; nothing is lost that
+        // arrived after the rotation.
+        let outcome = read_now(&root, &w);
+        assert_eq!(outcome.lines.len(), 1, "{:?}", outcome.lines);
+        assert_eq!(fields(&outcome.lines[0])["text"], "\"after rotate\"");
     }
 
     #[test]
