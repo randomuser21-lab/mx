@@ -106,7 +106,8 @@ impl Counter {
             // The memo is updated in place: a record that is already counted
             // keeps its name allocation, and the entry is looked up once, so an
             // idle pass allocates nothing per worker beyond the `Feed` it
-            // reports.
+            // reports. One `&str` serves both the memo key and the reported
+            // row's label.
             let name = &*worker.name;
             let channels = match self.counted.get_mut(name) {
                 Some(slot) => {
@@ -132,7 +133,7 @@ impl Counter {
                 }
             };
             feed.push(Feed {
-                name: worker.name.to_string(),
+                name: name.to_string(),
                 lines: channels.outbox.lines + channels.messages.lines,
             });
         }

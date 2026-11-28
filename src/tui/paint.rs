@@ -451,35 +451,7 @@ fn draw_agents(
     }
     let total = app.workers.len();
     let shown_len = shown.map_or(total, <[usize]>::len);
-    let mut title = Line::new(width);
-    title.push(BOLD, "WORKERS");
-    if !app.workers.is_empty() {
-        title.push(FAINT, &format!("  {}", app.workers.len()));
-    }
-    let teams: std::collections::HashSet<&str> = app
-        .workers
-        .iter()
-        .map(|w| &*w.objective)
-        .filter(|name| !name.is_empty())
-        .collect();
-    if !teams.is_empty() {
-        title.push(FAINT, &format!("  ·  {}", teams.len()));
-        title.push(
-            FAINT,
-            if teams.len() == 1 {
-                " objective"
-            } else {
-                " objectives"
-            },
-        );
-    }
-    // The active-filter cue: what is typed and how many rows still match.
-    if let Some(shown) = shown {
-        title.push(ACCENT, "  filter ");
-        title.push_data(ACCENT, &format!("\"{}\"", app.filter.text));
-        title.push(FAINT, &format!("  {}/{}", shown.len(), total));
-    }
-    put_row(rows, 0, title);
+    draw_agents_title(rows, app, width, shown, total);
 
     // The prompt bar owns the last row of the pane while it is open.
     let prompt_row = app.filtering.then_some(height.saturating_sub(1));
@@ -490,15 +462,11 @@ fn draw_agents(
     };
     let visible = list_height.saturating_sub(2).max(1);
     if app.workers.is_empty() {
-        let mut line = Line::new(width);
-        line.push(MUTED, "  press n to start a worker session");
-        put_row(rows, 2, line);
+        draw_agents_note(rows, width, "  press n to start a worker session");
         return;
     }
     if shown_len == 0 {
-        let mut line = Line::new(width);
-        line.push(MUTED, "  no workers match — esc clears the filter");
-        put_row(rows, 2, line);
+        draw_agents_note(rows, width, "  no workers match — esc clears the filter");
         return;
     }
     let shown_pos = shown.map(|s| {
@@ -541,114 +509,8 @@ fn draw_agents(
             break;
         }
         let i = at(pos);
-        let agent = &app.workers[i];
         let is_sel = i == selected;
-        let bg = if is_sel { SEL_BG } else { "" };
-        let status = agent.status_label();
-        let (dot, color) = status_style(status);
-        // An unknown status comes straight from the record, so it can carry a
-        // tab or a newline that `push_data` will render as spaces; measure the
-        // text it will actually draw.
-        let status = crate::util::sanitize_terminal_text(status);
-        // The age is when the worker was created, the same clock the preview
-        // shows. `updated` moves on every status write, so using it here made
-        // the column jump back to "now" each time an agent reported anything.
-        // `push_data` sanitizes on the way to the row, but the columns are
-        // reserved from the raw text: a tab or newline in a record would
-        // reserve nothing and then render as spaces.
-        // A wedged harness keeps `status: "running"`, so the row says so: the
-        // dot is the status, this suffix is the liveness mx derived from the
-        // pane. Without it a 404 loop and a working worker look identical.
-        let health = match &agent.health {
-            crate::worker::Health::Stalled => " · stalled",
-            crate::worker::Health::Error(_) => " · error",
-            _ => "",
-        };
-        let right = format!(
-            "{} · {}{}",
-            crate::util::sanitize_terminal_text(&agent.harness),
-            human_age(agent.created),
-            health
-        );
-        let mut line = Line::new(width);
-        let info = tree_at(i);
-        line.push(bg, " ");
-        if is_sel {
-            line.push(&format!("{}{}", bg, ACCENT), "▌");
-        }
-        // One guide column per ancestor level, then a single elbow for this
-        // row. U+2502/U+2514 render cleanly even in narrow panes.
-        let depth = info.map(|r| r.depth).unwrap_or(0);
-        if depth > 0 {
-            let faint_bg = format!("{}{}", bg, FAINT);
-            for continues in info.map(|r| r.guides.iter()).unwrap_or_default() {
-                line.push(&faint_bg, if *continues { "│  " } else { "   " });
-            }
-            let is_last = info.map(|r| r.is_last).unwrap_or(true);
-            line.push(&faint_bg, if is_last { "└─ " } else { "├─ " });
-        }
-        line.push(color, dot);
-        line.push(bg, " ");
-        let right_w = display_width(&right);
-        // Unread channels: one marker and the line count, drawn just before
-        // the right column. It is a subtraction between two maps the refresh
-        // thread filled, so building a row never touches the filesystem.
-        let unread = unread_for(app, &agent.name);
-        // Past four digits the exact figure stops being readable at a
-        // glance and starts eating the name's room, so cap the display; the
-        // count itself stays exact for the preview and the tests.
-        let badge = match unread {
-            0 => String::new(),
-            1..=9999 => format!("•{}", unread),
-            _ => "•9999+".to_string(),
-        };
-        let badge_w = if badge.is_empty() {
-            0
-        } else {
-            display_width(&badge) + 1
-        };
-        // Reserve the right column, the badge, their separating spaces and the
-        // status word before the name, so a long name can never push any of
-        // them off the row.
-        let status_w = display_width(&status) + 1;
-        let room = width.saturating_sub(line.used + right_w + 3 + badge_w + status_w);
-        let mut name = Line::new(room);
-        name.push_data(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &agent.name);
-        line.append(name);
-        // Show the status word, not just the dot, so a stuck or failed worker
-        // is legible even without colour; error and exited rows use the
-        // existing attribute constants — no new palette. It gets its own
-        // budget: the name shrinks to nothing before this word is cut.
-        let mut state = Line::new(status_w);
-        state.push_data(&format!("{}{}", bg, color), &format!(" {}", status));
-        line.append(state);
-        if !badge.is_empty() {
-            line.push(bg, " ");
-            line.push_data(&format!("{}{}", bg, ACCENT), &badge);
-        }
-        line.spaces(width.saturating_sub(line.used + right_w + 2));
-        line.push_data(&format!("{}{}", bg, FAINT), &right);
-        line.push(bg, " ");
-        put_row(rows, row, line);
-        row += 1;
-        if is_sel && row < last_row {
-            let first = agent.task.lines().next().unwrap_or("");
-            let mut line = Line::new(width);
-            // Start the task under the name, not at a fixed three spaces:
-            // margin, selection bar, one guide column per ancestor, the elbow,
-            // when nested, then the dot and its trailing space.
-            line.push(SEL_BG, &" ".repeat(name_indent(depth, is_sel)));
-            line.push_data(
-                &format!("{}{}", SEL_BG, FAINT),
-                if first.trim().is_empty() {
-                    "waiting for input"
-                } else {
-                    first
-                },
-            );
-            put_row(rows, row, line);
-            row += 1;
-        }
+        row = draw_agents_row(rows, row, last_row, app, &app.workers[i], tree_at(i), is_sel, width);
         pos += 1;
     }
     if shown_len > visible && height >= 2 && !app.filtering {
@@ -666,6 +528,175 @@ fn draw_agents(
         put_row(rows, prompt_row, line);
     }
 }
+
+/// The title row: what the pane holds, how many objectives it spans, and the
+/// active filter with its match count.
+fn draw_agents_title(
+    rows: &mut [String],
+    app: &App,
+    width: usize,
+    shown: Option<&[usize]>,
+    total: usize,
+) {
+    let mut title = Line::new(width);
+    title.push(BOLD, "WORKERS");
+    if !app.workers.is_empty() {
+        title.push(FAINT, &format!("  {}", app.workers.len()));
+    }
+    let teams: std::collections::HashSet<&str> = app
+        .workers
+        .iter()
+        .map(|w| &*w.objective)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if !teams.is_empty() {
+        title.push(FAINT, &format!("  ·  {}", teams.len()));
+        title.push(
+            FAINT,
+            if teams.len() == 1 {
+                " objective"
+            } else {
+                " objectives"
+            },
+        );
+    }
+    // The active-filter cue: what is typed and how many rows still match.
+    if let Some(shown) = shown {
+        title.push(ACCENT, "  filter ");
+        title.push_data(ACCENT, &format!("\"{}\"", app.filter.text));
+        title.push(FAINT, &format!("  {}/{}", shown.len(), total));
+    }
+    put_row(rows, 0, title);
+}
+
+/// The single hint line that stands in for the rows when there is nothing to
+/// list: no worker at all, or none matching the filter.
+fn draw_agents_note(rows: &mut [String], width: usize, note: &str) {
+    let mut line = Line::new(width);
+    line.push(MUTED, note);
+    put_row(rows, 2, line);
+}
+
+/// One worker's row, plus the task line under it while it is selected. Returns
+/// the next free row of the pane, so the caller only advances `pos`.
+fn draw_agents_row(
+    rows: &mut [String],
+    row: usize,
+    last_row: usize,
+    app: &App,
+    agent: &Worker,
+    info: Option<&TreeRow>,
+    is_sel: bool,
+    width: usize,
+) -> usize {
+    let bg = if is_sel { SEL_BG } else { "" };
+    let status = agent.status_label();
+    let (dot, color) = status_style(status);
+    // An unknown status comes straight from the record, so it can carry a
+    // tab or a newline that `push_data` will render as spaces; measure the
+    // text it will actually draw.
+    let status = crate::util::sanitize_terminal_text(status);
+    // The age is when the worker was created, the same clock the preview
+    // shows. `updated` moves on every status write, so using it here made
+    // the column jump back to "now" each time an agent reported anything.
+    // `push_data` sanitizes on the way to the row, but the columns are
+    // reserved from the raw text: a tab or newline in a record would
+    // reserve nothing and then render as spaces.
+    // A wedged harness keeps `status: "running"`, so the row says so: the
+    // dot is the status, this suffix is the liveness mx derived from the
+    // pane. Without it a 404 loop and a working worker look identical.
+    let health = match &agent.health {
+        crate::worker::Health::Stalled => " · stalled",
+        crate::worker::Health::Error(_) => " · error",
+        _ => "",
+    };
+    let right = format!(
+        "{} · {}{}",
+        crate::util::sanitize_terminal_text(&agent.harness),
+        human_age(agent.created),
+        health
+    );
+    let mut line = Line::new(width);
+    line.push(bg, " ");
+    if is_sel {
+        line.push(&format!("{}{}", bg, ACCENT), "▌");
+    }
+    // One guide column per ancestor level, then a single elbow for this
+    // row. U+2502/U+2514 render cleanly even in narrow panes.
+    let depth = info.map(|r| r.depth).unwrap_or(0);
+    if depth > 0 {
+        let faint_bg = format!("{}{}", bg, FAINT);
+        for continues in info.map(|r| r.guides.iter()).unwrap_or_default() {
+            line.push(&faint_bg, if *continues { "│  " } else { "   " });
+        }
+        let is_last = info.map(|r| r.is_last).unwrap_or(true);
+        line.push(&faint_bg, if is_last { "└─ " } else { "├─ " });
+    }
+    line.push(color, dot);
+    line.push(bg, " ");
+    let right_w = display_width(&right);
+    // Unread channels: one marker and the line count, drawn just before
+    // the right column. It is a subtraction between two maps the refresh
+    // thread filled, so building a row never touches the filesystem.
+    let unread = unread_for(app, &agent.name);
+    // Past four digits the exact figure stops being readable at a
+    // glance and starts eating the name's room, so cap the display; the
+    // count itself stays exact for the preview and the tests.
+    let badge = match unread {
+        0 => String::new(),
+        1..=9999 => format!("•{}", unread),
+        _ => "•9999+".to_string(),
+    };
+    let badge_w = if badge.is_empty() {
+        0
+    } else {
+        display_width(&badge) + 1
+    };
+    // Reserve the right column, the badge, their separating spaces and the
+    // status word before the name, so a long name can never push any of
+    // them off the row.
+    let status_w = display_width(&status) + 1;
+    let room = width.saturating_sub(line.used + right_w + 3 + badge_w + status_w);
+    let mut name = Line::new(room);
+    name.push_data(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &agent.name);
+    line.append(name);
+    // Show the status word, not just the dot, so a stuck or failed worker
+    // is legible even without colour; error and exited rows use the
+    // existing attribute constants — no new palette. It gets its own
+    // budget: the name shrinks to nothing before this word is cut.
+    let mut state = Line::new(status_w);
+    state.push_data(&format!("{}{}", bg, color), &format!(" {}", status));
+    line.append(state);
+    if !badge.is_empty() {
+        line.push(bg, " ");
+        line.push_data(&format!("{}{}", bg, ACCENT), &badge);
+    }
+    line.spaces(width.saturating_sub(line.used + right_w + 2));
+    line.push_data(&format!("{}{}", bg, FAINT), &right);
+    line.push(bg, " ");
+    put_row(rows, row, line);
+    let mut next = row + 1;
+    if is_sel && next < last_row {
+        let first = agent.task.lines().next().unwrap_or("");
+        let mut line = Line::new(width);
+        // Start the task under the name, not at a fixed three spaces:
+        // margin, selection bar, one guide column per ancestor, the elbow,
+        // when nested, then the dot and its trailing space.
+        line.push(SEL_BG, &" ".repeat(name_indent(depth, is_sel)));
+        line.push_data(
+            &format!("{}{}", SEL_BG, FAINT),
+            if first.trim().is_empty() {
+                "waiting for input"
+            } else {
+                first
+            },
+        );
+        put_row(rows, next, line);
+        next += 1;
+    }
+    next
+}
+
 /// Ancestry for every worker, in one pass. The previous version re-scanned the
 /// whole list for each ancestor and each sibling, which made a 1000-worker
 /// dashboard spend 128 ms per frame; this is O(n) and shares no data.
@@ -1202,87 +1233,126 @@ fn field_line(field: &Field, width: usize, focused: bool, placeholder: &str) -> 
     }
     line
 }
-fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
+/// The three confirm dialogs (close, restart, delete) are the same box: a
+/// title, a wrapped explanation and a `y` / `esc` action row. Only the width,
+/// the title's styling, the wording and the colour of the `y` key differ, so
+/// they share this body and stay byte-identical to what each drew before.
+struct Confirm {
+    /// Upper bound on the box width, before the terminal is taken into account.
+    max_width: usize,
+    /// The verb in the title, trailing space included.
+    title: &'static str,
+    /// The verb in the action row.
+    action: &'static str,
+    /// Style of the title's verb and question mark. `None` draws the whole
+    /// title as one bold run, which is what the close dialog does.
+    verb_style: Option<&'static str>,
+    body: &'static str,
+    /// Whether the explanation wraps to the box width. The close dialog's
+    /// line is short enough to be clipped by its row instead, as it was.
+    wrap_body: bool,
+    /// Colour of the `y` key: green while the action is recoverable, red when
+    /// it destroys the record.
+    key_style: &'static str,
+}
+
+fn draw_confirm_dialog(
+    frame: &mut Frame,
+    name: &str,
+    width: usize,
+    height: usize,
+    confirm: Confirm,
+) {
     let fw = frame.width();
-    let w = 60.min(width.saturating_sub(6)).max(30);
+    let w = confirm.max_width.min(width.saturating_sub(6)).max(30);
     let h = 9;
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
     draw_box(frame.rows_mut(), fw, x, y, w, h);
     let iw = w.saturating_sub(4);
     let mut title = Line::new(iw);
-    title.push(BOLD, &format!("Close {}?", name));
+    match confirm.verb_style {
+        Some(style) => {
+            title.push(style, confirm.title);
+            title.push(BOLD, name);
+            title.push(style, "?");
+        }
+        None => title.push(BOLD, &format!("{}{}?", confirm.title, name)),
+    }
     set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
-    let mut body = Line::new(iw);
-    body.push(MUTED, "The tmux session is killed. History stays listed.");
-    set_box_row(frame.rows_mut(), y + 3, fw, x, w, body);
+    if confirm.wrap_body {
+        for (offset, part) in wrap(confirm.body, iw).iter().take(2).enumerate() {
+            let mut body = Line::new(iw);
+            body.push(MUTED, part);
+            set_box_row(frame.rows_mut(), y + 3 + offset, fw, x, w, body);
+        }
+    } else {
+        let mut body = Line::new(iw);
+        body.push(MUTED, confirm.body);
+        set_box_row(frame.rows_mut(), y + 3, fw, x, w, body);
+    }
     let mut actions = Line::new(iw);
-    actions.push(GREEN, "y");
-    actions.push(MUTED, " close   ");
+    actions.push(confirm.key_style, "y");
+    actions.push(MUTED, &format!(" {}   ", confirm.action));
     actions.push(FG, "esc");
     actions.push(MUTED, " cancel");
-    set_box_row(frame.rows_mut(), y + 5, fw, x, w, actions);
+    set_box_row(frame.rows_mut(), y + h - 4, fw, x, w, actions);
+}
+
+fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
+    draw_confirm_dialog(
+        frame,
+        name,
+        width,
+        height,
+        Confirm {
+            max_width: 60,
+            title: "Close ",
+            action: "close",
+            verb_style: None,
+            body: "The tmux session is killed. History stays listed.",
+            wrap_body: false,
+            key_style: GREEN,
+        },
+    );
 }
 
 fn draw_restart_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
-    let fw = frame.width();
-    let w = 68.min(width.saturating_sub(6)).max(30);
-    let h = 9;
-    let x = (width.saturating_sub(w)) / 2 + 1;
-    let y = (height.saturating_sub(h)) / 2 + 1;
-    draw_box(frame.rows_mut(), fw, x, y, w, h);
-    let iw = w.saturating_sub(4);
-    let mut title = Line::new(iw);
-    title.push(YELLOW, "Restart ");
-    title.push(BOLD, name);
-    title.push(YELLOW, "?");
-    set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
-    let body_lines = wrap(
-        "The current tmux session is closed and the harness starts again from its task.",
-        iw,
+    draw_confirm_dialog(
+        frame,
+        name,
+        width,
+        height,
+        Confirm {
+            max_width: 68,
+            title: "Restart ",
+            action: "restart",
+            verb_style: Some(YELLOW),
+            body: "The current tmux session is closed and the harness starts again from its task.",
+            wrap_body: true,
+            key_style: GREEN,
+        },
     );
-    for (offset, part) in body_lines.iter().take(2).enumerate() {
-        let mut body = Line::new(iw);
-        body.push(MUTED, part);
-        set_box_row(frame.rows_mut(), y + 3 + offset, fw, x, w, body);
-    }
-    let mut actions = Line::new(iw);
-    actions.push(GREEN, "y");
-    actions.push(MUTED, " restart   ");
-    actions.push(FG, "esc");
-    actions.push(MUTED, " cancel");
-    set_box_row(frame.rows_mut(), y + h - 4, fw, x, w, actions);
 }
 
 fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
-    let fw = frame.width();
-    let w = 74.min(width.saturating_sub(6)).max(30);
-    let h = 9;
-    let x = (width.saturating_sub(w)) / 2 + 1;
-    let y = (height.saturating_sub(h)) / 2 + 1;
-    draw_box(frame.rows_mut(), fw, x, y, w, h);
-    let iw = w.saturating_sub(4);
-    let mut title = Line::new(iw);
-    title.push(RED, "Delete ");
-    title.push(BOLD, name);
-    title.push(RED, "?");
-    set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
-    let body_lines = wrap(
-        "Removes the record permanently. The tmux session is closed first.",
-        iw,
+    draw_confirm_dialog(
+        frame,
+        name,
+        width,
+        height,
+        Confirm {
+            max_width: 74,
+            title: "Delete ",
+            action: "delete",
+            verb_style: Some(RED),
+            body: "Removes the record permanently. The tmux session is closed first.",
+            wrap_body: true,
+            key_style: RED,
+        },
     );
-    for (offset, part) in body_lines.iter().take(2).enumerate() {
-        let mut body = Line::new(iw);
-        body.push(MUTED, part);
-        set_box_row(frame.rows_mut(), y + 3 + offset, fw, x, w, body);
-    }
-    let mut actions = Line::new(iw);
-    actions.push(RED, "y");
-    actions.push(MUTED, " delete   ");
-    actions.push(FG, "esc");
-    actions.push(MUTED, " cancel");
-    set_box_row(frame.rows_mut(), y + h - 4, fw, x, w, actions);
 }
+
 /// `lines 25-48 of 120`, or empty when the whole log already fits.
 fn log_note(available: usize, scroll: usize, len: usize) -> String {
     if available == 0 || len <= available {
