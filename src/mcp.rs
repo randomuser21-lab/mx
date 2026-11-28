@@ -429,7 +429,7 @@ impl Server {
         // Same status calculation as `mx worker list --json`. A
         // tmux-only copy reported a Prime worker as exited when its
         // daemon session was still working.
-        worker::refresh_statuses(&self.root, Some(&self.cfg), &mut workers, false);
+        let _ = worker::refresh_statuses(&self.root, Some(&self.cfg), &mut workers, false);
         // Same serializer as the CLI list: a second, hand-written
         // subset silently drifted from the registry and hid
         // depth/socket from every MCP consumer.
@@ -473,7 +473,7 @@ impl Server {
         // Refresh before reporting: the registry record alone said
         // "running" for a dead or vanished session, so a client
         // checking isError saw success on a worker that was gone.
-        worker::refresh_statuses(
+        let _ = worker::refresh_statuses(
             &self.root,
             Some(&self.cfg),
             std::slice::from_mut(&mut a),

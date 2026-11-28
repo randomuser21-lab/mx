@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// A record's text fields are boxed strings rather than `String`s: the
 /// dashboard keeps two of these lists alive between refreshes, so eight bytes
@@ -11,23 +12,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// megabyte of resident memory for capacity nothing ever uses. A `Box<str>`
 /// cannot be pushed into, which is the point: every mutation site builds a new
 /// value instead of growing an allocation in place.
+///
+/// The fields whose value comes from a small closed set (`harness`, `status`,
+/// `socket`, `sandbox`, `model`) are `Arc<str>` instead, interned through
+/// [`intern`]: 2000 records that all say `running` and `omp` hold one
+/// allocation between them, not 2000. The saving is 0.32 MB at 1000 workers
+/// and 0.64 MB at 2000, and it costs one atomic increment per clone.
 #[derive(Clone, Debug)]
 pub struct Worker {
     pub name: Box<str>,
-    pub harness: Box<str>,
+    pub harness: Arc<str>,
     pub task: Box<str>,
     pub dir: Box<Path>,
     pub session: Box<str>,
     pub created: u64,
     pub updated: u64,
-    pub status: Box<str>,
+    pub status: Arc<str>,
     pub orchestrator: Box<str>,
     /// Name of the mx agent that spawned this one. Empty for agents started
     /// directly from the orchestrator session.
     pub parent: Box<str>,
     pub depth: usize,
     /// tmux socket the session lives on. Empty means the legacy shared server.
-    pub socket: Box<str>,
+    pub socket: Arc<str>,
     /// Durable Prime Agent transcript. Together with `prime_session_id` this
     /// is the worker's Prime identity; both are absent for other harnesses.
     pub prime_session_file: Option<Box<Path>>,
@@ -35,7 +42,7 @@ pub struct Worker {
     /// ephemeral routing id used by the daemon.
     pub prime_session_id: Option<Box<str>>,
     /// Sandbox profile this worker runs in. Empty means none.
-    pub sandbox: Box<str>,
+    pub sandbox: Arc<str>,
     /// mx tools this worker may use. `None` (key absent) means every tool, so
     /// records written before the policy existed keep working.
     pub mx_tools: Option<Vec<String>>,
@@ -45,7 +52,7 @@ pub struct Worker {
     pub objective: Box<str>,
     /// Model pinned at spawn, empty for the harness default. Recorded so a
     /// restart rebuilds the same command line.
-    pub model: Box<str>,
+    pub model: Arc<str>,
     /// Liveness of the harness as of the last `refresh_statuses` pass.
     ///
     /// Presentation only: it is not part of the record (see `json_fields`), so
@@ -67,6 +74,25 @@ pub struct Worker {
     /// recomputed on every `refresh_statuses` pass and makes `status_label`
     /// surface the worker as `waiting` so a stuck worker is visible.
     pub idle: bool,
+}
+
+/// Share one allocation for a value drawn from a small closed set.
+///
+/// The cache is process-wide and never evicted: its keys are the distinct
+/// values of `harness`, `status`, `socket`, `sandbox` and `model`, so it holds
+/// a handful of short strings however many records are parsed. A poisoned lock
+/// is taken as-is: the cache is a copy of data that still exists in every
+/// record, so losing it costs memory, never correctness.
+fn intern(text: &str) -> Arc<str> {
+    static CACHE: LazyLock<Mutex<HashMap<Box<str>, Arc<str>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.get(text) {
+        return existing.clone();
+    }
+    let value: Arc<str> = Arc::from(text);
+    cache.insert(text.into(), value.clone());
+    value
 }
 
 impl Worker {
@@ -963,7 +989,7 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             // Apply the report onto the FRESH record so unrelated fields a
             // concurrent writer just changed survive, then persist that.
             let mut fresh = live;
-            fresh.status = Box::from(status);
+            fresh.status = intern(status);
             fresh.updated = updated.max(fresh.updated);
             if save(root, &fresh).is_ok() {
                 // Keep the caller's snapshot truthful about what was persisted.
@@ -1105,17 +1131,17 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
     let created = created.unwrap_or_else(now_secs);
     Ok(Worker {
         name: name.into(),
-        harness: harness.unwrap_or_else(|| "claude".to_string()).into(),
+        harness: intern(&harness.unwrap_or_else(|| "claude".to_string())),
         task: task.unwrap_or_default().into(),
         dir: PathBuf::from(dir.unwrap_or_else(|| ".".to_string())).into(),
         session: session.into(),
         created,
         updated: updated.unwrap_or(created),
-        status: status.unwrap_or_else(|| "waiting".to_string()).into(),
+        status: intern(&status.unwrap_or_else(|| "waiting".to_string())),
         orchestrator: orchestrator.unwrap_or_default().into(),
         parent: parent.unwrap_or_default().into(),
         depth: depth.unwrap_or(0) as usize,
-        socket: socket.unwrap_or_default().into(),
+        socket: intern(&socket.unwrap_or_default()),
         prime_session_file: prime_session_file
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
@@ -1123,10 +1149,10 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
         prime_session_id: prime_session_id
             .filter(|s| !s.trim().is_empty())
             .map(Box::from),
-        sandbox: sandbox.unwrap_or_default().into(),
+        sandbox: intern(&sandbox.unwrap_or_default()),
         mx_tools,
         objective: objective.unwrap_or_default().into(),
-        model: model.unwrap_or_default().into(),
+        model: intern(&model.unwrap_or_default()),
         // Not in the record: a parsed worker has not been judged yet.
         health: crate::worker::Health::Unknown,
         last_output_secs: None,

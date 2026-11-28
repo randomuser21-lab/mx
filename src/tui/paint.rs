@@ -990,7 +990,7 @@ fn draw_preview(
         hint.push(
             FAINT,
             if app.preview_for.as_str() == &*agent.session {
-                "refreshing every 2s"
+                "refreshing every 3s"
             } else {
                 "loading preview"
             },

@@ -111,9 +111,17 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `sandbox test` are spawns under another name and are gated as `spawn_worker`.
 - `util::atomic_write` keeps the target's mode. Nine provider-key files are the
   reason: a rewrite must not turn a 0600 file into 0644.
-- `tmux::append_status_hint` runs its text through `escape_status_text`: tmux
+- `tmux::set_status_hint` assigns `status-right` (never `-a`, which grew it by
+  one fragment per restart) and runs its text through `escape_status_text`: tmux
   expands `#(...)` in an option value, and the hint embeds a config-supplied
   orchestrator name.
+- `tmux::new_session` sets `history-limit 2000` on the server *before* the
+  session exists: tmux reads the option when a pane is created, so a later call
+  leaves the first pane at the server default (50000 lines, ~15-68 MB RSS).
+- The same pass sets `status-interval 0`: the dashboard is the UI, so a status
+  line redrawn on a timer is pure work. `status` itself stays on (the return
+  hint lives in `status-right`) and `destroy-unattached` is **not** set: it
+  kills a session the moment no client is attached, which is every mx worker.
 - A worker record is read only when it is a regular file under 1 MiB: a
   symlinked or huge `workers/*.json` otherwise stalls every 2 s refresh.
 - `inbox::outbox_path` replaces a name containing `/` (allowed for team names

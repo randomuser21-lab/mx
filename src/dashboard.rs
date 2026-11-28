@@ -16,8 +16,10 @@ use std::time::{Duration, Instant};
 
 /// How many lines of a worker's pane the dashboard previews. `App.preview`
 /// holds the whole capture and the painter windows it, so this is the depth of
-/// scrollback the dashboard offers rather than the size of one screen.
-const PREVIEW_CAPTURE_LINES: usize = 600;
+/// scrollback the dashboard offers rather than the size of one screen. 200
+/// lines is ~37 kB of text at 200 columns, a third of the 600 it replaced,
+/// and still covers several screens of history.
+const PREVIEW_CAPTURE_LINES: usize = 200;
 
 /// Status refresh shared by `list` and the dashboard. `cfg` is `None` when
 /// the project has no Prime worker, so a broken config must not hide the
@@ -28,7 +30,7 @@ pub(crate) fn refresh_statuses(
     cfg: Option<&Config>,
     workers: &mut [Worker],
     complete: bool,
-) -> Option<String> {
+) -> (Option<String>, std::collections::HashMap<String, u64>) {
     worker::refresh_statuses(root, cfg, workers, complete)
 }
 
@@ -71,7 +73,7 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
             refresh.drain(&mut app, &mut tick);
             refresh.maybe_request(&mut tick);
             if tick.dirty || tick.refresh_due() || tick.preview_due() {
-                update_preview(&mut app, &mut tick)?;
+                update_preview(&mut app, &mut tick, &refresh)?;
                 tick.dirty = true;
             }
             if tick.dirty {
@@ -114,7 +116,6 @@ struct LoopState {
     refreshing: bool,
     last_refresh: Instant,
     last_preview: Instant,
-    preview_tick: u64,
     /// Generation of the list in `app.workers`; 0 means "read at an unknown
     /// generation", so the refresher must parse instead of recycling.
     held_pass: u32,
@@ -132,7 +133,6 @@ impl LoopState {
             // captures without waiting out a full period.
             last_refresh: Instant::now() - Duration::from_secs(10),
             last_preview: Instant::now() - Duration::from_secs(10),
-            preview_tick: 0,
             held_pass: 0,
         }
     }
@@ -148,7 +148,11 @@ impl LoopState {
 
 /// How often the registry is re-read, and how often the preview is recaptured.
 const REFRESH_PERIOD: Duration = Duration::from_secs(2);
-const PREVIEW_PERIOD: Duration = Duration::from_millis(1500);
+const PREVIEW_PERIOD: Duration = Duration::from_millis(3000);
+
+/// How long a parked preview goes without a capture before one is forced.
+/// `window_activity` has one-second resolution, so this must stay above it.
+const PREVIEW_RESYNC: Duration = Duration::from_secs(8);
 
 /// Build the initial `App`: config, restore note, worker list and the status
 /// warning that goes with it. The notes are returned rather than stuffed into
@@ -181,7 +185,7 @@ fn bootstrap(
         None
     };
     let mut workers = registry::list(root)?;
-    let warning = refresh_statuses(root, Some(&cfg), &mut workers, true);
+    let (warning, activity) = refresh_statuses(root, Some(&cfg), &mut workers, true);
     let orchestrator = worker::orchestrator_session_for_tui(tmux, root);
     let app = App {
         root: root.to_path_buf(),
@@ -193,6 +197,9 @@ fn bootstrap(
         preview_scroll: 0,
         preview_for: String::new(),
         preview_activity: None,
+        preview_activity_at: None,
+        pane_activity: activity,
+        preview_pending: None,
         toast: None,
         orchestrator,
         quit: false,
@@ -220,12 +227,28 @@ fn bind_return_key(app: &mut App, tmux: &Tmux) {
     }
 }
 
-/// The refresh helper: one thread that owns the registry scan and the tmux
-/// sweep, so the draw loop never blocks on either.
+/// What the UI asks the helper thread to do.
+enum Msg {
+    /// Re-read the registry and sweep tmux.
+    Pass,
+    /// Capture one session's pane. The socket travels with the request so the
+    /// helper needs no record lookup of its own.
+    Preview(String, String),
+}
+
+/// What the helper sends back. A preview answer is not a pass: it carries no
+/// worker list, so the UI must not treat it as a refresh.
+enum Outcome {
+    Pass(Result<tui::Refresh, String>),
+    Preview(String, String),
+}
+
+/// The refresh helper: one thread that owns the registry scan, the tmux sweep
+/// and the preview capture, so the draw loop never blocks on any of them.
 struct RefreshThread {
-    request_tx: Option<std::sync::mpsc::Sender<()>>,
+    request_tx: Option<std::sync::mpsc::Sender<Msg>>,
     recycle_tx: Option<std::sync::mpsc::SyncSender<registry::Listing>>,
-    result_rx: std::sync::mpsc::Receiver<Result<tui::Refresh, String>>,
+    result_rx: std::sync::mpsc::Receiver<Outcome>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -240,7 +263,7 @@ impl RefreshThread {
         // reason a second arena would ever hold pages, and limiting it here keeps
         // the resident set at the single-threaded figure.
         crate::util::limit_malloc_arenas();
-        let (request_tx, request_rx) = std::sync::mpsc::channel::<()>();
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<Msg>();
         // The dashboard hands its previous list back after swapping in a new one,
         // so the next pass can move the records nobody touched instead of reading
         // and parsing them again. The channel is bounded and drained with
@@ -254,7 +277,7 @@ impl RefreshThread {
         // 0.5-1.2 MB lower at 1000 and 2000 records despite the extra list. What
         // it buys is a steady-state pass that parses zero records.
         let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<registry::Listing>(1);
-        let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<tui::Refresh, String>>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<Outcome>();
         let handle = {
             let root = root.clone();
             std::thread::spawn(move || {
@@ -262,7 +285,27 @@ impl RefreshThread {
                 // Line counts memo, kept here so a pass stats each channel and
                 // reads only the bytes appended since the previous one.
                 let mut counter = crate::feed::Counter::new();
-                while request_rx.recv().is_ok() {
+                while let Ok(msg) = request_rx.recv() {
+                    match msg {
+                        Msg::Preview(socket, session) => {
+                            // The capture is a fork and a tmux round trip
+                            // (~30 ms, dominated by the exec): it belongs
+                            // here, not on the thread that reads keys and
+                            // paints. The answer carries the session so the
+                            // UI can drop a reply that a newer request
+                            // superseded.
+                            let text = match Tmux::new(&socket).capture(&session, PREVIEW_CAPTURE_LINES)
+                            {
+                                Ok(raw) => sanitize_terminal_text(&raw),
+                                Err(e) => format!("cannot read session: {}", e),
+                            };
+                            if result_tx.send(Outcome::Preview(session, text)).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Msg::Pass => {}
+                    }
                     // Keep only the newest handed-back list; anything older is
                     // already superseded.
                     while let Ok(list) = recycle_rx.try_recv() {
@@ -272,7 +315,7 @@ impl RefreshThread {
                     // resident in this thread's malloc arena between passes.
                     let outcome =
                         registry::list_snapshot(&root, previous.take()).map(|mut listing| {
-                            let warning =
+                            let (warning, activity) =
                                 refresh_statuses(&root, Some(&cfg), &mut listing.workers, true);
                             let feed = counter.scan(&root, &listing.workers);
                             tui::Refresh {
@@ -280,14 +323,28 @@ impl RefreshThread {
                                 workers: listing.workers,
                                 warning,
                                 feed,
+                                activity,
                             }
                         });
                     crate::util::release_free_memory();
-                    if result_tx.send(outcome).is_err() {
+                    if result_tx.send(Outcome::Pass(outcome)).is_err() {
                         break;
                     }
                     // Coalesce whatever piled up while this pass ran.
-                    while request_rx.try_recv().is_ok() {}
+                    // Coalesce whatever piled up while this pass ran, but
+                    // never drop a preview request: the UI is waiting on it.
+                    while let Ok(msg) = request_rx.try_recv() {
+                        if let Msg::Preview(socket, session) = msg {
+                            let text = match Tmux::new(&socket).capture(&session, PREVIEW_CAPTURE_LINES)
+                            {
+                                Ok(raw) => sanitize_terminal_text(&raw),
+                                Err(e) => format!("cannot read session: {}", e),
+                            };
+                            if result_tx.send(Outcome::Preview(session, text)).is_err() {
+                                break;
+                            }
+                        }
+                    }
                 }
             })
         };
@@ -307,12 +364,22 @@ impl RefreshThread {
         let sent = self
             .request_tx
             .as_ref()
-            .map(|tx| tx.send(()).is_ok())
+            .map(|tx| tx.send(Msg::Pass).is_ok())
             .unwrap_or(false);
         if sent {
             tick.refreshing = true;
         }
         tick.last_refresh = Instant::now();
+    }
+
+    /// Ask the helper thread to capture one session's pane. The UI keeps the
+    /// text it already has until the answer arrives, so a slow tmux never
+    /// stalls a keystroke.
+    fn request_preview(&self, socket: &str, session: &str) -> bool {
+        self.request_tx
+            .as_ref()
+            .map(|tx| tx.send(Msg::Preview(socket.to_string(), session.to_string())).is_ok())
+            .unwrap_or(false)
     }
 
     /// Apply every answer waiting on the channel.
@@ -322,35 +389,60 @@ impl RefreshThread {
         let dirty = &mut tick.dirty;
         let mut applied = false;
         while let Ok(outcome) = self.result_rx.try_recv() {
-            // A result means no pass is in flight any more.
-            tick.refreshing = false;
             match outcome {
-                Ok(refresh) => {
-                    if let Some(warning) = refresh.warning {
-                        log::warning("dashboard", &warning);
-                        app.toast = Some((warning, now_secs()));
-                    }
-                    // Hand the outgoing list to the refresher: it reuses
-                    // every record whose file it has not touched, so a
-                    // steady-state refresh allocates no worker strings.
-                    let old = std::mem::replace(&mut app.workers, refresh.workers);
-                    if !old.is_empty() {
-                        if let Some(recycle) = recycle {
-                            let _ = recycle.try_send(registry::Listing {
-                                pass: *held_pass,
-                                workers: old,
-                            });
+                Outcome::Preview(session, text) => {
+                    // A reply for a request the UI no longer has (the selection
+                    // moved, or a newer capture superseded it) is dropped: the
+                    // text would land under the wrong worker.
+                    if app.preview_pending.as_ref().is_some_and(|(s, _)| s == &session) {
+                        let (_, before) = app.preview_pending.take().expect("checked above");
+                        app.preview = text;
+                        if app.preview_for != session {
+                            app.preview_scroll = 0;
+                        } else {
+                            tui::after_capture(app, before);
                         }
                     }
-                    *held_pass = refresh.pass;
-                    // Counts arrive with the list they describe: a badge
-                    // is a subtraction between these two maps, done at
-                    // paint time, so nothing here touches the filesystem.
-                    tui::absorb_feed(app, &refresh.feed);
+                    *dirty = true;
+                    continue;
                 }
-                Err(e) => {
-                    log::error("dashboard refresh", &e);
-                    app.toast = Some((e, now_secs()));
+                Outcome::Pass(outcome) => {
+                    // A pass means no pass is in flight any more.
+                    tick.refreshing = false;
+                    match outcome {
+                        Ok(refresh) => {
+                            if let Some(warning) = refresh.warning {
+                                log::warning("dashboard", &warning);
+                                app.toast = Some((warning, now_secs()));
+                            }
+                            // Hand the outgoing list to the refresher: it reuses
+                            // every record whose file it has not touched, so a
+                            // steady-state refresh allocates no worker strings.
+                            let old = std::mem::replace(&mut app.workers, refresh.workers);
+                            if !old.is_empty() {
+                                if let Some(recycle) = recycle {
+                                    let _ = recycle.try_send(registry::Listing {
+                                        pass: *held_pass,
+                                        workers: old,
+                                    });
+                                }
+                            }
+                            *held_pass = refresh.pass;
+                            // The preview reads the selected worker's stamp
+                            // from the snapshot this pass already took, so it
+                            // forks no `display-message` of its own.
+                            app.pane_activity = refresh.activity;
+                            // Counts arrive with the list they describe: a
+                            // badge is a subtraction between these two maps,
+                            // done at paint time, so nothing here touches the
+                            // filesystem.
+                            tui::absorb_feed(app, &refresh.feed);
+                        }
+                        Err(e) => {
+                            log::error("dashboard refresh", &e);
+                            app.toast = Some((e, now_secs()));
+                        }
+                    }
                 }
             }
             *dirty = true;
@@ -411,8 +503,15 @@ fn expire_toast(app: &mut App, tick: &mut LoopState) {
     }
 }
 
-/// Recapture the selected worker's pane when it is due or the selection moved.
-fn update_preview(app: &mut App, tick: &mut LoopState) -> Result<(), String> {
+/// Ask for the selected worker's pane to be recaptured when it is due or the
+/// selection moved. The capture itself runs on the helper thread: this
+/// function only decides and sends, so a ~30 ms tmux round trip never lands
+/// between a keystroke and the frame it should paint.
+fn update_preview(
+    app: &mut App,
+    tick: &mut LoopState,
+    refresh: &RefreshThread,
+) -> Result<(), String> {
     if app.selected >= app.workers.len() && !app.workers.is_empty() {
         app.selected = app.workers.len() - 1;
     }
@@ -434,44 +533,46 @@ fn update_preview(app: &mut App, tick: &mut LoopState) -> Result<(), String> {
     if tick.last_preview.elapsed() < PREVIEW_PERIOD && !retarget {
         return Ok(());
     }
-    tick.preview_tick += 1;
-    // `is_multiple_of` is stable only past this toolchain (1.85); keep the
-    // modulo and the allow.
-    #[allow(clippy::manual_is_multiple_of)]
-    let resync = tick.preview_tick % 4 == 0;
     // `window_activity` is tmux's own output clock: it moves when the pane
     // writes and stands still when it does not, and it reads as absent when
-    // the session is gone. One call therefore answers both "is it alive"
-    // and "would a capture say anything new", which is two calls fewer than
-    // probing and capturing blindly on an idle worker. Its resolution is one
-    // second, so a pane that wrote twice inside the same second could still
-    // differ from the last capture: re-read on a slow cadence so the preview
-    // can never stay stale.
-    match preview_tmux.activity(&session) {
+    // the session is gone. The refresh pass already collects it for every
+    // pane in one `list-panes -a`, so the preview reads the selected
+    // worker's stamp from that snapshot instead of forking `display-message`
+    // once a tick. Its resolution is one second, so a pane that wrote twice
+    // inside one second could still differ from the last capture: a slow
+    // resync keeps the preview from staying stale.
+    let activity = app.pane_activity.get(&*session).copied();
+    let resync = preview_stale(app);
+    match activity {
         None => {
             app.preview = format!("session {} is not running", session);
             app.preview_activity = None;
+            app.preview_activity_at = None;
+            app.preview_pending = None;
         }
         Some(activity) => {
             let fresh = retarget || resync || app.preview_activity != Some(activity);
-            if fresh {
-                // Follow mode: a parked view stays on the text the reader put
-                // it on, so a capture arriving under it must not make that
-                // text jump. Only a view already at the tail rides the new
-                // output. `after_capture` owns that rule so a test can drive
-                // it.
+            // One request in flight: a second would only queue behind the
+            // first and hand back text older than the request that asked for
+            // it.
+            if fresh && app.preview_pending.is_none() {
                 let before = tui::preview_len(app);
-                match preview_tmux.capture(&session, PREVIEW_CAPTURE_LINES) {
-                    Ok(raw) => app.preview = sanitize_terminal_text(&raw),
-                    Err(e) => app.preview = format!("cannot read session: {}", e),
-                }
+                // The stamp is recorded at request time so neither the change
+                // detector nor the resync clock re-asks while the capture is
+                // in flight.
+                app.preview_activity = Some(activity);
+                app.preview_activity_at = Some(Instant::now());
                 if retarget {
                     app.preview_scroll = 0;
+                }
+                if refresh.request_preview(&preview_tmux.socket, &session) {
+                    app.preview_pending = Some((session.to_string(), before));
                 } else {
-                    tui::after_capture(app, before);
+                    // No helper thread: keep the text already on screen
+                    // rather than blocking the loop on a capture.
+                    app.preview_activity_at = None;
                 }
             }
-            app.preview_activity = Some(activity);
         }
     }
     app.preview_for = session.to_string();
@@ -480,6 +581,16 @@ fn update_preview(app: &mut App, tick: &mut LoopState) -> Result<(), String> {
     tui::mark_viewed(app, &selected_worker.name);
     tick.last_preview = Instant::now();
     Ok(())
+}
+
+/// Whether the preview owes a capture even when `window_activity` did not
+/// move: the first capture, or a resync long enough after the last one that a
+/// pane which wrote twice inside one second cannot stay stale.
+fn preview_stale(app: &App) -> bool {
+    let Some(at) = app.preview_activity_at else {
+        return true;
+    };
+    at.elapsed() >= PREVIEW_RESYNC
 }
 
 /// Compose and paint a frame, diffing against the cached one. An overlay
@@ -692,9 +803,11 @@ fn handle_action(
                 }
             }
             let mut list = registry::list(root)?;
-            if let Some(warning) = refresh_statuses(root, Some(&app.cfg), &mut list, true) {
+            let (warning, activity) = refresh_statuses(root, Some(&app.cfg), &mut list, true);
+            if let Some(warning) = warning {
                 app.toast = Some((warning, now_secs()));
             }
+            app.pane_activity = activity;
             app.workers = list;
             tui::invalidate_preview(app);
             Ok(ActionFlow::Continue)
@@ -708,9 +821,11 @@ fn handle_action(
                 }
             }
             let mut list = registry::list(root)?;
-            if let Some(warning) = refresh_statuses(root, Some(&app.cfg), &mut list, true) {
+            let (warning, activity) = refresh_statuses(root, Some(&app.cfg), &mut list, true);
+            if let Some(warning) = warning {
                 app.toast = Some((warning, now_secs()));
             }
+            app.pane_activity = activity;
             app.workers = list;
             if app.selected >= app.workers.len() && !app.workers.is_empty() {
                 app.selected = app.workers.len() - 1;

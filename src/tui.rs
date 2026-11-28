@@ -50,6 +50,18 @@ pub struct App {
     /// `window_activity` of the pane the preview was captured from, so an
     /// unchanged value lets the dashboard skip the capture.
     pub preview_activity: Option<u64>,
+    /// When that stamp was last read. The preview re-captures on a slow
+    /// cadence even when the stamp is unchanged, because `window_activity`
+    /// has one-second resolution.
+    pub preview_activity_at: Option<std::time::Instant>,
+    /// `window_activity` per session, from the refresh pass's `list-panes -a`.
+    /// The preview reads the selected worker's stamp from here instead of
+    /// forking `display-message` once a tick.
+    pub pane_activity: std::collections::HashMap<String, u64>,
+    /// A capture the helper thread is working on: the session it is for and
+    /// the preview length when it was asked for, so `after_capture` can keep
+    /// a parked view on the same text. `None` when nothing is in flight.
+    pub preview_pending: Option<(String, usize)>,
     pub toast: Option<(String, u64)>,
     pub orchestrator: String,
     pub quit: bool,
@@ -204,6 +216,9 @@ pub struct Refresh {
     pub warning: Option<String>,
     /// Channel line counts, measured by the refresh thread's `feed::Counter`.
     pub feed: Vec<crate::feed::Feed>,
+    /// `window_activity` per session, so the preview needs no tmux call of
+    /// its own.
+    pub activity: std::collections::HashMap<String, u64>,
 }
 
 pub fn screen_id(app: &App) -> u8 {
@@ -422,7 +437,11 @@ pub fn snap_selection(app: &mut App) {
 pub fn invalidate_preview(app: &mut App) {
     app.preview_for.clear();
     app.preview_activity = None;
+    app.preview_activity_at = None;
     app.preview_scroll = 0;
+    // A capture already in flight describes the text being forgotten; its
+    // answer is dropped by the session check in `drain`.
+    app.preview_pending = None;
 }
 
 /// Point the dashboard at another worker. Moving the selection is the moment
@@ -1192,6 +1211,9 @@ mod tests {
             preview_scroll: 0,
             preview_for: String::new(),
             preview_activity: None,
+            preview_activity_at: None,
+            pane_activity: std::collections::HashMap::new(),
+            preview_pending: None,
             toast: None,
             orchestrator: String::new(),
             quit: false,

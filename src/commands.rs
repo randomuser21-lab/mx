@@ -452,11 +452,12 @@ pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
         Config::load(root).ok()
     };
     if let Some(cfg) = cfg.as_ref() {
-        if let Some(warning) = refresh_statuses(root, Some(cfg), &mut workers, false) {
+        let (warning, _) = refresh_statuses(root, Some(cfg), &mut workers, false);
+        if let Some(warning) = warning {
             log::warning("status", &warning);
         }
     } else {
-        refresh_statuses(root, None, &mut workers, false);
+        let _ = refresh_statuses(root, None, &mut workers, false);
     }
     if json {
         // Reuse the registry serializer: a hand-written subset silently lost
@@ -565,7 +566,7 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
         ));
     }
     let mut children = worker::subtree(root, &parent, depth)?;
-    refresh_statuses(root, None, &mut children, false);
+    let _ = refresh_statuses(root, None, &mut children, false);
     if json {
         let items: Vec<String> = children.iter().map(registry::to_json_line).collect();
         println!("[{}]", items.join(","));
@@ -2003,7 +2004,7 @@ fn print_status(root: &Path, name: &str) -> Result<i32, String> {
     // The same config `list` reads: a Prime harness's real state lives in the
     // daemon roster, and a broken config must not hide the record.
     let cfg = Config::load(root).ok();
-    refresh_statuses(root, cfg.as_ref(), &mut workers, false);
+    let _ = refresh_statuses(root, cfg.as_ref(), &mut workers, false);
     let worker = &workers[0];
     let mut line = format!(
         "{} {} ({} old), harness {}",

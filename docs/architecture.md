@@ -212,16 +212,20 @@ repaint what did not change.
   between refreshes. Both are kept small on purpose — a `Worker` is 256 bytes
   of struct with every text field boxed, and the memo is a key-sorted `Vec`
   rather than a `HashMap`.
-- **Preview capture follows output.** The refresh path asks tmux for the
-  selected session's `window_activity` (`tmux::activity`) once per preview
-  tick, and captures the pane only when that stamp moved or on a slow resync
-  cadence (one capture in four ticks, since the stamp has one-second
-  resolution). An idle session therefore costs one tmux call per tick instead
-  of two, and a busy one re-reads within its second.
+- **Preview capture follows output, off the draw thread.** The refresh pass
+  already reads every pane's `window_activity` in its one `list-panes -a`
+  sweep, and the preview reads the selected session's stamp from that snapshot
+  instead of forking `tmux::activity` once a tick. When the stamp moved, or a
+  slow resync (`PREVIEW_RESYNC`, since the stamp has one-second resolution) is
+  due, the loop *asks* the helper thread for the capture and keeps the text it
+  already has: the fork and the ~30 ms tmux round trip happen there, never
+  between a keystroke and the frame it should paint. The reply carries its
+  session, so an answer a newer request superseded is dropped, and
+  `App.preview_pending` keeps one request in flight at a time.
 - **The capture is the scrollback; the pane is a window on it.** `App.preview`
-  holds the whole sanitized capture (the last `PREVIEW_CAPTURE_LINES` of the
-  session), not the 24 lines that fit. `preview_scroll` counts back from the
-  tail — zero is follow mode — so a parked view keeps the same text under it
+  holds the whole sanitized capture (the last `PREVIEW_CAPTURE_LINES`, 200, of
+  the session), not the lines that fit. `preview_scroll` counts back from
+  the tail — zero is follow mode — so a parked view keeps the same text under it
   when new output arrives (`after_capture` grows the offset by the lines the
   capture gained), and only a view already at the tail rides the new output.
   The painter windows the buffer with `preview_plan`, which both `draw_preview`
@@ -229,6 +233,12 @@ repaint what did not change.
   keys move a page, `home`/`end` jump to the oldest line and back to the live
   tail, and the head row reports `lines 25-48 of 120` while the view is parked.
   Scrolling never re-captures: it moves an offset.
+- **Low-cardinality record text is shared.** `harness`, `status`, `socket`,
+  `sandbox` and `model` are `Arc<str>` interned through `registry::intern`, so
+  2000 records that all say `running` hold one allocation between them rather
+  than 2000 (0.32 MB at 1000 workers, 0.64 MB at 2000). The cache is keyed by
+  the distinct values only, so it stays a handful of short strings however many
+  records are parsed.
 - **The log overlay is one read, then memory.** `L` calls `log::candidate` and
   `log::read_tail(path, LOG_LINES)` once, sanitizes each line through
   `sanitize_terminal_text`, and stores the result in `App.log`; `draw_log` and

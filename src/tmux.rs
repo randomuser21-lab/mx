@@ -2,9 +2,22 @@ use std::env;
 use std::process::{Command as Process, Output, Stdio};
 use std::time::Duration;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Tmux {
     pub socket: String,
+    /// Whether this handle already set the server's scrollback limit. The
+    /// option is server-wide and `new_session` takes `&self`, so the flag is
+    /// a cell; a `Default` handle starts unset.
+    history_set: std::cell::Cell<bool>,
+}
+
+impl Default for Tmux {
+    fn default() -> Self {
+        Tmux {
+            socket: String::new(),
+            history_set: std::cell::Cell::new(false),
+        }
+    }
 }
 
 /// One pane as `panes_state` last saw it.
@@ -61,6 +74,7 @@ impl Tmux {
     pub fn new(socket: &str) -> Self {
         Tmux {
             socket: socket.trim().to_string(),
+            history_set: std::cell::Cell::new(false),
         }
     }
 
@@ -169,6 +183,11 @@ impl Tmux {
         command: &str,
         envs: &[(String, String)],
     ) -> Result<(), String> {
+        // The scrollback cap must land before the first pane exists: tmux
+        // reads `history-limit` when a pane is created, so a later call leaves
+        // that pane at the server default (50000 lines, or whatever the
+        // user's `~/.tmux.conf` raised it to).
+        self.limit_scrollback();
         // Create the session idle first, then configure it and respawn. Passing
         // the harness to new-session races with remain-on-exit: a command that
         // exits immediately destroys the session before options are applied.
@@ -284,7 +303,7 @@ impl Tmux {
         Ok(())
     }
 
-    pub fn append_status_hint(&self, session: &str, text: &str) {
+    pub fn set_status_hint(&self, session: &str, text: &str) {
         // Session option, not a global one: `-g` would append the hint to the
         // server-wide status-right, leaking it into every session on the
         // server and growing without bound on each spawn.
@@ -294,7 +313,33 @@ impl Tmux {
         // `x#(sh -c ...)` runs a shell command on the next status redraw.
         let text = escape_status_text(text);
         let target = format!("={}:", session);
-        let _ = self.run(["set-option", "-a", "-t", &target, "status-right", &text]);
+        // Assign, never append: a restart re-sends the hint, and `-a` grew
+        // status-right by one fragment per restart for the life of the
+        // session.
+        let _ = self.run(["set-option", "-t", &target, "status-right", &text]);
+    }
+
+    /// Cap the scrollback of new panes on this server, once per handle.
+    ///
+    /// tmux defaults to 50000 lines per pane and a user `~/.tmux.conf` may
+    /// raise it further: at 200x50 a full pane costs 15-68 MB of the server's
+    /// resident set, 10-25x what mx can ever display. The dashboard previews
+    /// at most `PREVIEW_CAPTURE_LINES` lines, so a far smaller history keeps
+    /// everything mx shows. A tmux that rejects the option keeps its default;
+    /// the failure is deliberately ignored.
+    fn limit_scrollback(&self) {
+        if self.history_set.get() {
+            return;
+        }
+        let _ = self.run(["set-option", "-g", "history-limit", "2000"]);
+        // No periodic status redraw: the dashboard is the UI, and a status
+        // line redrawn on a timer is pure work for a session nobody is
+        // looking at. `status` itself stays on because the return hint in
+        // `status-right` is only visible while attached. `destroy-unattached`
+        // is deliberately not set: it kills a session the moment no client is
+        // attached, which is every mx worker.
+        let _ = self.run(["set-option", "-g", "status-interval", "0"]);
+        self.history_set.set(true);
     }
 
     pub fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
@@ -509,20 +554,6 @@ impl Tmux {
             }
         }
         Ok(String::from_utf8_lossy(&plain.stdout).to_string())
-    }
-
-    /// Last output time of the session's window, or `None` when the session is
-    /// gone. tmux bumps it whenever a pane writes, so an unchanged value means
-    /// a capture would return exactly what the last one did.
-    pub fn activity(&self, session: &str) -> Option<u64> {
-        let target = format!("={}:", session);
-        let out = self
-            .run(["display-message", "-p", "-t", &target, "#{window_activity}"])
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
     }
 
     pub fn sessions(&self) -> Vec<String> {

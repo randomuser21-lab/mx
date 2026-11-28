@@ -1213,7 +1213,7 @@ fn post_session_warnings(
                 orchestrator
             )
         };
-        tmux.append_status_hint(session, &hint);
+        tmux.set_status_hint(session, &hint);
     }
     if !orchestrator.is_empty() && !cfg.general.return_key.trim().is_empty() {
         if let Err(e) = tmux.bind_return_key(cfg.general.return_key.trim(), orchestrator) {
@@ -3335,7 +3335,7 @@ pub fn refresh_statuses(
     cfg: Option<&Config>,
     workers: &mut [Worker],
     complete: bool,
-) -> Option<String> {
+) -> (Option<String>, std::collections::HashMap<String, u64>) {
     use std::collections::{HashMap, HashSet};
     // Sandboxed workers report through a writable channel because their
     // records are read-only. Merge those reports before computing anything.
@@ -3478,7 +3478,30 @@ pub fn refresh_statuses(
     for worker in workers.iter_mut() {
         worker.idle = is_idle(worker, idle_timeout_secs, now);
     }
-    warning
+    let activity = pane_activity(workers, &panes);
+    (warning, activity)
+}
+
+/// `window_activity` per session, taken from the same `list-panes -a` sweep
+/// the status pass already makes, so the dashboard preview reads a stamp
+/// without forking `display-message` of its own.
+fn pane_activity(
+    workers: &[Worker],
+    panes: &std::collections::HashMap<String, std::collections::HashMap<Box<str>, Pane>>,
+) -> std::collections::HashMap<String, u64> {
+    let mut activity = std::collections::HashMap::with_capacity(workers.len());
+    for worker in workers {
+        let socket = tmux_for(worker).socket;
+        let Some(stamp) = panes
+            .get(&*socket)
+            .and_then(|by| by.get(&*worker.session))
+            .map(|pane| pane.activity)
+        else {
+            continue;
+        };
+        activity.insert(worker.session.to_string(), stamp);
+    }
+    activity
 }
 
 /// Load the Prime roster for a worker's own harness. Two aliases can point
