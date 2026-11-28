@@ -2300,4 +2300,104 @@ mod tests {
         let layer = parse(&text).unwrap();
         assert_eq!(layer.harnesses[0].args.as_deref(), Some(&values[..]));
     }
+
+    #[test]
+    fn hash_inside_a_quoted_value_is_not_a_comment() {
+        // strip_comment must not start a comment inside a quoted value.
+        let layer = parse(
+            r#"
+            [harnesses.claude]
+            prompt = "review PR #42"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            layer.harnesses[0].prompt.as_deref(),
+            Some("review PR #42")
+        );
+
+        // A real comment after the closing quote is still stripped.
+        let layer = parse(
+            r#"
+            [harnesses.claude]
+            prompt = "review PR #42" # trailing comment
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            layer.harnesses[0].prompt.as_deref(),
+            Some("review PR #42")
+        );
+    }
+
+    #[test]
+    fn equals_inside_a_quoted_value_is_not_the_assignment() {
+        // split_assignment must ignore `=` inside a quoted value and split on
+        // the first (assignment) `=` only.
+        let layer = parse(
+            r#"
+            [harnesses.claude]
+            prompt = "a=b=c"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(layer.harnesses[0].prompt.as_deref(), Some("a=b=c"));
+    }
+
+    #[test]
+    fn multi_line_array_spans_lines_until_brackets_balance() {
+        // bracket_depth > 0 keeps the value pending across lines until the
+        // brackets balance, then the joined value is parsed as one array.
+        let layer = parse(
+            r#"
+            [harnesses.claude]
+            args = [
+              "--model",
+              "opus",
+            ]
+            prompt = "hi"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            layer.harnesses[0].args.as_deref(),
+            Some(&["--model".to_string(), "opus".to_string()][..])
+        );
+        // The line after the closing bracket is parsed normally.
+        assert_eq!(layer.harnesses[0].prompt.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn an_unterminated_multi_line_array_is_rejected() {
+        let err = parse("[harnesses.claude]\nargs = [\n  \"--model\",\n").unwrap_err();
+        assert!(err.contains("unterminated array"), "{err}");
+    }
+
+    #[test]
+    fn unescape_handles_the_documented_escapes() {
+        // \n \t \r \\ \" are the recognised escapes inside a double-quoted
+        // value; each becomes the byte it names.
+        let layer = parse(
+            r#"
+            [harnesses.claude]
+            prompt = "a\nb\tc\rd\\e\"f"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            layer.harnesses[0].prompt.as_deref(),
+            Some("a\nb\tc\rd\\e\"f")
+        );
+
+        // A single-quoted value is literal: no escape processing.
+        let layer = parse(
+            r#"
+            [harnesses.claude]
+            prompt = 'a\nb'
+            "#,
+        )
+        .unwrap();
+        assert_eq!(layer.harnesses[0].prompt.as_deref(), Some(r"a\nb"));
+    }
+
 }
