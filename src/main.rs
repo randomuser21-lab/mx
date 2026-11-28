@@ -26,7 +26,7 @@ mod worker;
 use crate::commands::{
     cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_doctor, cmd_feedback,
     cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list, cmd_log, cmd_messages, cmd_models,
-    cmd_objective, cmd_open, cmd_restart, cmd_restore, cmd_sandbox_test, cmd_send, cmd_spawn,
+    cmd_objective, cmd_open, cmd_prune, cmd_restart, cmd_restore, cmd_sandbox_test, cmd_send, cmd_spawn,
     cmd_spawn_team, cmd_status, cmd_submit_result, cmd_wait, enforce_objective_policy,
     enforce_worker_policy,
 };
@@ -120,6 +120,7 @@ const SAFE_WORKER_SUBCOMMANDS: &[&str] = &[
     "kill",
     "rm",
     "delete",
+    "prune",
     "spawn",
     "new",
     "start",
@@ -333,8 +334,9 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "restart" => cmd_restart(&root, &cfg, sub_args),
                 "wait" => cmd_wait(&root, sub_args),
                 "kill" | "rm" | "delete" => cmd_kill(&root, &tmux, sub_args),
+                "prune" => cmd_prune(&root, &tmux, sub_args),
                 other => Err(format!(
-                    "unknown worker subcommand `{}`{}\n\n  mx worker list|children|spawn|spawn-team|open|send|capture|inbox|messages|broadcast|status|submit-result|wait|restart|kill\n  mx worker --help shows every subcommand\n",
+                    "unknown worker subcommand `{}`{}\n\n  mx worker list|children|spawn|spawn-team|open|send|capture|inbox|messages|broadcast|status|submit-result|wait|restart|kill|prune\n  mx worker --help shows every subcommand\n",
                     util::display_safe(other, false),
                     unimplemented_worker_hint(other)
                 )),

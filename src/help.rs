@@ -39,6 +39,7 @@ Usage:
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
                              [--model N]  restart; OMP resumes unless --fresh
   mx worker kill NAME [--forget]  close it; --forget deletes the record
+  mx worker prune [--done|--failed] [--forget] [--dry-run]  bulk-remove finished workers
   mx back                    return to the orchestrator session
   mx doctor                  check tmux, harness commands and config
   mx log [--lines N]         read the project diagnostics log
@@ -110,6 +111,8 @@ Usage:
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
                                              [--model N]  restart; OMP and Prime resume
   mx worker kill NAME [--forget]             close it; --forget drops the record
+  mx worker prune [--done] [--failed] [--forget] [--dry-run]
+                                             bulk-remove finished workers
 
 Run "mx worker <subcommand> --help" for one command's options.
 "#;
@@ -533,6 +536,27 @@ Children of the worker are closed with it. A Prime worker has its resident
 session stopped first.
 "#;
 
+const WORKER_PRUNE_HELP: &str = r#"mx worker prune [--done] [--failed] [--forget] [--dry-run] — bulk-remove finished workers
+
+Usage:
+  mx worker prune [--done] [--failed] [--forget] [--dry-run]
+
+Kills the tmux session and forgets the record of every selected worker in one
+pass, the same kill+forget `mx worker kill NAME --forget` does, children
+included. The selection is by status:
+
+  (no flag)   done workers only (the safe default)
+  --done      done workers (explicit; unions with --failed)
+  --failed    error workers (a run that failed)
+  --dry-run   list what would be removed, remove nothing
+  --forget    accepted for symmetry with kill; prune forgets by default
+
+Examples:
+  mx worker prune --dry-run          preview the done workers
+  mx worker prune                    remove every done worker
+  mx worker prune --failed --forget  also clear the failed ones
+"#;
+
 pub(crate) const SANDBOX_HELP: &str = r#"mx sandbox — bubblewrap isolation profiles for workers
 
 A sandbox profile is a [sandboxes.NAME] table in .mx/config.toml.
@@ -823,6 +847,7 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("worker" | "workers", Some("wait")) => WORKER_WAIT_HELP,
         ("worker" | "workers", Some("restart")) => WORKER_RESTART_HELP,
         ("worker" | "workers", Some("kill" | "rm" | "delete")) => WORKER_KILL_HELP,
+        ("worker" | "workers", Some("prune")) => WORKER_PRUNE_HELP,
         ("worker" | "workers", _) => WORKER_HELP,
         ("sandbox", _) => SANDBOX_HELP,
         ("objective" | "objectives", _) => OBJECTIVE_HELP,

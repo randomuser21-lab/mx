@@ -2355,6 +2355,78 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     Ok(0)
 }
 
+/// `mx worker prune [--done] [--failed] [--forget] [--dry-run]`.
+///
+/// Bulk-remove finished workers. After a wave the only way to clear a screen
+/// full of done sessions was a `kill --forget` loop, one process per worker;
+/// prune does the same kill+forget for every selected record in a single pass.
+///
+/// It reuses [`worker::kill`] with `forget = true`, so the tmux argv, the
+/// descendant cascade, the sandbox teardown and the Prime stop are byte for
+/// byte what `mx worker kill NAME --forget` already does - the fake-tmux log
+/// contract is unchanged. A worker already taken by an earlier cascade (a
+/// selected child of a selected parent) is a harmless no-op inside
+/// `worker::kill`.
+///
+/// Scope is the safe default: with no selector, only `done` workers are
+/// touched. `--failed` widens the set to the `error` workers (the status the
+/// registry stores for a failed run); `--done` makes the default explicit and
+/// unions with `--failed` when both are given.
+///
+/// Forgetting the record is what prune always does - the point is to clear the
+/// list, not just close panes. `--forget` is accepted so `prune --done
+/// --forget` reads the same as `kill NAME --forget`, but it changes nothing.
+/// `--dry-run` lists the set and removes nothing.
+pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    let mut done = false;
+    let mut failed = false;
+    let mut dry_run = false;
+    for arg in args {
+        match arg.as_str() {
+            "--done" => done = true,
+            "--failed" => failed = true,
+            // Accepted for symmetry with `kill --forget`; prune forgets by
+            // default, so the flag is a documented no-op.
+            "--forget" => {}
+            "--dry-run" => dry_run = true,
+            other => {
+                return Err(format!(
+                    "unknown prune option `{}`\n\n  usage: mx worker prune [--done] [--failed] [--forget] [--dry-run]",
+                    util::display_safe(other, false)
+                ));
+            }
+        }
+    }
+    // Default scope is done only; --failed widens it to the error workers.
+    let want_done = done || !failed;
+    let selected: Vec<String> = registry::list(root)?
+        .into_iter()
+        .filter(|w| {
+            (want_done && &*w.status == "done") || (failed && &*w.status == "error")
+        })
+        .map(|w| w.name.to_string())
+        .collect();
+    if selected.is_empty() {
+        println!("no matching workers to prune");
+        return Ok(0);
+    }
+    if dry_run {
+        println!("would prune {} worker(s):", selected.len());
+        for name in &selected {
+            println!("  {}", util::display_safe(name, false));
+        }
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for name in &selected {
+        worker::kill(root, tmux, name, true)?;
+        removed += 1;
+        println!("{} pruned", util::display_safe(name, false));
+    }
+    println!("pruned {removed} worker(s)");
+    Ok(0)
+}
+
 /// Harness name a sandbox probe uses: a fresh /bin/sh, never a configured one.
 const PROBE_HARNESS: &str = "mx-sandbox-probe";
 
