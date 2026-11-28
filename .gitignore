@@ -6,7 +6,15 @@
 # Harness / agent state and machine-local wiring — never part of the source.
 /.mx/
 /.agents/
-/.opencode/
+/.opencode/*
+!/.opencode/skills/
+/.opencode/skills/*
+!/.opencode/skills/orchestrator-supervision/
+/.opencode/skills/orchestrator-supervision/*
+!/.opencode/skills/orchestrator-supervision/SKILL.md
+!/.opencode/skills/orchestrator-supervision/references/
+/.opencode/skills/orchestrator-supervision/references/*
+!/.opencode/skills/orchestrator-supervision/references/supervision-checklist.md
 /.pi/
 /.omp/*
 !/.omp/extensions/
