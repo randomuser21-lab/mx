@@ -155,7 +155,14 @@ pub fn wrap(
         // The harness and its MCP children must reach this project's server.
         // The file exists by the time bwrap runs: the tmux server creates it
         // before executing the session command that contains this wrapper.
-        args.push("--bind".to_string());
+        //
+        // The socket is a command channel: connecting and writing a command
+        // is how a client drives panes, so a read-write bind would hand the
+        // worker the host's shell through the orchestrator's panes. It is
+        // bound read-only instead, which changes nothing for a client:
+        // connect(2) and write(2) on a unix socket go through the inode
+        // permissions, not the mount flags.
+        args.push("--ro-bind".to_string());
         args.push(socket.display().to_string());
         args.push(socket.display().to_string());
         // Other servers' sockets stay visible through the read-only root but
@@ -227,7 +234,15 @@ pub fn wrap(
     }
     if profile.protect_repo {
         for path in protect_paths(&writable) {
-            push_self_bind(&mut args, &path);
+            // A socket is masked, not bound read-only: a read-only mount does
+            // not stop a client from connecting to it.
+            if std::fs::symlink_metadata(&path)
+                .is_ok_and(|meta| std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()))
+            {
+                push_mask(&mut args, &path);
+            } else {
+                push_self_bind(&mut args, &path);
+            }
         }
     }
     if profile.devices {
@@ -462,10 +477,20 @@ pub fn teardown_memory(root: &Path, session: &str) {
 /// sandbox binds the same file inside: both sides must compute the same path.
 /// The worker and the port keep two workers, and two ports of one worker,
 /// apart.
+///
+/// The name is always `<runtime or tmp>/mx-sock-<uid>-<hash>-<port>.sock`:
+/// sun_path holds 108 bytes, and a deep project root would overflow a socket
+/// under the state directory. The hash covers the root and the session, so
+/// two workers, two projects and two ports never share one file.
 fn bridge_socket(root: &Path, session: &str, port: u16) -> PathBuf {
-    crate::util::project_state_dir(root)
-        .join("sockets")
-        .join(format!("mx-{}-{}.sock", session, port))
+    let key = crate::util::fnv1a(&format!("{}:{}:{}", root.display(), session, port));
+    let runtime = runtime_dir();
+    let base = if runtime.is_empty() {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from(runtime)
+    };
+    base.join(format!("mx-sock-{}-{:x}-{}.sock", uid(), key, port))
 }
 
 /// A running `mx sandbox bridge-out` for one loopback port.
@@ -493,14 +518,33 @@ impl Bridge {
 /// relaying into a sandbox that is gone. `kill` calls this because it holds no
 /// `Bridge` handle from the spawn that created them.
 pub fn kill_bridges(root: &Path, session: &str) {
-    let dir = crate::util::project_state_dir(root).join("sockets");
-    let prefix = format!("mx-{}-", session);
+    // The short-path spelling lives in a shared directory, so only this
+    // worker's own file names are removed from it.
+    let runtime = runtime_dir();
+    let dir = if runtime.is_empty() {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from(runtime)
+    };
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
+    let prefix = format!("mx-sock-{}-", uid());
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(&prefix) && name.ends_with(".sock") {
+        if !name.starts_with(&prefix) || !name.ends_with(".sock") {
+            continue;
+        }
+        // The hash covers root, session and port: recompute it for the ports
+        // this worker could have bridged rather than trusting the name.
+        let Some(port) = name
+            .strip_suffix(".sock")
+            .and_then(|rest| rest.rsplit('-').next())
+            .and_then(|value| value.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        if bridge_socket(root, session, port) == entry.path() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -516,7 +560,7 @@ pub fn spawn_bridge(root: &Path, session: &str, port: u16) -> Result<Bridge, Str
     let socket = bridge_socket(root, session, port);
     let dir = socket
         .parent()
-        .expect("a socket under the state directory has a parent");
+        .expect("a socket path has a parent directory");
     crate::util::ensure_dir(dir).map_err(|e| {
         format!(
             "cannot create the bridge directory {}: {}",
@@ -905,40 +949,43 @@ fn push_self_bind(args: &mut Vec<String>, path: &Path) {
     args.push(path.display().to_string());
 }
 
-/// Files inside a writable directory that a worker must not be able to
+/// Paths inside a writable directory that a worker must not be able to
 /// rewrite: a hook or a git config is how somebody runs their own code on the
-/// host the next time the user commits or fetches there, and an env file
-/// smuggles flags or secrets into the next tool that reads it. The walk stops
-/// at the top level of each writable directory, which is the repository the
-/// user would run the next command in.
+/// host the next time the user commits or fetches there, an env file smuggles
+/// flags or secrets into the next tool that reads it, and `.ssh` or `.aws`
+/// are the user's credentials. A socket found there is masked instead: a
+/// read-only bind would not stop a client from connecting to it. The walk
+/// stops at the top level of each writable directory, which is the repository
+/// the user would run the next command in.
 fn protect_paths(writable: &[PathBuf]) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
     let mut out: Vec<PathBuf> = Vec::new();
     for dir in writable {
-        let git = dir.join(".git");
-        if git.is_dir() {
-            let hooks = git.join("hooks");
-            if hooks.is_dir() {
-                push_unique(&mut out, hooks);
-            }
-            let config = git.join("config");
-            if config.is_file() {
-                push_unique(&mut out, config);
-            }
-        } else if git.is_file() {
-            // A worktree or submodule keeps `gitdir: ...` in a .git file;
-            // rewriting it points git at a repository the worker controls.
-            push_unique(&mut out, git);
-        }
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name == ".env" || name.starts_with(".env.") || name == ".mcp.json" {
+                let sensitive = matches!(
+                    name.as_ref(),
+                    ".git" | ".mx" | ".ssh" | ".aws" | ".config" | ".gnupg" | ".kube"
+                        | ".docker" | ".azure" | ".gcloud" | ".mcp.json"
+                ) || name.starts_with(".env");
+                if sensitive {
                     push_unique(&mut out, entry.path());
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|kind| kind.is_socket()) {
+                    out.push(entry.path());
                 }
             }
         }
+        // A worktree or submodule keeps `gitdir: ...` in a `.git` *file*, and
+        // a repository without one has nothing to protect: `.exists()` below
+        // drops the name that is not there.
+        push_unique(&mut out, dir.join(".git"));
     }
+    // A missing path would make bubblewrap create a mount point on the host.
+    out.retain(|path| path.exists());
     out
 }
 
@@ -1119,7 +1166,8 @@ mod filter {
             table(root, vars.session)
         ));
         rules.push_str("    oifname \"lo\" accept\n    ct state established,related accept\n");
-        rules.push_str("    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop\n");
+        // DNS first: the private-network drop below would otherwise swallow
+        // the allowed resolvers, and with them every name lookup.
         if !resolvers.is_empty() {
             let set = resolvers.join(", ");
             rules.push_str(&format!(
@@ -1127,6 +1175,7 @@ mod filter {
                 set, set
             ));
         }
+        rules.push_str("    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop\n");
         if !addresses.is_empty() {
             rules.push_str(&format!(
                 "    tcp dport 443 ip daddr {{ {} }} accept\n",
@@ -1156,12 +1205,23 @@ mod filter {
             )
         })?;
 
-        let forwarded = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
-        if forwarded.trim() == "0" {
+        let forwarding_was_off = fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+            .map(|value| value.trim() == "0")
+            .unwrap_or(false);
+        if forwarding_was_off {
             fs::write("/proc/sys/net/ipv4/ip_forward", "1").map_err(|e| {
                 format!(
                     "sandbox `{}` wants network = \"filtered\", but IPv4 forwarding is off and cannot be enabled: {}",
                     display_safe(&profile.name, false),
+                    display_safe(&e.to_string(), false)
+                )
+            })?;
+            // Teardown restores the previous state; without this marker it
+            // would not know that it was the one that turned it on.
+            fs::write(dir.join(format!("{}.forward", plan.netns)), "1").map_err(|e| {
+                format!(
+                    "cannot record the IPv4 forwarding state in {}: {}",
+                    display_safe(&dir.display().to_string(), false),
                     display_safe(&e.to_string(), false)
                 )
             })?;
@@ -1340,6 +1400,13 @@ mod filter {
         if !dir.join(format!("{}.hosts", netns)).exists() {
             return;
         }
+        // Forwarding was switched on for this sandbox, and only this one: the
+        // marker says mx was the one that turned it on, so put the host back
+        // the way it was instead of leaving it routing for every later
+        // namespace.
+        if dir.join(format!("{}.forward", netns)).exists() {
+            let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "0");
+        }
         if let Some(ip) = which("ip") {
             let _ = Command::new(&ip).args(["netns", "del", &netns]).output();
             let _ = Command::new(&ip)
@@ -1356,7 +1423,7 @@ mod filter {
                 ])
                 .output();
         }
-        for suffix in ["nft", "nat.nft", "hosts"] {
+        for suffix in ["nft", "nat.nft", "hosts", "forward"] {
             let _ = fs::remove_file(dir.join(format!("{}.{}", netns, suffix)));
         }
     }
@@ -1765,15 +1832,59 @@ mod tests {
         crate::util::ensure_dir(&dir.join(".git/hooks")).unwrap();
         std::fs::write(dir.join(".git/config"), b"[core]\n").unwrap();
         std::fs::write(dir.join(".env"), b"SECRET=x\n").unwrap();
+        std::fs::write(dir.join(".env.local"), b"SECRET=x\n").unwrap();
         std::fs::write(dir.join("notes.md"), b"# notes\n").unwrap();
         let protected = protect_paths(std::slice::from_ref(&*dir));
-        assert!(protected.contains(&dir.join(".git/hooks")), "{protected:?}");
+        assert!(protected.contains(&dir.join(".git")), "{protected:?}");
+        assert!(protected.contains(&dir.join(".env")), "{protected:?}");
         assert!(
-            protected.contains(&dir.join(".git/config")),
+            protected.contains(&dir.join(".env.local")),
             "{protected:?}"
         );
-        assert!(protected.contains(&dir.join(".env")), "{protected:?}");
         assert!(!protected.contains(&dir.join("notes.md")), "{protected:?}");
+    }
+
+    #[test]
+    fn protection_covers_credentials_and_state_directories() {
+        // The denylist is the worker's reach into the user's own files: each
+        // of these is a way to run something on the host or to read a secret.
+        let dir = crate::util::TempRoot::new("protect-more");
+        for name in [".mx", ".ssh", ".aws", ".config", ".gnupg", ".kube"] {
+            crate::util::ensure_dir(&dir.join(name)).unwrap();
+        }
+        crate::util::ensure_dir(&dir.join("src")).unwrap();
+        let protected = protect_paths(std::slice::from_ref(&*dir));
+        for name in [".mx", ".ssh", ".aws", ".config", ".gnupg", ".kube"] {
+            assert!(
+                protected.contains(&dir.join(name)),
+                "{name} is writable: {protected:?}"
+            );
+        }
+        assert!(
+            !protected.contains(&dir.join("src")),
+            "an ordinary directory was protected: {protected:?}"
+        );
+    }
+
+    #[test]
+    fn a_socket_in_a_writable_directory_is_masked_not_bound() {
+        // A read-only bind would not stop a client from connecting, so the
+        // wrapper has to mask the socket instead.
+        let dir = crate::util::TempRoot::new("protect-socket");
+        crate::util::ensure_dir(&dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let protected = protect_paths(std::slice::from_ref(&*dir));
+        assert!(protected.contains(&socket), "{protected:?}");
+        let masked: Vec<String> = protected
+            .iter()
+            .filter(|path| {
+                std::fs::symlink_metadata(path)
+                    .is_ok_and(|meta| std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()))
+            })
+            .map(|path| path.display().to_string())
+            .collect();
+        assert_eq!(masked, vec![socket.display().to_string()], "{masked:?}");
     }
 
     #[test]
@@ -1834,11 +1945,23 @@ mod tests {
         assert_eq!(mine, bridge_socket(root.as_path(), "mx-a", 8080));
         assert_ne!(mine, bridge_socket(root.as_path(), "mx-b", 8080));
         assert_ne!(mine, bridge_socket(root.as_path(), "mx-a", 9090));
+        // The socket never lives under the project: sun_path holds 108 bytes
+        // and a deep root would overflow it.
         assert!(
-            mine.ends_with("sockets/mx-mx-a-8080.sock"),
+            mine
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("mx-sock-{}-", uid())),
             "{}",
             mine.display()
         );
+        assert!(
+            mine.file_name().unwrap().to_string_lossy().ends_with("-8080.sock"),
+            "{}",
+            mine.display()
+        );
+        assert!(mine.as_os_str().len() < 108, "{}", mine.display());
     }
 }
 
@@ -1929,8 +2052,12 @@ mod socket_bind_tests {
             .expect("a profile must resolve");
         let args = resolved.args.join(" ");
         assert!(
-            args.contains(&format!("--bind {} {}", mine.display(), mine.display())),
-            "this project's socket is not bound: {args}"
+            args.contains(&format!("--ro-bind {} {}", mine.display(), mine.display())),
+            "this project's socket is not bound read-only: {args}"
+        );
+        assert!(
+            !args.contains(&format!("--bind {} {}", mine.display(), mine.display())),
+            "this project's socket must not be writable: {args}"
         );
         assert!(
             !args.contains(&format!(
@@ -1944,5 +2071,26 @@ mod socket_bind_tests {
             args.contains(&format!("--ro-bind /dev/null {}", foreign.display())),
             "the default server's socket leaks in: {args}"
         );
+    }
+
+    #[test]
+    fn a_long_project_root_keeps_the_bridge_socket_short() {
+        // sun_path holds 108 bytes: the host binds this path and the sandbox
+        // dials it, so both sides must compute the same short path whatever
+        // the project root looks like.
+        let root = crate::util::TempRoot::new("long-root");
+        let deep = root.path().join("a/very/deep/project/root/that/keeps/going/and/going");
+        std::fs::create_dir_all(&deep).unwrap();
+        let socket = bridge_socket(&deep, "mx-a", 8080);
+        let text = socket.display().to_string();
+        assert!(text.len() < 108, "{text}");
+        assert!(
+            !text.starts_with(&crate::util::project_state_dir(&deep).display().to_string()),
+            "the socket stayed under the project state directory: {text}"
+        );
+        // Still deterministic and still one file per worker and port.
+        assert_eq!(socket, bridge_socket(&deep, "mx-a", 8080));
+        assert_ne!(socket, bridge_socket(&deep, "mx-b", 8080));
+        assert_ne!(socket, bridge_socket(&deep, "mx-a", 9090));
     }
 }

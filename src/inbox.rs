@@ -357,12 +357,18 @@ pub fn gc_cursors(root: &Path) {
             .iter()
             .map(|w| registry::file_stem(&w.name))
             .collect(),
-        // A registry that will not list must not have its cursors reaped: the
-        // next pass tries again.
-        Err(_) => return,
+        // A registry that will not list must not have its cursors reaped: clear
+        // the once-flag so the next pass tries again instead of never sweeping.
+        Err(_) => {
+            CURSORS_GC.store(false, Ordering::Relaxed);
+            return;
+        }
     };
     let dir = registry::workers_dir(root);
     let Ok(entries) = fs::read_dir(&dir) else {
+        // Same reasoning: a transient read_dir failure must not disable the
+        // sweep for the rest of the process.
+        CURSORS_GC.store(false, Ordering::Relaxed);
         return;
     };
     let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();

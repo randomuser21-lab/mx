@@ -1582,15 +1582,44 @@ pub(crate) fn cmd_send(root: &Path, args: &[String]) -> Result<i32, String> {
 }
 
 pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<i32, String> {
-    let name = args.first().ok_or("mx capture needs a worker name")?;
+    // Options anywhere, the first remaining argument is the name: taking
+    // `args[0]` made `mx capture --lines 100 NAME` read `--lines` as the
+    // worker. A name may itself start with a dash (spawn accepts them), so an
+    // option-looking argument is only rejected when no record carries it.
+    let named = |a: &String| registry::find(root, a).ok().flatten().is_some();
     let mut lines = 80usize;
-    let json = args.iter().any(|a| a == "--json");
-    if let Some(pos) = args.iter().position(|a| a == "--lines" || a == "-n") {
-        lines = args
-            .get(pos + 1)
-            .and_then(|v| v.parse().ok())
-            .ok_or("--lines needs a number")?;
+    let mut json = false;
+    let mut name: Option<&String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--lines" | "-n" => {
+                lines = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--lines needs a number")?;
+                i += 2;
+            }
+            other if other.starts_with('-') && !named(&args[i]) => {
+                return Err(format!(
+                    "unknown capture option `{}`\n\n  usage: mx worker capture NAME [--lines N] [--json]",
+                    util::display_safe(other, false)
+                ));
+            }
+            _ => {
+                if name.is_some() {
+                    return Err("mx capture takes one worker name".to_string());
+                }
+                name = Some(&args[i]);
+                i += 1;
+            }
+        }
     }
+    let name = name.ok_or("mx capture needs a worker name")?;
     let agent = find_agent(root, name)?;
     let target = worker::tmux_for(&agent);
     // remain-on-exit keeps the pane after the harness exits, and that final
@@ -1940,19 +1969,19 @@ pub(crate) fn cmd_broadcast(root: &Path, args: &[String]) -> Result<i32, String>
     // broadcast from inside a worker excludes the caller chain.
     let caller = caller_name(root).unwrap_or_default();
     let result = worker::broadcast(root, &caller, &scope, &text)?;
-    println!(
-        "Delivered to: {}. Failed: {}.",
-        if result.delivered.is_empty() {
-            "none".to_string()
-        } else {
-            result.delivered.join(", ")
-        },
-        if result.failed.is_empty() {
-            "none".to_string()
-        } else {
-            result.failed.join("; ")
-        }
-    );
+    // Names and failure reasons come from records and tmux, so both go
+    // through the display sanitizer like every other record print.
+    let delivered = if result.delivered.is_empty() {
+        "none".to_string()
+    } else {
+        util::display_safe(&result.delivered.join(", "), false)
+    };
+    let failed = if result.failed.is_empty() {
+        "none".to_string()
+    } else {
+        util::display_safe(&result.failed.join("; "), false)
+    };
+    println!("Delivered to: {}. Failed: {}.", delivered, failed);
     if result.delivered.is_empty() {
         return Ok(1);
     }
@@ -2014,9 +2043,13 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     // `mx worker status NAME --json` used to reach `set_status` and come back
     // as "invalid status `--json`", which reads as if the flag had been
     // understood and only its value was wrong. Say what the flag is instead.
+    // A worker name may itself start with dashes - spawn accepts them and
+    // `kill` supports them on purpose - so an option-looking argument is only
+    // rejected when no record carries that exact name.
+    let named = |a: &String| registry::find(root, a).ok().flatten().is_some();
     if let Some(flag) = args
         .iter()
-        .find(|arg| arg.starts_with('-') && arg.len() > 1)
+        .find(|arg| arg.starts_with('-') && arg.len() > 1 && !named(arg))
     {
         return Err(format!(
             "`{}` is an option, not a worker name or a status\n\n{}",
@@ -3043,8 +3076,8 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
         crate::util::shell_quote(&state.join("mxprobe-nope").display().to_string())
     ));
     script.push_str(&format!(
-        r#"if ( echo done; date +%s ) > "{}" 2>/dev/null; then echo mxprobe-channel=yes; else echo mxprobe-channel=no; fi; "#,
-        channel.display()
+        "if ( echo done; date +%s ) > {} 2>/dev/null; then echo mxprobe-channel=yes; else echo mxprobe-channel=no; fi; ",
+        crate::util::shell_quote(&channel.display().to_string())
     ));
     script.push_str("echo mxprobe-end; sleep 8");
     let mut probe_cfg = cfg.clone();

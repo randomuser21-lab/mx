@@ -1111,11 +1111,31 @@ fn build_record(
     }
 }
 
-/// Save the record, then create the tmux session.
+/// Undo a spawn that never got a session: close the bridges and give back the
+/// sandbox resources it had already taken.
+fn teardown_spawn(
+    root: &Path,
+    session: &str,
+    bridges: &[crate::sandbox::Bridge],
+    wrapped: &Option<crate::sandbox::Resolved>,
+) {
+    for bridge in bridges {
+        bridge.kill();
+    }
+    if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
+        crate::sandbox::teardown_network(root, session);
+    }
+    if wrapped.as_ref().is_some_and(|p| p.cgroup.is_some()) {
+        crate::sandbox::teardown_memory(root, session);
+    }
+}
+
+/// Create the session for a record that is already saved.
 ///
-/// The record is written first: a crash between the two leaves a restorable
-/// record instead of a tmux session mx cannot see. If either step fails, the
-/// relays and the sandbox network are torn down before the error returns.
+/// The caller must have written the record and released the registry lock: the
+/// launch below starts the harness process and can block for seconds, and the
+/// flock must not cover it. A launch that fails leaves no record, no session
+/// and no sandbox behind.
 #[allow(clippy::too_many_arguments)]
 fn start_session(
     root: &Path,
@@ -1130,33 +1150,9 @@ fn start_session(
     bridges: &[crate::sandbox::Bridge],
     wrapped: &Option<crate::sandbox::Resolved>,
 ) -> Result<(), String> {
-    if let Err(e) = crate::registry::save(root, agent) {
-        // The session does not exist yet, so nothing would ever close them.
-        for bridge in bridges {
-            bridge.kill();
-        }
-        if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
-            crate::sandbox::teardown_network(root, session);
-        }
-        if wrapped.as_ref().is_some_and(|p| p.cgroup.is_some()) {
-            crate::sandbox::teardown_memory(root, session);
-        }
-        return Err(format!(
-            "cannot save agent state: {}",
-            display_safe(&e, false)
-        ));
-    }
     if let Err(e) = tmux.new_session(session, dir.to_str().unwrap_or(""), command, envs) {
         let _ = crate::registry::remove(root, &agent.name);
-        for bridge in bridges {
-            bridge.kill();
-        }
-        if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
-            crate::sandbox::teardown_network(root, session);
-        }
-        if wrapped.as_ref().is_some_and(|p| p.cgroup.is_some()) {
-            crate::sandbox::teardown_memory(root, session);
-        }
+        teardown_spawn(root, session, bridges, wrapped);
         // A pane shell reports a missing binary as "command not found: claude",
         // which names neither the harness nor what is installed. Turn that one
         // case into the mx-level error `mx doctor` already knows how to state.
@@ -1164,6 +1160,23 @@ fn start_session(
         let detail = missing_harness_hint(&e, harness, &available)
             .unwrap_or_else(|| format!("cannot create tmux session: {}", display_safe(&e, false)));
         return Err(detail);
+    }
+    // The record was written before the lock was released, so a concurrent
+    // `kill` may have removed it while the session was starting. A session no
+    // record tracks is worse than a failed spawn: close it and say so.
+    match crate::registry::find(root, &agent.name) {
+        // A registry read error says nothing about the record: keep the session.
+        Err(_) => {}
+        Ok(Some(current))
+            if current.created == agent.created && current.session == agent.session => {}
+        Ok(_) => {
+            let _ = tmux.kill_session(session);
+            teardown_spawn(root, session, bridges, wrapped);
+            return Err(format!(
+                "worker `{}` was removed while it was starting",
+                display_safe(&agent.name, false)
+            ));
+        }
     }
     Ok(())
 }
@@ -1531,7 +1544,20 @@ pub fn spawn(
         &objective_slug,
         now,
     );
-    // Write the record before creating the session; tear down on failure.
+    // Write the record while the lock is still held: the name is reserved
+    // before the lock goes, so a concurrent spawn of the same name still fails
+    // its duplicate check.
+    if let Err(e) = crate::registry::save(root, &agent) {
+        teardown_spawn(root, &session, &bridges, &wrapped);
+        return Err(format!(
+            "cannot save agent state: {}",
+            display_safe(&e, false)
+        ));
+    }
+    // The flock must not cover the launch: `tmux new-session` starts the
+    // harness process and can block for seconds, which used to queue every
+    // other registry writer behind the slowest spawn.
+    drop(lock);
     start_session(
         root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent, &bridges, &wrapped,
     )?;
@@ -1563,9 +1589,6 @@ pub fn spawn(
         &brief_text,
         &harness.name,
     );
-    // Prime discovery polls the daemon for up to ten seconds. Do not hold the
-    // registry flock while waiting for it.
-    drop(lock);
     if let Some(spawned) = record_prime_identity(root, harness, &agent, is_prime, &mut warnings)? {
         return Ok(spawned);
     }
@@ -1578,6 +1601,10 @@ pub fn spawn(
 /// duplicate name — and put back if the launch fails, so one transient error
 /// does not cost the operator the request.
 pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spawned, String> {
+    // Hold the lock across the status check and the removal: a concurrent
+    // `deny`, or a second `approve`, must not slip in between and launch a
+    // record that is no longer pending.
+    let lock = crate::registry::lock(root)?;
     let pending = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", display_safe(name, false)))?;
     if &*pending.status != "pending" {
@@ -1611,6 +1638,8 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
     };
     crate::registry::remove(root, name)?;
     set_approval_deadline(root, name, None);
+    // The launch is slow and takes the lock itself; it must not run under ours.
+    drop(lock);
     match spawn(root, cfg, tmux, request) {
         Ok(spawned) => Ok(spawned),
         Err(e) => {
@@ -1624,6 +1653,9 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
 /// marked `denied`, because the interesting question after the fact is who
 /// asked for what and why it was refused — not only what ran.
 pub fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, String> {
+    // Same lock as `approve`: the pending check and the write are one step, or
+    // an approve landing between them would launch a worker this call denies.
+    let lock = crate::registry::lock(root)?;
     let mut worker = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", display_safe(name, false)))?;
     if &*worker.status != "pending" {
@@ -1641,6 +1673,7 @@ pub fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, String> {
     }
     crate::registry::save(root, &worker)?;
     set_approval_deadline(root, name, None);
+    drop(lock);
     Ok(worker)
 }
 
@@ -3171,7 +3204,6 @@ fn unknown_sandbox_error(cfg: &Config, name: &str) -> String {
 }
 
 /// What a restart may replace. `None`/`false` keeps the recorded value.
-#[derive(Default)]
 pub struct RestartOptions {
     pub fresh: bool,
     pub sandbox: Option<String>,
@@ -3182,7 +3214,9 @@ pub struct RestartOptions {
 pub fn restart(root: &Path, cfg: &Config, name: &str, fresh: bool) -> Result<Worker, String> {
     let options = RestartOptions {
         fresh,
-        ..RestartOptions::default()
+        sandbox: None,
+        mx_tools: None,
+        model: None,
     };
     restart_with(root, cfg, name, options)
 }

@@ -3,9 +3,10 @@
 //! The global store (`state_home()/projects/<key>/workers/*.json`) is the one
 //! place every project's records live, so a master view reads it directly
 //! instead of going through [`crate::registry::list`], which needs a project
-//! root it does not have. Each record carries its own project root in `dir`, so
-//! the records are grouped by that path: a project is whatever the workers say
-//! it is, and an empty store directory simply has nothing to show.
+//! root it does not have. A record's own `dir` is the worker's working
+//! directory, not the project root (`--directory` can point it anywhere), so
+//! the store directory is what groups the records and the root is recovered
+//! from it.
 //!
 //! The interactive screen is deliberately simpler than the project dashboard:
 //! it lists a snapshot, redraws the whole thing on each key (there are only a
@@ -15,13 +16,17 @@
 
 use crate::registry::{self, Worker};
 use crate::term::Terminal;
-use crate::util::{display_safe, display_width, push_display, state_home};
+use crate::util::{display_safe, display_width, project_state_dir, push_display, state_home};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// One project and the workers that name it as their root.
+/// One project and the workers that belong to it.
 pub struct Group {
+    /// The store directory the records live in (`state_home()/projects/<key>`):
+    /// the authority on which project a record belongs to.
+    pub key: PathBuf,
+    /// The project root `enter` re-executes `mx` against.
     pub root: PathBuf,
     pub workers: Vec<Worker>,
 }
@@ -35,7 +40,7 @@ impl Group {
     }
 }
 
-/// Scan the global store and group every record by its project root.
+/// Scan the global store and group every record by the project that owns it.
 ///
 /// A record that will not parse is skipped, the same way the registry scan
 /// skips a corrupt file: one bad record must not hide every other project.
@@ -58,14 +63,20 @@ pub fn scan() -> Vec<Group> {
             let Ok(worker) = registry::read_record(&path) else {
                 continue;
             };
-            let root: PathBuf = worker.dir.to_path_buf();
-            match groups.iter_mut().find(|g| g.root == root) {
-                Some(group) => group.workers.push(worker),
-                None => groups.push(Group {
-                    root,
-                    workers: vec![worker],
-                }),
+            // The store directory says which project this is; the record's
+            // `dir` is only the worker's cwd, so it cannot group anything.
+            let key = project.path();
+            if let Some(group) = groups.iter_mut().find(|g| g.key == key) {
+                group.workers.push(worker);
+                continue;
             }
+            // Resolved once per project, not once per record.
+            let root = project_root(&worker.dir, &key);
+            groups.push(Group {
+                key,
+                root,
+                workers: vec![worker],
+            });
         }
     }
     for group in &mut groups {
@@ -75,6 +86,26 @@ pub fn scan() -> Vec<Group> {
     }
     groups.sort_by_key(|g| g.name());
     groups
+}
+
+/// The project root a record's project stands for.
+///
+/// `dir` is the worker's working directory: the project root unless the worker
+/// was spawned with `--directory`, which may name any directory. The store
+/// directory is what the registry keys on, so walk up from `dir` to the
+/// directory whose store is this one. A `dir` outside the project has no such
+/// ancestor, and is then all there is to report.
+fn project_root(dir: &Path, store: &Path) -> PathBuf {
+    let mut dir = dir;
+    loop {
+        if project_state_dir(dir).as_path() == store {
+            return dir.to_path_buf();
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => return dir.to_path_buf(),
+        }
+    }
 }
 
 /// A selectable row: a project header, or one of its workers.
@@ -99,12 +130,15 @@ fn print_list(groups: &[Group]) {
             group.root.display()
         );
         for worker in &group.workers {
+            // A record's text is a worker's to write: sanitise every field,
+            // the way `mx worker list` does, so a name or a task cannot type
+            // escape codes onto a script's terminal.
             println!(
                 "  {:<24} {:<10} {:<8} {}",
-                worker.name,
-                worker.harness,
-                worker.status_label(),
-                worker.task.trim()
+                display_safe(&worker.name, false),
+                display_safe(&worker.harness, false),
+                display_safe(worker.status_label(), false),
+                display_safe(worker.task.trim(), false)
             );
         }
     }
@@ -160,11 +194,11 @@ fn fit(text: &str, width: usize) -> String {
 /// Stable identity for a row, so a rescan keeps the cursor on the same item.
 fn row_key(groups: &[Group], row: &Row) -> String {
     match row {
-        Row::Project(gi) => format!("p:{}", groups[*gi].root.display()),
+        Row::Project(gi) => format!("p:{}", groups[*gi].key.display()),
         Row::Worker(gi, wi) => {
             format!(
                 "w:{}#{}",
-                groups[*gi].root.display(),
+                groups[*gi].key.display(),
                 groups[*gi].workers[*wi].name
             )
         }

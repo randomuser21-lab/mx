@@ -695,8 +695,10 @@ or apply it to every worker with general.default_sandbox. "mx worker spawn
   memory_mb = 2048        # cap RAM via cgroup v2 memory.max (best effort)
   extra_args = []
 
-mx always mounts the worker's directory and the tmux socket read-write, and
-.mx read-only. Two things under it stay writable: the caller's own
+mx always mounts the worker's directory and this project's tmux socket
+read-only, and .mx read-only. The tmux socket is a command channel, so a
+writable bind of it would hand the worker the host's shell through the
+orchestrator's panes. Two things under .mx stay writable: the caller's own
 status channel, used by `mx worker status done` and merged by the host, and the
 worker's own harness state directory (`omp/sessions/<session>`, the jcode socket
 directory), created by mx and bound read-write after the read-only bind -
@@ -722,11 +724,13 @@ mx doctor reports the wrapper binary and the network probe for every profile.
 Two protections are on by default. mask_sockets mounts over the host sockets
 that hand out privileges (the systemd/D-Bus user bus, docker, podman,
 containerd, the system bus): "systemd-run --user" otherwise runs a command on
-the host, outside the sandbox. protect_repo keeps .git/config, .git/hooks, a
-worktree's .git file and .env files read-only inside every writable directory,
-so a worker cannot leave a hook or a config for the next command the user runs
-there. Masking only touches paths that exist: bubblewrap creates a missing
-mount point and leaves it behind on the host.
+the host, outside the sandbox. protect_repo keeps .git (hooks, config and a
+worktree's .git file), .mx, .ssh, .aws, .config, .gnupg, .kube, .docker and
+.env files read-only inside every writable directory, and masks sockets found
+there, so a worker cannot leave a hook or a config for the next command the
+user runs there, reach the user's credentials, or talk to a service that
+listens in the repository. Masking only touches paths that exist: bubblewrap
+creates a missing mount point and leaves it behind on the host.
 
 devices mounts bubblewrap's private /dev and a private /proc after the
 recursive read-only bind (mounts are applied in order; mounted earlier they

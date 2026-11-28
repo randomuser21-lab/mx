@@ -698,16 +698,20 @@ impl Config {
                 h.brief_args.clear();
             }
         }
+        // A disabled harness is absent everywhere (see `harness`), so it cannot
+        // be the default either: such a config would load and then fail on
+        // every spawn, restart and `mx models`.
         if !self
             .harnesses
             .iter()
-            .any(|h| h.name == self.general.default_harness)
+            .any(|h| h.enabled && h.name == self.general.default_harness)
         {
             return Err(format!(
-                "default_harness `{}` is not configured (available: {})",
+                "default_harness `{}` is not an enabled harness (available: {})",
                 display_safe(&self.general.default_harness, false),
                 self.harnesses
                     .iter()
+                    .filter(|h| h.enabled)
                     .map(|h| display_safe(&h.name, false))
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -943,8 +947,9 @@ fn parse(content: &str) -> Result<Layer, String> {
             continue;
         }
         if line.starts_with('[') {
-            let end = line
-                .rfind(']')
+            // The header ends at the first `]` outside a quoted name; text after
+            // it is ignored, so `[general] junk` is a valid section header.
+            let end = section_end(&line)
                 .ok_or_else(|| format!("line {}: unterminated section", line_no))?;
             let inner = line[1..end].trim();
             if inner == "general" {
@@ -992,6 +997,21 @@ fn parse(content: &str) -> Result<Layer, String> {
     Ok(layer)
 }
 
+/// Byte index of the `]` that closes a `[section]` header, ignoring a `]` that
+/// sits inside a quoted name. Text after the closing bracket is not part of the
+/// header.
+fn section_end(line: &str) -> Option<usize> {
+    let mut quoted = false;
+    for (idx, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ']' if !quoted => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn apply_value(
     layer: &mut Layer,
     section: &Section,
@@ -1009,7 +1029,7 @@ fn apply_value(
     let column = |v: &str| {
         v.trim().parse::<usize>().map_err(|e| {
             format!(
-                "line {}: models_column and models_skip_lines must be 1-based numbers: {}",
+                "line {}: models_column and models_skip_lines must be non-negative whole numbers (models_column is 1-based, 0 = off): {}",
                 line_no, e
             )
         })
@@ -1531,8 +1551,8 @@ pub fn default_config_text() -> String {
             out.push_str("prompt = \"{task}\"   # empty string = open interactively\n");
         } else {
             out.push_str(&format!(
-                "prompt = \"{}\"   # empty string = open interactively\n",
-                h.prompt.replace('"', "\\\"")
+                "prompt = {}   # empty string = open interactively\n",
+                toml_string(&h.prompt)
             ));
         }
         if h.brief_args.is_empty() {
@@ -1547,7 +1567,7 @@ pub fn default_config_text() -> String {
             let args = h
                 .resume_args
                 .iter()
-                .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
+                .map(|a| toml_string(a))
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!("resume_args = [{}]\n", args));
@@ -1578,11 +1598,14 @@ pub fn default_config_text() -> String {
 /// Render a string list as a TOML array. Backslashes and quotes must survive
 /// a re-parse, or `mx init` could write a config it then refuses to load.
 fn toml_string_array(values: &[String]) -> String {
-    let items: Vec<String> = values
-        .iter()
-        .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
-        .collect();
+    let items: Vec<String> = values.iter().map(|a| toml_string(a)).collect();
     format!("[{}]", items.join(", "))
+}
+
+/// Quote and escape one TOML string. Backslashes are escaped first, or the
+/// backslash a `\"` just produced would be doubled.
+fn toml_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 pub fn orchestrator_instructions() -> String {
@@ -1773,6 +1796,9 @@ mod tests {
     fn a_disabled_harness_disappears_from_every_lookup() {
         let layer = parse(
             r#"
+            [general]
+            default_harness = "mine"
+
             [harnesses.claude]
             enabled = false
 
@@ -1792,6 +1818,31 @@ mod tests {
         assert!(cfg.harness("claude").is_none());
         assert!(!cfg.pickable_harnesses().iter().any(|h| h.name == "claude"));
         assert_eq!(cfg.harness("mine").unwrap().models_json_key, "selector");
+        assert_eq!(cfg.general.default_harness, "mine");
+    }
+
+    #[test]
+    fn a_disabled_default_harness_is_refused() {
+        let layer = parse(
+            r#"
+            [general]
+            default_harness = "claude"
+
+            [harnesses.claude]
+            enabled = false
+
+            [harnesses.mine]
+            command = "mine-agent"
+            "#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        let err = cfg.normalize().unwrap_err();
+        assert!(err.contains("default_harness"), "{err}");
+        // The available list is the enabled set only: `claude` is named once,
+        // as the rejected default, never as a choice.
+        assert!(err.ends_with("mine)"), "{err}");
     }
 
     #[test]

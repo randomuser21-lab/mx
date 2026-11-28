@@ -33,7 +33,12 @@ pub(crate) fn refresh_statuses(
 }
 
 pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
-    let cfg = Config::load(&root)?;
+    // A broken config must not keep the dashboard shut: `mx worker list`
+    // degrades the same way, and the warning slot below already exists.
+    let (cfg, config_warning) = match Config::load(&root) {
+        Ok(cfg) => (cfg, None),
+        Err(e) => (Config::default(), Some(format!("config ignored: {}", e))),
+    };
     if !tmux.available() {
         return Err("tmux is required but was not found in PATH".to_string());
     }
@@ -44,6 +49,11 @@ pub(crate) fn run_tui(root: PathBuf, tmux: Tmux) -> Result<i32, String> {
     if let Some(note) = restore_note {
         app.toast = Some((note, now_secs()));
     }
+    let warning = match (config_warning, warning) {
+        (Some(config), Some(status)) => Some(format!("{}; {}", config, status)),
+        (Some(warning), None) | (None, Some(warning)) => Some(warning),
+        (None, None) => None,
+    };
     if let Some(warning) = warning {
         app.toast = Some((warning, now_secs()));
     }
@@ -108,9 +118,6 @@ struct LoopState {
     /// Generation of the list in `app.workers`; 0 means "read at an unknown
     /// generation", so the refresher must parse instead of recycling.
     held_pass: u32,
-    /// Whether the last pass swapped a list in, which is when the outgoing
-    /// records' pages are released.
-    applied: bool,
 }
 
 impl LoopState {
@@ -127,7 +134,6 @@ impl LoopState {
             last_preview: Instant::now() - Duration::from_secs(10),
             preview_tick: 0,
             held_pass: 0,
-            applied: false,
         }
     }
 
@@ -309,9 +315,7 @@ impl RefreshThread {
         tick.last_refresh = Instant::now();
     }
 
-    /// Apply every answer waiting on the channel. A landed answer sets
-    /// `tick.applied`, which is when the outgoing records' pages are worth
-    /// releasing.
+    /// Apply every answer waiting on the channel.
     fn drain(&self, app: &mut App, tick: &mut LoopState) {
         let held_pass = &mut tick.held_pass;
         let recycle = self.recycle_tx.as_ref();
@@ -356,7 +360,6 @@ impl RefreshThread {
         // here, so this is where the old records' pages land. Release them
         // rather than letting the resident set track the largest list the
         // dashboard ever held.
-        tick.applied = applied;
         if applied {
             crate::util::release_free_memory();
         }

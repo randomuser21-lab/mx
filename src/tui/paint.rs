@@ -1057,12 +1057,15 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
     let fw = frame.width();
     // The form grew two rows for sandbox, mx tools and the model field;
     // below this the info line and the error line would overlap the border.
-    if height < 23 || width < 50 {
+    if width < FORM_MIN_SIZE.0 || height < FORM_MIN_SIZE.1 {
         let room = width.saturating_sub(4);
         let mut line = Line::new(room);
         line.push(
             &format!("{}{}", BG_DIM, YELLOW),
-            "terminal too small for the new-worker form (need 50x23)",
+            &format!(
+                "terminal too small for the new-worker form (need {}x{})",
+                FORM_MIN_SIZE.0, FORM_MIN_SIZE.1
+            ),
         );
         set_overlay_row(frame.rows_mut(), height / 2 - 1, fw, 3, room, line, BG_DIM);
         let mut hint = Line::new(room);
@@ -1423,7 +1426,7 @@ fn draw_log(frame: &mut Frame, app: &App, width: usize, height: usize) {
     let y = (height.saturating_sub(h)) / 2 + 1;
     draw_box(frame.rows_mut(), fw, x, y, w, h);
     let iw = w.saturating_sub(4);
-    let available = h.saturating_sub(4).max(1);
+    let available = h.saturating_sub(5).max(1);
     let scroll = app.log_scroll.min(app.log.len().saturating_sub(available));
 
     let mut title = Line::new(iw);
@@ -1440,12 +1443,16 @@ fn draw_log(frame: &mut Frame, app: &App, width: usize, height: usize) {
         let mut hint = Line::new(iw);
         hint.push(MUTED, "Nothing logged yet.");
         set_box_row(frame.rows_mut(), y + 2, fw, x, w, hint);
-        let mut hint = Line::new(iw);
-        hint.push(
-            FAINT,
-            "mx writes failures and warnings here as they happen.",
-        );
-        set_box_row(frame.rows_mut(), y + 3, fw, x, w, hint);
+        // The action row owns the last interior row, so the second hint only
+        // fits while the box is taller than its minimum.
+        if h > 6 {
+            let mut hint = Line::new(iw);
+            hint.push(
+                FAINT,
+                "mx writes failures and warnings here as they happen.",
+            );
+            set_box_row(frame.rows_mut(), y + 3, fw, x, w, hint);
+        }
     } else {
         let len = app.log.len();
         let start = len.saturating_sub(available.saturating_add(scroll));
@@ -1467,7 +1474,7 @@ fn draw_log(frame: &mut Frame, app: &App, width: usize, height: usize) {
     actions.push(MUTED, " close   ");
     actions.push(FAINT, "pgup/pgdn");
     actions.push(MUTED, " scroll");
-    set_box_row(frame.rows_mut(), y + h - 2, fw, x, w, actions);
+    set_box_row(frame.rows_mut(), y + h - 3, fw, x, w, actions);
 }
 
 /// The `?` overlay: every browse key in one box, dismissible with `?`, `esc`
@@ -1497,7 +1504,7 @@ fn draw_help(frame: &mut Frame, width: usize, height: usize) {
     ];
     let fw = frame.width();
     let w = 62.min(width.saturating_sub(4)).max(30);
-    let h = (rows.len() + 4).min(height);
+    let h = (rows.len() + 5).min(height);
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
     draw_box(frame.rows_mut(), fw, x, y, w, h);
@@ -1506,7 +1513,7 @@ fn draw_help(frame: &mut Frame, width: usize, height: usize) {
     title.push(BOLD, "keys");
     set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
     for (offset, (key, meaning)) in rows.iter().enumerate() {
-        if y + 2 + offset >= y + h - 1 {
+        if y + 2 + offset >= y + h - 3 {
             break;
         }
         let mut line = Line::new(iw);
@@ -1521,7 +1528,7 @@ fn draw_help(frame: &mut Frame, width: usize, height: usize) {
     actions.push(FAINT, "esc");
     actions.push(MUTED, " close");
     if h >= 5 {
-        set_box_row(frame.rows_mut(), y + h - 2, fw, x, w, actions);
+        set_box_row(frame.rows_mut(), y + h - 3, fw, x, w, actions);
     }
 }
 

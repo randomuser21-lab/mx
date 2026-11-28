@@ -59,6 +59,14 @@ fn omp_extension_body(mx: &str) -> String {
     format!("{}\n{}", extension_fingerprint(), body)
 }
 
+/// The extension text for a copy the repository tracks: the fingerprint and the
+/// canonical rule, with the binary path left as its sentinel so a spawn never
+/// bakes a machine-specific absolute path into a tracked file. The template
+/// resolves the sentinel to `mx` on PATH.
+fn omp_extension_tracked_body() -> String {
+    format!("{}\n{}", extension_fingerprint(), omp_extension_rule_body())
+}
+
 /// Marker identifying the extension text this binary would write. A copy
 /// without it comes from an older mx and is refreshed before use, so an
 /// upgraded binary never keeps advertising a stale tool schema. The hash
@@ -676,7 +684,11 @@ pub(crate) fn omp_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, St
         let fresh = std::fs::read_to_string(&installed)
             .map(|text| omp_extension_is_current(&text))
             .unwrap_or(false);
-        let usable = fresh || atomic_write(&installed, &omp_extension_body(&mx_s)).is_ok();
+        // The tracked copy is refreshed with the sentinel body, never with this
+        // machine's binary path: a spawn must not rewrite a file the repository
+        // tracks with a machine-specific absolute path. The template falls back
+        // to `mx` on PATH while the sentinel is intact.
+        let usable = fresh || atomic_write(&installed, &omp_extension_tracked_body()).is_ok();
         if usable {
             return Ok(McpSetup {
                 args: vec!["-e".into(), installed.display().to_string()],
@@ -889,7 +901,7 @@ fn trust_freepi_project_in(agent_dir: &Path, root: &Path) -> Result<PathBuf, Str
         .unwrap_or_else(|_| root.to_path_buf())
         .display()
         .to_string();
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_or_empty(&path)?;
     let mut parsed = if existing.trim().is_empty() {
         Json::Object(Vec::new())
     } else {
@@ -970,7 +982,7 @@ pub(crate) fn write_freebuff_mcp_config(root: &Path, mx: &str) -> Result<PathBuf
             )
         })?;
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_or_empty(&path)?;
     let mut parsed = if existing.trim().is_empty() {
         Json::Object(Vec::new())
     } else {
@@ -1068,7 +1080,7 @@ fn merge_mcp_server(path: &Path, entry: Json) -> Result<PathBuf, String> {
             )
         })?;
     }
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let existing = read_or_empty(path)?;
     let mut parsed = if existing.trim().is_empty() {
         Json::Object(Vec::new())
     } else {
@@ -1328,7 +1340,7 @@ pub(crate) fn write_opencode_config(
             display_safe(&e.to_string(), false)
         )
     })?;
-    let existing = std::fs::read_to_string(file).unwrap_or_default();
+    let existing = read_or_empty(file)?;
     let body = merge_opencode_config(&existing, opencode_mcp_entry(mx, root, dir))?;
     atomic_write(file, &body).map_err(|e| {
         format!(
@@ -1692,7 +1704,7 @@ pub(crate) fn install_for(
         "claude" => {
             let file = root.join(".mcp.json");
             let mx = mx_binary().display().to_string();
-            let existing = std::fs::read_to_string(&file).unwrap_or_default();
+            let existing = read_or_empty(&file)?;
             let body = merge_mcp_servers_json(
                 &existing,
                 &mx,
@@ -1732,7 +1744,7 @@ pub(crate) fn install_for(
                     display_safe(&e.to_string(), false)
                 )
             })?;
-            let existing = std::fs::read_to_string(&file).unwrap_or_default();
+            let existing = read_or_empty(&file)?;
             let mx = mx_binary().display().to_string();
             let body = merge_prime_settings(&existing, &mx)?;
             atomic_write(&file, &body)
@@ -1761,7 +1773,7 @@ pub(crate) fn install_for(
                 TOOL_TIMEOUT_SEC,
                 enabled_tools_toml(&crate::policy::ToolPolicy::all()),
             );
-            let existing = std::fs::read_to_string(&config).unwrap_or_default();
+            let existing = read_or_empty(&config)?;
             // `developer_instructions` is a ROOT key: it must appear before the
             // first [table], otherwise TOML binds it to that table and Codex
             // ignores it as mcp_servers.mx.developer_instructions.
@@ -2891,6 +2903,23 @@ mod tests {
     }
 }
 
+/// True when a TOML table header names the mx server exactly, so a different
+/// server whose name merely starts with `mx` (`[mcp_servers.mx-backup]`) is
+/// kept. A trailing comment and quoted keys are accepted.
+fn is_mx_server_table(trimmed: &str) -> bool {
+    let Some(inner) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let Some(end) = inner.find(']') else {
+        return false;
+    };
+    inner[..end]
+        .trim()
+        .chars()
+        .filter(|c| *c != '"')
+        .eq("mcp_servers.mx".chars())
+}
+
 /// Rewrite a Codex config so the mx table is current and
 /// `developer_instructions` sits at the root, before any table header.
 ///
@@ -2907,7 +2936,7 @@ pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) 
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            skipping_mx = trimmed.starts_with("[mcp_servers.mx");
+            skipping_mx = is_mx_server_table(trimmed);
             if !skipping_mx && first_table.is_none() {
                 first_table = Some(kept.len());
             }
@@ -3032,5 +3061,17 @@ mod codex_rewrite_tests {
         assert_eq!(twice.matches("developer_instructions").count(), 1);
         let root = twice.split("\n[").next().unwrap();
         assert!(root.contains("developer_instructions"));
+    }
+
+    /// `[mcp_servers.mx-backup]` is another server: only the exact `mx` table
+    /// is mx's to replace.
+    #[test]
+    fn a_similarly_named_server_is_kept() {
+        let existing = "[mcp_servers.mx-backup]\ncommand = \"backup\"\n\n[mcp_servers.mx]\ncommand = \"old\"\n";
+        let out = rewrite_codex_config(existing, "\n[mcp_servers.mx]\ncommand = \"mx\"\n", "NOTE");
+        assert!(out.contains("[mcp_servers.mx-backup]"), "{out}");
+        assert!(out.contains("command = \"backup\""), "{out}");
+        assert_eq!(out.matches("[mcp_servers.mx]").count(), 1, "{out}");
+        assert!(!out.contains("command = \"old\""), "{out}");
     }
 }

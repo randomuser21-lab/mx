@@ -1095,9 +1095,12 @@ fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
     assert_eq!(out.trim(), r#"{"harness":"arrayy","models":["a/1","b/2"]}"#);
 
     // Disabling the default harness makes the bare spawn fail loudly rather
-    // than fall back to a harness the machine cannot run.
+    // than fall back to a harness the machine cannot run. The default moves to
+    // an enabled harness first: a config whose default harness is disabled is
+    // rejected outright by config::normalize.
     let mut text = fs::read_to_string(&config).unwrap();
     text = text.replace("[harnesses.claude]", "[harnesses.claude]\nenabled = false");
+    text = text.replace("default_harness = \"claude\"", "default_harness = \"codex\"");
     fs::write(&config, text).unwrap();
     let (ok, out, err) = p.run(&["doctor"]);
     assert!(ok || !err.is_empty());

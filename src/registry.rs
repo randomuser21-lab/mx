@@ -242,6 +242,15 @@ impl Drop for RegistryLock {
     }
 }
 
+/// How long [`lock`] waits for the project lock before failing. A plain
+/// `flock` waits forever, so one wedged holder would hang every save, spawn
+/// and status merge in the project with nothing to kill but the process. The
+/// lock covers one read-modify-write of one record (a spawn's listing
+/// included), so ten seconds is far past any healthy holder, and a timeout is
+/// a failure the caller can report.
+#[cfg(unix)]
+const LOCK_TIMEOUT_SECS: u64 = 10;
+
 /// `File::lock` is stable only after Rust 1.89. mx supports 1.85, so bind the
 /// one POSIX lock call it needs. The fd stays owned by the guard; closing it
 /// releases the lock after the manual unlock in `Drop` for the outermost guard.
@@ -252,11 +261,24 @@ fn lock_file(file: &fs::File) -> std::io::Result<()> {
         fn flock(fd: i32, operation: i32) -> i32;
     }
     const LOCK_EX: i32 = 2;
-    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    const LOCK_NB: i32 = 4;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(LOCK_TIMEOUT_SECS);
+    loop {
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(error);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "another mx process holds the registry lock",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -279,18 +301,15 @@ struct RecordStamp {
     len: u64,
 }
 
-fn record_stamp(path: &Path) -> RecordStamp {
-    match fs::metadata(path) {
-        Ok(meta) => RecordStamp {
-            modified: meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-                .unwrap_or(0),
-            len: meta.len(),
-        },
-        Err(_) => RecordStamp::default(),
+fn record_stamp(meta: &fs::Metadata) -> RecordStamp {
+    RecordStamp {
+        modified: meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0),
+        len: meta.len(),
     }
 }
 
@@ -446,17 +465,24 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
         Some(listing) => (listing.pass, listing.workers),
         None => (0, Vec::new()),
     };
-    // The previous list, sorted by name: `names` is the search key and `slots`
-    // holds the records, so an unchanged record is moved out by index instead
-    // of being read, decoded and allocated again. Records whose file changed
-    // (or that the last pass never saw) are the only ones parsed.
+    // The previous list, sorted by name: the slots are the search key and hold
+    // the records, so an unchanged record is moved out by index instead of
+    // being read, decoded and allocated again. Records whose file changed (or
+    // that the last pass never saw) are the only ones parsed.
     let mut previous = previous_workers;
     previous.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let mut slots: Vec<Option<Worker>> = previous.into_iter().map(Some).collect();
+    // Nothing is taken out of `slots` during the scan: the search below
+    // binary-searches them by name, and a hole in the middle would send it the
+    // wrong way, so every later lookup in the same pass would miss and re-parse
+    // a record the caller already holds. The previous list's slots are the
+    // frozen prefix the search runs over; a record parsed this pass is
+    // appended past it and never becomes a candidate. The records move out
+    // only once the scan is done, in ranked order.
+    let frozen = slots.len();
     // Find a record by name without keeping a second copy of every name: the
     // slots are already name-ordered, so the search runs over them and only
-    // the index is remembered. Taking the record is a separate statement so
-    // the immutable borrow used by the search has ended.
+    // the index is remembered.
     let position = |slots: &[Option<Worker>], name: &str| {
         slots
             .binary_search_by(|slot| slot.as_ref().map(|w| &*w.name).unwrap_or("").cmp(name))
@@ -479,7 +505,7 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
     // stored under its canonical name used to tie with the workers/ copy.
     // Ranked records are deduplicated by name after sorting below, which keeps
     // the previous copy of a name only when the copy just ranked higher.
-    let mut ranked: Vec<((u8, u8, u64), Worker)> = Vec::new();
+    let mut ranked: Vec<((u8, u8, u64), usize)> = Vec::new();
     for (index, dir) in dirs.iter().enumerate() {
         if !dir.exists() {
             continue;
@@ -509,11 +535,22 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
                 continue;
             };
             let disk = index as u8;
-            let stamp = record_stamp(&path);
+            // A symlink (or any other non-regular file) is not a record:
+            // `read_worker` refuses one, so skip it here rather than warn once
+            // per pass forever. The stamp comes from `symlink_metadata` for the
+            // same reason: a stamp taken through the link would be memoised for
+            // a file that never parses, and the entry would be dropped again on
+            // the next pass.
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let stamp = record_stamp(&meta);
             // A record whose stamp is unchanged still parses to what the last
             // pass got, so move that record across instead of reading and
             // decoding it again. Only a changed file costs a parse.
-            let mut worker: Option<Worker> = None;
             let mut found: Option<usize> = None;
             let mut canonical = false;
             RECORD_STAMPS.with(|memo| {
@@ -526,15 +563,14 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
                 entry.seen = pass;
                 canonical = entry.canonical;
                 if entry.stamp == stamp && previous_pass >= entry.parsed {
-                    found = position(&slots, &entry.name);
+                    found = position(&slots[..frozen], &entry.name);
                 }
             });
-            if let Some(at) = found {
-                // The record is unchanged and the caller still holds it: move
-                // it across rather than reading and decoding the file again.
-                worker = slots[at].take();
-            }
-            if worker.is_none() {
+            // The record is unchanged and the caller still holds it: its slot
+            // is taken after the scan, not here, so the search above keeps a
+            // name-ordered array to binary-search.
+            let mut chosen = found;
+            if chosen.is_none() {
                 let Ok(parsed) = read_worker(&path) else {
                     // A file that will not parse has nothing worth memoising,
                     // and a changed file has already had its entry overwritten
@@ -575,11 +611,13 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
                         None => memo.fresh.push(fresh),
                     }
                 });
-                worker = Some(parsed);
+                // Past the frozen prefix: the scan never searches it.
+                chosen = Some(slots.len());
+                slots.push(Some(parsed));
             }
-            if let Some(worker) = worker {
-                ranked.push(((dir_rank, canonical as u8, worker.updated), worker));
-            }
+            let at = chosen.expect("a record is either reused or just parsed");
+            let updated = slots[at].as_ref().expect("a filled slot").updated;
+            ranked.push(((dir_rank, canonical as u8, updated), at));
         }
     }
     // Forget the records that are gone, then merge in the ones this pass
@@ -588,9 +626,22 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
     RECORD_STAMPS.with(|memo| memo.borrow_mut().finish(pass));
     // Name order, best rank first within a name; then one record per name is
     // whatever the loop kept, with no per-record key clone to get there.
-    ranked.sort_unstable_by(|a, b| a.1.name.cmp(&b.1.name).then_with(|| b.0.cmp(&a.0)));
-    ranked.dedup_by(|later, kept| later.1.name == kept.1.name);
-    let mut workers: Vec<Worker> = ranked.into_iter().map(|(_, w)| w).collect();
+    ranked.sort_unstable_by(|a, b| {
+        slots[a.1]
+            .as_ref()
+            .expect("a filled slot")
+            .name
+            .cmp(&slots[b.1].as_ref().expect("a filled slot").name)
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    ranked.dedup_by(|later, kept| {
+        slots[later.1].as_ref().expect("a filled slot").name
+            == slots[kept.1].as_ref().expect("a filled slot").name
+    });
+    let mut workers: Vec<Worker> = ranked
+        .into_iter()
+        .map(|(_, at)| slots[at].take().expect("a filled slot"))
+        .collect();
     workers.sort_by(|a, b| (a.created, &a.name).cmp(&(b.created, &b.name)));
     // `find` and `list` both consume this order; tree order keeps children
     // next to their parent in the dashboard.
@@ -651,11 +702,13 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
     // write that recreates the record we just deleted.
     let _lock = lock(root)?;
     let stem = file_stem(name);
-    // The canonical record lives at workers_dir/<stem>.json. When it exists it
-    // is the record, so a file under any other name is a shadowed or renamed
-    // copy we need not parse to find: skip the content scan entirely.
+    // The canonical record lives at workers_dir/<stem>.json. While it exists it
+    // is the record, so a file under any other name is a shadowed copy we need
+    // not parse to find: skip the content scan. The check is redone after every
+    // removal, because the canonical file may be the one just deleted and a
+    // copy of the same record under another name must not survive the forget.
     let direct = workers_dir(root).join(format!("{}.json", stem));
-    let direct_exists = direct.exists();
+    let mut direct_exists = direct.exists();
     // Match by content, not only by the derived filename. Renamed state files
     // and records written by older versions must still be removable.
     for dir in [workers_dir(root), legacy_agents_dir(root)] {
@@ -689,6 +742,8 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
                         display_safe(&e.to_string(), false)
                     )
                 })?;
+                // The canonical record may be the file just removed.
+                direct_exists = direct.exists();
                 continue;
             }
             // A non-matching name is only worth a content parse when no
@@ -862,6 +917,13 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(now_secs);
         let w = &mut workers[i];
+        // A channel older than the record it would overwrite is stale: a newer
+        // status is already on disk, and applying this one would move the
+        // status backwards while `updated` stayed at the newer value.
+        if updated < w.updated {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
         if status != &*w.status || updated > w.updated {
             let Ok(_lock) = lock(root) else {
                 continue;
@@ -889,6 +951,13 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
                 // A different worker now holds this name (killed and respawned).
                 // Its status is not ours to write; leave the channel for the
                 // pass that holds the fresh record.
+                continue;
+            }
+            // The snapshot was read before the lock, so the live record may
+            // already be newer than this report: writing it would be the same
+            // regression the snapshot check above just ruled out.
+            if updated < live.updated {
+                let _ = fs::remove_file(&path);
                 continue;
             }
             // Apply the report onto the FRESH record so unrelated fields a
@@ -1272,13 +1341,21 @@ impl<'a> Scan<'a> {
         self.string().map(Some)
     }
 
-    /// `mx_tools`: an array of strings, or `None` when the key is not an
-    /// array or is absent. Non-string members are dropped, matching the old
+    /// `mx_tools`: an array of strings, or `None` for an explicit `null` (how
+    /// `json_fields` spells "no policy", which means every tool). Any other
+    /// non-array is an error: a present key that is neither an array nor `null`
+    /// is a corrupt policy, not an absent one, and `None` is unrestricted, so
+    /// reading `"mx_tools": "none"` as `None` would let a hand-edited record
+    /// widen a restricted worker's policy instead of failing the record.
+    /// Non-string members are dropped, matching the old
     /// `filter_map(Json::as_str)` behaviour.
     fn string_array(&mut self) -> Result<Option<Vec<String>>, String> {
-        if self.peek() != Some(b'[') {
+        if self.peek() == Some(b'n') {
             self.skip_value(0)?;
             return Ok(None);
+        }
+        if self.peek() != Some(b'[') {
+            return Err("mx_tools must be an array or null".to_string());
         }
         self.pos += 1;
         let mut items = Vec::new();

@@ -148,6 +148,7 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
     };
     let mut delivered = 0;
     for (index, worker) in workers.iter().enumerate() {
+        let mut delivered_here = 0usize;
         let path = maildrop_path(worker);
         // A crash mid-drain leaves the claimed `.<queue>.draining-<pid>-<idx>`
         // file behind with no live owner; the lines in it would never be
@@ -258,6 +259,7 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
                     dropped += 1;
                 } else if append_to(root, &to, &worker.name, &message).is_ok() {
                     delivered += 1;
+                    delivered_here += 1;
                 } else {
                     requeue.extend_from_slice(raw);
                 }
@@ -314,13 +316,29 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
         };
         if requeued {
             let _ = fs::remove_file(&claimed);
-        } else if !keep_undelivered(&claimed, &path) {
-            // Put nothing at risk: the undelivered batch stays on disk under
-            // the claimed name and the warning names it.
-            crate::log::warning(
-                "messages",
+        } else if delivered_here == 0 {
+            // Nothing was delivered in this pass, so the claimed file still
+            // holds only undelivered lines: putting the whole batch back is
+            // safe.
+            if !keep_undelivered(&claimed, &path) {
+                warn_once(
+                    &claimed,
+                    &format!(
+                        "could not requeue `{}`; it was kept as {}",
+                        display_safe(&worker.name, false),
+                        display_safe(&claimed.display().to_string(), false)
+                    ),
+                );
+            }
+        } else {
+            // Some lines were already delivered in this pass. Restoring the
+            // full claimed file would re-deliver them on the next drain, so
+            // leave it in place (it still holds the undelivered lines) and warn
+            // once instead of duplicating.
+            warn_once(
+                &claimed,
                 &format!(
-                    "could not requeue `{}`; it was kept as {}",
+                    "could not requeue `{}`; it was kept as {} to avoid re-delivering lines already sent",
                     display_safe(&worker.name, false),
                     display_safe(&claimed.display().to_string(), false)
                 ),

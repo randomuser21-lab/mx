@@ -9,7 +9,9 @@
 
 use crate::mcpconfig::McpSetup;
 use crate::policy::ToolPolicy;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 /// Identity of a configured harness name.
 ///
@@ -52,7 +54,9 @@ impl HarnessKind {
     /// `codex_agent` are named after the built-in they wrap, so they resolve to
     /// it; matching happens only at a word boundary, because a substring match
     /// turned a custom harness such as `company` into `omp` and gave it OMP
-    /// flags.
+    /// flags. Nothing declares such a name an alias, so it warns once: a
+    /// custom harness that happens to be called `omp-local` would otherwise
+    /// inherit OMP's flags in silence.
     pub fn from_name(name: &str) -> Self {
         let lower = name.to_ascii_lowercase();
         if let Some(kind) = Self::exact(&lower) {
@@ -66,7 +70,9 @@ impl HarnessKind {
                 .strip_suffix(known)
                 .is_some_and(|rest| rest.ends_with('-') || rest.ends_with('_'));
             if prefixed || suffixed {
-                return Self::exact(known).expect("BUILTINS only holds known names");
+                let kind = Self::exact(known).expect("BUILTINS only holds known names");
+                warn_undeclared_alias(name, kind);
+                return kind;
             }
         }
         Self::Custom
@@ -172,6 +178,30 @@ impl HarnessKind {
             Self::Custom => &CUSTOM,
         }
     }
+}
+
+/// A configured name that resolves to a built-in only by naming convention
+/// (`prime-fast`, `omp_local`) is an alias nobody declared: a custom harness
+/// with that name silently inherits the built-in's launch flags and status
+/// source. Warn once per name per process, because `from_name` runs for every
+/// worker of every list.
+fn warn_undeclared_alias(name: &str, kind: HarnessKind) {
+    static SEEN: LazyLock<Mutex<HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    let Ok(mut seen) = SEEN.lock() else {
+        return;
+    };
+    if !seen.insert(name.to_string()) {
+        return;
+    }
+    crate::log::warning(
+        "harness",
+        &format!(
+            "`{}` is not a built-in name but resolves to `{}`: a custom harness with that name inherits its flags and status source",
+            crate::util::display_safe(name, false),
+            kind.as_str()
+        ),
+    );
 }
 
 /// Everything a driver may read about the worker it is wiring. Borrowed: a
@@ -292,8 +322,9 @@ pub trait HarnessDriver: Sync {
     /// Write the integration into the harness's own configuration.
     fn install(&self, name: &str, _root: &Path) -> Result<Vec<PathBuf>, String> {
         Err(format!(
-            "`mx install {}` is not supported yet (claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode, opencode and unharnessed only)",
-            crate::util::display_safe(&name.to_ascii_lowercase(), false)
+            "`mx install {}` is not supported yet ({} only)",
+            crate::util::display_safe(&name.to_ascii_lowercase(), false),
+            BUILTINS.join(", ")
         ))
     }
 
@@ -399,9 +430,17 @@ fn jcode_socket(root: &Path, session: &str) -> PathBuf {
         } else {
             PathBuf::from(runtime)
         };
-        return base
-            .join(format!("mx-jcode-{}-{:x}", crate::sandbox::uid(), key))
-            .join(name);
+        let dir = base.join(format!("mx-jcode-{}-{:x}", crate::sandbox::uid(), key));
+        // The worker slug in `name` can be long enough to push the socket past
+        // the same sun_path cap this fallback exists for. Hash it down rather
+        // than truncate the path: a cut path could collide or lose the `.sock`
+        // suffix jcode needs.
+        let file = if dir.join(&name).as_os_str().len() > 96 {
+            format!("{:x}.sock", crate::util::fnv1a(&name))
+        } else {
+            name
+        };
+        return dir.join(file);
     }
     in_state
 }
@@ -726,10 +765,10 @@ impl HarnessDriver for UnharnessedDriver {
             )
         })?;
         // `--continue` is the configured `resume_args`, so it replaces the
-        // task prompt on a restart (and the task is not re-sent). The session
-        // directory is set on every launch so a resume reloads only this
-        // worker's conversation.
-        let _ = (ctx.resume, ctx.fresh);
+        // task prompt on a restart (and the task is not re-sent). The spawn
+        // drops `resume_args` when `fresh` is set, so a fresh start never
+        // reloads the old conversation; the session directory is set on every
+        // launch so a resume reloads only this worker's history.
         Ok(SpawnPlan {
             args: vec!["--session-dir".to_string(), dir.display().to_string()],
         })
@@ -775,6 +814,7 @@ mod tests {
             ("Pi-Thing", HarnessKind::Pi),
             // The boundary rule also accepts a built-in as the prefix, which is
             // what the pre-refactor classifier did: `pi-an` was Pi, not custom.
+            // Such a name is an alias by convention only, so it now warns.
             ("pi-an", HarnessKind::Pi),
             ("fx", HarnessKind::Fx),
             ("fx-ci", HarnessKind::Fx),

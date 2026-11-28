@@ -22,7 +22,7 @@
 //! finishes. `release` is the explicit form, for a caller that holds the token
 //! in the same process.
 
-use crate::util::{display_safe, project_state_dir};
+use crate::util::{display_safe, fnv1a, project_state_dir};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -117,7 +117,8 @@ fn lock_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
 /// A filesystem-safe spelling of a lock name: two names that differ only by
 /// punctuation must not share a directory.
 fn slug(name: &str) -> String {
-    name.chars()
+    let slug = name
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c.to_ascii_lowercase()
@@ -127,7 +128,15 @@ fn slug(name: &str) -> String {
         })
         .collect::<String>()
         .trim_matches('-')
-        .to_string()
+        .to_string();
+    // The fold is lossy (case, punctuation), so two distinct names can map to
+    // the same slug and share a lock. Keep the empty guard for lock_dir, and
+    // disambiguate a lossy fold with a short hash of the original, the same
+    // way registry::file_stem does.
+    if slug.is_empty() || slug == name {
+        return slug;
+    }
+    format!("{}-{:016x}", slug, fnv1a(name))
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -189,15 +198,19 @@ fn reap_tickets(dir: &Path) {
 }
 
 fn next_seq(dir: &Path) -> u64 {
-    tickets(dir)
-        .last()
-        .map(|(seq, _, _)| seq + 1)
-        .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(1)
-        })
+    let last = tickets(dir).last().map(|(seq, _, _)| *seq).unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let mut seq = now.max(last + 1);
+    // A waiter that took a number between the listing above and now would
+    // otherwise share our sequence and break FIFO. Never hand out a sequence
+    // a live ticket already holds.
+    while tickets(dir).iter().any(|(s, _, _)| *s == seq) {
+        seq += 1;
+    }
+    seq
 }
 
 fn slot_path(dir: &Path, slot: usize) -> PathBuf {

@@ -17,6 +17,7 @@ const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 /// with the enum in its input schema.
 const WORKER_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
 
+#[derive(Clone)]
 pub struct Server {
     root: PathBuf,
     cfg: Config,
@@ -74,19 +75,35 @@ impl Server {
 
     pub fn run(&mut self) -> Result<(), String> {
         let stdin = std::io::stdin();
-        let mut stdout = std::io::stdout().lock();
+        // `wait_workers` blocks up to WAIT_WORKERS_MAX_SEC and `spawn_team`
+        // streams its members, so those two calls run on their own thread and
+        // the loop keeps reading: a `ping` or a `list_workers` is answered
+        // while they wait. Every other call stays inline, which keeps the
+        // responses in request order.
+        let mut blocking = Vec::new();
         for line in stdin.lock().lines() {
             let line = line.map_err(|e| format!("cannot read MCP input: {}", e))?;
             if line.trim().is_empty() {
                 continue;
             }
+            if blocks_the_loop(&line) {
+                let mut server = self.clone();
+                blocking.push(std::thread::spawn(move || {
+                    let response = server.handle_line(&line);
+                    if let Err(err) = write_response(response.as_deref()) {
+                        crate::log::error("mcp", &err);
+                    }
+                }));
+                continue;
+            }
             let response = self.handle_line(&line);
-            if let Some(response) = response {
-                stdout
-                    .write_all(response.as_bytes())
-                    .and_then(|_| stdout.write_all(b"\n"))
-                    .and_then(|_| stdout.flush())
-                    .map_err(|e| format!("cannot write MCP output: {}", e))?;
+            write_response(response.as_deref())?;
+        }
+        // A client that closes stdin while a wait is still in flight must get
+        // its answer, so the threads are joined instead of dropped.
+        for handle in blocking {
+            if handle.join().is_err() {
+                crate::log::error("mcp", "blocking tool panicked");
             }
         }
         Ok(())
@@ -109,6 +126,12 @@ impl Server {
         // Notifications carry no id and must not receive a response.
         if !obj.iter().any(|(k, _)| k == "id") {
             return None;
+        }
+        // JSON-RPC 2.0 allows a string, number or null id. An object or array
+        // id is a malformed request, not one to answer with `id:null`: that
+        // told the client its request had been handled.
+        if !matches!(&id, Value::Number(_) | Value::String(_) | Value::Null) {
+            return Some(error_response(Value::Null, -32600, "invalid request"));
         }
         match method {
             "initialize" => {
@@ -363,13 +386,9 @@ impl Server {
         // An MCP call is bounded by the tool timeout, so the stream's settle
         // wait defaults to something that fits inside it instead of the CLI's
         // generous hour.
-        let settle_secs = match args
-            .and_then(|a| obj_get(a, "stream_timeout_secs"))
-            .and_then(Value::as_u64)
-        {
-            Some(secs) => secs.clamp(1, crate::mcpconfig::WAIT_WORKERS_MAX_SEC),
-            None => 60,
-        };
+        let settle_secs = optional_u64_arg(args, "stream_timeout_secs")?
+            .unwrap_or(60)
+            .clamp(1, crate::mcpconfig::WAIT_WORKERS_MAX_SEC);
         object.push((
             "stream_timeout_secs".to_string(),
             Value::Number(settle_secs.to_string()),
@@ -467,14 +486,8 @@ impl Server {
         // parent that calls this twice cannot see the same report
         // twice. A worker with no outbox is an empty read, not an
         // error: it simply never reported.
-        let inbox_flag = args
-            .and_then(|a| obj_get(a, "inbox"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let messages_flag = args
-            .and_then(|a| obj_get(a, "messages"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let inbox_flag = optional_bool_arg(args, "inbox")?.unwrap_or(false);
+        let messages_flag = optional_bool_arg(args, "messages")?.unwrap_or(false);
         if inbox_flag || messages_flag {
             return self.read_channel(args, &a, inbox_flag);
         }
@@ -630,7 +643,12 @@ impl Server {
         }
         let objective = optional_string_arg(args, "objective")?.unwrap_or_default();
         let parent = optional_string_arg(args, "parent")?;
-        let scope = match (objective.trim().is_empty(), parent.clone()) {
+        // Both selectors at once used to prefer `objective` in silence, so the
+        // caller got a broadcast it did not ask for. Refuse the ambiguity.
+        if !objective.trim().is_empty() && parent.is_some() {
+            return Err("arguments `objective` and `parent` are mutually exclusive".to_string());
+        }
+        let scope = match (objective.trim().is_empty(), parent) {
             (false, _) => crate::worker::BroadcastScope::Objective(objective),
             (true, Some(parent)) => crate::worker::BroadcastScope::Parent(parent),
             (true, None) => {
@@ -694,9 +712,7 @@ impl Server {
     }
 
     fn wait_workers(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
-        let timeout = args
-            .and_then(|a| obj_get(a, "timeout_seconds"))
-            .and_then(Value::as_u64)
+        let timeout = optional_u64_arg(args, "timeout_seconds")?
             .unwrap_or(45)
             .clamp(1, crate::mcpconfig::WAIT_WORKERS_MAX_SEC);
         let names: Option<Vec<String>> = match args.and_then(|a| obj_get(a, "names")) {
@@ -715,12 +731,7 @@ impl Server {
         // loading or thinking without printing is still running.
         let named = names.as_ref().is_some_and(|n| !n.is_empty());
         let scoped = named || !objective.trim().is_empty() || parent.is_some();
-        let idle_settle = match args.and_then(|a| obj_get(a, "idle_settle")) {
-            Some(Value::Null) | None => !scoped,
-            Some(v) => v
-                .as_bool()
-                .ok_or("argument `idle_settle` must be a boolean")?,
-        };
+        let idle_settle = optional_bool_arg(args, "idle_settle")?.unwrap_or(!scoped);
         crate::worker::wait(
             &self.root,
             &crate::worker::WaitRequest {
@@ -742,6 +753,11 @@ impl Server {
             return Err("argument `feedback` must not be empty".to_string());
         }
         let context = optional_string_arg(args, "context")?.unwrap_or_default();
+        // The box is machine-wide and a human reads it in a terminal: an escape
+        // sequence an agent pasted must not reach it. Newlines stay, a report
+        // is written in paragraphs.
+        let feedback = crate::util::display_safe(&feedback, true);
+        let context = crate::util::display_safe(&context, true);
         let file = crate::feedback::path();
         let entry = crate::feedback::new(&self.root, feedback, context);
         crate::feedback::append(&file, &entry)?;
@@ -855,6 +871,66 @@ fn optional_string_arg(
         Some(Value::String(s)) => Ok(Some(s.clone())),
         Some(_) => Err(format!("argument `{}` must be a string", key)),
     }
+}
+
+/// Distinguish an absent optional integer from a wrongly typed one, the way
+/// [`optional_string_arg`] does: a typo must fail, not fall back to a default.
+fn optional_u64_arg(args: Option<&Vec<(String, Value)>>, key: &str) -> Result<Option<u64>, String> {
+    match args.and_then(|a| obj_get(a, key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| format!("argument `{}` must be a positive integer", key)),
+    }
+}
+
+/// Distinguish an absent optional boolean from a wrongly typed one.
+fn optional_bool_arg(
+    args: Option<&Vec<(String, Value)>>,
+    key: &str,
+) -> Result<Option<bool>, String> {
+    match args.and_then(|a| obj_get(a, key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("argument `{}` must be a boolean", key)),
+    }
+}
+
+/// True when a request is one of the tools that blocks for a long time, so
+/// [`Server::run`] must not wait for it before reading the next line.
+fn blocks_the_loop(line: &str) -> bool {
+    let Ok(value) = Value::parse(line) else {
+        return false;
+    };
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj_get(obj, "method").and_then(Value::as_str) != Some("tools/call") {
+        return false;
+    }
+    matches!(
+        obj_get(obj, "params")
+            .and_then(Value::as_object)
+            .and_then(|params| obj_get(params, "name"))
+            .and_then(Value::as_str),
+        Some("wait_workers") | Some("spawn_team")
+    )
+}
+
+/// Write one response line. The lock covers body and newline together: a
+/// blocking tool answering on its own thread must not slip between them.
+fn write_response(response: Option<&str>) -> Result<(), String> {
+    let Some(response) = response else {
+        return Ok(());
+    };
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    out.write_all(response.as_bytes())
+        .and_then(|_| out.write_all(b"\n"))
+        .and_then(|_| out.flush())
+        .map_err(|e| format!("cannot write MCP output: {}", e))
 }
 
 fn obj_get<'a>(obj: &'a [(String, Value)], key: &str) -> Option<&'a Value> {

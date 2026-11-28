@@ -39,6 +39,28 @@ fn spawn_refreshes_a_stale_omp_extension() {
     let _ = p.run(&["worker", "spawn", "--name", "fresh2", "--task", "x"]);
     let again = fs::read_to_string(&ext).unwrap();
     assert_eq!(again.matches("mx-extension-schema").count(), 1, "{again}");
+    // A spawn must not bake this machine's binary path into the tracked copy:
+    // the sentinel keeps it portable and resolved through PATH.
+    assert!(text.contains("\"__MX_BIN__\""), "{text}");
+    assert!(
+        !text.contains(&mx().display().to_string()),
+        "the refreshed extension embeds a machine-specific mx path"
+    );
+}
+
+/// A config mx cannot read is never replaced by a minimal document: the old
+/// `unwrap_or_default()` turned an I/O or UTF-8 error into an empty file, and
+/// the write that followed dropped every other server the user had.
+#[test]
+fn install_claude_keeps_an_unreadable_config() {
+    let p = Project::new("inst-claude-utf8");
+    write_config(&p.dir);
+    let file = p.dir.join(".mcp.json");
+    fs::write(&file, b"\xff\xfe not utf8\n").unwrap();
+    let before = fs::read(&file).unwrap();
+    let (ok, _out, err) = p.run(&["install", "claude"]);
+    assert!(!ok, "an unreadable config must fail the install: {err}");
+    assert_eq!(fs::read(&file).unwrap(), before, "the file was overwritten");
 }
 
 #[test]

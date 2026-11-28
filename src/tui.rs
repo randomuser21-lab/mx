@@ -561,6 +561,19 @@ pub fn preview_window(app: &App) -> usize {
     }
 }
 
+/// True when the preview pane shows a capture rather than a hint. A filter
+/// that hides the selected worker (or matches nothing) replaces the pane with
+/// help text, so there is no window to scroll.
+pub fn preview_shown(app: &App) -> bool {
+    let selected = app.selected.min(app.workers.len().saturating_sub(1));
+    let Some(worker) = app.workers.get(selected) else {
+        return false;
+    };
+    // Same test the shown set uses, without building it: this runs per frame
+    // from the footer.
+    app.filter.text.is_empty() || matches_filter(worker, &app.filter.text)
+}
+
 /// Lines in the current capture.
 pub fn preview_len(app: &App) -> usize {
     app.preview.lines().count()
@@ -574,12 +587,15 @@ pub fn max_preview_scroll(app: &App) -> usize {
 
 /// True when the capture is longer than the pane, i.e. scrolling does something.
 pub fn preview_scrollable(app: &App) -> bool {
-    max_preview_scroll(app) > 0
+    preview_shown(app) && max_preview_scroll(app) > 0
 }
 
 /// Scroll the preview by whole pages. Positive pages walk into the past (the
 /// PageUp direction), negative pages walk back towards the live tail.
 pub fn scroll_preview(app: &mut App, pages: i32) {
+    if !preview_shown(app) {
+        return;
+    }
     let page = preview_window(app).max(1);
     let step = page.saturating_mul(pages.unsigned_abs() as usize);
     let max = max_preview_scroll(app);
@@ -597,11 +613,17 @@ pub fn scroll_preview(app: &mut App, pages: i32) {
 
 /// Park the view on the oldest captured line.
 pub fn scroll_preview_start(app: &mut App) {
+    if !preview_shown(app) {
+        return;
+    }
     app.preview_scroll = max_preview_scroll(app);
 }
 
 /// Return to the live tail: follow mode.
 pub fn scroll_preview_end(app: &mut App) {
+    if !preview_shown(app) {
+        return;
+    }
     app.preview_scroll = 0;
 }
 
@@ -624,14 +646,15 @@ pub fn after_capture(app: &mut App, before: usize) {
 pub const LOG_LINES: usize = 200;
 
 /// Rows of log text the overlay shows at once. `draw_log` sizes its box from
-/// the same numbers, so a scroll key and the painter agree on the window.
+/// the same numbers, so a scroll key and the painter agree on the window. The
+/// box keeps one row for its action line, hence the five.
 pub fn log_window(app: &App) -> usize {
     let (width, height) = app.size;
     if width < 48 || height < 12 {
         return 1;
     }
     let box_h = height.saturating_sub(4).max(6);
-    box_h.saturating_sub(4).max(1)
+    box_h.saturating_sub(5).max(1)
 }
 
 /// Furthest the log view can be parked from the tail.
@@ -667,10 +690,17 @@ pub fn scroll_log_end(app: &mut App) {
     app.log_scroll = 0;
 }
 
+/// Smallest terminal that can show every row of the new-worker form, as
+/// `draw_new_form` draws it. Key handling and the painter must agree on this:
+/// routing keys to a form the painter replaced with a "terminal too small"
+/// notice would let Ctrl-S or Enter spawn from a prompt nobody can see.
+pub const FORM_MIN_SIZE: (usize, usize) = (50, 23);
+
 pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     let visible = app.size.0 >= 48 && app.size.1 >= 12;
-    // Must match `draw_new_form`: below this the form cannot show every row.
-    let form_visible = app.size.0 >= 50 && app.size.1 >= 21;
+    // The form is only drawn at or above `FORM_MIN_SIZE`; below it the painter
+    // shows a notice instead, so no key may reach the form.
+    let form_visible = app.size.0 >= FORM_MIN_SIZE.0 && app.size.1 >= FORM_MIN_SIZE.1;
     if !visible {
         return handle_key_tiny(app, key);
     }

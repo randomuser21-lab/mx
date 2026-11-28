@@ -10,7 +10,7 @@
 //! `.mx` is read-only inside a sandbox, so the file is readable from
 //! a sandboxed worker (and the brief reproduces it in full anyway).
 
-use crate::util::{atomic_write, display_safe, ensure_dir, project_state_dir, truncate_slug};
+use crate::util::{atomic_write, display_safe, ensure_dir, fnv1a, project_state_dir, slugify};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -27,8 +27,21 @@ pub fn dir(root: &Path) -> PathBuf {
 
 /// Filesystem form of an objective name: `De-risk mx` and `de-risk-mx` are the
 /// same objective, so `--objective` accepts either and both land here.
+///
+/// A name whose slug runs past 40 characters is cut and the cut carries a short
+/// hash of the whole slug, so two long names sharing a prefix do not share one
+/// file (and `--force` cannot rewrite another team's objective). Same shape as
+/// [`crate::registry::file_stem`]; the hash is over the folded slug, so the two
+/// spellings of one long name still fold together.
 pub fn slug(name: &str) -> String {
-    truncate_slug(name, 40)
+    let full = slugify(name);
+    match full.char_indices().nth(40) {
+        None => full,
+        Some((cut, _)) => {
+            let stem = full[..cut].trim_end_matches('-');
+            format!("{}-{:016x}", stem, fnv1a(&full))
+        }
+    }
 }
 
 pub fn path(root: &Path, slug: &str) -> PathBuf {
