@@ -48,6 +48,7 @@ fn main() {
     };
     println!("cargo:rustc-env=MX_VERSION={}", version);
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     // The `.dirty` suffix is only recomputed when this script runs. Watching
     // just HEAD and the branch ref made it stale for the ordinary
     // edit-build-review cycle: editing a source file changes neither. Watch

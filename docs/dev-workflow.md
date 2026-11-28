@@ -52,7 +52,7 @@ cd ../multiplexeur-<name>
 - A worktree has no project config of its own: it uses compiled defaults plus
   the global config. If you rely on a local `.mx/config.toml`, copy it
   in yourself; it is not tracked.
-- A cold debug build is ~9s; a warm one ~2s. A release fat-LTO build is ~25s and
+- A cold debug build is ~9s; a warm one ~2s. A release thin-LTO build is ~25s and
   belongs to installation, not to the edit loop.
 
 If the task is a review, use a detached worktree so it cannot move:
