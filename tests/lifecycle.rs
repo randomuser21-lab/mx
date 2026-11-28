@@ -472,6 +472,82 @@ fn kill_flag_before_the_name_still_forgets() {
     );
 }
 
+/// `mx worker prune` bulk-removes finished workers. The 17-done-session wave
+/// was a `kill --forget` loop, one process per worker; prune does the same
+/// kill+forget in one pass, scoped to done by default and to error with
+/// --failed, and --dry-run removes nothing.
+#[test]
+fn prune_bulk_removes_done_and_failed_and_dry_run_removes_nothing() {
+    let p = Project::new("prune");
+    write_config(&p.dir);
+    // Three done, two error, one still running.
+    let records = [
+        ("d1", "done"),
+        ("d2", "done"),
+        ("d3", "done"),
+        ("e1", "error"),
+        ("e2", "error"),
+        ("r1", "running"),
+    ];
+    for (name, status) in records {
+        write_record(
+            &p.dir,
+            &format!("{name}.json"),
+            name,
+            &format!("mx-{name}"),
+            "claude",
+            status,
+            "x",
+            "",
+        );
+    }
+
+    // --dry-run previews the done set and removes nothing.
+    let (ok, out, err) = p.run(&["worker", "prune", "--dry-run"]);
+    assert!(ok, "{err}");
+    for name in ["d1", "d2", "d3"] {
+        assert!(out.contains(name), "dry-run missed {name}: {out}");
+    }
+    assert!(!out.contains("e1"), "dry-run listed an error worker: {out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    for (name, _) in records {
+        assert!(
+            json.contains(&format!("\"name\":\"{name}\"")),
+            "dry-run removed {name}: {json}"
+        );
+    }
+
+    // Default prune removes the done workers and keeps error + running.
+    let (ok, _, err) = p.run(&["worker", "prune"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    for name in ["d1", "d2", "d3"] {
+        assert!(
+            !json.contains(&format!("\"name\":\"{name}\"")),
+            "prune kept {name}: {json}"
+        );
+    }
+    for name in ["e1", "e2", "r1"] {
+        assert!(
+            json.contains(&format!("\"name\":\"{name}\"")),
+            "prune removed {name}: {json}"
+        );
+    }
+    // The record file is gone too, not just the listing.
+    assert!(!p.dir.join(".mx/workers/d1.json").exists());
+
+    // --failed clears the error workers and leaves the running one.
+    let (ok, _, err) = p.run(&["worker", "prune", "--failed"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"e1\""), "{json}");
+    assert!(!json.contains("\"name\":\"e2\""), "{json}");
+    assert!(
+        json.contains("\"name\":\"r1\""),
+        "prune --failed took the running worker: {json}"
+    );
+}
+
 /// The legacy spellings used to dispatch straight to cmd_list/cmd_kill, so a
 /// restricted worker could read and kill through them.
 #[test]
