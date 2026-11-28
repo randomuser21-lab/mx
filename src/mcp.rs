@@ -15,7 +15,7 @@ const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 
 /// Statuses accepted by the set_worker_status tool. This must stay in sync
 /// with the enum in its input schema.
-const WORKER_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
+const WORKER_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
 
 pub struct Server {
     root: PathBuf,
@@ -904,7 +904,7 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
         r#"{"name":"message_parent","description":"Send a message to the worker that spawned this session. Use it to report progress or ask a question without knowing the parent name.","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}"#,
         r#"{"name":"message_children","description":"Send one message to the workers below this session: its direct children by default, or its whole subtree with depth.","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"depth":{"type":"integer","minimum":1,"description":"How many parent hops down to address; 1 is the direct children (default)"}},"required":["message"]}}"#,
         r#"{"name":"message_objective","description":"Send one message to every live worker of a scope: every worker spawned for an objective, or every direct child of one worker. The caller and its ancestors are never among the targets, so an orchestrator addressing its own team does not message itself. Fails when the scope matches no worker other than those. Reports `delivered` and `failed` lists; a dead worker fails its delivery rather than being skipped.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Objective name: every live worker of this objective gets the message"},"parent":{"type":"string","description":"Worker name: every live direct child of this worker gets the message"},"message":{"type":"string"}},"required":["message"]}}"#,
-        r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error, paused or killed.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused","killed"]}},"required":["name","status"]}}"#,
+        r#"{"name":"set_worker_status","description":"Update a worker status: running, waiting, done, error or paused.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["running","waiting","done","error","paused"]}},"required":["name","status"]}}"#,
     ];
     debug_assert_eq!(tools.len(), crate::mcpconfig::TOOL_NAMES.len());
     // Keep the declaration and the policy in the same order so a filtered
@@ -1034,7 +1034,8 @@ mod tests {
         .map(|v| v.as_str().unwrap())
         .collect::<Vec<_>>();
         assert_eq!(values, WORKER_STATUSES);
-        assert!(values.contains(&"killed"));
+        // `killed` is the record of a closed session, not a writable label.
+        assert!(!values.contains(&"killed"));
 
         let timeout = obj_get(
             schema(&list, "wait_workers").as_object().unwrap(),
