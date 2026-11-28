@@ -1350,7 +1350,7 @@ pub fn default_config_text() -> String {
     ));
     out.push_str("status_hint = true      # show a return hint in worker status bars\n");
     out.push_str("brief = true            # introduce mx workers alongside built-in subagents\n");
-    out.push_str("# brief_extra = \"Project-specific rules for every agent.\"\n");
+    out.push_str("# brief_extra = \"Project-specific rules for every worker.\"\n");
     out.push_str("# restore_on_start = true   # recreate workers after a reboot\n");
     out.push_str("# orchestrator_session = \"main\"\n");
     out.push_str("# socket = \"default\"\n");
@@ -1437,11 +1437,11 @@ supervision playbook; `mx orchestrator-skill --checklist` prints the full
 reference. It ships inside mx, so the same text works in every harness. OpenCode
 also advertises it as the `orchestrator-supervision` skill.
 
-Create an agent:
+Create a worker:
 
     mx worker spawn --name reviewer --harness claude --task "Review the auth changes"
 
-Restrict an agent and isolate it:
+Restrict a worker and isolate it:
 
     mx worker spawn --name audit --sandbox strict --mx-tools parent-only \
         --task "Read the config and report back"
@@ -1465,7 +1465,7 @@ spawn options, and `mx sandbox --help` explains the isolation profiles. Both
 name the capabilities that are not implemented yet, so prefer them over
 reconstructing behaviour from the mx source tree.
 
-Keep one task per agent, name workers by role, and ask them to report completion
+Keep one task per worker, name workers by role, and ask them to report completion
 with `mx worker status done` from inside their session. Inspect them with `mx worker open`.
 
 Native tools: {}.
@@ -2036,7 +2036,7 @@ mod tests {
             .find("Before your first `mx worker spawn`")
             .expect("the pointer must land before the first spawn");
         let example = notes
-            .find("Create an agent:")
+            .find("Create a worker:")
             .expect("the spawn example must still be there");
         assert!(
             pointer < example,
