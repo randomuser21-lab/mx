@@ -487,12 +487,6 @@ fn draw_agents(
             None => pos,
         }
     };
-    let tree_at = |i: usize| -> Option<&TreeRow> {
-        match shown {
-            Some(s) => s.iter().position(|&x| x == i).and_then(|p| tree.get(p)),
-            None => tree.get(i),
-        }
-    };
     let start = selected_pos
         .saturating_sub(visible / 2)
         .min(shown_len.saturating_sub(visible));
@@ -510,7 +504,7 @@ fn draw_agents(
         }
         let i = at(pos);
         let is_sel = i == selected;
-        row = draw_agents_row(rows, row, last_row, app, &app.workers[i], tree_at(i), is_sel, width);
+        row = draw_agents_row(rows, row, last_row, app, &app.workers[i], tree.get(pos), is_sel, width);
         pos += 1;
     }
     if shown_len > visible && height >= 2 && !app.filtering {
