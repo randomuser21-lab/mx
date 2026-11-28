@@ -938,6 +938,9 @@ fn start_session(
         if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
             crate::sandbox::teardown_network(root, session);
         }
+        if wrapped.as_ref().is_some_and(|p| p.cgroup.is_some()) {
+            crate::sandbox::teardown_memory(root, session);
+        }
         return Err(format!(
             "cannot save agent state: {}",
             display_safe(&e, false)
@@ -950,6 +953,9 @@ fn start_session(
         }
         if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
             crate::sandbox::teardown_network(root, session);
+        }
+        if wrapped.as_ref().is_some_and(|p| p.cgroup.is_some()) {
+            crate::sandbox::teardown_memory(root, session);
         }
         // A pane shell reports a missing binary as "command not found: claude",
         // which names neither the harness nor what is installed. Turn that one
@@ -1303,6 +1309,21 @@ pub fn spawn(
         &bridges,
         &wrapped,
     )?;
+    // The cgroup exists but is empty until the worker has a pid. Now that the
+    // session runs, move its pane (the wrapper shell, and so the whole harness
+    // tree under it) into the capped cgroup. Best effort inside `attach_pid`.
+    if let Some(cgroup) = wrapped.as_ref().and_then(|p| p.cgroup.as_ref()) {
+        match tmux.display_message(&session, "#{pane_pid}") {
+            Some(pid) => crate::sandbox::attach_pid(cgroup, &pid),
+            None => crate::log::warning(
+                "sandbox",
+                &format!(
+                    "memory limit: cannot read the pid of session {}; the worker runs uncapped",
+                    display_safe(&session, false)
+                ),
+            ),
+        }
+    }
 
     let mut warnings = post_session_warnings(
         cfg,
@@ -2862,6 +2883,9 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
             // table. Removing the session is the moment they stop earning
             // their keep; teardown is a no-op for an isolated/shared profile.
             crate::sandbox::teardown_network(root, &worker.session);
+            // The memory cap is host state too: drop the worker's cgroup now
+            // that its session is gone (a no-op for a profile without a cap).
+            crate::sandbox::teardown_memory(root, &worker.session);
         }
         // The loopback relays outlive the session by design (they are
         // detached), so the kill is what tells them their sandbox is gone.

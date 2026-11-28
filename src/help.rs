@@ -584,6 +584,7 @@ or apply it to every worker with general.default_sandbox. "mx worker spawn
   unshare_cgroup = false
   mask_sockets = true
   protect_repo = true
+  memory_mb = 2048        # cap RAM via cgroup v2 memory.max (best effort)
   extra_args = []
 
 mx always mounts the worker's directory and the tmux socket read-write, and
@@ -627,6 +628,15 @@ sandbox; it is off by default because it also stops bubblewrap itself from
 running inside the sandbox, and some harnesses wrap their own commands.
 unshare_cgroup adds --unshare-cgroup-try. --new-session stays off: it closes
 TIOCSTI but also removes /dev/tty, which harnesses need.
+
+memory_mb caps the worker's resident memory through the host's cgroup v2
+`memory.max` (value is mebibytes; 1 GB = 1024), so parallel workers cannot
+exhaust RAM and push the box into swap. mx creates a per-project cgroup under
+the cgroup v2 root (/sys/fs/cgroup, or $MX_CGROUP_ROOT), writes memory.max and
+moves the worker's pid into it once the session runs; the cap covers the
+harness and every child it spawns. It is best effort: a host without a writable
+cgroup v2 hierarchy logs a warning and runs the worker unlimited rather than
+failing the launch, and the cgroup is removed when the worker is killed.
 
 Not implemented yet: --deadline/--warn-at, mx worker spawn --brief, and purging
 a worker's files (mx worker rm --purge).

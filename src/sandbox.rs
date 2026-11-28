@@ -22,6 +22,10 @@ pub struct Resolved {
     /// Empty when nothing is bridged, so a profile without `loopback` produces
     /// exactly the command it produced before bridges existed.
     pub prefix: String,
+    /// The worker's cgroup v2 directory when the profile sets `memory_mb` and a
+    /// writable cgroup v2 hierarchy exists; the caller moves the worker's pid
+    /// into it once the session runs. `None` means no limit is enforced.
+    pub cgroup: Option<PathBuf>,
 }
 
 /// Build the wrapper prefix for a worker, or `None` when no sandbox applies.
@@ -281,12 +285,175 @@ pub fn wrap(
             port
         ));
     }
+    // A memory limit is enforced through the host's cgroup v2 hierarchy, not
+    // through bubblewrap (which only does mounts). Set the cap up here, before
+    // tmux starts; the caller moves the worker's pid into the returned cgroup.
+    // Best effort: `setup_memory` returns `None` and logs a warning when cgroup
+    // v2 is unavailable, so the worker still starts, just unlimited.
+    let cgroup = setup_memory(root, vars.session, profile.memory_mb);
     Ok(Some(Resolved {
         name: profile.name.clone(),
         args,
         netns: filtering.map(|plan| plan.netns),
         prefix,
+        cgroup,
     }))
+}
+
+/// `memory.max` value in bytes for a limit expressed in mebibytes.
+///
+/// Pure so the byte computation is unit-testable without a cgroup hierarchy.
+/// Saturates instead of overflowing on an absurd limit.
+pub fn memory_max_bytes(memory_mb: u64) -> u64 {
+    memory_mb.saturating_mul(1024 * 1024)
+}
+
+/// The cgroup v2 unified hierarchy root, or `None` when this host is not v2.
+///
+/// `MX_CGROUP_ROOT` overrides the mount point (tests and hosts that delegate a
+/// subtree); the default is the standard `/sys/fs/cgroup`. A v2 unified mount
+/// has a `cgroup.controllers` file at its root; a v1 host has per-controller
+/// directories instead, which this code does not drive.
+fn cgroup_root() -> Option<PathBuf> {
+    let base = std::env::var_os("MX_CGROUP_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
+    if base.join("cgroup.controllers").is_file() {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+/// Per-project cgroup directory: every worker of one project hangs under it.
+///
+/// The project name is hashed so the path is short and stable across runs;
+/// worker cgroups are named after the (unique) session under it.
+fn project_cgroup_dir(root: &Path) -> PathBuf {
+    let hash = crate::util::fnv1a(&root.display().to_string()) as u32;
+    cgroup_root()
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"))
+        .join(format!("mx-{:08x}", hash))
+}
+
+fn worker_cgroup_dir(root: &Path, session: &str) -> PathBuf {
+    project_cgroup_dir(root).join(session)
+}
+
+/// Create the worker's cgroup and cap its memory at `memory_mb`.
+///
+/// Returns the cgroup directory on success, or `None` when no limit was asked
+/// for or the host cannot provide one. Every failure path logs a warning and
+/// returns `None`: a memory cap is an optimisation against exhaustion, never a
+/// reason to refuse to start a worker.
+fn setup_memory(root: &Path, session: &str, memory_mb: Option<u64>) -> Option<PathBuf> {
+    let memory_mb = memory_mb?;
+    if cgroup_root().is_none() {
+        let base = std::env::var_os("MX_CGROUP_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
+        crate::log::warning(
+            "sandbox",
+            &format!(
+                "memory limit: no cgroup v2 hierarchy at {}; {} runs unlimited",
+                display_safe(&base.display().to_string(), false),
+                display_safe(session, false)
+            ),
+        );
+        return None;
+    }
+    let project = project_cgroup_dir(root);
+    let worker = worker_cgroup_dir(root, session);
+    if let Err(e) = create_cgroup(&project, &worker, memory_mb) {
+        crate::log::warning(
+            "sandbox",
+            &format!(
+                "memory limit: cannot set memory.max={}MB for {}: {}; running unlimited",
+                memory_mb,
+                display_safe(session, false),
+                display_safe(&e, false)
+            ),
+        );
+        // A half-created worker cgroup would block a later `mkdir`; drop it.
+        let _ = std::fs::remove_dir(&worker);
+        return None;
+    }
+    Some(worker)
+}
+
+/// mkdir the project and worker cgroups and write `memory.max`.
+///
+/// The memory controller must be enabled in the project cgroup's
+/// `subtree_control` before the worker child can carry a `memory.max`; that
+/// write is what makes the cap effective, and a failure there is fatal to the
+/// attempt (the cap would silently do nothing).
+fn create_cgroup(project: &Path, worker: &Path, memory_mb: u64) -> Result<(), String> {
+    // The project directory holds only child cgroups, never processes, so the
+    // "no internal processes" rule of cgroup v2 is satisfied.
+    std::fs::create_dir_all(project).map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&project.display().to_string(), false),
+            e
+        )
+    })?;
+    // Enable the memory controller for children. Idempotent: re-adding an
+    // already-enabled controller is accepted by the kernel.
+    std::fs::write(project.join("cgroup.subtree_control"), "+memory").map_err(|e| {
+        format!(
+            "cannot enable the memory controller in {}: {}",
+            display_safe(&project.display().to_string(), false),
+            e
+        )
+    })?;
+    std::fs::create_dir_all(worker).map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&worker.display().to_string(), false),
+            e
+        )
+    })?;
+    let max = memory_max_bytes(memory_mb).to_string();
+    std::fs::write(worker.join("memory.max"), max).map_err(|e| {
+        format!(
+            "cannot write memory.max in {}: {}",
+            display_safe(&worker.display().to_string(), false),
+            e
+        )
+    })?;
+    Ok(())
+}
+
+/// Move `pid` into the worker's cgroup so the harness and its children are
+/// capped. Best effort: a failure logs a warning but leaves the worker running.
+pub fn attach_pid(cgroup: &Path, pid: &str) {
+    if let Err(e) = std::fs::write(cgroup.join("cgroup.procs"), pid) {
+        crate::log::warning(
+            "sandbox",
+            &format!(
+                "memory limit: cannot move pid {} into {}: {}; the worker runs uncapped",
+                display_safe(pid, false),
+                display_safe(&cgroup.display().to_string(), false),
+                e
+            ),
+        );
+    }
+}
+
+/// Remove a worker's cgroup when its session is killed.
+///
+/// `rmdir` on a cgroup directory removes the cgroup; it fails while processes
+/// remain in it, which is the kernel refusing to drop a live cap. The project
+/// directory is removed too once its last worker is gone. Best effort.
+pub fn teardown_memory(root: &Path, session: &str) {
+    if cgroup_root().is_none() {
+        return;
+    }
+    let project = project_cgroup_dir(root);
+    let _ = std::fs::remove_dir(worker_cgroup_dir(root, session));
+    let _ = std::fs::remove_dir(&project);
 }
 
 /// Unix socket one loopback port is bridged through, outside the sandbox.
@@ -1263,9 +1430,48 @@ mod tests {
             unshare_cgroup: true,
             mask_sockets: false,
             protect_repo: false,
+            memory_mb: None,
             extra_args: vec!["--clearenv".into()],
         });
         cfg
+    }
+
+    #[test]
+    fn memory_max_bytes_converts_mib_to_bytes() {
+        assert_eq!(memory_max_bytes(0), 0);
+        assert_eq!(memory_max_bytes(1), 1024 * 1024);
+        assert_eq!(memory_max_bytes(2048), 2048 * 1024 * 1024);
+        // A saturating multiply must not wrap on an absurd limit.
+        assert_eq!(memory_max_bytes(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn create_cgroup_writes_memory_max_and_enables_the_controller() {
+        // `create_cgroup` is the filesystem half of the cap and does not read
+        // the environment, so it can be exercised on a temp directory.
+        let root = crate::util::TempRoot::new("cgroup");
+        let base = root.path().join("cgroup");
+        std::fs::create_dir_all(&base).unwrap();
+        let project = base.join("mx-00000001");
+        let worker = project.join("mx-test");
+        create_cgroup(&project, &worker, 512).unwrap();
+        // The cap is the byte count, and the controller is enabled for the
+        // child before its memory.max is written.
+        assert_eq!(
+            std::fs::read_to_string(worker.join("memory.max")).unwrap(),
+            (512 * 1024 * 1024).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join("cgroup.subtree_control")).unwrap(),
+            "+memory"
+        );
+    }
+
+    #[test]
+    fn no_memory_limit_means_no_cgroup() {
+        // Without a limit the setup is a no-op on any host: the worker runs
+        // exactly as it did before memory limits existed.
+        assert!(setup_memory(Path::new("/tmp"), "mx-x", None).is_none());
     }
 
     #[test]
@@ -1661,6 +1867,7 @@ mod socket_bind_tests {
             unshare_cgroup: true,
             mask_sockets: false,
             protect_repo: false,
+            memory_mb: None,
             extra_args: Vec::new(),
         });
         cfg

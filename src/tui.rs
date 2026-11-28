@@ -1949,6 +1949,7 @@ mod tests {
             unshare_cgroup: false,
             mask_sockets: true,
             protect_repo: true,
+            memory_mb: None,
             extra_args: vec![],
         });
         let mut app = app_with(Screen::New(NewAgentForm::new(&cfg)));
@@ -2026,6 +2027,7 @@ mod tests {
             unshare_cgroup: false,
             mask_sockets: true,
             protect_repo: true,
+            memory_mb: None,
             extra_args: vec![],
         });
         let mut app = app_with(Screen::New(NewAgentForm::new(&cfg)));
