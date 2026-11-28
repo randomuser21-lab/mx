@@ -170,11 +170,21 @@ fn set_health(worker: &mut Worker, pane: Option<&Pane>, now: u64) {
 /// progress, with the remedy the user needs, or `None` when the tail says
 /// nothing mx recognises.
 ///
-/// The tail is a harness's (or a provider's) text, so it is sanitized before
-/// it is matched and before any of it is quoted back.
+/// The capture is the only thing that needs a live tmux; the matching itself
+/// is [`diagnose_tail`], kept pure so every branch is unit-testable.
 fn failing_tail(tmux: &Tmux, session: &str, command: &str) -> Option<String> {
     let text = tmux.capture(session, 40).ok()?;
-    let tail = crate::util::sanitize_terminal_text(&text);
+    diagnose_tail(&text, command)
+}
+
+/// Match a pane's captured tail against the signatures mx recognises and
+/// return the user-facing diagnosis, or `None` when nothing matches.
+///
+/// The tail is a harness's (or a provider's) text, so it is sanitized before
+/// it is matched and before any of it is quoted back. `command` is the
+/// harness command line, quoted back for the "not installed" case.
+fn diagnose_tail(text: &str, command: &str) -> Option<String> {
+    let tail = crate::util::sanitize_terminal_text(text);
     let lower = tail.to_lowercase();
     if lower.contains("command not found") {
         return Some(format!(
@@ -1792,6 +1802,97 @@ mod tests {
         let other = "zsh:1: command not found: codex";
         assert!(missing_harness_hint(other, harness, &available).is_none());
     }
+
+    #[test]
+    fn diagnose_tail_names_the_missing_command() {
+        let reason = diagnose_tail("zsh:1: command not found: codex", "codex").unwrap();
+        assert_eq!(reason, "the harness command `codex` is not installed");
+        // The command is quoted back through display_safe, so control bytes
+        // never reach the terminal.
+        let dirty = diagnose_tail("command not found", "co\u{1b}dex").unwrap();
+        assert!(!dirty.contains('\u{1b}'), "{dirty:?}");
+    }
+
+    #[test]
+    fn diagnose_tail_reports_a_provider_connection_failure() {
+        let expected = "the harness cannot reach its provider; a sandboxed worker needs \
+             `loopback = [PORT]` in its sandbox profile, or `network = true`";
+        assert_eq!(
+            diagnose_tail("Error: couldn't connect to server", "omp").unwrap(),
+            expected
+        );
+        assert_eq!(
+            diagnose_tail("dial tcp: connection refused", "omp").unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn diagnose_tail_reports_a_read_only_mount() {
+        assert_eq!(
+            diagnose_tail("write failed: Read-only file system", "omp").unwrap(),
+            "the sandbox mounts that path read-only"
+        );
+        assert_eq!(
+            diagnose_tail("mkdir: EROFS: read-only filesystem", "omp").unwrap(),
+            "the sandbox mounts that path read-only"
+        );
+    }
+
+    #[test]
+    fn diagnose_tail_reports_quota_with_and_without_a_retry_after() {
+        assert_eq!(
+            diagnose_tail("HTTP 429 Too Many Requests", "omp").unwrap(),
+            "provider quota exhausted"
+        );
+        assert_eq!(
+            diagnose_tail("daily usage limit exceeded", "omp").unwrap(),
+            "provider quota exhausted"
+        );
+        assert_eq!(
+            diagnose_tail("429 rate limited, retry-after: 30s", "omp").unwrap(),
+            "provider quota exhausted; retry after 30s"
+        );
+    }
+
+    #[test]
+    fn diagnose_tail_names_the_missing_model_on_a_404() {
+        let tail = "unexpected status 404 Not Found: Provider error 404 \
+                      {\"error\":{\"message\":\"Model 'deepseek-v4.1-flash-1017' not found\"}}";
+        assert_eq!(
+            diagnose_tail(tail, "codex").unwrap(),
+            "model `deepseek-v4.1-flash-1017` does not exist for the provider"
+        );
+        // A 404 that names no quoted model is not recognised.
+        assert!(diagnose_tail("404 Not Found", "codex").is_none());
+    }
+
+    #[test]
+    fn diagnose_tail_ignores_a_tail_it_does_not_recognise() {
+        assert!(diagnose_tail("hello from fake pane", "omp").is_none());
+        assert!(diagnose_tail("", "omp").is_none());
+    }
+
+    #[test]
+    fn retry_after_secs_reads_the_first_number_after_the_header() {
+        assert_eq!(retry_after_secs("retry-after: 42"), Some(42));
+        assert_eq!(retry_after_secs("x retry-after 7s"), Some(7));
+        // No header, or no digits after it, carries no delay.
+        assert_eq!(retry_after_secs("retry later"), None);
+        assert_eq!(retry_after_secs("retry-after: soon"), None);
+    }
+
+    #[test]
+    fn quoted_after_reads_the_value_between_matching_quotes() {
+        assert_eq!(quoted_after("model 'abc' not found", "model"), Some("abc"));
+        assert_eq!(quoted_after("model \"abc\" gone", "model"), Some("abc"));
+        // No opening quote, or no closing quote, yields nothing.
+        assert_eq!(quoted_after("model abc not found", "model"), None);
+        assert_eq!(quoted_after("model 'abc not found", "model"), None);
+        // A word that is absent yields nothing.
+        assert_eq!(quoted_after("nothing here", "model"), None);
+    }
+
 }
 
 /// The workers below `ancestor`, at most `depth` parent hops down.
