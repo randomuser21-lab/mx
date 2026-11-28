@@ -1607,6 +1607,19 @@ pub fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, 
     kind.driver().install(harness, root)
 }
 
+/// The shared tail of every `install_for` arm: append the project
+/// instructions file (`AGENTS.md`, or `CLAUDE.md` for Claude Code) to the
+/// files a driver already produced and wrap the list for return. Each arm
+/// supplies only its own files and the instructions file name.
+fn install_result(
+    root: &Path,
+    mut files: Vec<PathBuf>,
+    instructions: &str,
+) -> Result<Vec<PathBuf>, String> {
+    files.push(write_instructions(root, instructions)?);
+    Ok(files)
+}
+
 /// The body of `mx install <harness>`, shared by every driver arm. `name` is
 /// the configured name so an alias keeps its own spelling in messages; `kind`
 /// selects the integration.
@@ -1644,10 +1657,8 @@ pub(crate) fn install_for(
             display_safe(&file.display().to_string(), false),
             display_safe(&e.to_string(), false)
         ))?;
-            let mut files = vec![file];
             // Claude Code reads CLAUDE.md as its project memory file.
-            files.push(write_instructions(root, "CLAUDE.md")?);
-            Ok(files)
+            install_result(root, vec![file], "CLAUDE.md")
         }
         "prime" => {
             // Prime ignores project-scoped `mcpServers`, so the persistent
@@ -1670,9 +1681,7 @@ pub(crate) fn install_for(
             display_safe(&file.display().to_string(), false),
             display_safe(&e.to_string(), false)
         ))?;
-            let mut files = vec![file];
-            files.push(write_instructions(root, "AGENTS.md")?);
-            Ok(files)
+            install_result(root, vec![file], "AGENTS.md")
         }
         "codex" => {
             let home = codex_home()?;
@@ -1705,9 +1714,7 @@ pub(crate) fn install_for(
                     display_safe(&e.to_string(), false)
                 )
             })?;
-            let mut files = vec![config];
-            files.push(write_instructions(root, "AGENTS.md")?);
-            Ok(files)
+            install_result(root, vec![config], "AGENTS.md")
         }
         "omp" => {
             let dir = root.join(".omp").join("extensions");
@@ -1727,9 +1734,7 @@ pub(crate) fn install_for(
             display_safe(&file.display().to_string(), false),
             display_safe(&e.to_string(), false)
         ))?;
-            let mut files = vec![file];
-            files.push(write_instructions(root, "AGENTS.md")?);
-            Ok(files)
+            install_result(root, vec![file], "AGENTS.md")
         }
         "pi" => {
             // `mx install pi` is the persistent counterpart of the per-worker
@@ -1748,9 +1753,7 @@ pub(crate) fn install_for(
             let file = dir.join("mx-pi.ts");
             write_pi_extension(&file, &mx_binary().display().to_string())?;
             let mcp_file = write_pi_mcp_config(root, &mx_binary().display().to_string())?;
-            let mut files = vec![file, mcp_file];
-            files.push(write_instructions(root, "AGENTS.md")?);
-            Ok(files)
+            install_result(root, vec![file, mcp_file], "AGENTS.md")
         }
         "freepi" => {
             // free-pi refuses `-e`, so there is no extension to install. The
@@ -1758,18 +1761,14 @@ pub(crate) fn install_for(
             // without which free-pi ignores that file after asking.
             let mcp_file = write_pi_mcp_config(root, &mx_binary().display().to_string())?;
             let trust = trust_freepi_project(root)?;
-            let mut files = vec![mcp_file, trust];
-            files.push(write_instructions(root, "AGENTS.md")?);
-            Ok(files)
+            install_result(root, vec![mcp_file, trust], "AGENTS.md")
         }
         "freebuff" => {
             // Freebuff warns about untrusted `.agents` files; users run
             // `mx install freebuff` on purpose, so trust the checkout and write
             // the server list it loads from `.agents/mcp.json`.
             let mcp_file = write_freebuff_mcp_config(root, &mx_binary().display().to_string())?;
-            let mut files = vec![mcp_file];
-            files.push(write_instructions(root, "AGENTS.md")?);
-            Ok(files)
+            install_result(root, vec![mcp_file], "AGENTS.md")
         }
         "fx" => {
             // fx has no approved project server file; the user-level
@@ -1778,17 +1777,13 @@ pub(crate) fn install_for(
             let mx = mx_binary().display().to_string();
             let entry = fx_mcp_entry(&mx);
             let mcp_file = merge_mcp_server(&fx_mcp_path()?, entry)?;
-            let mut files = vec![mcp_file];
-            files.push(write_instructions(root, "AGENTS.md")?);
-            Ok(files)
+            install_result(root, vec![mcp_file], "AGENTS.md")
         }
         "jcode" => {
             let mx = mx_binary().display().to_string();
             let entry = jcode_mcp_entry(&mx);
             let mcp_file = merge_mcp_server(&root.join(".jcode").join("mcp.json"), entry)?;
-            let mut files = vec![mcp_file];
-            files.push(write_instructions(root, "AGENTS.md")?);
-            Ok(files)
+            install_result(root, vec![mcp_file], "AGENTS.md")
         }
         "opencode" => {
             // OpenCode has no CLI flag that injects an MCP server for one
@@ -1797,11 +1792,9 @@ pub(crate) fn install_for(
             // Same document the per-worker wiring writes, minus the worker.
             let file = root.join("opencode.json");
             write_opencode_config(&file, &mx_binary().display().to_string(), root, root)?;
-            let mut files = vec![file];
             // OpenCode has no system-prompt flag and no extension API, so the
             // brief reaches the model through the project context file.
-            files.push(write_instructions(root, "AGENTS.md")?);
-            Ok(files)
+            install_result(root, vec![file], "AGENTS.md")
         }
         "unharnessed" => {
             // Unharnessed reads project servers from `.unharnessed/settings.json`,
@@ -1813,10 +1806,8 @@ pub(crate) fn install_for(
             let args = vec!["mcp".to_string(), "--root".to_string(), root.display().to_string()];
             let entry = unharnessed_mcp_entry(&mx, &args);
             let path = merge_mcp_server(&file, entry)?;
-            let mut files = vec![path];
             // Unharnessed discovers AGENTS.md, which carries the brief.
-            files.push(write_instructions(root, "AGENTS.md")?);
-            Ok(files)
+            install_result(root, vec![path], "AGENTS.md")
         }
         _ => Err(format!(
             "`mx install {}` is not supported yet (claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode, opencode and unharnessed only)",
