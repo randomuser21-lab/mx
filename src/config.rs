@@ -442,6 +442,15 @@ impl Default for Config {
     }
 }
 
+/// Layer one optional onto a target: a `Some` from the overlay replaces the
+/// value, a `None` leaves the existing value untouched. This is the whole of
+/// config layering for a single field.
+fn overlay<T>(target: &mut T, layer: Option<T>) {
+    if let Some(v) = layer {
+        *target = v;
+    }
+}
+
 impl Config {
     pub fn load(project_root: &Path) -> Result<Config, String> {
         let mut cfg = Config::default();
@@ -460,74 +469,31 @@ impl Config {
     }
 
     fn apply(&mut self, layer: Layer) {
-        if let Some(v) = layer.general.default_harness {
-            self.general.default_harness = v;
-        }
-        if let Some(v) = layer.general.return_key {
-            self.general.return_key = v;
-        }
-        if let Some(v) = layer.general.status_hint {
-            self.general.status_hint = v;
-        }
-        if let Some(v) = layer.general.session_prefix {
-            self.general.session_prefix = v;
-        }
-        if let Some(v) = layer.general.orchestrator_session {
-            self.general.orchestrator_session = v;
-        }
-        if let Some(v) = layer.general.socket {
-            self.general.socket = v;
-        }
-        if let Some(v) = layer.general.brief {
-            self.general.brief = v;
-        }
-        if let Some(v) = layer.general.brief_extra {
-            self.general.brief_extra = v;
-        }
-        if let Some(v) = layer.general.max_depth {
-            self.general.max_depth = v;
-        }
-        if let Some(v) = layer.general.restore_on_start {
-            self.general.restore_on_start = v;
-        }
-        if let Some(v) = layer.general.default_sandbox {
-            self.general.default_sandbox = v;
-        }
+        let g = &mut self.general;
+        overlay(&mut g.default_harness, layer.general.default_harness);
+        overlay(&mut g.return_key, layer.general.return_key);
+        overlay(&mut g.status_hint, layer.general.status_hint);
+        overlay(&mut g.session_prefix, layer.general.session_prefix);
+        overlay(&mut g.orchestrator_session, layer.general.orchestrator_session);
+        overlay(&mut g.socket, layer.general.socket);
+        overlay(&mut g.brief, layer.general.brief);
+        overlay(&mut g.brief_extra, layer.general.brief_extra);
+        overlay(&mut g.max_depth, layer.general.max_depth);
+        overlay(&mut g.restore_on_start, layer.general.restore_on_start);
+        overlay(&mut g.default_sandbox, layer.general.default_sandbox);
         for h in layer.harnesses {
             if let Some(existing) = self.harnesses.iter_mut().find(|x| x.name == h.name) {
-                if let Some(v) = h.label {
-                    existing.label = v;
-                }
-                if let Some(v) = h.command {
-                    existing.command = v;
-                }
-                if let Some(v) = h.args {
-                    existing.args = v;
-                }
-                if let Some(v) = h.prompt {
-                    existing.prompt = v;
-                }
-                if let Some(v) = h.brief_args {
-                    existing.brief_args = v;
-                }
-                if let Some(v) = h.resume_args {
-                    existing.resume_args = v;
-                }
-                if let Some(v) = h.model_args {
-                    existing.model_args = v;
-                }
-                if let Some(v) = h.models {
-                    existing.models = v;
-                }
-                if let Some(v) = h.models_command {
-                    existing.models_command = v;
-                }
-                if let Some(v) = h.models_json_key {
-                    existing.models_json_key = v;
-                }
-                if let Some(v) = h.enabled {
-                    existing.enabled = v;
-                }
+                overlay(&mut existing.label, h.label);
+                overlay(&mut existing.command, h.command);
+                overlay(&mut existing.args, h.args);
+                overlay(&mut existing.prompt, h.prompt);
+                overlay(&mut existing.brief_args, h.brief_args);
+                overlay(&mut existing.resume_args, h.resume_args);
+                overlay(&mut existing.model_args, h.model_args);
+                overlay(&mut existing.models, h.models);
+                overlay(&mut existing.models_command, h.models_command);
+                overlay(&mut existing.models_json_key, h.models_json_key);
+                overlay(&mut existing.enabled, h.enabled);
             } else {
                 let command = h.command.unwrap_or_else(|| h.name.clone());
                 self.harnesses.push(Harness {
@@ -548,42 +514,18 @@ impl Config {
         }
         for s in layer.sandboxes {
             if let Some(existing) = self.sandboxes.iter_mut().find(|x| x.name == s.name) {
-                if let Some(v) = s.command {
-                    existing.command = v;
-                }
-                if let Some(v) = s.read_only {
-                    existing.read_only = v;
-                }
-                if let Some(v) = s.writable {
-                    existing.writable = v;
-                }
-                if let Some(v) = s.network {
-                    existing.network = v;
-                }
-                if let Some(v) = s.allow_domains {
-                    existing.allow_domains = v;
-                }
-                if let Some(v) = s.loopback {
-                    existing.loopback = v;
-                }
-                if let Some(v) = s.devices {
-                    existing.devices = v;
-                }
-                if let Some(v) = s.unshare_user {
-                    existing.unshare_user = v;
-                }
-                if let Some(v) = s.unshare_cgroup {
-                    existing.unshare_cgroup = v;
-                }
-                if let Some(v) = s.mask_sockets {
-                    existing.mask_sockets = v;
-                }
-                if let Some(v) = s.protect_repo {
-                    existing.protect_repo = v;
-                }
-                if let Some(v) = s.extra_args {
-                    existing.extra_args = v;
-                }
+                overlay(&mut existing.command, s.command);
+                overlay(&mut existing.read_only, s.read_only);
+                overlay(&mut existing.writable, s.writable);
+                overlay(&mut existing.network, s.network);
+                overlay(&mut existing.allow_domains, s.allow_domains);
+                overlay(&mut existing.loopback, s.loopback);
+                overlay(&mut existing.devices, s.devices);
+                overlay(&mut existing.unshare_user, s.unshare_user);
+                overlay(&mut existing.unshare_cgroup, s.unshare_cgroup);
+                overlay(&mut existing.mask_sockets, s.mask_sockets);
+                overlay(&mut existing.protect_repo, s.protect_repo);
+                overlay(&mut existing.extra_args, s.extra_args);
             } else {
                 self.sandboxes.push(Sandbox {
                     command: s.command.unwrap_or_else(|| "bwrap".to_string()),
@@ -969,26 +911,24 @@ fn apply_value(
     line_no: usize,
 ) -> Result<(), String> {
     let key = unquote(raw_key.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
+    // Each helper parses `value` and tags any error with its line, so the match
+    // arms below read as `field = Some(kind(value)?)` without repeating the
+    // `map_err` boilerplate.
     let string = |v: &str| parse_string(v).map_err(|e| format!("line {}: {}", line_no, e));
+    let boolean = |v: &str| parse_bool(v).map_err(|e| format!("line {}: {}", line_no, e));
+    let array = |v: &str| parse_array(v).map_err(|e| format!("line {}: {}", line_no, e));
+    let network = |v: &str| parse_network(v).map_err(|e| format!("line {}: {}", line_no, e));
     match section {
         Section::General => {
             let g = &mut layer.general;
             match key.as_str() {
                 "default_harness" => g.default_harness = Some(string(value)?),
                 "return_key" => g.return_key = Some(string(value)?),
-                "status_hint" => {
-                    g.status_hint = Some(
-                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
+                "status_hint" => g.status_hint = Some(boolean(value)?),
                 "session_prefix" => g.session_prefix = Some(string(value)?),
                 "orchestrator_session" => g.orchestrator_session = Some(string(value)?),
                 "socket" => g.socket = Some(string(value)?),
-                "brief" => {
-                    g.brief = Some(
-                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
+                "brief" => g.brief = Some(boolean(value)?),
                 "brief_extra" => g.brief_extra = Some(string(value)?),
                 "max_depth" => {
                     g.max_depth = Some(
@@ -998,12 +938,7 @@ fn apply_value(
                             .map_err(|_| format!("line {}: max_depth must be a number", line_no))?,
                     )
                 }
-                "restore_on_start" => {
-                    g.restore_on_start = Some(
-                        parse_bool(value)
-                            .map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
+                "restore_on_start" => g.restore_on_start = Some(boolean(value)?),
                 "default_sandbox" => g.default_sandbox = Some(string(value)?),
                 other => {
                     return Err(format!(
@@ -1021,24 +956,11 @@ fn apply_value(
                 .expect("sandbox section exists");
             match key.as_str() {
                 "command" => s.command = Some(string(value)?),
-                "read_only" => {
-                    s.read_only = Some(
-                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "writable" => {
-                    s.writable = Some(
-                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "network" => {
-                    s.network = Some(
-                        parse_network(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
+                "read_only" => s.read_only = Some(array(value)?),
+                "writable" => s.writable = Some(array(value)?),
+                "network" => s.network = Some(network(value)?),
                 "allow_domains" => {
-                    let domains = parse_array(value)
-                        .map_err(|e| format!("line {}: {}", line_no, e))?;
+                    let domains = array(value)?;
                     // A typo in a host name must fail here, with its line,
                     // rather than producing a filter that allows nothing.
                     for domain in &domains {
@@ -1048,8 +970,7 @@ fn apply_value(
                     s.allow_domains = Some(domains);
                 }
                 "loopback" => {
-                    let values = parse_array(value)
-                        .map_err(|e| format!("line {}: {}", line_no, e))?;
+                    let values = array(value)?;
                     let mut ports = Vec::with_capacity(values.len());
                     for raw in &values {
                         // A port list is never placeholder-expanded: it is not
@@ -1060,36 +981,12 @@ fn apply_value(
                     }
                     s.loopback = Some(ports);
                 }
-                "devices" => {
-                    s.devices = Some(
-                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "unshare_user" => {
-                    s.unshare_user = Some(
-                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "unshare_cgroup" => {
-                    s.unshare_cgroup = Some(
-                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "mask_sockets" => {
-                    s.mask_sockets = Some(
-                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "protect_repo" => {
-                    s.protect_repo = Some(
-                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "extra_args" => {
-                    s.extra_args = Some(
-                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
+                "devices" => s.devices = Some(boolean(value)?),
+                "unshare_user" => s.unshare_user = Some(boolean(value)?),
+                "unshare_cgroup" => s.unshare_cgroup = Some(boolean(value)?),
+                "mask_sockets" => s.mask_sockets = Some(boolean(value)?),
+                "protect_repo" => s.protect_repo = Some(boolean(value)?),
+                "extra_args" => s.extra_args = Some(array(value)?),
                 other => {
                     return Err(format!(
                         "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, allow_domains, loopback, devices, unshare_user, unshare_cgroup, mask_sockets, protect_repo, extra_args)",
@@ -1107,43 +1004,15 @@ fn apply_value(
             match key.as_str() {
                 "label" => h.label = Some(string(value)?),
                 "command" => h.command = Some(string(value)?),
-                "args" => {
-                    h.args = Some(
-                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
+                "args" => h.args = Some(array(value)?),
                 "prompt" => h.prompt = Some(string(value)?),
-                "brief_args" => {
-                    h.brief_args = Some(
-                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "resume_args" => {
-                    h.resume_args = Some(
-                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "model_args" => {
-                    h.model_args = Some(
-                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "models" => {
-                    h.models = Some(
-                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
-                "models_command" => {
-                    h.models_command = Some(
-                        parse_array(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
+                "brief_args" => h.brief_args = Some(array(value)?),
+                "resume_args" => h.resume_args = Some(array(value)?),
+                "model_args" => h.model_args = Some(array(value)?),
+                "models" => h.models = Some(array(value)?),
+                "models_command" => h.models_command = Some(array(value)?),
                 "models_json_key" => h.models_json_key = Some(string(value)?),
-                "enabled" => {
-                    h.enabled = Some(
-                        parse_bool(value).map_err(|e| format!("line {}: {}", line_no, e))?,
-                    )
-                }
+                "enabled" => h.enabled = Some(boolean(value)?),
                 other => {
                     return Err(format!(
                         "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args, resume_args, model_args, models, models_command, models_json_key, enabled)",
