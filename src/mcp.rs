@@ -320,16 +320,17 @@ impl Server {
                 model,
             },
         )?;
+        let parent_label = if self.agent.is_empty() {
+            "the orchestrator".to_string()
+        } else {
+            crate::util::display_safe(&self.agent, false)
+        };
         Ok(format!(
             "Started `{}` in session {} using {}. It appears under {} in the dashboard.",
-            spawned.agent.name,
+            crate::util::display_safe(&spawned.agent.name, false),
             spawned.agent.session,
             spawned.agent.harness,
-            if self.agent.is_empty() {
-                "the orchestrator"
-            } else {
-                &self.agent
-            }
+            parent_label
         ))
     }
 
@@ -464,7 +465,7 @@ impl Server {
         } else {
             return Err(format!(
                 "worker `{}` has no session (status: {})",
-                a.name,
+                crate::util::display_safe(&a.name, false),
                 a.status_label()
             ));
         };
@@ -489,7 +490,7 @@ impl Server {
         // has_session stays true for a dead pane (remain-on-exit),
         // which sent keys into a harness that was already gone.
         if !crate::worker::tmux_for(&a).session_live(&a.session) {
-            return Err(format!("worker `{}` is not running", name));
+            return Err(format!("worker `{}` is not running", crate::util::display_safe(&name, false)));
         }
         // Same locked send the CLI uses: send_text + status write
         // must not interleave with a concurrent kill, which would
@@ -498,7 +499,7 @@ impl Server {
         // able to tell its children apart, and an empty `from` made
         // every child anonymous.
         worker::send_as(&self.root, &self.tmux, &name, &self.agent, &message)?;
-        Ok(format!("Message sent to `{}`.", name))
+        Ok(format!("Message sent to `{}`.", crate::util::display_safe(&name, false)))
     }
 
     fn message_parent(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
@@ -512,10 +513,10 @@ impl Server {
         let parent = self.parent.clone();
         let a = find(&self.root, &parent)?;
         if !crate::worker::tmux_for(&a).session_live(&a.session) {
-            return Err(format!("parent `{}` is not running", parent));
+            return Err(format!("parent `{}` is not running", crate::util::display_safe(&parent, false)));
         }
         worker::send_as(&self.root, &self.tmux, &parent, &self.agent, &message)?;
-        Ok(format!("Message sent to parent `{}`.", parent))
+        Ok(format!("Message sent to parent `{}`.", crate::util::display_safe(&parent, false)))
     }
 
     fn message_children(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
@@ -555,12 +556,19 @@ impl Server {
                 // A dead child is a delivery failure, not something to
                 // skip silently: a broadcast to nobody must not look
                 // like a success.
-                failed.push(format!("{}: not running", child.name));
+                failed.push(format!(
+                    "{}: not running",
+                    crate::util::display_safe(&child.name, false)
+                ));
                 continue;
             }
             match worker::send_as(&self.root, &self.tmux, &child.name, &self.agent, &message) {
-                Ok(_) => sent.push(child.name),
-                Err(e) => failed.push(format!("{}: {}", child.name, e)),
+                Ok(_) => sent.push(crate::util::display_safe(&child.name, false)),
+                Err(e) => failed.push(format!(
+                    "{}: {}",
+                    crate::util::display_safe(&child.name, false),
+                    e
+                )),
             }
         }
         let report = format!(
@@ -611,12 +619,22 @@ impl Server {
             if result.delivered.is_empty() {
                 "none".to_string()
             } else {
-                result.delivered.join(", ")
+                result
+                    .delivered
+                    .iter()
+                    .map(|n| crate::util::display_safe(n, false))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             },
             if result.failed.is_empty() {
                 "none".to_string()
             } else {
-                result.failed.join("; ")
+                result
+                    .failed
+                    .iter()
+                    .map(|n| crate::util::display_safe(n, false))
+                    .collect::<Vec<_>>()
+                    .join("; ")
             }
         );
         if result.delivered.is_empty() {
@@ -644,7 +662,7 @@ impl Server {
             ));
         }
         worker::set_status(&self.root, &name, &status)?;
-        Ok(format!("{} is now {}.", name, status))
+        Ok(format!("{} is now {}.", crate::util::display_safe(&name, false), status))
     }
 
     fn wait_workers(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
@@ -770,7 +788,7 @@ impl Server {
 }
 
 fn find(root: &Path, name: &str) -> Result<registry::Worker, String> {
-    registry::find(root, name)?.ok_or_else(|| format!("unknown worker `{}`", name))
+    registry::find(root, name)?.ok_or_else(|| format!("unknown worker `{}`", crate::util::display_safe(name, false)))
 }
 
 /// Format a worker report with record fields treated as untrusted display
@@ -912,7 +930,7 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
         // that hid sandbox and mx_tools told agents the feature was missing
         // and sent them into mx's source tree to check.
         spawn_worker.as_str(),
-        r#"{"name":"spawn_team","description":"Start several workers at once for one objective: one call, one batch, one report naming which members were created and which were not. Use it instead of calling spawn_worker in a loop when the work is a fan-out. Every member is checked before the first session starts, so a bad name, a duplicate, an unknown harness or a Prime worker fails the whole call; a failure after that point leaves the earlier members running and says so in `failed`.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Shared objective for the whole team: the text of .mx/objectives/NAME.md is folded into every member's brief. Write one with `mx objective write NAME TEXT`."},"directory":{"type":"string","description":"Working directory shared by every member (default: the project root)"},"sandbox":{"type":"string","description":"Sandbox profile for every member, or none"},"mx_tools":{"type":"string","description":"mx tool policy for every member; a member may override it with its own narrower value"},"harness":{"type":"string","description":"Harness for every member that names none (default: general.default_harness)"},"workers":{"type":"array","description":"One entry per worker","items":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, unique inside the team"},"task":{"type":"string","description":"What this member must do"},"harness":{"type":"string","description":"Harness name (default: general.default_harness)"},"mx_tools":{"type":"string","description":"Narrower mx tool policy for this member only"}},"required":["name","task"]}}},"required":["workers"]}}"#,
+        r#"{"name":"spawn_team","description":"Start several workers at once for one objective: one call, one batch, one report naming which members were created and which were not. Use it instead of calling spawn_worker in a loop when the work is a fan-out. Every member is checked before the first session starts, so a bad name, a duplicate, an unknown harness or a Prime worker fails the whole call; a failure after that point leaves the earlier members running and says so in `failed`.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Shared objective for the whole team: the text of .mx/objectives/NAME.md is folded into every member's brief. Write one with `mx objective write NAME TEXT`."},"directory":{"type":"string","description":"Working directory shared by every member (default: the project root)"},"sandbox":{"type":"string","description":"Sandbox profile for every member, or none"},"mx_tools":{"type":"string","description":"mx tool policy for every member; a member may override it with its own narrower value"},"harness":{"type":"string","description":"Harness for every member that names none (default: general.default_harness)"},"workers":{"type":"array","description":"One entry per worker","items":{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, unique inside the team"},"task":{"type":"string","description":"What this member must do"},"harness":{"type":"string","description":"Harness name (default: general.default_harness)"},"model":{"type":"string","description":"Model pinned on this member's harness command line (see list_models); omit for the harness default. Refused when the member's harness config has no model_args."},"mx_tools":{"type":"string","description":"Narrower mx tool policy for this member only"}},"required":["name","task"]}}},"required":["workers"]}}"#,
         r#"{"name":"wait_workers","description":"Wait for workers to finish, server-side, up to timeout_seconds. Use this instead of calling list_workers in a loop. names picks workers explicitly; every selector (names/objective/parent) starts with idle settling off, so a quiet model that is still running is never reported as finished.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"},"description":"Worker names to wait for; omit to wait for every worker"},"objective":{"type":"string","description":"Wait for every worker of this objective, resolved on each check so a worker spawned mid-wait joins"},"parent":{"type":"string","description":"Wait for the direct children of this worker name; an empty string waits for the root workers"},"idle_settle":{"type":"boolean","description":"Treat stable terminal output as an early end to the wait after a few seconds. Defaults to false for any explicit selector (names/objective/parent), true only when no selector is given. Idle workers are reported as pending, never as finished."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":45}}}}"#,
         r#"{"name":"list_workers","description":"List mx workers with their status, harness, session and parent. Returns JSON.","inputSchema":{"type":"object","properties":{"objective":{"type":"string","description":"Keep only the workers of this shared objective"},"parent":{"type":"string","description":"Keep only the workers whose parent is this worker; use an empty string for the root workers"}}}}"#,
         r#"{"name":"list_models","description":"List the model names a harness offers, from its models_command when configured else its static models list. Pass harness, or omit it for general.default_harness. Returns JSON: {\"harness\":...,\"models\":[...]}","inputSchema":{"type":"object","properties":{"harness":{"type":"string","description":"Configured harness name; omit for the default harness"}}}}"#,
