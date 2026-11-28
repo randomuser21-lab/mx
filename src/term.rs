@@ -350,12 +350,19 @@ pub enum Key {
 #[derive(Default)]
 pub struct KeyParser {
     buf: Vec<u8>,
-    /// Inside a bracketed paste: drop every byte until ESC[201~.
+    /// Inside a bracketed paste: drop every byte until ESC[201~. Bounded by
+    /// [`PASTE_MAX`], because a start marker whose end never arrives (a paste
+    /// cut by a suspend/resume) would otherwise mute the keyboard for good.
     pasting: bool,
+    /// Bytes dropped since the paste started, for that bound.
+    pasted: usize,
 }
 
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+/// A paste longer than this without its end marker is abandoned: no real
+/// paste is this big, and staying muted is worse than resuming mid-stream.
+const PASTE_MAX: usize = 1 << 20;
 
 impl KeyParser {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Key> {
@@ -404,6 +411,16 @@ impl KeyParser {
                         let seq = self.buf[2..=i].to_vec();
                         self.buf.drain(..=i);
                         return Some(Ok(map_csi(&seq)));
+                    }
+                    // A byte that cannot continue a CSI sequence means the
+                    // introducer was stray (a mouse report, an escape the
+                    // terminal sent while we were away). Drop the ESC and
+                    // re-parse from the next byte, so a following `q` still
+                    // reaches the dashboard instead of being swallowed by a
+                    // sequence that never terminates.
+                    if !matches!(self.buf[i], b'0'..=b'?') {
+                        self.buf.remove(0);
+                        return Some(Ok(Key::Esc));
                     }
                     i += 1;
                 }
@@ -483,6 +500,14 @@ impl KeyParser {
         if let Some(pos) = find_bytes(&self.buf, PASTE_END) {
             self.buf.drain(..pos + PASTE_END.len());
             self.pasting = false;
+            self.pasted = 0;
+            return Some(Err(()));
+        }
+        self.pasted += self.buf.len();
+        if self.pasted >= PASTE_MAX {
+            self.buf.clear();
+            self.pasting = false;
+            self.pasted = 0;
             return Some(Err(()));
         }
         let keep = (1..PASTE_END.len())
@@ -580,6 +605,27 @@ mod tests {
         let mut p = KeyParser::default();
         let keys = p.push(b"\x1b[200~x X r d q\x1b[201~");
         assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn a_stray_csi_does_not_swallow_the_next_key() {
+        let mut p = KeyParser::default();
+        // A mouse report or an escape left by a tmux attach: the sequence has
+        // no final byte, so the old parser parked the whole buffer and every
+        // later key, `q` included, was lost.
+        let keys = p.push(b"\x1b[?1000;1;1M");
+        assert_eq!(keys, vec![Key::Unknown]);
+        assert_eq!(p.push(b"q"), vec![Key::Char('q')]);
+    }
+
+    #[test]
+    fn an_unfinished_paste_stops_muting_the_keyboard() {
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1b[200~").is_empty());
+        // The end marker never comes (paste cut by a suspend/resume). Past
+        // the bound the parser gives up instead of dropping every keystroke.
+        assert!(p.push(&vec![b'x'; PASTE_MAX]).is_empty());
+        assert_eq!(p.push(b"q"), vec![Key::Char('q')]);
     }
 
     #[test]
