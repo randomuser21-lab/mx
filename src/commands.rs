@@ -1471,8 +1471,9 @@ pub(crate) fn cmd_broadcast(root: &Path, tmux: &Tmux, args: &[String]) -> Result
     Ok(0)
 }
 
-/// The usage of `mx worker status`, printed for the one shape that is still
-/// ambiguous: no argument from the orchestrator.
+/// The usage of `mx worker status`, printed for the shapes that are still
+/// ambiguous: no argument from the orchestrator, or an option in a positional
+/// slot.
 const STATUS_USAGE: &str = "usage: mx worker status NAME (read) | mx worker status NAME STATE (write) | inside a worker: mx worker status [STATE]";
 
 /// Print one worker's state, its harness, and — when something is wrong — the
@@ -1525,6 +1526,17 @@ fn print_status(root: &Path, name: &str) -> Result<i32, String> {
 /// of the shorthand is `mx worker list --json` for that case.
 pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
+    // An option in a positional slot is a usage mistake, not a status value:
+    // `mx worker status NAME --json` used to reach `set_status` and come back
+    // as "invalid status `--json`", which reads as if the flag had been
+    // understood and only its value was wrong. Say what the flag is instead.
+    if let Some(flag) = args.iter().find(|arg| arg.starts_with('-') && arg.len() > 1) {
+        return Err(format!(
+            "`{}` is an option, not a worker name or a status\n\n{}",
+            util::display_safe(flag, false),
+            STATUS_USAGE
+        ));
+    }
     let env_agent = env_agent();
     let write = match (args.first(), args.get(1), env_agent.as_deref()) {
         (Some(a), Some(s), _) => Some((a.clone(), s.clone())),
@@ -1555,12 +1567,35 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// The `ok` value carried by `--ok=` / `--fail=`: only `true` and `false`
+/// (any case), and `--fail` is the negation of its value.
+///
+/// A bad value is refused by name. Falling through to "unknown option" would
+/// blame the flag for a value the caller got wrong.
+fn submit_ok_value(arg: &str, flag: &str) -> Result<bool, String> {
+    const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--stdin] [NAME]";
+    let value = &arg[flag.len() + 1..];
+    let value = if value.eq_ignore_ascii_case("true") {
+        true
+    } else if value.eq_ignore_ascii_case("false") {
+        false
+    } else {
+        return Err(format!(
+            "`{}` takes true or false, not `{}`\n\n{USAGE}",
+            flag,
+            util::display_safe(value, false)
+        ));
+    };
+    Ok(if flag == "--fail" { !value } else { value })
+}
+
 /// `mx worker submit-result`: record a structured result and set the status.
 ///
 /// Two writes, in this order: the outbox line first, then the status. A
 /// status without a line would make `wait_workers` return a worker whose
 /// result a parent can never read.
 pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
+    const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--stdin] [NAME]";
     let mut name: Option<String> = None;
     let mut ok = true;
     let mut summary: Option<String> = None;
@@ -1577,6 +1612,17 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             }
             "--fail" | "--error" => {
                 ok = false;
+                i += 1;
+            }
+            // The boolean form: a harness that always passes the flag spells
+            // "this went fine" as `--fail=false`. Rejecting it as an unknown
+            // option blamed the flag for a value it never saw.
+            other if other.starts_with("--fail=") => {
+                ok = submit_ok_value(other, "--fail")?;
+                i += 1;
+            }
+            other if other.starts_with("--ok=") => {
+                ok = submit_ok_value(other, "--ok")?;
                 i += 1;
             }
             "--stdin" => {
@@ -1607,13 +1653,19 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             }
             other if other.starts_with('-') => {
                 return Err(format!(
-                    "unknown submit-result option `{}`\n\nusage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--stdin] [NAME]",
-                    util::display_safe(other, false)
+                    "unknown submit-result option `{}`\n\n{}",
+                    util::display_safe(other, false),
+                    USAGE
                 ))
             }
             other => {
                 if name.is_some() {
-                    return Err("mx worker submit-result takes one worker name".to_string());
+                    // The name is the target, and inside a worker it is
+                    // already known: a second positional is almost always a
+                    // caller that did not know it should pass none at all.
+                    return Err(format!(
+                        "mx worker submit-result takes at most one worker name, not two; from inside a worker pass none — MX_AGENT/MX_WORKER names the caller\n\n{USAGE}"
+                    ));
                 }
                 name = Some(other.to_string());
                 i += 1;
@@ -2943,6 +2995,39 @@ mod install_tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// `mx worker status NAME --json` must not read as a status write: the
+    /// flag is not a value, and "invalid status `--json`" said it was.
+    #[test]
+    fn an_option_in_a_status_slot_is_a_usage_error() {
+        let root = Path::new("/tmp");
+        for args in [
+            strings(&["someone", "--json"]),
+            strings(&["--json"]),
+            strings(&["someone", "done", "--json"]),
+        ] {
+            let err = cmd_status(root, &args).unwrap_err();
+            assert!(err.contains("is an option, not a worker name or a status"), "{err}");
+            assert!(err.contains(STATUS_USAGE), "{err}");
+            assert!(!err.contains("invalid status"), "{err}");
+        }
+        // A real state word still reaches the status write, which is what
+        // rejects it: the flag guard must not swallow the value case.
+        let err = cmd_status(root, &strings(&["someone", "bogus"])).unwrap_err();
+        assert!(err.contains("invalid status"), "{err}");
+    }
+
+    /// `--fail=false` is the boolean spelling of "this went fine".
+    #[test]
+    fn submit_result_takes_the_boolean_form_of_ok_and_fail() {
+        assert_eq!(submit_ok_value("--fail=false", "--fail"), Ok(true));
+        assert_eq!(submit_ok_value("--fail=true", "--fail"), Ok(false));
+        assert_eq!(submit_ok_value("--ok=false", "--ok"), Ok(false));
+        assert_eq!(submit_ok_value("--ok=TRUE", "--ok"), Ok(true));
+        let err = submit_ok_value("--fail=maybe", "--fail").unwrap_err();
+        assert!(err.contains("takes true or false"), "{err}");
+        assert!(err.contains("maybe"), "{err}");
     }
 
     #[test]

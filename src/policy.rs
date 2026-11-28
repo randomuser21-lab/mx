@@ -249,6 +249,37 @@ impl ToolPolicy {
         ))
     }
 
+    /// One line appended to a capability denial: what the caller *may* do.
+    ///
+    /// A refusal that only says "not available" is a dead end the model
+    /// retries. Naming the allowlist turns it into a redirect, and the
+    /// completion channel is named whenever the policy keeps it: a worker that
+    /// may report to its parent can always finish, whatever else it lost.
+    /// `None` when the tool is allowed, so a caller that is not being denied
+    /// gets no hint at all.
+    pub fn denial_hint(&self, tool: &str) -> Option<String> {
+        if self.allows(tool) {
+            return None;
+        }
+        let names = self.names();
+        let allowed = if names.is_empty() {
+            "allowed: none (`mx worker submit-result` and `report_feedback` stay open)".to_string()
+        } else if self.allows("message_parent") {
+            format!(
+                "allowed: {}; to report to your parent use `mx worker submit-result --ok --summary \"...\"`",
+                names.join(", ")
+            )
+        } else {
+            format!("allowed: {}", names.join(", "))
+        };
+        Some(match self.status_denial_hint() {
+            // The status write has its own, more specific redirect; keep it
+            // and append the allowlist instead of replacing it.
+            Some(status) if tool == STATUS_TOOL => format!("{status}; {allowed}"),
+            _ => allowed,
+        })
+    }
+
     /// Human-readable allowlist for error messages: "all", the allowed tool
     /// names, or "none" when a record allowed only tools this mx no longer
     /// defines. That last case is a real, empty allowlist - nothing is
@@ -436,6 +467,37 @@ mod tests {
         // A worker with no tools at all is the `none` case: it still gets the
         // completion channel named.
         assert!(ToolPolicy::parse("none").unwrap().status_denial_hint().is_some());
+    }
+
+    #[test]
+    fn a_denial_names_what_the_policy_allows() {
+        // The point of the hint: a denied tool must read as a redirect, not as
+        // a dead end. The allowlist is named, and so is the completion channel
+        // when the policy keeps it.
+        let parent_only = ToolPolicy::parse("parent-only").unwrap();
+        let hint = parent_only.denial_hint("list_workers").unwrap();
+        assert!(hint.contains("allowed: message_parent"), "{hint}");
+        assert!(hint.contains("mx worker submit-result"), "{hint}");
+        // A policy that holds the tool is not denied one.
+        assert!(parent_only.denial_hint("message_parent").is_none());
+        // Without message_parent there is no completion channel to name.
+        let reader = ToolPolicy::parse("read_worker").unwrap();
+        let hint = reader.denial_hint("spawn_worker").unwrap();
+        assert!(hint.contains("allowed: read_worker"), "{hint}");
+        assert!(!hint.contains("submit-result"), "{hint}");
+        // `none` is a real, empty allowlist: say so, and keep the two channels
+        // that no policy can close.
+        let none = ToolPolicy::parse("none").unwrap();
+        let hint = none.denial_hint("list_workers").unwrap();
+        assert!(hint.contains("allowed: none"), "{hint}");
+        assert!(hint.contains("report_feedback"), "{hint}");
+        // The status write keeps its own, more specific redirect and gains the
+        // allowlist rather than losing it.
+        let hint = parent_only.denial_hint("set_worker_status").unwrap();
+        assert!(hint.contains("mx worker status done"), "{hint}");
+        assert!(hint.contains("allowed: message_parent"), "{hint}");
+        // Unrestricted callers are never denied, so they get no hint.
+        assert!(ToolPolicy::all().denial_hint("spawn_worker").is_none());
     }
 
     #[test]
