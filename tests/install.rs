@@ -46,7 +46,10 @@ fn omp_extension_carries_the_brief_and_headless_approvals() {
     let source =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/mx-omp.ts")).unwrap();
     assert!(source.contains("MX_BRIEF"));
-    assert!(source.contains("\"killed\""));
+    assert!(
+        !source.contains("\"killed\""),
+        "killed is not a settable status; the extension must not advertise it"
+    );
     // stderr is diagnostics: merging it into stdout made `worker list --json`
     // unparseable whenever mx warned about a Prime roster.
     assert!(
