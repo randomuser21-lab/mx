@@ -522,10 +522,10 @@ export default function mxExtension(pi: ExtensionAPI) {
     name: "set_worker_status",
     label: "Set mx worker status",
     description:
-      "Set a worker status: running, waiting, done, error, paused or killed.",
+      "Set a worker status: running, waiting, done, error or paused.",
     parameters: z.object({
       name: z.string(),
-      status: z.enum(["running", "waiting", "done", "error", "paused", "killed"]),
+      status: z.enum(["running", "waiting", "done", "error", "paused"]),
     }),
     approval: { tier: "write", policy: "allow" },
     loadMode: "essential",
