@@ -30,6 +30,14 @@ pub struct Harness {
     /// for harnesses that print their catalog as JSON (OMP: one `selector`
     /// string per model object, fx: one `ids` array of names).
     pub models_json_key: String,
+    /// 1-based whitespace-separated column of `models_command` output that
+    /// holds the model name, for harnesses that print a table (unharnessed:
+    /// `provider  model  context  ...`). 0 means the output is one name per
+    /// line. Ignored when `models_json_key` is set.
+    pub models_column: usize,
+    /// Non-empty lines to drop from the top of `models_command` output before
+    /// reading it: a table's header row (unharnessed prints one).
+    pub models_skip_lines: usize,
     /// False removes the harness from this machine: spawn, restart, `mx models`
     /// and `mx doctor` act as if it were not configured.
     pub enabled: bool,
@@ -205,6 +213,8 @@ struct HarnessLayer {
     models: Option<Vec<String>>,
     models_command: Option<Vec<String>>,
     models_json_key: Option<String>,
+    models_column: Option<usize>,
+    models_skip_lines: Option<usize>,
     enabled: Option<bool>,
 }
 
@@ -248,6 +258,8 @@ impl Default for Config {
                     models: vec!["sonnet".into(), "opus".into(), "haiku".into()],
                     models_command: Vec::new(),
                     models_json_key: String::new(),
+                    models_column: 0,
+                    models_skip_lines: 0,
                     enabled: true,
                 },
                 Harness {
@@ -278,6 +290,8 @@ impl Default for Config {
                     models: Vec::new(),
                     models_command: Vec::new(),
                     models_json_key: String::new(),
+                    models_column: 0,
+                    models_skip_lines: 0,
                     enabled: true,
                 },
                 Harness {
@@ -292,6 +306,8 @@ impl Default for Config {
                     models: Vec::new(),
                     models_command: Vec::new(),
                     models_json_key: String::new(),
+                    models_column: 0,
+                    models_skip_lines: 0,
                     enabled: true,
                 },
                 Harness {
@@ -306,6 +322,8 @@ impl Default for Config {
                     models: Vec::new(),
                     models_command: Vec::new(),
                     models_json_key: String::new(),
+                    models_column: 0,
+                    models_skip_lines: 0,
                     enabled: true,
                 },
                 Harness {
@@ -325,6 +343,8 @@ impl Default for Config {
                     models: Vec::new(),
                     models_command: vec!["omp".into(), "models".into(), "--json".into()],
                     models_json_key: "selector".into(),
+                    models_column: 0,
+                    models_skip_lines: 0,
                     enabled: true,
                 },
                 Harness {
@@ -344,6 +364,8 @@ impl Default for Config {
                     models: Vec::new(),
                     models_command: Vec::new(),
                     models_json_key: String::new(),
+                    models_column: 0,
+                    models_skip_lines: 0,
                     enabled: true,
                 },
                 Harness {
@@ -362,6 +384,8 @@ impl Default for Config {
                     models: Vec::new(),
                     models_command: Vec::new(),
                     models_json_key: String::new(),
+                    models_column: 0,
+                    models_skip_lines: 0,
                     enabled: true,
                 },
                 Harness {
@@ -388,6 +412,8 @@ impl Default for Config {
                     // `models_json_key` collects in order.
                     models_command: vec!["fx".into(), "models".into(), "--json".into()],
                     models_json_key: "ids".into(),
+                    models_column: 0,
+                    models_skip_lines: 0,
                     enabled: true,
                 },
                 Harness {
@@ -409,6 +435,8 @@ impl Default for Config {
                     models: Vec::new(),
                     models_command: vec!["jcode".into(), "model".into(), "list".into()],
                     models_json_key: String::new(),
+                    models_column: 0,
+                    models_skip_lines: 0,
                     enabled: true,
                 },
                 Harness {
@@ -433,6 +461,8 @@ impl Default for Config {
                     models: Vec::new(),
                     models_command: vec!["opencode".into(), "models".into()],
                     models_json_key: String::new(),
+                    models_column: 0,
+                    models_skip_lines: 0,
                     enabled: true,
                 },
                 Harness {
@@ -453,11 +483,13 @@ impl Default for Config {
                     resume_args: vec!["--continue".into()],
                     model_args: vec!["--model".into(), "{model}".into()],
                     models: Vec::new(),
-                    // `unharnessed model list` prints a table, not one name per
-                    // line or JSON, so there is no machine-readable catalog to
-                    // collect; leave it empty and let the user pin a model.
-                    models_command: Vec::new(),
+                    // `unharnessed model list` prints a fixed-width table
+                    // (provider, model, context, ...) with a header row: the
+                    // model name is the second column, after that header.
+                    models_command: vec!["unharnessed".into(), "model".into(), "list".into()],
                     models_json_key: String::new(),
+                    models_column: 2,
+                    models_skip_lines: 1,
                     enabled: true,
                 },
             ],
@@ -520,6 +552,8 @@ impl Config {
                 overlay(&mut existing.models, h.models);
                 overlay(&mut existing.models_command, h.models_command);
                 overlay(&mut existing.models_json_key, h.models_json_key);
+                overlay(&mut existing.models_column, h.models_column);
+                overlay(&mut existing.models_skip_lines, h.models_skip_lines);
                 overlay(&mut existing.enabled, h.enabled);
             } else {
                 let command = h.command.unwrap_or_else(|| h.name.clone());
@@ -535,6 +569,8 @@ impl Config {
                     models: h.models.unwrap_or_default(),
                     models_command: h.models_command.unwrap_or_default(),
                     models_json_key: h.models_json_key.unwrap_or_default(),
+                    models_column: h.models_column.unwrap_or(0),
+                    models_skip_lines: h.models_skip_lines.unwrap_or(0),
                     enabled: h.enabled.unwrap_or(true),
                 });
             }
@@ -951,6 +987,14 @@ fn apply_value(
     let string = |v: &str| parse_string(v).map_err(|e| format!("line {}: {}", line_no, e));
     let boolean = |v: &str| parse_bool(v).map_err(|e| format!("line {}: {}", line_no, e));
     let array = |v: &str| parse_array(v).map_err(|e| format!("line {}: {}", line_no, e));
+    let column = |v: &str| {
+        v.trim().parse::<usize>().map_err(|e| {
+            format!(
+                "line {}: models_column and models_skip_lines must be 1-based numbers: {}",
+                line_no, e
+            )
+        })
+    };
     let network = |v: &str| parse_network(v).map_err(|e| format!("line {}: {}", line_no, e));
     match section {
         Section::General => {
@@ -1083,10 +1127,12 @@ fn apply_value(
                 "models" => h.models = Some(array(value)?),
                 "models_command" => h.models_command = Some(array(value)?),
                 "models_json_key" => h.models_json_key = Some(string(value)?),
+                "models_column" => h.models_column = Some(column(value)?),
+                "models_skip_lines" => h.models_skip_lines = Some(column(value)?),
                 "enabled" => h.enabled = Some(boolean(value)?),
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args, resume_args, model_args, models, models_command, models_json_key, enabled)",
+                        "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args, resume_args, model_args, models, models_command, models_json_key, models_column, models_skip_lines, enabled)",
                         line_no, display_safe(other, false), display_safe(name, false)
                     ))
                 }
@@ -1862,6 +1908,8 @@ mod tests {
             models: vec![],
             models_command: vec![],
             models_json_key: String::new(),
+            models_column: 0,
+            models_skip_lines: 0,
             enabled: true,
         };
         let vars = Vars {
@@ -2233,6 +2281,16 @@ mod tests {
             vec!["fx", "models", "--json"]
         );
         assert_eq!(cfg.harness("fx").unwrap().models_json_key, "ids");
+        // unharnessed prints a table: the model is the second column, after
+        // the header row.
+        let unharnessed = cfg.harness("unharnessed").unwrap();
+        assert_eq!(unharnessed.models_column, 2);
+        assert_eq!(unharnessed.models_skip_lines, 1);
+        assert_eq!(
+            unharnessed.models_command,
+            vec!["unharnessed", "model", "list"]
+        );
+        assert!(unharnessed.models.is_empty());
         // jcode has no positional prompt and no usable resume flag.
         assert_eq!(cfg.harness("jcode").unwrap().prompt, "");
         assert!(cfg.harness("jcode").unwrap().resume_args.is_empty());
@@ -2262,8 +2320,10 @@ mod tests {
             vec!["--append-system-prompt", "{brief}"]
         );
         assert_eq!(uh.model_args, vec!["--model", "{model}"]);
-        // `unharnessed model list` prints a table, so there is no catalog.
-        assert!(uh.models_command.is_empty());
+        // `unharnessed model list` prints a table, so the catalog is read by
+        // column after its header row; the generated file must keep both.
+        assert_eq!(uh.models_command, vec!["unharnessed", "model", "list"]);
+        assert_eq!((uh.models_column, uh.models_skip_lines), (2, 1));
     }
 
     #[test]

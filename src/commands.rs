@@ -289,7 +289,9 @@ pub(crate) fn resolve_harness<'a>(
 /// A harness's model names: its `models_command` output when configured and
 /// non-empty, else its static list. A `models_json_key` turns the output into
 /// JSON and collects that object key in document order (OMP's `models --json`
-/// prints a table of objects, each with a `selector`).
+/// prints a table of objects, each with a `selector`); a `models_column` reads
+/// that field from each line of a text table (unharnessed), after dropping
+/// `models_skip_lines` header lines.
 pub(crate) fn harness_models(harness: &crate::config::Harness) -> Result<Vec<String>, String> {
     if harness.models_command.is_empty() {
         return Ok(harness.models.clone());
@@ -297,20 +299,42 @@ pub(crate) fn harness_models(harness: &crate::config::Harness) -> Result<Vec<Str
     let Some(stdout) = run_models_command(&harness.models_command)? else {
         return Ok(harness.models.clone());
     };
-    let models = if harness.models_json_key.is_empty() {
+    let models = if !harness.models_json_key.is_empty() {
+        json_key_values(&stdout, &harness.models_json_key)
+    } else if harness.models_column > 0 {
+        table_column(&stdout, harness.models_column, harness.models_skip_lines)
+    } else {
         stdout
             .lines()
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
-    } else {
-        json_key_values(&stdout, &harness.models_json_key)
     };
     Ok(if models.is_empty() {
         harness.models.clone()
     } else {
         models
     })
+}
+
+/// The `column`-th whitespace-separated field of each line, for harnesses that
+/// print a table instead of one name per line. `skip` drops that many leading
+/// lines (the header row). A line without such a field is ignored, and a name
+/// already collected is not repeated.
+fn table_column(text: &str, column: usize, skip: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines().skip(skip) {
+        let Some(value) = column
+            .checked_sub(1)
+            .and_then(|index| line.split_whitespace().nth(index))
+        else {
+            continue;
+        };
+        if !out.iter().any(|seen| seen == value) {
+            out.push(value.to_string());
+        }
+    }
+    out
 }
 
 /// Every string value stored under `key` in a JSON document, in document

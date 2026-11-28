@@ -743,11 +743,16 @@ from its static models list in .mx/config.toml:
   models = ["sonnet", "opus", "haiku"]     # static names for mx models
   models_command = ["some-cli", "models"]  # or ask the harness itself
   models_json_key = "selector"             # when that command prints JSON
+  models_column = 2                         # ... or the name's column in a table
+  models_skip_lines = 1                     # table header rows to drop first
   enabled = false                          # hide the harness on this machine
 
 models_json_key collects that object key from the command's JSON output, in
 document order (OMP: `omp models --json`). `enabled = false` removes a harness
 from spawn, restart, `mx models` and `mx doctor` without editing built-ins.
+models_column reads that 1-based whitespace-separated field from each line, and
+models_skip_lines drops that many leading lines (a header row). Both are
+ignored when models_json_key is set.
 Pin a model with `mx worker spawn --model NAME`; a harness without model_args
 refuses the flag instead of ignoring it.
 "#;

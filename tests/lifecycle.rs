@@ -1093,6 +1093,29 @@ fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
     assert!(err.contains("claude"), "{err}");
 }
 
+/// A harness that prints a table is read by column: the header row is dropped
+/// and only the model field is kept.
+#[test]
+fn models_reads_a_table_by_column() {
+    let p = Project::new("models-table");
+    write_config(&p.dir);
+    let config = p.dir.join(".mx/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "\n[harnesses.tabled]\ncommand = \"echo\"\nprompt = \"\"\n\
+         models_command = [\"printf\", \"provider  model  context\\\\novh-proxy  kilo:a/free  1.0M\\\\novh-proxy  kilo:b/free  256K\\\\n\"]\n\
+         models_column = 2\n\
+         models_skip_lines = 1\n",
+    );
+    fs::write(&config, text).unwrap();
+    let (ok, out, err) = p.run(&["models", "tabled", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        out.trim(),
+        r#"{"harness":"tabled","models":["kilo:a/free","kilo:b/free"]}"#
+    );
+}
+
 /// `killed` is a closed session, not a label: a status write that only renamed
 /// the record left a live harness the dashboard still showed as a session.
 #[test]
