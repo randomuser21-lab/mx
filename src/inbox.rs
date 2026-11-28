@@ -336,11 +336,22 @@ pub fn remove_cursor(root: &Path, name: &str) -> Result<(), String> {
 /// entry point and the dashboard reads many workers per refresh.
 static CURSORS_GC: AtomicBool = AtomicBool::new(false);
 
+/// A cursor is reapable only once it is old: a fresh cursor may belong to a
+/// worker whose record is not listed yet (or a test fixture) and must not be
+/// mistaken for an orphan.
+fn cursor_is_stale(path: &Path) -> bool {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|age| age > MAX_AGE).unwrap_or(false))
+        .unwrap_or(false)
+}
 /// Drop `.inbox.cursor` / `.messages.cursor` files whose stem has no matching
 /// record. A crash between `kill --forget` and the cursor removal (or a record
 /// removed by an older version) otherwise leaves a cursor no reader will ever
 /// consult. The live stems come from one listing; anything not in that set is
 /// an orphan.
+
 pub fn gc_cursors(root: &Path) {
     if CURSORS_GC.swap(true, Ordering::Relaxed) {
         return;
@@ -367,7 +378,7 @@ pub fn gc_cursors(root: &Path) {
             .iter()
             .find_map(|suffix| name.strip_suffix(suffix));
         if let Some(stem) = stem {
-            if !live.contains(stem) {
+            if !live.contains(stem) && cursor_is_stale(path) {
                 let _ = fs::remove_file(path);
             }
         }
