@@ -297,7 +297,7 @@ the previous dashboard produced no frame at all within 6 s.
   every policy so a `none` worker can still report a broken harness. Its file is
   machine-wide (`XDG_DATA_HOME`, else `~/.local/share`, overridable by
   `MX_FEEDBACK_FILE`), never inside a project's `.mx`.
-- **Static help is the interface.** A missing flag is answered by `src/main.rs`
+- **Static help is the interface.** A missing flag is answered by `src/help.rs`
   help text, not by guessing from the parser. Update both together.
 - **Status transitions live only in `worker.rs`.** Persistable statuses:
   `running`, `waiting`, `done`, `error`, `paused`, `killed`; `exited` is
@@ -433,7 +433,7 @@ map. Do not open a 2000-line file whole to find one function.
 - `docs/dev-workflow.md` - worktree loop, local binary, no global install,
   exploration budget, cleanup.
 - `docs/agent-tools.md` - every tool and capability a worker and its children
-  have: the ten mx tools, per-harness wiring, identity env, tool policy.
+  have: the eleven mx tools, per-harness wiring, identity env, tool policy.
 - `docs/sharp-edges.md` - verified gotchas: CLI parsing, tmux matching, slugs,
   placeholders, OMP, Prime.
 - `docs/prime-sessions.md` - Prime session identity, discovery, resume.

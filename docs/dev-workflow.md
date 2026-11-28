@@ -188,7 +188,7 @@ Rules that prevent wasted exploration:
   calls; a shared working directory moves under other commands.
 - Search before opening: `rg -n "pattern" src/ docs/ tests/` returns file and
   line, then read a window.
-- The authoritative CLI contract is the static help in `src/main.rs`; a help
+- The authoritative CLI contract is the static help in `src/help.rs`; a help
   page answers "does this flag exist" faster than tracing the parser.
 - Do not re-derive the module map. `docs/architecture.md` is maintained for
   exactly this.
