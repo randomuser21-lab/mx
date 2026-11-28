@@ -4,6 +4,7 @@ use crate::tmux::Tmux;
 use crate::util::{display_safe, random_id, truncate_slug};
 use std::env;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub struct SpawnRequest {
     pub name: String,
@@ -124,6 +125,17 @@ pub fn is_finished_status(status: &str) -> bool {
 /// point where an orchestrator has already launched the next wave over a
 /// harness that stopped making progress.
 pub const STALL_AFTER_SECS: u64 = 180;
+
+/// How long `wait` keeps waiting for a requested name that no record carries
+/// before it calls the name a typo. A worker spawned by someone else while the
+/// wait runs is legitimate, so the grace period is the whole difference
+/// between "typo" and "slow spawn".
+///
+/// The seconds count is separate because the integration tests drive the
+/// shipped binary and cannot import this crate's constants; they derive their
+/// late-spawn delay from it instead of sleeping a number kept in sync by hand.
+pub const UNKNOWN_NAME_GRACE_SECS: u64 = 2;
+pub const UNKNOWN_NAME_GRACE: Duration = Duration::from_secs(UNKNOWN_NAME_GRACE_SECS);
 
 /// Liveness of one worker's harness, derived from its pane.
 ///
@@ -1029,10 +1041,8 @@ fn post_session_warnings(
 /// have released the registry flock before calling this. Returns `Ok(Some)`
 /// when the spawn should return early with the (possibly updated) record, and
 /// `Ok(None)` to fall through with any warnings appended.
-#[allow(clippy::too_many_arguments)]
 fn record_prime_identity(
     root: &Path,
-    cfg: &Config,
     harness: &crate::config::Harness,
     agent: &Worker,
     is_prime: bool,
@@ -1041,7 +1051,7 @@ fn record_prime_identity(
     if !is_prime || agent.prime_session_id.is_some() {
         return Ok(None);
     }
-    let (identity, warning) = discover_prime_identity(root, cfg, harness, agent);
+    let (identity, warning) = discover_prime_identity(root, harness, agent);
     if let Some(warning) = warning {
         warnings.push(warning);
     }
@@ -1310,7 +1320,7 @@ pub fn spawn(
     // registry flock while waiting for it.
     drop(lock);
     if let Some(spawned) =
-        record_prime_identity(root, cfg, harness, &agent, is_prime, &mut warnings)?
+        record_prime_identity(root, harness, &agent, is_prime, &mut warnings)?
     {
         return Ok(spawned);
     }
@@ -2033,14 +2043,12 @@ fn scope_label(scope: &BroadcastScope) -> String {
 /// The sends run on bounded worker threads — at most 8, never more than
 /// the targets — because every `send_text` waits out a measured 100 ms
 /// Enter gap and a wide-enough fan-out would serialise for whole seconds
-/// otherwise. Each thread runs its own [`send_as`] with its own Tmux
-/// handle; the registry lock is held per send, never across the fan-out.
+/// otherwise. The registry lock is held per send, never across the fan-out.
 ///
 /// A dead target fails its own delivery (`name: not running`) instead of
 /// shortening the list: a broadcast to nobody must not look like success.
 pub fn broadcast(
     root: &Path,
-    tmux: &Tmux,
     caller: &str,
     scope: &BroadcastScope,
     message: &str,
@@ -2099,8 +2107,7 @@ pub fn broadcast(
                         })
                     };
                     let Some((w, from)) = next else { break };
-                    let handle = tmux.clone();
-                    let outcome = send_as(root, &handle, &w.name, &from, message);
+                    let outcome = send_as(root, &w.name, &from, message);
                     collected.lock().unwrap().push((w.name.clone(), outcome));
                 });
             }
@@ -2123,7 +2130,6 @@ pub fn broadcast(
 /// row: the record stays without identity and a later refresh can retry.
 fn discover_prime_identity(
     root: &Path,
-    _cfg: &Config,
     harness: &crate::config::Harness,
     agent: &Worker,
 ) -> (Option<(PathBuf, String)>, Option<String>) {
@@ -2284,18 +2290,12 @@ pub struct RestartOptions {
     pub model: Option<String>,
 }
 
-pub fn restart(
-    root: &Path,
-    cfg: &Config,
-    tmux: &Tmux,
-    name: &str,
-    fresh: bool,
-) -> Result<Worker, String> {
+pub fn restart(root: &Path, cfg: &Config, name: &str, fresh: bool) -> Result<Worker, String> {
     let options = RestartOptions {
         fresh,
         ..RestartOptions::default()
     };
-    restart_with(root, cfg, tmux, name, options)
+    restart_with(root, cfg, name, options)
 }
 
 /// Restart a worker with the requested replacements. An omitted option keeps
@@ -2303,7 +2303,6 @@ pub fn restart(
 pub fn restart_with(
     root: &Path,
     cfg: &Config,
-    _tmux: &Tmux,
     name: &str,
     options: RestartOptions,
 ) -> Result<Worker, String> {
@@ -2697,7 +2696,7 @@ pub struct Restored {
 
 /// Recreate every worker whose tmux session vanished, parents first, so a
 /// reboot can be recovered from the state directory alone.
-pub fn restore(root: &Path, cfg: &Config, _tmux: &Tmux) -> Result<Vec<Restored>, String> {
+pub fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
     // `list` is already in tree order, so parents still come before children.
     // Sorting by the stored depth broke that for legacy records (depth 0).
     let workers = crate::registry::list(root)?;
@@ -2817,17 +2816,23 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
                 .get(&*worker.harness)
                 .expect("Prime roster loaded for this worker harness");
             if !snapshot.resident_ready {
+                // The daemon's socket is gone (or its roster is unreadable), so
+                // there is no session left to stop. That must not strand the
+                // pane and the record: the reap below is the only handle the
+                // user has on a worker whose Prime side is already gone.
                 let error = snapshot
                     .error
                     .clone()
                     .unwrap_or_else(|| "sessions --json failed".to_string());
-                return Err(format!(
-                    "cannot resolve {}'s Prime session before stop: {} (pane and record kept)",
-                    display_safe(&worker.name, false),
-                    display_safe(&error, false)
-                ));
-            }
-            if let Some(active_id) = snapshot.active_session_id(&worker) {
+                crate::log::warning(
+                    "worker kill",
+                    &format!(
+                        "cannot resolve {}'s Prime session before stop: {}; closing the pane and record anyway",
+                        display_safe(&worker.name, false),
+                        display_safe(&error, false)
+                    ),
+                );
+            } else if let Some(active_id) = snapshot.active_session_id(&worker) {
                 // If stop fails, leave both the pane and the record intact so
                 // the user can retry instead of losing the only handle on a
                 // still-running Prime agent.
@@ -3029,7 +3034,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         let _ = refresh_statuses(root, prime_cfg.as_ref(), &mut workers, true);
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &*w.name == name));
-            if !unknown.is_empty() && started.elapsed() >= std::time::Duration::from_secs(2) {
+            if !unknown.is_empty() && started.elapsed() >= UNKNOWN_NAME_GRACE {
                 return Err(unknown_wait_error(&unknown));
             }
         }
@@ -3506,13 +3511,7 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
 /// A settled worker stays settled: delivering a message to a done/error/
 /// paused/killed worker does not flip it back to running, so a broadcast to
 /// a finished team does not un-finish it and hang every wait.
-pub fn send_as(
-    root: &Path,
-    _tmux: &Tmux,
-    name: &str,
-    from: &str,
-    text: &str,
-) -> Result<Worker, String> {
+pub fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker, String> {
     if text.trim().is_empty() {
         return Err("message cannot be empty".to_string());
     }

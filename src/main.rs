@@ -284,7 +284,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         "tui" | "dashboard" => run_tui(root, tmux),
         "restore" => {
             enforce_worker_policy(&root, "restore", tail)?;
-            cmd_restore(&root, &cfg, &tmux)
+            cmd_restore(&root, &cfg)
         }
         "config" => cmd_config(&root, &cfg),
         "models" => cmd_models(&cfg, tail),
@@ -321,16 +321,16 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     cmd_spawn_team(&root, &cfg, &tmux, sub_args)
                 }
                 "open" | "attach" | "go" => cmd_open(&root, &tmux, sub_args),
-                "send" | "message" => cmd_send(&root, &tmux, sub_args),
+                "send" | "message" => cmd_send(&root, sub_args),
                 "capture" | "tail" | "read" => cmd_capture(&root, &tmux, sub_args),
                 "inbox" => cmd_inbox(&root, sub_args),
                 "messages" => cmd_messages(&root, sub_args),
-                "broadcast" => cmd_broadcast(&root, &tmux, sub_args),
+                "broadcast" => cmd_broadcast(&root, sub_args),
                 "status" => cmd_status(&root, sub_args),
                 "submit-result" | "submit_result" | "submit" => {
                     cmd_submit_result(&root, sub_args)
                 }
-                "restart" => cmd_restart(&root, &cfg, &tmux, sub_args),
+                "restart" => cmd_restart(&root, &cfg, sub_args),
                 "wait" => cmd_wait(&root, sub_args),
                 "kill" | "rm" | "delete" => cmd_kill(&root, &tmux, sub_args),
                 other => Err(format!(
@@ -355,7 +355,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         }
         "send" => {
             enforce_worker_policy(&root, "send", tail)?;
-            cmd_send(&root, &tmux, tail)
+            cmd_send(&root, tail)
         }
         "capture" | "tail" => {
             enforce_worker_policy(&root, "capture", tail)?;
@@ -369,7 +369,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         }
         "message" => {
             enforce_worker_policy(&root, "send", tail)?;
-            cmd_send(&root, &tmux, tail)
+            cmd_send(&root, tail)
         }
         "wait" => {
             enforce_worker_policy(&root, "wait", tail)?;
@@ -381,7 +381,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         }
         "restart" => {
             enforce_worker_policy(&root, "restart", tail)?;
-            cmd_restart(&root, &cfg, &tmux, tail)
+            cmd_restart(&root, &cfg, tail)
         }
         "kill" | "rm" => {
             enforce_worker_policy(&root, "kill", tail)?;

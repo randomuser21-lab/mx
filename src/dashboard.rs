@@ -155,7 +155,7 @@ fn bootstrap(
 ) -> Result<(App, Option<String>, Option<String>), String> {
     // After a reboot the tmux server is empty but the state directory is not.
     let restore_note = if cfg.general.restore_on_start {
-        match worker::restore(root, &cfg, tmux) {
+        match worker::restore(root, &cfg) {
             Ok(items) if !items.is_empty() => {
                 let failed = items.iter().filter(|i| i.result.is_err()).count();
                 Some(if failed == 0 {
@@ -658,7 +658,7 @@ fn handle_action(
             Ok(ActionFlow::Continue)
         }
         Action::Restart(name) => {
-            match worker::restart(root, &app.cfg, tmux, &name, false) {
+            match worker::restart(root, &app.cfg, &name, false) {
                 Ok(a) => app.toast = Some((format!("{} restarted", a.name), now_secs())),
                 Err(e) => {
                     log::error("dashboard restart", &e);

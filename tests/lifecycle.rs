@@ -567,10 +567,15 @@ fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
         "typo took {:?}",
         started.elapsed()
     );
-    // A worker spawned while the wait is running is accepted.
+    // A worker spawned while the wait is running is accepted. The delay is
+    // derived from the grace period the wait itself uses (a fraction of it,
+    // so the record lands strictly inside the window) rather than a number
+    // that has to be kept in sync with src/worker.rs by hand.
     let dir = p.dir.clone();
     let handle = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        std::thread::sleep(std::time::Duration::from_secs(
+            UNKNOWN_NAME_GRACE_SECS,
+        ) / 3);
         let state = std::fs::read_to_string(dir.join("sessions")).unwrap_or_default();
         std::fs::write(dir.join("sessions"), format!("{state}mx-late\n")).unwrap();
         let mut record = dir.join(".mx/workers/late-0000000000000000.json");
@@ -780,7 +785,13 @@ fn a_wedged_worker_is_stalled_in_list_json() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "wedged", "--task", "x"]);
     assert!(ok, "{err}");
     let old = (epoch_secs() - 600).to_string();
-    let (ok, json, err) = p.run_env(&["worker", "list", "--json"], &[("MX_FAKE_ACTIVITY", &old)]);
+    // MX_FAKE_CMD is what the fake tmux reports in the liveness snapshot's
+    // command column; without it the column is always the default and the
+    // "command not found" diagnosis below would quote the wrong binary.
+    let (ok, json, err) = p.run_env(
+        &["worker", "list", "--json"],
+        &[("MX_FAKE_ACTIVITY", &old), ("MX_FAKE_CMD", "definitely-not-installed-mx")],
+    );
     assert!(ok, "{err}");
     assert!(json.contains("\"health\":\"stalled\""), "{json}");
     assert!(json.contains("\"last_output_secs\":"), "{json}");
@@ -791,6 +802,20 @@ fn a_wedged_worker_is_stalled_in_list_json() {
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
     assert!(json.contains("\"health\":\"ok\""), "{json}");
+
+    // A quiet pane whose tail says the harness binary is missing is an error,
+    // and the reason names the command the liveness snapshot reported.
+    let (ok, out, err) = p.run_env(
+        &["worker", "status", "wedged"],
+        &[
+            ("MX_FAKE_ACTIVITY", &old),
+            ("MX_FAKE_CMD", "definitely-not-installed-mx"),
+            ("MX_FAKE_PANE", "zsh:1: command not found: definitely-not-installed-mx"),
+        ],
+    );
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("health error"), "{out}");
+    assert!(out.contains("definitely-not-installed-mx"), "{out}");
 }
 
 /// `deepseek-v4.1-flash-1017` is the case that was reported three times: the

@@ -498,7 +498,7 @@ impl Server {
         // Name the sender: a parent reading its message log must be
         // able to tell its children apart, and an empty `from` made
         // every child anonymous.
-        worker::send_as(&self.root, &self.tmux, &name, &self.agent, &message)?;
+        worker::send_as(&self.root, &name, &self.agent, &message)?;
         Ok(format!("Message sent to `{}`.", crate::util::display_safe(&name, false)))
     }
 
@@ -515,7 +515,7 @@ impl Server {
         if !crate::worker::tmux_for(&a).session_live(&a.session) {
             return Err(format!("parent `{}` is not running", crate::util::display_safe(&parent, false)));
         }
-        worker::send_as(&self.root, &self.tmux, &parent, &self.agent, &message)?;
+        worker::send_as(&self.root, &parent, &self.agent, &message)?;
         Ok(format!("Message sent to parent `{}`.", crate::util::display_safe(&parent, false)))
     }
 
@@ -562,7 +562,7 @@ impl Server {
                 ));
                 continue;
             }
-            match worker::send_as(&self.root, &self.tmux, &child.name, &self.agent, &message) {
+            match worker::send_as(&self.root, &child.name, &self.agent, &message) {
                 Ok(_) => sent.push(crate::util::display_safe(&child.name, false)),
                 Err(e) => failed.push(format!(
                     "{}: {}",
@@ -609,7 +609,6 @@ impl Server {
         };
         let result = crate::worker::broadcast(
             &self.root,
-            &self.tmux,
             &self.agent,
             &scope,
             &message,

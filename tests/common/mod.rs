@@ -333,6 +333,12 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The `wait` grace period for an unknown name, in whole seconds. The
+/// integration tests drive the shipped binary, so they cannot import
+/// `worker::UNKNOWN_NAME_GRACE_SECS`; this is the one place the two are tied
+/// together, and a test derives its late-spawn delay from it.
+pub const UNKNOWN_NAME_GRACE_SECS: u64 = 2;
+
 pub fn write_config(dir: &Path) {
     fs::create_dir_all(dir.join(".mx")).unwrap();
     fs::write(

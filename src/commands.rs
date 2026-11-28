@@ -21,8 +21,8 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-pub(crate) fn cmd_restore(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, String> {
-    let restored = worker::restore(root, cfg, tmux)?;
+pub(crate) fn cmd_restore(root: &Path, cfg: &Config) -> Result<i32, String> {
+    let restored = worker::restore(root, cfg)?;
     if restored.is_empty() {
         println!("No worker to restore; every live session is still running.");
         return Ok(0);
@@ -1075,7 +1075,7 @@ pub(crate) fn cmd_open(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     enter_agent(&agent, &cfg, tmux)
 }
 
-pub(crate) fn cmd_send(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+pub(crate) fn cmd_send(root: &Path, args: &[String]) -> Result<i32, String> {
     let name = args.first().ok_or("mx send needs a worker name")?;
     let text = args[1..].join(" ");
     if text.trim().is_empty() {
@@ -1088,7 +1088,7 @@ pub(crate) fn cmd_send(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     // how a parent tells several children apart, and an empty `from` made
     // every child look like the same anonymous caller.
     let from = caller_name(root).unwrap_or_default();
-    worker::send_as(root, tmux, &agent.name, &from, &text)?;
+    worker::send_as(root, &agent.name, &from, &text)?;
     Ok(0)
 }
 
@@ -1400,7 +1400,7 @@ pub(crate) fn cmd_messages(root: &Path, args: &[String]) -> Result<i32, String> 
 /// `mx worker broadcast`: one message to every live worker of a scope, with
 /// the same exclusion rule as the MCP tool (the caller and its ancestors are
 /// never targets) and the same report.
-pub(crate) fn cmd_broadcast(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+pub(crate) fn cmd_broadcast(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut objective: Option<String> = None;
     let mut parent: Option<String> = None;
     let mut message: Vec<String> = Vec::new();
@@ -1451,7 +1451,7 @@ pub(crate) fn cmd_broadcast(root: &Path, tmux: &Tmux, args: &[String]) -> Result
     // The plain CLI knows no caller identity outside a worker; the same
     // broadcast from inside a worker excludes the caller chain.
     let caller = caller_name(root).unwrap_or_default();
-    let result = worker::broadcast(root, tmux, &caller, &scope, &text)?;
+    let result = worker::broadcast(root, &caller, &scope, &text)?;
     println!(
         "Delivered to: {}. Failed: {}.",
         if result.delivered.is_empty() {
@@ -2194,7 +2194,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-pub(crate) fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
     let mut name = None;
     let mut fresh = false;
     let mut sandbox = None;
@@ -2253,7 +2253,7 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String
         mx_tools,
         model,
     };
-    let agent = worker::restart_with(root, cfg, tmux, &name, options)?;
+    let agent = worker::restart_with(root, cfg, &name, options)?;
     println!(
         "{} restarted in {}",
         util::display_safe(&agent.name, false),
@@ -2917,7 +2917,7 @@ fn enter_session(session: &str, tmux: &Tmux) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod install_tests {
+mod cli_tests {
     use super::*;
     use crate::help::{HELP, command_help, command_path, help_request, unimplemented_worker_hint};
 
