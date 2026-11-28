@@ -224,6 +224,13 @@ fn failing_tail(tmux: &Tmux, session: &str, command: &str) -> Option<String> {
 fn diagnose_tail(text: &str, command: &str) -> Option<String> {
     let tail = crate::util::sanitize_terminal_text(text);
     let lower = tail.to_lowercase();
+    // A turn the provider failed is the loop that used to leave a worker
+    // "running" for hours; surface it here so a quiet stuck pane reads as an
+    // error too. The bounded retry that ends in status=error lives in
+    // `maybe_retry_turn_failure`.
+    if let Some(reason) = turn_failure_reason(&tail) {
+        return Some(reason);
+    }
     if lower.contains("command not found") {
         return Some(format!(
             "the harness command `{}` is not installed",
@@ -279,6 +286,146 @@ fn quoted_after<'a>(lower: &'a str, word: &str) -> Option<&'a str> {
     let quote = rest.chars().next().filter(|c| *c == '\'' || *c == '"')?;
     let body = &rest[quote.len_utf8()..];
     Some(&body[..body.find(quote)?])
+}
+
+/// Default re-check interval for a worker whose last turn-failure check was
+/// clean: how long before its pane is captured again looking for a failure.
+const TURN_RECHECK_SECS: u64 = 30;
+
+/// Cap on the exponential backoff between turn-failure re-checks, so a worker
+/// is judged within seconds, never hours.
+const TURN_BACKOFF_CAP_MS: u64 = 30_000;
+
+/// Fallbacks used when no config is loaded (the CLI paths that pass `None`).
+const DEFAULT_TURN_RETRY_MAX: u32 = 3;
+const DEFAULT_TURN_RETRY_BACKOFF_MS: u64 = 1000;
+
+/// The delay before the `attempt`-th (1-based) turn-failure re-check, in
+/// milliseconds: `base * 2**(attempt-1)`, saturating and clamped to `cap_ms`.
+/// Pure so the cap and the doubling are unit-testable without a clock.
+fn backoff_delay_ms(attempt: u32, base_ms: u64, cap_ms: u64) -> u64 {
+    let exp = attempt.saturating_sub(1).min(16);
+    let factor = 1u64 << exp;
+    base_ms.saturating_mul(factor).min(cap_ms)
+}
+
+/// True once a worker has spent its whole turn-failure budget and must be
+/// marked `error` instead of retried. `max == 0` disables the retry, so the
+/// first sighting is already exhausted.
+fn turn_retry_exhausted(failures: u32, max: u32) -> bool {
+    failures >= max
+}
+
+/// The reason a pane's tail is a turn the provider failed (and the harness
+/// will keep retrying), or `None` when the tail is not a turn failure.
+///
+/// `503 all providers failed` and `turn failed` are the signatures: the
+/// provider is down, the harness prints the failure and tries again, and the
+/// pane never goes quiet, so the stall detector never fires.
+fn turn_failure_reason(text: &str) -> Option<String> {
+    let tail = crate::util::sanitize_terminal_text(text);
+    let lower = tail.to_lowercase();
+    if !lower.contains("turn failed") && !lower.contains("all providers failed") {
+        return None;
+    }
+    Some(match provider_status_code(&lower) {
+        Some(code) => format!("provider turn failed ({code}); every provider is failing"),
+        None => "provider turn failed; every provider is failing".to_string(),
+    })
+}
+
+/// The first standalone 4xx/5xx status code in an already lowercased tail, e.g.
+/// the `503` in `turn failed: 503 all providers failed`. Pure and bounded.
+fn provider_status_code(lower: &str) -> Option<&str> {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+            && (i == 0 || !bytes[i - 1].is_ascii_digit())
+            && (i + 3 == bytes.len() || !bytes[i + 3].is_ascii_digit())
+        {
+            let n = (bytes[i] - b'0') as u32 * 100
+                + (bytes[i + 1] - b'0') as u32 * 10
+                + (bytes[i + 2] - b'0') as u32;
+            if (400..=599).contains(&n) {
+                return Some(&lower[i..i + 3]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Bounded retry for a worker whose provider keeps failing a turn.
+///
+/// Captures the pane at most once per backoff interval (so a healthy worker
+/// costs one capture per [`TURN_RECHECK_SECS`], not one per refresh). On a
+/// turn failure it re-checks up to `turn_retry_max` times with exponential
+/// backoff, then sets `status = "error"` and logs the reason. A clean check
+/// clears the budget. Successful turns are never touched.
+fn maybe_retry_turn_failure(
+    root: &Path,
+    worker: &mut Worker,
+    pane: Option<&Pane>,
+    now: u64,
+    cfg: Option<&Config>,
+) {
+    let Some(pane) = pane else {
+        return;
+    };
+    // Only a live, non-terminal worker can be wedged retrying a turn.
+    if !pane.alive || is_terminal_status(&worker.status) {
+        return;
+    }
+    // Backoff gate: capture at most once per scheduled check.
+    if worker.turn_retry_at.is_some_and(|at| now < at) {
+        return;
+    }
+    let (max, base_ms) = cfg
+        .map(|c| (c.general.turn_retry_max, c.general.turn_retry_backoff_ms))
+        .unwrap_or((DEFAULT_TURN_RETRY_MAX, DEFAULT_TURN_RETRY_BACKOFF_MS));
+    let cap_ms = TURN_BACKOFF_CAP_MS.max(base_ms);
+    let text = match tmux_for(worker).capture(&worker.session, 40) {
+        Ok(text) => text,
+        Err(_) => {
+            // Cannot read the pane: try again on the normal recheck cadence.
+            worker.turn_retry_at = Some(now.saturating_add(TURN_RECHECK_SECS));
+            return;
+        }
+    };
+    match turn_failure_reason(&text) {
+        None => {
+            // Recovered, or never failing: clear the budget, recheck later.
+            worker.turn_failures = 0;
+            worker.turn_retry_at = Some(now.saturating_add(TURN_RECHECK_SECS));
+        }
+        Some(reason) => {
+            if turn_retry_exhausted(worker.turn_failures, max) {
+                worker.status = "error".into();
+                worker.health = Health::Error(reason.clone());
+                worker.turn_retry_at = None;
+                crate::log::error(
+                    &format!("{} turn failed", worker.name),
+                    &format!(
+                        "giving up after {} turn-failure re-checks: {}",
+                        worker.turn_failures, reason
+                    ),
+                );
+                // Persist so the dashboard, `mx worker list` and the MCP
+                // server all see the terminal status, not just this process.
+                if let Err(e) = crate::registry::save(root, worker) {
+                    crate::log::warning("turn-failure save", &e);
+                }
+            } else {
+                worker.turn_failures += 1;
+                let delay_ms = backoff_delay_ms(worker.turn_failures, base_ms, cap_ms);
+                worker.turn_retry_at = Some(now.saturating_add((delay_ms + 999) / 1000));
+                worker.health = Health::Error(reason);
+            }
+        }
+    }
 }
 
 /// The `statuses:` note for a worker that is not idle: `(stalled 320s)` when
@@ -908,6 +1055,8 @@ fn build_record(
         // Not in the record: a freshly spawned worker has not been judged yet.
         health: Health::Unknown,
         last_output_secs: None,
+        turn_failures: 0,
+        turn_retry_at: None,
     }
 }
 
@@ -1753,6 +1902,8 @@ mod tests {
             objective: crate::objective::slug(objective).into(),
             health: Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         }
     }
 
@@ -1943,6 +2094,63 @@ mod tests {
         // No header, or no digits after it, carries no delay.
         assert_eq!(retry_after_secs("retry later"), None);
         assert_eq!(retry_after_secs("retry-after: soon"), None);
+    }
+
+    #[test]
+    fn backoff_delay_ms_doubles_then_caps() {
+        // 1-based attempt, base 1000ms, cap 30s: 1s, 2s, 4s, 8s, ...
+        assert_eq!(backoff_delay_ms(1, 1000, 30_000), 1000);
+        assert_eq!(backoff_delay_ms(2, 1000, 30_000), 2000);
+        assert_eq!(backoff_delay_ms(3, 1000, 30_000), 4000);
+        assert_eq!(backoff_delay_ms(4, 1000, 30_000), 8000);
+        // The cap clamps the doubling instead of overflowing.
+        assert_eq!(backoff_delay_ms(10, 1000, 30_000), 30_000);
+        assert_eq!(backoff_delay_ms(u32::MAX, 1000, 30_000), 30_000);
+        // A base above the cap is clamped to the cap on the first attempt.
+        assert_eq!(backoff_delay_ms(1, 60_000, 30_000), 30_000);
+        // attempt 0 is treated as the first attempt.
+        assert_eq!(backoff_delay_ms(0, 1000, 30_000), 1000);
+    }
+
+    #[test]
+    fn turn_retry_exhausted_only_past_the_cap() {
+        assert!(!turn_retry_exhausted(0, 3));
+        assert!(!turn_retry_exhausted(2, 3));
+        assert!(turn_retry_exhausted(3, 3));
+        assert!(turn_retry_exhausted(4, 3));
+        // max 0 disables the retry: the first sighting is already exhausted.
+        assert!(turn_retry_exhausted(0, 0));
+    }
+
+    #[test]
+    fn turn_failure_reason_matches_the_provider_down_loop() {
+        assert_eq!(
+            turn_failure_reason("unharnessed turn failed: 503 all providers failed").unwrap(),
+            "provider turn failed (503); every provider is failing"
+        );
+        // The status code is optional.
+        assert_eq!(
+            turn_failure_reason("turn failed, retrying").unwrap(),
+            "provider turn failed; every provider is failing"
+        );
+        assert_eq!(
+            turn_failure_reason("Error: all providers failed").unwrap(),
+            "provider turn failed; every provider is failing"
+        );
+        // A healthy or unrelated tail is not a turn failure.
+        assert!(turn_failure_reason("all tests passed").is_none());
+        assert!(turn_failure_reason("").is_none());
+    }
+
+    #[test]
+    fn provider_status_code_reads_only_4xx_and_5xx() {
+        assert_eq!(provider_status_code("turn failed: 503 all providers"), Some("503"));
+        assert_eq!(provider_status_code("status 429 too many"), Some("429"));
+        assert_eq!(provider_status_code("status 599 weird"), Some("599"));
+        // 3xx/2xx and a digit run longer than three are not status codes.
+        assert_eq!(provider_status_code("redirect 302 here"), None);
+        assert_eq!(provider_status_code("1000 reasons"), None);
+        assert_eq!(provider_status_code("no code at all"), None);
     }
 
     #[test]
@@ -2555,6 +2763,9 @@ pub fn refresh_statuses(
             worker.status = "waiting".into();
         }
         set_health(worker, pane, now);
+        // After the health pass (so a terminal verdict is not overwritten),
+        // give a wedged turn a bounded retry before declaring it failed.
+        maybe_retry_turn_failure(root, worker, pane, now, cfg);
     }
     warning
 }

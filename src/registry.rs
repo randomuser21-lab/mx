@@ -56,6 +56,12 @@ pub struct Worker {
     /// Seconds since the pane last wrote, `None` when tmux reported no
     /// activity timestamp or this thread never refreshed.
     pub last_output_secs: Option<u64>,
+    /// Consecutive turn-failure re-checks seen for the bounded retry, and the
+    /// next time one is due (unix seconds). Runtime only, like `health`: not
+    /// part of the record (`json_fields`), so the on-disk bytes stay
+    /// identical and a fresh dashboard gives a worker a fresh budget.
+    pub turn_failures: u32,
+    pub turn_retry_at: Option<u64>,
 }
 
 impl Worker {
@@ -1038,6 +1044,8 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
         // Not in the record: a parsed worker has not been judged yet.
         health: crate::worker::Health::Unknown,
         last_output_secs: None,
+        turn_failures: 0,
+        turn_retry_at: None,
     })
 }
 
@@ -1970,6 +1978,8 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         };
         let text = to_json(&worker);
         let parsed = Json::parse(&text).unwrap();
@@ -2079,6 +2089,8 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         };
         save(&root, &worker).unwrap();
         let loaded = find(&root, "prime").unwrap().unwrap();
@@ -2165,6 +2177,8 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         };
         save(&root, &worker).unwrap();
         drop(outer);
@@ -2199,6 +2213,8 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         };
         save(&root, &worker).unwrap();
         write_status_channel(&root, "sandboxed", "done").unwrap();
@@ -2237,6 +2253,8 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         };
         save(&root, &make("alpha")).unwrap();
         save(&root, &make("beta")).unwrap();
@@ -2277,6 +2295,8 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         };
         std::thread::scope(|scope| {
             for t in 0..4 {
@@ -2314,6 +2334,8 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         };
         let agents = vec![
             make("lead", ""),
@@ -2352,6 +2374,8 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         }
     }
 
@@ -2388,11 +2412,13 @@ mod tests {
     ///
     /// Liveness is the exception: `health` (24, a `String` payload for the
     /// reason) and `last_output_secs` (16, `Option<u64>`) are presentation-only
-    /// but still live in the record, so the budget moves to 320. Boxing them
-    /// would mean `Option<Box<Health>>` plus a second "unknown" state at every
-    /// call site; 40 bytes per record is 160 kB at the 2000-worker ceiling,
-    /// which is the same order as the boxing above saved. The 1 MiB record read
-    /// limit is untouched by any of this.
+    /// but still live in the record, so the budget moves to 320. The bounded
+    /// turn-retry adds two more runtime-only scalars, `turn_failures` (`u32`)
+    /// and `turn_retry_at` (`Option<u64>`), which push a record to 336; the
+    /// budget moves to 344 to hold them. Boxing the liveness fields would mean
+    /// `Option<Box<Health>>` plus a second "unknown" state at every call site;
+    /// 64 bytes per record is 128 kB at the 2000-worker ceiling, the same order
+    /// as the boxing above saved. The 1 MiB record read limit is untouched.
     #[test]
     fn a_record_stays_within_its_size_budget() {
         let worker = sample("alpha", 1);
@@ -2403,7 +2429,7 @@ mod tests {
             struct_bytes, text_bytes
         );
         assert!(
-            struct_bytes <= 320,
+            struct_bytes <= 344,
             "a record grew to {} bytes of struct",
             struct_bytes
         );
@@ -2561,6 +2587,8 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         };
         save(&root, &worker).unwrap();
         // A legacy copy with the same canonical filename and a much newer
@@ -2670,6 +2698,8 @@ mod status_tests {
             objective: String::new().into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         }
     }
 
