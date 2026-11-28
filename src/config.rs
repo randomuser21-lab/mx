@@ -55,6 +55,15 @@ pub struct General {
     pub restore_on_start: bool,
     /// Sandbox profile applied when `--sandbox` is omitted. Empty means none.
     pub default_sandbox: String,
+    /// How many times mx re-checks a worker whose provider keeps failing a
+    /// turn (for example `503 all providers failed`) before it gives up and
+    /// marks the worker `error`. 0 disables the retry and errors on the first
+    /// sighting.
+    pub turn_retry_max: u32,
+    /// Base delay, in milliseconds, between turn-failure re-checks. The wait
+    /// grows as `base * 2**(attempt-1)`, capped at 30 s, so the default
+    /// 1000 ms backoff is 1 s, 2 s, 4 s.
+    pub turn_retry_backoff_ms: u64,
 }
 
 /// How a sandbox reaches the network.
@@ -152,6 +161,8 @@ struct GeneralLayer {
     max_depth: Option<usize>,
     restore_on_start: Option<bool>,
     default_sandbox: Option<String>,
+    turn_retry_max: Option<u32>,
+    turn_retry_backoff_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -209,6 +220,8 @@ impl Default for Config {
                 max_depth: 4,
                 restore_on_start: false,
                 default_sandbox: String::new(),
+                turn_retry_max: 3,
+                turn_retry_backoff_ms: 1000,
             },
             harnesses: vec![
                 Harness {
@@ -481,6 +494,8 @@ impl Config {
         overlay(&mut g.max_depth, layer.general.max_depth);
         overlay(&mut g.restore_on_start, layer.general.restore_on_start);
         overlay(&mut g.default_sandbox, layer.general.default_sandbox);
+        overlay(&mut g.turn_retry_max, layer.general.turn_retry_max);
+        overlay(&mut g.turn_retry_backoff_ms, layer.general.turn_retry_backoff_ms);
         for h in layer.harnesses {
             if let Some(existing) = self.harnesses.iter_mut().find(|x| x.name == h.name) {
                 overlay(&mut existing.label, h.label);
@@ -940,9 +955,25 @@ fn apply_value(
                 }
                 "restore_on_start" => g.restore_on_start = Some(boolean(value)?),
                 "default_sandbox" => g.default_sandbox = Some(string(value)?),
+                "turn_retry_max" => {
+                    g.turn_retry_max = Some(
+                        value
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("line {}: turn_retry_max must be a number", line_no))?,
+                    )
+                }
+                "turn_retry_backoff_ms" => {
+                    g.turn_retry_backoff_ms = Some(
+                        value
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("line {}: turn_retry_backoff_ms must be a number", line_no))?,
+                    )
+                }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox)",
+                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox, turn_retry_max, turn_retry_backoff_ms)",
                         line_no, display_safe(other, false)
                     ))
                 }
@@ -1354,7 +1385,15 @@ pub fn default_config_text() -> String {
     out.push_str("# restore_on_start = true   # recreate workers after a reboot\n");
     out.push_str("# orchestrator_session = \"main\"\n");
     out.push_str("# socket = \"default\"\n");
-    out.push_str("# default_sandbox = \"strict\"   # apply a [sandboxes.*] profile by default\n\n");
+    out.push_str("# default_sandbox = \"strict\"   # apply a [sandboxes.*] profile by default\n");
+    out.push_str(&format!(
+        "turn_retry_max = {}          # re-check a failing turn this many times, then set status=error\n",
+        cfg.general.turn_retry_max
+    ));
+    out.push_str(&format!(
+        "turn_retry_backoff_ms = {}   # base backoff between re-checks (1s, 2s, 4s, capped at 30s)\n\n",
+        cfg.general.turn_retry_backoff_ms
+    ));
     for h in &cfg.harnesses {
         out.push_str(&format!("[harnesses.{}]\n", h.name));
         out.push_str(&format!("label = \"{}\"\n", h.label));

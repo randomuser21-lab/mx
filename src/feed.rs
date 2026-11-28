@@ -282,6 +282,8 @@ mod tests {
             objective: "".into(),
             health: Health::Unknown,
             last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
         }
     }
 
