@@ -230,6 +230,25 @@ impl ToolPolicy {
         }
     }
 
+    /// The redirect appended to a `set_worker_status` denial.
+    ///
+    /// A restricted worker is told to end with `mx worker status done`, which
+    /// needs exactly the capability the policy denies. Without this sentence
+    /// the denial reads as a dead end and the worker retries it; the completion
+    /// channel (`submit-result`) is mapped to `message_parent`, so a worker that
+    /// may report to its parent may always finish. `None` when the tool is
+    /// allowed, so `mx worker status done` is only named when it works.
+    pub fn status_denial_hint(&self) -> Option<String> {
+        if self.allows(STATUS_TOOL) {
+            return None;
+        }
+        Some(format!(
+            "to end this worker use `mx worker submit-result --ok --summary \"...\"`: \
+             `mx worker status done` needs the `{}` capability, which this policy denies",
+            STATUS_TOOL
+        ))
+    }
+
     /// Human-readable allowlist for error messages: "all", the allowed tool
     /// names, or "none" when a record allowed only tools this mx no longer
     /// defines. That last case is a real, empty allowlist - nothing is
@@ -401,6 +420,22 @@ mod tests {
         assert!(ToolPolicy::parse("set_worker_status,set_worker_status:self").is_err());
         assert!(ToolPolicy::parse("set_worker_status:self,set_worker_status").is_err());
         assert!(ToolPolicy::parse("set_worker_status:self,read_worker").is_ok());
+    }
+
+    #[test]
+    fn status_denial_hint_names_the_completion_channel_only_when_denied() {
+        let parent_only = ToolPolicy::parse("parent-only").unwrap();
+        let hint = parent_only.status_denial_hint().unwrap();
+        assert!(hint.contains("mx worker submit-result"), "{hint}");
+        assert!(hint.contains("set_worker_status"), "{hint}");
+        // Allowed (plain or `:self`): no redirect, `mx worker status done` is
+        // not offered as a fallback the worker cannot use.
+        assert!(ToolPolicy::all().status_denial_hint().is_none());
+        assert!(ToolPolicy::parse("set_worker_status").unwrap().status_denial_hint().is_none());
+        assert!(ToolPolicy::parse(STATUS_SELF).unwrap().status_denial_hint().is_none());
+        // A worker with no tools at all is the `none` case: it still gets the
+        // completion channel named.
+        assert!(ToolPolicy::parse("none").unwrap().status_denial_hint().is_some());
     }
 
     #[test]
