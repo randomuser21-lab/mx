@@ -964,7 +964,24 @@ fn prepare_sandbox(
     let mut bridges = Vec::new();
     if let Some(profile) = cfg.sandbox(&sandbox_name) {
         for port in &profile.loopback {
-            bridges.push(crate::sandbox::spawn_bridge(root, session, *port)?);
+            match crate::sandbox::spawn_bridge(root, session, *port) {
+                Ok(bridge) => bridges.push(bridge),
+                Err(e) => {
+                    // `wrap` already ran `ip netns add` and `setup_memory`:
+                    // without this teardown a same-name retry hits EEXIST on
+                    // the netns and the cgroup is leaked.
+                    for bridge in &bridges {
+                        bridge.kill();
+                    }
+                    if let Some(profile) = &wrapped {
+                        crate::sandbox::teardown_memory(root, session);
+                        if profile.netns.is_some() {
+                            crate::sandbox::teardown_network(root, session);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
         }
     }
     let mut command = match &wrapped {

@@ -9,6 +9,23 @@ pub fn mx_binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mx"))
 }
 
+/// Read a user-owned config file, treating a missing file as empty but
+/// propagating any other I/O or UTF-8 error. The old `unwrap_or_default()`
+/// silently turned a read failure into an empty file, which the caller then
+/// overwrote with a minimal doc — total loss of the user's other servers and
+/// keys. A missing file is the only case that means "start fresh".
+fn read_or_empty(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!(
+            "cannot read {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )),
+    }
+}
+
 /// The declaration `omp_extension_body` rewrites. A file still carrying it was
 /// written before the rule existed (or by a template copy) and must not be
 /// treated as current: the fingerprint covers the template *and* the rule, so a
@@ -424,7 +441,7 @@ pub(crate) fn enabled_tools_toml(policy: &crate::policy::ToolPolicy) -> String {
 
 pub fn write_instructions(root: &Path, file_name: &str) -> Result<PathBuf, String> {
     let path = root.join(file_name);
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_or_empty(&path)?;
     let block = instructions_text();
     let body = if let (Some(start), Some(end)) = (
         existing.find(INSTRUCTIONS_BEGIN),
@@ -564,7 +581,7 @@ pub(crate) fn prime_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, 
             )
         })?;
     }
-    let existing = std::fs::read_to_string(&file).unwrap_or_default();
+    let existing = read_or_empty(&file)?;
     let body = merge_prime_settings(&existing, &mx_s).map_err(|e| {
         format!(
             "cannot update {}: {}",
@@ -779,7 +796,7 @@ pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, Stri
             )
         })?;
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_or_empty(&path)?;
     let mut parsed = if existing.trim().is_empty() {
         Json::Object(Vec::new())
     } else {

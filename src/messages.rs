@@ -295,8 +295,17 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
                     let copied = if unread && read_tail {
                         file.seek(std::io::SeekFrom::Start(offset)).is_ok()
                             && std::io::copy(&mut file, &mut out).is_ok()
+                    } else if unread {
+                        // The tail was already copied into `requeue` (the
+                        // streaming loop broke on a partial line). Writing
+                        // `requeue` above is the whole requeue; there is
+                        // nothing left to copy, so this is success, not
+                        // failure. Reporting failure here made the caller
+                        // restore the claimed file and re-deliver lines
+                        // already delivered earlier in this same window.
+                        true
                     } else {
-                        unread
+                        true
                     };
                     wrote && copied
                 }
