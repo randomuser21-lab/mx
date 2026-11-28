@@ -5,10 +5,13 @@
 
 # Harness / agent state and machine-local wiring — never part of the source.
 /.mx/
-/.omp/
+/.agents/
 /.opencode/
 /.pi/
-/.agents/
+/.omp/*
+!/.omp/extensions/
+/.omp/extensions/*
+!/.omp/extensions/mx-omp.ts
 /.freebuff/
 /.unharnessed/
 
