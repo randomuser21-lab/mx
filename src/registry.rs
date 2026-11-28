@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A record's text fields are boxed strings rather than `String`s: the
 /// dashboard keeps two of these lists alive between refreshes, so eight bytes
@@ -82,8 +83,62 @@ fn legacy_agents_dir(root: &Path) -> PathBuf {
     project_state_dir(root).join("agents")
 }
 
+/// A temp file left by `atomic_write` is `<stem>.tmp.<pid>.<rand>`: a crash
+/// between `File::create` and `rename` orphans it. Older than this, it is safe
+/// to sweep; a live write finishes in milliseconds, so an hour never races one.
+const TMP_STALE_SECS: u64 = 3600;
+
+/// Run the orphaned-temp sweep at most once per process: `ensure_state` is on
+/// every save and lock path, and the dashboard is long-lived.
+static TMP_SWEPT: AtomicBool = AtomicBool::new(false);
+
 pub fn ensure_state(root: &Path) -> Result<(), String> {
-    ensure_dir(&workers_dir(root)).map_err(|e| format!("cannot create state directory: {}", e))
+    let dir = workers_dir(root);
+    ensure_dir(&dir).map_err(|e| format!("cannot create state directory: {}", e))?;
+    // Startup hygiene: reap temp files a crashed writer left behind. The swap
+    // keeps all but the first caller on a thread from rescanning the directory.
+    if !TMP_SWEPT.swap(true, Ordering::Relaxed) {
+        sweep_temp_files(&dir);
+    }
+    Ok(())
+}
+
+/// Remove `<stem>.tmp.<pid>.<rand>` files older than [`TMP_STALE_SECS`]. The
+/// `.tmp.` infix plus a numeric pid and a non-`json` extension distinguishes
+/// a temp file from a record whose name merely contains `.tmp.`.
+fn sweep_temp_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) == Some("json") {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((_, tail)) = name.split_once(".tmp.") else {
+            continue;
+        };
+        // tail is `<pid>.<rand>`; the leading segment must be a real pid.
+        if !tail
+            .split_once('.')
+            .map(|(pid, _)| pid.parse::<u32>().is_ok())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let stale = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age.as_secs() > TMP_STALE_SECS)
+            .unwrap_or(false);
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Advisory project lock around read-modify-write sequences. Reads stay
@@ -464,7 +519,16 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
                 let Ok(parsed) = read_worker(&path) else {
                     // A file that will not parse has nothing worth memoising,
                     // and a changed file has already had its entry overwritten
-                    // in place below.
+                    // in place below. Skip it, but say so: a corrupt, oversized
+                    // or non-regular record silently vanishing from the
+                    // registry is otherwise impossible to diagnose.
+                    crate::log::warning(
+                        "registry",
+                        &format!(
+                            "skipping unreadable record {}",
+                            display_safe(&path.display().to_string(), false)
+                        ),
+                    );
                     RECORD_STAMPS.with(|memo| {
                         let mut memo = memo.borrow_mut();
                         if let Some(at) = memo.find(disk, file) {
@@ -563,6 +627,16 @@ pub fn save(root: &Path, worker: &Worker) -> Result<(), String> {
 }
 
 pub fn remove(root: &Path, name: &str) -> Result<(), String> {
+    // Take the same advisory lock `save` does: a concurrent spawn or status
+    // merge writes through this lock, so removing without it could race a
+    // write that recreates the record we just deleted.
+    let _lock = lock(root)?;
+    let stem = file_stem(name);
+    // The canonical record lives at workers_dir/<stem>.json. When it exists it
+    // is the record, so a file under any other name is a shadowed or renamed
+    // copy we need not parse to find: skip the content scan entirely.
+    let direct = workers_dir(root).join(format!("{}.json", stem));
+    let direct_exists = direct.exists();
     // Match by content, not only by the derived filename. Renamed state files
     // and records written by older versions must still be removable.
     for dir in [workers_dir(root), legacy_agents_dir(root)] {
@@ -582,13 +656,31 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
             }
-            let matches = path
+            // The derived filename is the common case: remove on the name
+            // alone and never pay for a parse.
+            let stem_matches = path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .map(|s| s == file_stem(name))
-                .unwrap_or(false)
-                || read_worker(&path).map(|a| &*a.name == name).unwrap_or(false);
-            if matches {
+                .map(|s| s == stem)
+                .unwrap_or(false);
+            if stem_matches {
+                fs::remove_file(&path)
+                    .map_err(|e| {
+                        format!(
+                            "cannot remove {}: {}",
+                            display_safe(&path.display().to_string(), false),
+                            display_safe(&e.to_string(), false)
+                        )
+                    })?;
+                continue;
+            }
+            // A non-matching name is only worth a content parse when no
+            // canonical record already shadows it; otherwise the file is not
+            // the record we are removing.
+            if direct_exists {
+                continue;
+            }
+            if read_worker(&path).map(|a| &*a.name == name).unwrap_or(false) {
                 fs::remove_file(&path)
                     .map_err(|e| {
                         format!(

@@ -150,6 +150,13 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
     let mut delivered = 0;
     for (index, worker) in workers.iter().enumerate() {
         let path = maildrop_path(worker);
+        // A crash mid-drain leaves the claimed `.<queue>.draining-<pid>-<idx>`
+        // file behind with no live owner; the lines in it would never be
+        // delivered. Under the lock no other drainer is live, so reclaim any
+        // stale claim back to the queue path before reading it.
+        if let Some(dir) = path.parent() {
+            reclaim_stale_draining(dir);
+        }
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
@@ -327,6 +334,47 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
 /// in which case the caller must leave the claimed file alone.
 fn keep_undelivered(claimed: &Path, path: &Path) -> bool {
     fs::rename(claimed, path).is_ok()
+}
+
+/// True when a process with this id is running. Linux exposes `/proc/<pid>`;
+/// a missing entry means the owner is gone.
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{}", pid)).exists()
+}
+
+/// Reclaim `.{queue}.draining-{pid}-{idx}` files whose owning process is dead
+/// back to their queue path, so a crash mid-drain does not strand messages.
+/// The drain holds the project lock, so any claim still owned by a live pid is
+/// not ours to touch and is left alone.
+fn reclaim_stale_draining(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let claimed = entry.path();
+        let Some(name) = claimed.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix('.') else {
+            continue;
+        };
+        let Some((base, tail)) = rest.split_once(".draining-") else {
+            continue;
+        };
+        if base.is_empty() {
+            continue;
+        }
+        let Some((pid, _idx)) = tail.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if pid_alive(pid) {
+            continue;
+        }
+        let _ = fs::rename(&claimed, dir.join(base));
+    }
 }
 
 /// Bytes one queue may hold before a drain refuses to touch it.

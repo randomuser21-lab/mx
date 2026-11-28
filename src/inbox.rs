@@ -15,6 +15,7 @@ use crate::util::{atomic_write, display_safe, ensure_dir};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Byte position and line number after the last complete line returned.
 ///
@@ -123,14 +124,18 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn lines_json(&self) -> String {
-        format!(
-            "[{}]",
-            self.lines
-                .iter()
-                .map(InboxLine::to_json)
-                .collect::<Vec<_>>()
-                .join(",")
-        )
+        // Build the array in one string instead of collecting an intermediate
+        // `Vec<String>` only to join it: the Vec of per-line buffers is an
+        // allocation the join immediately discards.
+        let mut out = String::from("[");
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&line.to_json());
+        }
+        out.push(']');
+        out
     }
 }
 
@@ -327,8 +332,51 @@ pub fn remove_cursor(root: &Path, name: &str) -> Result<(), String> {
     }
 }
 
+/// Run the orphaned-cursor sweep at most once per process; `read` is the inbox
+/// entry point and the dashboard reads many workers per refresh.
+static CURSORS_GC: AtomicBool = AtomicBool::new(false);
+
+/// Drop `.inbox.cursor` / `.messages.cursor` files whose stem has no matching
+/// record. A crash between `kill --forget` and the cursor removal (or a record
+/// removed by an older version) otherwise leaves a cursor no reader will ever
+/// consult. The live stems come from one listing; anything not in that set is
+/// an orphan.
+pub fn gc_cursors(root: &Path) {
+    if CURSORS_GC.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let live: std::collections::HashSet<String> = match registry::list(root) {
+        Ok(workers) => workers
+            .iter()
+            .map(|w| registry::file_stem(&w.name))
+            .collect(),
+        // A registry that will not list must not have its cursors reaped: the
+        // next pass tries again.
+        Err(_) => return,
+    };
+    let dir = registry::workers_dir(root);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    for path in &paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let stem = [".inbox.cursor", ".messages.cursor"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix));
+        if let Some(stem) = stem {
+            if !live.contains(stem) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
 /// Read the complete lines this worker appended since the cursor.
 pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
+    gc_cursors(root);
     read_channel(
         root,
         &outbox_path(worker),
