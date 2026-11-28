@@ -39,6 +39,32 @@ pub struct SpawnRequest {
     pub model: String,
 }
 
+/// A request with every optional field empty: the spawn a plain CLI call
+/// makes. `Default` keeps the construction sites that only set a handful of
+/// fields from repeating the fifteen-field boilerplate, and a new field
+/// defaults instead of breaking every call site.
+impl Default for SpawnRequest {
+    fn default() -> SpawnRequest {
+        SpawnRequest {
+            name: String::new(),
+            harness: String::new(),
+            task: String::new(),
+            dir: None,
+            resume: false,
+            fresh: false,
+            created: None,
+            orchestrator: None,
+            parent: None,
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: None,
+            mx_tools: None,
+            objective: String::new(),
+            model: String::new(),
+        }
+    }
+}
+
 pub struct Spawned {
     pub agent: Worker,
     pub warnings: Vec<String>,
@@ -335,6 +361,24 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The error every surface gives for a worker name with no record. One
+/// helper keeps `restart`, `kill` and `send_as` from drifting apart.
+fn unknown_worker_error(name: &str) -> String {
+    format!("worker `{}` does not exist", display_safe(name, false))
+}
+
+/// The error `wait` gives for requested names that never resolved.
+fn unknown_wait_error(unknown: &[String]) -> String {
+    format!(
+        "unknown worker `{}`",
+        unknown
+            .iter()
+            .map(|n| display_safe(n, false))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 /// The worker driving this process, resolved without trusting its environment.
 ///
 /// A worker can unset `MX_AGENT`, `MX_WORKER`, `TMUX_PANE` and
@@ -476,11 +520,11 @@ fn missing_harness_hint(
     ))
 }
 
-/// Resolve and canonicalise the working directory a worker will run in.
-fn resolve_working_dir(requested: Option<&Path>, root: &Path) -> Result<PathBuf, String> {
-    let dir = requested
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.to_path_buf());
+/// Resolve and canonicalise a working directory a worker will run in.
+///
+/// Shared by `spawn` and `spawn_team` so a missing or unresolvable directory
+/// is reported the same way whether one worker or a whole team asked for it.
+fn resolve_working_dir(dir: PathBuf) -> Result<PathBuf, String> {
     if !dir.is_dir() {
         return Err(format!(
             "working directory does not exist: {}",
@@ -1097,7 +1141,12 @@ pub fn spawn(
         ));
     }
 
-    let dir = resolve_working_dir(request.dir.as_deref(), root)?;
+    let dir = resolve_working_dir(
+        request
+            .dir
+            .clone()
+            .unwrap_or_else(|| root.to_path_buf()),
+    )?;
     let harness = resolve_harness(cfg, &request.harness, &request.model)?;
     let task = request.task.trim().to_string();
     // Configured aliases such as `prime-fast` resolve through the same
@@ -1362,19 +1411,14 @@ impl TeamSpec {
                     .unwrap_or_else(|| default_harness.to_string()),
                 task: member.task,
                 dir: self.directory.clone(),
-                resume: false,
-                fresh: false,
-                created: None,
-                orchestrator: None,
                 parent: parent.clone(),
-                prime_session_file: None,
-                prime_session_id: None,
                 sandbox: self.sandbox.clone(),
                 // A member may narrow the team policy; a member that names
                 // none inherits the team's.
                 mx_tools: member.mx_tools.or_else(|| self.mx_tools.clone()),
                 objective: self.objective.clone(),
                 model: member.model.unwrap_or_default(),
+                ..SpawnRequest::default()
             })
             .collect()
     }
@@ -1519,24 +1563,12 @@ pub fn spawn_team(
             ));
         }
     }
-    let dir = requests[0]
-        .dir
-        .clone()
-        .unwrap_or_else(|| root.to_path_buf());
-    if !dir.is_dir() {
-        return Err(format!(
-            "working directory does not exist: {}",
-            display_safe(&dir.display().to_string(), false)
-        ));
-    }
-    let dir = dir
-        .canonicalize()
-        .map_err(|e| {
-            format!(
-                "cannot resolve working directory: {}",
-                display_safe(&e.to_string(), false)
-            )
-        })?;
+    let dir = resolve_working_dir(
+        requests[0]
+            .dir
+            .clone()
+            .unwrap_or_else(|| root.to_path_buf()),
+    )?;
     if requests
         .iter()
         .any(|r| r.dir.as_ref().is_some_and(|d| d != &dir))
@@ -2224,6 +2256,25 @@ pub fn adopt_prime_identities(
     }
     let _ = cfg;
 }
+
+/// The error both a spawn and a restart give for a profile name that is not
+/// configured. Kept in one place so the two paths cannot word it differently.
+fn unknown_sandbox_error(cfg: &Config, name: &str) -> String {
+    format!(
+        "unknown sandbox `{}` (available: {})",
+        display_safe(name, false),
+        if cfg.sandboxes.is_empty() {
+            "none configured; add [sandboxes.NAME] to .mx/config.toml".to_string()
+        } else {
+            cfg.sandboxes
+                .iter()
+                .map(|s| display_safe(&s.name, false))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    )
+}
+
 /// What a restart may replace. `None`/`false` keeps the recorded value.
 #[derive(Default)]
 pub struct RestartOptions {
@@ -2263,9 +2314,7 @@ pub fn restart_with(
         model,
     } = options;
     let lock = crate::registry::lock(root)?;
-    let original = crate::registry::find(root, name)?.ok_or_else(|| {
-        format!("worker `{}` does not exist", display_safe(name, false))
-    })?;
+    let original = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
     let mut candidate = original.clone();
     if let Some(sandbox) = sandbox {
         candidate.sandbox = if sandbox.trim() == "none" {
@@ -2306,22 +2355,12 @@ pub fn restart_with(
         }
         candidate.model = model.trim().into();
     }
-    if !candidate.sandbox.trim().is_empty() && candidate.sandbox.trim() != "none"
-        && cfg.sandbox(candidate.sandbox.trim()).is_none() {
-            return Err(format!(
-                "unknown sandbox `{}` (available: {})",
-                display_safe(candidate.sandbox.trim(), false),
-                if cfg.sandboxes.is_empty() {
-                    "none configured; add [sandboxes.NAME] to .mx/config.toml".to_string()
-                } else {
-                    cfg.sandboxes
-                        .iter()
-                        .map(|s| display_safe(&s.name, false))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            ));
-        }
+    if !candidate.sandbox.trim().is_empty()
+        && candidate.sandbox.trim() != "none"
+        && cfg.sandbox(candidate.sandbox.trim()).is_none()
+    {
+        return Err(unknown_sandbox_error(cfg, candidate.sandbox.trim()));
+    }
     let inherited = inherited_tools(root, &candidate.parent)?;
     let requested = policy_for_record(&candidate);
     if !requested.is_subset_of(&inherited) {
@@ -2738,12 +2777,7 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
             crate::messages::forget(root, name)?;
             return Ok(());
         }
-        None => {
-            return Err(format!(
-                "worker `{}` does not exist",
-                display_safe(name, false)
-            ))
-        }
+        None => return Err(unknown_worker_error(name)),
     };
     // Children are separate tmux sessions and separate records. Closing a
     // parent without them would leave orphans that keep running and keep
@@ -2996,14 +3030,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &*w.name == name));
             if !unknown.is_empty() && started.elapsed() >= std::time::Duration::from_secs(2) {
-                return Err(format!(
-                    "unknown worker `{}`",
-                    unknown
-                        .iter()
-                        .map(|n| display_safe(n, false))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
+                return Err(unknown_wait_error(&unknown));
             }
         }
         let has_prime = workers.iter().any(&wants_prime);
@@ -3137,14 +3164,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         let waiting_on_unknown = !unknown.is_empty() && now < deadline;
         if (still_working.is_empty() && !waiting_on_unknown) || now >= deadline {
             if !unknown.is_empty() {
-                return Err(format!(
-                    "unknown worker `{}`",
-                    unknown
-                        .iter()
-                        .map(|n| display_safe(n, false))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
+                return Err(unknown_wait_error(&unknown));
             }
             // The idle rule only ends the wait early; it is not a completion
             // report. Never put a worker whose status is still running in
@@ -3501,9 +3521,7 @@ pub fn send_as(
     // to a lock-free send that leaves the record alone and queues the log
     // line in the worker's maildrop (see `messages::append`).
     let locate = || -> Result<(Tmux, Box<str>, Worker), String> {
-        let agent = crate::registry::find(root, name)?.ok_or_else(|| {
-            format!("worker `{}` does not exist", display_safe(name, false))
-        })?;
+        let agent = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
         let target = tmux_for(&agent);
         if !target.session_live(&agent.session) {
             return Err(format!(
