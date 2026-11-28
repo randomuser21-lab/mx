@@ -2882,7 +2882,7 @@ fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {
         )
     };
     Err(format!(
-        "unknown agent `{}` ({})",
+        "unknown worker `{}` ({})",
         crate::util::display_safe(name, false),
         hint
     ))

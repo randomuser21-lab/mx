@@ -489,7 +489,7 @@ impl Server {
         // has_session stays true for a dead pane (remain-on-exit),
         // which sent keys into a harness that was already gone.
         if !crate::worker::tmux_for(&a).session_live(&a.session) {
-            return Err(format!("agent `{}` is not running", name));
+            return Err(format!("worker `{}` is not running", name));
         }
         // Same locked send the CLI uses: send_text + status write
         // must not interleave with a concurrent kill, which would
@@ -770,7 +770,7 @@ impl Server {
 }
 
 fn find(root: &Path, name: &str) -> Result<registry::Worker, String> {
-    registry::find(root, name)?.ok_or_else(|| format!("unknown agent `{}`", name))
+    registry::find(root, name)?.ok_or_else(|| format!("unknown worker `{}`", name))
 }
 
 /// Format a worker report with record fields treated as untrusted display
@@ -901,7 +901,7 @@ fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
     // One line, no newlines: the stdio transport is line-delimited, so any
     // embedded newline makes the response unparseable for real clients.
     let spawn_description = spawn_worker_description();
-    let spawn_schema = r#"{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode, opencode, unharnessed)"},"task":{"type":"string","description":"What the agent must do"},"directory":{"type":"string","description":"Optional working directory"},"model":{"type":"string","description":"Model pinned on the harness command line (see list_models); omit for the harness default. Refused when the harness config has no model_args."},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .mx/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, none, or a comma-separated list such as message_parent,read_worker. set_worker_status:self limits the status tool to the caller's own record; navigate allows mx back and mx worker open. A child can only narrow its parent policy."},"objective":{"type":"string","description":"Shared objective this worker belongs to: the text of .mx/objectives/NAME.md is folded into its brief, and list_workers can filter on it. Write one with `mx objective write NAME TEXT`."}},"required":["name","task"]}"#;
+    let spawn_schema = r#"{"type":"object","properties":{"name":{"type":"string","description":"Short role-based name, e.g. tests or review"},"harness":{"type":"string","description":"Configured harness name (default: general.default_harness; built-ins: claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode, opencode, unharnessed)"},"task":{"type":"string","description":"What the worker must do"},"directory":{"type":"string","description":"Optional working directory"},"model":{"type":"string","description":"Model pinned on the harness command line (see list_models); omit for the harness default. Refused when the harness config has no model_args."},"sandbox":{"type":"string","description":"Run inside this [sandboxes.NAME] profile from .mx/config.toml, or none to disable the default"},"mx_tools":{"type":"string","description":"Which mx tools the worker may call: all, parent-only, none, or a comma-separated list such as message_parent,read_worker. set_worker_status:self limits the status tool to the caller's own record; navigate allows mx back and mx worker open. A child can only narrow its parent policy."},"objective":{"type":"string","description":"Shared objective this worker belongs to: the text of .mx/objectives/NAME.md is folded into its brief, and list_workers can filter on it. Write one with `mx objective write NAME TEXT`."}},"required":["name","task"]}"#;
     let spawn_worker = format!(
         r#"{{"name":"spawn_worker","description":{},"inputSchema":{}}}"#,
         registry::json_string(&spawn_description),

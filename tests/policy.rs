@@ -448,10 +448,10 @@ fn failures_land_in_the_project_log_and_mx_log_reads_them() {
     // A command that fails must leave the reason behind, not just on stderr.
     let (ok, _, err) = p.run(&["worker", "capture", "ghost"]);
     assert!(!ok);
-    assert!(err.contains("unknown agent"), "{err}");
+    assert!(err.contains("unknown worker"), "{err}");
     let logged = fs::read_to_string(&log_path).unwrap();
     assert!(logged.contains(" error cli "), "{logged}");
-    assert!(logged.contains("unknown agent `ghost`"), "{logged}");
+    assert!(logged.contains("unknown worker `ghost`"), "{logged}");
     // The reproduction line is in the entry itself: a later session must not
     // have to guess which command wrote it.
     assert!(logged.contains("cmd=worker capture ghost"), "{logged}");
@@ -460,7 +460,7 @@ fn failures_land_in_the_project_log_and_mx_log_reads_them() {
 
     let (ok, out, err) = p.run(&["log", "--lines", "5"]);
     assert!(ok, "{err}");
-    assert!(out.contains("unknown agent `ghost`"), "{out}");
+    assert!(out.contains("unknown worker `ghost`"), "{out}");
 
     let (ok, out, _) = p.run(&["log", "--path"]);
     assert!(ok);
@@ -469,7 +469,7 @@ fn failures_land_in_the_project_log_and_mx_log_reads_them() {
     let (ok, out, err) = p.run(&["log", "--json"]);
     assert!(ok, "{err}");
     assert!(out.contains("\"path\""), "{out}");
-    assert!(out.contains("unknown agent"), "{out}");
+    assert!(out.contains("unknown worker"), "{out}");
 
     // The log is a diagnostic, never a new failure mode: a root without a
     // state directory must not create one just to record an error.
