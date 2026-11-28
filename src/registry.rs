@@ -751,18 +751,45 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             let Ok(_lock) = lock(root) else {
                 continue;
             };
-            let previous = (w.status.clone(), w.updated);
-            w.status = Box::from(status);
-            w.updated = updated.max(w.updated);
-            if save(root, w).is_ok() {
+            // Re-read the live record under the lock before writing. The
+            // snapshot `w` was loaded before the lock was held, so a concurrent
+            // `kill --forget` or respawn may have removed or replaced it in the
+            // meantime. Re-find by name and match identity (created + session)
+            // against the snapshot: writing `w` back blindly would resurrect a
+            // forgotten worker or clobber a concurrent set_status/send_as.
+            // Same pattern as `restart_with` and `adopt_prime_identities`.
+            let live = match find(root, &w.name) {
+                Ok(Some(live)) => live,
+                // The record is gone: a concurrent forget removed it. Drop the
+                // channel and never recreate it from this stale snapshot.
+                Ok(None) => {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                // Could not read the record: keep the channel for the next pass
+                // rather than risk a wrong write.
+                Err(_) => continue,
+            };
+            if live.created != w.created || live.session != w.session {
+                // A different worker now holds this name (killed and respawned).
+                // Its status is not ours to write; leave the channel for the
+                // pass that holds the fresh record.
+                continue;
+            }
+            // Apply the report onto the FRESH record so unrelated fields a
+            // concurrent writer just changed survive, then persist that.
+            let mut fresh = live;
+            fresh.status = Box::from(status);
+            fresh.updated = updated.max(fresh.updated);
+            if save(root, &fresh).is_ok() {
+                // Keep the caller's snapshot truthful about what was persisted.
+                w.status = fresh.status.clone();
+                w.updated = fresh.updated;
                 let _ = fs::remove_file(&path);
                 persisted += 1;
-            } else {
-                // Keep the channel for the next run and leave the in-memory
-                // record as it was, so the caller's snapshot stays truthful.
-                w.status = previous.0;
-                w.updated = previous.1;
             }
+            // On failure the in-memory record is left as it was (the snapshot
+            // stays truthful) and the channel is kept for the next run.
         } else {
             let _ = fs::remove_file(&path);
         }
