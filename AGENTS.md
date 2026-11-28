@@ -18,14 +18,20 @@ harness.
   opencode; NAME is a short role name.
 - Add `--sandbox PROFILE` to run it inside bubblewrap, and `--mx-tools
   parent-only` to let it answer you and nothing else.
-- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi, OMP, free-pi, Freebuff, fx, Jcode and OpenCode:
-  spawn_worker, spawn_team, wait_workers, list_workers, list_models, read_worker, message_worker, message_parent, message_children, message_objective, set_worker_status.
-- If something is broken, missing or confusing, call `report_feedback` with
-  what happened and the context you had. It is always available, even under
-  a restricted tool policy.
+- Tools available in this session, like the harness's own tools:
+  - `spawn_worker(name, task, harness?, model?, sandbox?, mx_tools?, directory?, objective?)` — start one worker in its own tmux session. It keeps running after your turn, so use it for work that must outlive the turn, for a different harness (`--harness`), or for a context window of its own.
+  - `spawn_team(workers[], objective?, directory?, sandbox?, mx_tools?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.
+  - `wait_workers(names?, objective?, parent?, timeout_seconds?)` — block, server-side, until the workers finish. Use it instead of polling `list_workers` in a loop.
+  - `list_workers(objective?, parent?)` — list the workers with their status, harness, session and parent, as JSON.
+  - `list_models(harness?)` — the model names a harness offers, so a model pinned at spawn is one the harness actually has.
+  - `read_worker(name, inbox?, since?, messages?)` — a worker's current terminal output, or with `inbox:true` the result lines it reported (each line returned once), or with `messages:true` what you sent it.
+  - `message_worker(name, message)` — send a message into a running worker's session.
+  - `message_parent(message)` — message the worker that spawned this session, without knowing its name.
+  - `message_children(message, depth?)` — message your direct children, or your whole subtree with `depth`.
+  - `message_objective(objective?, parent?, message)` — one message to every live worker of a scope; the caller and its ancestors are never targets.
+  - `set_worker_status(name, status)` — set a worker to running, waiting, done, error or paused.
+  - `report_feedback(feedback, context?)` — report a problem, a missing capability or confusing behaviour to the human running mx; always available, even under a restricted tool policy.
 - Prime Agent reaches them through `await mcp.call_tool("mx", name, args)`.
-- Wait for workers with the `wait_workers` tool, not by polling `list_workers`
-  in a loop.
 - mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and
   `mx worker --help` print the exact options. `mx sandbox --help` also
   lists what that surface does not implement yet, so read it before

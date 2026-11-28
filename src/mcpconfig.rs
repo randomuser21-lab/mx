@@ -160,6 +160,60 @@ pub const TOOL_NAMES: &[&str] = &[
     "set_worker_status",
 ];
 
+/// One entry per tool in `TOOL_NAMES` order: the call shape and what it is for,
+/// written the way a harness describes its own tools. The brief (the system
+/// prompt), the project instructions file and the Codex note all render this
+/// table, so a tool reads the same wherever an agent meets it.
+///
+/// `debug_assert`ed against `TOOL_NAMES` in the tests below: a new tool without
+/// an entry would be advertised by `tools/list` and invisible in the prompt.
+pub const TOOL_DOCS: &[(&str, &str)] = &[
+    (
+        "spawn_worker",
+        "`spawn_worker(name, task, harness?, model?, sandbox?, mx_tools?, directory?, objective?)` — start one worker in its own tmux session. It keeps running after your turn, so use it for work that must outlive the turn, for a different harness (`--harness`), or for a context window of its own.",
+    ),
+    (
+        "spawn_team",
+        "`spawn_team(workers[], objective?, directory?, sandbox?, mx_tools?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.",
+    ),
+    (
+        "wait_workers",
+        "`wait_workers(names?, objective?, parent?, timeout_seconds?)` — block, server-side, until the workers finish. Use it instead of polling `list_workers` in a loop.",
+    ),
+    (
+        "list_workers",
+        "`list_workers(objective?, parent?)` — list the workers with their status, harness, session and parent, as JSON.",
+    ),
+    (
+        "list_models",
+        "`list_models(harness?)` — the model names a harness offers, so a model pinned at spawn is one the harness actually has.",
+    ),
+    (
+        "read_worker",
+        "`read_worker(name, inbox?, since?, messages?)` — a worker's current terminal output, or with `inbox:true` the result lines it reported (each line returned once), or with `messages:true` what you sent it.",
+    ),
+    (
+        "message_worker",
+        "`message_worker(name, message)` — send a message into a running worker's session.",
+    ),
+    (
+        "message_parent",
+        "`message_parent(message)` — message the worker that spawned this session, without knowing its name.",
+    ),
+    (
+        "message_children",
+        "`message_children(message, depth?)` — message your direct children, or your whole subtree with `depth`.",
+    ),
+    (
+        "message_objective",
+        "`message_objective(objective?, parent?, message)` — one message to every live worker of a scope; the caller and its ancestors are never targets.",
+    ),
+    (
+        "set_worker_status",
+        "`set_worker_status(name, status)` — set a worker to running, waiting, done, error or paused.",
+    ),
+];
+
 /// The one tool deliberately outside `TOOL_NAMES` and the tool policy: an agent
 /// that hits a broken harness must always be able to report it, including a
 /// worker started with `--mx-tools none`. `tools/list` and both harness
@@ -219,25 +273,22 @@ pub fn capability_tool_lines() -> Vec<String> {
 /// `wait_workers` advice is dropped for the same reason, and the Prime note only
 /// applies to a reader that has the MCP tools at all.
 pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
-    let allowed = tool_inventory(policy);
-    let mut lines = vec!["- Native mx tools, wired for Claude Code, Codex, Prime Agent, Pi, OMP, free-pi, Freebuff, fx, Jcode and OpenCode:".to_string(), allowed];
+    let mut lines = vec![
+        "- Tools available in this session, like the harness's own tools:".to_string(),
+    ];
+    for (name, doc) in TOOL_DOCS {
+        if policy.allows(name) {
+            lines.push(format!("  - {}", doc));
+        }
+    }
     lines.push(
-        "- If something is broken, missing or confusing, call `report_feedback` with".to_string(),
+        "  - `report_feedback(feedback, context?)` — report a problem, a missing capability or confusing behaviour to the human running mx; always available, even under a restricted tool policy."
+            .to_string(),
     );
-    lines.push(
-        "  what happened and the context you had. It is always available, even under".to_string(),
-    );
-    lines.push("  a restricted tool policy.".to_string());
     if policy.is_unrestricted() {
         lines.push(
             "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),
         );
-    }
-    if policy.allows("wait_workers") {
-        lines.push(
-            "- Wait for workers with the `wait_workers` tool, not by polling `list_workers`".to_string(),
-        );
-        lines.push("  in a loop.".to_string());
     }
     lines.push(
         "- mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and".to_string(),
@@ -256,20 +307,6 @@ pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<Stri
     );
     lines.push("  full reference). It ships inside mx, so it works in any harness.".to_string());
     lines
-}
-
-/// What this policy may actually call, as the second line of the inventory
-/// bullet. `navigate` is a policy name for CLI verbs, not a tool.
-fn tool_inventory(policy: &crate::policy::ToolPolicy) -> String {
-    let names: Vec<&str> = policy
-        .names()
-        .into_iter()
-        .filter(|name| *name != crate::policy::NAVIGATE)
-        .collect();
-    if names.is_empty() {
-        return "  none.".to_string();
-    }
-    format!("  {}.", names.join(", "))
 }
 
 /// The complete canonical text for `policy`. The shell form is dropped for a
@@ -2513,7 +2550,7 @@ mod tests {
     #[test]
     fn the_brief_names_only_the_tools_the_worker_may_call() {
         let parent_only = brief_for(&crate::policy::ToolPolicy::parse("parent-only").unwrap());
-        assert!(parent_only.contains("message_parent."), "{parent_only}");
+        assert!(parent_only.contains("`message_parent("), "{parent_only}");
         assert!(parent_only.contains(FEEDBACK_TOOL), "{parent_only}");
         for hidden in crate::mcpconfig::TOOL_NAMES {
             if *hidden == "message_parent" {
@@ -2535,9 +2572,31 @@ mod tests {
         {
             assert!(all.contains(tool), "the unrestricted brief omits {tool}");
         }
-        // An empty allowlist reads as a sentence, not a colon with nothing after.
+        // An empty allowlist still renders the lead-in and the always-on tool,
+        // never a colon with nothing after it.
         let none = brief_for(&crate::policy::ToolPolicy::from_names(Vec::<String>::new()));
-        assert!(none.contains("  none."), "{none}");
+        assert!(
+            none.contains("like the harness's own tools:"),
+            "{none}"
+        );
+        assert!(none.contains(FEEDBACK_TOOL), "{none}");
+        assert!(!none.contains("`spawn_worker("), "{none}");
+    }
+
+    /// Every advertised tool has a prompt entry, in the same order: a tool
+    /// added to `TOOL_NAMES` without one would be callable and undocumented.
+    #[test]
+    fn every_tool_has_a_prompt_entry_in_order() {
+        let names: Vec<&str> = TOOL_DOCS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, TOOL_NAMES.to_vec());
+        for (name, doc) in TOOL_DOCS {
+            assert!(doc.starts_with('`'), "{name} entry must open with its call");
+            assert!(doc.contains(name), "{name} entry must name the tool");
+        }
+        assert!(
+            !TOOL_DOCS.iter().any(|(name, _)| *name == FEEDBACK_TOOL),
+            "report_feedback is rendered separately"
+        );
     }
 
     /// Codex takes the note as a one-line `developer_instructions = "..."` TOML

@@ -293,19 +293,29 @@ even when the project has no `AGENTS.md`; a session mx did not start gets a shor
 sentence instead.
 
 The canonical capability text - when a worker beats a built-in subagent, how to
-start one, how to call the tools - lives once, in `src/mcpconfig.rs`
-(`capability_rule_lines` / `capability_cli_lines` / `capability_tool_lines_for`
-and the flattened `capability_rule_paragraph`). Each surface renders the parts it
-can carry, so none of them can drift:
+start one, and one entry per tool written the way a harness describes its own
+tools (call shape, what it is for, when to reach for it) - lives once, in
+`src/mcpconfig.rs` (`capability_rule_lines` / `capability_cli_lines` /
+`capability_tool_lines_for`, the `TOOL_DOCS` table and the flattened
+`capability_rule_paragraph`). Each surface renders the parts it can carry, so
+none of them can drift:
 
 | Surface | What it carries |
 |---|---|
-| The spawn-time brief (system prompt, `MX_BRIEF`) | the title, the rule, the CLI form when the worker's policy allows `spawn_worker`, and only the tools that same policy allows: naming a tool every call refuses makes a model keep retrying it |
+| The spawn-time brief (system prompt, `MX_BRIEF`) | the title, the rule, the CLI form when the worker's policy allows `spawn_worker`, and one `TOOL_DOCS` entry per tool that same policy allows: naming a tool every call refuses makes a model keep retrying it |
 | `AGENTS.md`/`CLAUDE.md` `<!-- mx:begin -->` block written by `mx install` | everything, for a harness started outside mx and for every tool |
 | Codex `developer_instructions` | the rule and the full tool inventory, flattened to one line (`toml_string` cannot escape newlines) |
 | MCP `initialize.instructions` | only the tool list, or for a restricted worker only its allowed subset: the prose is already in the brief above it |
 | `spawn_worker` tool description (MCP and OMP) | the flattened rule, because that is the text a model reads while deciding |
 | OMP `before_agent_start` | the brief alone when mx started the session; otherwise the tool names this process registered plus the rule |
+
+Which harnesses put the brief in the system prompt is a per-harness `brief_args`
+question, not a wording one: claude, pi, prime and unharnessed take
+`--append-system-prompt`, codex takes `developer_instructions`, and OMP reads
+`MX_BRIEF`. freepi, freebuff, fx, jcode and opencode expose no system-prompt flag
+(free-pi's parser refuses every flag but its own), so for those five the `mx`
+block in the project instructions file is the only channel - which is why
+`mx install` writes it.
 
 A copy of the extension that still carries the `__MX_CAPABILITY_RULE__` sentinel
 is treated as stale and refreshed: the header alone does not prove the rule was
