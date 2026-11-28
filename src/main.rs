@@ -71,6 +71,60 @@ fn main() {
     }
 }
 
+/// Top-level commands whose tail holds no free text, so a `--root`/`--socket`
+/// written after the command is still a global option rather than payload.
+/// This is the single definition of the post-command global-option allowlist;
+/// `safe_commands_are_real_dispatch_commands` below pins every entry to a real
+/// command so it cannot drift from the dispatch in `run`.
+const SAFE_COMMANDS: &[&str] = &[
+    "list",
+    "ls",
+    "open",
+    "attach",
+    "go",
+    "capture",
+    "tail",
+    "read",
+    "status",
+    "restart",
+    "kill",
+    "rm",
+    "delete",
+    "doctor",
+    "config",
+    "restore",
+    "init",
+    "install",
+    "sandbox",
+    "mcp",
+    "spawn",
+    "new",
+    "tui",
+    "dashboard",
+];
+
+/// The `mx worker <sub>` verbs that take no free text, for the same reason as
+/// [`SAFE_COMMANDS`]. Pinned to the worker dispatch by the test below.
+const SAFE_WORKER_SUBCOMMANDS: &[&str] = &[
+    "list",
+    "ls",
+    "open",
+    "capture",
+    "read",
+    "tail",
+    "children",
+    "inbox",
+    "status",
+    "wait",
+    "restart",
+    "kill",
+    "rm",
+    "delete",
+    "spawn",
+    "new",
+    "start",
+];
+
 fn run(args: Vec<String>) -> Result<i32, String> {
     if args.is_empty() {
         let root = resolve_root(None)?;
@@ -107,55 +161,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     // not take free text. For send/spawn, the tail may legitimately contain
     // these words, so it stays untouched.
     if let Some(command) = rest.first().cloned() {
-        let safe = matches!(
-            command.as_str(),
-            "list"
-                | "ls"
-                | "open"
-                | "attach"
-                | "go"
-                | "capture"
-                | "tail"
-                | "read"
-                | "status"
-                | "restart"
-                | "kill"
-                | "rm"
-                | "delete"
-                | "doctor"
-                | "config"
-                | "restore"
-                | "init"
-                | "install"
-                | "sandbox"
-                | "mcp"
-                | "spawn"
-                | "new"
-                | "tui"
-                | "dashboard"
-        ) || command == "worker"
-            && rest.get(1).is_some_and(|s| {
-                matches!(
-                    s.as_str(),
-                    "list"
-                        | "ls"
-                        | "open"
-                        | "capture"
-                        | "read"
-                        | "tail"
-                        | "children"
-                        | "inbox"
-                        | "status"
-                        | "wait"
-                        | "restart"
-                        | "kill"
-                        | "rm"
-                        | "delete"
-                        | "spawn"
-                        | "new"
-                        | "start"
-                )
-            });
+        let safe = SAFE_COMMANDS.contains(&command.as_str())
+            || (command == "worker"
+                && rest
+                    .get(1)
+                    .is_some_and(|s| SAFE_WORKER_SUBCOMMANDS.contains(&s.as_str())));
         if safe {
             let mut kept = Vec::new();
             let mut i = 0;
@@ -610,3 +620,41 @@ fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
 }
 
 
+
+
+#[cfg(test)]
+mod allowlist_tests {
+    use super::{SAFE_COMMANDS, SAFE_WORKER_SUBCOMMANDS};
+    use crate::help::command_help;
+
+    // The dispatch in `run` is the source of truth for which commands exist;
+    // `help.rs` mirrors it as the authoritative interface. These two guards
+    // fail the build if an allowlist entry names a command dispatch does not
+    // know, so the post-command `--root`/`--socket` allowlist cannot drift.
+
+    #[test]
+    fn safe_commands_are_real_dispatch_commands() {
+        for cmd in SAFE_COMMANDS {
+            assert!(
+                command_help(&[cmd]).is_some(),
+                "SAFE_COMMANDS lists `{cmd}`, which no dispatch/help arm knows",
+            );
+        }
+    }
+
+    #[test]
+    fn safe_worker_subcommands_are_real_dispatch_commands() {
+        // An unknown worker subcommand falls through to the generic worker
+        // overview; a real one resolves to its own page.
+        let generic = command_help(&["worker", "zzz-not-a-subcommand"])
+            .expect("the generic worker help page exists");
+        for sub in SAFE_WORKER_SUBCOMMANDS {
+            let page = command_help(&["worker", sub])
+                .unwrap_or_else(|| panic!("worker subcommand `{sub}` has no help page"));
+            assert_ne!(
+                page, generic,
+                "SAFE_WORKER_SUBCOMMANDS lists `{sub}`, which the worker dispatch does not know",
+            );
+        }
+    }
+}
