@@ -505,7 +505,7 @@ fn non_latin_names_do_not_share_a_session() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "中文", "--task", "x"]);
     assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    assert_eq!(json.matches("mx-agent-").count(), 2, "{json}");
+    assert_eq!(json.matches("mx-worker-").count(), 2, "{json}");
 }
 
 /// The options scan used to reject `kill --weird` outright, so a worker

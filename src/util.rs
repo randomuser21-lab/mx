@@ -126,7 +126,7 @@ fn project_key(root: &Path) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     let slug = slugify(&name);
-    if slug == "agent" {
+    if slug == "worker" {
         format!("{:016x}", hash)
     } else {
         format!("{}-{:016x}", slug, hash)
@@ -174,7 +174,7 @@ pub fn slugify(input: &str) -> String {
         out.pop();
     }
     if out.is_empty() {
-        "agent".to_string()
+        "worker".to_string()
     } else {
         out
     }
@@ -898,7 +898,7 @@ mod tests {
         assert_eq!(slugify("Réviewer Nord"), "reviewer-nord");
         // Non-Latin input has no ASCII form; the fallback is what makes
         // session_slug append its hash suffix.
-        assert_eq!(slugify("日本語"), "agent");
+        assert_eq!(slugify("日本語"), "worker");
     }
 
     #[test]

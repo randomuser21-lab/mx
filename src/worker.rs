@@ -71,7 +71,7 @@ pub struct Spawned {
 }
 
 pub fn generate_name() -> String {
-    format!("agent-{}", random_id())
+    format!("worker-{}", random_id())
 }
 
 /// Depth derived from the `parent` links, so it stays correct even for
@@ -324,11 +324,11 @@ pub fn session_slug(name: &str, max: usize) -> String {
     let plain = crate::util::slugify(name);
     // Two collisions exist. Truncation is the obvious one. The other is a
     // name that slugify cannot represent at all: it falls back to the
-    // literal "agent", so "日本" and "中国" would share one tmux
+    // literal "worker", so "日本" and "中国" would share one tmux
     // session. Hash only in that degenerate case, never for an accent that
     // folds cleanly ("café" must keep the session "mx-cafe" it has always
     // had, or a restart would orphan its OMP conversation directory).
-    let degenerate = plain == "agent" && !name.eq_ignore_ascii_case("agent");
+    let degenerate = plain == "worker" && !name.eq_ignore_ascii_case("worker");
     if degenerate || slug.chars().count() < plain.chars().count() {
         let hash = crate::util::fnv1a(name) as u32;
         format!("{}-{:04x}", slug, (hash >> 16) as u16)

@@ -147,7 +147,7 @@ mod tests {
     fn slug_folds_a_free_form_name() {
         assert_eq!(slug("De-risk mx"), "de-risk-mx");
         assert_eq!(slug("de_risk/mx"), "de-risk-mx");
-        assert_eq!(slug(""), "agent");
+        assert_eq!(slug(""), "worker");
     }
 
     #[test]
