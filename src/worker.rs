@@ -466,6 +466,583 @@ fn missing_harness_hint(
     ))
 }
 
+/// Resolve and canonicalise the working directory a worker will run in.
+fn resolve_working_dir(requested: Option<&Path>, root: &Path) -> Result<PathBuf, String> {
+    let dir = requested
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    if !dir.is_dir() {
+        return Err(format!(
+            "working directory does not exist: {}",
+            display_safe(&dir.display().to_string(), false)
+        ));
+    }
+    dir.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve working directory: {}",
+            display_safe(&e.to_string(), false)
+        )
+    })
+}
+
+/// Resolve the harness and reject a model request it cannot carry on its
+/// command line.
+fn resolve_harness<'a>(
+    cfg: &'a Config,
+    name: &str,
+    model: &str,
+) -> Result<&'a crate::config::Harness, String> {
+    let harness = cfg.harness(name).ok_or_else(|| {
+        format!(
+            "unknown harness `{}` (available: {})",
+            display_safe(name, false),
+            cfg.harnesses
+                .iter()
+                .map(|h| display_safe(&h.name, false))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    if !model.trim().is_empty() && harness.model_args.is_empty() {
+        return Err(format!(
+            "harness `{}` takes no model on its command line; add model_args = [\"--model\", \"{{model}}\"] to its [harnesses.{}] table, or drop --model",
+            display_safe(&harness.name, false),
+            display_safe(&harness.name, false)
+        ));
+    }
+    Ok(harness)
+}
+
+/// Resolve the durable Prime identity carried by the request.
+///
+/// A record can outlive its transcript (user cleanup, a different agent dir,
+/// or a daemon-only fixture). Probe the path, but keep the identity: the file
+/// may be materialized between this check and the daemon open. `restore` is
+/// the one path that erases identity after a reboot.
+fn prime_state(
+    request: &SpawnRequest,
+    is_prime: bool,
+) -> (Option<PathBuf>, Option<String>, bool) {
+    let prime_missing = is_prime
+        && request
+            .prime_session_file
+            .as_ref()
+            .is_some_and(|file| !file.is_file());
+    let prime_session_file = if is_prime && !prime_missing {
+        request.prime_session_file.clone()
+    } else {
+        None
+    };
+    let prime_session_id = if is_prime && !prime_missing {
+        request.prime_session_id.clone()
+    } else {
+        None
+    };
+    let prime_resume = is_prime && prime_session_file.is_some() && !request.fresh && !prime_missing;
+    (prime_session_file, prime_session_id, prime_resume)
+}
+
+/// Resolve the orchestrator, parent and depth for this spawn, enforcing the
+/// nesting limit. Returns `(orchestrator, parent, depth)`.
+fn resolve_lineage(
+    cfg: &Config,
+    tmux: &Tmux,
+    request: &SpawnRequest,
+    name: &str,
+    existing: &[Worker],
+) -> Result<(String, String, usize), String> {
+    let orchestrator = request
+        .orchestrator
+        .clone()
+        .filter(|o| !o.trim().is_empty())
+        .unwrap_or_else(|| orchestrator_session_among(cfg, tmux, existing));
+    let parent = infer_parent(request.parent.as_deref());
+    let parent = if parent == name {
+        String::new()
+    } else {
+        parent
+    };
+    // Depth is only meaningful for agents spawned by another agent; a direct
+    // spawn from the orchestrator is depth 0.
+    let depth = if parent.is_empty() {
+        0
+    } else {
+        depth_in(existing, &parent) + 1
+    };
+    if depth > cfg.general.max_depth {
+        return Err(format!(
+            "agent nesting limit reached (max_depth = {}); ask the orchestrator to spawn this task",
+            cfg.general.max_depth
+        ));
+    }
+    Ok((orchestrator, parent, depth))
+}
+
+/// Resolve the tool policy for this worker.
+///
+/// A worker may only narrow the tool policy it inherits. An orchestrator has
+/// no parent record, so it starts unrestricted.
+fn resolve_tools(
+    root: &Path,
+    requested: Option<&str>,
+    parent: &str,
+) -> Result<crate::policy::ToolPolicy, String> {
+    let inherited_tools = inherited_tools(root, parent)?;
+    Ok(match requested {
+        Some(spec) => {
+            let requested = crate::policy::ToolPolicy::parse(spec)?;
+            if !requested.is_subset_of(&inherited_tools) {
+                return Err(format!(
+                    "tool policy `{}` widens what this worker's parent allows (allowed: {})",
+                    display_safe(spec.trim(), false),
+                    display_safe(&inherited_tools.describe(), false)
+                ));
+            }
+            requested
+        }
+        None => inherited_tools,
+    })
+}
+
+/// Resolve the objective slug and its document.
+///
+/// The objective is a slug in the record and a document in the brief. Read it
+/// once here: `config::brief` is a pure function, and the file may not exist
+/// yet when a parent names an objective it has not written down.
+fn resolve_objective(root: &Path, objective: &str) -> (String, String) {
+    let objective_slug = crate::objective::slug(objective);
+    let objective_slug = if objective.trim().is_empty() {
+        String::new()
+    } else {
+        objective_slug
+    };
+    let objective_doc = if objective_slug.is_empty() {
+        String::new()
+    } else {
+        crate::objective::read(root, &objective_slug).unwrap_or_default()
+    };
+    (objective_slug, objective_doc)
+}
+
+/// Build the brief text injected into the worker's environment and prompt.
+#[allow(clippy::too_many_arguments)]
+fn build_brief(
+    cfg: &Config,
+    name: &str,
+    task: &str,
+    dir: &Path,
+    session: &str,
+    orchestrator: &str,
+    parent: &str,
+    root: &Path,
+    objective_slug: &str,
+    objective_doc: &str,
+    mx_tools: &crate::policy::ToolPolicy,
+) -> String {
+    if !cfg.general.brief {
+        return String::new();
+    }
+    let base = crate::config::brief(
+        &Vars {
+            name,
+            task,
+            dir: dir.to_str().unwrap_or(""),
+            session,
+            orchestrator,
+            parent,
+            root: root.to_str().unwrap_or(""),
+            brief: "",
+            model: "",
+            mcp_args: &[],
+            prime_session_file: "",
+            prime_session_id: "",
+            home: "",
+            uid: "",
+            runtime: "",
+            objective: objective_slug,
+            objective_text: objective_doc,
+        },
+        // The worker's own policy: a restricted worker must not read an
+        // inventory of tools its next call is refused.
+        mx_tools,
+    );
+    if cfg.general.brief_extra.trim().is_empty() {
+        base
+    } else {
+        format!(
+            "{}\nAdditional project instructions:\n{}\n",
+            base,
+            cfg.general.brief_extra.trim()
+        )
+    }
+}
+
+/// Resolve the sandbox, start the loopback relays and wrap the command.
+///
+/// This runs before tmux starts: a bad profile must fail the spawn instead of
+/// leaving a half-started session behind. Returns the resolved profile name,
+/// the wrapped command, the relays to tear down on failure, and the resolved
+/// profile (used to tear down the network namespace).
+#[allow(clippy::too_many_arguments)]
+fn prepare_sandbox(
+    root: &Path,
+    cfg: &Config,
+    socket: &str,
+    session: &str,
+    name: &str,
+    requested: Option<&str>,
+    default_sandbox: &str,
+    vars: &Vars,
+    command: String,
+) -> Result<
+    (
+        String,
+        String,
+        Vec<crate::sandbox::Bridge>,
+        Option<crate::sandbox::Resolved>,
+    ),
+    String,
+> {
+    let sandbox_name = requested
+        .map(str::to_string)
+        .unwrap_or_else(|| default_sandbox.to_string());
+    let socket_file = crate::sandbox::socket_file(socket);
+    // Clear any leftover self-report before the sandbox resolves: a stale
+    // channel from an earlier worker with this name must not be merged into
+    // the new record, and sandbox::wrap recreates the channel it binds.
+    let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
+    let wrapped = crate::sandbox::wrap(root, cfg, &sandbox_name, vars, socket_file.as_deref())?;
+    // The loopback holes must exist before bwrap runs: it refuses a `--bind`
+    // whose source is missing. Each relay is detached and stops when its socket
+    // file is removed, which is what `kill` does.
+    let mut bridges = Vec::new();
+    if let Some(profile) = cfg.sandbox(&sandbox_name) {
+        for port in &profile.loopback {
+            bridges.push(crate::sandbox::spawn_bridge(root, session, *port)?);
+        }
+    }
+    let mut command = match &wrapped {
+        Some(profile) => {
+            let binary = cfg
+                .sandbox(&profile.name)
+                .map(|s| s.command.clone())
+                .unwrap_or_else(|| "bwrap".to_string());
+            match profile.netns.as_deref() {
+                Some(netns) => {
+                    crate::sandbox::wrap_netns_command(netns, &binary, &profile.args, &command)
+                }
+                None => crate::sandbox::wrap_command(&binary, &profile.args, &command),
+            }
+        }
+        None => command,
+    };
+    // The wrapper starts the in-sandbox half of each relay before the harness,
+    // in the same shell: bwrap has no hook to run a second process.
+    if let Some(profile) = &wrapped {
+        if !profile.prefix.is_empty() {
+            command = format!("{}{}", profile.prefix, command);
+        }
+    }
+    let sandbox_name = wrapped
+        .as_ref()
+        .map(|profile| profile.name.clone())
+        .unwrap_or_default();
+    Ok((sandbox_name, command, bridges, wrapped))
+}
+
+/// Build the environment list handed to `tmux new-session`. The order is the
+/// contract the fake-tmux tests pin.
+#[allow(clippy::too_many_arguments)]
+fn build_envs(
+    name: &str,
+    session: &str,
+    orchestrator: &str,
+    root: &Path,
+    parent: &str,
+    depth: usize,
+    brief_text: &str,
+    socket: &str,
+    mx_tools: &crate::policy::ToolPolicy,
+) -> Vec<(String, String)> {
+    vec![
+        ("MX_AGENT".to_string(), name.to_string()),
+        // The OMP extension runs in-process and can lose MX_AGENT when the
+        // harness starts a child session; MX_WORKER gives it a stable name.
+        ("MX_WORKER".to_string(), name.to_string()),
+        ("MX_AGENT_SESSION".to_string(), session.to_string()),
+        ("MX_ORCHESTRATOR".to_string(), orchestrator.to_string()),
+        ("MX_PROJECT".to_string(), root.display().to_string()),
+        ("MX_PARENT".to_string(), parent.to_string()),
+        ("MX_DEPTH".to_string(), depth.to_string()),
+        // Only the OMP extension consumes this: it appends the brief through
+        // before_agent_start, which keeps .omp/APPEND_SYSTEM.md visible.
+        ("MX_BRIEF".to_string(), brief_text.to_string()),
+        (
+            "MX_BIN".to_string(),
+            crate::mcpconfig::mx_binary().display().to_string(),
+        ),
+        // Keep nested mx calls on the same tmux server as their parent.
+        ("MX_TMUX_SOCKET".to_string(), socket.to_string()),
+        // The MCP server and the native extensions refuse tools outside this
+        // policy, even when a harness passes its own environment through.
+        ("MX_TOOLS".to_string(), mx_tools.spec()),
+    ]
+}
+
+/// Build the worker record written to the registry before the session exists.
+#[allow(clippy::too_many_arguments)]
+fn build_record(
+    request: &SpawnRequest,
+    name: &str,
+    harness_name: &str,
+    task: &str,
+    dir: &Path,
+    session: &str,
+    orchestrator: &str,
+    parent: &str,
+    depth: usize,
+    socket: &str,
+    prime_session_file: Option<PathBuf>,
+    prime_session_id: Option<String>,
+    sandbox_name: &str,
+    mx_tools: &crate::policy::ToolPolicy,
+    objective_slug: &str,
+    now: u64,
+) -> Worker {
+    // A freshly restarted harness needs the user (or a new prompt); the old
+    // `done` status must not survive the restart.
+    let status = if task.is_empty() {
+        "waiting"
+    } else {
+        "running"
+    };
+    Worker {
+        name: name.into(),
+        harness: harness_name.into(),
+        task: task.into(),
+        dir: dir.into(),
+        session: session.into(),
+        created: request.created.unwrap_or(now),
+        updated: now,
+        status: status.into(),
+        orchestrator: orchestrator.into(),
+        parent: parent.into(),
+        depth,
+        socket: socket.into(),
+        prime_session_file: prime_session_file.map(Box::from),
+        prime_session_id: prime_session_id.map(Box::from),
+        sandbox: sandbox_name.into(),
+        mx_tools: if mx_tools.is_unrestricted() {
+            None
+        } else {
+            Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
+        },
+        objective: objective_slug.into(),
+        model: request.model.trim().into(),
+        // Not in the record: a freshly spawned worker has not been judged yet.
+        health: Health::Unknown,
+        last_output_secs: None,
+    }
+}
+
+/// Save the record, then create the tmux session.
+///
+/// The record is written first: a crash between the two leaves a restorable
+/// record instead of a tmux session mx cannot see. If either step fails, the
+/// relays and the sandbox network are torn down before the error returns.
+#[allow(clippy::too_many_arguments)]
+fn start_session(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    harness: &crate::config::Harness,
+    session: &str,
+    dir: &Path,
+    command: &str,
+    envs: &[(String, String)],
+    agent: &Worker,
+    bridges: &[crate::sandbox::Bridge],
+    wrapped: &Option<crate::sandbox::Resolved>,
+) -> Result<(), String> {
+    if let Err(e) = crate::registry::save(root, agent) {
+        // The session does not exist yet, so nothing would ever close them.
+        for bridge in bridges {
+            bridge.kill();
+        }
+        if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
+            crate::sandbox::teardown_network(root, session);
+        }
+        return Err(format!(
+            "cannot save agent state: {}",
+            display_safe(&e, false)
+        ));
+    }
+    if let Err(e) = tmux.new_session(session, dir.to_str().unwrap_or(""), command, envs) {
+        let _ = crate::registry::remove(root, &agent.name);
+        for bridge in bridges {
+            bridge.kill();
+        }
+        if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
+            crate::sandbox::teardown_network(root, session);
+        }
+        // A pane shell reports a missing binary as "command not found: claude",
+        // which names neither the harness nor what is installed. Turn that one
+        // case into the mx-level error `mx doctor` already knows how to state.
+        let available: Vec<String> = cfg
+            .enabled_harnesses()
+            .map(|h| h.name.clone())
+            .collect();
+        let detail = missing_harness_hint(&e, harness, &available).unwrap_or_else(|| {
+            format!(
+                "cannot create tmux session: {}",
+                display_safe(&e, false)
+            )
+        });
+        return Err(detail);
+    }
+    Ok(())
+}
+
+/// Apply the post-session touches and collect their warnings.
+///
+/// This adds the status hint, binds the return key, and — for a harness whose
+/// CLI refuses a positional prompt — types the task into the pane. The task is
+/// skipped on a resume: the saved conversation already contains the original
+/// task, and typing it again would duplicate it.
+#[allow(clippy::too_many_arguments)]
+fn post_session_warnings(
+    cfg: &Config,
+    tmux: &Tmux,
+    session: &str,
+    orchestrator: &str,
+    kind: crate::harness::HarnessKind,
+    task: &str,
+    resume: bool,
+    fresh: bool,
+    brief_text: &str,
+    harness_name: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if cfg.general.status_hint {
+        let hint = if orchestrator.is_empty() {
+            "  mx | harness session".to_string()
+        } else if cfg.general.return_key.trim().is_empty() {
+            format!("  mx | return: {}", orchestrator)
+        } else {
+            format!(
+                "  mx | prefix {} returns to {}",
+                cfg.general.return_key.trim(),
+                orchestrator
+            )
+        };
+        tmux.append_status_hint(session, &hint);
+    }
+    if !orchestrator.is_empty() && !cfg.general.return_key.trim().is_empty() {
+        if let Err(e) = tmux.bind_return_key(cfg.general.return_key.trim(), orchestrator) {
+            warnings.push(format!(
+                "could not bind tmux return key: {}",
+                display_safe(&e, false)
+            ));
+        }
+    }
+    // A harness whose CLI refuses a positional prompt gets its task typed into
+    // the pane instead. Skipped on a resume: the saved conversation already
+    // contains the original task, and typing it again would duplicate it.
+    if kind.task_delivery() == crate::harness::TaskDelivery::Keys
+        && !task.is_empty()
+        && (!(resume && !fresh) || kind.retypes_task_on_resume())
+    {
+        let text = if brief_text.trim().is_empty() {
+            task.to_string()
+        } else {
+            format!("{}\n\nYour first task:\n{}", brief_text.trim_end(), task)
+        };
+        match deliver_task_by_keys(tmux, session, &text, kind) {
+            Ok(mut notes) => warnings.append(&mut notes),
+            Err(e) => warnings.push(format!(
+                "could not type the task into `{}`: {}",
+                display_safe(harness_name, false),
+                display_safe(&e, false)
+            )),
+        }
+    }
+    warnings
+}
+
+/// Record a freshly discovered Prime session identity into the live record.
+///
+/// Prime discovery polls the daemon for up to ten seconds, so the caller must
+/// have released the registry flock before calling this. Returns `Ok(Some)`
+/// when the spawn should return early with the (possibly updated) record, and
+/// `Ok(None)` to fall through with any warnings appended.
+#[allow(clippy::too_many_arguments)]
+fn record_prime_identity(
+    root: &Path,
+    cfg: &Config,
+    harness: &crate::config::Harness,
+    agent: &Worker,
+    is_prime: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Spawned>, String> {
+    if !is_prime || agent.prime_session_id.is_some() {
+        return Ok(None);
+    }
+    let (identity, warning) = discover_prime_identity(root, cfg, harness, agent);
+    if let Some(warning) = warning {
+        warnings.push(warning);
+    }
+    let (session_file, session_id) = match identity {
+        Some(identity) => identity,
+        None => return Ok(None),
+    };
+    let mut updated = agent.clone();
+    updated.prime_session_file = Some(session_file.into());
+    updated.prime_session_id = Some(session_id.into());
+    // The lock was released for discovery, so a concurrent kill may have
+    // removed the record. Merge into the live record instead of resurrecting
+    // it, and never assign this spawn's identity to a different incarnation
+    // that reused the name.
+    let _lock = crate::registry::lock(root)?;
+    match crate::registry::find(root, &updated.name)? {
+        Some(mut current)
+            if current.created == updated.created
+                && current.session == updated.session
+                && !is_terminal_status(&current.status) =>
+        {
+            if current.prime_session_id.is_some() {
+                return Ok(Some(Spawned {
+                    agent: current,
+                    warnings: std::mem::take(warnings),
+                }));
+            }
+            current.prime_session_file = updated.prime_session_file;
+            current.prime_session_id = updated.prime_session_id;
+            match crate::registry::save(root, &current) {
+                Ok(()) => {
+                    return Ok(Some(Spawned {
+                        agent: current,
+                        warnings: std::mem::take(warnings),
+                    }))
+                }
+                Err(e) => warnings.push(format!(
+                    "could not persist Prime session identity for `{}`: {}",
+                    display_safe(&current.name, false),
+                    display_safe(&e, false)
+                )),
+            }
+        }
+        Some(_) => warnings.push(format!(
+            "`{}` was replaced before its Prime identity could be recorded",
+            display_safe(&updated.name, false)
+        )),
+        None => warnings.push(format!(
+            "`{}` was removed before its Prime identity could be recorded",
+            display_safe(&updated.name, false)
+        )),
+    }
+    Ok(None)
+}
+
 pub fn spawn(
     root: &Path,
     cfg: &Config,
@@ -509,156 +1086,33 @@ pub fn spawn(
             display_safe(&session, false)
         ));
     }
-    let dir = request.dir.unwrap_or_else(|| root.to_path_buf());
-    if !dir.is_dir() {
-        return Err(format!(
-            "working directory does not exist: {}",
-            display_safe(&dir.display().to_string(), false)
-        ));
-    }
-    let dir = dir
-        .canonicalize()
-        .map_err(|e| {
-            format!(
-                "cannot resolve working directory: {}",
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    let harness = cfg.harness(&request.harness).ok_or_else(|| {
-        format!(
-            "unknown harness `{}` (available: {})",
-            display_safe(&request.harness, false),
-            cfg.harnesses
-                .iter()
-                .map(|h| display_safe(&h.name, false))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    })?;
-    if !request.model.trim().is_empty() && harness.model_args.is_empty() {
-        return Err(format!(
-            "harness `{}` takes no model on its command line; add model_args = [\"--model\", \"{{model}}\"] to its [harnesses.{}] table, or drop --model",
-            display_safe(&harness.name, false),
-            display_safe(&harness.name, false)
-        ));
-    }
+
+    let dir = resolve_working_dir(request.dir.as_deref(), root)?;
+    let harness = resolve_harness(cfg, &request.harness, &request.model)?;
     let task = request.task.trim().to_string();
     // Configured aliases such as `prime-fast` resolve through the same
     // classifier as the built-in name; an exact match skipped identity
     // tracking and resume for every alias.
     let kind = crate::harness::HarnessKind::from_name(&harness.name);
     let is_prime = is_prime_harness(&harness.name);
-    // A record can outlive its transcript (user cleanup, a different agent
-    // dir, or a daemon-only fixture). Probe the path, but keep the identity:
-    // the file may be materialized between this check and the daemon open.
-    // `restore` is the one path that erases identity after a reboot.
-    let prime_missing = is_prime
-        && request
-            .prime_session_file
-            .as_ref()
-            .is_some_and(|file| !file.is_file());
-    let prime_session_file = if is_prime && !prime_missing {
-        request.prime_session_file.clone()
-    } else {
-        None
-    };
-    let prime_session_id = if is_prime && !prime_missing {
-        request.prime_session_id.clone()
-    } else {
-        None
-    };
-    let prime_resume = is_prime && prime_session_file.is_some() && !request.fresh && !prime_missing;
-    let orchestrator = request
-        .orchestrator
-        .filter(|o| !o.trim().is_empty())
-        .unwrap_or_else(|| orchestrator_session_among(cfg, tmux, &existing));
-    let parent = infer_parent(request.parent.as_deref());
-    let parent = if parent == name {
-        String::new()
-    } else {
-        parent
-    };
-    // Depth is only meaningful for agents spawned by another agent; a direct
-    // spawn from the orchestrator is depth 0.
-    let depth = if parent.is_empty() {
-        0
-    } else {
-        depth_in(&existing, &parent) + 1
-    };
-    if depth > cfg.general.max_depth {
-        return Err(format!(
-            "agent nesting limit reached (max_depth = {}); ask the orchestrator to spawn this task",
-            cfg.general.max_depth
-        ));
-    }
-    // A worker may only narrow the tool policy it inherits. An orchestrator
-    // has no parent record, so it starts unrestricted.
-    let inherited_tools = inherited_tools(root, &parent)?;
-    let mx_tools = match request.mx_tools.as_deref() {
-        Some(spec) => {
-            let requested = crate::policy::ToolPolicy::parse(spec)?;
-            if !requested.is_subset_of(&inherited_tools) {
-                return Err(format!(
-                    "tool policy `{}` widens what this worker's parent allows (allowed: {})",
-                    display_safe(spec.trim(), false),
-                    display_safe(&inherited_tools.describe(), false)
-                ));
-            }
-            requested
-        }
-        None => inherited_tools,
-    };
-    // The objective is a slug in the record and a document in the brief. Read
-    // it once here: `config::brief` is a pure function, and the file may not
-    // exist yet when a parent names an objective it has not written down.
-    let objective_slug = crate::objective::slug(&request.objective);
-    let objective_slug = if request.objective.trim().is_empty() {
-        String::new()
-    } else {
-        objective_slug
-    };
-    let objective_doc = if objective_slug.is_empty() {
-        String::new()
-    } else {
-        crate::objective::read(root, &objective_slug).unwrap_or_default()
-    };
-    let brief_text = if cfg.general.brief {
-        let base = crate::config::brief(
-            &Vars {
-                name,
-                task: &task,
-                dir: dir.to_str().unwrap_or(""),
-                session: &session,
-                orchestrator: &orchestrator,
-                parent: &parent,
-                root: root.to_str().unwrap_or(""),
-                brief: "",
-                model: "",
-                mcp_args: &[],
-                prime_session_file: "",
-                prime_session_id: "",
-                home: "",
-                uid: "",
-                runtime: "",
-                objective: &objective_slug,
-                objective_text: &objective_doc,
-            },
-            // The worker's own policy: a restricted worker must not read an
-            // inventory of tools its next call is refused.
-            &mx_tools,
-        );
-        if cfg.general.brief_extra.trim().is_empty() {
-            base
-        } else {
-            format!(
-                "{}\nAdditional project instructions:\n{}\n",
-                base,
-                cfg.general.brief_extra.trim()
-            )
-        }
-    } else {
-        String::new()
-    };
+    let (prime_session_file, prime_session_id, prime_resume) = prime_state(&request, is_prime);
+    let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, &request, name, &existing)?;
+    let mx_tools = resolve_tools(root, request.mx_tools.as_deref(), &parent)?;
+    let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
+    let brief_text = build_brief(
+        cfg,
+        name,
+        &task,
+        &dir,
+        &session,
+        &orchestrator,
+        &parent,
+        root,
+        &objective_slug,
+        &objective_doc,
+        &mx_tools,
+    );
+
     let mcp = crate::mcpconfig::setup_in(
         root,
         &harness.name,
@@ -723,250 +1177,83 @@ pub fn spawn(
     } else {
         harness.build_command(&vars)
     };
-    // Resolve the sandbox before tmux starts: a bad profile must fail the
-    // spawn instead of leaving a half-started session behind.
-    let sandbox_name = request
-        .sandbox
-        .as_deref()
-        .map(str::to_string)
-        .unwrap_or_else(|| cfg.general.default_sandbox.clone());
-    let socket_file = crate::sandbox::socket_file(&tmux.socket);
-    // Clear any leftover self-report before the sandbox resolves: a stale
-    // channel from an earlier worker with this name must not be merged into
-    // the new record, and sandbox::wrap recreates the channel it binds.
-    let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
-    let wrapped = crate::sandbox::wrap(root, cfg, &sandbox_name, &vars, socket_file.as_deref())?;
-    // The loopback holes must exist before bwrap runs: it refuses a `--bind`
-    // whose source is missing. Each relay is detached and stops when its socket
-    // file is removed, which is what `kill` does.
-    let mut bridges = Vec::new();
-    if let Some(profile) = cfg.sandbox(&sandbox_name) {
-        for port in &profile.loopback {
-            bridges.push(crate::sandbox::spawn_bridge(root, &session, *port)?);
-        }
-    }
-    let mut command = match &wrapped {
-        Some(profile) => {
-            let binary = cfg
-                .sandbox(&profile.name)
-                .map(|s| s.command.clone())
-                .unwrap_or_else(|| "bwrap".to_string());
-            match profile.netns.as_deref() {
-                Some(netns) => {
-                    crate::sandbox::wrap_netns_command(netns, &binary, &profile.args, &command)
-                }
-                None => crate::sandbox::wrap_command(&binary, &profile.args, &command),
-            }
-        }
-        None => command,
-    };
-    // The wrapper starts the in-sandbox half of each relay before the harness,
-    // in the same shell: bwrap has no hook to run a second process.
-    if let Some(profile) = &wrapped {
-        if !profile.prefix.is_empty() {
-            command = format!("{}{}", profile.prefix, command);
-        }
-    }
-    let sandbox_name = wrapped
-        .as_ref()
-        .map(|profile| profile.name.clone())
-        .unwrap_or_default();
-    let envs = vec![
-        ("MX_AGENT".to_string(), name.to_string()),
-        // The OMP extension runs in-process and can lose MX_AGENT when the
-        // harness starts a child session; MX_WORKER gives it a stable name.
-        ("MX_WORKER".to_string(), name.to_string()),
-        ("MX_AGENT_SESSION".to_string(), session.clone()),
-        ("MX_ORCHESTRATOR".to_string(), orchestrator.clone()),
-        ("MX_PROJECT".to_string(), root.display().to_string()),
-        ("MX_PARENT".to_string(), parent.clone()),
-        ("MX_DEPTH".to_string(), depth.to_string()),
-        // Only the OMP extension consumes this: it appends the brief through
-        // before_agent_start, which keeps .omp/APPEND_SYSTEM.md visible.
-        ("MX_BRIEF".to_string(), brief_text.clone()),
-        (
-            "MX_BIN".to_string(),
-            crate::mcpconfig::mx_binary().display().to_string(),
-        ),
-        // Keep nested mx calls on the same tmux server as their parent.
-        ("MX_TMUX_SOCKET".to_string(), tmux.socket.clone()),
-        // The MCP server and the native extensions refuse tools outside this
-        // policy, even when a harness passes its own environment through.
-        ("MX_TOOLS".to_string(), mx_tools.spec()),
-    ];
-    let now = crate::util::now_secs();
-    // A freshly restarted harness needs the user (or a new prompt); the old
-    // `done` status must not survive the restart.
-    let status = if task.is_empty() {
-        "waiting"
-    } else {
-        "running"
-    };
-    let agent = Worker {
-        name: name.into(),
-        harness: harness.name.clone().into(),
-        task: task.clone().into(),
-        dir: dir.clone().into(),
-        session: session.clone().into(),
-        created: request.created.unwrap_or(now),
-        updated: now,
-        status: status.into(),
-        orchestrator: orchestrator.clone().into(),
-        parent: parent.into(),
-        depth,
-        socket: tmux.socket.clone().into(),
-        prime_session_file: prime_session_file.map(Box::from),
-        prime_session_id: prime_session_id.map(Box::from),
-        sandbox: sandbox_name.into(),
-        mx_tools: if mx_tools.is_unrestricted() {
-            None
-        } else {
-            Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
-        },
-        objective: objective_slug.clone().into(),
-        model: request.model.trim().into(),
-        // Not in the record: a freshly spawned worker has not been judged yet.
-        health: Health::Unknown,
-        last_output_secs: None,
-    };
-    // Write the record before creating the session: a crash between the two
-    // leaves a restorable record instead of a tmux session mx cannot see.
-    if let Err(e) = crate::registry::save(root, &agent) {
-        // The session does not exist yet, so nothing would ever close them.
-        for bridge in &bridges {
-            bridge.kill();
-        }
-        if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
-            crate::sandbox::teardown_network(root, &session);
-        }
-        return Err(format!(
-            "cannot save agent state: {}",
-            display_safe(&e, false)
-        ));
-    }
-    if let Err(e) = tmux.new_session(&session, dir.to_str().unwrap_or(""), &command, &envs) {
-        let _ = crate::registry::remove(root, &agent.name);
-        for bridge in &bridges {
-            bridge.kill();
-        }
-        if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
-            crate::sandbox::teardown_network(root, &session);
-        }
-        // A pane shell reports a missing binary as "command not found: claude",
-        // which names neither the harness nor what is installed. Turn that one
-        // case into the mx-level error `mx doctor` already knows how to state.
-        let available: Vec<String> = cfg
-            .enabled_harnesses()
-            .map(|h| h.name.clone())
-            .collect();
-        let detail = missing_harness_hint(&e, harness, &available).unwrap_or_else(|| {
-            format!(
-                "cannot create tmux session: {}",
-                display_safe(&e, false)
-            )
-        });
-        return Err(detail);
-    }
 
-    let mut warnings = Vec::new();
-    if cfg.general.status_hint {
-        let hint = if orchestrator.is_empty() {
-            "  mx | harness session".to_string()
-        } else if cfg.general.return_key.trim().is_empty() {
-            format!("  mx | return: {}", orchestrator)
-        } else {
-            format!(
-                "  mx | prefix {} returns to {}",
-                cfg.general.return_key.trim(),
-                orchestrator
-            )
-        };
-        tmux.append_status_hint(&session, &hint);
-    }
-    if !orchestrator.is_empty() && !cfg.general.return_key.trim().is_empty() {
-        if let Err(e) = tmux.bind_return_key(cfg.general.return_key.trim(), &orchestrator) {
-            warnings.push(format!(
-                "could not bind tmux return key: {}",
-                display_safe(&e, false)
-            ));
-        }
-    }
-    // A harness whose CLI refuses a positional prompt gets its task typed into
-    // the pane instead. Skipped on a resume: the saved conversation already
-    // contains the original task, and typing it again would duplicate it.
-    if kind.task_delivery() == crate::harness::TaskDelivery::Keys
-        && !task.is_empty()
-        && (!(request.resume && !request.fresh) || kind.retypes_task_on_resume())
-    {
-        let text = if brief_text.trim().is_empty() {
-            task.clone()
-        } else {
-            format!("{}\n\nYour first task:\n{}", brief_text.trim_end(), task)
-        };
-        match deliver_task_by_keys(tmux, &session, &text, kind) {
-            Ok(mut notes) => warnings.append(&mut notes),
-            Err(e) => warnings.push(format!(
-                "could not type the task into `{}`: {}",
-                display_safe(&harness.name, false),
-                display_safe(&e, false)
-            )),
-        }
-    }
+    // Resolve the sandbox before tmux starts, then wrap the command.
+    let (sandbox_name, command, bridges, wrapped) = prepare_sandbox(
+        root,
+        cfg,
+        &tmux.socket,
+        &session,
+        name,
+        request.sandbox.as_deref(),
+        &cfg.general.default_sandbox,
+        &vars,
+        command,
+    )?;
+    let envs = build_envs(
+        name,
+        &session,
+        &orchestrator,
+        root,
+        &parent,
+        depth,
+        &brief_text,
+        &tmux.socket,
+        &mx_tools,
+    );
+    let now = crate::util::now_secs();
+    let agent = build_record(
+        &request,
+        name,
+        &harness.name,
+        &task,
+        &dir,
+        &session,
+        &orchestrator,
+        &parent,
+        depth,
+        &tmux.socket,
+        prime_session_file,
+        prime_session_id,
+        &sandbox_name,
+        &mx_tools,
+        &objective_slug,
+        now,
+    );
+    // Write the record before creating the session; tear down on failure.
+    start_session(
+        root,
+        cfg,
+        tmux,
+        harness,
+        &session,
+        &dir,
+        &command,
+        &envs,
+        &agent,
+        &bridges,
+        &wrapped,
+    )?;
+
+    let mut warnings = post_session_warnings(
+        cfg,
+        tmux,
+        &session,
+        &orchestrator,
+        kind,
+        &task,
+        request.resume,
+        request.fresh,
+        &brief_text,
+        &harness.name,
+    );
     // Prime discovery polls the daemon for up to ten seconds. Do not hold the
     // registry flock while waiting for it.
     drop(lock);
-    if is_prime && agent.prime_session_id.is_none() {
-        let (identity, warning) = discover_prime_identity(root, cfg, harness, &agent);
-        if let Some(warning) = warning {
-            warnings.push(warning);
-        }
-        if let Some((session_file, session_id)) = identity {
-            let mut updated = agent.clone();
-            updated.prime_session_file = Some(session_file.into());
-            updated.prime_session_id = Some(session_id.into());
-            // The lock was released for discovery, so a concurrent kill may
-            // have removed the record. Merge into the live record instead of
-            // resurrecting it, and never assign this spawn's identity to a
-            // different incarnation that reused the name.
-            let _lock = crate::registry::lock(root)?;
-            match crate::registry::find(root, &updated.name)? {
-                Some(mut current)
-                    if current.created == updated.created
-                        && current.session == updated.session
-                        && !is_terminal_status(&current.status) =>
-                {
-                    if current.prime_session_id.is_some() {
-                        return Ok(Spawned {
-                            agent: current,
-                            warnings,
-                        });
-                    }
-                    current.prime_session_file = updated.prime_session_file;
-                    current.prime_session_id = updated.prime_session_id;
-                    match crate::registry::save(root, &current) {
-                        Ok(()) => {
-                            return Ok(Spawned {
-                                agent: current,
-                                warnings,
-                            })
-                        }
-                        Err(e) => warnings.push(format!(
-                            "could not persist Prime session identity for `{}`: {}",
-                            display_safe(&current.name, false),
-                            display_safe(&e, false)
-                        )),
-                    }
-                }
-                Some(_) => warnings.push(format!(
-                    "`{}` was replaced before its Prime identity could be recorded",
-                    display_safe(&updated.name, false)
-                )),
-                None => warnings.push(format!(
-                    "`{}` was removed before its Prime identity could be recorded",
-                    display_safe(&updated.name, false)
-                )),
-            }
-        }
+    if let Some(spawned) =
+        record_prime_identity(root, cfg, harness, &agent, is_prime, &mut warnings)?
+    {
+        return Ok(spawned);
     }
     Ok(Spawned { agent, warnings })
 }
