@@ -2,35 +2,37 @@ use std::env;
 use std::process::{Command as Process, Output, Stdio};
 use std::time::Duration;
 
-#[derive(Clone, Debug)]
+pub use crate::backend::PaneInfo;
+
+/// The tmux implementation of [`crate::backend::Backend`].
+#[derive(Debug)]
 pub struct Tmux {
     pub socket: String,
     /// Whether this handle already set the server's scrollback limit. The
     /// option is server-wide and `new_session` takes `&self`, so the flag is
-    /// a cell; a `Default` handle starts unset.
-    history_set: std::cell::Cell<bool>,
+    /// atomic; a `Default` handle starts unset. An atomic rather than a cell
+    /// is what makes `Tmux` `Sync`, and so shareable as a `dyn Backend`.
+    history_set: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Tmux {
     fn default() -> Self {
         Tmux {
             socket: String::new(),
-            history_set: std::cell::Cell::new(false),
+            history_set: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 
-/// One pane as `panes_state` last saw it.
-#[derive(Clone, Debug, Default)]
-pub struct PaneInfo {
-    pub dead: bool,
-    /// The program the pane is running, as `#{pane_current_command}` reports
-    /// it. Empty when tmux did not answer that column.
-    pub command: String,
-    /// Unix seconds of the window's last activity, `0` when tmux did not
-    /// report one. A wedged harness stops bumping this while its pane stays
-    /// alive, which is the only liveness signal mx has after a spawn.
-    pub activity: u64,
+impl Clone for Tmux {
+    fn clone(&self) -> Self {
+        Tmux {
+            socket: self.socket.clone(),
+            history_set: std::sync::atomic::AtomicBool::new(
+                self.history_set.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        }
+    }
 }
 
 /// Sanitized stderr of a failed tmux call. Every fallible method reports
@@ -74,7 +76,7 @@ impl Tmux {
     pub fn new(socket: &str) -> Self {
         Tmux {
             socket: socket.trim().to_string(),
-            history_set: std::cell::Cell::new(false),
+            history_set: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -328,7 +330,7 @@ impl Tmux {
     /// everything mx shows. A tmux that rejects the option keeps its default;
     /// the failure is deliberately ignored.
     fn limit_scrollback(&self) {
-        if self.history_set.get() {
+        if self.history_set.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let _ = self.run(["set-option", "-g", "history-limit", "2000"]);
@@ -339,7 +341,8 @@ impl Tmux {
         // is deliberately not set: it kills a session the moment no client is
         // attached, which is every mx worker.
         let _ = self.run(["set-option", "-g", "status-interval", "0"]);
-        self.history_set.set(true);
+        self.history_set
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
@@ -689,6 +692,108 @@ impl Tmux {
                 })
                 .collect(),
         )
+    }
+}
+
+/// The tmux side of the seam. Every method forwards to the inherent
+/// implementation above, so there is exactly one place that builds argv.
+impl crate::backend::Backend for Tmux {
+    fn socket(&self) -> &str {
+        &self.socket
+    }
+
+    fn available(&self) -> bool {
+        Tmux::available(self)
+    }
+
+    fn has_session(&self, name: &str) -> bool {
+        Tmux::has_session(self, name)
+    }
+
+    fn session_state(&self, name: &str) -> Result<bool, String> {
+        Tmux::session_state(self, name)
+    }
+
+    fn session_live(&self, name: &str) -> bool {
+        Tmux::session_live(self, name)
+    }
+
+    fn new_session(
+        &self,
+        name: &str,
+        dir: &str,
+        command: &str,
+        envs: &[(String, String)],
+    ) -> Result<(), String> {
+        Tmux::new_session(self, name, dir, command, envs)
+    }
+
+    fn kill_session(&self, session: &str) -> Result<(), String> {
+        Tmux::kill_session(self, session)
+    }
+
+    fn sessions(&self) -> Vec<String> {
+        Tmux::sessions(self)
+    }
+
+    fn panes_state(&self) -> Result<Vec<(String, PaneInfo)>, String> {
+        Tmux::panes_state(self)
+    }
+
+    fn pane_ttys(&self) -> Option<Vec<(String, String)>> {
+        Tmux::pane_ttys(self)
+    }
+
+    fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
+        Tmux::capture(self, session, lines)
+    }
+
+    fn send_text(&self, session: &str, text: &str) -> Result<(), String> {
+        Tmux::send_text(self, session, text)
+    }
+
+    fn type_text(&self, session: &str, text: &str) -> Result<(), String> {
+        Tmux::type_text(self, session, text)
+    }
+
+    fn press_enter(&self, session: &str) -> Result<(), String> {
+        Tmux::press_enter(self, session)
+    }
+
+    fn send_key(&self, session: &str, key: crate::term::Key) -> Result<(), String> {
+        Tmux::send_key(self, session, key)
+    }
+
+    fn enable_extended_keys(&self, session: &str) {
+        Tmux::enable_extended_keys(self, session)
+    }
+
+    fn attach(&self, session: &str) -> Result<(), String> {
+        Tmux::attach(self, session)
+    }
+
+    fn switch_client(&self, session: &str) -> Result<(), String> {
+        Tmux::switch_client(self, session)
+    }
+
+    fn current_session(&self) -> Option<String> {
+        Tmux::current_session(self)
+    }
+
+    fn current_client_tty(&self) -> Option<String> {
+        Tmux::current_client_tty(self)
+    }
+
+    fn set_status_hint(&self, session: &str, text: &str) {
+        Tmux::set_status_hint(self, session, text)
+    }
+
+    fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
+        Tmux::bind_return_key(self, key, orchestrator)
+    }
+
+    fn display_message(&self, pane: &str, format: &str) -> Option<String> {
+        Tmux::display_message(self, pane, format)
     }
 }
 

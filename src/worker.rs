@@ -229,7 +229,7 @@ fn set_health(worker: &mut Worker, pane: Option<&Pane>, now: u64) {
 ///
 /// The capture is the only thing that needs a live tmux; the matching itself
 /// is [`diagnose_tail`], kept pure so every branch is unit-testable.
-fn failing_tail(tmux: &Tmux, session: &str, command: &str) -> Option<String> {
+fn failing_tail(tmux: &dyn crate::backend::Backend, session: &str, command: &str) -> Option<String> {
     let text = tmux.capture(session, 40).ok()?;
     diagnose_tail(&text, command)
 }
@@ -792,7 +792,7 @@ fn prime_state(request: &SpawnRequest, is_prime: bool) -> (Option<PathBuf>, Opti
 /// nesting limit. Returns `(orchestrator, parent, depth)`.
 fn resolve_lineage(
     cfg: &Config,
-    tmux: &Tmux,
+    tmux: &dyn crate::backend::Backend,
     request: &SpawnRequest,
     name: &str,
     existing: &[Worker],
@@ -1140,7 +1140,7 @@ fn teardown_spawn(
 fn start_session(
     root: &Path,
     cfg: &Config,
-    tmux: &Tmux,
+    tmux: &dyn crate::backend::Backend,
     harness: &crate::config::Harness,
     session: &str,
     dir: &Path,
@@ -1190,7 +1190,7 @@ fn start_session(
 #[allow(clippy::too_many_arguments)]
 fn post_session_warnings(
     cfg: &Config,
-    tmux: &Tmux,
+    tmux: &dyn crate::backend::Backend,
     session: &str,
     orchestrator: &str,
     kind: crate::harness::HarnessKind,
@@ -1322,7 +1322,7 @@ fn record_prime_identity(
 pub fn spawn(
     root: &Path,
     cfg: &Config,
-    tmux: &Tmux,
+    tmux: &dyn crate::backend::Backend,
     request: SpawnRequest,
 ) -> Result<Spawned, String> {
     let name = request.name.trim();
@@ -1407,7 +1407,7 @@ pub fn spawn(
             &orchestrator,
             &parent,
             depth,
-            &tmux.socket,
+            tmux.socket(),
             prime_session_file,
             prime_session_id,
             &sandbox_name,
@@ -1443,7 +1443,7 @@ pub fn spawn(
         name,
         &parent,
         &dir,
-        &tmux.socket,
+        tmux.socket(),
         &mx_tools,
     )?;
     let plan = kind.driver().spawn_plan(&crate::harness::HarnessCtx {
@@ -1451,7 +1451,7 @@ pub fn spawn(
         parent: &parent,
         root,
         dir: &dir,
-        socket: &tmux.socket,
+        socket: tmux.socket(),
         policy: &mx_tools,
         session: &session,
         resume: request.resume,
@@ -1506,7 +1506,7 @@ pub fn spawn(
     let (sandbox_name, command, bridges, wrapped) = prepare_sandbox(
         root,
         cfg,
-        &tmux.socket,
+        tmux.socket(),
         &session,
         name,
         request.sandbox.as_deref(),
@@ -1522,7 +1522,7 @@ pub fn spawn(
         &parent,
         depth,
         &brief_text,
-        &tmux.socket,
+        tmux.socket(),
         &mx_tools,
     );
     let now = crate::util::now_secs();
@@ -1536,7 +1536,7 @@ pub fn spawn(
         &orchestrator,
         &parent,
         depth,
-        &tmux.socket,
+        tmux.socket(),
         prime_session_file,
         prime_session_id,
         &sandbox_name,
@@ -1600,7 +1600,7 @@ pub fn spawn(
 /// The pending record is removed before the launch — `spawn` refuses a
 /// duplicate name — and put back if the launch fails, so one transient error
 /// does not cost the operator the request.
-pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spawned, String> {
+pub fn approve(root: &Path, cfg: &Config, tmux: &dyn crate::backend::Backend, name: &str) -> Result<Spawned, String> {
     // Hold the lock across the status check and the removal: a concurrent
     // `deny`, or a second `approve`, must not slip in between and launch a
     // record that is no longer pending.
@@ -2168,7 +2168,7 @@ pub fn team_spec_from_json(
 pub fn spawn_team(
     root: &Path,
     cfg: &Config,
-    tmux: &Tmux,
+    tmux: &dyn crate::backend::Backend,
     requests: Vec<SpawnRequest>,
     budget: StreamBudget,
 ) -> Result<TeamSpawned, String> {
@@ -2380,7 +2380,7 @@ fn settle_timeout(secs: u64) -> Duration {
 fn launch_streaming(
     root: &Path,
     cfg: &Config,
-    tmux: &Tmux,
+    tmux: &dyn crate::backend::Backend,
     requests: Vec<SpawnRequest>,
     plan: &StreamPlan,
     timeout: Duration,
@@ -3517,7 +3517,7 @@ pub fn prime_snapshot(cfg: &Config, harness_name: &str) -> Option<crate::prime::
 fn respawn_record(
     root: &Path,
     cfg: &Config,
-    tmux: &Tmux,
+    tmux: &dyn crate::backend::Backend,
     old: &Worker,
     resume: bool,
     fresh: bool,
@@ -3722,7 +3722,7 @@ pub fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
     Ok(out)
 }
 
-pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), String> {
+pub fn kill(root: &Path, tmux: &dyn crate::backend::Backend, name: &str, forget: bool) -> Result<(), String> {
     // The read-check-write sequence must be atomic with respect to a spawn of
     // the same name (and with respect to another kill or status change).
     let _lock = crate::registry::lock(root)?;
@@ -4235,7 +4235,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
 /// stayed parked in the composer; the wide gap and the confirming second Enter
 /// (an empty composer ignores it) are what make the launch deliver itself.
 fn deliver_task_by_keys(
-    tmux: &Tmux,
+    tmux: &dyn crate::backend::Backend,
     session: &str,
     text: &str,
     kind: crate::harness::HarnessKind,
@@ -4294,7 +4294,7 @@ fn deliver_task_by_keys(
 /// last non-empty line is checked: a wrapped long prompt keeps its last
 /// characters at the cursor, while free-pi rotates an ad and a credit counter
 /// elsewhere on the screen.
-fn composer_holds(tmux: &Tmux, session: &str, payload: &str) -> bool {
+fn composer_holds(tmux: &dyn crate::backend::Backend, session: &str, payload: &str) -> bool {
     let tail = task_tail(payload);
     if tail.trim().is_empty() {
         return false;
@@ -4314,7 +4314,7 @@ fn composer_holds(tmux: &Tmux, session: &str, payload: &str) -> bool {
 /// reported as delivered. No retype — an extra Enter on an empty composer is
 /// ignored by every harness, while a second copy of the text would be a real
 /// duplicate if `composer_holds` guessed wrong from a transcript echo.
-fn confirm_submitted(tmux: &Tmux, session: &str, payload: &str) {
+fn confirm_submitted(tmux: &dyn crate::backend::Backend, session: &str, payload: &str) {
     if !composer_holds(tmux, session, payload) {
         return;
     }
@@ -4363,7 +4363,7 @@ fn collapse_to_one_line(text: &str) -> String {
 /// Wait until the pane stops changing, so the paste is fully applied before the
 /// Enter is sent. Bounded: a harness that animates forever must not hold the
 /// spawn.
-fn wait_for_pane_quiet(tmux: &Tmux, session: &str, cap: std::time::Duration) {
+fn wait_for_pane_quiet(tmux: &dyn crate::backend::Backend, session: &str, cap: std::time::Duration) {
     let started = std::time::Instant::now();
     let mut previous = String::new();
     while started.elapsed() < cap {
@@ -4376,7 +4376,7 @@ fn wait_for_pane_quiet(tmux: &Tmux, session: &str, cap: std::time::Duration) {
     }
 }
 
-fn wait_for_pane_ready(tmux: &Tmux, session: &str) {
+fn wait_for_pane_ready(tmux: &dyn crate::backend::Backend, session: &str) {
     use std::time::{Duration, Instant};
     let started = Instant::now();
     let mut first_paint: Option<Instant> = None;
@@ -4553,21 +4553,21 @@ pub fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker
 }
 
 /// The orchestrator for a spawn that has already listed the registry.
-pub fn orchestrator_session_among(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
+pub fn orchestrator_session_among(cfg: &Config, tmux: &dyn crate::backend::Backend, known: &[Worker]) -> String {
     if !cfg.general.orchestrator_session.trim().is_empty() {
         return cfg.general.orchestrator_session.trim().to_string();
     }
     orchestrator_from_env_or_tmux(cfg, tmux, known)
 }
 
-pub fn orchestrator_session_for_tui(tmux: &Tmux, root: &Path) -> String {
+pub fn orchestrator_session_for_tui(tmux: &dyn crate::backend::Backend, root: &Path) -> String {
     let cfg = Config::load(root).unwrap_or_default();
     let listed = crate::registry::list(root).unwrap_or_default();
     orchestrator_session_among(&cfg, tmux, &listed)
 }
 
 /// The fallbacks both a spawn and the dashboard share.
-fn orchestrator_from_env_or_tmux(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
+fn orchestrator_from_env_or_tmux(cfg: &Config, tmux: &dyn crate::backend::Backend, known: &[Worker]) -> String {
     // An agent's env carries the orchestrator it was started from. It is more
     // reliable than the current tmux client session, which is whatever the
     // user happens to be looking at (often the dashboard).
@@ -4592,7 +4592,7 @@ fn orchestrator_from_env_or_tmux(cfg: &Config, tmux: &Tmux, known: &[Worker]) ->
     unmanaged_session(cfg, tmux, known)
 }
 
-fn unmanaged_session(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
+fn unmanaged_session(cfg: &Config, tmux: &dyn crate::backend::Backend, known: &[Worker]) -> String {
     let prefix = &cfg.general.session_prefix;
     let mut candidates: Vec<String> = tmux
         .sessions()

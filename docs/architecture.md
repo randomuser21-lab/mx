@@ -67,7 +67,8 @@ around the function, not the file.
 | `src/term.rs` | 647 | raw `/dev/tty`: ioctl size, `poll` wait, ANSI/width handling | changing terminal input and output |
 | `src/worker.rs` | 3643 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; lock-free send for a sandboxed caller; caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
 | `src/registry.rs` | 2637 | `Worker` record, JSON store, flock, tree order, legacy records, status channels | changing the record shape, listing, ordering, persistence, or self-reports |
-| `src/tmux.rs` | 687 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint | changing how mx talks to tmux; never call tmux elsewhere |
+| `src/backend.rs` | 121 | the session-backend contract: `Backend` (24 methods) plus `PaneInfo`, object-safe and `Send + Sync` | adding a backend, or changing what the lifecycle may ask of one |
+| `src/tmux.rs` | 829 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint; `impl Backend for Tmux` | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/config.rs` | 2272 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, built-in harnesses | adding an arg, placeholder, or config key |
 | `src/harness.rs` | 1120 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source, task delivery, login marker | adding a built-in harness or changing what one of them needs at launch |
 | `src/mcp.rs` | 1354 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
@@ -87,15 +88,18 @@ around the function, not the file.
 | `tools/mx-omp.ts`, `tools/mx-pi.ts` | - | extension templates embedded with `include_str!` | changing native OMP/Pi tools; keep `__MX_BIN__` semantics |
 
 Dependency shape: `util` and `term` are leaves; `help` and `skill` are leaves
-too (static text only). `tmux` depends only on `util`. `config` and `registry`
-each depend on `util` plus one peer (`mcpconfig` and `inbox`). `harness` sits
-between `config` and the lifecycle: it depends on `mcpconfig`, `policy` and
-`util`, and is the only place a built-in harness name is compared. `worker` is
-the lifecycle hub and pulls in config, registry, tmux, sandbox, prime, inbox,
-mcpconfig, harness and policy. `commands` is the CLI hub (it may read every
-module a command drives), `dashboard` is the TUI hub (registry, tmux, feed,
-worker, tui), and `main` is the composition root: it may import every module,
-no module should import `main`. A few intentional cross-edges exist (`config`
+too (static text only). `backend` depends only on `term` (for `Key`) and owns
+`PaneInfo`; `tmux` depends on `util` and `backend`, and `worker` — the
+lifecycle hub — is typed against `&dyn Backend` rather than the concrete
+`Tmux`, so the supervisor is one implementation behind one seam. `config` and
+`registry` each depend on `util` plus one peer (`mcpconfig` and `inbox`).
+`harness` sits between `config` and the lifecycle: it depends on `mcpconfig`,
+`policy` and `util`, and is the only place a built-in harness name is compared.
+`worker` pulls in config, registry, backend, sandbox, prime, inbox, mcpconfig,
+harness and policy. `commands` is the CLI hub (it may read every module a
+command drives), `dashboard` is the TUI hub (registry, tmux, feed, worker,
+tui), and `main` is the composition root: it may import every module, no
+module should import `main`. A few intentional cross-edges exist (`config`
 <-> `mcpconfig` for the shared `TOOL_NAMES` used in generated briefs,
 `mcpconfig` -> `harness` for the driver dispatch, `registry` -> `inbox` for
 `has_outbox` in the list JSON); do not add new cycles to the leaves.
@@ -108,6 +112,7 @@ no module should import `main`. A few intentional cross-edges exist (`config`
 | Change spawn/restart argv, env, launch flags | `src/worker.rs` | `src/config.rs` placeholders, `src/sandbox.rs` wrapper | fake tmux log assertions |
 | Change a worker record or `list --json` | `src/registry.rs` | `src/commands.rs` JSON output, `src/mcp.rs` tool result | `tests/` JSON shape |
 | Change tmux behavior | `src/tmux.rs` | - | command tests |
+| Add a second session backend | `src/backend.rs` (the contract) + `impl Backend for …` | retype the `&Tmux` at the edges (`main.rs`, `mcp.rs`, `dashboard.rs`) to the new handle | command tests, `tests/common/mod.rs` argv log |
 | Add a harness or built-in args | `src/config.rs` for the launch command, `src/harness.rs` for the driver (args, wiring, install, status source) | `mx doctor`, `docs/agent-tools.md` | config + harness tests |
 | Add/modify an MCP tool | `src/mcp.rs` | `src/policy.rs`, `src/mcpconfig.rs`, both `tools/*.ts` if native | policy + MCP tests |
 | Change the feedback box | `src/feedback.rs` | `src/mcp.rs` (tool), `src/commands.rs` (`mx feedback`), docs | feedback unit + integration tests |
