@@ -61,8 +61,8 @@ contract. Detail lives in `docs/`; read only the page your task names.
 
 Do not explore `target/`, `.git/`, `~/.codex`, `~/.claude`, the home directory or
 sibling checkouts unless the task is explicitly about global wiring. Source plus
-tests are ~32k lines: a targeted `rg` plus the module map beats reading files
-end to end.
+tests are ~40k lines (32.6k in `src/`, 6.9k in `tests/`): a targeted `rg` plus the
+module map beats reading files end to end.
 
 ## Commands
 
