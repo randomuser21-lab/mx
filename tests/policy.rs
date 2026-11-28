@@ -492,9 +492,86 @@ fn spawn_list_capture_and_kill() {
     assert!(p.dir.join(".mx/workers").exists());
     let log = p.logged();
     assert!(log.contains("new-session -d -s mx-reviewer -c"));
+    // The whole spawn environment is the contract a worker (and the native
+    // extensions) read to learn who it is: dropping or renaming any one of the
+    // eleven MX_* variables would silently change a worker's identity, lineage,
+    // project, binary, socket or tool policy and no other assertion would
+    // notice. `build_envs` chains one `set-environment` per variable into a
+    // single tmux call, so pin the full argv in order, with its resolved value.
+    let marker = "set-environment -t =mx-reviewer ";
+    let start = log.find(marker).expect("spawn must set the session environment");
+    let end = log[start..]
+        .find("\nrespawn-pane")
+        .map(|i| start + i)
+        .expect("the environment chain ends where the pane is respawned");
+    let env: Vec<(&str, &str)> = log[start..end]
+        .split(marker)
+        .skip(1)
+        .map(|seg| {
+            // Each pair but the last is followed by the chained ` ; ` separator.
+            let seg = seg.trim();
+            let seg = seg.strip_suffix(';').unwrap_or(seg).trim_end();
+            // An empty value leaves the bare key after the separator trims.
+            let (key, value) = seg.split_once(' ').unwrap_or((seg, ""));
+            (key, value)
+        })
+        .collect();
+    let keys: Vec<&str> = env.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        keys,
+        [
+            "MX_AGENT",
+            "MX_WORKER",
+            "MX_AGENT_SESSION",
+            "MX_ORCHESTRATOR",
+            "MX_PROJECT",
+            "MX_PARENT",
+            "MX_DEPTH",
+            "MX_BRIEF",
+            "MX_BIN",
+            "MX_TMUX_SOCKET",
+            "MX_TOOLS",
+        ],
+        "spawn must export exactly the documented environment, in order; log was:\n{log}"
+    );
+    let value = |key: &str| -> &str {
+        env.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+            .unwrap_or_else(|| panic!("missing {key}; log was:\n{log}"))
+    };
+    // A direct spawn from the orchestrator: the worker's own name, no parent,
+    // depth 0, the unrestricted tool policy and the project it was started in.
+    assert_eq!(value("MX_AGENT"), "reviewer");
+    assert_eq!(value("MX_WORKER"), "reviewer");
+    assert_eq!(value("MX_AGENT_SESSION"), "mx-reviewer");
+    assert_eq!(value("MX_ORCHESTRATOR"), "");
+    assert_eq!(value("MX_PARENT"), "");
+    assert_eq!(value("MX_DEPTH"), "0");
+    assert_eq!(value("MX_TOOLS"), "all");
+    // Run-specific values are checked against what the harness resolved, never
+    // hardcoded: the project root, the binary under test and the tmux server
+    // the fake tmux was actually driven on.
+    assert_eq!(value("MX_PROJECT"), p.dir.display().to_string());
+    assert_eq!(value("MX_BIN"), mx().display().to_string());
+    let socket = p.socket_log();
+    let socket = socket.lines().next().unwrap_or_default();
+    assert_eq!(value("MX_TMUX_SOCKET"), socket);
+    // The brief is the worker's rendered instructions: it names this worker
+    // and its directory, carries the result-reporting channel, and closes on
+    // the (empty) lineage.
+    let brief = value("MX_BRIEF");
     assert!(
-        log.contains("set-environment -t =mx-reviewer MX_AGENT reviewer"),
-        "log was:\n{log}"
+        brief.starts_with(&format!(
+            "You are mx worker reviewer working in {}.",
+            p.dir.display()
+        )),
+        "brief was:\n{brief}"
+    );
+    assert!(brief.contains("mx worker submit-result --summary"), "brief was:\n{brief}");
+    assert!(
+        brief.ends_with("Parent: none (root). Orchestrator session: unknown."),
+        "brief was:\n{brief}"
     );
     assert!(log.contains("echo --fake"), "log was:\n{log}");
     // Claude Code is wired per worker: a private MCP file plus
