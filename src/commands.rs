@@ -420,15 +420,18 @@ pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
         let slug = crate::objective::slug(name);
         workers.retain(|w| *w.objective == slug);
     }
-    // Only Prime consumers need the config at this point; a project without
-    // Prime workers must keep listing even if the file has become invalid.
-    let cfg = if workers.iter().any(|w| {
+    // Prime consumers need the config, and a hard error there is correct: a
+    // project with Prime workers cannot list them without it. Every other
+    // project loads it best-effort so the idle timeout still applies, but an
+    // invalid file must not stop the listing.
+    let has_prime = workers.iter().any(|w| {
         crate::harness::HarnessKind::from_name(&w.harness).status_source()
             == crate::harness::StatusSource::PrimeRoster
-    }) {
+    });
+    let cfg = if has_prime {
         Some(Config::load(root)?)
     } else {
-        None
+        Config::load(root).ok()
     };
     if let Some(cfg) = cfg.as_ref() {
         if let Some(warning) = refresh_statuses(root, Some(cfg), &mut workers, false) {
@@ -449,16 +452,23 @@ pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     println!(
-        "{:<22} {:<9} {:<9} {:<7} TASK",
+        "{:<22} {:<9} {:<20} {:<7} TASK",
         "NAME", "HARNESS", "STATUS", "AGE"
     );
     for a in &workers {
         let task = a.task.lines().next().unwrap_or("");
+        // `status_label` already surfaces an idle worker as `waiting`; the
+        // `(idle)` suffix tells a human the wait is derived, not reported.
+        let status = if a.idle && &*a.status == "running" {
+            format!("{} (idle)", a.status_label())
+        } else {
+            a.status_label().to_string()
+        };
         println!(
-            "{:<22} {:<9} {:<9} {:<7} {}",
+            "{:<22} {:<9} {:<20} {:<7} {}",
             util::display_safe(&a.name, false),
             util::display_safe(&a.harness, false),
-            util::display_safe(a.status_label(), false),
+            util::display_safe(&status, false),
             human_age(a.updated),
             shorten_path(&util::display_safe(task, false), 70)
         );

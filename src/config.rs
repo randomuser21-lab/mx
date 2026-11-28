@@ -64,6 +64,9 @@ pub struct General {
     /// grows as `base * 2**(attempt-1)`, capped at 30 s, so the default
     /// 1000 ms backoff is 1 s, 2 s, 4 s.
     pub turn_retry_backoff_ms: u64,
+    /// Seconds a `running` worker may go without activity before mx surfaces
+    /// it as `waiting` so a stuck worker is visible. 0 disables the check.
+    pub idle_timeout_secs: u64,
 }
 
 /// How a sandbox reaches the network.
@@ -168,6 +171,7 @@ struct GeneralLayer {
     default_sandbox: Option<String>,
     turn_retry_max: Option<u32>,
     turn_retry_backoff_ms: Option<u64>,
+    idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -228,6 +232,7 @@ impl Default for Config {
                 default_sandbox: String::new(),
                 turn_retry_max: 3,
                 turn_retry_backoff_ms: 1000,
+                idle_timeout_secs: 0,
             },
             harnesses: vec![
                 Harness {
@@ -502,6 +507,7 @@ impl Config {
         overlay(&mut g.default_sandbox, layer.general.default_sandbox);
         overlay(&mut g.turn_retry_max, layer.general.turn_retry_max);
         overlay(&mut g.turn_retry_backoff_ms, layer.general.turn_retry_backoff_ms);
+        overlay(&mut g.idle_timeout_secs, layer.general.idle_timeout_secs);
         for h in layer.harnesses {
             if let Some(existing) = self.harnesses.iter_mut().find(|x| x.name == h.name) {
                 overlay(&mut existing.label, h.label);
@@ -984,9 +990,17 @@ fn apply_value(
                             .map_err(|_| format!("line {}: turn_retry_backoff_ms must be a number", line_no))?,
                     )
                 }
+                "idle_timeout_secs" => {
+                    g.idle_timeout_secs = Some(
+                        value
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("line {}: idle_timeout_secs must be a number", line_no))?,
+                    )
+                }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox, turn_retry_max, turn_retry_backoff_ms)",
+                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox, turn_retry_max, turn_retry_backoff_ms, idle_timeout_secs)",
                         line_no, display_safe(other, false)
                     ))
                 }
@@ -1420,6 +1434,7 @@ pub fn default_config_text() -> String {
         "turn_retry_backoff_ms = {}   # base backoff between re-checks (1s, 2s, 4s, capped at 30s)\n\n",
         cfg.general.turn_retry_backoff_ms
     ));
+    out.push_str("# idle_timeout_secs = 1800   # surface a stuck `running` worker as `waiting` (0 = off)\n\n");
     for h in &cfg.harnesses {
         out.push_str(&format!("[harnesses.{}]\n", h.name));
         out.push_str(&format!("label = \"{}\"\n", h.label));

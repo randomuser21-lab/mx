@@ -480,6 +480,7 @@ mod tests {
             last_output_secs: None,
             turn_failures: 0,
             turn_retry_at: None,
+            idle: false,
         }
     }
 
