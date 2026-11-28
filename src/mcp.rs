@@ -232,27 +232,15 @@ impl Server {
         // The allowlist is enforced here, not only in `tools/list`: a harness
         // or script that calls a hidden tool by name must be refused.
         if !self.policy.allows(name) {
-            // A denied `set_worker_status` is almost always a worker trying to
-            // end, and the brief tells it to run `mx worker status done`. Name
-            // the completion channel in the refusal, or the denial is a dead
-            // end the model retries instead of finishing.
-            let hint = if name == "set_worker_status" {
-                self.policy.status_denial_hint()
-            } else {
-                None
-            };
-            return Err(match hint {
-                Some(hint) => format!(
-                    "tool {} is not available to this worker (allowed: {}); {}",
-                    name,
-                    self.policy.describe(),
-                    hint
-                ),
-                None => format!(
-                    "tool {} is not available to this worker (allowed: {})",
-                    name,
-                    self.policy.describe()
-                ),
+            // A denial that only says "no" is a dead end the model retries.
+            // The policy names what the caller may do instead - the allowlist,
+            // and the completion channel when the policy keeps it - so the
+            // refusal reads as a redirect.
+            return Err(match self.policy.denial_hint(name) {
+                Some(hint) => {
+                    format!("tool {} is not available to this worker; {}", name, hint)
+                }
+                None => format!("tool {} is not available to this worker", name),
             });
         }
         // One thin arm per tool: each handler is the verbatim body of the old
@@ -1325,15 +1313,17 @@ mod tests {
             )
             .unwrap();
         assert!(!allowed.contains("submit-result"), "{allowed}");
-        // Another denied tool keeps the old wording: the redirect is specific
-        // to the status write.
+        // Another denied tool gets the allowlist instead of the status
+        // redirect: `list_workers` is not a way to end, so the hint names what
+        // the policy does allow.
         server.policy = crate::policy::ToolPolicy::parse("parent-only").unwrap();
         let listed = server
             .handle_line(
                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",
             )
             .unwrap();
-        assert!(!listed.contains("submit-result"), "{listed}");
+        assert!(listed.contains("allowed: message_parent"), "{listed}");
+        assert!(!listed.contains("mx worker status done"), "{listed}");
     }
 
     #[test]
