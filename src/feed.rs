@@ -83,13 +83,13 @@ impl Counter {
 
     /// What the last `scan` cost. A pass over unchanged files reports
     /// `opened == 0, bytes_read == 0` and exactly one `stat` per channel.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn cost(&self) -> Cost {
         self.cost
     }
 
     /// Bytes read from channel files so far. Only the tests read it.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn read_bytes(&self) -> u64 {
         self.read
     }
