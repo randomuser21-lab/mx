@@ -77,6 +77,8 @@ impl Worker {
             return "waiting";
         }
         match &*self.status {
+            "pending" => "pending",
+            "denied" => "denied",
             "running" => "running",
             "waiting" => "waiting",
             "done" => "done",

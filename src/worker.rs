@@ -1,7 +1,7 @@
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
-use crate::util::{display_safe, random_id, truncate_slug};
+use crate::util::{display_safe, project_state_dir, random_id, truncate_slug};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -43,6 +43,13 @@ pub struct SpawnRequest {
     /// the one a per-worker memory limit consumes; the streaming budget only
     /// reads it.
     pub memory_mb: Option<u64>,
+    /// Write the record and stop: the harness is not launched until
+    /// `mx worker approve NAME`. Set by `spawn --approve` and by
+    /// `general.default_approve`.
+    pub pending: bool,
+    /// Seconds the pending worker may wait for approval. 0 means no deadline;
+    /// the config default applies when this is left at 0.
+    pub approve_timeout_secs: u64,
 }
 
 /// A request with every optional field empty: the spawn a plain CLI call
@@ -68,6 +75,8 @@ impl Default for SpawnRequest {
             objective: String::new(),
             model: String::new(),
             memory_mb: None,
+            pending: false,
+            approve_timeout_secs: 0,
         }
     }
 }
@@ -116,8 +125,12 @@ pub fn tmux_for(worker: &Worker) -> Tmux {
 }
 
 /// Statuses that must not be overwritten by a refresh or counted as pending.
+///
+/// `denied` is terminal because a refused request never starts: a `wait` that
+/// counted it as pending would block for the whole timeout on a worker that
+/// will never run.
 pub fn is_terminal_status(status: &str) -> bool {
-    matches!(status, "killed" | "done" | "error" | "paused")
+    matches!(status, "killed" | "done" | "error" | "paused" | "denied")
 }
 
 /// Terminal statuses plus the synthesized `exited` state.
@@ -1361,6 +1374,54 @@ pub fn spawn(
         &mx_tools,
     );
 
+    // `--approve`: the request is validated and recorded, then stops here. No
+    // MCP wiring is written and no sandbox is created, so a denied worker
+    // leaves nothing behind but the record the audit needs.
+    if request.pending {
+        let sandbox_name = request
+            .sandbox
+            .clone()
+            .unwrap_or_else(|| cfg.general.default_sandbox.clone());
+        let mut agent = build_record(
+            &request,
+            name,
+            &harness.name,
+            &task,
+            &dir,
+            &session,
+            &orchestrator,
+            &parent,
+            depth,
+            &tmux.socket,
+            prime_session_file,
+            prime_session_id,
+            &sandbox_name,
+            &mx_tools,
+            &objective_slug,
+            crate::util::now_secs(),
+        );
+        // The deadline is resolved here, not in the sweep: the per-spawn
+        // `--approve-timeout` must survive a restart of the dashboard, and the
+        // sweep only ever reads it back.
+        let timeout = if request.approve_timeout_secs == 0 {
+            cfg.general.approve_timeout_secs
+        } else {
+            request.approve_timeout_secs
+        };
+        set_approval_deadline(
+            root,
+            name,
+            (timeout > 0).then(|| crate::util::now_secs() + timeout),
+        );
+        agent.status = "pending".into();
+        crate::registry::save(root, &agent)?;
+        drop(lock);
+        return Ok(Spawned {
+            agent,
+            warnings: Vec::new(),
+        });
+    }
+
     let mcp = crate::mcpconfig::setup_in(
         root,
         &harness.name,
@@ -1519,6 +1580,158 @@ pub fn spawn(
         return Ok(spawned);
     }
     Ok(Spawned { agent, warnings })
+}
+
+/// `mx worker approve NAME`: launch a worker that was spawned with `--approve`.
+///
+/// The pending record is removed before the launch — `spawn` refuses a
+/// duplicate name — and put back if the launch fails, so one transient error
+/// does not cost the operator the request.
+pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spawned, String> {
+    let pending = crate::registry::find(root, name)?.ok_or_else(|| {
+        format!(
+            "worker `{}` does not exist",
+            display_safe(name, false)
+        )
+    })?;
+    if &*pending.status != "pending" {
+        return Err(format!(
+            "worker `{}` is `{}`; only a pending worker can be approved",
+            display_safe(name, false),
+            display_safe(pending.status_label(), false)
+        ));
+    }
+    let request = SpawnRequest {
+        name: pending.name.to_string(),
+        harness: pending.harness.to_string(),
+        task: pending.task.to_string(),
+        dir: Some(pending.dir.to_path_buf()),
+        resume: false,
+        fresh: false,
+        created: Some(pending.created),
+        orchestrator: Some(pending.orchestrator.to_string()),
+        // `Some("")` is an explicit root: the environment the approver runs
+        // in must not reparent the worker to whoever typed the command.
+        parent: Some(pending.parent.to_string()),
+        prime_session_file: pending
+            .prime_session_file
+            .as_ref()
+            .map(|p| p.to_path_buf()),
+        prime_session_id: pending.prime_session_id.as_ref().map(|s| s.to_string()),
+        sandbox: Some(pending.sandbox.to_string()),
+        mx_tools: pending.mx_tools.as_ref().map(|names| names.join(",")),
+        objective: pending.objective.to_string(),
+        model: pending.model.to_string(),
+        memory_mb: None,
+        pending: false,
+        approve_timeout_secs: 0,
+    };
+    crate::registry::remove(root, name)?;
+    set_approval_deadline(root, name, None);
+    match spawn(root, cfg, tmux, request) {
+        Ok(spawned) => Ok(spawned),
+        Err(e) => {
+            let _ = crate::registry::save(root, &pending);
+            Err(e)
+        }
+    }
+}
+
+/// `mx worker deny NAME [REASON]`: refuse a pending worker. The record stays,
+/// marked `denied`, because the interesting question after the fact is who
+/// asked for what and why it was refused — not only what ran.
+pub fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, String> {
+    let mut worker = crate::registry::find(root, name)?.ok_or_else(|| {
+        format!(
+            "worker `{}` does not exist",
+            display_safe(name, false)
+        )
+    })?;
+    if &*worker.status != "pending" {
+        return Err(format!(
+            "worker `{}` is `{}`; only a pending worker can be denied",
+            display_safe(name, false),
+            display_safe(worker.status_label(), false)
+        ));
+    }
+    worker.status = "denied".into();
+    worker.updated = crate::util::now_secs();
+    if !reason.trim().is_empty() {
+        let note = format!("denied: {}", reason.trim());
+        crate::log::warning("approve", &note);
+    }
+    crate::registry::save(root, &worker)?;
+    set_approval_deadline(root, name, None);
+    Ok(worker)
+}
+
+/// Where a pending request's deadline lives: a sidecar, not a record field.
+///
+/// The deadline only means anything while the request is pending, and keeping
+/// it out of the record keeps the on-disk shape (and every `Worker` literal)
+/// untouched. The file is one decimal u64, removed by approve and deny.
+fn approval_file(root: &Path, name: &str) -> PathBuf {
+    project_state_dir(root).join("approvals").join(name)
+}
+
+fn set_approval_deadline(root: &Path, name: &str, deadline: Option<u64>) {
+    let path = approval_file(root, name);
+    match deadline {
+        Some(deadline) => {
+            if let Some(dir) = path.parent() {
+                let _ = crate::util::ensure_dir(dir);
+            }
+            let _ = crate::util::atomic_write(&path, &deadline.to_string());
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn approval_deadline(root: &Path, name: &str) -> Option<u64> {
+    std::fs::read_to_string(approval_file(root, name))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+}
+
+/// Deny pending workers whose approval deadline has passed. Called from the
+/// status refresh, so a request nobody answers stops being pending instead of
+/// waiting forever.
+///
+/// The deadline is the one resolved at spawn time and kept beside the record
+/// (`.mx/approvals/NAME`); the config value is the fallback for a request that
+/// has no sidecar. Returns the names it denied, so a caller can say so.
+pub fn sweep_approvals(root: &Path, cfg: &Config, workers: &mut [Worker]) -> Vec<String> {
+    let fallback = cfg.general.approve_timeout_secs;
+    let now = crate::util::now_secs();
+    let mut denied = Vec::new();
+    for worker in workers.iter_mut() {
+        if &*worker.status != "pending" {
+            continue;
+        }
+        let deadline = match approval_deadline(root, &worker.name) {
+            Some(deadline) => deadline,
+            None if fallback == 0 => continue,
+            None => worker.updated.saturating_add(fallback),
+        };
+        if now < deadline {
+            continue;
+        }
+        worker.status = "denied".into();
+        crate::log::warning(
+            "approve",
+            &format!(
+                "worker `{}` was not approved in time and is denied",
+                display_safe(&worker.name, false)
+            ),
+        );
+        if crate::registry::save(root, worker).is_ok() {
+            set_approval_deadline(root, &worker.name, None);
+            denied.push(worker.name.to_string());
+        }
+    }
+    denied
 }
 
 /// The three lists a team report is built from, filled by whichever launch
@@ -3109,6 +3322,11 @@ pub fn refresh_statuses(
     // A sandboxed worker queues outbound messages beside its OUTBOX; deliver
     // them now that the caller has the records to validate the recipient.
     crate::messages::drain_maildrops(root, workers);
+    // A pending worker nobody answered stops being pending once its deadline
+    // passes; without this the record waits forever and `wait` blocks on it.
+    if let Some(cfg) = cfg {
+        sweep_approvals(root, cfg, workers);
+    }
     // Query each recorded server once. A record with an empty socket is the
     // pre-migration shared server, not whatever socket this process resolved.
     let mut sockets: Vec<String> = workers.iter().map(|w| tmux_for(w).socket).collect();
@@ -3208,15 +3426,19 @@ pub fn refresh_statuses(
                 }
             }
         }
+        // A pending worker has no session yet, and must not be turned into
+        // `exited` by the pass that judges panes: only approve or deny moves
+        // it, and deny is the deadline's job.
+        let pending = &*worker.status == "pending";
         if !session_present {
-            if !is_terminal_status(&worker.status) {
+            if !pending && !is_terminal_status(&worker.status) {
                 worker.status = "exited".into();
             }
             set_health(worker, pane, now);
             continue;
         }
         if !pane_live {
-            if !is_terminal_status(&worker.status) {
+            if !pending && !is_terminal_status(&worker.status) {
                 worker.status = "exited".into();
             }
         } else if &*worker.status == "exited" {
@@ -3354,7 +3576,9 @@ fn respawn_record(
             }),
             objective: old.objective.to_string(),
             model: old.model.to_string(),
-                        memory_mb: None,
+            memory_mb: None,
+            pending: false,
+            approve_timeout_secs: 0,
             },
     );
     match result {

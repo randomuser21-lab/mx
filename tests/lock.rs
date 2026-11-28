@@ -1,0 +1,145 @@
+mod common;
+
+use common::*;
+use std::fs;
+use std::process::{Child, Command, Stdio};
+
+/// Start `mx lock acquire` in the background and return the child plus the
+/// token id it printed, so a test can hold a slot while it asserts.
+fn holding(project: &Project, args: &[&str]) -> (Child, String) {
+    let mut command = Command::new(mx());
+    command
+        .args(args)
+        .current_dir(&project.dir)
+        .env(
+            "PATH",
+            format!("{}:{}", project.dir.display(), std::env::var("PATH").unwrap()),
+        )
+        // The same project-scoped store `Project::run` uses. Without it the
+        // holder lands in the global state and `status` in a test sees nothing.
+        .env("MX_STATE_MODE", "local")
+        .env("MX_STATE_HOME", project.dir.join("state-home"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    scrub_worker_env(&mut command);
+    let mut child = command.spawn().unwrap();
+    let mut line = String::new();
+    {
+        use std::io::BufRead;
+        let stdout = child.stdout.as_mut().unwrap();
+        let mut reader = std::io::BufReader::new(stdout);
+        reader.read_line(&mut line).unwrap();
+    }
+    // The line is `<token>  slot N`; the token is the first field.
+    let token = line
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    (child, token)
+}
+
+#[test]
+fn acquire_holds_until_the_holder_leaves_and_status_shows_it() {
+    let p = Project::new("lock-hold");
+    write_config(&p.dir);
+    let (mut child, token) = holding(&p, &["lock", "acquire", "gpu", "--owner", "tester"]);
+    assert!(token.starts_with("0-"), "{token}");
+    let (ok, out, err) = p.run(&["lock", "status", "gpu"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("1 held"), "{out}");
+    assert!(out.contains("tester"), "{out}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // The kernel released the slot with the process: no stale lock to break.
+    let (ok, out, err) = p.run(&["lock", "status", "gpu"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("0 held"), "{out}");
+}
+
+#[test]
+fn a_second_holder_waits_for_a_free_slot_and_times_out() {
+    let p = Project::new("lock-wait");
+    write_config(&p.dir);
+    let (mut child, _) = holding(&p, &["lock", "acquire", "build"]);
+    let (ok, _, err) = p.run(&["lock", "acquire", "build", "--wait", "1s"]);
+    assert!(!ok, "a full lock must fail, not hang");
+    assert!(err.contains("timed out"), "{err}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn slots_two_let_two_holders_run_at_once() {
+    let p = Project::new("lock-slots");
+    write_config(&p.dir);
+    let (mut a, first) = holding(&p, &["lock", "acquire", "gpu", "--slots", "2"]);
+    let (mut b, second) = holding(&p, &["lock", "acquire", "gpu", "--slots", "2"]);
+    assert!(first.starts_with("0-"), "{first}");
+    assert!(second.starts_with("1-"), "{second}");
+    let (ok, out, err) = p.run(&["lock", "status", "gpu", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"slots\":2"), "{out}");
+    a.kill().unwrap();
+    a.wait().unwrap();
+    b.kill().unwrap();
+    b.wait().unwrap();
+}
+
+/// `-- CMD` is the shape that makes the lock usable from a script: the token
+/// is held for exactly as long as the command runs, and its exit code is mx's.
+#[test]
+fn a_command_runs_under_the_lock_and_releases_it() {
+    let p = Project::new("lock-cmd");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run(&[
+        "lock",
+        "acquire",
+        "build",
+        "--slots",
+        "2",
+        "--",
+        "sh",
+        "-c",
+        "echo ran",
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("ran"), "{out}");
+    let (ok, out, err) = p.run(&["lock", "status", "build"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("0 held"), "{out}");
+}
+
+/// A token id names a process. Releasing someone else's live token would break
+/// the mutual exclusion the lock exists for, so it is refused.
+#[test]
+fn release_refuses_a_token_another_live_process_holds() {
+    let p = Project::new("lock-release");
+    write_config(&p.dir);
+    let (mut child, token) = holding(&p, &["lock", "acquire", "build"]);
+    let (ok, _, err) = p.run(&["lock", "release", "build", "--token", &token]);
+    assert!(!ok, "releasing a live holder's token must fail");
+    assert!(err.contains("only the holder"), "{err}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // The lock is free again, and the stale token is gone from the record.
+    let (ok, out, err) = p.run(&["lock", "status", "build"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("0 held"), "{out}");
+}
+
+/// The ttl is the only way a wedged but alive holder stops blocking: it leaves
+/// on its own instead of waiting for a human to kill it.
+#[test]
+fn a_ttl_releases_the_slot_by_itself() {
+    let p = Project::new("lock-ttl");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["lock", "acquire", "build", "--ttl", "1s"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["lock", "status", "build"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("0 held"), "{out}");
+    // The lock directory is project state, like every other mx artifact.
+    assert!(p.dir.join(".mx").join("locks").join("build").is_dir());
+    let _ = fs::remove_dir_all(p.dir.join(".mx"));
+}

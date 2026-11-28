@@ -1346,3 +1346,65 @@ fn idle_timeout_surfaces_a_stuck_worker_as_waiting() {
     .unwrap();
     assert!(record.contains("\"status\": \"running\""), "{record}");
 }
+
+/// `--approve` records the request and stops: no tmux session, no harness, and
+/// an inbox that stays unconsumed. Only `mx worker approve` launches it, and it
+/// launches with the parent the request recorded, not the approver's.
+#[test]
+fn a_pending_worker_starts_only_after_approval() {
+    let p = Project::new("approve");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run(&["worker", "spawn", "--name", "migrate", "--approve", "--task", "x"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("pending approval"), "{out}");
+    // No session was created: the fake tmux log is the contract.
+    assert!(!p.logged().contains("new-session"), "{}", p.logged());
+    let (_, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"pending\""), "{json} {err}");
+
+    let (ok, out, err) = p.run(&["worker", "approve", "migrate"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("mx-migrate"), "{out}");
+    assert!(p.logged().contains("new-session"), "{}", p.logged());
+    let (_, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"running\""), "{json} {err}");
+    // Approving twice is a mistake, not a second launch.
+    let (ok, _, err) = p.run(&["worker", "approve", "migrate"]);
+    assert!(!ok, "a running worker cannot be approved again");
+    assert!(err.contains("only a pending worker"), "{err}");
+}
+
+/// A denied request keeps its record: the audit question is who asked and why
+/// it was refused, and `denied` is terminal so `wait` does not block on it.
+#[test]
+fn a_denied_worker_keeps_its_record_and_never_starts() {
+    let p = Project::new("deny");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "migrate", "--approve", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["worker", "deny", "migrate", "freeze"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("denied"), "{out}");
+    assert!(!p.logged().contains("new-session"), "{}", p.logged());
+    let (_, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"denied\""), "{json} {err}");
+    // The deadline is enforced by the refresh, not by a human: a request past
+    // its --approve-timeout is denied on the next pass.
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "later",
+        "--approve",
+        "--approve-timeout",
+        "1",
+        "--task",
+        "y",
+    ]);
+    assert!(ok, "{err}");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let (ok, _, err) = p.run(&["worker", "list"]);
+    assert!(ok, "{err}");
+    let (_, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"status\":\"denied\""), "{json} {err}");
+}

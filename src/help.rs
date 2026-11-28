@@ -39,7 +39,14 @@ Usage:
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
                              [--model N]  restart; OMP resumes unless --fresh
   mx worker kill NAME [--forget]  close it; --forget deletes the record
-  mx worker prune [--done|--failed] [--forget] [--dry-run]  bulk-remove finished workers
+  mx worker prune [--done|--failed] [--forget] [--dry-run] [--parent NAME]
+                             bulk-remove finished workers, optionally one subtree
+  mx worker approve NAME      start a worker spawned with --approve
+  mx worker deny NAME [REASON] refuse one; the record stays as `denied`
+  mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME]
+                             hold one of N tokens; -- CMD runs under it
+  mx lock status NAME [--json]  who holds the tokens, who waits
+  mx lock release NAME --token ID  release a token this process holds
   mx back                    return to the orchestrator session
   mx doctor                  check tmux, harness commands and config
   mx log [--lines N]         read the project diagnostics log
@@ -127,6 +134,7 @@ Usage:
                   [--model NAME] [--sandbox PROFILE]
                   [--mx-tools all|parent-only|none|LIST]
                   [--objective NAME] [--open]
+                  [--approve] [--approve-timeout SECS]
 
 Options:
   --name, -n NAME      worker name, unique in this project (max 48 characters)
@@ -159,11 +167,24 @@ Options:
                        brief, so a whole team starts from the same goal.
                        "mx objective --help" writes and lists them.
   --open               attach to the new session after starting it
+  --approve            record the worker and stop: the harness starts only
+                       after "mx worker approve NAME". The request is visible
+                       in "mx worker list" as `pending`, and the inbox is not
+                       consumed until it is approved.
+  --no-approve         the opposite, for a project that sets
+                       general.default_approve = true and wants one spawn
+                       without a human.
+  --approve-timeout S  deny the request if nobody answers within S seconds;
+                       0 (the default) waits forever. The deadline is stored
+                       on the record, so it survives a restart.
 
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
   mx worker spawn --name audit --sandbox strict --mx-tools parent-only --task "Read the config"
   mx worker spawn --name api --objective de-risk-mx --task "Harden the spawn path"
+  mx worker spawn --name migrate --approve --task "Run the migration"
+  mx worker approve migrate    then, and only then, it starts
+  mx worker deny migrate "not now"
 
 Afterwards:
   mx worker list --json    machine-readable state
@@ -558,10 +579,10 @@ Children of the worker are closed with it. A Prime worker has its resident
 session stopped first.
 "#;
 
-const WORKER_PRUNE_HELP: &str = r#"mx worker prune [--done] [--failed] [--forget] [--dry-run] — bulk-remove finished workers
+const WORKER_PRUNE_HELP: &str = r#"mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME] — bulk-remove finished workers
 
 Usage:
-  mx worker prune [--done] [--failed] [--forget] [--dry-run]
+  mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME]
 
 Kills the tmux session and forgets the record of every selected worker in one
 pass, the same kill+forget `mx worker kill NAME --forget` does, children
@@ -571,12 +592,77 @@ included. The selection is by status:
   --done      done workers (explicit; unions with --failed)
   --failed    error workers (a run that failed)
   --dry-run   list what would be removed, remove nothing
+  --parent    only the subtree of NAME: its children, which kill takes with it
   --forget    accepted for symmetry with kill; prune forgets by default
 
 Examples:
   mx worker prune --dry-run          preview the done workers
   mx worker prune                    remove every done worker
   mx worker prune --failed --forget  also clear the failed ones
+"#;
+
+const WORKER_APPROVE_HELP: &str = r#"mx worker approve|deny — decide a worker spawned with --approve
+
+Usage:
+  mx worker approve NAME
+  mx worker deny NAME [REASON]
+
+A worker spawned with `mx worker spawn --approve` (or under
+general.default_approve = true) is recorded as `pending`: it shows up in
+`mx worker list`, its harness has not started, and its inbox is untouched.
+
+  approve   launches it, exactly as if the spawn had not asked. The parent,
+            sandbox, tool policy and objective are the ones the request
+            recorded, not the ones the approver's environment would imply.
+  deny      leaves the record as `denied` with the reason in the log. Nothing
+            is launched and nothing is deleted: the request is the audit trail.
+
+`--approve-timeout SECS` on the spawn (or general.approve_timeout_secs) denies
+a request nobody answers, so a forgotten approval cannot sit pending forever.
+
+Examples:
+  mx worker list --json | grep pending
+  mx worker approve migrate
+  mx worker deny migrate "wait for the freeze to lift"
+"#;
+
+const LOCK_HELP: &str = r#"mx lock — a named, N-token advisory lock
+
+Usage:
+  mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME] [--json]
+                       [-- CMD ...]
+  mx lock status NAME [--json]
+  mx lock release NAME --token ID
+
+Acquire takes one of N tokens and holds it. The token is a flock on
+.mx/locks/NAME/slot-I.lock, so a holder that dies releases it in the kernel:
+there is no stale lock to break and no reaper to run.
+
+  --slots N     how many tokens the lock has (default 1). Two compilations,
+                two GPUs, N concurrent requests: the rest wait.
+  --wait D      give up after D (30s, 15m, 500ms; a bare number is seconds)
+                instead of waiting forever.
+  --ttl D       hold for at most D, then leave on its own. This is the only
+                way a holder that is wedged but alive stops blocking.
+  --owner NAME  who holds it, for `status`. Defaults to $MX_WORKER, then cli.
+  -- CMD ...    run CMD with the token held and release it when CMD exits;
+                the exit code is mx's.
+
+Without --ttl and without -- CMD, acquire parks until the process is killed.
+That is the point: a token printed and dropped at exit would be free before
+the caller started working.
+
+Waiters are served in ticket order, oldest first. A waiter that dies leaves a
+ticket, which is reaped on the next pass, so a crashed process cannot wedge
+the queue.
+
+Scope is the project: two projects do not share a lock, because they do not
+share a root. A lock that must be machine-wide belongs in the resource itself.
+
+Examples:
+  mx lock acquire build --slots 2 --wait 30s -- ./heavy-build
+  mx lock acquire gpu --owner "$MX_WORKER" --ttl 20m
+  mx lock status gpu
 "#;
 
 pub(crate) const SANDBOX_HELP: &str = r#"mx sandbox — bubblewrap isolation profiles for workers
@@ -887,10 +973,13 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("worker" | "workers", Some("restart")) => WORKER_RESTART_HELP,
         ("worker" | "workers", Some("kill" | "rm" | "delete")) => WORKER_KILL_HELP,
         ("worker" | "workers", Some("prune")) => WORKER_PRUNE_HELP,
+        ("worker" | "workers", Some("approve")) => WORKER_APPROVE_HELP,
+        ("worker" | "workers", Some("deny")) => WORKER_APPROVE_HELP,
         ("worker" | "workers", _) => WORKER_HELP,
         ("sandbox", _) => SANDBOX_HELP,
         ("objective" | "objectives", _) => OBJECTIVE_HELP,
         ("feedback" | "feedbacks", _) => FEEDBACK_HELP,
+        ("lock", _) => LOCK_HELP,
         ("spawn" | "new", _) => WORKER_SPAWN_HELP,
         ("list" | "ls", _) => WORKER_LIST_HELP,
         ("open" | "attach" | "go", _) => WORKER_OPEN_HELP,
@@ -991,6 +1080,10 @@ mod tests {
             "mx worker wait",
             "mx worker restart",
             "mx worker kill",
+            "mx worker approve",
+            "mx worker deny",
+            "mx lock acquire",
+            "mx lock status",
             "mx objective",
             "mx feedback",
             "mx back",

@@ -75,6 +75,13 @@ pub struct General {
     /// Seconds a `running` worker may go without activity before mx surfaces
     /// it as `waiting` so a stuck worker is visible. 0 disables the check.
     pub idle_timeout_secs: u64,
+    /// Spawn with `--approve` by default: every worker waits for an explicit
+    /// `mx worker approve` before its harness starts. Off by default, so the
+    /// flag stays the way one spawn asks for a human.
+    pub default_approve: bool,
+    /// Seconds a pending worker may wait for approval before it is denied.
+    /// 0 disables the deadline.
+    pub approve_timeout_secs: u64,
 }
 
 /// How a sandbox reaches the network.
@@ -180,6 +187,8 @@ struct GeneralLayer {
     turn_retry_max: Option<u32>,
     turn_retry_backoff_ms: Option<u64>,
     idle_timeout_secs: Option<u64>,
+    default_approve: Option<bool>,
+    approve_timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -243,6 +252,8 @@ impl Default for Config {
                 turn_retry_max: 3,
                 turn_retry_backoff_ms: 1000,
                 idle_timeout_secs: 0,
+                default_approve: false,
+                approve_timeout_secs: 0,
             },
             harnesses: vec![
                 Harness {
@@ -540,6 +551,8 @@ impl Config {
         overlay(&mut g.turn_retry_max, layer.general.turn_retry_max);
         overlay(&mut g.turn_retry_backoff_ms, layer.general.turn_retry_backoff_ms);
         overlay(&mut g.idle_timeout_secs, layer.general.idle_timeout_secs);
+        overlay(&mut g.default_approve, layer.general.default_approve);
+        overlay(&mut g.approve_timeout_secs, layer.general.approve_timeout_secs);
         for h in layer.harnesses {
             if let Some(existing) = self.harnesses.iter_mut().find(|x| x.name == h.name) {
                 overlay(&mut existing.label, h.label);
@@ -1042,9 +1055,18 @@ fn apply_value(
                             .map_err(|_| format!("line {}: idle_timeout_secs must be a number", line_no))?,
                     )
                 }
+                "default_approve" => g.default_approve = Some(boolean(value)?),
+                "approve_timeout_secs" => {
+                    g.approve_timeout_secs = Some(
+                        value
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("line {}: approve_timeout_secs must be a number", line_no))?,
+                    )
+                }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox, turn_retry_max, turn_retry_backoff_ms, idle_timeout_secs)",
+                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox, turn_retry_max, turn_retry_backoff_ms, idle_timeout_secs, default_approve, approve_timeout_secs)",
                         line_no, display_safe(other, false)
                     ))
                 }

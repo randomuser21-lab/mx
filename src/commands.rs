@@ -6,6 +6,7 @@ use crate::config::{self, Config, NetworkMode};
 use crate::dashboard::refresh_statuses;
 use crate::help::{FEEDBACK_HELP, OBJECTIVE_HELP};
 use crate::inbox;
+use crate::lock;
 use crate::log;
 use crate::mcpconfig;
 use crate::messages;
@@ -610,6 +611,11 @@ pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String])
     let mut objective = String::new();
     let mut model = String::new();
     let mut open = false;
+    // `--approve` records the worker and stops; the harness starts only after
+    // `mx worker approve NAME`. The config default applies when neither the
+    // flag nor its negation is given.
+    let mut approve: Option<bool> = None;
+    let mut approve_timeout: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -657,6 +663,26 @@ pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String])
                     .get(i + 1)
                     .ok_or("--model needs a model name; see `mx models`")?
                     .clone();
+                i += 2;
+            }
+            "--approve" => {
+                approve = Some(true);
+                i += 1;
+            }
+            "--no-approve" => {
+                approve = Some(false);
+                i += 1;
+            }
+            "--approve-timeout" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--approve-timeout needs seconds")?;
+                approve_timeout = Some(raw.parse::<u64>().map_err(|_| {
+                    format!(
+                        "invalid --approve-timeout `{}`: use a whole number of seconds",
+                        util::display_safe(raw, false)
+                    )
+                })?);
                 i += 2;
             }
             "--open" => {
@@ -725,10 +751,26 @@ pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String])
             objective,
             model,
             memory_mb: None,
+            pending: approve.unwrap_or(cfg.general.default_approve),
+            approve_timeout_secs: approve_timeout.unwrap_or(0),
         },
     )?;
     for warning in &spawned.warnings {
         log::warning("spawn", warning);
+    }
+    // A pending worker has no session yet: printing the session line would
+    // name something that does not exist and `open` would fail on it.
+    if &*spawned.agent.status == "pending" {
+        println!(
+            "{}  {}  pending approval",
+            util::display_safe(&spawned.agent.name, false),
+            util::display_safe(&spawned.agent.harness, false)
+        );
+        println!(
+            "  approve with: mx worker approve {}",
+            util::display_safe(&spawned.agent.name, false)
+        );
+        return Ok(0);
     }
     println!(
         "{}  {}  {}",
@@ -738,6 +780,346 @@ pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String])
     );
     if open {
         enter_agent(&spawned.agent, cfg, tmux)?;
+    }
+    Ok(0)
+}
+
+/// `mx worker approve NAME`: launch a worker recorded by `spawn --approve`.
+pub(crate) fn cmd_approve(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    let mut name = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" | "-n" => {
+                name = Some(args.get(i + 1).ok_or("--name needs a value")?.clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown approve option `{}`\n\n  usage: mx worker approve NAME",
+                    util::display_safe(other, false)
+                ));
+            }
+            other => {
+                if name.is_some() {
+                    return Err(format!(
+                        "unexpected argument `{}`",
+                        util::display_safe(other, false)
+                    ));
+                }
+                name = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let name = name.ok_or("approve needs a worker name")?;
+    let spawned = worker::approve(root, cfg, tmux, &name)?;
+    for warning in &spawned.warnings {
+        log::warning("approve", warning);
+    }
+    println!(
+        "{}  {}  {}",
+        util::display_safe(&spawned.agent.session, false),
+        util::display_safe(&spawned.agent.name, false),
+        util::display_safe(&spawned.agent.harness, false)
+    );
+    Ok(0)
+}
+
+/// `mx worker deny NAME [REASON]`: refuse a pending worker. The record stays
+/// as `denied` so the request and its reason remain auditable.
+pub(crate) fn cmd_deny(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut name = None;
+    let mut reason = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" | "-n" => {
+                name = Some(args.get(i + 1).ok_or("--name needs a value")?.clone());
+                i += 2;
+            }
+            "--reason" => {
+                reason = args.get(i + 1).ok_or("--reason needs text")?.clone();
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown deny option `{}`\n\n  usage: mx worker deny NAME [REASON]",
+                    util::display_safe(other, false)
+                ));
+            }
+            other => {
+                if name.is_none() {
+                    name = Some(other.to_string());
+                } else if reason.is_empty() {
+                    reason = other.to_string();
+                } else {
+                    return Err(format!(
+                        "unexpected argument `{}`",
+                        util::display_safe(other, false)
+                    ));
+                }
+                i += 1;
+            }
+        }
+    }
+    let name = name.ok_or("deny needs a worker name")?;
+    let worker = worker::deny(root, &name, &reason)?;
+    println!(
+        "{}  denied{}",
+        util::display_safe(&worker.name, false),
+        if reason.trim().is_empty() {
+            String::new()
+        } else {
+            format!("  ({})", util::display_safe(reason.trim(), false))
+        }
+    );
+    Ok(0)
+}
+
+/// `mx lock acquire|release|status`: the shared N-token semaphore.
+///
+/// `acquire` is the whole point: it holds the token until it is killed, until
+/// `--ttl` passes, or until the command after `--` finishes. A token that is
+/// printed and then dropped by process exit would be a lock that is free
+/// before the caller starts working.
+pub(crate) fn cmd_lock(root: &Path, args: &[String]) -> Result<i32, String> {
+    let Some(sub) = args.first() else {
+        return Err("usage: mx lock acquire|release|status NAME\n  run `mx lock --help`".to_string());
+    };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "acquire" => cmd_lock_acquire(root, rest),
+        "release" => cmd_lock_release(root, rest),
+        "status" | "ls" => cmd_lock_status(root, rest),
+        other => Err(format!(
+            "unknown lock subcommand `{}`\n\n  usage: mx lock acquire|release|status NAME",
+            util::display_safe(other, false)
+        )),
+    }
+}
+
+fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut name = None;
+    let mut slots = 1usize;
+    let mut wait = None;
+    let mut ttl = None;
+    let mut owner = std::env::var("MX_WORKER").unwrap_or_else(|_| "cli".to_string());
+    let mut json = false;
+    let mut command: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                command = args[i + 1..].to_vec();
+                break;
+            }
+            "--slots" => {
+                let raw = args.get(i + 1).ok_or("--slots needs a number")?;
+                slots = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --slots `{}`", util::display_safe(raw, false)))?;
+                i += 2;
+            }
+            "--wait" => {
+                let raw = args.get(i + 1).ok_or("--wait needs a duration")?;
+                wait = Some(
+                    lock::parse_duration(raw)
+                        .ok_or_else(|| format!("invalid --wait `{}`", util::display_safe(raw, false)))?,
+                );
+                i += 2;
+            }
+            "--ttl" => {
+                let raw = args.get(i + 1).ok_or("--ttl needs a duration")?;
+                ttl = Some(
+                    lock::parse_duration(raw)
+                        .ok_or_else(|| format!("invalid --ttl `{}`", util::display_safe(raw, false)))?,
+                );
+                i += 2;
+            }
+            "--owner" => {
+                owner = args
+                    .get(i + 1)
+                    .ok_or("--owner needs a name")?
+                    .clone();
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown lock option `{}`\n\n  usage: mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME] [--json] [-- CMD]",
+                    util::display_safe(other, false)
+                ));
+            }
+            other => {
+                if name.is_some() {
+                    return Err(format!(
+                        "unexpected argument `{}`",
+                        util::display_safe(other, false)
+                    ));
+                }
+                name = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let name = name.ok_or("lock acquire needs a name")?;
+    let token = lock::acquire(root, &name, slots, wait, &owner)?;
+    let id = token.id();
+    if json {
+        println!(
+            "{{\"lock\":{},\"token\":{},\"slot\":{}}}",
+            crate::registry::json_string(&name),
+            crate::registry::json_string(&id),
+            token.slot
+        );
+    } else {
+        println!("{}  slot {}", id, token.slot);
+    }
+    if !command.is_empty() {
+        let program = command.remove(0);
+        let status = std::process::Command::new(&program).args(&command).status();
+        drop(token);
+        return Ok(match status {
+            Ok(status) => status.code().unwrap_or(1),
+            Err(e) => {
+                return Err(format!(
+                    "cannot run `{}`: {}",
+                    util::display_safe(&program, false),
+                    e
+                ))
+            }
+        });
+    }
+    match ttl {
+        // The holder decides when it has held long enough; nobody else can.
+        Some(ttl) => lock::hold(token, ttl),
+        None => {
+            if !json {
+                println!("holding; kill this process to release");
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_lock_release(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut name = None;
+    let mut token = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--token" => {
+                token = Some(args.get(i + 1).ok_or("--token needs an id")?.clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown lock option `{}`\n\n  usage: mx lock release NAME --token ID",
+                    util::display_safe(other, false)
+                ));
+            }
+            other => {
+                if name.is_some() {
+                    return Err(format!(
+                        "unexpected argument `{}`",
+                        util::display_safe(other, false)
+                    ));
+                }
+                name = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let name = name.ok_or("lock release needs a name")?;
+    let token = token.ok_or("lock release needs --token ID (printed by acquire)")?;
+    lock::release(root, &name, token)?;
+    Ok(0)
+}
+
+fn cmd_lock_status(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut name = None;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown lock option `{}`\n\n  usage: mx lock status NAME [--json]",
+                    util::display_safe(other, false)
+                ));
+            }
+            other if name.is_none() => name = Some(other.to_string()),
+            other => {
+                return Err(format!(
+                    "unexpected argument `{}`",
+                    util::display_safe(other, false)
+                ))
+            }
+        }
+    }
+    let name = name.ok_or("lock status needs a name")?;
+    let status = lock::status(root, &name)?;
+    if json {
+        let held: Vec<String> = status
+            .held
+            .iter()
+            .map(|h| {
+                format!(
+                    "{{\"slot\":{},\"owner\":{},\"pid\":{},\"age_secs\":{}}}",
+                    h.slot,
+                    crate::registry::json_string(&h.owner),
+                    h.pid,
+                    h.age_secs
+                )
+            })
+            .collect();
+        let waiting: Vec<String> = status
+            .waiting
+            .iter()
+            .map(|w| {
+                format!(
+                    "{{\"pid\":{},\"seq\":{},\"age_secs\":{}}}",
+                    w.pid, w.seq, w.age_secs
+                )
+            })
+            .collect();
+        println!(
+            "{{\"lock\":{},\"slots\":{},\"held\":[{}],\"waiting\":[{}]}}",
+            crate::registry::json_string(&status.name),
+            status.slots,
+            held.join(","),
+            waiting.join(",")
+        );
+        return Ok(0);
+    }
+    println!(
+        "{}  {} token(s), {} held, {} waiting",
+        util::display_safe(&status.name, false),
+        status.slots,
+        status.held.len(),
+        status.waiting.len()
+    );
+    for holder in &status.held {
+        println!(
+            "  slot {}  held by {} (pid {}) for {}s",
+            holder.slot,
+            util::display_safe(&holder.owner, false),
+            holder.pid,
+            holder.age_secs
+        );
+    }
+    for waiter in &status.waiting {
+        println!(
+            "  waiting  pid {}  ticket {}  {}s",
+            waiter.pid, waiter.seq, waiter.age_secs
+        );
     }
     Ok(0)
 }
@@ -2483,17 +2865,32 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     let mut done = false;
     let mut failed = false;
     let mut dry_run = false;
-    for arg in args {
-        match arg.as_str() {
+    // `--parent NAME` scopes the prune to one subtree, which is what `kill`
+    // already takes with the worker. No `--root` flag: an empty parent is
+    // already the roots, and a flag for it would be a second spelling.
+    let mut parent: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        match arg {
             "--done" => done = true,
             "--failed" => failed = true,
             // Accepted for symmetry with `kill --forget`; prune forgets by
             // default, so the flag is a documented no-op.
             "--forget" => {}
             "--dry-run" => dry_run = true,
+            "--parent" => {
+                parent = Some(
+                    args.get(i)
+                        .ok_or("--parent needs a worker name")?
+                        .clone(),
+                );
+                i += 1;
+            }
             other => {
                 return Err(format!(
-                    "unknown prune option `{}`\n\n  usage: mx worker prune [--done] [--failed] [--forget] [--dry-run]",
+                    "unknown prune option `{}`\n\n  usage: mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME]",
                     util::display_safe(other, false)
                 ));
             }
@@ -2503,6 +2900,7 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     let want_done = done || !failed;
     let selected: Vec<String> = registry::list(root)?
         .into_iter()
+        .filter(|w| parent.as_ref().is_none_or(|p| &*w.parent == p.as_str()))
         .filter(|w| {
             (want_done && &*w.status == "done") || (failed && &*w.status == "error")
         })
@@ -2669,6 +3067,8 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
         models: Vec::new(),
         models_command: Vec::new(),
         models_json_key: String::new(),
+        models_column: 0,
+        models_skip_lines: 0,
         enabled: true,
     });
     let spawned = match worker::spawn(
@@ -2692,6 +3092,8 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
             objective: String::new(),
             model: String::new(),
             memory_mb: None,
+            pending: false,
+            approve_timeout_secs: 0,
         },
     ) {
         Ok(spawned) => spawned,
@@ -2899,6 +3301,16 @@ pub(crate) fn cmd_history(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// `MemAvailable` from `/proc/meminfo`, in MiB. This is the number a
+/// `--memory-budget` has to be set against, and the one thing mx cannot infer
+/// from a worker record.
+fn available_memory_mib() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024)
+}
+
 pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
     let mut problems = 0;
     println!(
@@ -2909,6 +3321,13 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         "config      {}",
         util::display_safe(&project_config_path(root).display().to_string(), false)
     );
+    // The one number `--memory-budget` needs and mx cannot know on its own:
+    // the budget is declared per worker, so the operator has to see what the
+    // host actually has to set it against.
+    match available_memory_mib() {
+        Some(mib) => println!("memory      MemAvailable {} MiB", mib),
+        None => println!("memory      MemAvailable unknown (/proc/meminfo unreadable)"),
+    }
     let cfg = match Config::load(root) {
         Ok(cfg) => cfg,
         Err(e) => {

@@ -1,0 +1,469 @@
+//! `mx lock`: a named, N-token advisory lock with a FIFO wait queue.
+//!
+//! The lock is a directory of `flock`ed files under `.mx/locks/<name>/`:
+//!
+//! * `slot-<i>.lock` — one per token. Holding the lock is holding `flock` on
+//!   an unused slot, so a holder that dies releases it in the kernel and no
+//!   reaper has to run. That is the whole reason this is not a JSON file with
+//!   a TTL: a lease can be handed to two holders at once, a `flock` cannot.
+//! * `ticket-<seq>-<pid>` — the wait queue. A waiter only tries the slots when
+//!   its ticket is the oldest live one, which is what makes the queue FIFO
+//!   without a writer to serialise it. A ticket whose pid is gone is reaped by
+//!   whoever notices, so a crashed waiter cannot block the queue.
+//! * `held-<slot>` — presentation only (`<owner> <pid>`), rewritten on every
+//!   acquisition. `status` trusts the kernel, not this file.
+//!
+//! Scope is the project, like every other mx state: two projects do not share
+//! a lock, because they do not share a root. A lock that must be global to the
+//! machine belongs in the resource itself (a lock file, a port, a database).
+//!
+//! A token lives as long as the process that took it: `mx lock acquire` parks
+//! until it is killed, until `--ttl` expires, or until the command after `--`
+//! finishes. `release` is the explicit form, for a caller that holds the token
+//! in the same process.
+
+use crate::util::{display_safe, project_state_dir};
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// A held token. The `File` is what keeps the slot locked: dropping it (or the
+/// process exiting) is the release.
+pub struct Token {
+    pub slot: usize,
+    pub pid: u32,
+    pub seq: u64,
+    /// Kept for its Drop: closing the descriptor is what releases the slot.
+    _file: File,
+}
+
+impl Token {
+    /// The string `mx lock release --token` takes.
+    pub fn id(&self) -> String {
+        format!("{}-{}-{}", self.slot, self.pid, self.seq)
+    }
+
+    fn parse_id(raw: &str) -> Option<(usize, u32, u64)> {
+        let mut parts = raw.split('-');
+        Some((
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ))
+    }
+}
+
+/// One occupied slot as `status` reports it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Holder {
+    pub slot: usize,
+    pub owner: String,
+    pub pid: u32,
+    pub age_secs: u64,
+}
+
+/// One waiter as `status` reports it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Waiter {
+    pub pid: u32,
+    pub seq: u64,
+    pub age_secs: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub name: String,
+    pub slots: usize,
+    pub held: Vec<Holder>,
+    pub waiting: Vec<Waiter>,
+}
+
+/// `15m`, `30s`, `500ms` or a bare number of seconds.
+pub fn parse_duration(raw: &str) -> Option<Duration> {
+    let raw = raw.trim();
+    let digits = raw
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(raw.len());
+    if digits == 0 {
+        return None;
+    }
+    let value: u64 = raw[..digits].parse().ok()?;
+    let secs = match raw[digits..].trim() {
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => value,
+        "m" | "min" | "mins" | "minute" | "minutes" => value * 60,
+        "h" | "hour" | "hours" => value * 3600,
+        "ms" | "milli" | "millis" | "millisecond" | "milliseconds" => {
+            return Some(Duration::from_millis(value))
+        }
+        _ => return None,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+fn lock_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let slug = slug(name);
+    if slug.is_empty() {
+        return Err("lock needs a name".to_string());
+    }
+    let dir = project_state_dir(root).join("locks").join(&slug);
+    fs::create_dir_all(&dir).map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            e
+        )
+    })?;
+    Ok(dir)
+}
+
+/// A filesystem-safe spelling of a lock name: two names that differ only by
+/// punctuation must not share a directory.
+fn slug(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // A zombie still has a /proc entry but is not running; treating it as alive
+    // would strand a ticket forever.
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat.split_whitespace().nth(2).is_some_and(|s| s == "Z"),
+        Err(_) => false,
+    }
+}
+
+fn age_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Every ticket, oldest first.
+fn tickets(dir: &Path) -> Vec<(u64, u32, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(rest) = entry
+            .file_name()
+            .to_string_lossy()
+            .strip_prefix("ticket-")
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let mut parts = rest.split('-');
+        let (Some(seq), Some(pid)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(seq), Ok(pid)) = (seq.parse::<u64>(), pid.parse::<u32>()) {
+            out.push((seq, pid, entry.path()));
+        }
+    }
+    out.sort_by_key(|(seq, _, _)| *seq);
+    out
+}
+
+/// Drop tickets whose owner is gone. Without this a waiter killed by the user
+/// would keep the queue waiting for a process that will never take a slot.
+fn reap_tickets(dir: &Path) {
+    for (_, pid, path) in tickets(dir) {
+        if !pid_alive(pid) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn next_seq(dir: &Path) -> u64 {
+    tickets(dir)
+        .last()
+        .map(|(seq, _, _)| seq + 1)
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
+        })
+}
+
+fn slot_path(dir: &Path, slot: usize) -> PathBuf {
+    dir.join(format!("slot-{slot}.lock"))
+}
+
+fn held_path(dir: &Path, slot: usize) -> PathBuf {
+    dir.join(format!("held-{slot}"))
+}
+
+#[cfg(unix)]
+fn try_lock(file: &File, shared: bool) -> bool {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_SH: i32 = 1;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let op = if shared { LOCK_SH } else { LOCK_EX } | LOCK_NB;
+    unsafe { flock(file.as_raw_fd(), op) == 0 }
+}
+
+#[cfg(not(unix))]
+fn try_lock(_file: &File, _shared: bool) -> bool {
+    true
+}
+
+/// Take one token of `name`, waiting up to `wait` for a free slot.
+///
+/// `slots` is how many tokens the lock has; asking for more than an existing
+/// lock is the normal way to grow it. The returned token must be kept alive for
+/// as long as the caller is inside the critical section.
+pub fn acquire(
+    root: &Path,
+    name: &str,
+    slots: usize,
+    wait: Option<Duration>,
+    owner: &str,
+) -> Result<Token, String> {
+    let dir = lock_dir(root, name)?;
+    if slots == 0 {
+        return Err("--slots needs at least one token".to_string());
+    }
+    let pid = std::process::id();
+    let seq = next_seq(&dir);
+    let ticket = dir.join(format!("ticket-{seq}-{pid}"));
+    let _ = fs::write(&ticket, b"");
+    let started = Instant::now();
+    let token = loop {
+        reap_tickets(&dir);
+        // FIFO: only the oldest live ticket may try the slots.
+        let head = tickets(&dir).first().map(|(seq, _, _)| *seq);
+        let mut taken = None;
+        if head.is_none_or(|head| head == seq) {
+            for slot in 0..slots {
+                let path = slot_path(&dir, slot);
+                let Ok(file) = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)
+                else {
+                    continue;
+                };
+                if !try_lock(&file, false) {
+                    continue;
+                }
+                // Presentation only; `status` reads the kernel, not this.
+                let _ = fs::write(held_path(&dir, slot), format!("{} {}\n", owner.trim(), pid));
+                taken = Some(Token {
+                    slot,
+                    pid,
+                    seq,
+                    _file: file,
+                });
+                break;
+            }
+        }
+        if let Some(token) = taken {
+            break token;
+        }
+        if let Some(wait) = wait {
+            if started.elapsed() >= wait {
+                let waiting = tickets(&dir).len();
+                let _ = fs::remove_file(&ticket);
+                return Err(format!(
+                    "timed out after {}s waiting for `{}` ({} token(s), {} waiting)",
+                    wait.as_secs(),
+                    display_safe(name, false),
+                    slots,
+                    waiting
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let _ = fs::remove_file(&ticket);
+    Ok(token)
+}
+
+/// Release a token. Idempotent: a second release is not an error, because a
+/// retry or a `Drop` after an explicit release is normal.
+pub fn release(root: &Path, name: &str, id: String) -> Result<(), String> {
+    let dir = lock_dir(root, name)?;
+    let Some((slot, pid, seq)) = Token::parse_id(&id) else {
+        return Err(format!("invalid token `{}`", display_safe(&id, false)));
+    };
+    if pid != std::process::id() {
+        return Err(format!(
+            "token `{}` is held by pid {}, which is still running; only the holder releases it",
+            display_safe(&id, false),
+            pid
+        ));
+    }
+    let _ = fs::remove_file(dir.join(format!("ticket-{seq}-{pid}")));
+    let _ = fs::remove_file(held_path(&dir, slot));
+    println!("released {} (slot {})", display_safe(&id, false), slot);
+    Ok(())
+}
+
+/// Park the current thread until `ttl` passes, then drop the token. This is
+/// the holder side of `--ttl`: nothing can hand the slot to a second process
+/// while this one is still inside the critical section, so the holder is the
+/// only one that may decide it has held it long enough.
+pub fn hold(token: Token, ttl: Duration) {
+    std::thread::sleep(ttl);
+    drop(token);
+}
+
+/// What `mx lock status` reports.
+pub fn status(root: &Path, name: &str) -> Result<Status, String> {
+    let dir = lock_dir(root, name)?;
+    let slots = fs::read_dir(&dir)
+        .ok()
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .strip_prefix("slot-")
+                        .and_then(|s| s.strip_suffix(".lock"))
+                        .and_then(|s| s.parse::<usize>().ok())
+                })
+                .max()
+                .map(|max| max + 1)
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let mut held = Vec::new();
+    for slot in 0..slots {
+        let path = slot_path(&dir, slot);
+        let Ok(file) = OpenOptions::new().read(true).open(&path) else {
+            continue;
+        };
+        // A shared, non-blocking flock fails exactly when someone holds the
+        // exclusive one: the only liveness signal that cannot go stale.
+        if try_lock(&file, true) {
+            continue;
+        }
+        let text = fs::read_to_string(held_path(&dir, slot)).unwrap_or_default();
+        let mut parts = text.split_whitespace();
+        held.push(Holder {
+            slot,
+            owner: parts.next().unwrap_or("").to_string(),
+            pid: parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
+            age_secs: age_secs(&path),
+        });
+    }
+    let waiting = tickets(&dir)
+        .into_iter()
+        .filter(|(_, pid, _)| pid_alive(*pid))
+        .map(|(seq, pid, path)| Waiter {
+            pid,
+            seq,
+            age_secs: age_secs(&path),
+        })
+        .collect();
+    Ok(Status {
+        name: name.to_string(),
+        slots,
+        held,
+        waiting,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mx-lock-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn durations_parse_in_every_spelling() {
+        assert_eq!(parse_duration("30"), Some(Duration::from_secs(30)));
+        assert_eq!(parse_duration("30s"), Some(Duration::from_secs(30)));
+        assert_eq!(parse_duration("15m"), Some(Duration::from_secs(900)));
+        assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7200)));
+        assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
+        assert_eq!(parse_duration("soon"), None);
+    }
+
+    #[test]
+    fn a_second_token_waits_for_the_first_to_be_released() {
+        let root = root("slots");
+        let first = acquire(&root, "build", 1, None, "one").unwrap();
+        assert_eq!(first.slot, 0);
+
+        let waiter_root = root.clone();
+        let waiter = std::thread::spawn(move || {
+            acquire(&waiter_root, "build", 1, Some(Duration::from_secs(5)), "two")
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!waiter.is_finished(), "the second token must wait");
+        drop(first);
+        let second = waiter.join().unwrap().unwrap();
+        assert_eq!(second.slot, 0);
+        drop(second);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_slots_let_two_holders_in() {
+        let root = root("two");
+        let a = acquire(&root, "gpu", 2, None, "a").unwrap();
+        let b = acquire(&root, "gpu", 2, None, "b").unwrap();
+        assert_ne!(a.slot, b.slot);
+        let status = status(&root, "gpu").unwrap();
+        assert_eq!(status.slots, 2);
+        assert_eq!(status.held.len(), 2);
+        drop(a);
+        drop(b);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_ticket_from_a_dead_waiter_stops_blocking_the_queue() {
+        let root = root("reap");
+        let dir = lock_dir(&root, "reap").unwrap();
+        // A ticket whose pid cannot exist: the queue must not wait for it.
+        fs::write(dir.join("ticket-1-4000000"), b"").unwrap();
+        let token = acquire(&root, "reap", 1, Some(Duration::from_secs(2)), "live").unwrap();
+        assert_eq!(token.slot, 0);
+        assert!(!dir.join("ticket-1-4000000").exists());
+        drop(token);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_wait_that_expires_names_the_lock() {
+        let root = root("timeout");
+        let held = acquire(&root, "busy", 1, None, "one").unwrap();
+        let err = acquire(&root, "busy", 1, Some(Duration::from_millis(80)), "two")
+            .err()
+            .expect("a full lock must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(err.contains("busy"), "{err}");
+        drop(held);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

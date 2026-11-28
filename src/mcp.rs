@@ -307,6 +307,8 @@ impl Server {
                 objective,
                 model,
                 memory_mb: None,
+                pending: false,
+                approve_timeout_secs: 0,
             },
         )?;
         let parent_label = if self.agent.is_empty() {

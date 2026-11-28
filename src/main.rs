@@ -6,6 +6,7 @@ mod feedback;
 mod harness;
 mod help;
 mod inbox;
+mod lock;
 mod log;
 mod master;
 mod mcp;
@@ -25,10 +26,11 @@ mod worker;
 
 use crate::commands::{
     cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_doctor, cmd_feedback,
-    cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list, cmd_log, cmd_messages, cmd_models,
-    cmd_objective, cmd_open, cmd_prune, cmd_restart, cmd_restore, cmd_sandbox_test, cmd_send, cmd_spawn,
-    cmd_spawn_team, cmd_status, cmd_submit_result, cmd_wait, enforce_objective_policy,
-    enforce_worker_policy,
+    cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list, cmd_lock, cmd_log,
+    cmd_approve, cmd_deny,
+    cmd_messages, cmd_models, cmd_objective, cmd_open, cmd_prune, cmd_restart, cmd_restore,
+    cmd_sandbox_test, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status, cmd_submit_result,
+    cmd_wait, enforce_objective_policy, enforce_worker_policy,
 };
 use crate::config::Config;
 use crate::dashboard::run_tui;
@@ -304,6 +306,9 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         // it is deliberately outside the mx-tools policy so even a restricted
         // worker can report a broken harness.
         "feedback" | "feedbacks" => cmd_feedback(&root, tail),
+        // Coordination, not a worker tool: a restricted worker may still take
+        // a lock, because the lock is what keeps two workers from colliding.
+        "lock" => cmd_lock(&root, tail),
         "worker" | "workers" => {
             // Help was already answered above: mx worker --help prints the
             // worker overview and mx worker spawn --help prints that
@@ -321,6 +326,8 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "spawn-team" | "spawn_team" | "team" => {
                     cmd_spawn_team(&root, &cfg, &tmux, sub_args)
                 }
+                "approve" => cmd_approve(&root, &cfg, &tmux, sub_args),
+                "deny" => cmd_deny(&root, sub_args),
                 "open" | "attach" | "go" => cmd_open(&root, &tmux, sub_args),
                 "send" | "message" => cmd_send(&root, sub_args),
                 "capture" | "tail" | "read" => cmd_capture(&root, &tmux, sub_args),
@@ -336,7 +343,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 "kill" | "rm" | "delete" => cmd_kill(&root, &tmux, sub_args),
                 "prune" => cmd_prune(&root, &tmux, sub_args),
                 other => Err(format!(
-                    "unknown worker subcommand `{}`{}\n\n  mx worker list|children|spawn|spawn-team|open|send|capture|inbox|messages|broadcast|status|submit-result|wait|restart|kill|prune\n  mx worker --help shows every subcommand\n",
+                    "unknown worker subcommand `{}`{}\n\n  mx worker list|children|spawn|spawn-team|approve|deny|open|send|capture|inbox|messages|broadcast|status|submit-result|wait|restart|kill|prune\n  mx worker --help shows every subcommand\n",
                     util::display_safe(other, false),
                     unimplemented_worker_hint(other)
                 )),

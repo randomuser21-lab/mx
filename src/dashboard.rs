@@ -630,6 +630,8 @@ fn handle_action(
                     objective: String::new(),
                     model,
                     memory_mb: None,
+                    pending: false,
+                    approve_timeout_secs: 0,
                 },
             ) {
                 Ok(spawned) => {
