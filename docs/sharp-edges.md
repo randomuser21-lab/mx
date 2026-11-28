@@ -180,9 +180,12 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `util::sanitize_terminal_text` / `display_safe`; `clip` and `display_width` share one
   cluster walk (emoji, ZWJ, flags).
 - Placeholders: `{name} {task} {dir} {root} {session} {orchestrator} {parent} {brief}
-  {prime_session_file} {prime_session_id} {home} {model}`. `{model}` is expanded
-  only in `model_args`; elsewhere it stays literal so a task text cannot leak
-  it. Expansion is single-pass, and unknown placeholders stay literal.
+  {prime_session_file} {prime_session_id} {home} {uid} {runtime} {objective} {model}`.
+  `{model}` is expanded only in `model_args`; elsewhere it stays literal so a task
+  text cannot leak it. `{uid}` and `{runtime}` exist for sandbox profiles
+  (`{runtime}` is `XDG_RUNTIME_DIR`, so a profile can mask the sockets there), and
+  `{objective}` is the shared objective slug, empty for a worker that belongs to no
+  objective. Expansion is single-pass, and unknown placeholders stay literal.
 - OMP receives the brief only through MX_BRIEF (`brief_args` stays `[]`; the legacy
   vector is auto-cleared at load).
 - Editing `tools/mx-omp.ts` changes the extension fingerprint and refreshes installed
