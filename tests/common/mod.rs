@@ -77,8 +77,9 @@ case "$1" in
       else
         while IFS= read -r s; do [ -z "$s" ] && continue; printf '%s\t0\t%s\t%s\n' "$s" "$cmd" "$act"; done < {state} 2>/dev/null
       fi ;;
-    *pane_dead*) target=""; prev=""; for a in "$@"; do if [ "$prev" = "-t" ]; then target="${{a#=}}"; target="${{target%:}}"; fi; prev="$a"; done; if [ -n "$target" ]; then if grep -qx "$target" {state}; then printf '0
-'; else printf '1
+    *pane_dead*) target=""; prev=""; for a in "$@"; do if [ "$prev" = "-t" ]; then target="${{a#=}}"; target="${{target%:}}"; fi; prev="$a"; done; if [ -n "$target" ]; then if grep -qx "$target" {state}; then if [ -n "$MX_FAKE_PANE_DEAD" ]; then printf '1
+'; else printf '0
+'; fi; else printf '1
 '; fi; else sed 's/$/\t0/' {state} 2>/dev/null; fi ;;
     *) exit 0 ;;
   esac ;;

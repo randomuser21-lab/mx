@@ -1149,3 +1149,26 @@ fn reading_a_status_is_not_gated_by_the_status_policy() {
     assert!(err.contains("set_worker_status"), "{err}");
 }
 
+
+
+/// A harness that exits the instant it is launched must be reported as a
+/// spawn failure, not recorded as a live worker. The fake reports
+/// `pane_dead=1` for an *existing* session only when MX_FAKE_PANE_DEAD is
+/// set, which is what a real instantly-exiting harness looks like on the
+/// first liveness sample; without the knob the session is always alive and
+/// this guard (src/tmux.rs, the "harness exited immediately" branch) is
+/// unreachable from a test.
+#[test]
+fn spawn_reports_a_harness_that_exits_immediately() {
+    let p = Project::new("pane-dead");
+    write_config(&p.dir);
+    let envs = [("MX_FAKE_PANE_DEAD", "1")];
+    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "dead", "--task", "x"], &envs);
+    assert!(!ok, "spawn of an instantly-exiting harness must fail");
+    assert!(
+        err.contains("harness exited immediately"),
+        "expected the exited-immediately diagnostic, got: {err}"
+    );
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"dead\""), "{json}");
+}
