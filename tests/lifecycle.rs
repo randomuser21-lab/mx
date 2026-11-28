@@ -814,6 +814,17 @@ fn a_404_tail_is_an_error_without_relabelling_the_worker() {
     assert!(json.contains("\"health\":\"error\""), "{json}");
     assert!(json.contains("\"status\":\"running\""), "{json}");
     assert!(json.contains("\"last_output_secs\":"), "{json}");
+
+    // The JSON line carries the health word but not the reason; `worker
+    // status` is the surface that prints it, and it must name the model the
+    // provider rejected so the user knows what to fix.
+    let (ok, out, err) = p.run_env(
+        &["worker", "status", "p2-codex"],
+        &[("MX_FAKE_ACTIVITY", &old), ("MX_FAKE_PANE", tail)],
+    );
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("health error"), "{out}");
+    assert!(out.contains("deepseek-v4.1-flash-1017"), "{out}");
 }
 
 #[test]
