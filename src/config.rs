@@ -128,6 +128,11 @@ pub struct Sandbox {
     /// writable directories read-only, so a worker cannot graft a hook or a
     /// config onto the next command the user runs on the host. On by default.
     pub protect_repo: bool,
+    /// Cap the worker's resident memory through cgroup v2 `memory.max`, in
+    /// mebibytes. `None` (the default) leaves the worker unlimited. The limit
+    /// is best effort: a host without a writable cgroup v2 hierarchy logs a
+    /// warning and runs the worker unlimited rather than failing the spawn.
+    pub memory_mb: Option<u64>,
     /// Extra wrapper arguments, appended after the generated mounts.
     pub extra_args: Vec<String>,
 }
@@ -168,6 +173,7 @@ struct SandboxLayer {
     unshare_cgroup: Option<bool>,
     mask_sockets: Option<bool>,
     protect_repo: Option<bool>,
+    memory_mb: Option<u64>,
     extra_args: Option<Vec<String>>,
 }
 
@@ -525,6 +531,12 @@ impl Config {
                 overlay(&mut existing.unshare_cgroup, s.unshare_cgroup);
                 overlay(&mut existing.mask_sockets, s.mask_sockets);
                 overlay(&mut existing.protect_repo, s.protect_repo);
+                // `memory_mb` is itself optional, so the generic `overlay`
+                // (which layers a present value over a default) does not fit:
+                // a layer that omits it must keep the existing cap.
+                if s.memory_mb.is_some() {
+                    existing.memory_mb = s.memory_mb;
+                }
                 overlay(&mut existing.extra_args, s.extra_args);
             } else {
                 self.sandboxes.push(Sandbox {
@@ -540,6 +552,7 @@ impl Config {
                     unshare_cgroup: s.unshare_cgroup.unwrap_or(false),
                     mask_sockets: s.mask_sockets.unwrap_or(true),
                     protect_repo: s.protect_repo.unwrap_or(true),
+                    memory_mb: s.memory_mb,
                     extra_args: s.extra_args.unwrap_or_default(),
                 });
             }
@@ -986,10 +999,23 @@ fn apply_value(
                 "unshare_cgroup" => s.unshare_cgroup = Some(boolean(value)?),
                 "mask_sockets" => s.mask_sockets = Some(boolean(value)?),
                 "protect_repo" => s.protect_repo = Some(boolean(value)?),
+                "memory_mb" => {
+                    let mb = value
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("line {}: memory_mb must be a whole number of mebibytes", line_no))?;
+                    if mb == 0 {
+                        return Err(format!(
+                            "line {}: memory_mb must be at least 1 (0 would deny all memory)",
+                            line_no
+                        ));
+                    }
+                    s.memory_mb = Some(mb);
+                }
                 "extra_args" => s.extra_args = Some(array(value)?),
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, allow_domains, loopback, devices, unshare_user, unshare_cgroup, mask_sockets, protect_repo, extra_args)",
+                        "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, allow_domains, loopback, devices, unshare_user, unshare_cgroup, mask_sockets, protect_repo, memory_mb, extra_args)",
                         line_no, display_safe(other, false), display_safe(name, false)
                     ))
                 }
@@ -1410,6 +1436,7 @@ pub fn default_config_text() -> String {
         "# writable = [\"{dir}\"]   # harness state dirs go here too, e.g. \"{home}/.codex\"\n",
     );
     out.push_str("# network = true          # false needs working --unshare-net\n");
+    out.push_str("# memory_mb = 2048        # cap RAM via cgroup v2 memory.max (best effort)\n");
     out.push_str("# extra_args = []\n");
     out
 }
@@ -1929,6 +1956,29 @@ mod tests {
         assert!(err.contains("not a number"), "{err}");
         assert_eq!(65535, parse_port("65535").unwrap());
         assert!(parse_port("-1").is_err());
+    }
+
+    #[test]
+    fn memory_mb_parses_and_is_validated() {
+        let layer = parse("[sandboxes.capped]\nmemory_mb = 2048\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        assert_eq!(cfg.sandbox("capped").unwrap().memory_mb, Some(2048));
+
+        // Absent means unlimited: a profile that does not set it stays `None`.
+        let layer = parse("[sandboxes.strict]\nread_only = [\"/\"]\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        assert_eq!(cfg.sandbox("strict").unwrap().memory_mb, None);
+
+        // 0 would deny all memory, and a non-number is not a mebibyte count:
+        // both fail at parse time with the offending line.
+        for bad in ["0", "not-a-number", "-1"] {
+            let err = parse(&format!("[sandboxes.capped]\nmemory_mb = {bad}\n")).unwrap_err();
+            assert!(err.contains("memory_mb"), "{bad}: {err}");
+        }
     }
 
     #[test]
