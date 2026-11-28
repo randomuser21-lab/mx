@@ -1,7 +1,7 @@
 mod common;
 
-use std::fs;
 use common::*;
+use std::fs;
 #[test]
 fn messages_verb_reads_the_log_and_honours_the_cursor() {
     let p = Project::new("messages-verb");
@@ -34,7 +34,10 @@ fn messages_verb_reads_the_log_and_honours_the_cursor() {
     // A plain read consumed it.
     let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
     assert!(ok, "{err}");
-    assert!(out.contains("\"lines\":[]"), "cursor did not advance: {out}");
+    assert!(
+        out.contains("\"lines\":[]"),
+        "cursor did not advance: {out}"
+    );
 
     // One more message lands; the stored cursor still sits before it.
     let (ok, _, err) = p.run(&["worker", "send", "kid", "second note"]);
@@ -42,12 +45,13 @@ fn messages_verb_reads_the_log_and_honours_the_cursor() {
     // --since replays everything after the first cursor without moving the
     // stored position, so the consuming read after it still owns the new
     // message.
-    let (ok, out, err) = p.run(&[
-        "worker", "messages", "kid", "--json", "--since", cursor,
-    ]);
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json", "--since", cursor]);
     assert!(ok, "{err}");
     assert!(out.contains("second note"), "{out}");
-    assert!(!out.contains("hello there"), "the replay began after line 1: {out}");
+    assert!(
+        !out.contains("hello there"),
+        "the replay began after line 1: {out}"
+    );
     let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
     assert!(ok, "{err}");
     assert!(
@@ -81,18 +85,21 @@ fn broadcast_verb_reaches_live_members_of_an_objective() {
     assert!(ok, "{err}");
     for name in ["alpha", "beta", "gamma"] {
         let (ok, _, err) = p.run(&[
-            "worker", "spawn", "--name", name, "--objective", "sweep", "--task", "x",
+            "worker",
+            "spawn",
+            "--name",
+            name,
+            "--objective",
+            "sweep",
+            "--task",
+            "x",
         ]);
         assert!(ok, "{err}");
     }
-    let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "outsider", "--task", "x",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "outsider", "--task", "x"]);
     assert!(ok, "{err}");
 
-    let (ok, out, err) = p.run(&[
-        "worker", "broadcast", "--objective", "sweep", "fall in",
-    ]);
+    let (ok, out, err) = p.run(&["worker", "broadcast", "--objective", "sweep", "fall in"]);
     assert!(ok, "{err}");
     assert!(out.contains("Delivered to: alpha, beta, gamma"), "{out}");
     assert!(out.contains("Failed: none"), "{out}");
@@ -106,9 +113,7 @@ fn broadcast_verb_reaches_live_members_of_an_objective() {
     assert!(!sent_any(p.logged().as_str(), "outsider"), "{log}");
 
     // A scope that matches nothing is an error, not a quiet success.
-    let (ok, _, err) = p.run(&[
-        "worker", "broadcast", "--objective", "nope", "hi",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "broadcast", "--objective", "nope", "hi"]);
     assert!(!ok, "an empty scope must not exit 0");
     assert!(err.contains("no worker matches"), "{err}");
     assert!(err.contains("nope"), "{err}");
@@ -129,16 +134,12 @@ fn a_broadcast_excludes_the_caller_and_rejects_a_dead_scope() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
     let lead = [("MX_AGENT", "lead")];
-    let (ok, _, err) =
-        p.run_env(&["worker", "spawn", "--name", "kid", "--task", "y"], &lead);
+    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "kid", "--task", "y"], &lead);
     assert!(ok, "{err}");
 
     // A team leader addressing its own team does not message itself.
     let env = [("MX_AGENT", "lead"), ("MX_PARENT", "orchestrator")];
-    let (ok, out, err) = p.run_env(
-        &["worker", "broadcast", "--parent", "lead", "go"],
-        &env,
-    );
+    let (ok, out, err) = p.run_env(&["worker", "broadcast", "--parent", "lead", "go"], &env);
     assert!(ok, "{err}");
     assert!(out.contains("Delivered to: kid"), "{out}");
     let logged = p.logged();
@@ -162,9 +163,7 @@ fn a_broadcast_excludes_the_caller_and_rejects_a_dead_scope() {
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "kill", "kid"]);
     assert!(ok, "{err}");
-    let (ok, out, err) = p.run(&[
-        "worker", "broadcast", "--parent", "lead", "go",
-    ]);
+    let (ok, out, err) = p.run(&["worker", "broadcast", "--parent", "lead", "go"]);
     assert!(ok, "{err}");
     assert!(out.contains("Delivered to: bud"), "{out}");
     assert!(out.contains("kid: not running"), "{out}");
@@ -173,9 +172,7 @@ fn a_broadcast_excludes_the_caller_and_rejects_a_dead_scope() {
     // nothing, and an error says so instead of reporting a quiet success.
     let (ok, _, err) = p.run(&["worker", "kill", "bud"]);
     assert!(ok, "{err}");
-    let (ok, out, err) = p.run(&[
-        "worker", "broadcast", "--parent", "lead", "go",
-    ]);
+    let (ok, out, err) = p.run(&["worker", "broadcast", "--parent", "lead", "go"]);
     assert!(!ok, "an all-dead scope must not exit 0: {out} {err}");
     assert!(err.contains("no worker matches"), "{err}");
 
@@ -193,7 +190,14 @@ fn message_objective_tool_is_listed_gated_and_dispatched() {
     let (ok, _, err) = p.run(&["objective", "write", "sweep", "Goal"]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "member", "--objective", "sweep", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "member",
+        "--objective",
+        "sweep",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "member")];
@@ -244,14 +248,19 @@ fn a_broadcast_overlaps_its_sends_instead_of_serialising_the_gaps() {
     assert!(ok, "{err}");
     for name in ["one", "two", "three"] {
         let (ok, _, err) = p.run(&[
-            "worker", "spawn", "--name", name, "--objective", "team", "--task", "x",
+            "worker",
+            "spawn",
+            "--name",
+            name,
+            "--objective",
+            "team",
+            "--task",
+            "x",
         ]);
         assert!(ok, "{err}");
     }
 
-    let (ok, out, err) = p.run(&[
-        "worker", "broadcast", "--objective", "team", "sync now",
-    ]);
+    let (ok, out, err) = p.run(&["worker", "broadcast", "--objective", "team", "sync now"]);
     assert!(ok, "{err}");
     assert!(out.contains("Delivered to: one, three, two"), "{out}");
 

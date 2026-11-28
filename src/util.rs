@@ -112,9 +112,7 @@ pub fn state_home() -> PathBuf {
 /// project at the same location keeps the same key (and therefore the same
 /// workers). The human slug in front only makes the directory browsable.
 fn project_key(root: &Path) -> String {
-    let abs = root
-        .canonicalize()
-        .unwrap_or_else(|_| root.to_path_buf());
+    let abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let name = abs
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -886,8 +884,14 @@ mod tests {
             let count = parts.next().unwrap_or_default();
             let hash = parts.next().unwrap_or_default();
             let tail = parts.next();
-            assert!(!count.is_empty() && count.chars().all(|c| c.is_ascii_digit()), "{v}");
-            assert!(hash.len() >= 6 && hash.chars().all(|c| c.is_ascii_hexdigit()), "{v}");
+            assert!(
+                !count.is_empty() && count.chars().all(|c| c.is_ascii_digit()),
+                "{v}"
+            );
+            assert!(
+                hash.len() >= 6 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+                "{v}"
+            );
             assert!(tail.is_none() || tail == Some("dirty"), "{v}");
             assert!(parts.next().is_none(), "{v}");
         }
@@ -1106,8 +1110,15 @@ mod tests {
                     used <= budget,
                     "clip_into({s:?}, {budget}) exceeded the budget"
                 );
-                assert_eq!(appended, reference_clip(s, budget), "clip_into({s:?}, {budget})");
-                assert!(out.starts_with("KEEP"), "clip_into clobbered existing output");
+                assert_eq!(
+                    appended,
+                    reference_clip(s, budget),
+                    "clip_into({s:?}, {budget})"
+                );
+                assert!(
+                    out.starts_with("KEEP"),
+                    "clip_into clobbered existing output"
+                );
             }
         }
     }
@@ -1135,8 +1146,15 @@ mod tests {
                     clip(&safe, budget),
                     "push_display({input:?}, {budget})"
                 );
-                assert_eq!(used, display_width(&out), "push_display({input:?}, {budget}) columns");
-                assert!(used <= budget, "push_display({input:?}, {budget}) over budget");
+                assert_eq!(
+                    used,
+                    display_width(&out),
+                    "push_display({input:?}, {budget}) columns"
+                );
+                assert!(
+                    used <= budget,
+                    "push_display({input:?}, {budget}) over budget"
+                );
             }
         }
     }
@@ -1157,7 +1175,11 @@ mod tests {
             let cell = &line[before + start_col..];
             assert!(used <= budget, "cell {idx} exceeded budget: {cell:?}");
             assert_eq!(used, display_width(cell), "cell {idx} column count");
-            assert_eq!(cell, clip(&display_safe(input, false), budget), "cell {idx}");
+            assert_eq!(
+                cell,
+                clip(&display_safe(input, false), budget),
+                "cell {idx}"
+            );
             line.push('|');
             if line.len() > 200 {
                 line.clear();

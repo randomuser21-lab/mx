@@ -383,7 +383,9 @@ pub fn unharnessed_session_dir(root: &Path, session: &str) -> PathBuf {
 fn jcode_socket(root: &Path, session: &str) -> PathBuf {
     let slug = crate::util::slugify(&crate::mcpconfig::session_key(session, root));
     let name = format!("{slug}.sock");
-    let in_state = crate::util::project_state_dir(root).join("jcode").join(&name);
+    let in_state = crate::util::project_state_dir(root)
+        .join("jcode")
+        .join(&name);
     // A Unix socket path is capped at 108 bytes (sun_path). A deep project
     // root plus a long worker name overflows it, so fall back to a short
     // per-worker directory outside the project: `<runtime or tmp>` plus
@@ -804,7 +806,10 @@ mod tests {
         // The wrong classification also carried the wrong status source: a
         // custom harness must never wait on the Prime daemon roster.
         assert_eq!(HarnessKind::Custom.status_source(), StatusSource::Tmux);
-        assert_eq!(HarnessKind::Prime.status_source(), StatusSource::PrimeRoster);
+        assert_eq!(
+            HarnessKind::Prime.status_source(),
+            StatusSource::PrimeRoster
+        );
         assert!(!HarnessKind::Custom.is_omp());
         assert!(HarnessKind::Omp.is_omp());
         assert_eq!(HarnessKind::Custom.as_str(), "");
@@ -899,7 +904,11 @@ mod tests {
         // OpenCode keeps its credentials in its config home; the check is what
         // tells `mx doctor` that a worker can only ask for a login.
         let check = HarnessKind::Opencode.login_check().unwrap();
-        assert!(check.path.ends_with("opencode/auth.json"), "{:?}", check.path);
+        assert!(
+            check.path.ends_with("opencode/auth.json"),
+            "{:?}",
+            check.path
+        );
         assert!(HarnessKind::Claude.login_check().is_none());
         assert!(HarnessKind::Fx.login_check().is_none());
         assert!(HarnessKind::Pi.login_check().is_none());
@@ -979,18 +988,32 @@ mod tests {
         assert_eq!(plan.args[0], "--session-dir");
         assert_eq!(
             plan.args[1],
-            unharnessed_session_dir(root.path(), "mx-w").display().to_string()
+            unharnessed_session_dir(root.path(), "mx-w")
+                .display()
+                .to_string()
         );
         // `--continue` is the configured resume_args, not a spawn-plan flag, so
         // the plan never carries it (a resume replaces the prompt with it).
-        assert!(!plan.args.contains(&"--continue".to_string()), "{:?}", plan.args);
+        assert!(
+            !plan.args.contains(&"--continue".to_string()),
+            "{:?}",
+            plan.args
+        );
         // A resume sets the same private directory, so --continue reloads only
         // this worker's conversation.
-        let resumed = HarnessCtx { resume: true, ..ctx };
-        let plan = HarnessKind::Unharnessed.driver().spawn_plan(&resumed).unwrap();
+        let resumed = HarnessCtx {
+            resume: true,
+            ..ctx
+        };
+        let plan = HarnessKind::Unharnessed
+            .driver()
+            .spawn_plan(&resumed)
+            .unwrap();
         assert_eq!(
             plan.args[1],
-            unharnessed_session_dir(root.path(), "mx-w").display().to_string()
+            unharnessed_session_dir(root.path(), "mx-w")
+                .display()
+                .to_string()
         );
     }
 
@@ -1043,7 +1066,10 @@ mod tests {
             }
             let fresh = driver.spawn_plan(&base).expect("fresh spawn plan");
             let resumed = driver
-                .spawn_plan(&HarnessCtx { resume: true, ..base })
+                .spawn_plan(&HarnessCtx {
+                    resume: true,
+                    ..base
+                })
                 .expect("resume spawn plan");
             // A resume that isolates a worker's conversation carries --continue
             // (OMP via the plan; the configured-resume harnesses via argv).

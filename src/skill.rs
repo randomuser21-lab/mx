@@ -7,8 +7,9 @@
 //! project, with no per-harness wiring and no file beside the binary to lose.
 
 const SKILL_MD: &str = include_str!("../.opencode/skills/orchestrator-supervision/SKILL.md");
-const CHECKLIST_MD: &str =
-    include_str!("../.opencode/skills/orchestrator-supervision/references/supervision-checklist.md");
+const CHECKLIST_MD: &str = include_str!(
+    "../.opencode/skills/orchestrator-supervision/references/supervision-checklist.md"
+);
 
 /// The skill body without its YAML frontmatter: the frontmatter is discovery
 /// metadata for OpenCode, not instructions for a model reading shell output.
@@ -36,7 +37,10 @@ mod tests {
         let text = playbook();
         assert!(!text.starts_with("---"), "frontmatter leaked into stdout");
         assert!(text.starts_with("# "), "the playbook needs a title");
-        assert!(text.contains("mx orchestrator-skill"), "the CLI must be named");
+        assert!(
+            text.contains("mx orchestrator-skill"),
+            "the CLI must be named"
+        );
         assert!(text.contains("wait_workers"));
         assert!(text.contains("references/supervision-checklist.md"));
     }

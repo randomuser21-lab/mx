@@ -145,10 +145,7 @@ pub fn history(level: &str, message: &str) {
 }
 
 fn command_line() -> String {
-    let mut joined = std::env::args()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut joined = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let mut clean = crate::util::display_safe(&joined, false);
     truncate(&mut clean, MAX_COMMAND);
     joined.clear();
@@ -192,7 +189,11 @@ fn truncate(text: &mut String, max: usize) {
     if text.chars().count() <= max {
         return;
     }
-    let cut = text.char_indices().nth(max).map(|(i, _)| i).unwrap_or(text.len());
+    let cut = text
+        .char_indices()
+        .nth(max)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
     text.truncate(cut);
     text.push_str("...");
 }
@@ -276,9 +277,6 @@ mod tests {
         let dir = temp_dir("candidate");
         assert!(candidate(&dir).is_none());
         std::fs::create_dir_all(dir.join(".mx")).unwrap();
-        assert_eq!(
-            candidate(&dir).unwrap(),
-            dir.join(".mx").join("mx.log")
-        );
+        assert_eq!(candidate(&dir).unwrap(), dir.join(".mx").join("mx.log"));
     }
 }

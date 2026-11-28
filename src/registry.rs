@@ -185,7 +185,13 @@ pub fn lock(root: &Path) -> Result<RegistryLock, String> {
         .truncate(false)
         .write(true)
         .open(&path)
-        .map_err(|e| format!("cannot open {}: {}", display_safe(&path.display().to_string(), false), display_safe(&e.to_string(), false)))?;
+        .map_err(|e| {
+            format!(
+                "cannot open {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     // Canonicalise so `/tmp/x` and `/tmp/x/` (or a relative spelling) share
     // one depth entry; otherwise a nested call would wait on our own lock.
     let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -202,12 +208,12 @@ pub fn lock(root: &Path) -> Result<RegistryLock, String> {
         });
     }
     lock_file(&file).map_err(|e| {
-            format!(
-                "cannot lock {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
+        format!(
+            "cannot lock {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     LOCK_DEPTH.with(|depth| {
         depth.borrow_mut().insert(key.clone(), 1);
     });
@@ -453,12 +459,7 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
     // the immutable borrow used by the search has ended.
     let position = |slots: &[Option<Worker>], name: &str| {
         slots
-            .binary_search_by(|slot| {
-                slot.as_ref()
-                    .map(|w| &*w.name)
-                    .unwrap_or("")
-                    .cmp(name)
-            })
+            .binary_search_by(|slot| slot.as_ref().map(|w| &*w.name).unwrap_or("").cmp(name))
             .ok()
     };
     let pass = PASS.with(|p| {
@@ -661,14 +662,13 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
         if !dir.exists() {
             continue;
         }
-        let entries =
-            fs::read_dir(&dir).map_err(|e| {
-                format!(
-                    "cannot read {}: {}",
-                    display_safe(&dir.display().to_string(), false),
-                    display_safe(&e.to_string(), false)
-                )
-            })?;
+        let entries = fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "cannot read {}: {}",
+                display_safe(&dir.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
@@ -682,14 +682,13 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
                 .map(|s| s == stem)
                 .unwrap_or(false);
             if stem_matches {
-                fs::remove_file(&path)
-                    .map_err(|e| {
-                        format!(
-                            "cannot remove {}: {}",
-                            display_safe(&path.display().to_string(), false),
-                            display_safe(&e.to_string(), false)
-                        )
-                    })?;
+                fs::remove_file(&path).map_err(|e| {
+                    format!(
+                        "cannot remove {}: {}",
+                        display_safe(&path.display().to_string(), false),
+                        display_safe(&e.to_string(), false)
+                    )
+                })?;
                 continue;
             }
             // A non-matching name is only worth a content parse when no
@@ -698,15 +697,17 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
             if direct_exists {
                 continue;
             }
-            if read_worker(&path).map(|a| &*a.name == name).unwrap_or(false) {
-                fs::remove_file(&path)
-                    .map_err(|e| {
-                        format!(
-                            "cannot remove {}: {}",
-                            display_safe(&path.display().to_string(), false),
-                            display_safe(&e.to_string(), false)
-                        )
-                    })?;
+            if read_worker(&path)
+                .map(|a| &*a.name == name)
+                .unwrap_or(false)
+            {
+                fs::remove_file(&path).map_err(|e| {
+                    format!(
+                        "cannot remove {}: {}",
+                        display_safe(&path.display().to_string(), false),
+                        display_safe(&e.to_string(), false)
+                    )
+                })?;
             }
         }
     }
@@ -778,7 +779,11 @@ pub fn prepare_status_channel(root: &Path, name: &str) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.to_string()),
         }
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(_) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
@@ -1108,7 +1113,7 @@ fn scan_literal(b: &[u8], pos: &mut usize, word: &[u8]) -> Result<(), String> {
 /// skipping still has to validate them.
 fn scan_string_into(b: &[u8], pos: &mut usize, out: &mut String) -> Result<(), String> {
     match b.get(*pos).copied() {
-        Some(found) if found == b'"' => *pos += 1,
+        Some(b'"') => *pos += 1,
         Some(found) => {
             return Err(format!(
                 "expected `{}` but found `{}` at char {}",
@@ -1190,9 +1195,7 @@ fn scan_string_into(b: &[u8], pos: &mut usize, out: &mut String) -> Result<(), S
                         run = *pos;
                         continue;
                     }
-                    Some(byte) => {
-                        return Err(format!("invalid escape `\\{}`", char::from(byte)))
-                    }
+                    Some(byte) => return Err(format!("invalid escape `\\{}`", char::from(byte))),
                     None => return Err("unterminated escape".to_string()),
                 }
                 run = *pos;
@@ -1402,8 +1405,7 @@ impl<'a> Scan<'a> {
                     None => (mantissa, None),
                 };
                 let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-                let int_ok =
-                    digits(int_part) && (int_part == "0" || !int_part.starts_with('0'));
+                let int_ok = digits(int_part) && (int_part == "0" || !int_part.starts_with('0'));
                 let exp_ok = match exponent {
                     None => true,
                     Some(e) => digits(e.strip_prefix(['+', '-']).unwrap_or(e)),
@@ -2000,14 +2002,8 @@ mod tests {
         let parsed = Json::parse(&text).unwrap();
         let obj = parsed.as_object().unwrap();
         let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-        assert_eq!(
-            field("name").and_then(Json::as_str),
-            Some(&*worker.name)
-        );
-        assert_eq!(
-            field("task").and_then(Json::as_str),
-            Some(&*worker.task)
-        );
+        assert_eq!(field("name").and_then(Json::as_str), Some(&*worker.name));
+        assert_eq!(field("task").and_then(Json::as_str), Some(&*worker.task));
         assert_eq!(field("updated").and_then(Json::as_u64), Some(2));
         assert!(matches!(field("prime_session_file"), Some(Json::Null)));
         assert!(matches!(field("prime_session_id"), Some(Json::Null)));
@@ -2281,7 +2277,10 @@ mod tests {
         let mut workers = list(&root).unwrap();
         assert_eq!(merge_status_channels_into(&root, &mut workers, true), 1);
         assert_eq!(find(&root, "alpha").unwrap().unwrap().status, "done".into());
-        assert_eq!(find(&root, "beta").unwrap().unwrap().status, "waiting".into());
+        assert_eq!(
+            find(&root, "beta").unwrap().unwrap().status,
+            "waiting".into()
+        );
         assert!(!status_channel(&root, "alpha").exists());
         // The channel was consumed: a second pass over a fresh listing is a
         // no-op, so a report is never applied twice.
@@ -2365,10 +2364,7 @@ mod tests {
             make("review", "tests"),
         ];
         let order = tree_order(&agents);
-        let names: Vec<&str> = order
-            .iter()
-            .map(|(i, _)| &*agents[*i].name)
-            .collect();
+        let names: Vec<&str> = order.iter().map(|(i, _)| &*agents[*i].name).collect();
         assert_eq!(names, vec!["lead", "tests", "review", "other"]);
         assert_eq!(order[2].1, 2);
     }
@@ -2455,11 +2451,7 @@ mod tests {
             "a record grew to {} bytes of struct",
             struct_bytes
         );
-        assert!(
-            text_bytes < 64,
-            "record text grew to {} bytes",
-            text_bytes
-        );
+        assert!(text_bytes < 64, "record text grew to {} bytes", text_bytes);
     }
 
     /// Resident bytes the record memo holds, for the size test below.
@@ -2541,7 +2533,11 @@ mod tests {
         touched.task = "rewritten".into();
         save(&root, &touched).unwrap();
         let after = list_snapshot(&root, Some(before)).unwrap();
-        let alpha = after.workers.iter().find(|w| w.name == "alpha".into()).unwrap();
+        let alpha = after
+            .workers
+            .iter()
+            .find(|w| w.name == "alpha".into())
+            .unwrap();
         assert_eq!(alpha.task, "rewritten".into());
         assert_eq!(alpha.updated, 2);
     }
@@ -2561,7 +2557,11 @@ mod tests {
         // resurrecting the record from a memo that outlived the file.
         save(&root, &sample("beta", 5)).unwrap();
         let again = list_snapshot(&root, Some(after)).unwrap();
-        let beta = again.workers.iter().find(|w| w.name == "beta".into()).unwrap();
+        let beta = again
+            .workers
+            .iter()
+            .find(|w| w.name == "beta".into())
+            .unwrap();
         assert_eq!(beta.updated, 5);
     }
 
@@ -2666,14 +2666,14 @@ mod tests {
             .into_iter()
             .filter(|w| &*w.name == "alpha")
             .collect();
-        assert_eq!(
-            merge_status_channels_into(&root, &mut only_alpha, false),
-            0
-        );
+        assert_eq!(merge_status_channels_into(&root, &mut only_alpha, false), 0);
         // beta was not in the slice: its report must survive for the pass that
         // does hold it, and the record must not have been touched.
         assert!(status_channel(&root, "beta").exists());
-        assert_eq!(find(&root, "beta").unwrap().unwrap().status, "running".into());
+        assert_eq!(
+            find(&root, "beta").unwrap().unwrap().status,
+            "running".into()
+        );
 
         // A full listing owns the whole status directory and may drop a
         // channel whose record is gone.

@@ -54,7 +54,10 @@ fn extension_fingerprint() -> String {
         include_str!("../tools/mx-omp.ts"),
         crate::mcpconfig::capability_rule_paragraph()
     );
-    format!("// mx-extension-schema: {:016x}", crate::util::fnv1a(&seeded))
+    format!(
+        "// mx-extension-schema: {:016x}",
+        crate::util::fnv1a(&seeded)
+    )
 }
 
 /// True when the installed copy is the text this binary would write. A file
@@ -71,8 +74,7 @@ pub(crate) fn codex_home() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
         .ok_or("cannot locate CODEX_HOME or HOME")?;
-    crate::util::ensure_dir(&home)
-        .map_err(|e| {
+    crate::util::ensure_dir(&home).map_err(|e| {
         format!(
             "cannot create {}: {}",
             display_safe(&home.display().to_string(), false),
@@ -122,8 +124,7 @@ fn write_codex_profile_in(
         "[projects.{}]\ntrust_level = \"trusted\"\n",
         toml_string(&dir.display().to_string())
     );
-    crate::util::ensure_dir(home)
-        .map_err(|e| {
+    crate::util::ensure_dir(home).map_err(|e| {
         format!(
             "cannot create {}: {}",
             display_safe(&home.display().to_string(), false),
@@ -238,7 +239,8 @@ pub fn capability_rule_lines() -> Vec<String> {
         "- A subagent is your harness's own helper: the harness runs it for a task".to_string(),
         "  and hands you the result. Use one for exploration, search, mechanical".to_string(),
         "  edits and fan-out.".to_string(),
-        "- A worker is an isolated tmux session with its own harness, context window and".to_string(),
+        "- A worker is an isolated tmux session with its own harness, context window and"
+            .to_string(),
         "  terminal: it keeps running after your turn, mx tracks it and the user can".to_string(),
         "  watch or steer it in the dashboard, and `--harness` can run a different".to_string(),
         "  harness. Use one when the work must outlive this turn, when the user should".to_string(),
@@ -273,9 +275,8 @@ pub fn capability_tool_lines() -> Vec<String> {
 /// `wait_workers` advice is dropped for the same reason, and the Prime note only
 /// applies to a reader that has the MCP tools at all.
 pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
-    let mut lines = vec![
-        "- Tools available in this session, like the harness's own tools:".to_string(),
-    ];
+    let mut lines =
+        vec!["- Tools available in this session, like the harness's own tools:".to_string()];
     for (name, doc) in TOOL_DOCS {
         if policy.allows(name) {
             lines.push(format!("  - {}", doc));
@@ -287,13 +288,15 @@ pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<Stri
     );
     if policy.is_unrestricted() {
         lines.push(
-            "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`.".to_string(),
+            "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`."
+                .to_string(),
         );
     }
     lines.push(
         "- mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and".to_string(),
     );
-    lines.push("  `mx worker --help` print the exact options. `mx sandbox --help` also".to_string());
+    lines
+        .push("  `mx worker --help` print the exact options. `mx sandbox --help` also".to_string());
     lines.push("  lists what that surface does not implement yet, so read it before".to_string());
     lines.push("  working around a missing feature.".to_string());
     // The playbook is compiled into mx, so this pointer reaches every harness
@@ -386,7 +389,9 @@ pub fn tool_names_missing_from_instructions() -> Vec<&'static str> {
 pub fn instructions_body() -> String {
     let mut out = String::new();
     out.push_str("## mx workers\n\n");
-    out.push_str("This project uses `mx` to run workers: isolated tmux sessions, each with its own\n");
+    out.push_str(
+        "This project uses `mx` to run workers: isolated tmux sessions, each with its own\n",
+    );
     out.push_str("harness.\n\n");
     for line in capability_rule_lines() {
         out.push_str(&line);
@@ -511,8 +516,7 @@ pub(crate) fn claude_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup,
             crate::util::slugify(&session_key(ctx.worker, ctx.root))
         ));
     if let Some(parent_dir) = file.parent() {
-        crate::util::ensure_dir(parent_dir)
-            .map_err(|e| {
+        crate::util::ensure_dir(parent_dir).map_err(|e| {
             format!(
                 "cannot create {}: {}",
                 display_safe(&parent_dir.display().to_string(), false),
@@ -524,11 +528,13 @@ pub(crate) fn claude_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup,
         &file,
         &claude_mcp_json(&mx_s, ctx.root, ctx.worker, ctx.parent, ctx.socket),
     )
-    .map_err(|e| format!(
+    .map_err(|e| {
+        format!(
             "cannot write {}: {}",
             display_safe(&file.display().to_string(), false),
             display_safe(&e.to_string(), false)
-        ))?;
+        )
+    })?;
     Ok(McpSetup {
         args: vec![
             // `=` form: both flags are variadic, so a separate value makes
@@ -550,8 +556,7 @@ pub(crate) fn prime_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, 
     let mx_s = ctx.mx();
     let file = prime_settings_path()?;
     if let Some(parent_dir) = file.parent() {
-        crate::util::ensure_dir(parent_dir)
-            .map_err(|e| {
+        crate::util::ensure_dir(parent_dir).map_err(|e| {
             format!(
                 "cannot create {}: {}",
                 display_safe(&parent_dir.display().to_string(), false),
@@ -560,20 +565,20 @@ pub(crate) fn prime_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, 
         })?;
     }
     let existing = std::fs::read_to_string(&file).unwrap_or_default();
-    let body = merge_prime_settings(&existing, &mx_s)
-        .map_err(|e| {
-            format!(
-                "cannot update {}: {}",
-                display_safe(&file.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    atomic_write(&file, &body)
-        .map_err(|e| format!(
+    let body = merge_prime_settings(&existing, &mx_s).map_err(|e| {
+        format!(
+            "cannot update {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    atomic_write(&file, &body).map_err(|e| {
+        format!(
             "cannot write {}: {}",
             display_safe(&file.display().to_string(), false),
             display_safe(&e.to_string(), false)
-        ))?;
+        )
+    })?;
     Ok(McpSetup {
         args: vec![],
         files: vec![file],
@@ -644,11 +649,7 @@ pub(crate) fn codex_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, 
 /// realpath.
 pub(crate) fn omp_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
     let mx_s = ctx.mx();
-    let installed = ctx
-        .root
-        .join(".omp")
-        .join("extensions")
-        .join("mx-omp.ts");
+    let installed = ctx.root.join(".omp").join("extensions").join("mx-omp.ts");
     // A copy written by an older mx keeps advertising the tool schema of that
     // binary: an upgrade would leave workers without the new arguments (sandbox,
     // mx_tools) forever. Refresh a stale copy in place; when the project is
@@ -667,8 +668,7 @@ pub(crate) fn omp_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, St
         }
     }
     let dir = crate::util::project_state_dir(ctx.root).join("omp");
-    crate::util::ensure_dir(&dir)
-        .map_err(|e| {
+    crate::util::ensure_dir(&dir).map_err(|e| {
         format!(
             "cannot create {}: {}",
             display_safe(&dir.display().to_string(), false),
@@ -676,12 +676,13 @@ pub(crate) fn omp_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, St
         )
     })?;
     let file = dir.join("mx-omp.ts");
-    atomic_write(&file, &omp_extension_body(&mx_s))
-        .map_err(|e| format!(
+    atomic_write(&file, &omp_extension_body(&mx_s)).map_err(|e| {
+        format!(
             "cannot write {}: {}",
             display_safe(&file.display().to_string(), false),
             display_safe(&e.to_string(), false)
-        ))?;
+        )
+    })?;
     Ok(McpSetup {
         args: vec!["-e".into(), file.display().to_string()],
         files: vec![file],
@@ -696,8 +697,7 @@ pub(crate) fn omp_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, St
 pub(crate) fn pi_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
     let mx_s = ctx.mx();
     let dir = crate::util::project_state_dir(ctx.root).join("pi");
-    crate::util::ensure_dir(&dir)
-        .map_err(|e| {
+    crate::util::ensure_dir(&dir).map_err(|e| {
         format!(
             "cannot create {}: {}",
             display_safe(&dir.display().to_string(), false),
@@ -771,14 +771,13 @@ fn pi_mcp_entry(mx: &str, root: &Path) -> Json {
 pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, String> {
     let path = root.join(PI_MCP_FILE);
     if let Some(dir) = path.parent() {
-        crate::util::ensure_dir(dir)
-            .map_err(|e| {
-        format!(
-            "cannot create {}: {}",
-            display_safe(&dir.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
+        crate::util::ensure_dir(dir).map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&dir.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
     }
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let mut parsed = if existing.trim().is_empty() {
@@ -792,14 +791,12 @@ pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, Stri
             )
         })?
     };
-    let top = parsed
-        .as_object_mut()
-        .ok_or_else(|| {
-            format!(
-                "{}: expected a JSON object",
-                display_safe(&path.display().to_string(), false)
-            )
-        })?;
+    let top = parsed.as_object_mut().ok_or_else(|| {
+        format!(
+            "{}: expected a JSON object",
+            display_safe(&path.display().to_string(), false)
+        )
+    })?;
     let servers = match object_get_mut(top, "mcpServers") {
         Some(value) => value.as_object_mut().ok_or_else(|| {
             format!(
@@ -895,7 +892,10 @@ fn trust_freepi_project_in(agent_dir: &Path, root: &Path) -> Result<PathBuf, Str
             display_safe(&path.display().to_string(), false)
         )
     })?;
-    if entries.iter().any(|(k, v)| k == &key && v.as_bool() == Some(true)) {
+    if entries
+        .iter()
+        .any(|(k, v)| k == &key && v.as_bool() == Some(true))
+    {
         return Ok(path);
     }
     match object_get_mut(entries, &key) {
@@ -1210,7 +1210,10 @@ fn opencode_mcp_entry(mx: &str, root: &Path, dir: &Path) -> Json {
         ),
         // `wait_workers` blocks server-side for up to 120 s, so a shorter
         // per-server timeout would abort a call the tool would have answered.
-        ("timeout".into(), Json::Number((TOOL_TIMEOUT_SEC * 1000).to_string())),
+        (
+            "timeout".into(),
+            Json::Number((TOOL_TIMEOUT_SEC * 1000).to_string()),
+        ),
         // OpenCode routes MCP calls through Code Mode by default, which costs
         // an extra model round trip and hides the tools from `tools/list`.
         ("codemode".into(), Json::Bool(false)),
@@ -1443,7 +1446,13 @@ fn identity_args(root: &Path, worker: &str, parent: &str, socket: &str) -> Vec<S
 /// The per-worker Claude Code MCP file. `--strict-mcp-config` limits the
 /// session to this server, so each worker gets its own identity instead of
 /// inheriting whichever project `.mcp.json` happens to be checked in.
-pub(crate) fn claude_mcp_json(mx: &str, root: &Path, worker: &str, parent: &str, socket: &str) -> String {
+pub(crate) fn claude_mcp_json(
+    mx: &str,
+    root: &Path,
+    worker: &str,
+    parent: &str,
+    socket: &str,
+) -> String {
     let args = identity_args(root, worker, parent, socket);
     merge_mcp_servers_json("", mx, &args, root, Some(TOOL_TIMEOUT_SEC * 1000))
         .expect("an empty document is always valid")
@@ -1599,10 +1608,7 @@ pub(crate) fn merge_prime_settings(existing: &str, mx: &str) -> Result<String, S
                 // list/capture/spawn to the default tmux server.
                 (
                     "MX_TMUX_SOCKET".into(),
-                    Json::Object(vec![(
-                        "env".into(),
-                        Json::String("MX_TMUX_SOCKET".into()),
-                    )]),
+                    Json::Object(vec![("env".into(), Json::String("MX_TMUX_SOCKET".into()))]),
                 ),
             ]),
         ),
@@ -1897,7 +1903,9 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed = Json::parse(&text).unwrap();
         let top = parsed.as_object().unwrap();
-        assert!(top.iter().any(|(k, v)| k == "keep" && v.as_u64() == Some(1)));
+        assert!(top
+            .iter()
+            .any(|(k, v)| k == "keep" && v.as_u64() == Some(1)));
         let servers = top
             .iter()
             .find(|(k, _)| k == "mcpServers")
@@ -1981,10 +1989,7 @@ mod tests {
         // loads with the highest precedence inside the project.
         assert!(setup.args.is_empty(), "{:?}", setup.args);
         assert_eq!(setup.files.len(), 1, "{:?}", setup.files);
-        assert_eq!(
-            setup.files[0],
-            root.join(".opencode").join("opencode.json")
-        );
+        assert_eq!(setup.files[0], root.join(".opencode").join("opencode.json"));
         let text = std::fs::read_to_string(&setup.files[0]).unwrap();
         let parsed = Json::parse(&text).unwrap();
         let mx = parsed
@@ -1996,12 +2001,7 @@ mod tests {
             .and_then(|o| o.iter().find(|(k, _)| k == "mx"))
             .and_then(|(_, v)| v.as_object())
             .unwrap();
-        let field = |name: &str| {
-            mx.iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v)
-                .unwrap()
-        };
+        let field = |name: &str| mx.iter().find(|(k, _)| k == name).map(|(_, v)| v).unwrap();
         // OpenCode 2 requires the type and an argv array, not a command string.
         assert_eq!(field("type").as_str(), Some("local"));
         let command = field("command").as_array_strings().unwrap();
@@ -2045,7 +2045,16 @@ mod tests {
     #[test]
     fn claude_gets_a_per_worker_config_and_strict_tools() {
         let root = temp_root("mcpc");
-        let setup = setup_in(&root, "claude", "reviewer", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
+        let setup = setup_in(
+            &root,
+            "claude",
+            "reviewer",
+            "parent",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
         let joined = setup.args.join(" ");
         // Without --strict-mcp-config a project .mcp.json approval prompt can
         // stall a fresh worker before its first turn.
@@ -2220,7 +2229,9 @@ mod tests {
         // `capabilityRule` as the literal sentinel and the extension dead on
         // startup — and every assertion above would still pass.
         let template = include_str!("../tools/mx-omp.ts");
-        let declaration = template.find(OMP_RULE_DECLARATION).expect("declaration gone");
+        let declaration = template
+            .find(OMP_RULE_DECLARATION)
+            .expect("declaration gone");
         let guard = template
             .find("=== \"__MX_CAPABILITY_RULE__\"")
             .expect("guard gone");
@@ -2247,7 +2258,10 @@ mod tests {
     #[test]
     fn the_committed_extension_carries_the_rule() {
         let tracked = include_str!("../.omp/extensions/mx-omp.ts");
-        assert!(!tracked.contains(OMP_RULE_DECLARATION), "the committed extension kept the sentinel");
+        assert!(
+            !tracked.contains(OMP_RULE_DECLARATION),
+            "the committed extension kept the sentinel"
+        );
         assert!(
             tracked.contains(&capability_rule_paragraph()),
             "the committed extension lacks the canonical rule"
@@ -2258,7 +2272,16 @@ mod tests {
     fn pi_setup_loads_extension_and_project_mcp_file() {
         let root = crate::util::TempRoot::new("mcppworker");
         std::fs::create_dir_all(&root).unwrap();
-        let setup = setup_in(&root, "pi", "child", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
+        let setup = setup_in(
+            &root,
+            "pi",
+            "child",
+            "parent",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
         assert_eq!(setup.args.first().map(String::as_str), Some("-e"));
         assert_eq!(setup.files.len(), 2);
         let ext = std::fs::read_to_string(&setup.files[0]).unwrap();
@@ -2331,12 +2354,19 @@ mod tests {
         let path = trust_freepi_project_in(&agent_dir, &project).unwrap();
         let parsed = Json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let entries = parsed.as_object().unwrap();
-        assert!(entries.iter().any(|(k, v)| k == "/third" && v.as_bool() == Some(true)));
+        assert!(entries
+            .iter()
+            .any(|(k, v)| k == "/third" && v.as_bool() == Some(true)));
         assert!(entries
             .iter()
             .any(|(k, v)| k == "/somewhere/else" && v.as_bool() == Some(false)));
-        let added = std::fs::canonicalize(&project).unwrap().display().to_string();
-        assert!(entries.iter().any(|(k, v)| k == &added && v.as_bool() == Some(true)));
+        let added = std::fs::canonicalize(&project)
+            .unwrap()
+            .display()
+            .to_string();
+        assert!(entries
+            .iter()
+            .any(|(k, v)| k == &added && v.as_bool() == Some(true)));
     }
 
     #[test]
@@ -2378,8 +2408,8 @@ mod tests {
         )
         .unwrap();
         write_freebuff_mcp_config(&root, "/opt/mx").unwrap();
-        let parsed = Json::parse(&std::fs::read_to_string(root.join(FREEBUFF_MCP_FILE)).unwrap())
-            .unwrap();
+        let parsed =
+            Json::parse(&std::fs::read_to_string(root.join(FREEBUFF_MCP_FILE)).unwrap()).unwrap();
         let servers = parsed
             .as_object()
             .and_then(|top| top.iter().find(|(k, _)| k == "mcpServers"))
@@ -2435,7 +2465,16 @@ mod tests {
     #[test]
     fn codex_setup_passes_identity_timeout_and_shared_tools() {
         let root = crate::util::TempRoot::new("mcpid");
-        let parented = setup_in(&root, "codex", "child", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
+        let parented = setup_in(
+            &root,
+            "codex",
+            "child",
+            "parent",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
         let joined = parented.args.join(" ");
         assert!(joined.contains("\"--self\",\"child\""), "{joined}");
         assert!(joined.contains("\"--parent\",\"parent\""), "{joined}");
@@ -2443,7 +2482,11 @@ mod tests {
             joined.contains(&format!("tool_timeout_sec={}", TOOL_TIMEOUT_SEC)),
             "{joined}"
         );
-        for name in TOOL_NAMES.iter().copied().chain(std::iter::once(FEEDBACK_TOOL)) {
+        for name in TOOL_NAMES
+            .iter()
+            .copied()
+            .chain(std::iter::once(FEEDBACK_TOOL))
+        {
             assert!(
                 joined.contains(&format!("\"{}\"", name)),
                 "{} missing: {joined}",
@@ -2506,7 +2549,16 @@ mod tests {
     #[test]
     fn codex_setup_uses_the_profile_and_never_writes_it() {
         let root = crate::util::TempRoot::new("prof-setup");
-        let setup = setup_in(&root, "codex", "child", "parent", &root, "", &crate::policy::ToolPolicy::all()).unwrap();
+        let setup = setup_in(
+            &root,
+            "codex",
+            "child",
+            "parent",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
         let joined = setup.args.join(" ");
         assert!(joined.contains("--profile mx-child"), "{joined}");
         assert!(
@@ -2562,7 +2614,10 @@ mod tests {
             );
         }
         // And it drops the CLI form the gate refuses.
-        assert!(!parent_only.contains("mx worker spawn --name"), "{parent_only}");
+        assert!(
+            !parent_only.contains("mx worker spawn --name"),
+            "{parent_only}"
+        );
         // The unrestricted brief is the canonical one, unchanged.
         let all = brief_for(&crate::policy::ToolPolicy::all());
         for tool in crate::mcpconfig::TOOL_NAMES
@@ -2575,10 +2630,7 @@ mod tests {
         // An empty allowlist still renders the lead-in and the always-on tool,
         // never a colon with nothing after it.
         let none = brief_for(&crate::policy::ToolPolicy::from_names(Vec::<String>::new()));
-        assert!(
-            none.contains("like the harness's own tools:"),
-            "{none}"
-        );
+        assert!(none.contains("like the harness's own tools:"), "{none}");
         assert!(none.contains(FEEDBACK_TOOL), "{none}");
         assert!(!none.contains("`spawn_worker("), "{none}");
     }
@@ -2653,9 +2705,15 @@ mod tests {
             model: "",
         };
         for (surface, text) in [
-            ("brief", crate::config::brief(&vars, &crate::policy::ToolPolicy::all())),
+            (
+                "brief",
+                crate::config::brief(&vars, &crate::policy::ToolPolicy::all()),
+            ),
             ("codex note", prompt_note()),
-            ("spawn_worker description", crate::mcp::spawn_worker_description()),
+            (
+                "spawn_worker description",
+                crate::mcp::spawn_worker_description(),
+            ),
             ("omp extension", omp_extension_body("mx")),
             ("project block", instructions_body()),
         ] {
@@ -2675,9 +2733,15 @@ mod tests {
         // remain available" without a criterion). `contains(&rule)` cannot
         // notice a surface that states both, so ban the old sentences outright.
         for (surface, text) in [
-            ("brief", crate::config::brief(&vars, &crate::policy::ToolPolicy::all())),
+            (
+                "brief",
+                crate::config::brief(&vars, &crate::policy::ToolPolicy::all()),
+            ),
             ("codex note", prompt_note()),
-            ("spawn_worker description", crate::mcp::spawn_worker_description()),
+            (
+                "spawn_worker description",
+                crate::mcp::spawn_worker_description(),
+            ),
             ("omp extension", omp_extension_body("mx")),
             ("project block", instructions_body()),
         ] {
@@ -2755,7 +2819,8 @@ mod tests {
         write_instructions(&root, "AGENTS.md").unwrap();
         let second = std::fs::read(&path).unwrap();
         assert_eq!(
-            first, second,
+            first,
+            second,
             "the second run changed the file:\n{}",
             String::from_utf8_lossy(&second)
         );
@@ -2898,7 +2963,11 @@ mod codex_rewrite_tests {
     #[test]
     fn the_shipped_note_survives_the_codex_round_trip() {
         let note = prompt_note();
-        let out = rewrite_codex_config("model = \"x\"\n", "\n[mcp_servers.mx]\ncommand = \"mx\"\n", &note);
+        let out = rewrite_codex_config(
+            "model = \"x\"\n",
+            "\n[mcp_servers.mx]\ncommand = \"mx\"\n",
+            &note,
+        );
         let line = out
             .lines()
             .find_map(|l| l.strip_prefix("developer_instructions = "))

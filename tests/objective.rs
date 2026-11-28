@@ -13,10 +13,7 @@ fn spawn_records_the_objective_and_passes_it_in_the_brief() {
         "Acceptance: cargo test green.",
     ]);
     assert!(ok, "{err}");
-    assert!(p
-        .dir
-        .join(".mx/objectives/de-risk-mx.md")
-        .is_file());
+    assert!(p.dir.join(".mx/objectives/de-risk-mx.md").is_file());
 
     // A second write refuses to clobber, and --force replaces.
     let (ok, _, err) = p.run(&["objective", "write", "de-risk-mx", "nope"]);

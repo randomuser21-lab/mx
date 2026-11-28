@@ -92,7 +92,12 @@ impl Tmux {
             .args(args)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("cannot run tmux: {}", crate::util::display_safe(&e.to_string(), false)))?;
+            .map_err(|e| {
+                format!(
+                    "cannot run tmux: {}",
+                    crate::util::display_safe(&e.to_string(), false)
+                )
+            })?;
         Ok(output)
     }
 
@@ -213,10 +218,7 @@ impl Tmux {
                 let _ = self.run(["kill-session", "-t", &session_target]);
                 return Err(format!(
                     "cannot configure session options: {}",
-                    crate::util::display_safe(
-                        String::from_utf8_lossy(&out.stderr).trim(),
-                        false
-                    )
+                    crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
                 ));
             }
         }
@@ -337,7 +339,12 @@ impl Tmux {
             .base()
             .args(["attach-session", "-t", &target])
             .status()
-            .map_err(|e| format!("cannot attach to tmux: {}", crate::util::display_safe(&e.to_string(), false)))?;
+            .map_err(|e| {
+                format!(
+                    "cannot attach to tmux: {}",
+                    crate::util::display_safe(&e.to_string(), false)
+                )
+            })?;
         if status.success() {
             return Ok(());
         }
@@ -391,16 +398,27 @@ impl Tmux {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| format!("cannot run tmux: {}", crate::util::display_safe(&e.to_string(), false)))?;
+                .map_err(|e| {
+                    format!(
+                        "cannot run tmux: {}",
+                        crate::util::display_safe(&e.to_string(), false)
+                    )
+                })?;
             if let Some(mut stdin) = child.stdin.take() {
                 use std::io::Write;
-                stdin
-                    .write_all(text.as_bytes())
-                    .map_err(|e| format!("cannot write tmux buffer: {}", crate::util::display_safe(&e.to_string(), false)))?;
+                stdin.write_all(text.as_bytes()).map_err(|e| {
+                    format!(
+                        "cannot write tmux buffer: {}",
+                        crate::util::display_safe(&e.to_string(), false)
+                    )
+                })?;
             }
-            let loaded = child
-                .wait_with_output()
-                .map_err(|e| format!("cannot load tmux buffer: {}", crate::util::display_safe(&e.to_string(), false)))?;
+            let loaded = child.wait_with_output().map_err(|e| {
+                format!(
+                    "cannot load tmux buffer: {}",
+                    crate::util::display_safe(&e.to_string(), false)
+                )
+            })?;
             if !loaded.status.success() {
                 return Err(stderr_of(&loaded));
             }
@@ -531,8 +549,7 @@ impl Tmux {
     /// The liveness columns ride along in the same format string rather than
     /// costing a second `list-panes` per refresh.
     pub fn panes_state(&self) -> Result<Vec<(String, PaneInfo)>, String> {
-        let format =
-            "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{window_activity}";
+        let format = "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{window_activity}";
         let out = self.run(["list-panes", "-a", "-F", format])?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);

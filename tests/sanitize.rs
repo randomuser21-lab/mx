@@ -1,7 +1,7 @@
 mod common;
 
-use std::fs;
 use common::*;
+use std::fs;
 #[test]
 fn list_sanitizes_worker_task_text() {
     let p = Project::new("sanitize");
@@ -118,11 +118,7 @@ fn children_sanitize_record_fields() {
     );
     // Keep the session present so refresh_statuses does not rewrite the
     // poisoned status to the clean `exited`.
-    fs::write(
-        p.dir.join("sessions"),
-        format!("{child_session}\n"),
-    )
-    .unwrap();
+    fs::write(p.dir.join("sessions"), format!("{child_session}\n")).unwrap();
 
     let (ok, out, err) = p.run_env(&["worker", "children"], &[("MX_AGENT", "boss")]);
     assert!(ok, "{err}");
@@ -160,11 +156,7 @@ fn inbox_sanitizes_name_and_outbox_lines() {
 
     // Now write an outbox with one valid line whose value carries an escape
     // and one malformed line whose raw text carries one.
-    let outbox = p
-        .dir
-        .join("sandbox")
-        .join(&name)
-        .join("OUTBOX.jsonl");
+    let outbox = p.dir.join("sandbox").join(&name).join("OUTBOX.jsonl");
     fs::create_dir_all(outbox.parent().unwrap()).unwrap();
     fs::write(
         &outbox,
@@ -229,7 +221,10 @@ command = "no-such-sandbox{evil}"
     // Prove the poisoned values were actually rendered (and not skipped):
     // the label and the command both come from the config file.
     assert!(out.contains("Evil"), "config renders the label: {out:?}");
-    assert!(out.contains("no-such-binary"), "config renders the command: {out:?}");
+    assert!(
+        out.contains("no-such-binary"),
+        "config renders the command: {out:?}"
+    );
     assert_no_escapes(&out, "config stdout");
     assert_no_escapes(&err, "config stderr");
 
@@ -296,7 +291,10 @@ fn record_newlines_cannot_forge_a_second_stderr_line() {
     .unwrap();
     let (ok, out, err) = p.run(&["config"]);
     assert!(ok, "{err}");
-    assert!(out.contains("FORGED") || out.contains("Evil"), "rendered: {out:?}");
+    assert!(
+        out.contains("FORGED") || out.contains("Evil"),
+        "rendered: {out:?}"
+    );
     for line in err.lines() {
         assert!(
             !line.starts_with(forged),
@@ -335,7 +333,11 @@ fn config_newlines_cannot_forge_a_second_stderr_line() {
     ] {
         let (ok, out, err) = p.run(&cmd);
         assert!(!ok, "{cmd:?} must fail on the bad prefix");
-        assert_eq!(err.lines().count(), 1, "{cmd:?} one error is one line: {err:?}");
+        assert_eq!(
+            err.lines().count(),
+            1,
+            "{cmd:?} one error is one line: {err:?}"
+        );
         assert!(
             !err.lines().any(|l| l.starts_with(forged)),
             "{cmd:?} forged an mx line: {err:?}"
@@ -584,7 +586,10 @@ fn argv_and_root_paths_cannot_forge_or_leak() {
 
         // The path is still rendered — sanitizing must not blank it.
         let (_ok, out, _err) = p.run(&["--root", root_arg.as_str(), "config"]);
-        assert!(out.contains("project root"), "the path is still shown: {out:?}");
+        assert!(
+            out.contains("project root"),
+            "the path is still shown: {out:?}"
+        );
         assert!(
             out.contains("we") && out.contains("red"),
             "the path is still readable: {out:?}"

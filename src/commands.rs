@@ -72,7 +72,10 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
                 util::display_safe(&root.display().to_string(), false)
             );
             for file in files {
-                println!("  {}", util::display_safe(&file.display().to_string(), false));
+                println!(
+                    "  {}",
+                    util::display_safe(&file.display().to_string(), false)
+                );
             }
             match crate::harness::HarnessKind::from_name(harness).as_str() {
                 "codex" => println!("  restart codex, then check with `codex mcp list`"),
@@ -110,8 +113,7 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
 }
 
 pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
-    ensure_dir(&project_state_dir(root))
-        .map_err(|e| format!("cannot create .mx: {}", e))?;
+    ensure_dir(&project_state_dir(root)).map_err(|e| format!("cannot create .mx: {}", e))?;
     let path = project_config_path(root);
     if path.exists() {
         // If the file does not parse, `init` is the repair command: keep the
@@ -125,22 +127,20 @@ pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
         } else {
             let backup = path.with_extension("toml.invalid");
             let _ = fs::copy(&path, &backup);
-            fs::write(&path, config::default_config_text())
-                .map_err(|e| {
-            format!(
-                "cannot write {}: {}",
-                util::display_safe(&path.display().to_string(), false),
-                util::display_safe(&e.to_string(), false)
-            )
-        })?;
+            fs::write(&path, config::default_config_text()).map_err(|e| {
+                format!(
+                    "cannot write {}: {}",
+                    util::display_safe(&path.display().to_string(), false),
+                    util::display_safe(&e.to_string(), false)
+                )
+            })?;
             println!(
                 "config was invalid; wrote a fresh one (backup: {})",
                 util::display_safe(&backup.display().to_string(), false)
             );
         }
     } else {
-        fs::write(&path, config::default_config_text())
-            .map_err(|e| {
+        fs::write(&path, config::default_config_text()).map_err(|e| {
             format!(
                 "cannot write {}: {}",
                 util::display_safe(&path.display().to_string(), false),
@@ -154,8 +154,7 @@ pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
     }
     let notes = project_state_dir(root).join("ORCHESTRATOR.md");
     if !notes.exists() {
-        fs::write(&notes, config::orchestrator_instructions())
-            .map_err(|e| {
+        fs::write(&notes, config::orchestrator_instructions()).map_err(|e| {
             format!(
                 "cannot write {}: {}",
                 util::display_safe(&notes.display().to_string(), false),
@@ -395,13 +394,7 @@ fn run_models_command(argv: &[String]) -> Result<Option<String>, String> {
     let output = std::process::Command::new(binary)
         .args(rest)
         .output()
-        .map_err(|e| {
-            format!(
-                "cannot run `{}`: {}",
-                util::display_safe(binary, false),
-                e
-            )
-        })?;
+        .map_err(|e| format!("cannot run `{}`: {}", util::display_safe(binary, false), e))?;
     if !output.status.success() {
         return Err(format!(
             "`{}` failed: {}",
@@ -593,7 +586,12 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
     Ok(0)
 }
 
-pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+pub(crate) fn cmd_spawn(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    args: &[String],
+) -> Result<i32, String> {
     // A restricted worker drives mx through the CLI as well as through MCP.
     // Refuse the command here so the policy is not just a prompt hint.
     enforce_worker_policy_for(
@@ -674,9 +672,7 @@ pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String])
                 i += 1;
             }
             "--approve-timeout" => {
-                let raw = args
-                    .get(i + 1)
-                    .ok_or("--approve-timeout needs seconds")?;
+                let raw = args.get(i + 1).ok_or("--approve-timeout needs seconds")?;
                 approve_timeout = Some(raw.parse::<u64>().map_err(|_| {
                     format!(
                         "invalid --approve-timeout `{}`: use a whole number of seconds",
@@ -785,7 +781,12 @@ pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String])
 }
 
 /// `mx worker approve NAME`: launch a worker recorded by `spawn --approve`.
-pub(crate) fn cmd_approve(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+pub(crate) fn cmd_approve(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    args: &[String],
+) -> Result<i32, String> {
     let mut name = None;
     let mut i = 0;
     while i < args.len() {
@@ -885,7 +886,9 @@ pub(crate) fn cmd_deny(root: &Path, args: &[String]) -> Result<i32, String> {
 /// before the caller starts working.
 pub(crate) fn cmd_lock(root: &Path, args: &[String]) -> Result<i32, String> {
     let Some(sub) = args.first() else {
-        return Err("usage: mx lock acquire|release|status NAME\n  run `mx lock --help`".to_string());
+        return Err(
+            "usage: mx lock acquire|release|status NAME\n  run `mx lock --help`".to_string(),
+        );
     };
     let rest = &args[1..];
     match sub.as_str() {
@@ -923,25 +926,20 @@ fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
             }
             "--wait" => {
                 let raw = args.get(i + 1).ok_or("--wait needs a duration")?;
-                wait = Some(
-                    lock::parse_duration(raw)
-                        .ok_or_else(|| format!("invalid --wait `{}`", util::display_safe(raw, false)))?,
-                );
+                wait = Some(lock::parse_duration(raw).ok_or_else(|| {
+                    format!("invalid --wait `{}`", util::display_safe(raw, false))
+                })?);
                 i += 2;
             }
             "--ttl" => {
                 let raw = args.get(i + 1).ok_or("--ttl needs a duration")?;
-                ttl = Some(
-                    lock::parse_duration(raw)
-                        .ok_or_else(|| format!("invalid --ttl `{}`", util::display_safe(raw, false)))?,
-                );
+                ttl = Some(lock::parse_duration(raw).ok_or_else(|| {
+                    format!("invalid --ttl `{}`", util::display_safe(raw, false))
+                })?);
                 i += 2;
             }
             "--owner" => {
-                owner = args
-                    .get(i + 1)
-                    .ok_or("--owner needs a name")?
-                    .clone();
+                owner = args.get(i + 1).ok_or("--owner needs a name")?.clone();
                 i += 2;
             }
             "--json" => {
@@ -1129,7 +1127,12 @@ fn cmd_lock_status(root: &Path, args: &[String]) -> Result<i32, String> {
 /// The file is the same shape the MCP `spawn_team` tool takes, so a spec a
 /// harness writes can be replayed by hand, and a spec debugged by hand can be
 /// handed to a harness unchanged.
-pub(crate) fn cmd_spawn_team(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+pub(crate) fn cmd_spawn_team(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    args: &[String],
+) -> Result<i32, String> {
     enforce_worker_policy_for(
         root,
         "spawn-team",
@@ -1270,7 +1273,10 @@ pub(crate) fn cmd_spawn_team(root: &Path, cfg: &Config, tmux: &Tmux, args: &[Str
     for spawned in &team.created {
         for warning in &spawned.warnings {
             log::warning(
-                &format!("spawn-team {}", util::display_safe(&spawned.agent.name, false)),
+                &format!(
+                    "spawn-team {}",
+                    util::display_safe(&spawned.agent.name, false)
+                ),
                 warning,
             );
         }
@@ -1422,7 +1428,6 @@ pub(crate) fn outside_channel_scope(name: &str, allowed: &HashSet<String>) -> St
         readable
     )
 }
-
 
 /// The orchestrator (no identity) is never restricted, and records without a
 /// policy keep the historical unrestricted behaviour. A restricted worker is
@@ -1730,7 +1735,10 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     if name.is_some() && all {
         // Silently ignoring the name would read every worker while the caller
         // believes it asked for one.
-        return Err(format!("mx worker {} takes a name or --all, not both", label));
+        return Err(format!(
+            "mx worker {} takes a name or --all, not both",
+            label
+        ));
     }
     if since.is_some() && reset {
         return Err("--since and --reset both choose a starting point; use one".to_string());
@@ -1795,14 +1803,12 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
         // Inside a worker the natural default is its own channel: the CLI is
         // how a worker reads back what it reported, and requiring a name it
         // already carries in MX_AGENT was a papercut.
-        None => caller.ok_or_else(|| format!("mx worker {} needs a worker name or --all", label))?,
+        None => {
+            caller.ok_or_else(|| format!("mx worker {} needs a worker name or --all", label))?
+        }
     };
-    let worker = registry::find(root, &name)?.ok_or_else(|| {
-        format!(
-            "unknown worker '{}'",
-            util::display_safe(&name, false)
-        )
-    })?;
+    let worker = registry::find(root, &name)?
+        .ok_or_else(|| format!("unknown worker '{}'", util::display_safe(&name, false)))?;
     if let Some(allowed) = &scope {
         if !allowed.contains(&*worker.name) {
             return Err(outside_channel_scope(&worker.name, allowed));
@@ -1927,9 +1933,7 @@ pub(crate) fn cmd_broadcast(root: &Path, args: &[String]) -> Result<i32, String>
         (Some(objective), _) => worker::BroadcastScope::Objective(objective),
         (None, Some(parent)) => worker::BroadcastScope::Parent(parent),
         (None, None) => {
-            return Err(
-                "mx worker broadcast needs --objective NAME or --parent NAME".to_string(),
-            );
+            return Err("mx worker broadcast needs --objective NAME or --parent NAME".to_string());
         }
     };
     // The plain CLI knows no caller identity outside a worker; the same
@@ -1964,12 +1968,8 @@ const STATUS_USAGE: &str = "usage: mx worker status NAME (read) | mx worker stat
 /// liveness the record already carries. Refreshing that one record first is
 /// what makes the line true in a fresh process instead of `unknown`.
 fn print_status(root: &Path, name: &str) -> Result<i32, String> {
-    let record = registry::find(root, name)?.ok_or_else(|| {
-        format!(
-            "unknown worker `{}`",
-            util::display_safe(name, false)
-        )
-    })?;
+    let record = registry::find(root, name)?
+        .ok_or_else(|| format!("unknown worker `{}`", util::display_safe(name, false)))?;
     let mut workers = [record];
     // The same config `list` reads: a Prime harness's real state lives in the
     // daemon roster, and a broken config must not hide the record.
@@ -2014,7 +2014,10 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     // `mx worker status NAME --json` used to reach `set_status` and come back
     // as "invalid status `--json`", which reads as if the flag had been
     // understood and only its value was wrong. Say what the flag is instead.
-    if let Some(flag) = args.iter().find(|arg| arg.starts_with('-') && arg.len() > 1) {
+    if let Some(flag) = args
+        .iter()
+        .find(|arg| arg.starts_with('-') && arg.len() > 1)
+    {
         return Err(format!(
             "`{}` is an option, not a worker name or a status\n\n{}",
             util::display_safe(flag, false),
@@ -2114,11 +2117,7 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
                 i += 1;
             }
             "--summary" => {
-                summary = Some(
-                    args.get(i + 1)
-                        .ok_or("--summary needs text")?
-                        .to_string(),
-                );
+                summary = Some(args.get(i + 1).ok_or("--summary needs text")?.to_string());
                 i += 2;
             }
             "--files" => {
@@ -2318,10 +2317,7 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                 }
             }
             if json {
-                let lines: Vec<String> = entries
-                    .iter()
-                    .map(|entry| entry.to_json_line())
-                    .collect();
+                let lines: Vec<String> = entries.iter().map(|entry| entry.to_json_line()).collect();
                 println!("[{}]", lines.join(","));
             } else if entries.is_empty() {
                 println!(
@@ -2460,7 +2456,10 @@ fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
 /// One line of a report for `--dry-run`: the first line of the feedback, cut to
 /// the width of a terminal line.
 fn summarize(text: &str) -> String {
-    shorten_path(&util::display_safe(text.lines().next().unwrap_or("").trim(), false), 70)
+    shorten_path(
+        &util::display_safe(text.lines().next().unwrap_or("").trim(), false),
+        70,
+    )
 }
 
 /// The shared objective document a team of workers answers to. Written by the
@@ -2881,11 +2880,7 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
             "--forget" => {}
             "--dry-run" => dry_run = true,
             "--parent" => {
-                parent = Some(
-                    args.get(i)
-                        .ok_or("--parent needs a worker name")?
-                        .clone(),
-                );
+                parent = Some(args.get(i).ok_or("--parent needs a worker name")?.clone());
                 i += 1;
             }
             other => {
@@ -2901,9 +2896,7 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     let selected: Vec<String> = registry::list(root)?
         .into_iter()
         .filter(|w| parent.as_ref().is_none_or(|p| &*w.parent == p.as_str()))
-        .filter(|w| {
-            (want_done && &*w.status == "done") || (failed && &*w.status == "error")
-        })
+        .filter(|w| (want_done && &*w.status == "done") || (failed && &*w.status == "error"))
         .map(|w| w.name.to_string())
         .collect();
     if selected.is_empty() {
@@ -3150,9 +3143,16 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
 /// mx sandbox test [NAME] [--json] — launch a throwaway worker in each profile
 /// (or a single NAME) and report what the isolation actually does. It is the
 /// command that catches a profile which resolves but cannot start.
-pub(crate) fn cmd_sandbox_test(root: &Path, socket_arg: Option<String>, args: &[String]) -> Result<i32, String> {
+pub(crate) fn cmd_sandbox_test(
+    root: &Path,
+    socket_arg: Option<String>,
+    args: &[String],
+) -> Result<i32, String> {
     let json = args.iter().any(|a| a == "--json");
-    let requested = args.iter().find(|a| !a.starts_with("-")).map(|a| a.to_string());
+    let requested = args
+        .iter()
+        .find(|a| !a.starts_with("-"))
+        .map(|a| a.to_string());
     let cfg = Config::load(root)?;
     let tmux = Tmux::new(&socket_for(&cfg, root, socket_arg));
     if !tmux.available() {
@@ -3208,7 +3208,11 @@ pub(crate) fn cmd_sandbox_test(root: &Path, socket_arg: Option<String>, args: &[
     }
     let failed = reports.iter().filter(|report| !report.ok()).count();
     if failed > 0 {
-        eprintln!("mx: {} of {} sandbox profile(s) failed", failed, reports.len());
+        eprintln!(
+            "mx: {} of {} sandbox profile(s) failed",
+            failed,
+            reports.len()
+        );
     }
     Ok(if failed == 0 { 0 } else { 1 })
 }
@@ -3487,8 +3491,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
     );
     let workers = registry::list(root)?;
     // One snapshot instead of one subprocess per worker.
-    let live_sessions: std::collections::HashSet<String> =
-        tmux.sessions().into_iter().collect();
+    let live_sessions: std::collections::HashSet<String> = tmux.sessions().into_iter().collect();
     let live = workers
         .iter()
         .filter(|a| live_sessions.contains(&*a.session))
@@ -3565,7 +3568,7 @@ fn enter_session(session: &str, tmux: &Tmux) -> Result<(), String> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
-    use crate::help::{HELP, command_help, command_path, help_request, unimplemented_worker_hint};
+    use crate::help::{command_help, command_path, help_request, unimplemented_worker_hint, HELP};
 
     #[test]
     fn install_rejects_unknown_options() {
@@ -3602,7 +3605,10 @@ mod cli_tests {
             strings(&["someone", "done", "--json"]),
         ] {
             let err = cmd_status(root, &args).unwrap_err();
-            assert!(err.contains("is an option, not a worker name or a status"), "{err}");
+            assert!(
+                err.contains("is an option, not a worker name or a status"),
+                "{err}"
+            );
             assert!(err.contains(STATUS_USAGE), "{err}");
             assert!(!err.contains("invalid status"), "{err}");
         }
@@ -3699,4 +3705,3 @@ mod cli_tests {
         );
     }
 }
-

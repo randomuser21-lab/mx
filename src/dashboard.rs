@@ -369,11 +369,7 @@ impl Drop for RefreshThread {
 /// Poll the window size and repaint from scratch when it moved. A frame
 /// composed for the old geometry says nothing about the cells the terminal
 /// still shows, so the cache is dropped and the screen cleared.
-fn resize(
-    terminal: &mut Terminal,
-    app: &mut App,
-    tick: &mut LoopState,
-) -> Result<(), String> {
+fn resize(terminal: &mut Terminal, app: &mut App, tick: &mut LoopState) -> Result<(), String> {
     // The window size is an ioctl, not a fork: safe to poll every tick.
     let size = terminal.size();
     if size == tick.size {
@@ -712,14 +708,15 @@ fn handle_action(
             // already sanitized: `draw_log` and the scroll keys work on a
             // `Vec<String>` and never touch the file again.
             let lines = match crate::log::candidate(root) {
-                Some(path) if path.exists() => match crate::log::read_tail(&path, crate::tui::LOG_LINES)
-                {
-                    Ok(lines) => lines
-                        .iter()
-                        .map(|line| sanitize_terminal_text(line))
-                        .collect(),
-                    Err(e) => vec![format!("cannot read {}: {}", path.display(), e)],
-                },
+                Some(path) if path.exists() => {
+                    match crate::log::read_tail(&path, crate::tui::LOG_LINES) {
+                        Ok(lines) => lines
+                            .iter()
+                            .map(|line| sanitize_terminal_text(line))
+                            .collect(),
+                        Err(e) => vec![format!("cannot read {}: {}", path.display(), e)],
+                    }
+                }
                 _ => Vec::new(),
             };
             app.log = lines;

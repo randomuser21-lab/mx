@@ -138,7 +138,8 @@ impl Counter {
             });
         }
         if self.counted.len() != workers.len() {
-            self.counted.retain(|_, channels| channels.seen == generation);
+            self.counted
+                .retain(|_, channels| channels.seen == generation);
         }
         self.read += cost.bytes_read;
         self.cost = cost;

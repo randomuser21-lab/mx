@@ -162,7 +162,11 @@ fn row_key(groups: &[Group], row: &Row) -> String {
     match row {
         Row::Project(gi) => format!("p:{}", groups[*gi].root.display()),
         Row::Worker(gi, wi) => {
-            format!("w:{}#{}", groups[*gi].root.display(), groups[*gi].workers[*wi].name)
+            format!(
+                "w:{}#{}",
+                groups[*gi].root.display(),
+                groups[*gi].workers[*wi].name
+            )
         }
     }
 }
@@ -212,8 +216,7 @@ fn render_row(groups: &[Group], row: &Row, width: usize) -> String {
 /// already been restored by the caller, so the new process starts clean.
 fn exec_action(action: &Action) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot find the mx binary: {}", e))?;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the mx binary: {}", e))?;
     let mut cmd = Command::new(exe);
     match action {
         Action::Dashboard(root) => {
@@ -265,15 +268,14 @@ fn interactive() -> Result<i32, String> {
 
             let mut frame = String::from("\x1b[2J\x1b[H");
             let total: usize = groups.iter().map(|g| g.workers.len()).sum();
-            let title = format!("mx master — {} project(s), {} worker(s)", groups.len(), total);
+            let title = format!(
+                "mx master — {} project(s), {} worker(s)",
+                groups.len(),
+                total
+            );
             frame.push_str(&fit(&title, width));
             frame.push_str("\r\n");
-            for (index, row) in rows
-                .iter()
-                .enumerate()
-                .take(top + list_height)
-                .skip(top)
-            {
+            for (index, row) in rows.iter().enumerate().take(top + list_height).skip(top) {
                 let text = render_row(&groups, row, width);
                 if index == selected {
                     frame.push_str("\x1b[7m");
@@ -288,10 +290,7 @@ fn interactive() -> Result<i32, String> {
                 frame.push_str(&fit("no workers in the global store yet", width));
                 frame.push_str("\r\n");
             }
-            frame.push_str(&fit(
-                "up/down move · enter open · r rescan · q quit",
-                width,
-            ));
+            frame.push_str(&fit("up/down move · enter open · r rescan · q quit", width));
             term.draw(&frame).map_err(|e| e.to_string())?;
 
             if !term.wait_readable(std::time::Duration::from_millis(500)) {

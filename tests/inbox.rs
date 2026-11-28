@@ -1,7 +1,7 @@
 mod common;
 
-use std::fs;
 use common::*;
+use std::fs;
 /// The orchestrator reads each complete line exactly once: the first call
 /// returns everything appended so far, the second returns nothing.
 #[test]
@@ -310,10 +310,7 @@ fn inbox_without_a_name_defaults_to_the_callers_own_outbox() {
     );
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "kid"), ("MX_PARENT", "lead")];
-    let (ok, _, err) = p.run_env(
-        &["worker", "submit-result", "--summary", "all good"],
-        &env,
-    );
+    let (ok, _, err) = p.run_env(&["worker", "submit-result", "--summary", "all good"], &env);
     assert!(ok, "{err}");
 
     let (ok, out, err) = p.run_env(&["worker", "inbox"], &env);

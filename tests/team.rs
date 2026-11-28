@@ -1,7 +1,7 @@
 mod common;
 
-use std::fs;
 use common::*;
+use std::fs;
 #[test]
 fn spawn_team_starts_every_member_from_one_spec() {
     let p = Project::new("team");
@@ -32,9 +32,16 @@ fn spawn_team_starts_every_member_from_one_spec() {
     let (ok, listed, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
     for name in ["api", "cli", "docs"] {
-        assert!(listed.contains(&format!("\"name\":\"{}\"", name)), "{listed}");
+        assert!(
+            listed.contains(&format!("\"name\":\"{}\"", name)),
+            "{listed}"
+        );
     }
-    assert_eq!(listed.matches("\"objective\":\"de-risk-mx\"").count(), 3, "{listed}");
+    assert_eq!(
+        listed.matches("\"objective\":\"de-risk-mx\"").count(),
+        3,
+        "{listed}"
+    );
     // One team, one objective: the document is folded into each brief. The
     // count is per harness delivery (MX_BRIEF plus the harness's own system
     // prompt), so assert membership rather than an exact duplication count.
@@ -46,7 +53,10 @@ fn spawn_team_starts_every_member_from_one_spec() {
     assert!(log.contains("Goal: harden spawn"), "{log}");
     // A member inheriting the parent policy is not restricted; the one that
     // named message_parent carries exactly that.
-    assert!(listed.contains("\"mx_tools\":[\"message_parent\"]"), "{listed}");
+    assert!(
+        listed.contains("\"mx_tools\":[\"message_parent\"]"),
+        "{listed}"
+    );
 }
 
 /// The whole batch is checked before a single session exists, because a tmux
@@ -86,15 +96,17 @@ fn spawn_team_preflights_the_whole_batch_first() {
     assert!(err.contains("no-such-harness"), "{err}");
     // The report names the member that failed, not the whole batch: an
     // orchestrator rereads the spec it passed, it does not parse prose.
-    assert!(err.contains("wrong"), "the error must name the member:\n{err}");
-    assert!(err.contains("worker 2"), "the error must index the member:\n{err}");
+    assert!(
+        err.contains("wrong"),
+        "the error must name the member:\n{err}"
+    );
+    assert!(
+        err.contains("worker 2"),
+        "the error must index the member:\n{err}"
+    );
     assert!(!p.logged().contains("new-session"), "{}", p.logged());
 
-    fs::write(
-        &spec,
-        r#"{"workers": [{"name": "silent", "task": "   "}]}"#,
-    )
-    .unwrap();
+    fs::write(&spec, r#"{"workers": [{"name": "silent", "task": "   "}]}"#).unwrap();
     let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
     assert!(!ok);
     assert!(err.contains("has no task"), "{err}");
@@ -385,8 +397,11 @@ fn spawn_team_json_carries_a_parked_task_warning() {
     // would include the brief. With no brief the tail is the task itself.
     let config = p.dir.join(".mx/config.toml");
     let text = fs::read_to_string(&config).unwrap();
-    fs::write(&config, text.replace("status_hint = false", "status_hint = false\nbrief = false"))
-        .unwrap();
+    fs::write(
+        &config,
+        text.replace("status_hint = false", "status_hint = false\nbrief = false"),
+    )
+    .unwrap();
     let spec = p.dir.join("parked.json");
     fs::write(
         &spec,
@@ -440,7 +455,10 @@ fn spawn_team_streams_members_under_a_budget() {
     }
     // The stream started them in spec order, one `new-session` per member.
     let log = p.logged();
-    let order: Vec<&str> = log.lines().filter(|line| line.contains("new-session")).collect();
+    let order: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("new-session"))
+        .collect();
     assert_eq!(order.len(), 2, "{log}");
     let first = |name: &str| order.iter().position(|line| line.contains(name)).unwrap();
     assert!(first("one") < first("two"), "{log}");
@@ -473,7 +491,10 @@ fn spawn_team_defers_the_rest_when_a_member_never_settles() {
         "--stream-timeout",
         "1",
     ]);
-    assert!(!ok, "a partial team read as success\nok={ok}\nout={out}\nerr={err}");
+    assert!(
+        !ok,
+        "a partial team read as success\nok={ok}\nout={out}\nerr={err}"
+    );
     assert!(out.contains("\"name\":\"one\""), "out={out}\nerr={err}");
     assert!(out.contains("\"deferred\":[\"two\",\"three\"]"), "{out}");
     // The deferred members were never started: no session, no record.

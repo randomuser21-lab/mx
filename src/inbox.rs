@@ -148,10 +148,7 @@ impl Outcome {
 /// derived file stem: unique per name and free of separators.
 pub fn outbox_path(worker: &Worker) -> PathBuf {
     let name = &*worker.name;
-    let component = if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\'])
+    let component = if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\'])
     {
         crate::registry::file_stem(name)
     } else {
@@ -351,7 +348,6 @@ fn cursor_is_stale(path: &Path) -> bool {
 /// removed by an older version) otherwise leaves a cursor no reader will ever
 /// consult. The live stems come from one listing; anything not in that set is
 /// an orphan.
-
 pub fn gc_cursors(root: &Path) {
     if CURSORS_GC.swap(true, Ordering::Relaxed) {
         return;
@@ -458,14 +454,13 @@ pub(crate) fn read_channel(
             ));
         }
     }
-    let mut file =
-        fs::File::open(read).map_err(|e| {
-            format!(
-                "cannot open {}: {}",
-                display_safe(&read.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
+    let mut file = fs::File::open(read).map_err(|e| {
+        format!(
+            "cannot open {}: {}",
+            display_safe(&read.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     let meta = file.metadata().map_err(|e| {
         format!(
             "cannot stat {}: {}",
@@ -518,14 +513,13 @@ pub(crate) fn read_channel(
     let mut saw_oversized = false;
     for _ in 0..MAX_SKIPS {
         buffer.clear();
-        file.seek(SeekFrom::Start(start.byte_offset))
-            .map_err(|e| {
-                format!(
-                    "cannot seek {}: {}",
-                    display_safe(&read.display().to_string(), false),
-                    display_safe(&e.to_string(), false)
-                )
-            })?;
+        file.seek(SeekFrom::Start(start.byte_offset)).map_err(|e| {
+            format!(
+                "cannot seek {}: {}",
+                display_safe(&read.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
         (&mut file)
             .take(CHANNEL_READ_CAP)
             .read_to_end(&mut buffer)
@@ -677,7 +671,6 @@ fn save_cursor(root: &Path, cursor_file: &Path, cursor: Cursor) -> Result<(), St
     })
 }
 
-
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Most bytes one channel read will pull in: enough for thousands of result
@@ -715,17 +708,14 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
         if ch == '=' || ch.is_ascii_whitespace() {
             continue;
         }
-        let value = B64
-            .iter()
-            .position(|b| *b as char == ch)
-            .ok_or_else(|| {
-                // `--since` is caller-supplied, so the offending character is
-                // argv text: sanitize before it reaches the terminal.
-                format!(
-                    "invalid base64 character `{}`",
-                    display_safe(&ch.to_string(), false)
-                )
-            })? as u32;
+        let value = B64.iter().position(|b| *b as char == ch).ok_or_else(|| {
+            // `--since` is caller-supplied, so the offending character is
+            // argv text: sanitize before it reaches the terminal.
+            format!(
+                "invalid base64 character `{}`",
+                display_safe(&ch.to_string(), false)
+            )
+        })? as u32;
         bits = ((bits << 6) | value) & 0xff_ffff;
         held += 6;
         if held >= 8 {
@@ -990,7 +980,10 @@ mod tests {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(outcome.lines.len(), 1);
         assert!(
-            outcome.warnings.iter().any(|w| w.contains("cursor not saved")),
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("cursor not saved")),
             "{:?}",
             outcome.warnings
         );

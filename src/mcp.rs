@@ -376,10 +376,8 @@ impl Server {
         ));
         // One parser for both surfaces: the CLI reads the same shape
         // from a file, so a spec that works here works there.
-        let spec = worker::team_spec_from_json(
-            &Value::Object(object),
-            &self.cfg.general.default_harness,
-        )?;
+        let spec =
+            worker::team_spec_from_json(&Value::Object(object), &self.cfg.general.default_harness)?;
         let parent = if self.agent.is_empty() {
             None
         } else {
@@ -513,7 +511,10 @@ impl Server {
         // has_session stays true for a dead pane (remain-on-exit),
         // which sent keys into a harness that was already gone.
         if !crate::worker::tmux_for(&a).session_live(&a.session) {
-            return Err(format!("worker `{}` is not running", crate::util::display_safe(&name, false)));
+            return Err(format!(
+                "worker `{}` is not running",
+                crate::util::display_safe(&name, false)
+            ));
         }
         // Same locked send the CLI uses: send_text + status write
         // must not interleave with a concurrent kill, which would
@@ -522,7 +523,10 @@ impl Server {
         // able to tell its children apart, and an empty `from` made
         // every child anonymous.
         worker::send_as(&self.root, &name, &self.agent, &message)?;
-        Ok(format!("Message sent to `{}`.", crate::util::display_safe(&name, false)))
+        Ok(format!(
+            "Message sent to `{}`.",
+            crate::util::display_safe(&name, false)
+        ))
     }
 
     fn message_parent(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
@@ -536,10 +540,16 @@ impl Server {
         let parent = self.parent.clone();
         let a = find(&self.root, &parent)?;
         if !crate::worker::tmux_for(&a).session_live(&a.session) {
-            return Err(format!("parent `{}` is not running", crate::util::display_safe(&parent, false)));
+            return Err(format!(
+                "parent `{}` is not running",
+                crate::util::display_safe(&parent, false)
+            ));
         }
         worker::send_as(&self.root, &parent, &self.agent, &message)?;
-        Ok(format!("Message sent to parent `{}`.", crate::util::display_safe(&parent, false)))
+        Ok(format!(
+            "Message sent to parent `{}`.",
+            crate::util::display_safe(&parent, false)
+        ))
     }
 
     fn message_children(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
@@ -618,24 +628,16 @@ impl Server {
         if message.trim().is_empty() {
             return Err("argument `message` must not be empty".to_string());
         }
-        let objective = optional_string_arg(args, "objective")?
-            .unwrap_or_default();
+        let objective = optional_string_arg(args, "objective")?.unwrap_or_default();
         let parent = optional_string_arg(args, "parent")?;
         let scope = match (objective.trim().is_empty(), parent.clone()) {
             (false, _) => crate::worker::BroadcastScope::Objective(objective),
             (true, Some(parent)) => crate::worker::BroadcastScope::Parent(parent),
             (true, None) => {
-                return Err(
-                    "one of `objective` or `parent` is required".to_string(),
-                );
+                return Err("one of `objective` or `parent` is required".to_string());
             }
         };
-        let result = crate::worker::broadcast(
-            &self.root,
-            &self.agent,
-            &scope,
-            &message,
-        )?;
+        let result = crate::worker::broadcast(&self.root, &self.agent, &scope, &message)?;
         let report = format!(
             "Delivered to: {}. Failed: {}.",
             if result.delivered.is_empty() {
@@ -684,7 +686,11 @@ impl Server {
             ));
         }
         worker::set_status(&self.root, &name, &status)?;
-        Ok(format!("{} is now {}.", crate::util::display_safe(&name, false), status))
+        Ok(format!(
+            "{} is now {}.",
+            crate::util::display_safe(&name, false),
+            status
+        ))
     }
 
     fn wait_workers(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
@@ -711,7 +717,9 @@ impl Server {
         let scoped = named || !objective.trim().is_empty() || parent.is_some();
         let idle_settle = match args.and_then(|a| obj_get(a, "idle_settle")) {
             Some(Value::Null) | None => !scoped,
-            Some(v) => v.as_bool().ok_or("argument `idle_settle` must be a boolean")?,
+            Some(v) => v
+                .as_bool()
+                .ok_or("argument `idle_settle` must be a boolean")?,
         };
         crate::worker::wait(
             &self.root,
@@ -800,17 +808,19 @@ impl Server {
             crate::util::display_safe(&a.task, false),
             label,
             crate::util::display_safe(&outcome.path.display().to_string(), false),
-            outcome
-                .cursor
-                .clone()
-                .unwrap_or_else(|| "null".to_string()),
+            outcome.cursor.clone().unwrap_or_else(|| "null".to_string()),
             outcome.lines_json()
         ))
     }
 }
 
 fn find(root: &Path, name: &str) -> Result<registry::Worker, String> {
-    registry::find(root, name)?.ok_or_else(|| format!("unknown worker `{}`", crate::util::display_safe(name, false)))
+    registry::find(root, name)?.ok_or_else(|| {
+        format!(
+            "unknown worker `{}`",
+            crate::util::display_safe(name, false)
+        )
+    })
 }
 
 /// Format a worker report with record fields treated as untrusted display
@@ -1034,7 +1044,10 @@ mod tests {
     #[test]
     fn feedback_tool_is_advertised_under_every_policy() {
         for spec in ["all", "parent-only", "none"] {
-            let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::parse(spec).unwrap())).unwrap();
+            let list = Value::parse(&tools_json(
+                &crate::policy::ToolPolicy::parse(spec).unwrap(),
+            ))
+            .unwrap();
             // `tool()` panics when the name is missing: that is the assertion.
             let _ = tool(&list, crate::mcpconfig::FEEDBACK_TOOL);
             let props = obj_get(
@@ -1113,9 +1126,12 @@ mod tests {
         for key in ["objective", "parent", "idle_settle"] {
             assert!(
                 obj_get(
-                    obj_get(schema(&list, "wait_workers").as_object().unwrap(), "properties")
-                        .and_then(Value::as_object)
-                        .unwrap(),
+                    obj_get(
+                        schema(&list, "wait_workers").as_object().unwrap(),
+                        "properties"
+                    )
+                    .and_then(Value::as_object)
+                    .unwrap(),
                     key
                 )
                 .is_some(),
@@ -1340,7 +1356,10 @@ mod tests {
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"child\",\"status\":\"done\"}}}",
             )
             .unwrap();
-        assert!(refused.contains("not available to this worker"), "{refused}");
+        assert!(
+            refused.contains("not available to this worker"),
+            "{refused}"
+        );
         assert!(refused.contains("mx worker submit-result"), "{refused}");
         // A policy that holds the tool gets no redirect: `mx worker status
         // done` works for it, and the plain denial stays unchanged.

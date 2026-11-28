@@ -83,7 +83,10 @@ impl ToolPolicy {
         for raw in spec.split(',') {
             let name = raw.trim();
             if name.is_empty() {
-                return Err(format!("empty tool name in `{}`", display_safe(spec, false)));
+                return Err(format!(
+                    "empty tool name in `{}`",
+                    display_safe(spec, false)
+                ));
             }
             if name == STATUS_SELF {
                 if plain_status {
@@ -462,11 +465,20 @@ mod tests {
         // Allowed (plain or `:self`): no redirect, `mx worker status done` is
         // not offered as a fallback the worker cannot use.
         assert!(ToolPolicy::all().status_denial_hint().is_none());
-        assert!(ToolPolicy::parse("set_worker_status").unwrap().status_denial_hint().is_none());
-        assert!(ToolPolicy::parse(STATUS_SELF).unwrap().status_denial_hint().is_none());
+        assert!(ToolPolicy::parse("set_worker_status")
+            .unwrap()
+            .status_denial_hint()
+            .is_none());
+        assert!(ToolPolicy::parse(STATUS_SELF)
+            .unwrap()
+            .status_denial_hint()
+            .is_none());
         // A worker with no tools at all is the `none` case: it still gets the
         // completion channel named.
-        assert!(ToolPolicy::parse("none").unwrap().status_denial_hint().is_some());
+        assert!(ToolPolicy::parse("none")
+            .unwrap()
+            .status_denial_hint()
+            .is_some());
     }
 
     #[test]

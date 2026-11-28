@@ -309,13 +309,19 @@ pub fn load(harness: &Harness) -> Snapshot {
         Ok(text) => match parse_sessions(&text) {
             Ok(rows) => rows,
             Err(e) => {
-                errors.push(format!("sessions: {}", crate::util::display_safe(&e, false)));
+                errors.push(format!(
+                    "sessions: {}",
+                    crate::util::display_safe(&e, false)
+                ));
                 resident_ready = false;
                 Vec::new()
             }
         },
         Err(e) => {
-            errors.push(format!("sessions: {}", crate::util::display_safe(&e, false)));
+            errors.push(format!(
+                "sessions: {}",
+                crate::util::display_safe(&e, false)
+            ));
             resident_ready = false;
             Vec::new()
         }
@@ -394,7 +400,12 @@ pub fn warning_once(snapshot: &Snapshot) -> Option<String> {
             return None;
         }
         *last = current.clone();
-        current.map(|e| format!("Prime Agent session roster unavailable: {}", crate::util::display_safe(&e, false)))
+        current.map(|e| {
+            format!(
+                "Prime Agent session roster unavailable: {}",
+                crate::util::display_safe(&e, false)
+            )
+        })
     })
 }
 
@@ -572,9 +583,7 @@ fn parse_offset(body: &str) -> Option<i64> {
         5 if body.as_bytes()[2] == b':' => (&body[..2], &body[3..]),
         _ => return None,
     };
-    if !hours.bytes().all(|b| b.is_ascii_digit())
-        || !minutes.bytes().all(|b| b.is_ascii_digit())
-    {
+    if !hours.bytes().all(|b| b.is_ascii_digit()) || !minutes.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let hours: i64 = hours.parse().ok()?;

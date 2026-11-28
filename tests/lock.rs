@@ -13,7 +13,11 @@ fn holding(project: &Project, args: &[&str]) -> (Child, String) {
         .current_dir(&project.dir)
         .env(
             "PATH",
-            format!("{}:{}", project.dir.display(), std::env::var("PATH").unwrap()),
+            format!(
+                "{}:{}",
+                project.dir.display(),
+                std::env::var("PATH").unwrap()
+            ),
         )
         // The same project-scoped store `Project::run` uses. Without it the
         // holder lands in the global state and `status` in a test sees nothing.
@@ -93,15 +97,7 @@ fn a_command_runs_under_the_lock_and_releases_it() {
     let p = Project::new("lock-cmd");
     write_config(&p.dir);
     let (ok, out, err) = p.run(&[
-        "lock",
-        "acquire",
-        "build",
-        "--slots",
-        "2",
-        "--",
-        "sh",
-        "-c",
-        "echo ran",
+        "lock", "acquire", "build", "--slots", "2", "--", "sh", "-c", "echo ran",
     ]);
     assert!(ok, "{err}");
     assert!(out.contains("ran"), "{out}");

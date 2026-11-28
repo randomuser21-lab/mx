@@ -691,14 +691,20 @@ mod tests {
         // After a write the read end reports readable.
         let mut writer = unsafe { File::from_raw_fd(write_fd) };
         writer.write_all(b"x").unwrap();
-        assert!(poll_readable(read_fd, std::time::Duration::from_millis(100)));
+        assert!(poll_readable(
+            read_fd,
+            std::time::Duration::from_millis(100)
+        ));
         drop(writer);
 
         // Read end is drained and at EOF; a zero timeout stays false.
         let mut reader = unsafe { File::from_raw_fd(read_fd) };
         let mut buf = [0u8; 8];
         let _ = reader.read(&mut buf);
-        assert!(!poll_readable(reader.as_raw_fd(), std::time::Duration::ZERO));
+        assert!(!poll_readable(
+            reader.as_raw_fd(),
+            std::time::Duration::ZERO
+        ));
     }
 
     #[cfg(target_os = "linux")]

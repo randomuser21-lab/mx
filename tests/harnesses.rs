@@ -10,9 +10,9 @@ mod common;
 // HOME/XDG/CODEX/OPENCODE/UNHARNESSED are redirected into the temp project so a
 // run leaves no residue in the real home directory.
 
+use common::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use common::*;
 
 const FAKE_BIN: &str = "mx-fake-harness";
 
@@ -42,20 +42,79 @@ struct Expect {
 // already drives it with a fake daemon. It is still installed and checked
 // statically below.
 const SPAWNABLE: &[Expect] = &[
-    Expect { name: "claude", delivery: Delivery::Argv, resume_continue: false, retypes: true },
-    Expect { name: "codex", delivery: Delivery::Argv, resume_continue: false, retypes: true },
-    Expect { name: "pi", delivery: Delivery::Argv, resume_continue: false, retypes: true },
-    Expect { name: "omp", delivery: Delivery::Argv, resume_continue: true, retypes: false },
-    Expect { name: "freepi", delivery: Delivery::Keys, resume_continue: true, retypes: false },
-    Expect { name: "freebuff", delivery: Delivery::Keys, resume_continue: true, retypes: true },
-    Expect { name: "fx", delivery: Delivery::Argv, resume_continue: false, retypes: true },
-    Expect { name: "jcode", delivery: Delivery::Keys, resume_continue: false, retypes: true },
-    Expect { name: "opencode", delivery: Delivery::Keys, resume_continue: false, retypes: true },
-    Expect { name: "unharnessed", delivery: Delivery::Argv, resume_continue: true, retypes: false },
+    Expect {
+        name: "claude",
+        delivery: Delivery::Argv,
+        resume_continue: false,
+        retypes: true,
+    },
+    Expect {
+        name: "codex",
+        delivery: Delivery::Argv,
+        resume_continue: false,
+        retypes: true,
+    },
+    Expect {
+        name: "pi",
+        delivery: Delivery::Argv,
+        resume_continue: false,
+        retypes: true,
+    },
+    Expect {
+        name: "omp",
+        delivery: Delivery::Argv,
+        resume_continue: true,
+        retypes: false,
+    },
+    Expect {
+        name: "freepi",
+        delivery: Delivery::Keys,
+        resume_continue: true,
+        retypes: false,
+    },
+    Expect {
+        name: "freebuff",
+        delivery: Delivery::Keys,
+        resume_continue: true,
+        retypes: true,
+    },
+    Expect {
+        name: "fx",
+        delivery: Delivery::Argv,
+        resume_continue: false,
+        retypes: true,
+    },
+    Expect {
+        name: "jcode",
+        delivery: Delivery::Keys,
+        resume_continue: false,
+        retypes: true,
+    },
+    Expect {
+        name: "opencode",
+        delivery: Delivery::Keys,
+        resume_continue: false,
+        retypes: true,
+    },
+    Expect {
+        name: "unharnessed",
+        delivery: Delivery::Argv,
+        resume_continue: true,
+        retypes: false,
+    },
 ];
 
 const ALL: &[&str] = &[
-    "claude", "codex", "prime", "omp", "pi", "freepi", "freebuff", "fx", "jcode", "opencode",
+    "claude",
+    "codex",
+    "prime",
+    "omp",
+    "pi",
+    "freepi",
+    "freebuff",
+    "fx",
+    "jcode",
+    "opencode",
     "unharnessed",
 ];
 
@@ -76,10 +135,22 @@ fn iso_env(p: &Project) -> Vec<(String, String)> {
     fs::create_dir_all(&home).unwrap();
     vec![
         ("HOME".to_string(), home.display().to_string()),
-        ("XDG_CONFIG_HOME".to_string(), p.dir.join("xdg").display().to_string()),
-        ("CODEX_HOME".to_string(), p.dir.join("codex-home").display().to_string()),
-        ("OPENCODE_CONFIG_HOME".to_string(), p.dir.join("opencode-home").display().to_string()),
-        ("UNHARNESSED_CODING_AGENT_DIR".to_string(), p.dir.join("unharnessed-home").display().to_string()),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            p.dir.join("xdg").display().to_string(),
+        ),
+        (
+            "CODEX_HOME".to_string(),
+            p.dir.join("codex-home").display().to_string(),
+        ),
+        (
+            "OPENCODE_CONFIG_HOME".to_string(),
+            p.dir.join("opencode-home").display().to_string(),
+        ),
+        (
+            "UNHARNESSED_CODING_AGENT_DIR".to_string(),
+            p.dir.join("unharnessed-home").display().to_string(),
+        ),
     ]
 }
 
@@ -122,12 +193,25 @@ fn every_spawnable_harness_spawns_resumes_and_reinstalls() {
         assert_eq!(cmds.len(), 1, "[{}] one spawn: {:?}", e.name, cmds);
         let spawn = &cmds[0];
         assert!(spawn.contains(FAKE_BIN), "[{}] command: {spawn}", e.name);
-        assert!(!spawn.contains("--continue"), "[{}] fresh spawn: {spawn}", e.name);
+        assert!(
+            !spawn.contains("--continue"),
+            "[{}] fresh spawn: {spawn}",
+            e.name
+        );
         match e.delivery {
             Delivery::Argv => assert!(spawn.contains(task), "[{}] argv task: {spawn}", e.name),
             Delivery::Keys => {
-                assert!(!spawn.contains(task), "[{}] keys not in argv: {spawn}", e.name);
-                assert!(sent_texts(&p).contains(task), "[{}] keys typed: {}", e.name, sent_texts(&p));
+                assert!(
+                    !spawn.contains(task),
+                    "[{}] keys not in argv: {spawn}",
+                    e.name
+                );
+                assert!(
+                    sent_texts(&p).contains(task),
+                    "[{}] keys typed: {}",
+                    e.name,
+                    sent_texts(&p)
+                );
             }
         }
 
@@ -146,16 +230,33 @@ fn every_spawnable_harness_spawns_resumes_and_reinstalls() {
         );
         match (e.delivery, e.retypes) {
             (Delivery::Argv, false) => {
-                assert!(!resumed.contains(task), "[{}] resume must not resend: {resumed}", e.name)
+                assert!(
+                    !resumed.contains(task),
+                    "[{}] resume must not resend: {resumed}",
+                    e.name
+                )
             }
             (Delivery::Argv, true) => {
-                assert!(resumed.contains(task), "[{}] resume resends: {resumed}", e.name)
+                assert!(
+                    resumed.contains(task),
+                    "[{}] resume resends: {resumed}",
+                    e.name
+                )
             }
             (Delivery::Keys, false) => {
-                assert_eq!(sent_texts(&p).matches(task).count(), typed_before, "[{}] keys not retyped", e.name)
+                assert_eq!(
+                    sent_texts(&p).matches(task).count(),
+                    typed_before,
+                    "[{}] keys not retyped",
+                    e.name
+                )
             }
             (Delivery::Keys, true) => {
-                assert!(sent_texts(&p).matches(task).count() > typed_before, "[{}] keys retyped", e.name)
+                assert!(
+                    sent_texts(&p).matches(task).count() > typed_before,
+                    "[{}] keys retyped",
+                    e.name
+                )
             }
         }
 
@@ -164,17 +265,33 @@ fn every_spawnable_harness_spawns_resumes_and_reinstalls() {
         assert!(ok, "[{}] fresh restart failed: {err}", e.name);
         let cmds = respawns(&p);
         let fresh = cmds.last().unwrap();
-        assert!(!fresh.contains("--continue"), "[{}] --fresh drops --continue: {fresh}", e.name);
+        assert!(
+            !fresh.contains("--continue"),
+            "[{}] --fresh drops --continue: {fresh}",
+            e.name
+        );
         // A fresh restart is a brand-new conversation, so the task is delivered.
         match e.delivery {
-            Delivery::Argv => assert!(fresh.contains(task), "[{}] fresh argv task: {fresh}", e.name),
-            Delivery::Keys => assert!(sent_texts(&p).contains(task), "[{}] fresh keys typed", e.name),
+            Delivery::Argv => assert!(
+                fresh.contains(task),
+                "[{}] fresh argv task: {fresh}",
+                e.name
+            ),
+            Delivery::Keys => assert!(
+                sent_texts(&p).contains(task),
+                "[{}] fresh keys typed",
+                e.name
+            ),
         }
 
         // --- install is idempotent ----------------------------------------
         let (ok, out, err) = run_iso(&p, &["install", e.name]);
         assert!(ok, "[{}] install failed: {err}", e.name);
-        assert!(!out.trim().is_empty(), "[{}] install prints a summary", e.name);
+        assert!(
+            !out.trim().is_empty(),
+            "[{}] install prints a summary",
+            e.name
+        );
         let (ok, _, err) = run_iso(&p, &["install", e.name]);
         assert!(ok, "[{}] reinstall failed: {err}", e.name);
     }
@@ -186,6 +303,10 @@ fn every_builtin_installs_including_prime() {
         let p = Project::new(&format!("harness-install-{name}"));
         let (ok, out, err) = run_iso(&p, &["install", name]);
         assert!(ok, "[{name}] install failed: {err}", name = name);
-        assert!(!out.trim().is_empty(), "[{name}] install summary", name = name);
+        assert!(
+            !out.trim().is_empty(),
+            "[{name}] install summary",
+            name = name
+        );
     }
 }

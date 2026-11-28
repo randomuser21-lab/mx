@@ -1050,8 +1050,7 @@ mod filter {
             )
         })?;
         let dir = files_dir(root);
-        crate::util::ensure_dir(&dir)
-            .map_err(|e| {
+        crate::util::ensure_dir(&dir).map_err(|e| {
             format!(
                 "cannot create {}: {}",
                 display_safe(&dir.display().to_string(), false),
@@ -1099,8 +1098,7 @@ mod filter {
         for (domain, address) in &resolved {
             hosts.push_str(&format!("{} {}\n", address, domain));
         }
-        fs::write(&plan.hosts, hosts)
-            .map_err(|e| {
+        fs::write(&plan.hosts, hosts).map_err(|e| {
             format!(
                 "cannot write {}: {}",
                 display_safe(&plan.hosts.display().to_string(), false),
@@ -1137,8 +1135,7 @@ mod filter {
         }
         rules.push_str("  }\n}\n");
         let rules_path = dir.join(format!("{}.nft", plan.netns));
-        fs::write(&rules_path, rules)
-            .map_err(|e| {
+        fs::write(&rules_path, rules).map_err(|e| {
             format!(
                 "cannot write {}: {}",
                 display_safe(&rules_path.display().to_string(), false),
@@ -1151,8 +1148,7 @@ mod filter {
             subnet
         );
         let nat_path = dir.join(format!("{}.nat.nft", plan.netns));
-        fs::write(&nat_path, nat)
-            .map_err(|e| {
+        fs::write(&nat_path, nat).map_err(|e| {
             format!(
                 "cannot write {}: {}",
                 display_safe(&nat_path.display().to_string(), false),
@@ -1316,10 +1312,7 @@ mod filter {
     }
 
     fn run(binary: &Path, args: &[&str]) -> Result<(), String> {
-        let out = Command::new(binary)
-            .args(args)
-            .output()
-            .map_err(|e| {
+        let out = Command::new(binary).args(args).output().map_err(|e| {
             format!(
                 "cannot run {}: {}",
                 display_safe(&binary.display().to_string(), false),
@@ -1643,10 +1636,18 @@ mod tests {
             "{:?}",
             resolved.prefix
         );
-        assert!(resolved.prefix.ends_with("2>&1 & "), "{:?}", resolved.prefix);
+        assert!(
+            resolved.prefix.ends_with("2>&1 & "),
+            "{:?}",
+            resolved.prefix
+        );
         // The prefix is prepended to the harness command, so it ends in `&`
         // and leaves the command itself intact.
-        assert!(resolved.prefix.trim_end().ends_with('&'), "{:?}", resolved.prefix);
+        assert!(
+            resolved.prefix.trim_end().ends_with('&'),
+            "{:?}",
+            resolved.prefix
+        );
         // The socket's name is short enough for sun_path (108 bytes) even
         // when the project root is long.
         assert!(text.len() < 108, "{text}");
@@ -1793,9 +1794,27 @@ mod tests {
             vec!["bridge-in"],
             vec!["bridge-in", "--socket", "/tmp/mx-bridge.sock"],
             vec!["bridge-out", "--port", "8080"],
-            vec!["bridge-out", "--socket", "/tmp/mx-bridge.sock", "--port", "0"],
-            vec!["bridge-out", "--socket", "/tmp/mx-bridge.sock", "--port", "65536"],
-            vec!["bridge-out", "--socket", "/tmp/mx-bridge.sock", "--port", "http"],
+            vec![
+                "bridge-out",
+                "--socket",
+                "/tmp/mx-bridge.sock",
+                "--port",
+                "0",
+            ],
+            vec![
+                "bridge-out",
+                "--socket",
+                "/tmp/mx-bridge.sock",
+                "--port",
+                "65536",
+            ],
+            vec![
+                "bridge-out",
+                "--socket",
+                "/tmp/mx-bridge.sock",
+                "--port",
+                "http",
+            ],
             vec!["bridge-out", "--socket"],
             vec!["bridge-out", "--port"],
             vec!["relay", "--socket", "/tmp/mx-bridge.sock", "--port", "8080"],
@@ -1914,7 +1933,11 @@ mod socket_bind_tests {
             "this project's socket is not bound: {args}"
         );
         assert!(
-            !args.contains(&format!("--bind {} {}", sockets.display(), sockets.display())),
+            !args.contains(&format!(
+                "--bind {} {}",
+                sockets.display(),
+                sockets.display()
+            )),
             "the whole socket directory was handed to the sandbox: {args}"
         );
         assert!(

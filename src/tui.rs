@@ -254,8 +254,8 @@ pub fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
     // match and every arriving name is already known, which is the case that
     // costs nothing to check; only a registry that gained or lost a record pays
     // the sweep.
-    let unchanged = app.feed.len() == feed.len()
-        && feed.iter().all(|entry| app.feed.contains_key(&entry.name));
+    let unchanged =
+        app.feed.len() == feed.len() && feed.iter().all(|entry| app.feed.contains_key(&entry.name));
     if !unchanged {
         let live: HashSet<&str> = feed.iter().map(|entry| entry.name.as_str()).collect();
         app.feed.retain(|name, _| live.contains(name.as_str()));
@@ -337,8 +337,6 @@ impl Frame {
     }
 }
 
-
-
 /// For each worker, the ancestor chain, whether it is the last child at each
 /// level, and whether it is the last child of its own parent.
 struct TreeRow {
@@ -349,7 +347,6 @@ struct TreeRow {
     is_last: bool,
 }
 
-
 /// Case-insensitive substring test over the fields a user would search by:
 /// name, harness, status and task text. One allocation per field per call is
 /// fine because this only runs while a filter is active — the unfiltered
@@ -359,9 +356,14 @@ fn matches_filter(worker: &Worker, needle: &str) -> bool {
         return true;
     }
     let needle = needle.to_lowercase();
-    [&*worker.name, &*worker.harness, &*worker.status, &*worker.task]
-        .iter()
-        .any(|field| field.to_lowercase().contains(&needle))
+    [
+        &*worker.name,
+        &*worker.harness,
+        &*worker.status,
+        &*worker.task,
+    ]
+    .iter()
+    .any(|field| field.to_lowercase().contains(&needle))
 }
 
 /// Indices of the workers passing the filter, in list order. `None` when no
@@ -473,7 +475,11 @@ fn jump_selection(app: &mut App, last: bool) {
     if shown.is_empty() {
         return;
     }
-    let next = if last { *shown.last().unwrap() } else { shown[0] };
+    let next = if last {
+        *shown.last().unwrap()
+    } else {
+        shown[0]
+    };
     select(app, next);
 }
 
@@ -526,7 +532,6 @@ fn tree_rows_filtered(workers: &[Worker], shown: &[usize]) -> Vec<TreeRow> {
         .collect()
 }
 
-
 /// Where the task and output sections land inside the preview body.
 #[derive(Clone, Copy)]
 struct PreviewPlan {
@@ -539,7 +544,6 @@ struct PreviewPlan {
     /// Capture lines the output section fits at once.
     available: usize,
 }
-
 
 /// Capture lines the preview pane can show right now.
 ///
@@ -662,7 +666,6 @@ pub fn scroll_log_start(app: &mut App) {
 pub fn scroll_log_end(app: &mut App) {
     app.log_scroll = 0;
 }
-
 
 pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     let visible = app.size.0 >= 48 && app.size.1 >= 12;
@@ -961,9 +964,7 @@ fn new_form_key(
             form.sandbox_idx = (form.sandbox_idx + 1) % n;
             (None, true)
         }
-        key @ (Key::Left | Key::Right | Key::Char('h') | Key::Char('l'))
-            if form.focus == 1 =>
-        {
+        key @ (Key::Left | Key::Right | Key::Char('h') | Key::Char('l')) if form.focus == 1 => {
             let n = app.cfg.pickable_harnesses().len();
             if n > 0 {
                 // Left/h go back, right/l go forward; a disabled harness
@@ -1175,7 +1176,6 @@ mod tests {
         }
     }
 
-
     fn one_worker(app: &mut App) {
         app.workers.push(crate::registry::Worker {
             name: "w".into(),
@@ -1226,10 +1226,7 @@ mod tests {
         // Esc is the way out and never reaches the session.
         assert_eq!(handle_key(&mut app, Key::Esc), None);
         assert!(!app.input);
-        assert_eq!(
-            handle_key(&mut app, Key::Char('q')),
-            Some(Action::Quit)
-        );
+        assert_eq!(handle_key(&mut app, Key::Char('q')), Some(Action::Quit));
     }
 
     #[test]
@@ -1257,7 +1254,10 @@ mod tests {
         // left there survives. Every row of a composed frame must therefore
         // carry its full width.
         let mut app = app_with(Screen::Browse);
-        app.workers = vec![worker_named("alpha", "running"), worker_named("beta", "waiting")];
+        app.workers = vec![
+            worker_named("alpha", "running"),
+            worker_named("beta", "waiting"),
+        ];
         app.workers[1].parent = "alpha".into();
         for (width, height) in [(48, 12), (80, 20), (100, 30), (150, 40)] {
             let frame = compose(&app, width, height);
@@ -1587,7 +1587,8 @@ mod tests {
         // Parked: 30 lines off the tail, then a capture that gained 5 lines.
         let mut app = scrolled_app(120, 30, (80, 24));
         let before = preview_len(&app);
-        app.preview.push_str("\nline 121\nline 122\nline 123\nline 124\nline 125");
+        app.preview
+            .push_str("\nline 121\nline 122\nline 123\nline 124\nline 125");
         after_capture(&mut app, before);
         assert_eq!(
             app.preview_scroll, 35,
@@ -1689,7 +1690,10 @@ mod tests {
             "tail window is wrong: {text}"
         );
         // Oldest lines are off screen until the view is parked there.
-        assert!(!text.contains("line 1 "), "the tail shows the oldest line: {text}");
+        assert!(
+            !text.contains("line 1 "),
+            "the tail shows the oldest line: {text}"
+        );
         let mut parked = log_app(200, (80, 24));
         scroll_log_start(&mut parked);
         let frame = compose(&parked, 80, 24);
@@ -1697,7 +1701,10 @@ mod tests {
             .map(|row| strip_escapes(frame.row(row)))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(parked_text.contains("line 1 "), "home does not reach the start");
+        assert!(
+            parked_text.contains("line 1 "),
+            "home does not reach the start"
+        );
         assert!(parked_text.contains(&format!("1-{} of 200", available)));
     }
 
@@ -1708,7 +1715,11 @@ mod tests {
             app.quit = false;
             let action = handle_key(&mut app, key);
             assert!(action.is_none(), "{:?} returned an action", key);
-            assert!(matches!(app.screen, Screen::Browse), "{:?} did not close", key);
+            assert!(
+                matches!(app.screen, Screen::Browse),
+                "{:?} did not close",
+                key
+            );
             assert!(!app.quit, "{:?} quit the dashboard", key);
             assert!(app.log.is_empty(), "{:?} kept the log text", key);
         }
@@ -1732,7 +1743,8 @@ mod tests {
         // than any terminal. The box clips all of them.
         let mut app = app_with(Screen::Log);
         app.log = vec![
-            "2026-11-15T14:57:06Z error cli \x1b[2J\x1b[31mred\x1b[0m 中文 🚀 tab\there".to_string(),
+            "2026-11-15T14:57:06Z error cli \x1b[2J\x1b[31mred\x1b[0m 中文 🚀 tab\there"
+                .to_string(),
             format!("2026-11-15T14:57:07Z warn tmux {}", "x".repeat(4000)),
             "2026-11-15T14:57:08Z warn cli ❤️ 👨‍👩 🇫🇷".to_string(),
         ];
@@ -2028,7 +2040,12 @@ mod tests {
                 .iter()
                 .filter(|row| row.matches('│').count() == 2)
                 .count();
-            assert_eq!(sides, 7, "six body rows plus the title row: {:?}", frame.rows());
+            assert_eq!(
+                sides,
+                7,
+                "six body rows plus the title row: {:?}",
+                frame.rows()
+            );
         }
     }
 
@@ -2061,7 +2078,9 @@ mod tests {
         }
         let action = handle_key(&mut app, Key::CtrlS);
         match action {
-            Some(Action::Spawn { sandbox, mx_tools, .. }) => {
+            Some(Action::Spawn {
+                sandbox, mx_tools, ..
+            }) => {
                 assert_eq!(sandbox.as_deref(), Some("none"));
                 assert!(mx_tools.is_none());
             }
@@ -2089,11 +2108,7 @@ mod tests {
         let app = app_with(Screen::Help);
         for (width, height) in [(48, 12), (80, 24), (100, 30), (200, 50)] {
             let frame = compose(&app, width, height);
-            let plain: Vec<String> = frame
-                .rows()
-                .iter()
-                .map(|row| strip_escapes(row))
-                .collect();
+            let plain: Vec<String> = frame.rows().iter().map(|row| strip_escapes(row)).collect();
             for row in &plain {
                 assert!(
                     crate::util::display_width(row) <= width,
@@ -2192,7 +2207,10 @@ mod tests {
             worker_named("beta", "done"),
         ]);
         app.filter = Field::new("");
-        assert!(shown_indices(&app).is_none(), "no allocation without a filter");
+        assert!(
+            shown_indices(&app).is_none(),
+            "no allocation without a filter"
+        );
     }
 
     #[test]
@@ -2303,7 +2321,10 @@ mod tests {
         app.selected = 0;
         let frame = frame_text(&app, 100, 30, false);
         let plain = strip_escapes(&frame);
-        assert!(plain.contains("able running"), "running should be spelled out");
+        assert!(
+            plain.contains("able running"),
+            "running should be spelled out"
+        );
         assert!(plain.contains("baker error"), "error should be spelled out");
     }
 
@@ -2354,7 +2375,10 @@ mod tests {
         absorb_feed(&mut app, &[feed_of("alpha", 9_998)]);
         let plain = strip_escapes(&frame_text(&app, 80, 24, false));
         assert!(plain.contains("•9998"), "one short of 9999: {plain:?}");
-        assert!(!plain.contains("+"), "cap applied below the boundary: {plain:?}");
+        assert!(
+            !plain.contains("+"),
+            "cap applied below the boundary: {plain:?}"
+        );
     }
 
     #[test]
@@ -2367,7 +2391,10 @@ mod tests {
         mark_viewed(&mut app, "alpha");
         assert_eq!(unread_for(&app, "alpha"), 0);
         let plain = strip_escapes(&frame_text(&app, 80, 24, false));
-        assert!(!plain.contains('•'), "badge survived the preview: {plain:?}");
+        assert!(
+            !plain.contains('•'),
+            "badge survived the preview: {plain:?}"
+        );
     }
 
     #[test]
@@ -2460,8 +2487,7 @@ mod tests {
         // Tabs, a bare `\r`, a vertical tab, a form feed and a CSI that the
         // sanitizer has to strip: each of them moves the cursor in ways column
         // arithmetic cannot predict, so none may survive into a row.
-        wide.task = "task 中文 🚀 tab\there \r vt\x0bff\x0c csi\x1b[2J e\u{301} accent"
-            .into();
+        wide.task = "task 中文 🚀 tab\there \r vt\x0bff\x0c csi\x1b[2J e\u{301} accent".into();
         wide.harness = "héllo".into();
         // Clusters whose rendered width differs from the sum of their code
         // points: a VS16 emoji, a ZWJ family and a flag pair.
@@ -2472,7 +2498,9 @@ mod tests {
         // the fixture carries one on each row: a plain name and the hostile
         // one, which leaves the least room for both.
         browse.feed.insert("alpha".to_string(), 12);
-        browse.feed.insert("中文 name 🚀 tab\there".to_string(), 1234);
+        browse
+            .feed
+            .insert("中文 name 🚀 tab\there".to_string(), 1234);
         browse.preview = "output\twith a tab\rand 中文 🚀 ❤️".to_string();
         // Long enough to scroll, so the window readout sits on the head row at
         // every width and has to share it with the name, the dot and the status.
@@ -2484,7 +2512,10 @@ mod tests {
         let mut filtering = filter_app(vec![worker_named("alpha", "running")]);
         filtering.filtering = true;
         filtering.filter = Field::new("alp");
-        let mut applied = filter_app(vec![worker_named("alpha", "running"), worker_named("beta", "done")]);
+        let mut applied = filter_app(vec![
+            worker_named("alpha", "running"),
+            worker_named("beta", "done"),
+        ]);
         applied.filter = Field::new("alpha");
         let mut empty = filter_app(vec![worker_named("alpha", "running")]);
         empty.filter = Field::new("nothing-matches");
@@ -2503,7 +2534,10 @@ mod tests {
                 "restart confirm",
                 app_with(Screen::ConfirmRestart("中文 🚀 ❤️ 👨‍👩 🇫🇷".to_string())),
             ),
-            ("kill confirm", app_with(Screen::ConfirmKill("alpha".to_string()))),
+            (
+                "kill confirm",
+                app_with(Screen::ConfirmKill("alpha".to_string())),
+            ),
             (
                 "delete confirm",
                 app_with(Screen::ConfirmDelete("中文 🚀 ❤️ 👨‍👩 🇫🇷".to_string())),
@@ -2539,4 +2573,3 @@ mod tests {
         );
     }
 }
-

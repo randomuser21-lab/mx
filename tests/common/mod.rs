@@ -44,12 +44,8 @@ pub struct Project {
 
 impl Project {
     pub fn new(tag: &str) -> Project {
-        let dir = std::env::temp_dir().join(format!(
-            "mx-it-{}-{}-{}",
-            tag,
-            std::process::id(),
-            stamp()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mx-it-{}-{}-{}", tag, std::process::id(), stamp()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(dir.join(".git")).unwrap();
@@ -129,8 +125,8 @@ esac
         let mut command = Command::new(mx());
         command.args(args).current_dir(&self.dir).env("PATH", path);
         scrub_worker_env(&mut command);
-    command.env("MX_STATE_MODE", "local");
-    command.env("MX_STATE_HOME", self.dir.join("state-home"));
+        command.env("MX_STATE_MODE", "local");
+        command.env("MX_STATE_HOME", self.dir.join("state-home"));
         command.env(
             "PRIME_AGENT_CODING_AGENT_DIR",
             self.dir.join("prime-agent-dir"),
@@ -202,8 +198,8 @@ esac
         let mut command = StdCommand::new(mx());
         command.args(args).current_dir(&self.dir).env("PATH", path);
         scrub_worker_env(&mut command);
-    command.env("MX_STATE_MODE", "local");
-    command.env("MX_STATE_HOME", self.dir.join("state-home"));
+        command.env("MX_STATE_MODE", "local");
+        command.env("MX_STATE_HOME", self.dir.join("state-home"));
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -242,8 +238,8 @@ esac
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         scrub_worker_env(&mut command);
-    command.env("MX_STATE_MODE", "local");
-    command.env("MX_STATE_HOME", self.dir.join("state-home"));
+        command.env("MX_STATE_MODE", "local");
+        command.env("MX_STATE_HOME", self.dir.join("state-home"));
         for (key, value) in envs {
             command.env(key, value);
         }

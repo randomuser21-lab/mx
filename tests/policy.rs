@@ -1,9 +1,9 @@
 mod common;
 
+use common::*;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use common::*;
 #[test]
 fn spawn_records_sandbox_and_tool_policy() {
     let p = Project::new("limits");
@@ -76,7 +76,14 @@ fn sandboxed_spawn_leaves_the_bound_status_channel() {
     )
     .unwrap();
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "audit", "--task", "look", "--sandbox", "box",
+        "worker",
+        "spawn",
+        "--name",
+        "audit",
+        "--task",
+        "look",
+        "--sandbox",
+        "box",
     ]);
     assert!(ok, "{err}");
     let command = respawn_commands(&p.logged()).pop().unwrap();
@@ -126,7 +133,13 @@ fn list_merges_a_status_channel_without_prime_workers() {
     // shortcut used to merge the channel relative to the current directory.
     let mut command = Command::new(mx());
     command
-        .args(["--root", p.dir.to_str().unwrap(), "worker", "list", "--json"])
+        .args([
+            "--root",
+            p.dir.to_str().unwrap(),
+            "worker",
+            "list",
+            "--json",
+        ])
         .current_dir(std::env::temp_dir())
         .env(
             "PATH",
@@ -137,7 +150,8 @@ fn list_merges_a_status_channel_without_prime_workers() {
             ),
         );
     scrub_worker_env(&mut command);
-    command.env("MX_STATE_MODE", "local")
+    command
+        .env("MX_STATE_MODE", "local")
         .env("MX_STATE_HOME", p.dir.join("state-home"));
     let out = command.output().unwrap();
     let json = String::from_utf8_lossy(&out.stdout).to_string();
@@ -499,7 +513,9 @@ fn spawn_list_capture_and_kill() {
     // notice. `build_envs` chains one `set-environment` per variable into a
     // single tmux call, so pin the full argv in order, with its resolved value.
     let marker = "set-environment -t =mx-reviewer ";
-    let start = log.find(marker).expect("spawn must set the session environment");
+    let start = log
+        .find(marker)
+        .expect("spawn must set the session environment");
     let end = log[start..]
         .find("\nrespawn-pane")
         .map(|i| start + i)
@@ -568,7 +584,10 @@ fn spawn_list_capture_and_kill() {
         )),
         "brief was:\n{brief}"
     );
-    assert!(brief.contains("mx worker submit-result --summary"), "brief was:\n{brief}");
+    assert!(
+        brief.contains("mx worker submit-result --summary"),
+        "brief was:\n{brief}"
+    );
     assert!(
         brief.ends_with("Parent: none (root). Orchestrator session: unknown."),
         "brief was:\n{brief}"

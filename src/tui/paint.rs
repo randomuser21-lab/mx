@@ -58,7 +58,9 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         // 46% of the screen, but a name column wider than this just pushes the
         // harness and age to the far right of an empty row: cap it and give the
         // preview the room instead.
-        let list_width = (width * 46 / 100).clamp(34, 56).min(width.saturating_sub(30));
+        let list_width = (width * 46 / 100)
+            .clamp(34, 56)
+            .min(width.saturating_sub(30));
         let preview_width = width - list_width - 2;
         let mut left = vec![String::new(); body_height];
         let mut right = vec![String::new(); body_height];
@@ -89,7 +91,10 @@ fn draw_header(frame: &mut Frame, app: &App, width: usize) {
     let mut left = Line::new(width);
     left.push_data(&format!("{}{}", BOLD, ACCENT), "multiplexeur");
     left.push(MUTED, "  ");
-    left.push_data(MUTED, &shorten_path(&app.root.display().to_string(), width / 3));
+    left.push_data(
+        MUTED,
+        &shorten_path(&app.root.display().to_string(), width / 3),
+    );
     // The orchestrator name comes from config, the environment or a tmux
     // session name; it is appended below `Line::finish`, after the width
     // accounting, so an embedded escape would reach the terminal verbatim.
@@ -388,7 +393,14 @@ fn draw_box(rows: &mut [String], width: usize, x: usize, y: usize, w: usize, h: 
             line.push(&format!("{}{}", BG_BOX, ACCENT), &"─".repeat(w - 2));
             line.push(&format!("{}{}", BG_BOX, ACCENT), "┘");
         } else {
-            set_box_row(rows, y - 1 + offset, width, x, w, Line::new(w.saturating_sub(4)));
+            set_box_row(
+                rows,
+                y - 1 + offset,
+                width,
+                x,
+                w,
+                Line::new(w.saturating_sub(4)),
+            );
             continue;
         }
         set_overlay_row(rows, y - 1 + offset, width, x, w, line, BG_BOX);
@@ -498,13 +510,27 @@ fn draw_agents(
             break;
         }
         let counter_row = shown_len > visible && height >= 2 && !app.filtering;
-        let last_row = if counter_row { list_height - 1 } else { list_height };
+        let last_row = if counter_row {
+            list_height - 1
+        } else {
+            list_height
+        };
         if row >= last_row {
             break;
         }
         let i = at(pos);
-        let is_sel = i == selected;
-        row = draw_agents_row(rows, row, last_row, app, &app.workers[i], tree.get(pos), is_sel, width);
+        row = draw_agents_row(
+            rows,
+            row,
+            last_row,
+            app,
+            AgentRow {
+                agent: &app.workers[i],
+                info: tree.get(pos),
+                selected: i == selected,
+            },
+            width,
+        );
         pos += 1;
     }
     if shown_len > visible && height >= 2 && !app.filtering {
@@ -571,6 +597,14 @@ fn draw_agents_note(rows: &mut [String], width: usize, note: &str) {
     put_row(rows, 2, line);
 }
 
+/// One row's subject: the record, its place in the tree, and whether it is the
+/// selected row. Bundled so the row drawer stays within the argument limit.
+struct AgentRow<'a> {
+    agent: &'a Worker,
+    info: Option<&'a TreeRow>,
+    selected: bool,
+}
+
 /// One worker's row, plus the task line under it while it is selected. Returns
 /// the next free row of the pane, so the caller only advances `pos`.
 fn draw_agents_row(
@@ -578,11 +612,14 @@ fn draw_agents_row(
     row: usize,
     last_row: usize,
     app: &App,
-    agent: &Worker,
-    info: Option<&TreeRow>,
-    is_sel: bool,
+    entry: AgentRow<'_>,
     width: usize,
 ) -> usize {
+    let AgentRow {
+        agent,
+        info,
+        selected: is_sel,
+    } = entry;
     let bg = if is_sel { SEL_BG } else { "" };
     let status = agent.status_label();
     let (dot, color) = status_style(status);
@@ -655,7 +692,10 @@ fn draw_agents_row(
     let status_w = display_width(&status) + 1;
     let room = width.saturating_sub(line.used + right_w + 3 + badge_w + status_w);
     let mut name = Line::new(room);
-    name.push_data(&format!("{}{}", bg, if is_sel { BOLD } else { "" }), &agent.name);
+    name.push_data(
+        &format!("{}{}", bg, if is_sel { BOLD } else { "" }),
+        &agent.name,
+    );
     line.append(name);
     // Show the status word, not just the dot, so a stuck or failed worker
     // is legible even without colour; error and exited rows use the
@@ -785,7 +825,11 @@ fn draw_preview(
         }
         return;
     }
-    let agent = if hidden { None } else { app.workers.get(selected) };
+    let agent = if hidden {
+        None
+    } else {
+        app.workers.get(selected)
+    };
     let Some(agent) = agent else {
         let hints = [
             "Start an isolated harness session.",
@@ -1187,7 +1231,10 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
     }
 
     let mut actions = Line::new(inner);
-    actions.push(FAINT, "tab next   shift-tab back   enter create   esc cancel");
+    actions.push(
+        FAINT,
+        "tab next   shift-tab back   enter create   esc cancel",
+    );
     stamp(frame, y + h - 3, actions);
 }
 
@@ -1357,7 +1404,13 @@ fn log_note(available: usize, scroll: usize, len: usize) -> String {
     }
     let start = len.saturating_sub(available.saturating_add(scroll));
     let end = (start + available).min(len);
-    format!("last {} lines  ·  {}-{} of {}", LOG_LINES, start + 1, end.max(start + 1), len)
+    format!(
+        "last {} lines  ·  {}-{} of {}",
+        LOG_LINES,
+        start + 1,
+        end.max(start + 1),
+        len
+    )
 }
 
 /// The project log, read once when `L` was pressed. The box is a window on
@@ -1388,7 +1441,10 @@ fn draw_log(frame: &mut Frame, app: &App, width: usize, height: usize) {
         hint.push(MUTED, "Nothing logged yet.");
         set_box_row(frame.rows_mut(), y + 2, fw, x, w, hint);
         let mut hint = Line::new(iw);
-        hint.push(FAINT, "mx writes failures and warnings here as they happen.");
+        hint.push(
+            FAINT,
+            "mx writes failures and warnings here as they happen.",
+        );
         set_box_row(frame.rows_mut(), y + 3, fw, x, w, hint);
     } else {
         let len = app.log.len();

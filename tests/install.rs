@@ -1,8 +1,8 @@
 mod common;
 
+use common::*;
 use std::fs;
 use std::path::Path;
-use common::*;
 #[test]
 fn install_omp_writes_one_discoverable_extension() {
     let p = Project::new("inst-omp");
@@ -168,7 +168,14 @@ fn freepi_spawn_wires_pi_files_trusts_the_project_and_types_the_task() {
     let task = "summarise the parser";
     let (ok, _, err) = p.run_env(
         &[
-            "worker", "spawn", "--name", "alpha", "--harness", "freepi", "--task", task,
+            "worker",
+            "spawn",
+            "--name",
+            "alpha",
+            "--harness",
+            "freepi",
+            "--task",
+            task,
         ],
         &[("HOME", &home_s)],
     );
@@ -218,7 +225,12 @@ fn freepi_spawn_wires_pi_files_trusts_the_project_and_types_the_task() {
     assert!(ok, "{err}");
     let command = respawn_commands(&p.logged()).pop().unwrap();
     assert!(command.contains("--continue"), "{command}");
-    assert_eq!(sent_texts(&p).matches(task).count(), 1, "{}", sent_texts(&p));
+    assert_eq!(
+        sent_texts(&p).matches(task).count(),
+        1,
+        "{}",
+        sent_texts(&p)
+    );
     let (_, json, _) = p.run_env(&["worker", "list", "--json"], &[("HOME", &home_s)]);
     // The record keeps the original task for the dashboard, but a resumed
     // worker starts waiting: its conversation already has the prompt.
@@ -290,10 +302,7 @@ fn install_wires_freepi_and_freebuff() {
     let (ok, out, err) = p.run_env(&["install", "freepi"], &[("HOME", &home_s)]);
     assert!(ok, "{err}");
     assert!(out.contains(".pi/mcp.json"), "{out}");
-    assert!(
-        home.join(".free-pi/agent/trust.json").is_file(),
-        "{out}"
-    );
+    assert!(home.join(".free-pi/agent/trust.json").is_file(), "{out}");
     assert!(p.dir.join("AGENTS.md").is_file());
 
     let (ok, out, err) = p.run(&["install", "freebuff"]);
@@ -372,7 +381,14 @@ fn opencode_spawn_writes_a_per_worker_config_and_types_the_task() {
     let p = Project::new("opencode-spawn");
     let task = "repair the parser";
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "oc", "--harness", "opencode", "--task", task,
+        "worker",
+        "spawn",
+        "--name",
+        "oc",
+        "--harness",
+        "opencode",
+        "--task",
+        task,
     ]);
     assert!(ok, "{err}");
 
@@ -477,14 +493,17 @@ fn unharnessed_spawn_bakes_identity_and_resumes_its_session() {
     // tmux logs a command per line, so the brief is disabled here to keep the
     // task on the same logged line. The default config is otherwise used.
     fs::create_dir_all(p.dir.join(".mx")).unwrap();
-    fs::write(
-        p.dir.join(".mx/config.toml"),
-        "[general]\nbrief = false\n",
-    )
-    .unwrap();
+    fs::write(p.dir.join(".mx/config.toml"), "[general]\nbrief = false\n").unwrap();
     let task = "tune the scheduler";
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "uh", "--harness", "unharnessed", "--task", task,
+        "worker",
+        "spawn",
+        "--name",
+        "uh",
+        "--harness",
+        "unharnessed",
+        "--task",
+        task,
     ]);
     assert!(ok, "{err}");
 

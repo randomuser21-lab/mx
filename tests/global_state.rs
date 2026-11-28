@@ -32,10 +32,7 @@ fn global_store_survives_project_folder_deletion() {
     assert!(ok, "{err}");
 
     // Global mode must not drop a local `.mx` into the project.
-    assert!(
-        !p.dir.join(".mx").exists(),
-        "global mode wrote a local .mx"
-    );
+    assert!(!p.dir.join(".mx").exists(), "global mode wrote a local .mx");
     // The record is under the global store, not the project.
     let (ok, json, _) = p.run_global(&["worker", "list", "--json"], &state, &[]);
     assert!(ok);

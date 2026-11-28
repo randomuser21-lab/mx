@@ -19,7 +19,6 @@ use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
-
 /// `<root>/.mx/workers/<stem>.messages.jsonl`.
 pub fn log_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.messages.jsonl", registry::file_stem(name)))
@@ -215,11 +214,7 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
                 break;
             }
             buffer.clear();
-            if (&mut file)
-                .take(cap)
-                .read_to_end(&mut buffer)
-                .is_err()
-            {
+            if (&mut file).take(cap).read_to_end(&mut buffer).is_err() {
                 break;
             }
             if buffer.is_empty() {
@@ -294,11 +289,7 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
         let requeued = if requeue.is_empty() && !unread {
             true
         } else {
-            match fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
+            match fs::OpenOptions::new().create(true).append(true).open(&path) {
                 Ok(mut out) => {
                     let wrote = out.write_all(&requeue).is_ok();
                     let copied = if unread && read_tail {
@@ -448,7 +439,6 @@ mod tests {
     use crate::util::TempRoot;
     use crate::worker::Health;
     use std::io::Write;
-
 
     fn temp_root(tag: &str) -> TempRoot {
         let root = TempRoot::new(&format!("messages-{}", tag));

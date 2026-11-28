@@ -1,7 +1,7 @@
 mod common;
 
-use std::fs;
 use common::*;
+use std::fs;
 #[test]
 fn mcp_spawn_records_the_calling_worker_as_parent() {
     let p = Project::new("mcp-tree");
@@ -151,9 +151,8 @@ fn read_worker_call(
     name: &str,
     flags: &str,
 ) -> (bool, String, String) {
-    let mut request = String::from(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
-    );
+    let mut request =
+        String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{");
     request.push_str("\"name\":\"read_worker\",\"arguments\":{\"name\":\"");
     request.push_str(name);
     request.push('"');

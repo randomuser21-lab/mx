@@ -1,7 +1,7 @@
 mod common;
 
-use std::fs;
 use common::*;
+use std::fs;
 #[test]
 fn omp_spawn_isolates_sessions_and_restart_resumes() {
     let p = Project::new("omp-restart");

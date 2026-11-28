@@ -303,11 +303,8 @@ pub fn parse_timestamp(text: &str) -> Option<u64> {
         Some(time) => parse_time(time)?,
         None => (0, 0, 0, 0),
     };
-    let seconds = days_from_civil(year, month, day) * 86_400
-        + hour * 3_600
-        + minute * 60
-        + second
-        - offset;
+    let seconds =
+        days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset;
     u64::try_from(seconds).ok()
 }
 
@@ -347,9 +344,7 @@ fn parse_offset(body: &str) -> Option<i64> {
         5 if body.as_bytes()[2] == b':' => (&body[..2], &body[3..]),
         _ => return None,
     };
-    if !hours.bytes().all(|b| b.is_ascii_digit())
-        || !minutes.bytes().all(|b| b.is_ascii_digit())
-    {
+    if !hours.bytes().all(|b| b.is_ascii_digit()) || !minutes.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let hours: i64 = hours.parse().ok()?;
@@ -507,10 +502,7 @@ mod tests {
             Some(1_795_367_786)
         );
         // A stamp with no offset is UTC.
-        assert_eq!(
-            parse_timestamp("2026-11-22T17:16:26"),
-            Some(1_795_367_786)
-        );
+        assert_eq!(parse_timestamp("2026-11-22T17:16:26"), Some(1_795_367_786));
         for bad in [
             "",
             "yesterday",

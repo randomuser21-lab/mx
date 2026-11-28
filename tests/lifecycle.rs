@@ -1,9 +1,9 @@
 mod common;
 
+use common::*;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use common::*;
 #[test]
 fn spawn_never_records_a_worker_as_orchestrator() {
     let p = Project::new("orchestrator");
@@ -173,12 +173,17 @@ fn restart_recreates_a_session_whose_server_died_with_the_machine() {
     let (ok, _out, err) = p.run_env(&["worker", "list"], &[("MX_FAKE_TMUX_REBOOT", "1")]);
     assert!(ok, "{err}");
     assert!(!err.contains("unavailable"), "{err}");
-    let (ok, out, err) =
-        p.run_env(&["worker", "restart", "worker"], &[("MX_FAKE_TMUX_REBOOT", "1")]);
+    let (ok, out, err) = p.run_env(
+        &["worker", "restart", "worker"],
+        &[("MX_FAKE_TMUX_REBOOT", "1")],
+    );
     assert!(ok, "{err}");
     assert!(out.contains("worker restarted"), "{out}");
     let log = p.logged();
-    assert!(log.matches("new-session -d -s mx-worker").count() >= 2, "{log}");
+    assert!(
+        log.matches("new-session -d -s mx-worker").count() >= 2,
+        "{log}"
+    );
 }
 
 #[test]
@@ -277,16 +282,11 @@ fn kill_without_forget_keeps_the_record_and_forget_removes_it() {
     assert!(ok, "{err}");
     let (_, out, _) = p.run(&["list", "--json"]);
     assert!(!out.contains("\"name\":\"gone2\""));
-    assert!(!p
-        .dir
-        .join(".mx/workers")
-        .read_dir()
-        .unwrap()
-        .any(|e| {
-            e.ok()
-                .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("gone2")))
-                .unwrap_or(false)
-        }));
+    assert!(!p.dir.join(".mx/workers").read_dir().unwrap().any(|e| {
+        e.ok()
+            .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("gone2")))
+            .unwrap_or(false)
+    }));
 }
 
 #[test]
@@ -308,7 +308,7 @@ fn deleting_a_parent_deletes_its_children() {
             )
             .env("MX_PROJECT", &p.dir)
             .env("MX_STATE_MODE", "local")
-        .env("MX_STATE_HOME", p.dir.join("state-home"))
+            .env("MX_STATE_HOME", p.dir.join("state-home"))
             .env("MX_AGENT", if name == "child" { "lead" } else { "child" });
         let _ = &parent_env;
         let out = cmd.output().unwrap();
@@ -460,14 +460,10 @@ fn kill_flag_before_the_name_still_forgets() {
     let (_, out, _) = p.run(&["worker", "list", "--json"]);
     assert!(!out.contains("\"name\":\"ghost\""), "{out}");
     assert!(
-        !p.dir
-            .join(".mx/workers")
-            .read_dir()
-            .unwrap()
-            .any(|e| e
-                .ok()
-                .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("ghost")))
-                .unwrap_or(false)),
+        !p.dir.join(".mx/workers").read_dir().unwrap().any(|e| e
+            .ok()
+            .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("ghost")))
+            .unwrap_or(false)),
         "the record file survived"
     );
 }
@@ -649,9 +645,7 @@ fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
     // that has to be kept in sync with src/worker.rs by hand.
     let dir = p.dir.clone();
     let handle = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(
-            UNKNOWN_NAME_GRACE_SECS,
-        ) / 3);
+        std::thread::sleep(std::time::Duration::from_secs(UNKNOWN_NAME_GRACE_SECS) / 3);
         let state = std::fs::read_to_string(dir.join("sessions")).unwrap_or_default();
         std::fs::write(dir.join("sessions"), format!("{state}mx-late\n")).unwrap();
         let mut record = dir.join(".mx/workers/late-0000000000000000.json");
@@ -706,7 +700,10 @@ fn orchestrator_skill_is_printable_from_any_harness() {
     let (ok, out, err) = p.run(&["orchestrator-skill"]);
     assert!(ok, "{err}");
     assert!(out.contains("# Orchestrator supervision"), "{out}");
-    assert!(!out.starts_with("---"), "frontmatter leaked into stdout: {out}");
+    assert!(
+        !out.starts_with("---"),
+        "frontmatter leaked into stdout: {out}"
+    );
     assert!(out.contains("mx orchestrator-skill"), "{out}");
 
     let (ok, out, err) = p.run(&["supervision"]);
@@ -866,7 +863,10 @@ fn a_wedged_worker_is_stalled_in_list_json() {
     // "command not found" diagnosis below would quote the wrong binary.
     let (ok, json, err) = p.run_env(
         &["worker", "list", "--json"],
-        &[("MX_FAKE_ACTIVITY", &old), ("MX_FAKE_CMD", "definitely-not-installed-mx")],
+        &[
+            ("MX_FAKE_ACTIVITY", &old),
+            ("MX_FAKE_CMD", "definitely-not-installed-mx"),
+        ],
     );
     assert!(ok, "{err}");
     assert!(json.contains("\"health\":\"stalled\""), "{json}");
@@ -886,7 +886,10 @@ fn a_wedged_worker_is_stalled_in_list_json() {
         &[
             ("MX_FAKE_ACTIVITY", &old),
             ("MX_FAKE_CMD", "definitely-not-installed-mx"),
-            ("MX_FAKE_PANE", "zsh:1: command not found: definitely-not-installed-mx"),
+            (
+                "MX_FAKE_PANE",
+                "zsh:1: command not found: definitely-not-installed-mx",
+            ),
         ],
     );
     assert!(ok, "{err}\n{out}");
@@ -984,8 +987,16 @@ fn spawn_pins_the_model_on_the_command_line_and_in_the_record() {
     text.push_str("\n[harnesses.plain]\ncommand = \"echo\"\nprompt = \"\"\n");
     fs::write(&config, text).unwrap();
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "beta", "--harness", "plain", "--model", "sonnet",
-        "--task", "y",
+        "worker",
+        "spawn",
+        "--name",
+        "beta",
+        "--harness",
+        "plain",
+        "--model",
+        "sonnet",
+        "--task",
+        "y",
     ]);
     assert!(!ok, "a model on a harness without model_args must fail");
     assert!(err.contains("model_args"), "{err}");
@@ -1007,7 +1018,16 @@ fn spawn_pins_the_model_on_the_command_line_and_in_the_record() {
     assert!(json.contains("\"model\":\"\""), "{json}");
 
     // A harness without model_args refuses the option before stopping anything.
-    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "gamma", "--harness", "plain", "--task", "z"]);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "gamma",
+        "--harness",
+        "plain",
+        "--task",
+        "z",
+    ]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "restart", "gamma", "--model", "sonnet"]);
     assert!(!ok, "a model on a harness without model_args must fail");
@@ -1022,7 +1042,10 @@ fn models_lists_a_harness_from_its_command_then_its_static_list() {
     write_config(&p.dir);
     let (ok, out, err) = p.run(&["models", "claude", "--json"]);
     assert!(ok, "{err}");
-    assert_eq!(out.trim(), r#"{"harness":"claude","models":["sonnet","opus","haiku"]}"#);
+    assert_eq!(
+        out.trim(),
+        r#"{"harness":"claude","models":["sonnet","opus","haiku"]}"#
+    );
 
     let config = p.dir.join(".mx/config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
@@ -1056,10 +1079,7 @@ fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
     fs::write(&config, text).unwrap();
     let (ok, out, err) = p.run(&["models", "jsony", "--json"]);
     assert!(ok, "{err}");
-    assert_eq!(
-        out.trim(),
-        r#"{"harness":"jsony","models":["a/1","b/2"]}"#
-    );
+    assert_eq!(out.trim(), r#"{"harness":"jsony","models":["a/1","b/2"]}"#);
 
     // A catalog printed as one array under the key (fx's `ids`) reads in
     // order, not as nothing.
@@ -1072,23 +1092,26 @@ fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
     fs::write(&config, text).unwrap();
     let (ok, out, err) = p.run(&["models", "arrayy", "--json"]);
     assert!(ok, "{err}");
-    assert_eq!(
-        out.trim(),
-        r#"{"harness":"arrayy","models":["a/1","b/2"]}"#
-    );
+    assert_eq!(out.trim(), r#"{"harness":"arrayy","models":["a/1","b/2"]}"#);
 
     // Disabling the default harness makes the bare spawn fail loudly rather
     // than fall back to a harness the machine cannot run.
     let mut text = fs::read_to_string(&config).unwrap();
-    text = text.replace(
-        "[harnesses.claude]",
-        "[harnesses.claude]\nenabled = false",
-    );
+    text = text.replace("[harnesses.claude]", "[harnesses.claude]\nenabled = false");
     fs::write(&config, text).unwrap();
     let (ok, out, err) = p.run(&["doctor"]);
     assert!(ok || !err.is_empty());
     assert!(!out.contains("claude"), "{out}");
-    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "d", "--harness", "claude", "--task", "x"]);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "d",
+        "--harness",
+        "claude",
+        "--task",
+        "x",
+    ]);
     assert!(!ok, "a disabled harness must not spawn");
     assert!(err.contains("claude"), "{err}");
 }
@@ -1154,10 +1177,16 @@ fn worker_children_named_parent_reaches_a_grandchild() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
     let lead = [("MX_AGENT", "lead")];
-    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "child", "--task", "y"], &lead);
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "child", "--task", "y"],
+        &lead,
+    );
     assert!(ok, "{err}");
     let child = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
-    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "grand", "--task", "z"], &child);
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "grand", "--task", "z"],
+        &child,
+    );
     assert!(ok, "{err}");
 
     // From the orchestrator: no MX_AGENT to infer, the name carries the read.
@@ -1273,8 +1302,6 @@ fn reading_a_status_is_not_gated_by_the_status_policy() {
     assert!(err.contains("set_worker_status"), "{err}");
 }
 
-
-
 /// A harness that exits the instant it is launched must be reported as a
 /// spawn failure, not recorded as a live worker. The fake reports
 /// `pane_dead=1` for an *existing* session only when MX_FAKE_PANE_DEAD is
@@ -1306,11 +1333,7 @@ fn idle_timeout_surfaces_a_stuck_worker_as_waiting() {
     write_config(&p.dir);
     // Turn the idle check on with a 1 s threshold.
     let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
-    let cfg = cfg.replacen(
-        "[general]\n",
-        "[general]\nidle_timeout_secs = 1\n",
-        1,
-    );
+    let cfg = cfg.replacen("[general]\n", "[general]\nidle_timeout_secs = 1\n", 1);
     fs::write(p.dir.join(".mx/config.toml"), cfg).unwrap();
     let (ok, _, err) = p.run(&["spawn", "--name", "stuck", "--task", "x"]);
     assert!(ok, "{err}");
@@ -1354,7 +1377,15 @@ fn idle_timeout_surfaces_a_stuck_worker_as_waiting() {
 fn a_pending_worker_starts_only_after_approval() {
     let p = Project::new("approve");
     write_config(&p.dir);
-    let (ok, out, err) = p.run(&["worker", "spawn", "--name", "migrate", "--approve", "--task", "x"]);
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "migrate",
+        "--approve",
+        "--task",
+        "x",
+    ]);
     assert!(ok, "{err}");
     assert!(out.contains("pending approval"), "{out}");
     // No session was created: the fake tmux log is the contract.
@@ -1380,7 +1411,15 @@ fn a_pending_worker_starts_only_after_approval() {
 fn a_denied_worker_keeps_its_record_and_never_starts() {
     let p = Project::new("deny");
     write_config(&p.dir);
-    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "migrate", "--approve", "--task", "x"]);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "migrate",
+        "--approve",
+        "--task",
+        "x",
+    ]);
     assert!(ok, "{err}");
     let (ok, out, err) = p.run(&["worker", "deny", "migrate", "freeze"]);
     assert!(ok, "{err}");

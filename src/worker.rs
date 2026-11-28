@@ -440,7 +440,7 @@ fn maybe_retry_turn_failure(
             } else {
                 worker.turn_failures += 1;
                 let delay_ms = backoff_delay_ms(worker.turn_failures, base_ms, cap_ms);
-                worker.turn_retry_at = Some(now.saturating_add((delay_ms + 999) / 1000));
+                worker.turn_retry_at = Some(now.saturating_add(delay_ms.div_ceil(1000)));
                 worker.health = Health::Error(reason);
             }
         }
@@ -768,10 +768,7 @@ fn resolve_harness<'a>(
 /// or a daemon-only fixture). Probe the path, but keep the identity: the file
 /// may be materialized between this check and the daemon open. `restore` is
 /// the one path that erases identity after a reboot.
-fn prime_state(
-    request: &SpawnRequest,
-    is_prime: bool,
-) -> (Option<PathBuf>, Option<String>, bool) {
+fn prime_state(request: &SpawnRequest, is_prime: bool) -> (Option<PathBuf>, Option<String>, bool) {
     let prime_missing = is_prime
         && request
             .prime_session_file
@@ -1146,16 +1143,9 @@ fn start_session(
         // A pane shell reports a missing binary as "command not found: claude",
         // which names neither the harness nor what is installed. Turn that one
         // case into the mx-level error `mx doctor` already knows how to state.
-        let available: Vec<String> = cfg
-            .enabled_harnesses()
-            .map(|h| h.name.clone())
-            .collect();
-        let detail = missing_harness_hint(&e, harness, &available).unwrap_or_else(|| {
-            format!(
-                "cannot create tmux session: {}",
-                display_safe(&e, false)
-            )
-        });
+        let available: Vec<String> = cfg.enabled_harnesses().map(|h| h.name.clone()).collect();
+        let detail = missing_harness_hint(&e, harness, &available)
+            .unwrap_or_else(|| format!("cannot create tmux session: {}", display_safe(&e, false)));
         return Err(detail);
     }
     Ok(())
@@ -1343,12 +1333,7 @@ pub fn spawn(
         ));
     }
 
-    let dir = resolve_working_dir(
-        request
-            .dir
-            .clone()
-            .unwrap_or_else(|| root.to_path_buf()),
-    )?;
+    let dir = resolve_working_dir(request.dir.clone().unwrap_or_else(|| root.to_path_buf()))?;
     let harness = resolve_harness(cfg, &request.harness, &request.model)?;
     let task = request.task.trim().to_string();
     // Configured aliases such as `prime-fast` resolve through the same
@@ -1531,17 +1516,7 @@ pub fn spawn(
     );
     // Write the record before creating the session; tear down on failure.
     start_session(
-        root,
-        cfg,
-        tmux,
-        harness,
-        &session,
-        &dir,
-        &command,
-        &envs,
-        &agent,
-        &bridges,
-        &wrapped,
+        root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent, &bridges, &wrapped,
     )?;
     // The cgroup exists but is empty until the worker has a pid. Now that the
     // session runs, move its pane (the wrapper shell, and so the whole harness
@@ -1574,9 +1549,7 @@ pub fn spawn(
     // Prime discovery polls the daemon for up to ten seconds. Do not hold the
     // registry flock while waiting for it.
     drop(lock);
-    if let Some(spawned) =
-        record_prime_identity(root, harness, &agent, is_prime, &mut warnings)?
-    {
+    if let Some(spawned) = record_prime_identity(root, harness, &agent, is_prime, &mut warnings)? {
         return Ok(spawned);
     }
     Ok(Spawned { agent, warnings })
@@ -1588,12 +1561,8 @@ pub fn spawn(
 /// duplicate name — and put back if the launch fails, so one transient error
 /// does not cost the operator the request.
 pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spawned, String> {
-    let pending = crate::registry::find(root, name)?.ok_or_else(|| {
-        format!(
-            "worker `{}` does not exist",
-            display_safe(name, false)
-        )
-    })?;
+    let pending = crate::registry::find(root, name)?
+        .ok_or_else(|| format!("worker `{}` does not exist", display_safe(name, false)))?;
     if &*pending.status != "pending" {
         return Err(format!(
             "worker `{}` is `{}`; only a pending worker can be approved",
@@ -1613,10 +1582,7 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
         // `Some("")` is an explicit root: the environment the approver runs
         // in must not reparent the worker to whoever typed the command.
         parent: Some(pending.parent.to_string()),
-        prime_session_file: pending
-            .prime_session_file
-            .as_ref()
-            .map(|p| p.to_path_buf()),
+        prime_session_file: pending.prime_session_file.as_ref().map(|p| p.to_path_buf()),
         prime_session_id: pending.prime_session_id.as_ref().map(|s| s.to_string()),
         sandbox: Some(pending.sandbox.to_string()),
         mx_tools: pending.mx_tools.as_ref().map(|names| names.join(",")),
@@ -1641,12 +1607,8 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
 /// marked `denied`, because the interesting question after the fact is who
 /// asked for what and why it was refused — not only what ran.
 pub fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, String> {
-    let mut worker = crate::registry::find(root, name)?.ok_or_else(|| {
-        format!(
-            "worker `{}` does not exist",
-            display_safe(name, false)
-        )
-    })?;
+    let mut worker = crate::registry::find(root, name)?
+        .ok_or_else(|| format!("worker `{}` does not exist", display_safe(name, false)))?;
     if &*worker.status != "pending" {
         return Err(format!(
             "worker `{}` is `{}`; only a pending worker can be denied",
@@ -1901,9 +1863,7 @@ pub fn plan_stream(declared: &[Option<u64>], budget: StreamBudget) -> StreamPlan
         }
         None => usize::MAX,
     };
-    let share = budget
-        .memory_mb
-        .map(|total| total / (cap.max(1) as u64));
+    let share = budget.memory_mb.map(|total| total / (cap.max(1) as u64));
     let estimates = declared
         .iter()
         .map(|declared| declared.unwrap_or(share.unwrap_or(0)))
@@ -1930,7 +1890,9 @@ pub fn ready_to_start(plan: &StreamPlan, running: &[usize], next: usize) -> Vec<
             break;
         }
         let cost = plan.estimates[index];
-        let over = plan.budget.is_some_and(|budget| used.saturating_add(cost) > budget);
+        let over = plan
+            .budget
+            .is_some_and(|budget| used.saturating_add(cost) > budget);
         // Over the budget: wait for the room, unless this member would run
         // alone anyway (nothing in flight and nothing chosen yet).
         if over && (!chosen.is_empty() || !running.is_empty()) {
@@ -1953,7 +1915,12 @@ pub fn ready_to_start(plan: &StreamPlan, running: &[usize], next: usize) -> Vec<
 /// must not block on the whole team, and it must not call a quiet pane
 /// finished. A finished status or a dead pane is the only thing that frees
 /// memory, so it is the only thing that settles a member here.
-fn settle_any(root: &Path, cfg: &Config, names: &[String], timeout: Duration) -> (Vec<String>, bool) {
+fn settle_any(
+    root: &Path,
+    cfg: &Config,
+    names: &[String],
+    timeout: Duration,
+) -> (Vec<String>, bool) {
     let deadline = std::time::Instant::now() + timeout;
     let mut settled = Vec::new();
     let mut live: Vec<String> = names.to_vec();
@@ -2092,15 +2059,13 @@ pub fn team_spec_from_json(
                 .map(|s| Some(s.to_string()))
                 .ok_or_else(|| format!("`workers[{}].{}` must be a string", i, key)),
         };
-        let memory_mb = match pick("memory_mb") {
-            None | Some(crate::registry::Json::Null) => None,
-            Some(value) => Some(
-                value
-                    .as_u64()
-                    .filter(|mb| *mb > 0)
-                    .ok_or_else(|| format!("`workers[{}].memory_mb` must be a positive integer", i))?,
-            ),
-        };
+        let memory_mb =
+            match pick("memory_mb") {
+                None | Some(crate::registry::Json::Null) => None,
+                Some(value) => Some(value.as_u64().filter(|mb| *mb > 0).ok_or_else(|| {
+                    format!("`workers[{}].memory_mb` must be a positive integer", i)
+                })?),
+            };
         members.push(TeamMember {
             name: name.to_string(),
             task: task.to_string(),
@@ -2168,15 +2133,14 @@ pub fn spawn_team(
     }
     for (i, request) in requests.iter().enumerate() {
         let name = request.name.trim().to_string();
-        check_name(&name)
-            .map_err(|e| {
-                format!(
-                    "worker {} (`{}`) is invalid: {}",
-                    i + 1,
-                    display_safe(&name, false),
-                    display_safe(&e, false)
-                )
-            })?;
+        check_name(&name).map_err(|e| {
+            format!(
+                "worker {} (`{}`) is invalid: {}",
+                i + 1,
+                display_safe(&name, false),
+                display_safe(&e, false)
+            )
+        })?;
         if requests[..i].iter().any(|r| r.name.trim() == name) {
             return Err(format!(
                 "worker {} repeats the name `{}`; names must be unique inside a team",
@@ -2239,7 +2203,10 @@ pub fn spawn_team(
         .map(|r| session_name(cfg, &session_slug(r.name.trim(), 36)))
         .collect();
     for (i, session) in sessions.iter().enumerate() {
-        if let Some(occupant) = existing.iter().find(|a| a.session.as_ref() == session.as_str()) {
+        if let Some(occupant) = existing
+            .iter()
+            .find(|a| a.session.as_ref() == session.as_str())
+        {
             return Err(format!(
                 "worker {} (`{}`) maps to session `{}`, already used by `{}`",
                 i + 1,
@@ -2291,14 +2258,13 @@ pub fn spawn_team(
     }
     for request in &requests {
         if let Some(spec) = request.mx_tools.as_deref() {
-            let requested = crate::policy::ToolPolicy::parse(spec)
-                .map_err(|e| {
-                    format!(
-                        "worker `{}`: {}",
-                        display_safe(request.name.trim(), false),
-                        display_safe(&e, false)
-                    )
-                })?;
+            let requested = crate::policy::ToolPolicy::parse(spec).map_err(|e| {
+                format!(
+                    "worker `{}`: {}",
+                    display_safe(request.name.trim(), false),
+                    display_safe(&e, false)
+                )
+            })?;
             if !requested.is_subset_of(&inherited) {
                 return Err(format!(
                     "worker `{}`: tool policy `{}` widens what its parent allows (allowed: {})",
@@ -2817,7 +2783,10 @@ mod tests {
 
     #[test]
     fn provider_status_code_reads_only_4xx_and_5xx() {
-        assert_eq!(provider_status_code("turn failed: 503 all providers"), Some("503"));
+        assert_eq!(
+            provider_status_code("turn failed: 503 all providers"),
+            Some("503")
+        );
         assert_eq!(provider_status_code("status 429 too many"), Some("429"));
         assert_eq!(provider_status_code("status 599 weird"), Some("599"));
         // 3xx/2xx and a digit run longer than three are not status codes.
@@ -2836,7 +2805,6 @@ mod tests {
         // A word that is absent yields nothing.
         assert_eq!(quoted_after("nothing here", "model"), None);
     }
-
 }
 
 /// The workers below `ancestor`, at most `depth` parent hops down.
@@ -2867,7 +2835,7 @@ pub fn subtree_from(all: &[Worker], ancestor: &str, depth: u64) -> Result<Vec<Wo
     }
     Ok(all
         .iter()
-        .filter(|w| within(&all, ancestor, &w.name, depth))
+        .filter(|w| within(all, ancestor, &w.name, depth))
         .cloned()
         .collect())
 }
@@ -2919,7 +2887,9 @@ pub fn in_scope(scope: &BroadcastScope, w: &Worker) -> bool {
         BroadcastScope::Objective(objective) => {
             !objective.trim().is_empty() && *w.objective == crate::objective::slug(objective)
         }
-        BroadcastScope::Parent(parent) => !parent.trim().is_empty() && &*w.parent == parent.as_str(),
+        BroadcastScope::Parent(parent) => {
+            !parent.trim().is_empty() && &*w.parent == parent.as_str()
+        }
     }
 }
 
@@ -3247,7 +3217,9 @@ pub fn restart_with(
         ));
     }
     if let Some(model) = model {
-        let harness = cfg.harness(&candidate.harness).expect("harness checked above");
+        let harness = cfg
+            .harness(&candidate.harness)
+            .expect("harness checked above");
         if harness.model_args.is_empty() {
             return Err(format!(
                 "harness `{}` has no model_args; it cannot take --model",
@@ -3343,12 +3315,11 @@ pub fn refresh_statuses(
             Err(e) => {
                 unavailable.insert(socket.clone());
                 if tmux_warning.is_none() {
-                    tmux_warning =
-                        Some(format!(
-                    "tmux sessions on `{}` unavailable: {}",
-                    display_safe(&socket, false),
-                    display_safe(&e, false)
-                ));
+                    tmux_warning = Some(format!(
+                        "tmux sessions on `{}` unavailable: {}",
+                        display_safe(&socket, false),
+                        display_safe(&e, false)
+                    ));
                 }
             }
         }
@@ -3579,7 +3550,7 @@ fn respawn_record(
             memory_mb: None,
             pending: false,
             approve_timeout_secs: 0,
-            },
+        },
     );
     match result {
         Ok(mut spawned) => {
@@ -3661,8 +3632,8 @@ pub fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
         if matches!(&*current.status, "killed" | "done" | "paused") {
             continue;
         }
-        let result = respawn_record(root, cfg, &handle, &current, true, false, Some(&current))
-            .map(|w| {
+        let result =
+            respawn_record(root, cfg, &handle, &current, true, false, Some(&current)).map(|w| {
                 format!(
                     "{} ({})",
                     display_safe(&w.name, false),
@@ -3806,10 +3777,8 @@ pub fn kill(root: &Path, tmux: &Tmux, name: &str, forget: bool) -> Result<(), St
                 // Keep the transcript on plain kill so restart can resume it,
                 // but a forgotten worker must not leak a conversation into a
                 // future worker that reuses the session name.
-                let _ = std::fs::remove_dir_all(crate::harness::omp_session_dir(
-                    root,
-                    &worker.session,
-                ));
+                let _ =
+                    std::fs::remove_dir_all(crate::harness::omp_session_dir(root, &worker.session));
             }
         } else {
             let mut worker = worker;
@@ -3969,8 +3938,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         if has_prime {
             if let Some(cfg) = prime_cfg.as_ref() {
                 for w in workers.iter().filter(|w| wants_prime(w)) {
-                    prime_snapshots
-                        .insert(w.harness.to_string(), prime_snapshot(cfg, &w.harness));
+                    prime_snapshots.insert(w.harness.to_string(), prime_snapshot(cfg, &w.harness));
                 }
             }
         }
@@ -3985,15 +3953,13 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         }
         let mut alive: HashSet<(String, String)> = HashSet::new();
         for (socket, handle) in &handles {
-            let panes = handle
-                .panes_state()
-                .map_err(|e| {
-                    format!(
-                        "cannot list tmux panes on socket `{}`: {}",
-                        display_safe(socket, false),
-                        display_safe(&e, false)
-                    )
-                })?;
+            let panes = handle.panes_state().map_err(|e| {
+                format!(
+                    "cannot list tmux panes on socket `{}`: {}",
+                    display_safe(socket, false),
+                    display_safe(&e, false)
+                )
+            })?;
             for (session, pane) in panes {
                 if !pane.dead {
                     alive.insert((socket.clone(), session));
@@ -4076,7 +4042,9 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
             };
             match last_hash.get(&*w.name) {
                 Some((h, since)) if *h == hash => {
-                    if idle_settle && now.duration_since(*since) >= std::time::Duration::from_secs(6) {
+                    if idle_settle
+                        && now.duration_since(*since) >= std::time::Duration::from_secs(6)
+                    {
                         settled.push(w.name.clone());
                     }
                 }
@@ -4148,10 +4116,8 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                             crate::objective::slug(&request.objective),
                             display_safe(parent, false)
                         ),
-                        (false, None) => format!(
-                            "objective `{}`",
-                            crate::objective::slug(&request.objective)
-                        ),
+                        (false, None) =>
+                            format!("objective `{}`", crate::objective::slug(&request.objective)),
                         (true, Some(parent)) => format!("parent `{}`", display_safe(parent, false)),
                         (true, None) => "the selector".to_string(),
                     }
@@ -4285,7 +4251,10 @@ fn confirm_submitted(tmux: &Tmux, session: &str, payload: &str) {
     }
     crate::log::warning(
         "send",
-        &format!("message still parked in `{}` after the submit; pressed Enter again", name),
+        &format!(
+            "message still parked in `{}` after the submit; pressed Enter again",
+            name
+        ),
     );
 }
 
@@ -4382,9 +4351,7 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
     let outcome = (|| -> Result<Worker, String> {
         let _lock = crate::registry::lock(root)?;
         let mut agent = crate::registry::find(root, name)?
-            .ok_or_else(|| {
-                format!("agent `{}` does not exist", display_safe(name, false))
-            })?;
+            .ok_or_else(|| format!("agent `{}` does not exist", display_safe(name, false)))?;
         agent.status = status.into();
         agent.updated = crate::util::now_secs();
         crate::registry::save(root, &agent)?;
@@ -4406,10 +4373,7 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
             // the caller's own status can be reported this way: no other
             // channel file is writable in the sandbox.
             crate::registry::write_status_channel(root, name, status).map_err(|e| {
-                format!(
-                    "{} (the shared record could not be updated: {})",
-                    e, first
-                )
+                format!("{} (the shared record could not be updated: {})", e, first)
             })?;
             let mut agent = crate::registry::find(root, name)?.ok_or(first)?;
             agent.status = status.into();
@@ -4559,7 +4523,9 @@ fn unmanaged_session(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
     let mut candidates: Vec<String> = tmux
         .sessions()
         .into_iter()
-        .filter(|name| !name.starts_with(prefix) && !known.iter().any(|k| k.session.as_ref() == name))
+        .filter(|name| {
+            !name.starts_with(prefix) && !known.iter().any(|k| k.session.as_ref() == name)
+        })
         .collect();
     if candidates.len() == 1 {
         candidates.remove(0)

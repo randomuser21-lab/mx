@@ -1,7 +1,7 @@
 mod common;
 
-use std::fs;
 use common::*;
+use std::fs;
 #[test]
 fn doctor_fails_when_the_default_harness_is_missing() {
     let p = Project::new("doctor");

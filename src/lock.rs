@@ -81,9 +81,7 @@ pub struct Status {
 /// `15m`, `30s`, `500ms` or a bare number of seconds.
 pub fn parse_duration(raw: &str) -> Option<Duration> {
     let raw = raw.trim();
-    let digits = raw
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(raw.len());
+    let digits = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
     if digits == 0 {
         return None;
     }
@@ -416,7 +414,13 @@ mod tests {
 
         let waiter_root = root.clone();
         let waiter = std::thread::spawn(move || {
-            acquire(&waiter_root, "build", 1, Some(Duration::from_secs(5)), "two")
+            acquire(
+                &waiter_root,
+                "build",
+                1,
+                Some(Duration::from_secs(5)),
+                "two",
+            )
         });
         std::thread::sleep(Duration::from_millis(150));
         assert!(!waiter.is_finished(), "the second token must wait");

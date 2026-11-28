@@ -25,18 +25,17 @@ mod util;
 mod worker;
 
 use crate::commands::{
-    cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_doctor, cmd_feedback,
-    cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list, cmd_lock, cmd_log,
-    cmd_approve, cmd_deny,
-    cmd_messages, cmd_models, cmd_objective, cmd_open, cmd_prune, cmd_restart, cmd_restore,
-    cmd_sandbox_test, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status, cmd_submit_result,
-    cmd_wait, enforce_objective_policy, enforce_worker_policy,
+    cmd_approve, cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_deny,
+    cmd_doctor, cmd_feedback, cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
+    cmd_lock, cmd_log, cmd_messages, cmd_models, cmd_objective, cmd_open, cmd_prune, cmd_restart,
+    cmd_restore, cmd_sandbox_test, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
+    cmd_submit_result, cmd_wait, enforce_objective_policy, enforce_worker_policy,
 };
 use crate::config::Config;
 use crate::dashboard::run_tui;
 use crate::help::{
-    HELP, MCP_HELP, ORCHESTRATOR_SKILL_HELP, SANDBOX_HELP, command_help, command_path, help_request,
-    unknown_mcp_arg, unimplemented_worker_hint,
+    command_help, command_path, help_request, unimplemented_worker_hint, unknown_mcp_arg, HELP,
+    MCP_HELP, ORCHESTRATOR_SKILL_HELP, SANDBOX_HELP,
 };
 use crate::tmux::Tmux;
 use std::env;
@@ -108,24 +107,8 @@ const SAFE_COMMANDS: &[&str] = &[
 /// The `mx worker <sub>` verbs that take no free text, for the same reason as
 /// [`SAFE_COMMANDS`]. Pinned to the worker dispatch by the test below.
 const SAFE_WORKER_SUBCOMMANDS: &[&str] = &[
-    "list",
-    "ls",
-    "open",
-    "capture",
-    "read",
-    "tail",
-    "children",
-    "inbox",
-    "status",
-    "wait",
-    "restart",
-    "kill",
-    "rm",
-    "delete",
-    "prune",
-    "spawn",
-    "new",
-    "start",
+    "list", "ls", "open", "capture", "read", "tail", "children", "inbox", "status", "wait",
+    "restart", "kill", "rm", "delete", "prune", "spawn", "new", "start",
 ];
 
 fn run(args: Vec<String>) -> Result<i32, String> {
@@ -584,15 +567,13 @@ fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
         Some(p) => PathBuf::from(p),
         None => env::current_dir().map_err(|e| format!("cannot read current directory: {}", e))?,
     };
-    let start = start
-        .canonicalize()
-        .map_err(|e| {
-            format!(
-                "cannot access {}: {}",
-                util::display_safe(&start.display().to_string(), false),
-                util::display_safe(&e.to_string(), false)
-            )
-        })?;
+    let start = start.canonicalize().map_err(|e| {
+        format!(
+            "cannot access {}: {}",
+            util::display_safe(&start.display().to_string(), false),
+            util::display_safe(&e.to_string(), false)
+        )
+    })?;
     if explicit.is_none() {
         // MX_PROJECT is the project that owns this agent session. It must win
         // over cwd: a harness may run a command from a subdirectory or from
@@ -600,15 +581,13 @@ fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
         if let Ok(project) = env::var("MX_PROJECT") {
             if !project.trim().is_empty() {
                 let path = PathBuf::from(project.trim());
-                return path
-                    .canonicalize()
-                    .map_err(|e| {
-            format!(
-                "invalid MX_PROJECT `{}`: {}",
-                util::display_safe(&path.display().to_string(), false),
-                util::display_safe(&e.to_string(), false)
-            )
-        });
+                return path.canonicalize().map_err(|e| {
+                    format!(
+                        "invalid MX_PROJECT `{}`: {}",
+                        util::display_safe(&path.display().to_string(), false),
+                        util::display_safe(&e.to_string(), false)
+                    )
+                });
             }
         }
     }
@@ -627,9 +606,6 @@ fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
     }
     Ok(start)
 }
-
-
-
 
 #[cfg(test)]
 mod allowlist_tests {

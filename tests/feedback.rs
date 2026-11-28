@@ -1,7 +1,7 @@
 mod common;
 
-use std::fs;
 use common::*;
+use std::fs;
 #[test]
 fn submit_result_writes_a_line_then_the_status() {
     let p = Project::new("submit-result");
@@ -243,10 +243,7 @@ fn setting_a_status_on_the_host_clears_a_stale_channel() {
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = p
-        .dir
-        .join(".mx/status")
-        .join(format!("{stem}.status"));
+    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     fs::write(&channel, "waiting\n1\n").unwrap();
     let (ok, _, err) = p.run(&["worker", "status", "quiet", "done"]);
@@ -284,7 +281,14 @@ fn report_feedback_stores_report_and_context_for_any_policy() {
     );
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "mute", "--task", "z", "--mx-tools", "none",
+        "worker",
+        "spawn",
+        "--name",
+        "mute",
+        "--task",
+        "z",
+        "--mx-tools",
+        "none",
     ]);
     assert!(ok, "{err}");
 
@@ -301,10 +305,7 @@ fn report_feedback_stores_report_and_context_for_any_policy() {
     assert!(out.contains("\"isError\":false"), "{out}");
 
     // A `none` worker still reaches the tool: it is outside the gate.
-    let mute = [
-        ("MX_AGENT", "mute"),
-        ("MX_FEEDBACK_FILE", file_arg),
-    ];
+    let mute = [("MX_AGENT", "mute"), ("MX_FEEDBACK_FILE", file_arg)];
     let out = mcp_call(
         &p,
         &mute,
@@ -318,7 +319,10 @@ fn report_feedback_stores_report_and_context_for_any_policy() {
     assert!(raw.contains("clicked twice after login"), "{raw}");
     assert!(raw.contains("\"worker\":\"api\""), "{raw}");
     assert!(raw.contains("\"parent\":\"lead\""), "{raw}");
-    assert!(raw.contains(&format!("\"root\":\"{}\"", p.dir.display())), "{raw}");
+    assert!(
+        raw.contains(&format!("\"root\":\"{}\"", p.dir.display())),
+        "{raw}"
+    );
     assert!(raw.contains("\"harness\":"), "{raw}");
     assert!(raw.contains("no tools work"), "{raw}");
 
@@ -347,7 +351,12 @@ fn feedback_cli_reports_and_reads_the_global_box() {
 
     let (ok, out, err) = p.run_env(
         &[
-            "feedback", "report", "--feedback", "line one\nline two", "--context", "after deploy",
+            "feedback",
+            "report",
+            "--feedback",
+            "line one\nline two",
+            "--context",
+            "after deploy",
         ],
         &env,
     );
@@ -376,7 +385,10 @@ fn feedback_cli_reports_and_reads_the_global_box() {
         &["feedback", "report", "--feedback", "second", "--stdin"],
         &env,
     );
-    assert!(!ok, "a missing --feedback body with --stdin is empty: {err}");
+    assert!(
+        !ok,
+        "a missing --feedback body with --stdin is empty: {err}"
+    );
     let (ok, _, err) = p.run_env(&["feedback", "report", "--feedback", "second"], &env);
     assert!(ok, "{err}");
     let (ok, out, err) = p.run_env(&["feedback", "list", "--json", "--limit", "1"], &env);
@@ -439,7 +451,14 @@ fn a_none_worker_can_still_submit_its_result() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "mute", "--task", "y", "--mx-tools", "none",
+        "worker",
+        "spawn",
+        "--name",
+        "mute",
+        "--task",
+        "y",
+        "--mx-tools",
+        "none",
     ]);
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "mute"), ("MX_PARENT", "lead")];
@@ -653,7 +672,10 @@ fn prune_refuses_an_unfiltered_or_a_bad_prune() {
 
     let (ok, _, err) = p.run_env(&["feedback", "prune"], &env);
     assert!(!ok);
-    assert!(err.contains("needs --before DATE or --worker NAME"), "{err}");
+    assert!(
+        err.contains("needs --before DATE or --worker NAME"),
+        "{err}"
+    );
 
     let (ok, _, err) = p.run_env(&["feedback", "prune", "--before", "last tuesday"], &env);
     assert!(!ok);
@@ -691,7 +713,6 @@ fn report_after_a_prune_appends_valid_jsonl() {
     assert!(!out.contains("alice report"), "{out}");
     assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 2);
 }
-
 
 /// The box is one machine-wide file, so only the orchestrator may rewrite it.
 /// A worker still reports (that path is deliberately ungated); it must not be

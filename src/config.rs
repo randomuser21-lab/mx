@@ -541,7 +541,10 @@ impl Config {
         overlay(&mut g.return_key, layer.general.return_key);
         overlay(&mut g.status_hint, layer.general.status_hint);
         overlay(&mut g.session_prefix, layer.general.session_prefix);
-        overlay(&mut g.orchestrator_session, layer.general.orchestrator_session);
+        overlay(
+            &mut g.orchestrator_session,
+            layer.general.orchestrator_session,
+        );
         overlay(&mut g.socket, layer.general.socket);
         overlay(&mut g.brief, layer.general.brief);
         overlay(&mut g.brief_extra, layer.general.brief_extra);
@@ -549,10 +552,16 @@ impl Config {
         overlay(&mut g.restore_on_start, layer.general.restore_on_start);
         overlay(&mut g.default_sandbox, layer.general.default_sandbox);
         overlay(&mut g.turn_retry_max, layer.general.turn_retry_max);
-        overlay(&mut g.turn_retry_backoff_ms, layer.general.turn_retry_backoff_ms);
+        overlay(
+            &mut g.turn_retry_backoff_ms,
+            layer.general.turn_retry_backoff_ms,
+        );
         overlay(&mut g.idle_timeout_secs, layer.general.idle_timeout_secs);
         overlay(&mut g.default_approve, layer.general.default_approve);
-        overlay(&mut g.approve_timeout_secs, layer.general.approve_timeout_secs);
+        overlay(
+            &mut g.approve_timeout_secs,
+            layer.general.approve_timeout_secs,
+        );
         for h in layer.harnesses {
             if let Some(existing) = self.harnesses.iter_mut().find(|x| x.name == h.name) {
                 overlay(&mut existing.label, h.label);
@@ -735,9 +744,7 @@ impl Config {
     /// A configured, enabled harness. A harness disabled in config is treated
     /// as absent everywhere: spawn, restart, `mx models` and `mx doctor`.
     pub fn harness(&self, name: &str) -> Option<&Harness> {
-        self.harnesses
-            .iter()
-            .find(|h| h.name == name && h.enabled)
+        self.harnesses.iter().find(|h| h.name == name && h.enabled)
     }
 
     /// Every harness a user can pick, in config order.
@@ -897,21 +904,20 @@ impl Harness {
 }
 
 fn parse_file(path: &Path) -> Result<Layer, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| {
-            format!(
-                "cannot read {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
+    let content = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "cannot read {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     parse(&content).map_err(|e| {
-            format!(
-                "{}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })
+        format!(
+            "{}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })
 }
 
 fn parse(content: &str) -> Result<Layer, String> {
@@ -1337,7 +1343,10 @@ fn parse_bool(value: &str) -> Result<bool, String> {
     match value.trim() {
         "true" => Ok(true),
         "false" => Ok(false),
-        other => Err(format!("expected true or false, got `{}`", display_safe(other, false))),
+        other => Err(format!(
+            "expected true or false, got `{}`",
+            display_safe(other, false)
+        )),
     }
 }
 
@@ -1419,7 +1428,10 @@ fn validate_domain(domain: &str) -> Result<(), String> {
 fn parse_array(value: &str) -> Result<Vec<String>, String> {
     let v = value.trim();
     if !v.starts_with('[') || !v.ends_with(']') {
-        return Err(format!("expected a string array, got `{}`", display_safe(v, false)));
+        return Err(format!(
+            "expected a string array, got `{}`",
+            display_safe(v, false)
+        ));
     }
     let inner = &v[1..v.len() - 1];
     let mut items = Vec::new();
@@ -1691,9 +1703,11 @@ pub fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
     if policy.allows("message_parent") {
         lines.extend([
             "- Finish by reporting a result your parent can read back:".to_string(),
-            "    mx worker submit-result --summary \"what you did\" [--files a,b] [--fail]".to_string(),
+            "    mx worker submit-result --summary \"what you did\" [--files a,b] [--fail]"
+                .to_string(),
             "  It appends one structured line to your outbox and sets your status, so".to_string(),
-            "  your parent stops waiting for you and gets your answer. `mx worker status".to_string(),
+            "  your parent stops waiting for you and gets your answer. `mx worker status"
+                .to_string(),
             "  done` sets the status alone; use it when there is no result to report.".to_string(),
         ]);
         if policy.allows("read_worker") {
@@ -1709,10 +1723,7 @@ pub fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
         objective_block(vars),
         "- When your own task is finished, set your status to done and stop.".to_string(),
         String::new(),
-        format!(
-            "Project root: {}. mx state: {}/.mx",
-            vars.root, vars.root
-        ),
+        format!("Project root: {}. mx state: {}/.mx", vars.root, vars.root),
         format!("Working directory: {}.", vars.dir),
         format!(
             "Parent: {}. Orchestrator session: {}.",
@@ -1774,12 +1785,12 @@ mod tests {
         let mut cfg = Config::default();
         cfg.apply(layer);
         cfg.normalize().unwrap();
-        assert!(cfg.harnesses.iter().any(|h| h.name == "claude" && !h.enabled));
-        assert!(cfg.harness("claude").is_none());
-        assert!(!cfg
-            .pickable_harnesses()
+        assert!(cfg
+            .harnesses
             .iter()
-            .any(|h| h.name == "claude"));
+            .any(|h| h.name == "claude" && !h.enabled));
+        assert!(cfg.harness("claude").is_none());
+        assert!(!cfg.pickable_harnesses().iter().any(|h| h.name == "claude"));
         assert_eq!(cfg.harness("mine").unwrap().models_json_key, "selector");
     }
 
@@ -1863,7 +1874,6 @@ mod tests {
             "/secret/path/document {dir} and {name}"
         );
     }
-
 
     #[test]
     fn model_is_only_a_model_args_placeholder() {
@@ -2057,7 +2067,8 @@ mod tests {
 
     #[test]
     fn loopback_ports_parse_and_are_validated() {
-        let layer = parse("[sandboxes.netoff]\nnetwork = false\nloopback = [8080, 3000]\n").unwrap();
+        let layer =
+            parse("[sandboxes.netoff]\nnetwork = false\nloopback = [8080, 3000]\n").unwrap();
         let mut cfg = Config::default();
         cfg.apply(layer);
         cfg.normalize().unwrap();
@@ -2076,7 +2087,8 @@ mod tests {
         }
         // A port list is not a path list: a placeholder is never expanded
         // into a number, it is refused as one.
-        let err = parse("[sandboxes.netoff]\nnetwork = false\nloopback = [\"{dir}\"]\n").unwrap_err();
+        let err =
+            parse("[sandboxes.netoff]\nnetwork = false\nloopback = [\"{dir}\"]\n").unwrap_err();
         assert!(err.contains("not a number"), "{err}");
         assert_eq!(65535, parse_port("65535").unwrap());
         assert!(parse_port("-1").is_err());
@@ -2234,7 +2246,12 @@ mod tests {
             SKILL.contains("description:"),
             "skills without a description are not advertised"
         );
-        for tool in ["spawn_worker", "wait_workers", "read_worker", "message_worker"] {
+        for tool in [
+            "spawn_worker",
+            "wait_workers",
+            "read_worker",
+            "message_worker",
+        ] {
             assert!(SKILL.contains(tool), "skill omits the {} tool", tool);
         }
         assert!(
@@ -2291,7 +2308,10 @@ mod tests {
             cfg.harness("freepi").unwrap().args,
             vec!["-y", "free-pi-cli@latest"]
         );
-        assert_eq!(cfg.harness("freebuff").unwrap().args, vec!["--trust-agents"]);
+        assert_eq!(
+            cfg.harness("freebuff").unwrap().args,
+            vec!["--trust-agents"]
+        );
         // fx keeps the task in argv, so the generated file must not blank it.
         assert_eq!(cfg.harness("fx").unwrap().prompt, "{task}");
         assert_eq!(
@@ -2327,20 +2347,14 @@ mod tests {
         assert!(opencode.resume_args.is_empty());
         assert!(opencode.brief_args.is_empty());
         assert_eq!(opencode.model_args, vec!["--model", "{model}"]);
-        assert_eq!(
-            opencode.models_command,
-            vec!["opencode", "models"]
-        );
+        assert_eq!(opencode.models_command, vec!["opencode", "models"]);
         // Unharnessed keeps the task in argv, takes --model and
         // --append-system-prompt, and resumes through its per-worker session
         // directory (so resume_args is empty here).
         let uh = cfg.harness("unharnessed").unwrap();
         assert_eq!(uh.prompt, "{task}");
         assert_eq!(uh.resume_args, vec!["--continue"]);
-        assert_eq!(
-            uh.brief_args,
-            vec!["--append-system-prompt", "{brief}"]
-        );
+        assert_eq!(uh.brief_args, vec!["--append-system-prompt", "{brief}"]);
         assert_eq!(uh.model_args, vec!["--model", "{model}"]);
         // `unharnessed model list` prints a table, so the catalog is read by
         // column after its header row; the generated file must keep both.
@@ -2366,10 +2380,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(
-            layer.harnesses[0].prompt.as_deref(),
-            Some("review PR #42")
-        );
+        assert_eq!(layer.harnesses[0].prompt.as_deref(), Some("review PR #42"));
 
         // A real comment after the closing quote is still stripped.
         let layer = parse(
@@ -2379,10 +2390,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(
-            layer.harnesses[0].prompt.as_deref(),
-            Some("review PR #42")
-        );
+        assert_eq!(layer.harnesses[0].prompt.as_deref(), Some("review PR #42"));
     }
 
     #[test]
@@ -2454,5 +2462,4 @@ mod tests {
         .unwrap();
         assert_eq!(layer.harnesses[0].prompt.as_deref(), Some(r"a\nb"));
     }
-
 }

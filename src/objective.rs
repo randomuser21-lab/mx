@@ -121,12 +121,10 @@ pub fn remove(root: &Path, slug: &str) -> Result<(), String> {
     let path = path(root, slug);
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(format!(
-                "no objective named `{}`",
-                display_safe(slug, false)
-            ))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "no objective named `{}`",
+            display_safe(slug, false)
+        )),
         Err(e) => Err(format!(
             "cannot remove {}: {}",
             display_safe(&path.display().to_string(), false),
