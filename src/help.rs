@@ -184,14 +184,16 @@ handed to a worker unchanged:
     "sandbox": "strict",
     "mx_tools": "parent-only",
     "workers": [
-      {"name": "spawn-audit", "task": "Audit the spawn path", "harness": "omp"},
+      {"name": "spawn-audit", "task": "Audit the spawn path", "harness": "omp", "model": "opus"},
       {"name": "protocol", "task": "Check the report channel", "mx_tools": "none"}
     ]
   }
 
 Only "workers" is required; each member needs a "name" and a "task". A member
 that names no harness gets general.default_harness. A member may set its own
-"mx_tools", which must be narrower than the team's.
+"mx_tools", which must be narrower than the team's, and its own "model" (pinned
+on that member's harness command line, refused when the harness config has no
+model_args).
 
 Every member is checked before the first tmux session starts, so a bad name, a
 repeated name, two names that map to the same session, an unknown harness or a
@@ -708,8 +710,9 @@ Usage:
   mx mcp install  prepare the MCP wiring for every configured harness
 
 The tools are spawn_worker, spawn_team, wait_workers, list_workers,
-list_models, read_worker, message_worker, message_parent, message_children
-and set_worker_status.
+list_models, read_worker, message_worker, message_parent, message_children,
+message_objective and set_worker_status. report_feedback is always available,
+even under a restricted tool policy.
 spawn_worker accepts name, task, harness, model, directory, sandbox, mx_tools
 and objective; list_models returns the model names a harness offers, so an
 worker can pick one before spawning. spawn_team accepts the same spec-level
