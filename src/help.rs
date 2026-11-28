@@ -193,7 +193,24 @@ Only "workers" is required; each member needs a "name" and a "task". A member
 that names no harness gets general.default_harness. A member may set its own
 "mx_tools", which must be narrower than the team's, and its own "model" (pinned
 on that member's harness command line, refused when the harness config has no
-model_args).
+model_args). A member may also declare "memory_mb", the memory it expects to
+use; the streaming budget reads it.
+
+Streaming
+---------
+By default every member starts at once. --max-in-flight N and --memory-budget
+MB turn the batch into a stream: members start in spec order, at most N at a
+time, and only while the memory the running members declare adds up to MB. As
+a member finishes (or its session dies) the next one takes its place. A member
+that declares no memory_mb is assumed to cost an even share of the budget, so
+--memory-budget alone runs one member at a time unless members declare their
+own footprint.
+
+The call still returns once, with one report: it is synchronous from the
+caller's point of view. The price is --stream-timeout SECS (default 3600): a
+member that has not settled by then stops the stream, and the members that
+never started are listed in "deferred" instead of blocking forever. A team that
+was never fully started exits 1.
 
 Every member is checked before the first tmux session starts, so a bad name, a
 repeated name, two names that map to the same session, an unknown harness or a
@@ -205,13 +222,18 @@ The report is one JSON object on stdout:
 
   {"created":[{"name":…,"session":…,"harness":…}],
    "failed":[{"name":…,"error":…}],
-   "warnings":[{"name":…,"warning":…}]}
+   "warnings":[{"name":…,"warning":…}],
+   "deferred":["name",…]}       only when a stream stopped early
 
-Exit status is 0 when at least one member started, 1 when none did.
+Exit status is 0 when the whole team started, 1 when none did or when a stream
+stopped early and left members deferred.
 
 Options:
   --file, -f PATH      path to the JSON spec
   --open               attach to the first created session
+  --max-in-flight N    at most N members running at once
+  --memory-budget MB   declared memory the running members may add up to
+  --stream-timeout S   seconds to wait for a member to settle (default 3600)
 
 Afterwards:
   mx worker list --objective de-risk-mx     the team and its statuses
@@ -716,7 +738,9 @@ even under a restricted tool policy.
 spawn_worker accepts name, task, harness, model, directory, sandbox, mx_tools
 and objective; list_models returns the model names a harness offers, so an
 worker can pick one before spawning. spawn_team accepts the same spec-level
-arguments plus a workers array and starts the whole team in one call.
+arguments plus a workers array and starts the whole team in one call;
+max_in_flight and memory_budget_mb stream it instead of starting everyone at
+once, and a member may declare its own memory_mb.
 read_worker takes inbox: true to read a worker's reports instead of its
 terminal, and wait_workers takes an objective or a parent to join a whole
 group.

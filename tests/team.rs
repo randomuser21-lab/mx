@@ -151,6 +151,21 @@ fn spawn_team_is_reachable_through_mcp() {
     assert!(listed.contains("\"name\":\"two\""), "{listed}");
 }
 
+/// The MCP tool streams on the same budget as the CLI: the arguments are the
+/// spec's, and the report is the CLI's.
+#[test]
+fn spawn_team_streams_through_mcp() {
+    let p = Project::new("team-mcp-stream");
+    write_config(&p.dir);
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_team\",\"arguments\":{\"objective\":\"sweep\",\"max_in_flight\":2,\"memory_budget_mb\":15800,\"stream_timeout_secs\":1,\"workers\":[{\"name\":\"one\",\"task\":\"a\",\"memory_mb\":5200},{\"name\":\"two\",\"task\":\"b\",\"memory_mb\":5200}]}}}\n";
+    let out = mcp_call(&p, &[], request);
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains(r#"\"failed\":[]"#), "{out}");
+    assert!(!out.contains("deferred"), "{out}");
+    assert!(out.contains(r#"\"name\":\"one\""#), "{out}");
+    assert!(out.contains(r#"\"name\":\"two\""#), "{out}");
+}
+
 /// A restricted worker holding spawn_worker must not fan out: the batch verb
 /// is its own capability.
 #[test]
@@ -385,6 +400,150 @@ fn spawn_team_json_carries_a_parked_task_warning() {
     assert!(ok, "{err}");
     assert!(out.contains("\"warnings\":["), "{out}");
     assert!(out.contains("task still parked"), "{out}");
+}
+
+/// `--max-in-flight` and `--memory-budget` turn the batch into a stream: the
+/// members start in spec order, up to the cap, and a team the cap covers still
+/// produces the old report with no `deferred` key. The settle timeout is short
+/// because the fake panes stay alive: the point is that the stream started
+/// everyone it was allowed to, not that it waited.
+#[test]
+fn spawn_team_streams_members_under_a_budget() {
+    let p = Project::new("team-stream");
+    write_config(&p.dir);
+    let spec = p.dir.join("stream.json");
+    fs::write(
+        &spec,
+        r#"{"workers": [
+  {"name": "one", "task": "a", "memory_mb": 5200},
+  {"name": "two", "task": "b", "memory_mb": 5200}
+]}"#,
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "spawn-team",
+        "--file",
+        spec.to_str().unwrap(),
+        "--max-in-flight",
+        "2",
+        "--memory-budget",
+        "15800",
+        "--stream-timeout",
+        "1",
+    ]);
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("\"failed\":[]"), "{out}");
+    assert!(!out.contains("deferred"), "nothing was deferred: {out}");
+    for name in ["one", "two"] {
+        assert!(out.contains(&format!("\"name\":\"{}\"", name)), "{out}");
+    }
+    // The stream started them in spec order, one `new-session` per member.
+    let log = p.logged();
+    let order: Vec<&str> = log.lines().filter(|line| line.contains("new-session")).collect();
+    assert_eq!(order.len(), 2, "{log}");
+    let first = |name: &str| order.iter().position(|line| line.contains(name)).unwrap();
+    assert!(first("one") < first("two"), "{log}");
+}
+
+/// A member that never settles must not wedge the caller: the stream stops at
+/// the settle timeout, reports the members it never started as deferred, and
+/// exits 1 so an orchestrator cannot read a partial team as success.
+#[test]
+fn spawn_team_defers_the_rest_when_a_member_never_settles() {
+    let p = Project::new("team-defer");
+    write_config(&p.dir);
+    let spec = p.dir.join("defer.json");
+    fs::write(
+        &spec,
+        r#"{"workers": [
+  {"name": "one", "task": "a"},
+  {"name": "two", "task": "b"},
+  {"name": "three", "task": "c"}
+]}"#,
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "spawn-team",
+        "--file",
+        spec.to_str().unwrap(),
+        "--max-in-flight",
+        "1",
+        "--stream-timeout",
+        "1",
+    ]);
+    assert!(!ok, "a partial team read as success\nok={ok}\nout={out}\nerr={err}");
+    assert!(out.contains("\"name\":\"one\""), "out={out}\nerr={err}");
+    assert!(out.contains("\"deferred\":[\"two\",\"three\"]"), "{out}");
+    // The deferred members were never started: no session, no record.
+    let log = p.logged();
+    assert_eq!(log.matches("new-session").count(), 1, "{log}");
+    let (ok, listed, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(listed.contains("\"name\":\"one\""), "{listed}");
+    assert!(!listed.contains("\"name\":\"two\""), "{listed}");
+    assert!(err.is_empty(), "{err}");
+}
+
+/// The budget fields are part of the spec, so a spec a worker writes carries
+/// them and a hand-written one is refused when it is nonsense.
+#[test]
+fn spawn_team_spec_carries_the_budget_and_refuses_a_bad_one() {
+    let p = Project::new("team-spec-budget");
+    write_config(&p.dir);
+    let spec = p.dir.join("budget.json");
+    fs::write(
+        &spec,
+        r#"{"max_in_flight": 2, "memory_budget_mb": 15800, "stream_timeout_secs": 1, "workers": [
+  {"name": "one", "task": "a", "memory_mb": 5200},
+  {"name": "two", "task": "b"}
+]}"#,
+    )
+    .unwrap();
+    // Two members and a cap of two: the stream starts both and never waits.
+    let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("\"name\":\"one\""), "{out}");
+    assert!(out.contains("\"name\":\"two\""), "{out}");
+
+    // A fresh project: the assertion is that nothing started, and the log of
+    // the successful run above would otherwise answer for both.
+    let bad = Project::new("team-spec-budget-bad");
+    write_config(&bad.dir);
+    let spec = bad.dir.join("budget.json");
+    fs::write(
+        &spec,
+        r#"{"workers": [{"name": "one", "task": "a", "memory_mb": "lots"}]}"#,
+    )
+    .unwrap();
+    let (ok, _, err) = bad.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
+    assert!(!ok, "a non-numeric memory_mb was accepted");
+    assert!(err.contains("memory_mb"), "{err}");
+    assert!(!bad.logged().contains("new-session"), "{}", bad.logged());
+}
+
+/// The flags are validated before anything starts, and an unknown one still
+/// names the usage.
+#[test]
+fn spawn_team_refuses_a_nonsense_budget_flag() {
+    let p = Project::new("team-bad-flag");
+    write_config(&p.dir);
+    let spec = p.dir.join("ok.json");
+    fs::write(&spec, r#"{"workers": [{"name": "one", "task": "a"}]}"#).unwrap();
+    for (flag, value) in [("--max-in-flight", "many"), ("--memory-budget", "-1")] {
+        let (ok, _, err) = p.run(&[
+            "worker",
+            "spawn-team",
+            "--file",
+            spec.to_str().unwrap(),
+            flag,
+            value,
+        ]);
+        assert!(!ok, "{flag} {value} was accepted");
+        assert!(err.contains(flag), "{err}");
+    }
+    assert!(!p.logged().contains("new-session"), "{}", p.logged());
 }
 
 /// `mx worker wait` used to block for the whole timeout on a wedged worker and

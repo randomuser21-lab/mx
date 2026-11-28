@@ -690,6 +690,7 @@ pub(crate) fn cmd_spawn(root: &Path, cfg: &Config, tmux: &Tmux, args: &[String])
             mx_tools,
             objective,
             model,
+            memory_mb: None,
         },
     )?;
     for warning in &spawned.warnings {
@@ -721,12 +722,56 @@ pub(crate) fn cmd_spawn_team(root: &Path, cfg: &Config, tmux: &Tmux, args: &[Str
     )?;
     let mut file = None;
     let mut open = false;
+    // Streaming overrides: each is optional, and an absent one leaves the
+    // spec's own value (or no budget at all) in place.
+    let mut max_in_flight: Option<usize> = None;
+    let mut memory_budget: Option<u64> = None;
+    let mut settle_secs: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--open" => {
                 open = true;
                 i += 1;
+            }
+            // `--max-in-flight N` and `--memory-budget MB` are the two knobs
+            // the wave script had and mx lacked: at most N members at once,
+            // and only while their declared memory fits in MB.
+            "--max-in-flight" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--max-in-flight needs a number of members")?;
+                max_in_flight = Some(raw.parse::<usize>().map_err(|_| {
+                    format!(
+                        "invalid --max-in-flight `{}`: use a whole number of members",
+                        util::display_safe(raw, false)
+                    )
+                })?);
+                i += 2;
+            }
+            "--memory-budget" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--memory-budget needs a number of megabytes")?;
+                memory_budget = Some(raw.parse::<u64>().map_err(|_| {
+                    format!(
+                        "invalid --memory-budget `{}`: use a whole number of megabytes",
+                        util::display_safe(raw, false)
+                    )
+                })?);
+                i += 2;
+            }
+            "--stream-timeout" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--stream-timeout needs a number of seconds")?;
+                settle_secs = Some(raw.parse::<u64>().map_err(|_| {
+                    format!(
+                        "invalid --stream-timeout `{}`: use a whole number of seconds",
+                        util::display_safe(raw, false)
+                    )
+                })?);
+                i += 2;
             }
             "--file" | "-f" => {
                 file = Some(
@@ -738,7 +783,7 @@ pub(crate) fn cmd_spawn_team(root: &Path, cfg: &Config, tmux: &Tmux, args: &[Str
             }
             other if other.starts_with('-') => {
                 return Err(format!(
-                    "unknown spawn-team option `{}`\n\n  usage: mx worker spawn-team --file SPEC.json [--open]\n  run `mx worker spawn-team --help` for the spec shape",
+                    "unknown spawn-team option `{}`\n\n  usage: mx worker spawn-team --file SPEC.json [--open] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS]\n  run `mx worker spawn-team --help` for the spec shape",
                     util::display_safe(other, false)
                 ))
             }
@@ -794,8 +839,17 @@ pub(crate) fn cmd_spawn_team(root: &Path, cfg: &Config, tmux: &Tmux, args: &[Str
             }
         }
     };
+    // A flag beats the spec, and a spec that names no budget at all keeps the
+    // old behaviour: every member starts at once. The budget is copied out
+    // before `requests` consumes the spec.
+    let spec_budget = spec.budget;
+    let budget = worker::StreamBudget {
+        max_in_flight: max_in_flight.or(spec_budget.max_in_flight),
+        memory_mb: memory_budget.or(spec_budget.memory_mb),
+        settle_secs: settle_secs.unwrap_or(spec_budget.settle_secs),
+    };
     let requests = spec.requests(parent, &cfg.general.default_harness);
-    let team = worker::spawn_team(root, cfg, tmux, requests)?;
+    let team = worker::spawn_team(root, cfg, tmux, requests, budget)?;
     println!("{}", team.to_json());
     for spawned in &team.created {
         for warning in &spawned.warnings {
@@ -810,10 +864,24 @@ pub(crate) fn cmd_spawn_team(root: &Path, cfg: &Config, tmux: &Tmux, args: &[Str
             enter_agent(&first.agent, cfg, tmux)?;
         }
     }
+    // A deferred member is a partial team, not a success: the caller asked for
+    // a whole batch and the budget stopped it early. The report says which
+    // ones never started, and this says why on stderr as well.
+    if !team.deferred.is_empty() {
+        log::warning(
+            "spawn-team",
+            &format!(
+                "streaming stopped before {} of {} members started (settle timeout): {}",
+                team.deferred.len(),
+                team.created.len() + team.failed.len() + team.deferred.len(),
+                team.deferred.join(", ")
+            ),
+        );
+    }
     // A batch where nothing started is a failure even though the report was
     // produced: an orchestrator parsing the exit code must not read a
     // team of zero as success.
-    if team.created.is_empty() {
+    if team.created.is_empty() || !team.deferred.is_empty() {
         return Ok(1);
     }
     Ok(0)
@@ -2517,6 +2585,7 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
             mx_tools: Some("none".to_string()),
             objective: String::new(),
             model: String::new(),
+            memory_mb: None,
         },
     ) {
         Ok(spawned) => spawned,

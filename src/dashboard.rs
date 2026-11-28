@@ -629,6 +629,7 @@ fn handle_action(
                     mx_tools,
                     objective: String::new(),
                     model,
+                    memory_mb: None,
                 },
             ) {
                 Ok(spawned) => {
