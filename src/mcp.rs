@@ -232,11 +232,28 @@ impl Server {
         // The allowlist is enforced here, not only in `tools/list`: a harness
         // or script that calls a hidden tool by name must be refused.
         if !self.policy.allows(name) {
-            return Err(format!(
-                "tool {} is not available to this worker (allowed: {})",
-                name,
-                self.policy.describe()
-            ));
+            // A denied `set_worker_status` is almost always a worker trying to
+            // end, and the brief tells it to run `mx worker status done`. Name
+            // the completion channel in the refusal, or the denial is a dead
+            // end the model retries instead of finishing.
+            let hint = if name == "set_worker_status" {
+                self.policy.status_denial_hint()
+            } else {
+                None
+            };
+            return Err(match hint {
+                Some(hint) => format!(
+                    "tool {} is not available to this worker (allowed: {}); {}",
+                    name,
+                    self.policy.describe(),
+                    hint
+                ),
+                None => format!(
+                    "tool {} is not available to this worker (allowed: {})",
+                    name,
+                    self.policy.describe()
+                ),
+            });
         }
         // One thin arm per tool: each handler is the verbatim body of the old
         // match arm, so the JSON, error codes and side effects are unchanged.
@@ -1269,6 +1286,37 @@ mod tests {
             init.contains("may call only these mx tools: message_parent"),
             "{init}"
         );
+    }
+
+    #[test]
+    fn denied_status_write_redirects_to_submit_result() {
+        let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+        server.policy = crate::policy::ToolPolicy::parse("parent-only").unwrap();
+        let refused = server
+            .handle_line(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"child\",\"status\":\"done\"}}}",
+            )
+            .unwrap();
+        assert!(refused.contains("not available to this worker"), "{refused}");
+        assert!(refused.contains("mx worker submit-result"), "{refused}");
+        // A policy that holds the tool gets no redirect: `mx worker status
+        // done` works for it, and the plain denial stays unchanged.
+        server.policy = crate::policy::ToolPolicy::parse("set_worker_status:self").unwrap();
+        let allowed = server
+            .handle_line(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"other\",\"status\":\"done\"}}}",
+            )
+            .unwrap();
+        assert!(!allowed.contains("submit-result"), "{allowed}");
+        // Another denied tool keeps the old wording: the redirect is specific
+        // to the status write.
+        server.policy = crate::policy::ToolPolicy::parse("parent-only").unwrap();
+        let listed = server
+            .handle_line(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",
+            )
+            .unwrap();
+        assert!(!listed.contains("submit-result"), "{listed}");
     }
 
     #[test]
