@@ -1198,6 +1198,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         });
     }
 
@@ -1340,6 +1341,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         });
         let frame = frame_text(&app, 100, 30, false);
         // Our own styling uses ESC, so look for the injected payloads only.
@@ -1373,6 +1375,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         });
         for height in [18, 19, 20, 24] {
             let frame = frame_text(&app, 100, height, false);
@@ -1407,6 +1410,7 @@ mod tests {
             objective: "de-risk-mx".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         });
         let frame = frame_text(&app, 100, 30, false);
         // Styling splits the label from the slug, so assert on the parts.
@@ -1842,6 +1846,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);
@@ -1885,6 +1890,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         };
         let mut app = app_with(Screen::Browse);
         app.workers.push(agent);
@@ -1991,6 +1997,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         });
         for screen in [
             Screen::ConfirmKill("review".into()),
@@ -2119,6 +2126,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         }
     }
 

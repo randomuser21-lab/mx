@@ -602,6 +602,9 @@ fn draw_agents_row(
     let health = match &agent.health {
         crate::worker::Health::Stalled => " · stalled",
         crate::worker::Health::Error(_) => " · error",
+        // The status word already reads `waiting` for an idle worker; this
+        // suffix says the wait is derived from inactivity, not reported.
+        _ if agent.idle && &*agent.status == "running" => " · idle",
         _ => "",
     };
     let right = format!(

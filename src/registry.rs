@@ -56,10 +56,20 @@ pub struct Worker {
     /// Seconds since the pane last wrote, `None` when tmux reported no
     /// activity timestamp or this thread never refreshed.
     pub last_output_secs: Option<u64>,
+    /// Derived idle signal: a `running` worker whose activity clock has passed
+    /// `general.idle_timeout_secs`. Presentation only, never persisted; it is
+    /// recomputed on every `refresh_statuses` pass and makes `status_label`
+    /// surface the worker as `waiting` so a stuck worker is visible.
+    pub idle: bool,
 }
 
 impl Worker {
     pub fn status_label(&self) -> &str {
+        // A running worker that has been idle past the configured timeout is
+        // surfaced as waiting without touching the persisted status.
+        if self.idle && &*self.status == "running" {
+            return "waiting";
+        }
         match &*self.status {
             "running" => "running",
             "waiting" => "waiting",
@@ -1038,6 +1048,7 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
         // Not in the record: a parsed worker has not been judged yet.
         health: crate::worker::Health::Unknown,
         last_output_secs: None,
+        idle: false,
     })
 }
 
@@ -1474,6 +1485,7 @@ fn json_fields(w: &Worker, presentation: bool) -> Vec<(&'static str, String)> {
         // be able to tell the two apart. `unknown` means nobody refreshed this
         // record yet.
         fields.push(("health", json_string(w.health.as_str())));
+        fields.push(("idle", w.idle.to_string()));
         fields.push((
             "last_output_secs",
             w.last_output_secs
@@ -1970,6 +1982,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         };
         let text = to_json(&worker);
         let parsed = Json::parse(&text).unwrap();
@@ -2079,6 +2092,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         };
         save(&root, &worker).unwrap();
         let loaded = find(&root, "prime").unwrap().unwrap();
@@ -2165,6 +2179,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         };
         save(&root, &worker).unwrap();
         drop(outer);
@@ -2199,6 +2214,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         };
         save(&root, &worker).unwrap();
         write_status_channel(&root, "sandboxed", "done").unwrap();
@@ -2237,6 +2253,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         };
         save(&root, &make("alpha")).unwrap();
         save(&root, &make("beta")).unwrap();
@@ -2277,6 +2294,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         };
         std::thread::scope(|scope| {
             for t in 0..4 {
@@ -2314,6 +2332,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         };
         let agents = vec![
             make("lead", ""),
@@ -2352,6 +2371,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         }
     }
 
@@ -2561,6 +2581,7 @@ mod tests {
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         };
         save(&root, &worker).unwrap();
         // A legacy copy with the same canonical filename and a much newer
@@ -2670,6 +2691,7 @@ mod status_tests {
             objective: String::new().into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
+            idle: false,
         }
     }
 

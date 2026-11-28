@@ -296,6 +296,23 @@ fn health_note(worker: &Worker) -> String {
     }
 }
 
+/// The worker's activity age in seconds for the idle clock: the pane's last
+/// write when tmux reported one, otherwise the record's last update.
+fn activity_age_secs(worker: &Worker, now: u64) -> u64 {
+    worker
+        .last_output_secs
+        .unwrap_or_else(|| now.saturating_sub(worker.updated))
+}
+
+/// Whether a `running` worker has been quiet past `idle_timeout_secs` and so
+/// should be surfaced as waiting. Pure so the derivation is unit-testable; 0
+/// disables the check and keeps every worker as it is.
+fn is_idle(worker: &Worker, idle_timeout_secs: u64, now: u64) -> bool {
+    idle_timeout_secs > 0
+        && &*worker.status == "running"
+        && activity_age_secs(worker, now) >= idle_timeout_secs
+}
+
 /// True for a harness (built-in or alias) whose real state lives in the
 /// Prime daemon roster rather than its tmux pane.
 fn is_prime_harness(name: &str) -> bool {
@@ -908,6 +925,7 @@ fn build_record(
         // Not in the record: a freshly spawned worker has not been judged yet.
         health: Health::Unknown,
         last_output_secs: None,
+        idle: false,
     }
 }
 
@@ -1732,7 +1750,39 @@ mod tests {
             objective: crate::objective::slug(objective).into(),
             health: Health::Unknown,
             last_output_secs: None,
+            idle: false,
         }
+    }
+
+    #[test]
+    fn idle_timeout_surfaces_a_running_worker_as_waiting() {
+        // Activity clock from the record: updated 100 s ago.
+        let mut w = worker("stuck", "", "");
+        w.updated = 1_000;
+        let now = 1_100;
+        // Disabled (0) never derives idle, whatever the age.
+        assert!(!is_idle(&w, 0, now));
+        // Below the timeout: still running.
+        assert!(!is_idle(&w, 200, now));
+        // At the timeout: derived idle, and the label flips to waiting while
+        // the persisted status stays running.
+        assert!(is_idle(&w, 100, now));
+        w.idle = true;
+        assert_eq!(w.status_label(), "waiting");
+        assert_eq!(&*w.status, "running");
+        // A non-running worker is never idle-derived.
+        w.status = "done".into();
+        assert!(!is_idle(&w, 100, now));
+    }
+
+    #[test]
+    fn idle_clock_prefers_the_pane_activity_over_the_record() {
+        let mut w = worker("quiet", "", "");
+        w.updated = 0; // record looks ancient
+        w.last_output_secs = Some(5); // but the pane wrote 5 s ago
+        assert!(!is_idle(&w, 100, 1_000));
+        w.last_output_secs = Some(200);
+        assert!(is_idle(&w, 100, 1_000));
     }
 
     #[test]
@@ -2534,6 +2584,13 @@ pub fn refresh_statuses(
             worker.status = "waiting".into();
         }
         set_health(worker, pane, now);
+    }
+    // Derive the idle visibility signal last, so it sees the activity clock
+    // `set_health` just refreshed. Nothing here is persisted: `status` stays
+    // `running` and only `status_label` reads `idle` to surface `waiting`.
+    let idle_timeout_secs = cfg.map(|c| c.general.idle_timeout_secs).unwrap_or(0);
+    for worker in workers.iter_mut() {
+        worker.idle = is_idle(worker, idle_timeout_secs, now);
     }
     warning
 }

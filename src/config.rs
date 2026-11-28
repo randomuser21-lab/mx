@@ -55,6 +55,9 @@ pub struct General {
     pub restore_on_start: bool,
     /// Sandbox profile applied when `--sandbox` is omitted. Empty means none.
     pub default_sandbox: String,
+    /// Seconds a `running` worker may go without activity before mx surfaces
+    /// it as `waiting` so a stuck worker is visible. 0 disables the check.
+    pub idle_timeout_secs: u64,
 }
 
 /// How a sandbox reaches the network.
@@ -152,6 +155,7 @@ struct GeneralLayer {
     max_depth: Option<usize>,
     restore_on_start: Option<bool>,
     default_sandbox: Option<String>,
+    idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -209,6 +213,7 @@ impl Default for Config {
                 max_depth: 4,
                 restore_on_start: false,
                 default_sandbox: String::new(),
+                idle_timeout_secs: 0,
             },
             harnesses: vec![
                 Harness {
@@ -481,6 +486,7 @@ impl Config {
         overlay(&mut g.max_depth, layer.general.max_depth);
         overlay(&mut g.restore_on_start, layer.general.restore_on_start);
         overlay(&mut g.default_sandbox, layer.general.default_sandbox);
+        overlay(&mut g.idle_timeout_secs, layer.general.idle_timeout_secs);
         for h in layer.harnesses {
             if let Some(existing) = self.harnesses.iter_mut().find(|x| x.name == h.name) {
                 overlay(&mut existing.label, h.label);
@@ -940,9 +946,17 @@ fn apply_value(
                 }
                 "restore_on_start" => g.restore_on_start = Some(boolean(value)?),
                 "default_sandbox" => g.default_sandbox = Some(string(value)?),
+                "idle_timeout_secs" => {
+                    g.idle_timeout_secs = Some(
+                        value
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("line {}: idle_timeout_secs must be a number", line_no))?,
+                    )
+                }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox)",
+                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox, idle_timeout_secs)",
                         line_no, display_safe(other, false)
                     ))
                 }
@@ -1354,7 +1368,8 @@ pub fn default_config_text() -> String {
     out.push_str("# restore_on_start = true   # recreate workers after a reboot\n");
     out.push_str("# orchestrator_session = \"main\"\n");
     out.push_str("# socket = \"default\"\n");
-    out.push_str("# default_sandbox = \"strict\"   # apply a [sandboxes.*] profile by default\n\n");
+    out.push_str("# default_sandbox = \"strict\"   # apply a [sandboxes.*] profile by default\n");
+    out.push_str("# idle_timeout_secs = 1800   # surface a stuck `running` worker as `waiting` (0 = off)\n\n");
     for h in &cfg.harnesses {
         out.push_str(&format!("[harnesses.{}]\n", h.name));
         out.push_str(&format!("label = \"{}\"\n", h.label));

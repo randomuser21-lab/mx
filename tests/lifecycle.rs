@@ -1197,3 +1197,53 @@ fn spawn_reports_a_harness_that_exits_immediately() {
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(!json.contains("\"name\":\"dead\""), "{json}");
 }
+
+/// A `running` worker whose pane has been quiet past
+/// `general.idle_timeout_secs` is surfaced as `waiting` by `list`, without the
+/// persisted status changing: the on-disk record still says `running`.
+#[test]
+fn idle_timeout_surfaces_a_stuck_worker_as_waiting() {
+    let p = Project::new("idle");
+    write_config(&p.dir);
+    // Turn the idle check on with a 1 s threshold.
+    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
+    let cfg = cfg.replacen(
+        "[general]\n",
+        "[general]\nidle_timeout_secs = 1\n",
+        1,
+    );
+    fs::write(p.dir.join(".mx/config.toml"), cfg).unwrap();
+    let (ok, _, err) = p.run(&["spawn", "--name", "stuck", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    // A worker whose pane just wrote is not idle, even with the check on.
+    let (_, fresh, err) = p.run(&["worker", "list", "--json"]);
+    assert!(fresh.contains("\"idle\":false"), "{fresh} {err}");
+
+    // Re-run with the pane reporting activity from the distant past, so the
+    // activity clock is well past the 1 s threshold.
+    let old = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 10_000)
+        .to_string();
+    let (_, json, err) = p.run_env(&["worker", "list", "--json"], &[("MX_FAKE_ACTIVITY", &old)]);
+    assert!(json.contains("\"idle\":true"), "{json} {err}");
+    assert!(
+        json.contains("\"status\":\"waiting\""),
+        "derived waiting missing: {json}"
+    );
+    // The persisted record is untouched: still running on disk. The file name
+    // is a slug plus a hash, so read the single record in the directory.
+    let workers = p.dir.join(".mx/workers");
+    let record = fs::read_to_string(
+        fs::read_dir(&workers)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path.extension().is_some_and(|e| e == "json"))
+            .expect("a worker record"),
+    )
+    .unwrap();
+    assert!(record.contains("\"status\": \"running\""), "{record}");
+}

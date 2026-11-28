@@ -478,6 +478,7 @@ mod tests {
             objective: "".into(),
             health: Health::Unknown,
             last_output_secs: None,
+            idle: false,
         }
     }
 
