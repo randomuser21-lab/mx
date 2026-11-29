@@ -206,7 +206,12 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
         let cap = MAILDROP_READ_CAP as u64;
         let mut offset = 0u64;
         let mut buffer = Vec::new();
-        let mut requeue: Vec<u8> = Vec::new();
+        // Undelivered lines are streamed straight back into the queue file
+        // instead of accumulating in a buffer that could grow to the whole
+        // batch. `out` is opened lazily on the first requeued byte, so a fully
+        // delivered batch still leaves no empty `MESSAGES.jsonl` behind.
+        let mut out: Option<fs::File> = None;
+        let mut requeue_failed = false;
         let mut dropped = 0usize;
         let mut oversized = 0usize;
         let mut read_tail = true;
@@ -229,7 +234,9 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
             if complete == 0 {
                 if (buffer.len() as u64) < cap {
                     // EOF on an unterminated line: the sender is mid-write.
-                    requeue.extend_from_slice(&buffer);
+                    if !requeue_bytes(&mut out, &path, &buffer) {
+                        requeue_failed = true;
+                    }
                     offset += buffer.len() as u64;
                     read_tail = false;
                     break;
@@ -260,16 +267,21 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
                 } else if append_to(root, &to, &worker.name, &message).is_ok() {
                     delivered += 1;
                     delivered_here += 1;
-                } else {
-                    requeue.extend_from_slice(raw);
+                } else if !requeue_bytes(&mut out, &path, raw) {
+                    requeue_failed = true;
                 }
             }
             offset += complete as u64;
             if complete < buffer.len() {
-                // A partial line at the end of this window: keep it with its
-                // bytes and let the streamed tail follow it.
-                requeue.extend_from_slice(&buffer[complete..]);
+                // A partial line at the end of this window: stream it back
+                // with its bytes and let the unread tail follow it.
+                if !requeue_bytes(&mut out, &path, &buffer[complete..]) {
+                    requeue_failed = true;
+                }
                 offset += (buffer.len() - complete) as u64;
+                break;
+            }
+            if requeue_failed {
                 break;
             }
         }
@@ -284,36 +296,30 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
                 ),
             );
         }
-        // Write the unread tail back, then stream whatever the parse loop never
-        // reached. Creating the queue for an empty requeue would leave a
-        // durable empty `MESSAGES.jsonl` behind after every delivered message.
+        // Stream whatever the parse loop never reached (the unread tail) after
+        // the requeued lines. `read_tail` is false when the loop already
+        // consumed that tail into a partial line written above, so there is
+        // nothing left to copy in that case.
         let unread = size > offset;
-        let requeued = if requeue.is_empty() && !unread {
-            true
-        } else {
-            match fs::OpenOptions::new().create(true).append(true).open(&path) {
-                Ok(mut out) => {
-                    let wrote = out.write_all(&requeue).is_ok();
-                    let copied = if unread && read_tail {
-                        file.seek(std::io::SeekFrom::Start(offset)).is_ok()
-                            && std::io::copy(&mut file, &mut out).is_ok()
-                    } else if unread {
-                        // The tail was already copied into `requeue` (the
-                        // streaming loop broke on a partial line). Writing
-                        // `requeue` above is the whole requeue; there is
-                        // nothing left to copy, so this is success, not
-                        // failure. Reporting failure here made the caller
-                        // restore the claimed file and re-deliver lines
-                        // already delivered earlier in this same window.
-                        true
-                    } else {
-                        true
-                    };
-                    wrote && copied
+        let mut requeued = !requeue_failed;
+        if requeued && unread && read_tail {
+            if out.is_none() {
+                match fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    Ok(file) => out = Some(file),
+                    Err(_) => requeued = false,
                 }
-                Err(_) => false,
             }
-        };
+            if requeued {
+                let writer = out.as_mut().unwrap();
+                if file.seek(std::io::SeekFrom::Start(offset)).is_err()
+                    || std::io::copy(&mut file, writer).is_err()
+                {
+                    requeued = false;
+                }
+            }
+        }
+        // Close the requeue file before the fallback rename below.
+        drop(out);
         if requeued {
             let _ = fs::remove_file(&claimed);
         } else if delivered_here == 0 {
@@ -346,6 +352,23 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
         }
     }
     delivered
+}
+
+/// Append `bytes` to the requeue file, opening it lazily on first use so a
+/// fully delivered batch leaves no empty `MESSAGES.jsonl` behind. Returns
+/// `false` on the first open or write error, which the caller treats as a
+/// failed requeue.
+fn requeue_bytes(out: &mut Option<fs::File>, path: &Path, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if out.is_none() {
+        match fs::OpenOptions::new().create(true).append(true).open(path) {
+            Ok(file) => *out = Some(file),
+            Err(_) => return false,
+        }
+    }
+    out.as_mut().unwrap().write_all(bytes).is_ok()
 }
 
 /// Move a claimed batch back to the queue path. `false` when even that fails,

@@ -16,7 +16,7 @@
 
 use crate::registry::{self, Worker};
 use crate::term::Terminal;
-use crate::util::{display_safe, display_width, project_state_dir, push_display, state_home};
+use crate::util::{display_safe, project_state_dir, push_display, state_home};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -178,13 +178,12 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     interactive()
 }
 
-/// Clip and pad `text` to exactly `width` display columns, sanitising it first
-/// so a worker's task or name cannot type escape codes onto the master screen.
+/// Clip and pad `text` to exactly `width` display columns. `push_display`
+/// sanitises as it walks (escape sequences dropped, tabs expanded), so the
+/// text is never built twice and the width it returns is the one to pad to.
 fn fit(text: &str, width: usize) -> String {
-    let clean = display_safe(text, false);
-    let mut out = String::new();
-    push_display(&mut out, &clean, width);
-    let used = display_width(&out);
+    let mut out = String::with_capacity(width + 8);
+    let used = push_display(&mut out, text, width);
     for _ in used..width {
         out.push(' ');
     }
@@ -386,6 +385,7 @@ fn interactive() -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::display_width;
 
     #[test]
     fn fit_is_exactly_the_requested_width() {

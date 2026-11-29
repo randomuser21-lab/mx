@@ -1,3 +1,4 @@
+use crate::backend::Backend;
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -190,11 +191,11 @@ impl Health {
 /// One pane as the liveness rules see it, taken from the single
 /// `list-panes -a` snapshot. Indexing panes by session keeps the per-worker
 /// pass a hash hit instead of a rescan of every pane on the server.
-struct Pane {
-    alive: bool,
-    activity: u64,
+pub(crate) struct Pane {
+    pub(crate) alive: bool,
+    pub(crate) activity: u64,
     /// `#{pane_current_command}`, quoted in the "binary is missing" reason.
-    command: Box<str>,
+    pub(crate) command: Box<str>,
 }
 
 /// Judge one worker's pane and record the verdict on the worker itself.
@@ -1190,7 +1191,7 @@ fn start_session(
 #[allow(clippy::too_many_arguments)]
 fn post_session_warnings(
     cfg: &Config,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     session: &str,
     orchestrator: &str,
     kind: crate::harness::HarnessKind,
@@ -1201,8 +1202,12 @@ fn post_session_warnings(
     harness_name: &str,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    if cfg.general.status_hint {
-        let hint = if orchestrator.is_empty() {
+    // The status hint, the prefix return-key binding and (for free-pi) extended
+    // keys are independent session options, so they ride one chained tmux
+    // invocation instead of three forks. The hint and extended keys are
+    // best-effort; only a failed return-key binding is worth a warning.
+    let hint = if cfg.general.status_hint {
+        Some(if orchestrator.is_empty() {
             "  mx | harness session".to_string()
         } else if cfg.general.return_key.trim().is_empty() {
             format!("  mx | return: {}", orchestrator)
@@ -1212,16 +1217,18 @@ fn post_session_warnings(
                 cfg.general.return_key.trim(),
                 orchestrator
             )
-        };
-        tmux.set_status_hint(session, &hint);
-    }
-    if !orchestrator.is_empty() && !cfg.general.return_key.trim().is_empty() {
-        if let Err(e) = tmux.bind_return_key(cfg.general.return_key.trim(), orchestrator) {
-            warnings.push(format!(
-                "could not bind tmux return key: {}",
-                display_safe(&e, false)
-            ));
-        }
+        })
+    } else {
+        None
+    };
+    let return_key = (!orchestrator.is_empty() && !cfg.general.return_key.trim().is_empty())
+        .then(|| (cfg.general.return_key.trim(), orchestrator));
+    let extended_keys = kind == crate::harness::HarnessKind::Freepi;
+    if let Err(e) = tmux.configure_session(session, hint.as_deref(), return_key, extended_keys) {
+        warnings.push(format!(
+            "could not bind tmux return key: {}",
+            display_safe(&e, false)
+        ));
     }
     // A harness whose CLI refuses a positional prompt gets its task typed into
     // the pane instead. Skipped on a resume: the saved conversation already
@@ -1322,7 +1329,7 @@ fn record_prime_identity(
 pub fn spawn(
     root: &Path,
     cfg: &Config,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     request: SpawnRequest,
 ) -> Result<Spawned, String> {
     let name = request.name.trim();
@@ -1600,7 +1607,7 @@ pub fn spawn(
 /// The pending record is removed before the launch — `spawn` refuses a
 /// duplicate name — and put back if the launch fails, so one transient error
 /// does not cost the operator the request.
-pub fn approve(root: &Path, cfg: &Config, tmux: &dyn crate::backend::Backend, name: &str) -> Result<Spawned, String> {
+pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spawned, String> {
     // Hold the lock across the status check and the removal: a concurrent
     // `deny`, or a second `approve`, must not slip in between and launch a
     // record that is no longer pending.
@@ -1974,9 +1981,12 @@ fn settle_any(
     let deadline = std::time::Instant::now() + timeout;
     let mut settled = Vec::new();
     let mut live: Vec<String> = names.to_vec();
+    // The previous pass's listing, recycled so an unchanged record is moved
+    // across instead of re-read and re-parsed on every poll.
+    let mut prev: Option<crate::registry::Listing> = None;
     loop {
-        let mut workers = match crate::registry::list(root) {
-            Ok(workers) => workers,
+        let (pass, mut workers) = match crate::registry::list_snapshot(root, prev.take()) {
+            Ok(crate::registry::Listing { pass, workers }) => (pass, workers),
             // A registry that cannot be read is not an empty one: retrying is
             // the only honest answer, and the deadline still bounds it.
             Err(_) => {
@@ -2004,6 +2014,7 @@ fn settle_any(
         if std::time::Instant::now() >= deadline {
             return (settled, true);
         }
+        prev = Some(crate::registry::Listing { pass, workers });
         std::thread::sleep(Duration::from_millis(250));
     }
 }
@@ -2168,7 +2179,7 @@ pub fn team_spec_from_json(
 pub fn spawn_team(
     root: &Path,
     cfg: &Config,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     requests: Vec<SpawnRequest>,
     budget: StreamBudget,
 ) -> Result<TeamSpawned, String> {
@@ -2380,7 +2391,7 @@ fn settle_timeout(secs: u64) -> Duration {
 fn launch_streaming(
     root: &Path,
     cfg: &Config,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     requests: Vec<SpawnRequest>,
     plan: &StreamPlan,
     timeout: Duration,
@@ -2980,27 +2991,30 @@ pub fn broadcast(
     }
     let all = crate::registry::list(root)?;
     let excluded = exclusion_set(&all, caller);
-    let targets: Vec<Worker> = all.iter().filter(|w| in_scope(scope, w)).cloned().collect();
     let scoped = !matches!(scope, BroadcastScope::All);
-    if scoped && targets.iter().all(|w| excluded.contains(&*w.name)) {
-        return Err(format!("no worker matches {}", scope_label(scope)));
-    }
-    let live: Vec<Worker> = targets
-        .into_iter()
-        .filter(|w| !excluded.contains(&*w.name))
-        .collect();
     let mut delivered: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    // A scanner pass separates the dead first: they cannot come back
-    // while we send, and reporting them with the send results keeps one
-    // failure list.
+    // One pass over the registry replaces the old targets -> live -> sendable
+    // scans (three clones of the worker list): each record is filtered by
+    // scope, then by the caller chain, then by liveness, building the send
+    // queue and the dead-target failure list as it goes. `had_live` records
+    // whether any in-scope target survived the caller chain, which is what the
+    // scoped "no worker matches" guard needs.
     let mut sendable: Vec<Worker> = Vec::new();
-    for w in live {
+    let mut had_live = false;
+    for w in all {
+        if !in_scope(scope, &w) || excluded.contains(&*w.name) {
+            continue;
+        }
+        had_live = true;
         if !tmux_for(&w).session_live(&w.session) {
             failed.push(format!("{}: not running", w.name));
         } else {
             sendable.push(w);
         }
+    }
+    if scoped && !had_live {
+        return Err(format!("no worker matches {}", scope_label(scope)));
     }
     if sendable.is_empty() {
         if scoped {
@@ -3336,6 +3350,23 @@ pub fn refresh_statuses(
     workers: &mut [Worker],
     complete: bool,
 ) -> (Option<String>, std::collections::HashMap<String, u64>) {
+    let (warning, activity, _panes) = refresh_statuses_full(root, cfg, workers, complete);
+    (warning, activity)
+}
+
+/// Like [`refresh_statuses`], but also hands back the per-socket pane snapshot
+/// it already built. A caller that needs liveness (the `wait` loop) reuses it
+/// instead of forking a second `list-panes -a` per socket.
+pub(crate) fn refresh_statuses_full(
+    root: &Path,
+    cfg: Option<&Config>,
+    workers: &mut [Worker],
+    complete: bool,
+) -> (
+    Option<String>,
+    std::collections::HashMap<String, u64>,
+    std::collections::HashMap<String, std::collections::HashMap<Box<str>, Pane>>,
+) {
     use std::collections::{HashMap, HashSet};
     // Sandboxed workers report through a writable channel because their
     // records are read-only. Merge those reports before computing anything.
@@ -3479,7 +3510,7 @@ pub fn refresh_statuses(
         worker.idle = is_idle(worker, idle_timeout_secs, now);
     }
     let activity = pane_activity(workers, &panes);
-    (warning, activity)
+    (warning, activity, panes)
 }
 
 /// `window_activity` per session, taken from the same `list-panes -a` sweep
@@ -3517,7 +3548,7 @@ pub fn prime_snapshot(cfg: &Config, harness_name: &str) -> Option<crate::prime::
 fn respawn_record(
     root: &Path,
     cfg: &Config,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     old: &Worker,
     resume: bool,
     fresh: bool,
@@ -3997,11 +4028,18 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         }
     }
     let mut last_prime_state: HashMap<String, (String, std::time::Instant)> = HashMap::new();
+    // The listing the previous pass produced. Handing it back lets the next
+    // pass move unchanged records across instead of re-reading and re-parsing
+    // every file; a record touched since is read again.
+    let mut prev: Option<crate::registry::Listing> = None;
     loop {
-        let mut workers = crate::registry::list(root)?;
+        let crate::registry::Listing { pass, mut workers } =
+            crate::registry::list_snapshot(root, prev.take())?;
         // Keep the final summary and the pending set on the same statuses the
-        // dashboard and `list` show; a dead pane must not read "running".
-        let _ = refresh_statuses(root, prime_cfg.as_ref(), &mut workers, true);
+        // dashboard and `list` show; a dead pane must not read "running". The
+        // pane snapshot comes back too, so the liveness pass below does not
+        // fork a second `list-panes -a` per socket.
+        let (_, _, panes) = refresh_statuses_full(root, prime_cfg.as_ref(), &mut workers, true);
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &*w.name == name));
             if !unknown.is_empty() && started.elapsed() >= UNKNOWN_NAME_GRACE {
@@ -4026,18 +4064,24 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 .or_insert_with(|| Tmux::new(&socket));
         }
         let mut alive: HashSet<(String, String)> = HashSet::new();
-        for (socket, handle) in &handles {
-            let panes = handle.panes_state().map_err(|e| {
-                format!(
-                    "cannot list tmux panes on socket `{}`: {}",
-                    display_safe(socket, false),
-                    display_safe(&e, false)
-                )
-            })?;
-            for (session, pane) in panes {
-                if !pane.dead {
-                    alive.insert((socket.clone(), session));
+        for (socket, by_session) in &panes {
+            for (session, pane) in by_session {
+                if pane.alive {
+                    alive.insert((socket.clone(), session.to_string()));
                 }
+            }
+        }
+        // A socket the status pass could not reach is a transport failure, not
+        // an empty world: `refresh_statuses_full` leaves an unreachable socket
+        // out of `panes`, so a selected worker on it must fail the wait rather
+        // than read as finished.
+        for w in workers.iter().filter(|w| selected(w)) {
+            let socket = tmux_for(w).socket;
+            if !panes.contains_key(&socket) {
+                return Err(format!(
+                    "cannot list tmux panes on socket `{}`: tmux unavailable",
+                    display_safe(&socket, false)
+                ));
             }
         }
         let pending: Vec<String> = workers
@@ -4106,24 +4150,26 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 }
                 continue;
             }
-            // A failed capture is unknown output, not a stable empty pane.
-            let Some(hash) = handle
-                .capture(&w.session, 40)
-                .ok()
-                .map(|t| crate::util::fnv1a(&crate::util::sanitize_terminal_text(&t)))
-            else {
-                continue;
-            };
-            match last_hash.get(&*w.name) {
-                Some((h, since)) if *h == hash => {
-                    if idle_settle
-                        && now.duration_since(*since) >= std::time::Duration::from_secs(6)
-                    {
-                        settled.push(w.name.clone());
+            // A scoped wait (`idle_settle` false) never settles on a quiet
+            // pane, so the capture and its hash are pure cost there: skip them.
+            if idle_settle {
+                // A failed capture is unknown output, not a stable empty pane.
+                let Some(hash) = handle
+                    .capture(&w.session, 40)
+                    .ok()
+                    .map(|t| crate::util::fnv1a(&crate::util::sanitize_terminal_text(&t)))
+                else {
+                    continue;
+                };
+                match last_hash.get(&*w.name) {
+                    Some((h, since)) if *h == hash => {
+                        if now.duration_since(*since) >= std::time::Duration::from_secs(6) {
+                            settled.push(w.name.clone());
+                        }
                     }
-                }
-                _ => {
-                    last_hash.insert(w.name.to_string(), (hash, now));
+                    _ => {
+                        last_hash.insert(w.name.to_string(), (hash, now));
+                    }
                 }
             }
         }
@@ -4218,6 +4264,8 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 summary.join(", ")
             ));
         }
+        // Hand the (refreshed) listing back for the next pass to recycle.
+        prev = Some(crate::registry::Listing { pass, workers });
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
 }
@@ -4235,18 +4283,16 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
 /// stayed parked in the composer; the wide gap and the confirming second Enter
 /// (an empty composer ignores it) are what make the launch deliver itself.
 fn deliver_task_by_keys(
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     session: &str,
     text: &str,
     kind: crate::harness::HarnessKind,
 ) -> Result<Vec<String>, String> {
     use std::time::Duration;
     wait_for_pane_ready(tmux, session);
-    // free-pi prints "extended-keys is off" when tmux cannot carry its modified
-    // keys. Plain Enter still works, but the option is cheap and best-effort.
-    if kind == crate::harness::HarnessKind::Freepi {
-        tmux.enable_extended_keys(session);
-    }
+    // free-pi's `extended-keys` is set by `configure_session` at launch (it is
+    // best-effort and only needs to be on before the TUI paints), so it is not
+    // a separate fork here.
     // Newlines travel as one bracketed paste. That is the readable form, but a
     // harness that cannot finish a paste would never see the Enter.
     let payload = if kind.multiline_keys() {
@@ -4486,6 +4532,9 @@ pub fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker
     // line in the worker's maildrop (see `messages::append`).
     let locate = || -> Result<(Tmux, Box<str>, Worker), String> {
         let agent = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
+        // Delivery to a settled worker is legal - it must not revive it - so the
+        // gate is pane liveness, not the record's status: a `done` worker whose
+        // session is still up must still receive the text.
         let target = tmux_for(&agent);
         if !target.session_live(&agent.session) {
             return Err(format!(

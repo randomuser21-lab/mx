@@ -58,10 +58,17 @@ impl HarnessKind {
     /// custom harness that happens to be called `omp-local` would otherwise
     /// inherit OMP's flags in silence.
     pub fn from_name(name: &str) -> Self {
-        let lower = name.to_ascii_lowercase();
-        if let Some(kind) = Self::exact(&lower) {
+        // Hot path: an exact built-in name. `eq_ignore_ascii_case` matches
+        // without the `to_ascii_lowercase` allocation this used to do for
+        // every worker on every dashboard tick, and it returns before the
+        // alias scan below.
+        if let Some(kind) = Self::exact(name) {
             return kind;
         }
+        // Alias by naming convention (`prime-fast`, `omp_local`): rare, and it
+        // needs case-folding for the boundary scan, so the allocation lives
+        // here off the hot path rather than on every call.
+        let lower = name.to_ascii_lowercase();
         for known in BUILTINS {
             let prefixed = lower
                 .strip_prefix(known)
@@ -78,22 +85,36 @@ impl HarnessKind {
         Self::Custom
     }
 
-    fn exact(lower: &str) -> Option<Self> {
-        match lower {
-            "claude" => Some(Self::Claude),
-            "codex" => Some(Self::Codex),
-            "prime" => Some(Self::Prime),
-            "omp" => Some(Self::Omp),
-            "pi" => Some(Self::Pi),
-            // free-pi is a Pi fork, but it parses its own argv before Pi ever
-            // sees it, so it is not Pi and must not inherit Pi's launch flags.
-            "freepi" | "free-pi" | "free_pi" => Some(Self::Freepi),
-            "freebuff" => Some(Self::Freebuff),
-            "fx" => Some(Self::Fx),
-            "jcode" | "j-code" | "j_code" => Some(Self::Jcode),
-            "opencode" | "open-code" | "open_code" => Some(Self::Opencode),
-            "unharnessed" | "un-harnessed" | "un_harnessed" => Some(Self::Unharnessed),
-            _ => None,
+    fn exact(name: &str) -> Option<Self> {
+        // Allocation-free, case-insensitive exact match. The `eq` closure lets
+        // each arm read as a plain name while still folding case.
+        let eq = |candidate: &str| name.eq_ignore_ascii_case(candidate);
+        if eq("claude") {
+            Some(Self::Claude)
+        } else if eq("codex") {
+            Some(Self::Codex)
+        } else if eq("prime") {
+            Some(Self::Prime)
+        } else if eq("omp") {
+            Some(Self::Omp)
+        } else if eq("pi") {
+            Some(Self::Pi)
+        // free-pi is a Pi fork, but it parses its own argv before Pi ever
+        // sees it, so it is not Pi and must not inherit Pi's launch flags.
+        } else if eq("freepi") || eq("free-pi") || eq("free_pi") {
+            Some(Self::Freepi)
+        } else if eq("freebuff") {
+            Some(Self::Freebuff)
+        } else if eq("fx") {
+            Some(Self::Fx)
+        } else if eq("jcode") || eq("j-code") || eq("j_code") {
+            Some(Self::Jcode)
+        } else if eq("opencode") || eq("open-code") || eq("open_code") {
+            Some(Self::Opencode)
+        } else if eq("unharnessed") || eq("un-harnessed") || eq("un_harnessed") {
+            Some(Self::Unharnessed)
+        } else {
+            None
         }
     }
 

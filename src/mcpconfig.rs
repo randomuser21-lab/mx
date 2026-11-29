@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::registry::{self, Json};
 use crate::util::{atomic_write, display_safe};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub fn mx_binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mx"))
@@ -42,12 +43,19 @@ fn js_string_literal(value: &str) -> String {
 /// as its sentinel. This is what the repository commits: it carries the rule a
 /// model reads while deciding, and it survives a spawn without mx rewriting the
 /// tracked file with a machine-specific path.
-fn omp_extension_rule_body() -> String {
-    include_str!("../tools/mx-omp.ts").replacen(
-        "__MX_CAPABILITY_RULE__",
-        &js_string_literal(&crate::mcpconfig::capability_rule_paragraph()),
-        1,
-    )
+fn omp_extension_rule_body() -> &'static str {
+    // The 24 KB template with the canonical rule injected never changes for the
+    // life of the process, so build it once and hand out a borrow: callers no
+    // longer re-include and re-copy the template on every spawn.
+    static BODY: OnceLock<String> = OnceLock::new();
+    BODY.get_or_init(|| {
+        include_str!("../tools/mx-omp.ts").replacen(
+            "__MX_CAPABILITY_RULE__",
+            &js_string_literal(&crate::mcpconfig::capability_rule_paragraph()),
+            1,
+        )
+    })
+    .as_str()
 }
 
 /// The OMP extension text with the binary path and the canonical capability
@@ -55,8 +63,25 @@ fn omp_extension_rule_body() -> String {
 /// guard inside the next line must keep its sentinel, otherwise the comparison
 /// always matches and the fallback never fires.
 fn omp_extension_body(mx: &str) -> String {
-    let body = omp_extension_rule_body().replacen("__MX_BIN__", &js_string_literal(mx), 1);
-    format!("{}\n{}", extension_fingerprint(), body)
+    // Assemble the fingerprint, the cached rule body and the binary path into a
+    // single buffer: one allocation instead of a `replacen` copy of the 24 KB
+    // body plus a `format!` copy. Only the first `__MX_BIN__` is substituted,
+    // matching `replacen(_, _, 1)`.
+    let body = omp_extension_rule_body();
+    let bin = js_string_literal(mx);
+    let fp = extension_fingerprint();
+    let mut out = String::with_capacity(fp.len() + 1 + body.len() + bin.len());
+    out.push_str(&fp);
+    out.push('\n');
+    match body.find("__MX_BIN__") {
+        Some(pos) => {
+            out.push_str(&body[..pos]);
+            out.push_str(&bin);
+            out.push_str(&body[pos + "__MX_BIN__".len()..]);
+        }
+        None => out.push_str(body),
+    }
+    out
 }
 
 /// The extension text for a copy the repository tracks: the fingerprint and the
@@ -74,15 +99,20 @@ fn omp_extension_tracked_body() -> String {
 /// change the text — and nothing else, so the marker does not depend on where
 /// the binary happens to live.
 fn extension_fingerprint() -> String {
-    let seeded = format!(
-        "{}\u{0}{}",
-        include_str!("../tools/mx-omp.ts"),
-        crate::mcpconfig::capability_rule_paragraph()
-    );
-    format!(
-        "// mx-extension-schema: {:016x}",
-        crate::util::fnv1a(&seeded)
-    )
+    // The hash covers the template and the injected rule, both fixed for the
+    // process, so compute it once instead of re-including the 24 KB template
+    // and re-hashing it on every call.
+    static FINGERPRINT: OnceLock<String> = OnceLock::new();
+    FINGERPRINT
+        .get_or_init(|| {
+            let seeded = format!(
+                "{}\u{0}{}",
+                include_str!("../tools/mx-omp.ts"),
+                crate::mcpconfig::capability_rule_paragraph()
+            );
+            format!("// mx-extension-schema: {:016x}", crate::util::fnv1a(&seeded))
+        })
+        .clone()
 }
 
 /// True when the installed copy is the text this binary would write. A file
@@ -2988,9 +3018,25 @@ pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) 
         }
     }
     let mut out = kept.join("\n");
-    // Collapse the blank runs introduced by removing the old table.
-    while out.contains("\n\n\n") {
-        out = out.replace("\n\n\n", "\n\n");
+    // Collapse the blank runs introduced by removing the old table in a single
+    // pass: keep at most two consecutive newlines, dropping the rest. This is
+    // equivalent to repeatedly replacing "\n\n\n" with "\n\n" without the
+    // quadratic re-scan of the whole buffer each round.
+    {
+        let mut collapsed = String::with_capacity(out.len());
+        let mut run = 0u32;
+        for ch in out.chars() {
+            if ch == '\n' {
+                run += 1;
+                if run <= 2 {
+                    collapsed.push(ch);
+                }
+            } else {
+                run = 0;
+                collapsed.push(ch);
+            }
+        }
+        out = collapsed;
     }
     out.push_str("\n\n");
     out.push_str(mcp_block.trim_start_matches('\n').trim_end());

@@ -17,6 +17,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often a running child is reaped while waiting for it to exit. The old
+/// 20 ms granularity added up to 20 ms of latency to every roster command that
+/// finishes just after a poll; 2 ms keeps the dashboard responsive without a
+/// busy spin (the loop sleeps only while the child is still running).
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const SNAPSHOT_TTL: Duration = Duration::from_secs(2);
 /// Creation-time tolerance. A session file can be written just before tmux
@@ -29,6 +34,9 @@ pub struct SessionRow {
     pub session_id: String,
     pub session_file: PathBuf,
     pub active_session_id: Option<String>,
+    /// The raw `cwd` as the daemon reported it. Production compares
+    /// `cwd_canon`; the unit tests pin the parsed value.
+    #[allow(dead_code)]
     pub cwd: PathBuf,
     pub lifecycle: String,
     pub activity: String,
@@ -38,6 +46,13 @@ pub struct SessionRow {
     /// True for a row returned by `sessions --json`, which is a resident
     /// daemon worker. `list --all --json` also includes saved/archived rows.
     pub resident: bool,
+    /// `session_file` canonicalized once at parse time. Identity matching and
+    /// roster merging compare this instead of re-running `canonicalize` (two
+    /// syscalls) for every resident x catalog pair on every load.
+    pub session_file_canon: PathBuf,
+    /// `cwd` canonicalized once at parse time so discovery does not canonicalize
+    /// the same row directory on every spawn poll.
+    pub cwd_canon: PathBuf,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -103,13 +118,17 @@ impl Snapshot {
         if session_id.is_none() && session_file.is_none() {
             return None;
         }
+        // The worker's file is not a parsed row, so canonicalize it once here
+        // rather than once per row; the row side is already cached.
+        let target_canon = session_file.map(canonical);
         let found: Vec<&SessionRow> = self
             .rows
             .iter()
             .filter(|row| {
                 let id_match = session_id.is_some_and(|id| row.session_id == id);
-                let file_match =
-                    session_file.is_some_and(|file| same_path(&row.session_file, file));
+                let file_match = target_canon
+                    .as_ref()
+                    .is_some_and(|target| &row.session_file_canon == target);
                 id_match || file_match
             })
             .collect();
@@ -119,7 +138,7 @@ impl Snapshot {
         // duplicate is reduced before ambiguity is judged.
         if found.iter().skip(1).any(|other| {
             !(other.session_id == first.session_id
-                || same_path(&other.session_file, &first.session_file))
+                || other.session_file_canon == first.session_file_canon)
         }) {
             return None;
         }
@@ -150,7 +169,7 @@ impl Snapshot {
             if !row.resident {
                 continue;
             }
-            if canonical(&row.cwd) != worker_dir {
+            if row.cwd_canon != worker_dir {
                 continue;
             }
             if claimed.contains(&row.session_id)
@@ -249,11 +268,17 @@ fn parse_rows(text: &str, resident: bool) -> Result<Vec<SessionRow>, String> {
             .and_then(Json::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
+        let session_file = PathBuf::from(session_file);
+        let cwd = PathBuf::from(field(fields, "cwd").and_then(Json::as_str).unwrap_or(""));
+        // Canonicalize once here so the per-row comparisons in `row_for`,
+        // `merge_rows` and `discover` never touch the filesystem again.
+        let session_file_canon = canonical(&session_file);
+        let cwd_canon = canonical(&cwd);
         rows.push(SessionRow {
             session_id: session_id.to_string(),
-            session_file: PathBuf::from(session_file),
+            session_file,
             active_session_id,
-            cwd: PathBuf::from(field(fields, "cwd").and_then(Json::as_str).unwrap_or("")),
+            cwd,
             lifecycle: field(fields, "lifecycle")
                 .and_then(Json::as_str)
                 .unwrap_or("live")
@@ -272,6 +297,8 @@ fn parse_rows(text: &str, resident: bool) -> Result<Vec<SessionRow>, String> {
                 .and_then(Json::as_str)
                 .map(str::to_string),
             resident,
+            session_file_canon,
+            cwd_canon,
         });
     }
     Ok(rows)
@@ -285,7 +312,7 @@ fn merge_rows(resident: Vec<SessionRow>, catalog: Vec<SessionRow>) -> Vec<Sessio
     let mut rows = catalog;
     for row in resident {
         if let Some(existing) = rows.iter_mut().find(|r| {
-            r.session_id == row.session_id || same_path(&r.session_file, &row.session_file)
+            r.session_id == row.session_id || r.session_file_canon == row.session_file_canon
         }) {
             // The resident row is fresher for routing and activity. Keep
             // catalog-only metadata when the resident row omitted it.
@@ -484,7 +511,7 @@ fn run_child(mut command: Command, timeout: Duration) -> Result<ChildOutput, Str
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(POLL_INTERVAL);
             }
             Ok(None) => {
                 let _ = child.kill();
@@ -523,10 +550,6 @@ fn read_all(mut reader: impl Read) -> String {
 
 fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    a == b || canonical(a) == canonical(b)
 }
 
 /// Parse the timestamp Prime writes (`2026-11-12T20:58:32.810Z`). Date math is
@@ -794,6 +817,8 @@ mod tests {
             attached_clients: 0,
             created: None,
             resident: true,
+            session_file_canon: PathBuf::from("/tmp/s"),
+            cwd_canon: PathBuf::from("/p"),
         };
         assert_eq!(
             status_for_row(&live("working", false), false),

@@ -155,7 +155,10 @@ fn add(total: &mut Cost, one: Cost) {
 
 /// Count one worker's two channels, starting from what the previous pass knew.
 fn scan_one(root: &Path, worker: &Worker, previous: Channels) -> (Channels, Cost) {
-    let (outbox, outbox_cost) = count(&inbox::outbox_path(worker), previous.outbox);
+    // Borrow the worker's name for the outbox path instead of allocating a
+    // component `String` per worker per pass (see `inbox::outbox_path_into`).
+    let (outbox, outbox_cost) =
+        count(&inbox::outbox_path_into(&worker.name, &worker.dir), previous.outbox);
     let (messages, messages_cost) =
         count(&messages::log_path(root, &worker.name), previous.messages);
     let mut cost = Cost::default();

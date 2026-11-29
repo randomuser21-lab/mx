@@ -27,9 +27,9 @@ pub enum Screen {
     ConfirmDelete(String),
     /// The `?` key map. An overlay that owns the screen, like the confirms.
     Help,
-    /// The project's `mx.log`, read once when it opened. Scrolls like the
-    /// preview: the box is a window on text that is already in memory, so
-    /// nothing stats or tails the file while the overlay is up.
+    /// The project's `mx.log`, read once when it opened: the box is a window
+    /// on text that is already in memory, so nothing stats or tails the file
+    /// while the overlay is up.
     Log,
 }
 
@@ -39,29 +39,8 @@ pub struct App {
     pub workers: Vec<Worker>,
     pub selected: usize,
     pub screen: Screen,
-    pub preview: String,
-    /// How far back from the tail of `preview` the pane is parked, in lines.
-    /// Zero means "follow": the newest capture line sits on the last row.
-    /// Measured from the tail rather than from the top because a capture is
-    /// always a tail window of the session — the same distance therefore keeps
-    /// the same text under a parked view when new output arrives.
-    pub preview_scroll: usize,
-    pub preview_for: String,
-    /// `window_activity` of the pane the preview was captured from, so an
-    /// unchanged value lets the dashboard skip the capture.
-    pub preview_activity: Option<u64>,
-    /// When that stamp was last read. The preview re-captures on a slow
-    /// cadence even when the stamp is unchanged, because `window_activity`
-    /// has one-second resolution.
-    pub preview_activity_at: Option<std::time::Instant>,
     /// `window_activity` per session, from the refresh pass's `list-panes -a`.
-    /// The preview reads the selected worker's stamp from here instead of
-    /// forking `display-message` once a tick.
     pub pane_activity: std::collections::HashMap<String, u64>,
-    /// A capture the helper thread is working on: the session it is for and
-    /// the preview length when it was asked for, so `after_capture` can keep
-    /// a parked view on the same text. `None` when nothing is in flight.
-    pub preview_pending: Option<(String, usize)>,
     pub toast: Option<(String, u64)>,
     pub orchestrator: String,
     pub quit: bool,
@@ -76,16 +55,15 @@ pub struct App {
     /// the overlay is closed, so a dismissal frees it.
     pub log: Vec<String>,
     /// How far back from the tail of `log` the overlay is parked, in lines.
-    /// Same tail-relative convention as `preview_scroll`.
     pub log_scroll: usize,
     /// Absolute line count of each worker's channels, as the refresh thread
     /// last measured them. Filled by the loop, never by `compose`.
     pub feed: HashMap<String, u64>,
-    /// The count the dashboard has already shown for each worker: opening a
-    /// worker in the preview raises it to `feed`, which clears the badge.
+    /// The count the dashboard has already shown for each worker: viewing a
+    /// worker raises it to `feed`, which clears the badge.
     pub seen: HashMap<String, u64>,
     /// True while keystrokes go to the selected worker's pane instead of the
-    /// dashboard: the preview becomes a terminal you can type into.
+    /// dashboard: the worker's session becomes a terminal you can type into.
     pub input: bool,
 }
 
@@ -216,8 +194,7 @@ pub struct Refresh {
     pub warning: Option<String>,
     /// Channel line counts, measured by the refresh thread's `feed::Counter`.
     pub feed: Vec<crate::feed::Feed>,
-    /// `window_activity` per session, so the preview needs no tmux call of
-    /// its own.
+    /// `window_activity` per session, from the refresh pass's `list-panes -a`.
     pub activity: std::collections::HashMap<String, u64>,
 }
 
@@ -286,8 +263,8 @@ pub fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
     }
 }
 
-/// The preview is showing this worker: everything it has written so far is now
-/// read, so its badge clears, the way an opened inbox stops being unread.
+/// This worker has been viewed: everything it has written so far is now read,
+/// so its badge clears, the way an opened inbox stops being unread.
 pub fn mark_viewed(app: &mut App, name: &str) {
     if let Some(lines) = app.feed.get(name).copied() {
         app.seen.insert(name.to_string(), lines);
@@ -338,18 +315,6 @@ impl Frame {
             self.rows[row] = text;
         }
     }
-
-    /// Compose one body row from its two panes: the list, a faint rule, the
-    /// preview. Each half is already padded to its own width, so the row comes
-    /// out exactly `width` columns wide.
-    fn put_panes(&mut self, row: usize, left: String, right: String) {
-        let mut text = left;
-        text.push_str(FAINT);
-        text.push_str("│ ");
-        text.push_str(RESET);
-        text.push_str(&right);
-        self.put(row, text);
-    }
 }
 
 /// For each worker, the ancestor chain, whether it is the last child at each
@@ -370,7 +335,6 @@ fn matches_filter(worker: &Worker, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    let needle = needle.to_lowercase();
     [
         &*worker.name,
         &*worker.harness,
@@ -378,7 +342,7 @@ fn matches_filter(worker: &Worker, needle: &str) -> bool {
         &*worker.task,
     ]
     .iter()
-    .any(|field| field.to_lowercase().contains(&needle))
+    .any(|field| field.to_lowercase().contains(needle))
 }
 
 /// Indices of the workers passing the filter, in list order. `None` when no
@@ -387,11 +351,14 @@ fn shown_indices(app: &App) -> Option<Vec<usize>> {
     if app.filter.text.is_empty() {
         return None;
     }
+    // Lowercase the needle once, not once per worker: at N=1000 the old
+    // per-call `to_lowercase` was a thousand short Strings per frame.
+    let needle = app.filter.text.to_lowercase();
     Some(
         app.workers
             .iter()
             .enumerate()
-            .filter(|(_, w)| matches_filter(w, &app.filter.text))
+            .filter(|(_, w)| matches_filter(w, &needle))
             .map(|(i, _)| i)
             .collect(),
     )
@@ -399,8 +366,8 @@ fn shown_indices(app: &App) -> Option<Vec<usize>> {
 
 /// Keep `selected` on the same record while it stays visible; once it does
 /// not, snap to the nearest visible worker after it, then before it. An
-/// empty visible set leaves `selected` alone — the preview shows the
-/// no-match hint instead of a worker.
+/// empty visible set leaves `selected` alone — the list shows the no-match
+/// hint instead of a worker.
 fn snap_into(selected: &mut usize, workers_len: usize, shown: &[usize]) {
     if shown.is_empty() {
         *selected = (*selected).min(workers_len.saturating_sub(1));
@@ -430,27 +397,9 @@ pub fn snap_selection(app: &mut App) {
     select(app, next);
 }
 
-/// Forget the capture: the session the preview was taken from is gone, or the
-/// record behind it changed. Clears the parked offset too, so a later capture
-/// opens at the live tail instead of at an offset that meant something about
-/// the previous text.
-pub fn invalidate_preview(app: &mut App) {
-    app.preview_for.clear();
-    app.preview_activity = None;
-    app.preview_activity_at = None;
-    app.preview_scroll = 0;
-    // A capture already in flight describes the text being forgotten; its
-    // answer is dropped by the session check in `drain`.
-    app.preview_pending = None;
-}
-
-/// Point the dashboard at another worker. Moving the selection is the moment
-/// the preview stops being about the same text, so the parked offset resets to
-/// the tail; every caller goes through here so no path can forget it.
+/// Point the dashboard at another worker. Every navigation path goes through
+/// here so the selection moves in one place.
 pub fn select(app: &mut App, index: usize) {
-    if app.selected != index {
-        app.preview_scroll = 0;
-    }
     app.selected = index;
 }
 
@@ -506,7 +455,12 @@ fn jump_selection(app: &mut App, last: bool) {
 /// parent is hidden becomes a root-level row — keeping the parent chain
 /// visible would fight the filter, and a broken guide column reads worse
 /// than a shallower tree.
-fn tree_rows_filtered(workers: &[Worker], shown: &[usize]) -> Vec<TreeRow> {
+fn tree_rows_filtered(
+    workers: &[Worker],
+    shown: &[usize],
+    start: usize,
+    end: usize,
+) -> Vec<TreeRow> {
     use std::collections::HashMap;
     let mut index: HashMap<&str, usize> = HashMap::with_capacity(shown.len());
     for &i in shown {
@@ -523,7 +477,8 @@ fn tree_rows_filtered(workers: &[Worker], shown: &[usize]) -> Vec<TreeRow> {
             last_child[i] = false;
         }
     }
-    shown
+    // Only the visible window `[start, end)` of the shown set needs a row.
+    shown[start..end]
         .iter()
         .map(|&i| {
             let worker = &workers[i];
@@ -551,116 +506,6 @@ fn tree_rows_filtered(workers: &[Worker], shown: &[usize]) -> Vec<TreeRow> {
         .collect()
 }
 
-/// Where the task and output sections land inside the preview body.
-#[derive(Clone, Copy)]
-struct PreviewPlan {
-    /// Row of the TASK rule, or 0 when the pane is too short for a body.
-    task_rule: usize,
-    /// First row past the task lines.
-    task_limit: usize,
-    /// Row of the OUTPUT rule, or 0 when the pane is too short for output.
-    output_rule: usize,
-    /// Capture lines the output section fits at once.
-    available: usize,
-}
-
-/// Capture lines the preview pane can show right now.
-///
-/// The painter computes this from the pane it was handed; key handling runs one
-/// step earlier, so it recomputes the same split from `App.size` and the
-/// selected record. Keeping one formula for both is what stops a scroll key from
-/// parking the view past the end of the buffer.
-pub fn preview_window(app: &App) -> usize {
-    // `compose` gives the preview pane `height - 3` rows: the header, the rule
-    // under it, and the key bar are outside it.
-    let body = app.size.1.saturating_sub(3);
-    match app.workers.get(app.selected) {
-        Some(agent) => preview_plan(agent, body).available.max(1),
-        None => 24,
-    }
-}
-
-/// True when the preview pane shows a capture rather than a hint. A filter
-/// that hides the selected worker (or matches nothing) replaces the pane with
-/// help text, so there is no window to scroll.
-pub fn preview_shown(app: &App) -> bool {
-    let selected = app.selected.min(app.workers.len().saturating_sub(1));
-    let Some(worker) = app.workers.get(selected) else {
-        return false;
-    };
-    // Same test the shown set uses, without building it: this runs per frame
-    // from the footer.
-    app.filter.text.is_empty() || matches_filter(worker, &app.filter.text)
-}
-
-/// Lines in the current capture.
-pub fn preview_len(app: &App) -> usize {
-    app.preview.lines().count()
-}
-
-/// Furthest the view can be parked from the tail: everything older than one
-/// windowful.
-pub fn max_preview_scroll(app: &App) -> usize {
-    preview_len(app).saturating_sub(preview_window(app))
-}
-
-/// True when the capture is longer than the pane, i.e. scrolling does something.
-pub fn preview_scrollable(app: &App) -> bool {
-    preview_shown(app) && max_preview_scroll(app) > 0
-}
-
-/// Scroll the preview by whole pages. Positive pages walk into the past (the
-/// PageUp direction), negative pages walk back towards the live tail.
-pub fn scroll_preview(app: &mut App, pages: i32) {
-    if !preview_shown(app) {
-        return;
-    }
-    let page = preview_window(app).max(1);
-    let step = page.saturating_mul(pages.unsigned_abs() as usize);
-    let max = max_preview_scroll(app);
-    // A capture can shrink under a parked view (the session was restarted, or
-    // a worker moved and `preview_plan` grew), which leaves the stored offset
-    // past the new end. Clamp before applying the step so the first key press
-    // from a stale offset moves the view rather than landing beyond it.
-    let current = app.preview_scroll.min(max);
-    app.preview_scroll = if pages >= 0 {
-        current.saturating_add(step).min(max)
-    } else {
-        current.saturating_sub(step)
-    };
-}
-
-/// Park the view on the oldest captured line.
-pub fn scroll_preview_start(app: &mut App) {
-    if !preview_shown(app) {
-        return;
-    }
-    app.preview_scroll = max_preview_scroll(app);
-}
-
-/// Return to the live tail: follow mode.
-pub fn scroll_preview_end(app: &mut App) {
-    if !preview_shown(app) {
-        return;
-    }
-    app.preview_scroll = 0;
-}
-
-/// Re-park the view after a new capture landed in `app.preview`.
-///
-/// `before` is `preview_len` taken just before the capture replaced the text.
-/// The offset counts back from the tail, so a parked view adds the lines the
-/// capture gained to stay on the same text, while a view already at the tail
-/// stays at zero and follows the new output.
-pub fn after_capture(app: &mut App, before: usize) {
-    if app.preview_scroll > 0 {
-        let after = preview_len(app);
-        app.preview_scroll = app
-            .preview_scroll
-            .saturating_add(after.saturating_sub(before));
-    }
-}
-/// Lines the log overlay loads. `log::read_tail` runs once when the overlay
 /// opens, so this is a read budget for that one call, never a per-frame one.
 pub const LOG_LINES: usize = 200;
 
@@ -730,7 +575,7 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         return None;
     }
     app.selected = app.selected.min(app.workers.len().saturating_sub(1));
-    // Typing mode: the preview is the worker's terminal. Esc is the only key
+    // Typing mode: keystrokes go to the worker's session. Esc is the only key
     // the dashboard keeps, so there is always a way out; CtrlC goes to the
     // session, where it usually interrupts the running job.
     if app.input {
@@ -829,25 +674,6 @@ fn handle_browse_key(app: &mut App, key: Key) -> Option<Action> {
         }
         Key::Char('G') => {
             jump_selection(app, true);
-            None
-        }
-        // Home/End walk the capture, not the list: `g`/`G` already cover
-        // the two ends of the list, and once a capture is longer than the
-        // pane, the ends a reader asks for are the ends of the text.
-        Key::Home => {
-            scroll_preview_start(app);
-            None
-        }
-        Key::End => {
-            scroll_preview_end(app);
-            None
-        }
-        Key::PageUp => {
-            scroll_preview(app, 1);
-            None
-        }
-        Key::PageDown => {
-            scroll_preview(app, -1);
             None
         }
         Key::Char('n') => {
@@ -1207,13 +1033,7 @@ mod tests {
             workers: Vec::new(),
             selected: 0,
             screen,
-            preview: String::new(),
-            preview_scroll: 0,
-            preview_for: String::new(),
-            preview_activity: None,
-            preview_activity_at: None,
             pane_activity: std::collections::HashMap::new(),
-            preview_pending: None,
             toast: None,
             orchestrator: String::new(),
             quit: false,
@@ -1445,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_shows_the_objective_it_belongs_to() {
+    fn the_list_header_counts_objectives() {
         let mut app = app_with(Screen::Browse);
         app.workers.push(crate::registry::Worker {
             name: "w".into(),
@@ -1473,11 +1293,6 @@ mod tests {
             idle: false,
         });
         let frame = frame_text(&app, 100, 30, false);
-        // Styling splits the label from the slug, so assert on the parts.
-        assert!(
-            frame.contains("objective ") && frame.contains("de-risk-mx"),
-            "the preview must name the shared objective\n{frame}"
-        );
         let plain = strip_escapes(&frame);
         assert!(
             plain.contains("1 objective"),
@@ -1513,204 +1328,6 @@ mod tests {
                 frame.contains("saved") || frame.contains("av"),
                 "toast missing at width {width}\n{frame}"
             );
-        }
-    }
-
-    /// Captured pane text reaches the preview row through `push_data`, so a
-    /// tab in the output is expanded before it is measured: the row stays
-    /// exactly `width` and holds no control character the terminal could act
-    /// on.
-    #[test]
-    fn preview_rows_hold_no_tab_or_carriage_return() {
-        let mut app = filter_app(vec![worker_named("alpha", "running")]);
-        app.preview = "line one\twith a tab\rline two 中文 🚀".to_string();
-        app.preview_for = app.workers[0].session.clone().into();
-        // Below 48x12 `compose` short-circuits to the "need 48x12" notice.
-        for width in [48, 80, 150] {
-            let frame = compose(&app, width, 24);
-            let mut saw_output = false;
-            for row in 0..24 {
-                let plain = strip_escapes(frame.row(row));
-                assert_eq!(
-                    display_width(&plain),
-                    width,
-                    "row {row} at {width}: {plain:?}"
-                );
-                assert!(!plain.contains('\t'), "row {row} kept a tab: {plain:?}");
-                assert!(
-                    !plain.contains('\r'),
-                    "row {row} kept a carriage return: {plain:?}"
-                );
-                if plain.contains("line one") {
-                    saw_output = true;
-                    assert!(
-                        plain.contains("line one    with a tab"),
-                        "tab was not expanded to four columns: {plain:?}"
-                    );
-                }
-            }
-            assert!(saw_output, "preview output never reached a row at {width}");
-        }
-    }
-
-    /// A capture longer than the pane: `lines 1..=120`.
-    fn long_capture() -> String {
-        (1..=120)
-            .map(|n| format!("line {n}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn scrolled_app(lines: usize, scroll: usize, size: (usize, usize)) -> App {
-        let mut app = filter_app(vec![worker_named("alpha", "running")]);
-        app.size = size;
-        app.preview = long_capture();
-        app.preview_scroll = scroll.min(lines);
-        app.preview_for = app.workers[0].session.to_string();
-        app
-    }
-
-    #[test]
-    fn preview_scroll_clamps_at_both_ends() {
-        let mut app = scrolled_app(120, 0, (80, 24));
-        let window = preview_window(&app);
-        let max = max_preview_scroll(&app);
-        assert!(window > 0 && max > 0, "fixture must not fit the capture");
-        for _ in 0..(max / window + 3) {
-            handle_key(&mut app, Key::PageUp);
-        }
-        assert_eq!(app.preview_scroll, max, "page up stops at the oldest line");
-        // A stale offset (the capture shrank under a parked view) is clamped
-        // first, so one page-down from "past the end" lands one page below the
-        // end rather than wrapping or doing nothing.
-        app.preview_scroll = usize::MAX;
-        handle_key(&mut app, Key::PageDown);
-        assert_eq!(
-            app.preview_scroll,
-            max.saturating_sub(window),
-            "a wild offset is clamped before the step is applied"
-        );
-        app.preview_scroll = max;
-        for _ in 0..(max / window + 3) {
-            handle_key(&mut app, Key::PageDown);
-        }
-        assert_eq!(app.preview_scroll, 0, "page down stops at the live tail");
-        handle_key(&mut app, Key::Home);
-        assert_eq!(app.preview_scroll, max, "home parks on the oldest line");
-        handle_key(&mut app, Key::End);
-        assert_eq!(app.preview_scroll, 0, "end returns to the tail");
-    }
-
-    #[test]
-    fn a_short_capture_does_not_scroll() {
-        let mut app = filter_app(vec![worker_named("alpha", "running")]);
-        app.size = (80, 24);
-        app.preview = "one\ntwo\nthree".to_string();
-        assert!(!preview_scrollable(&app));
-        handle_key(&mut app, Key::PageUp);
-        assert_eq!(app.preview_scroll, 0, "nothing to walk back to");
-        assert!(
-            !footer_keys(&app, 200).contains("pgup"),
-            "scroll keys stay off the bar when the capture fits"
-        );
-    }
-
-    #[test]
-    fn changing_the_selection_returns_the_view_to_the_tail() {
-        let mut app = scrolled_app(120, 40, (80, 24));
-        app.workers.push(worker_named("beta", "done"));
-        assert!(app.preview_scroll > 0);
-        handle_key(&mut app, Key::Down);
-        assert_eq!(app.selected, 1);
-        assert_eq!(app.preview_scroll, 0, "the new worker starts at its tail");
-        app.preview_scroll = 30;
-        handle_key(&mut app, Key::Up);
-        assert_eq!(app.selected, 0);
-        assert_eq!(app.preview_scroll, 0);
-        // The same record re-selected is not a change: only a real move resets.
-        app.preview_scroll = 12;
-        handle_key(&mut app, Key::Up);
-        assert_eq!(app.selected, 0);
-        assert_eq!(app.preview_scroll, 12, "a clamped no-op keeps the view");
-    }
-
-    #[test]
-    fn a_parked_view_holds_its_text_while_a_tail_view_follows() {
-        // Parked: 30 lines off the tail, then a capture that gained 5 lines.
-        let mut app = scrolled_app(120, 30, (80, 24));
-        let before = preview_len(&app);
-        app.preview
-            .push_str("\nline 121\nline 122\nline 123\nline 124\nline 125");
-        after_capture(&mut app, before);
-        assert_eq!(
-            app.preview_scroll, 35,
-            "the offset grew by the lines the capture gained, so the same text stays put"
-        );
-        // Following: at the tail, the newest line stays on the last row.
-        let mut app = scrolled_app(120, 0, (80, 24));
-        let before = preview_len(&app);
-        app.preview.push_str("\nline 121");
-        after_capture(&mut app, before);
-        assert_eq!(app.preview_scroll, 0, "follow mode rides the new output");
-        // A capture that only replaced text (same length) moves nothing.
-        let mut app = scrolled_app(120, 20, (80, 24));
-        let before = preview_len(&app);
-        after_capture(&mut app, before);
-        assert_eq!(app.preview_scroll, 20);
-    }
-
-    #[test]
-    fn preview_head_reports_the_window() {
-        let (width, height) = (80, 24);
-        let available = preview_window(&scrolled_app(120, 0, (width, height)));
-        let note = |app: &App| -> String {
-            let frame = compose(app, width, height);
-            (0..height)
-                .map(|row| strip_escapes(frame.row(row)))
-                .find(|row| row.contains("lines "))
-                .unwrap_or_else(|| panic!("no window readout in the frame"))
-        };
-        let bottom = note(&scrolled_app(120, 0, (width, height)));
-        assert!(
-            bottom.contains(&format!("lines {}-120 of 120", 120 - available + 1)),
-            "tail window: {bottom:?}"
-        );
-        let top = note(&scrolled_app(120, usize::MAX, (width, height)));
-        assert!(
-            top.contains(&format!("lines 1-{} of 120", available)),
-            "oldest window: {top:?}"
-        );
-        let middle = note(&scrolled_app(120, 48, (width, height)));
-        assert!(middle.contains("of 120"), "middle window: {middle:?}");
-        assert_ne!(middle, bottom);
-        assert_ne!(middle, top);
-        // A capture that fits says nothing at all.
-        let mut short = filter_app(vec![worker_named("alpha", "running")]);
-        short.size = (width, height);
-        short.preview = "one\ntwo".to_string();
-        let frame = compose(&short, width, height);
-        assert!(
-            !(0..height).any(|row| strip_escapes(frame.row(row)).contains("lines ")),
-            "no readout when the whole capture is on screen"
-        );
-    }
-
-    #[test]
-    fn footer_lists_the_scroll_keys_when_the_capture_scrolls() {
-        let scrolled = scrolled_app(120, 0, (80, 24));
-        let keys = footer_keys(&scrolled, 160);
-        assert!(keys.contains("pgup/pgdn"), "wide bar: {keys:?}");
-        assert!(keys.contains("home/end"), "wide bar: {keys:?}");
-        let narrow = footer_keys(&scrolled, 60);
-        assert!(narrow.contains("pgup/pgdn"), "narrow bar: {narrow:?}");
-        // The help box documents the same keys.
-        let help = compose(&app_with(Screen::Help), 80, 24);
-        let text: String = (0..24)
-            .map(|row| strip_escapes(help.row(row)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        for key in ["pgup / pgdn", "home / end", "g / G"] {
-            assert!(text.contains(key), "help is missing {key}: {text}");
         }
     }
 
@@ -2295,8 +1912,8 @@ mod tests {
         snap_selection(&mut app);
         assert_eq!(app.selected, 2);
 
-        // Nothing is shown: the selection stays in bounds and the preview
-        // shows the no-match hint.
+        // Nothing is shown: the selection stays in bounds and the list shows
+        // the no-match hint.
         app.filter = Field::new("zzz");
         snap_selection(&mut app);
         assert!(app.selected < app.workers.len());
@@ -2334,15 +1951,6 @@ mod tests {
         assert_eq!(screen_id(&app), 7);
         app.filtering = true;
         assert_eq!(screen_id(&app), 6);
-    }
-
-    #[test]
-    fn empty_filter_result_clears_the_preview_with_a_hint() {
-        let mut app = filter_app(vec![worker_named("alpha", "running")]);
-        app.selected = 0;
-        app.filter = Field::new("zzz");
-        let frame = frame_text(&app, 100, 30, false);
-        assert!(frame.contains("No worker matches"));
     }
 
     #[test]
@@ -2445,7 +2053,7 @@ mod tests {
         let plain = strip_escapes(&frame_text(&app, 80, 24, false));
         assert!(
             !plain.contains('•'),
-            "badge survived the preview: {plain:?}"
+            "badge survived after the worker was viewed: {plain:?}"
         );
     }
 
@@ -2553,14 +2161,6 @@ mod tests {
         browse
             .feed
             .insert("中文 name 🚀 tab\there".to_string(), 1234);
-        browse.preview = "output\twith a tab\rand 中文 🚀 ❤️".to_string();
-        // Long enough to scroll, so the window readout sits on the head row at
-        // every width and has to share it with the name, the dot and the status.
-        browse.preview = (1..=120)
-            .map(|n| format!("line {n} 中文 🚀 ❤️ tab\there"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        browse.preview_scroll = 40;
         let mut filtering = filter_app(vec![worker_named("alpha", "running")]);
         filtering.filtering = true;
         filtering.filter = Field::new("alp");

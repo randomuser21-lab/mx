@@ -54,22 +54,14 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         }
     } else {
         // The minimum is 48x12, so a drawn frame always has body_height >= 9:
-        // both panes always fit and there is no short-body path to blank.
-        // 46% of the screen, but a name column wider than this just pushes the
-        // harness and age to the far right of an empty row: cap it and give the
-        // preview the room instead.
-        let list_width = (width * 46 / 100)
-            .clamp(34, 56)
-            .min(width.saturating_sub(30));
-        let preview_width = width - list_width - 2;
-        let mut left = vec![String::new(); body_height];
-        let mut right = vec![String::new(); body_height];
+        // the list always fits and there is no short-body path to blank. The
+        // worker list takes the full width.
+        let mut rows = vec![String::new(); body_height];
         let shown = shown_indices(app);
         let shown = shown.as_deref();
-        draw_agents(&mut left, app, list_width, body_height, shown);
-        draw_preview(&mut right, app, preview_width, body_height, shown);
-        for (offset, (l, r)) in left.into_iter().zip(right).enumerate() {
-            frame.put_panes(body_top + offset, l, r);
+        draw_agents(&mut rows, app, width, body_height, shown);
+        for (offset, line) in rows.into_iter().enumerate() {
+            frame.put(body_top + offset, line);
         }
     }
     match &app.screen {
@@ -132,15 +124,8 @@ fn draw_header(frame: &mut Frame, app: &App, width: usize) {
 }
 
 pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
-    // Scrolling only means something when the capture is longer than the pane,
-    // so the bar gains its scroll keys exactly then: a key bar that lists keys
-    // which do nothing is how a footer stops being trusted.
-    let scrollable = matches!(app.screen, Screen::Browse) && preview_scrollable(app);
     let full = match &app.screen {
         Screen::Browse if app.filtering => "enter apply  esc clear cancel",
-        Screen::Browse if scrollable => {
-            "pgup/pgdn scroll  home/end oldest/newest  j/k move  enter jump  / filter  ? help  q quit"
-        }
         Screen::Browse => {
             "j/k move  enter jump  / filter  ? help  n new  r restart  d done  p pause  x kill  X delete  q quit"
         }
@@ -158,7 +143,6 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
         return full;
     }
     match &app.screen {
-        Screen::Browse if scrollable && width >= 40 => "j/k  pgup/pgdn  enter  q",
         Screen::Browse if width >= 40 => "j/k  enter  n  x  X  q",
         Screen::Browse if width >= 24 => "j/k  enter  n  q",
         Screen::Browse => "j/k n q",
@@ -273,7 +257,7 @@ impl Line {
         if n == 0 {
             return;
         }
-        self.text.push_str(&" ".repeat(n));
+        self.text.extend(std::iter::repeat(' ').take(n));
         self.used += n;
     }
 
@@ -316,6 +300,20 @@ fn blank_row(width: usize, bg: &str) -> String {
     }
     text.push_str(RESET);
     text
+}
+
+/// Blank every row the painters never wrote, in place. The body painters used
+/// to pre-blank the whole pane and then overwrite most of it; writing only the
+/// rows that are still empty keeps the "every row is exactly `width`" invariant
+/// without allocating a blank for rows that are about to be replaced. A written
+/// row is never empty (`Line::finish` always appends a reset), so an empty slot
+/// is exactly an unwritten one.
+fn blank_unwritten(rows: &mut [String], width: usize) {
+    for row in rows.iter_mut() {
+        if row.is_empty() {
+            *row = blank_row(width, "");
+        }
+    }
 }
 
 /// Write `line` into `row` at column `x` (1-based), leaving the margins
@@ -455,9 +453,17 @@ fn draw_agents(
     height: usize,
     shown: Option<&[usize]>,
 ) {
-    for row in rows.iter_mut() {
-        *row = blank_row(width, "");
-    }
+    draw_agents_inner(rows, app, width, height, shown);
+    blank_unwritten(rows, width);
+}
+
+fn draw_agents_inner(
+    rows: &mut [String],
+    app: &App,
+    width: usize,
+    height: usize,
+    shown: Option<&[usize]>,
+) {
     if rows.is_empty() {
         return;
     }
@@ -487,9 +493,17 @@ fn draw_agents(
             .unwrap_or(0)
     });
     let selected_pos = shown_pos.unwrap_or(app.selected);
+    let start = selected_pos
+        .saturating_sub(visible / 2)
+        .min(shown_len.saturating_sub(visible));
+    // Only the rows the list can actually draw need a `TreeRow` (each carries
+    // a heap `Vec<bool>` of guides): building one per worker for all N was the
+    // 1000-worker cost. The O(n) ancestry pass still runs over everyone, but
+    // the per-row allocation is bounded by the visible window.
+    let end = start.saturating_add(list_height).min(shown_len);
     let tree = match shown {
-        Some(s) => tree_rows_filtered(&app.workers, s),
-        None => tree_rows(&app.workers),
+        Some(s) => tree_rows_filtered(&app.workers, s, start, end),
+        None => tree_rows(&app.workers, start, end),
     };
     let tree = &tree;
     // Map a row offset in the pane to its worker index.
@@ -499,9 +513,6 @@ fn draw_agents(
             None => pos,
         }
     };
-    let start = selected_pos
-        .saturating_sub(visible / 2)
-        .min(shown_len.saturating_sub(visible));
     let selected = app.selected.min(total.saturating_sub(1));
     let mut row = 1;
     let mut pos = start;
@@ -526,7 +537,7 @@ fn draw_agents(
             app,
             AgentRow {
                 agent: &app.workers[i],
-                info: tree.get(pos),
+                info: tree.get(pos - start),
                 selected: i == selected,
             },
             width,
@@ -627,9 +638,9 @@ fn draw_agents_row(
     // tab or a newline that `push_data` will render as spaces; measure the
     // text it will actually draw.
     let status = crate::util::sanitize_terminal_text(status);
-    // The age is when the worker was created, the same clock the preview
-    // shows. `updated` moves on every status write, so using it here made
-    // the column jump back to "now" each time an agent reported anything.
+    // The age is when the worker was created. `updated` moves on every status
+    // write, so using it here made the column jump back to "now" each time an
+    // agent reported anything.
     // `push_data` sanitizes on the way to the row, but the columns are
     // reserved from the raw text: a tab or newline in a record would
     // reserve nothing and then render as spaces.
@@ -673,9 +684,9 @@ fn draw_agents_row(
     // the right column. It is a subtraction between two maps the refresh
     // thread filled, so building a row never touches the filesystem.
     let unread = unread_for(app, &agent.name);
-    // Past four digits the exact figure stops being readable at a
-    // glance and starts eating the name's room, so cap the display; the
-    // count itself stays exact for the preview and the tests.
+    // Past four digits the exact figure stops being readable at a glance and
+    // starts eating the name's room, so cap the display; the count itself
+    // stays exact for the tests.
     let badge = match unread {
         0 => String::new(),
         1..=9999 => format!("•{}", unread),
@@ -737,7 +748,11 @@ fn draw_agents_row(
 /// Ancestry for every worker, in one pass. The previous version re-scanned the
 /// whole list for each ancestor and each sibling, which made a 1000-worker
 /// dashboard spend 128 ms per frame; this is O(n) and shares no data.
-fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
+fn tree_rows(
+    workers: &[crate::registry::Worker],
+    start: usize,
+    end: usize,
+) -> Vec<TreeRow> {
     use std::collections::HashMap;
     let index: HashMap<&str, usize> = workers
         .iter()
@@ -757,10 +772,11 @@ fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
             last_child[i] = false;
         }
     }
-    workers
-        .iter()
-        .enumerate()
-        .map(|(i, worker)| {
+    // Build a row only for the visible window `[start, end)`; the ancestry and
+    // sibling passes above are still O(n) but allocate no per-row `Vec<bool>`.
+    (start..end)
+        .map(|i| {
+            let worker = &workers[i];
             let mut chain: Vec<usize> = Vec::new();
             let mut current = worker;
             let mut guard = 0;
@@ -781,276 +797,6 @@ fn tree_rows(workers: &[crate::registry::Worker]) -> Vec<TreeRow> {
             }
         })
         .collect()
-}
-
-/// The preview pane: what the selected worker is, what it was asked to do,
-/// and the tail of its terminal. Fills exactly `height` rows.
-fn draw_preview(
-    rows: &mut [String],
-    app: &App,
-    width: usize,
-    height: usize,
-    shown: Option<&[usize]>,
-) {
-    if rows.is_empty() || width < 8 {
-        return;
-    }
-    for row in rows.iter_mut() {
-        *row = blank_row(width, "");
-    }
-    let hint_row = height - 1;
-    // A filter must never wedge the preview: when it hides the selected
-    // worker (or matches nothing at all) the preview is cleared and a hint
-    // takes its place.
-    let selected = app.selected.min(app.workers.len().saturating_sub(1));
-    let hidden = shown.is_some_and(|s| !s.is_empty() && !s.contains(&selected));
-    let no_match = shown.is_some_and(<[usize]>::is_empty);
-    if no_match {
-        let hints = [
-            "No worker matches the filter.",
-            "",
-            "The list stays filtered until the",
-            "filter is cleared (/, then esc).",
-            "",
-            "/       filter the list",
-            "esc     clear the filter",
-        ];
-        for (i, hint) in hints.iter().enumerate() {
-            if 1 + i >= hint_row {
-                break;
-            }
-            let mut line = Line::new(width);
-            line.push(if hint.is_empty() { FAINT } else { MUTED }, hint);
-            put_row(rows, 1 + i, line);
-        }
-        return;
-    }
-    let agent = if hidden {
-        None
-    } else {
-        app.workers.get(selected)
-    };
-    let Some(agent) = agent else {
-        let hints = [
-            "Start an isolated harness session.",
-            "",
-            "Every worker gets its own tmux session,",
-            "working directory and status.",
-            "",
-            "n       new worker",
-            "j / k   move",
-            "enter   jump into the session",
-            "q       quit",
-            "",
-            "Harnesses live in .mx/config.toml",
-        ];
-        for (i, hint) in hints.iter().enumerate() {
-            if 1 + i >= hint_row {
-                break;
-            }
-            let mut line = Line::new(width);
-            line.push(if hint.is_empty() { FAINT } else { MUTED }, hint);
-            put_row(rows, 1 + i, line);
-        }
-        return;
-    };
-
-    let (dot, color) = status_style(agent.status_label());
-    let plan = preview_plan(agent, height);
-    let output: Vec<&str> = app.preview.lines().collect();
-    // One clamp, used by both the readout and the window: parked views past the
-    // end of the capture (a shrink, a re-capture) fall back to the oldest line
-    // instead of drawing an empty pane.
-    let scroll = app
-        .preview_scroll
-        .min(output.len().saturating_sub(plan.available));
-    let mut head = Line::new(width);
-    head.push_data(BOLD, &agent.name);
-    head.push("", "  ");
-    head.push(color, dot);
-    head.push_data(color, &format!(" {}", agent.status_label()));
-    // Where the parked window sits in the capture, right-aligned on the head
-    // row: the offset itself lives in `App`, so this is only the readout.
-    let note = preview_note(plan.available, scroll, output.len());
-    let mut tail = note;
-    if app.input {
-        // The prefix makes the takeover unmissable: keys no longer move the
-        // list, they go to this session.
-        tail = if tail.is_empty() {
-            "INPUT".to_string()
-        } else {
-            format!("{}  INPUT", tail)
-        };
-    }
-    if !tail.is_empty() {
-        let style = if app.input { GREEN } else { FAINT };
-        let room = width.saturating_sub(head.used + display_width(&tail) + 1);
-        head.spaces(room);
-        head.push(style, &tail);
-    }
-    put_row(rows, 0, head);
-
-    let mut row = 2;
-    let mut meta = Line::new(width);
-    meta.push(MUTED, "harness ");
-    meta.push_data(FG, &agent.harness);
-    meta.push(FAINT, "  ·  ");
-    meta.push(MUTED, "age ");
-    meta.push(FG, &human_age(agent.created));
-    put_row(rows, row, meta);
-    row += 1;
-    let mut dir = Line::new(width);
-    dir.push(MUTED, "dir ");
-    dir.push_data(BLUE, &agent.dir.display().to_string());
-    put_row(rows, row, dir);
-    row += 1;
-    let mut session = Line::new(width);
-    session.push(MUTED, "tmux ");
-    session.push_data(FAINT, &agent.session);
-    put_row(rows, row, session);
-    row += 1;
-    if !agent.objective.is_empty() {
-        let mut objective = Line::new(width);
-        objective.push(MUTED, "objective ");
-        objective.push_data(FG, &agent.objective);
-        put_row(rows, row, objective);
-        row += 1;
-    }
-    // Only worth a row when the worker actually restricts one of them.
-    if !agent.sandbox.is_empty() || agent.mx_tools.is_some() {
-        let tools = agent
-            .mx_tools
-            .as_ref()
-            .map(|names| {
-                if names.is_empty() {
-                    "none".to_string()
-                } else {
-                    names.join(",")
-                }
-            })
-            .unwrap_or_else(|| "all".to_string());
-        let mut limits = Line::new(width);
-        limits.push(MUTED, "sandbox ");
-        limits.push(
-            FG,
-            if agent.sandbox.is_empty() {
-                "none"
-            } else {
-                &agent.sandbox
-            },
-        );
-        limits.push(FAINT, "  ·  ");
-        limits.push(MUTED, "tools ");
-        limits.push_data(FG, &tools);
-        put_row(rows, row, limits);
-    }
-
-    // What the worker was asked to do, then the live tail. The task section
-    // keeps at least a third of the pane; the output takes the rest.
-    if plan.task_rule > 0 {
-        put_rule(rows, plan.task_rule, width, "TASK");
-        let task = if agent.task.trim().is_empty() {
-            "No task yet — jump in and start working.".to_string()
-        } else {
-            agent.task.to_string()
-        };
-        for (row, part) in (plan.task_rule + 1..).zip(wrap(&task, width)) {
-            if row >= plan.task_limit {
-                break;
-            }
-            let mut line = Line::new(width);
-            line.push(FG, &part);
-            put_row(rows, row, line);
-        }
-    }
-    if plan.output_rule > 0 {
-        let len = output.len();
-        let available = plan.available;
-        let start = len.saturating_sub(available.saturating_add(scroll));
-        let end = (start + available).min(len);
-        put_rule(rows, plan.output_rule, width, "OUTPUT");
-        for (offset, text) in output[start..end].iter().enumerate() {
-            let mut line = Line::new(width);
-            line.push_data(FG, text);
-            put_row(rows, plan.output_rule + 1 + offset, line);
-        }
-    }
-
-    let mut hint = Line::new(width);
-    if app.input {
-        // The one row that must be visible while typing is the way out.
-        hint.push(BOLD, "esc");
-        hint.push(MUTED, " stop typing   ");
-        hint.push(FAINT, "keys go to the session");
-    } else {
-        hint.push(FAINT, "enter");
-        hint.push(MUTED, " jump into session   ");
-        hint.push(FAINT, "i");
-        hint.push(MUTED, " type   ");
-        hint.push(
-            FAINT,
-            if app.preview_for.as_str() == &*agent.session {
-                "refreshing every 3s"
-            } else {
-                "loading preview"
-            },
-        );
-    }
-    put_row(rows, hint_row, hint);
-}
-/// The vertical split of the preview pane, computed before anything is drawn so
-/// the head row can report the window the body is about to show.
-pub(super) fn preview_plan(agent: &Worker, height: usize) -> PreviewPlan {
-    let hint_row = height.saturating_sub(1);
-    let body_end = hint_row.saturating_sub(1);
-    let mut row = 2;
-    row += 3; // harness, dir, tmux
-    if !agent.objective.is_empty() {
-        row += 1;
-    }
-    if !agent.sandbox.is_empty() || agent.mx_tools.is_some() {
-        row += 1;
-    }
-    let mut plan = PreviewPlan {
-        task_rule: 0,
-        task_limit: 0,
-        output_rule: 0,
-        available: 0,
-    };
-    if row + 3 < body_end {
-        row += 1;
-        plan.task_rule = row;
-        row += 1;
-        let output_room = ((body_end.saturating_sub(row)) / 2).max(3);
-        plan.task_limit = body_end.saturating_sub(output_room);
-        row = row.max(plan.task_limit);
-    }
-    if row + 3 < body_end {
-        plan.output_rule = row;
-        plan.available = body_end.saturating_sub(row + 1);
-    }
-    plan
-}
-/// `lines 97-120 of 120`, or empty when the whole capture already fits.
-fn preview_note(available: usize, scroll: usize, len: usize) -> String {
-    if available == 0 || len <= available {
-        return String::new();
-    }
-    let start = len.saturating_sub(available.saturating_add(scroll));
-    let end = (start + available).min(len);
-    format!("lines {}-{} of {}", start + 1, end.max(start + 1), len)
-}
-
-/// A section label: `─ label ─────` across the pane.
-fn put_rule(rows: &mut [String], row: usize, width: usize, label: &str) -> usize {
-    let mut line = Line::new(width);
-    line.push(FAINT, "─ ");
-    line.push(MUTED, label);
-    line.push(FAINT, " ");
-    let filled = line.used;
-    line.push(FAINT, &"─".repeat(width.saturating_sub(filled)));
-    put_row(rows, row, line);
-    row + 1
 }
 
 fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize, height: usize) {
@@ -1484,13 +1230,11 @@ fn draw_help(frame: &mut Frame, width: usize, height: usize) {
     // (key, meaning) pairs; keys come straight from `handle_key`'s Browse arm.
     // Order matters: a small box clips the tail, so the keys a new reader needs
     // first (move, scroll, filter, help) come before the destructive ones.
-    let rows: [(&str, &str); 16] = [
+    let rows: [(&str, &str); 14] = [
         ("j / k, up / down", "move the selection"),
         ("g / G", "jump to the top / bottom of the list"),
-        ("pgup / pgdn", "scroll the preview a page"),
-        ("home / end", "oldest / newest preview line"),
         ("enter", "attach to the selected session"),
-        ("i", "type in the preview (esc stops)"),
+        ("i", "type into the session (esc stops)"),
         ("/", "filter the list"),
         ("?", "this help"),
         ("L", "open the project log"),

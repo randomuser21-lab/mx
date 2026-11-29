@@ -86,17 +86,20 @@ impl Server {
             if line.trim().is_empty() {
                 continue;
             }
-            if blocks_the_loop(&line) {
+            // Parse once: the same `Value` feeds both the blocking decision
+            // and the handler, so a request is no longer parsed twice.
+            let request = Value::parse(&line).ok();
+            if blocks_the_loop(&request) {
                 let mut server = self.clone();
                 blocking.push(std::thread::spawn(move || {
-                    let response = server.handle_line(&line);
+                    let response = server.handle_line(request);
                     if let Err(err) = write_response(response.as_deref()) {
                         crate::log::error("mcp", &err);
                     }
                 }));
                 continue;
             }
-            let response = self.handle_line(&line);
+            let response = self.handle_line(request);
             write_response(response.as_deref())?;
         }
         // A client that closes stdin while a wait is still in flight must get
@@ -109,10 +112,10 @@ impl Server {
         Ok(())
     }
 
-    fn handle_line(&mut self, line: &str) -> Option<String> {
-        let request = match Value::parse(line) {
-            Ok(v) => v,
-            Err(_) => {
+    fn handle_line(&mut self, request: Option<Value>) -> Option<String> {
+        let request = match request {
+            Some(v) => v,
+            None => {
                 return Some(error_response(Value::Null, -32700, "parse error"));
             }
         };
@@ -190,7 +193,12 @@ impl Server {
                     ),
                 ))
             }
-            "tools/list" => Some(success(id, &tools_json(&self.policy))),
+            // The cached payload is already an owned String; `success` only
+            // needs `&str`, so no clone of the schema text happens here.
+            "tools/list" => {
+                let payload = tools_json(&self.policy);
+                Some(success(id, &payload))
+            }
             "tools/call" => {
                 let Some(params) = obj_get(obj, "params").and_then(Value::as_object) else {
                     return Some(error_response(
@@ -433,21 +441,26 @@ impl Server {
         // Same serializer as the CLI list: a second, hand-written
         // subset silently drifted from the registry and hid
         // depth/socket from every MCP consumer.
-        let items: Vec<String> = workers.iter().map(registry::to_json_line).collect();
-        // Report a finished harness as finished: a Codex worker keeps
-        // its session and its pane stays alive after it replies, so
-        // "running" would make callers poll forever.
-        let origin = if self.agent.is_empty() {
+        // Stream the worker objects straight into the response buffer: the
+        // registry serializer already emits one line per worker, so an
+        // intermediate Vec plus a join only copied every record twice.
+        let mut out = String::from("{\"calling_agent\":");
+        out.push_str(&registry::json_string(if self.agent.is_empty() {
             "orchestrator"
         } else {
             &self.agent
-        };
-        Ok(format!(
-            "{{\"calling_agent\":{},\"parent\":{},\"workers\":[{}]}}",
-            registry::json_string(origin),
-            registry::json_string(&self.parent),
-            items.join(",")
-        ))
+        }));
+        out.push_str(",\"parent\":");
+        out.push_str(&registry::json_string(&self.parent));
+        out.push_str(",\"workers\":[");
+        for (i, worker) in workers.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&registry::to_json_line(worker));
+        }
+        out.push_str("]}");
+        Ok(out)
     }
 
     fn list_models(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
@@ -470,6 +483,19 @@ impl Server {
     fn read_worker(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
         let name = string_arg(args, "name")?;
         let mut a = find(&self.root, &name)?;
+        // `inbox: true` reads the structured reports a worker
+        // appended to its OUTBOX.jsonl instead of its terminal. Only
+        // complete new lines come back, and the cursor advances, so a
+        // parent that calls this twice cannot see the same report
+        // twice. A worker with no outbox is an empty read, not an
+        // error: it simply never reported.
+        let inbox_flag = optional_bool_arg(args, "inbox")?.unwrap_or(false);
+        let messages_flag = optional_bool_arg(args, "messages")?.unwrap_or(false);
+        // A channel read reports the record's own status line and never
+        // touches the pane, so the tmux probe is pure cost there.
+        if inbox_flag || messages_flag {
+            return self.read_channel(args, &a, inbox_flag);
+        }
         // Refresh before reporting: the registry record alone said
         // "running" for a dead or vanished session, so a client
         // checking isError saw success on a worker that was gone.
@@ -479,18 +505,6 @@ impl Server {
             std::slice::from_mut(&mut a),
             false,
         );
-
-        // `inbox: true` reads the structured reports a worker
-        // appended to its OUTBOX.jsonl instead of its terminal. Only
-        // complete new lines come back, and the cursor advances, so a
-        // parent that calls this twice cannot see the same report
-        // twice. A worker with no outbox is an empty read, not an
-        // error: it simply never reported.
-        let inbox_flag = optional_bool_arg(args, "inbox")?.unwrap_or(false);
-        let messages_flag = optional_bool_arg(args, "messages")?.unwrap_or(false);
-        if inbox_flag || messages_flag {
-            return self.read_channel(args, &a, inbox_flag);
-        }
         // has_session is true for a dead pane too (remain-on-exit),
         // and capturing that pane returns the harness final output.
         let target = crate::worker::tmux_for(&a);
@@ -900,8 +914,8 @@ fn optional_bool_arg(
 
 /// True when a request is one of the tools that blocks for a long time, so
 /// [`Server::run`] must not wait for it before reading the next line.
-fn blocks_the_loop(line: &str) -> bool {
-    let Ok(value) = Value::parse(line) else {
+fn blocks_the_loop(request: &Option<Value>) -> bool {
+    let Some(value) = request.as_ref() else {
         return false;
     };
     let Some(obj) = value.as_object() else {
@@ -1023,7 +1037,26 @@ pub(crate) fn spawn_worker_description() -> String {
     )
 }
 
+/// `tools/list` payload for a policy, built once per distinct policy.
+///
+/// The schema text is a few kilobytes of string literals that only depends on
+/// the policy, so a server that answers `tools/list` on every turn was
+/// rebuilding the same string each time. The cache is keyed by the policy
+/// itself, which is `Eq`, and lives for the process.
 fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(crate::policy::ToolPolicy, String)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, json)) = cache.iter().find(|(p, _)| p == policy) {
+        return json.clone();
+    }
+    let json = tools_json_uncached(policy);
+    cache.push((policy.clone(), json.clone()));
+    json
+}
+
+fn tools_json_uncached(policy: &crate::policy::ToolPolicy) -> String {
     // One line, no newlines: the stdio transport is line-delimited, so any
     // embedded newline makes the response unparseable for real clients.
     let spawn_description = spawn_worker_description();
@@ -1262,15 +1295,15 @@ mod tests {
         // policy. Pin it here instead of relying on a scrubbed shell.
         server.policy = crate::policy::ToolPolicy::all();
         let init = server
-            .handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}").ok())
             .unwrap();
         assert!(init.contains("serverInfo"));
         let list = server
-            .handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}").ok())
             .unwrap();
         assert!(list.contains("spawn_worker"));
         assert!(server
-            .handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").ok())
             .is_none());
     }
 
@@ -1283,7 +1316,7 @@ mod tests {
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{}\"}}}}",
                 version
             );
-            let response = server.handle_line(&request).unwrap();
+            let response = server.handle_line(Value::parse(&request).ok()).unwrap();
             assert!(response.contains(&format!("\"protocolVersion\":\"{}\"", version)));
             assert!(response.contains("\"instructions\":"));
             assert!(response.contains("spawn_worker"));
@@ -1300,9 +1333,7 @@ mod tests {
             assert!(instructions.contains("spawn_worker"), "{}", instructions);
         }
         let unknown = server
-            .handle_line(
-                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}",
-            )
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}",).ok())
             .unwrap();
         assert!(unknown.contains(&format!(
             "\"protocolVersion\":\"{}\"",
@@ -1338,7 +1369,7 @@ mod tests {
             let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
             server.policy = crate::policy::ToolPolicy::parse(spec).unwrap();
             let response = server
-                .handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+                .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}").ok())
                 .unwrap();
             let parsed = Value::parse(&response).unwrap();
             let result = obj_get(parsed.as_object().unwrap(), "result").unwrap();
@@ -1363,7 +1394,7 @@ mod tests {
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",{}}}",
                 params
             );
-            let response = server.handle_line(&request).unwrap();
+            let response = server.handle_line(Value::parse(&request).ok()).unwrap();
             assert!(
                 response.contains("\"error\":{\"code\":-32602"),
                 "{} -> {}",
@@ -1379,9 +1410,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
         let mut server = Server::new(root.clone(), Config::default(), Tmux::default());
         let response = server
-            .handle_line(
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"nobody\",\"status\":\"running\"}}}",
-            )
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"nobody\",\"status\":\"running\"}}}",).ok())
             .unwrap();
         assert!(response.contains("\"isError\":true"), "{}", response);
         assert!(!response.contains("\"error\":"));
@@ -1397,9 +1426,7 @@ mod tests {
         // of a worker running the test suite must not hide the tool.
         server.policy = crate::policy::ToolPolicy::all();
         let response = server
-            .handle_line(
-                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",
-            )
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",).ok())
             .unwrap();
         assert!(Value::parse(&response).is_ok());
         assert!(response.contains("calling_agent"));
@@ -1410,12 +1437,12 @@ mod tests {
         let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
         server.policy = crate::policy::ToolPolicy::parse("message_parent").unwrap();
         let list = server
-            .handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").ok())
             .unwrap();
         assert!(list.contains("message_parent"), "{list}");
         assert!(!list.contains("spawn_worker"), "{list}");
         let init = server
-            .handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}")
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}").ok())
             .unwrap();
         assert!(
             init.contains("may call only these mx tools: message_parent"),
@@ -1428,9 +1455,7 @@ mod tests {
         let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
         server.policy = crate::policy::ToolPolicy::parse("parent-only").unwrap();
         let refused = server
-            .handle_line(
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"child\",\"status\":\"done\"}}}",
-            )
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"child\",\"status\":\"done\"}}}",).ok())
             .unwrap();
         assert!(
             refused.contains("not available to this worker"),
@@ -1441,9 +1466,7 @@ mod tests {
         // done` works for it, and the plain denial stays unchanged.
         server.policy = crate::policy::ToolPolicy::parse("set_worker_status:self").unwrap();
         let allowed = server
-            .handle_line(
-                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"other\",\"status\":\"done\"}}}",
-            )
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"other\",\"status\":\"done\"}}}",).ok())
             .unwrap();
         assert!(!allowed.contains("submit-result"), "{allowed}");
         // Another denied tool gets the allowlist instead of the status
@@ -1451,9 +1474,7 @@ mod tests {
         // the policy does allow.
         server.policy = crate::policy::ToolPolicy::parse("parent-only").unwrap();
         let listed = server
-            .handle_line(
-                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",
-            )
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",).ok())
             .unwrap();
         assert!(listed.contains("allowed: message_parent"), "{listed}");
         assert!(!listed.contains("mx worker status done"), "{listed}");
@@ -1484,9 +1505,7 @@ mod tests {
             policy: crate::policy::ToolPolicy::all(),
         };
         let response = server
-            .handle_line(
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"message_children\",\"arguments\":{\"message\":\"hi\"}}}",
-            )
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"message_children\",\"arguments\":{\"message\":\"hi\"}}}",).ok())
             .unwrap();
         assert!(response.contains("\"isError\":true"), "{response}");
         assert!(response.contains("child: not running"), "{response}");

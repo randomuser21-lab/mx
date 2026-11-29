@@ -1,6 +1,8 @@
-use crate::util::{atomic_write, display_safe, ensure_dir, now_secs, project_state_dir};
+use crate::util::{
+    atomic_write, atomic_write_durable, display_safe, ensure_dir, now_secs, project_state_dir,
+};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,7 +57,7 @@ pub struct Worker {
     pub model: Arc<str>,
     /// Liveness of the harness as of the last `refresh_statuses` pass.
     ///
-    /// Presentation only: it is not part of the record (see `json_fields`), so
+    /// Presentation only: it is not part of the record (see `write_json`), so
     /// the on-disk bytes stay identical and `respawn_record`'s record compare
     /// is unaffected. A wedged harness keeps `status: "running"`; this is what
     /// tells the two apart.
@@ -65,7 +67,7 @@ pub struct Worker {
     pub last_output_secs: Option<u64>,
     /// Consecutive turn-failure re-checks seen for the bounded retry, and the
     /// next time one is due (unix seconds). Runtime only, like `health`: not
-    /// part of the record (`json_fields`), so the on-disk bytes stay
+    /// part of the record (`write_json`), so the on-disk bytes stay
     /// identical and a fresh dashboard gives a worker a fresh budget.
     pub turn_failures: u32,
     pub turn_retry_at: Option<u64>,
@@ -491,29 +493,26 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
         Some(listing) => (listing.pass, listing.workers),
         None => (0, Vec::new()),
     };
-    // The previous list, sorted by name: the slots are the search key and hold
-    // the records, so an unchanged record is moved out by index instead of
-    // being read, decoded and allocated again. Records whose file changed (or
-    // that the last pass never saw) are the only ones parsed.
-    let mut previous = previous_workers;
-    previous.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    let mut slots: Vec<Option<Worker>> = previous.into_iter().map(Some).collect();
-    // Nothing is taken out of `slots` during the scan: the search below
-    // binary-searches them by name, and a hole in the middle would send it the
-    // wrong way, so every later lookup in the same pass would miss and re-parse
-    // a record the caller already holds. The previous list's slots are the
-    // frozen prefix the search runs over; a record parsed this pass is
-    // appended past it and never becomes a candidate. The records move out
-    // only once the scan is done, in ranked order.
+    // The previous list, kept in the order the caller holds it: the slots are
+    // that order and hold the records, so an unchanged record is moved out by
+    // slot instead of being read, decoded and allocated again. Records whose
+    // file changed (or that the last pass never saw) are the only ones parsed.
+    let mut slots: Vec<Option<Worker>> = previous_workers.into_iter().map(Some).collect();
+    // Nothing is taken out of `slots` during the scan: the reuse key below
+    // borrows the slots, and a record parsed this pass goes into `parsed_new`
+    // past the frozen prefix instead of being pushed here. The previous list's
+    // slots are the frozen prefix; the records move out only once the scan is
+    // done, in the previous order followed by the new records.
     let frozen = slots.len();
-    // Find a record by name without keeping a second copy of every name: the
-    // slots are already name-ordered, so the search runs over them and only
-    // the index is remembered.
-    let position = |slots: &[Option<Worker>], name: &str| {
-        slots
-            .binary_search_by(|slot| slot.as_ref().map(|w| &*w.name).unwrap_or("").cmp(name))
-            .ok()
-    };
+    // Reuse key, built once: record name -> its slot in the previous order.
+    // This replaces the name-sorted slots and their binary search, so the
+    // previous list needs no ordering of its own.
+    let reuse: HashMap<&str, usize> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| slot.as_ref().map(|w| (&*w.name, i)))
+        .collect();
+    let mut parsed_new: Vec<Option<Worker>> = Vec::new();
     let pass = PASS.with(|p| {
         let next = p.get().wrapping_add(1);
         p.set(next);
@@ -529,8 +528,8 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
     // then the most recently updated copy. The directory rank must be part of
     // the key: `canonical` is relative to each directory, so a legacy record
     // stored under its canonical name used to tie with the workers/ copy.
-    // Ranked records are deduplicated by name after sorting below, which keeps
-    // the previous copy of a name only when the copy just ranked higher.
+    // Ranked records are deduplicated by name below, which keeps the previous
+    // copy of a name only when the copy just ranked higher.
     let mut ranked: Vec<((u8, u8, u64), usize)> = Vec::new();
     for (index, dir) in dirs.iter().enumerate() {
         if !dir.exists() {
@@ -589,12 +588,12 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
                 entry.seen = pass;
                 canonical = entry.canonical;
                 if entry.stamp == stamp && previous_pass >= entry.parsed {
-                    found = position(&slots[..frozen], &entry.name);
+                    found = reuse.get(&*entry.name).copied();
                 }
             });
             // The record is unchanged and the caller still holds it: its slot
-            // is taken after the scan, not here, so the search above keeps a
-            // name-ordered array to binary-search.
+            // is taken after the scan, not here, so the reuse key above keeps
+            // pointing at a filled slot.
             let mut chosen = found;
             if chosen.is_none() {
                 let Ok(parsed) = read_worker(&path) else {
@@ -638,11 +637,18 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
                     }
                 });
                 // Past the frozen prefix: the scan never searches it.
-                chosen = Some(slots.len());
-                slots.push(Some(parsed));
+                chosen = Some(frozen + parsed_new.len());
+                parsed_new.push(Some(parsed));
             }
             let at = chosen.expect("a record is either reused or just parsed");
-            let updated = slots[at].as_ref().expect("a filled slot").updated;
+            let updated = if at < frozen {
+                slots[at].as_ref().expect("a filled slot").updated
+            } else {
+                parsed_new[at - frozen]
+                    .as_ref()
+                    .expect("a filled slot")
+                    .updated
+            };
             ranked.push(((dir_rank, canonical as u8, updated), at));
         }
     }
@@ -650,25 +656,52 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
     // parsed. Scanning for a stale entry first keeps a steady-state pass free
     // of both the retain walk and the merge.
     RECORD_STAMPS.with(|memo| memo.borrow_mut().finish(pass));
-    // Name order, best rank first within a name; then one record per name is
-    // whatever the loop kept, with no per-record key clone to get there.
-    ranked.sort_unstable_by(|a, b| {
-        slots[a.1]
-            .as_ref()
-            .expect("a filled slot")
-            .name
-            .cmp(&slots[b.1].as_ref().expect("a filled slot").name)
-            .then_with(|| b.0.cmp(&a.0))
-    });
-    ranked.dedup_by(|later, kept| {
-        slots[later.1].as_ref().expect("a filled slot").name
-            == slots[kept.1].as_ref().expect("a filled slot").name
-    });
-    let mut workers: Vec<Worker> = ranked
+    // Append this pass's parsed records past the previous slots: the unified
+    // index space is the previous order followed by the new records, so the
+    // output order below is the previous order with new records appended and
+    // no ordering of the records at all.
+    slots.extend(parsed_new);
+    let total = slots.len();
+    // Rank of each slot in that index space, or `None` for a previous slot
+    // whose file is gone this pass (it must not be emitted). Every file the
+    // scan saw was pushed to `ranked` exactly once, so this is a fill.
+    let mut rank_of: Vec<Option<(u8, u8, u64)>> = vec![None; total];
+    for (rank, at) in &ranked {
+        rank_of[*at] = Some(*rank);
+    }
+    // One record per name, kept at its best-ranked slot. The previous order is
+    // the output order, so the first slot of a name that carries the best rank
+    // is the one emitted; names are compared through a map, never sorted. The
+    // block ends the shared borrows of `slots` before the records move out.
+    let order: Vec<usize> = {
+        let name_of: Vec<&str> = slots
+            .iter()
+            .map(|s| &*s.as_ref().expect("a filled slot").name)
+            .collect();
+        let mut best: HashMap<&str, (u8, u8, u64)> = HashMap::with_capacity(name_of.len());
+        for at in 0..total {
+            if let Some(rank) = rank_of[at] {
+                best.entry(name_of[at])
+                    .and_modify(|b| if rank > *b { *b = rank })
+                    .or_insert(rank);
+            }
+        }
+        let mut emitted: HashSet<&str> = HashSet::with_capacity(best.len());
+        let mut order: Vec<usize> = Vec::with_capacity(best.len());
+        for at in 0..total {
+            if let Some(rank) = rank_of[at] {
+                let name = name_of[at];
+                if rank == best[name] && emitted.insert(name) {
+                    order.push(at);
+                }
+            }
+        }
+        order
+    };
+    let mut workers: Vec<Worker> = order
         .into_iter()
-        .map(|(_, at)| slots[at].take().expect("a filled slot"))
+        .map(|at| slots[at].take().expect("a filled slot"))
         .collect();
-    workers.sort_by(|a, b| (a.created, &a.name).cmp(&(b.created, &b.name)));
     // `find` and `list` both consume this order; tree order keeps children
     // next to their parent in the dashboard.
     let order = tree_order(&workers);
@@ -892,17 +925,35 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
     let Ok(entries) = fs::read_dir(&dir) else {
         return 0;
     };
-    let index: HashMap<String, usize> = workers
-        .iter()
-        .enumerate()
-        .map(|(i, w)| (file_stem(&w.name), i))
-        .collect();
-    let mut persisted = 0;
+    // Collect the channel paths first: a refresh with no pending report (the
+    // common case) must not pay for the name index at all.
+    let mut channels: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|x| x.to_str()) != Some("status") {
-            continue;
+        if path.extension().and_then(|x| x.to_str()) == Some("status") {
+            channels.push(path);
         }
+    }
+    if channels.is_empty() {
+        return 0;
+    }
+    // Reuse key: file stem -> worker index, with every stem appended to one
+    // buffer and keyed by a slice of it, so the whole index costs one
+    // allocation instead of a `String` per worker.
+    let mut stems = String::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(workers.len());
+    for w in workers.iter() {
+        let start = stems.len();
+        file_stem_into(&w.name, &mut stems);
+        ranges.push((start, stems.len()));
+    }
+    let index: HashMap<&str, usize> = ranges
+        .iter()
+        .enumerate()
+        .map(|(i, &(start, end))| (&stems[start..end], i))
+        .collect();
+    let mut persisted = 0;
+    for path in channels {
         // The channel is worker-writable: refuse a symlink and cap the read so
         // a planted link to /dev/zero cannot stall the 2 s refresh.
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -991,7 +1042,13 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             let mut fresh = live;
             fresh.status = intern(status);
             fresh.updated = updated.max(fresh.updated);
-            if save(root, &fresh).is_ok() {
+            // A status merge is not crash-critical: skip the two fsyncs
+            // `save` pays (the record is rebuilt from the channel on the next
+            // pass if a crash loses it) and write atomically without them.
+            let record_path =
+                workers_dir(root).join(format!("{}.json", file_stem(&fresh.name)));
+            let text = to_json(&fresh);
+            if atomic_write_durable(&record_path, &text, false).is_ok() {
                 // Keep the caller's snapshot truthful about what was persisted.
                 w.status = fresh.status.clone();
                 w.updated = fresh.updated;
@@ -1010,10 +1067,24 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
 /// Derived file name (without extension) for a worker record. Also used for
 /// the inbox cursor file so both share the same name mapping.
 pub fn file_stem(name: &str) -> String {
-    let slug = crate::util::truncate_slug(name, 40);
+    let mut out = String::new();
+    file_stem_into(name, &mut out);
+    out
+}
+
+/// Append the derived file name (without extension) for `name` to `out`,
+/// reusing one buffer across many names instead of allocating a `String` each
+/// time. The bytes match [`file_stem`] exactly: the slug, a dash, then the
+/// full 64-bit FNV hash as 16 zero-padded lowercase hex digits (32 bits were
+/// too easy to collide on for long names).
+pub fn file_stem_into(name: &str, out: &mut String) {
+    out.push_str(&crate::util::truncate_slug(name, 40));
+    out.push('-');
     let hash = crate::util::fnv1a(name);
-    // Full 64-bit hash: 32 bits were too easy to collide on for long names.
-    format!("{}-{:016x}", slug, hash)
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for shift in (0..64).step_by(4).rev() {
+        out.push(HEX[((hash >> shift) & 0xf) as usize] as char);
+    }
 }
 
 /// Read one worker record from an arbitrary path.
@@ -1368,7 +1439,7 @@ impl<'a> Scan<'a> {
     }
 
     /// `mx_tools`: an array of strings, or `None` for an explicit `null` (how
-    /// `json_fields` spells "no policy", which means every tool). Any other
+    /// `write_json` spells "no policy", which means every tool). Any other
     /// non-array is an error: a present key that is neither an array nor `null`
     /// is a corrupt policy, not an absent one, and `None` is unrestricted, so
     /// reading `"mx_tools": "none"` as `None` would let a hand-edited record
@@ -1528,13 +1599,14 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// The record's JSON fields in a fixed order, shared by the on-disk format
-/// and the `--json` line output so a new field cannot go into one and miss
-/// the other. `presentation` selects the `--json` view: the status goes
-/// through `status_label()` and the derived `has_outbox` probe is appended
-/// before `objective`, which must stay last because `mx worker list --json`
-/// and the MCP `list_workers` tool share this array.
-fn json_fields(w: &Worker, presentation: bool) -> Vec<(&'static str, String)> {
+/// The record's JSON fields in a fixed order, written straight into `out` and
+/// shared by the on-disk format and the `--json` line output so a new field
+/// cannot go into one and miss the other. `presentation` selects the `--json`
+/// view: the status goes through `status_label()` and the derived `has_outbox`
+/// probe is appended before `objective`, which must stay last because
+/// `mx worker list --json` and the MCP `list_workers` tool share this array.
+/// `pretty` switches between the indented on-disk layout and the single line.
+fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
     let optional_string =
         |value: Option<&str>| value.map(json_string).unwrap_or_else(|| "null".to_string());
     let mx_tools = w
@@ -1551,78 +1623,93 @@ fn json_fields(w: &Worker, presentation: bool) -> Vec<(&'static str, String)> {
             )
         })
         .unwrap_or_else(|| "null".to_string());
-    let mut fields = vec![
-        ("name", json_string(&w.name)),
-        ("harness", json_string(&w.harness)),
-        ("task", json_string(&w.task)),
-        ("dir", json_string(&w.dir.to_string_lossy())),
-        ("session", json_string(&w.session)),
-        ("created", w.created.to_string()),
-        ("updated", w.updated.to_string()),
-        (
-            "status",
-            json_string(if presentation {
-                w.status_label()
-            } else {
-                &w.status
-            }),
-        ),
-        ("orchestrator", json_string(&w.orchestrator)),
-        ("parent", json_string(&w.parent)),
-        ("depth", w.depth.to_string()),
-        ("socket", json_string(&w.socket)),
-        (
-            "prime_session_file",
-            optional_string(
-                w.prime_session_file
-                    .as_ref()
-                    .map(|p| p.to_string_lossy())
-                    .as_deref(),
-            ),
-        ),
-        (
-            "prime_session_id",
-            optional_string(w.prime_session_id.as_deref()),
-        ),
-        ("sandbox", json_string(&w.sandbox)),
-        ("mx_tools", mx_tools),
-    ];
+    let mut first = true;
+    // Append one `"key":value` pair, separated and indented for the active
+    // layout, without building an intermediate `Vec` or a `format!` per field.
+    macro_rules! field {
+        ($k:expr, $v:expr) => {{
+            if pretty {
+                out.push_str(if first { "\n  " } else { ",\n  " });
+            } else if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push('"');
+            out.push_str($k);
+            out.push_str(if pretty { "\": " } else { "\":" });
+            out.push_str(&$v);
+        }};
+    }
+    out.push('{');
+    field!("name", json_string(&w.name));
+    field!("harness", json_string(&w.harness));
+    field!("task", json_string(&w.task));
+    field!("dir", json_string(&w.dir.to_string_lossy()));
+    field!("session", json_string(&w.session));
+    field!("created", w.created.to_string());
+    field!("updated", w.updated.to_string());
+    field!(
+        "status",
+        json_string(if presentation {
+            w.status_label()
+        } else {
+            &w.status
+        })
+    );
+    field!("orchestrator", json_string(&w.orchestrator));
+    field!("parent", json_string(&w.parent));
+    field!("depth", w.depth.to_string());
+    field!("socket", json_string(&w.socket));
+    field!(
+        "prime_session_file",
+        optional_string(
+            w.prime_session_file
+                .as_ref()
+                .map(|p| p.to_string_lossy())
+                .as_deref(),
+        )
+    );
+    field!(
+        "prime_session_id",
+        optional_string(w.prime_session_id.as_deref())
+    );
+    field!("sandbox", json_string(&w.sandbox));
+    field!("mx_tools", mx_tools);
     if presentation {
         // Lets `mx worker inbox --all` and its consumers see which workers
         // have an outbox without probing the filesystem per record.
-        fields.push(("has_outbox", crate::inbox::has_outbox(w).to_string()));
+        field!("has_outbox", crate::inbox::has_outbox(w).to_string());
     }
-    fields.push(("objective", json_string(&w.objective)));
-    fields.push(("model", json_string(&w.model)));
+    field!("objective", json_string(&w.objective));
+    field!("model", json_string(&w.model));
     if presentation {
         // Liveness comes from the last `refresh_statuses` pass, not from the
         // record: a wedged harness keeps `status: "running"`, and `wait` must
         // be able to tell the two apart. `unknown` means nobody refreshed this
         // record yet.
-        fields.push(("health", json_string(w.health.as_str())));
-        fields.push(("idle", w.idle.to_string()));
-        fields.push((
+        field!("health", json_string(w.health.as_str()));
+        field!("idle", w.idle.to_string());
+        field!(
             "last_output_secs",
             w.last_output_secs
                 .map(|secs| secs.to_string())
-                .unwrap_or_else(|| "null".to_string()),
-        ));
+                .unwrap_or_else(|| "null".to_string())
+        );
     }
-    fields
+    let _ = first;
+    if pretty {
+        out.push_str("\n}\n");
+    } else {
+        out.push('}');
+    }
 }
 
 /// One-line JSON for `--json` consumers. The on-disk format stays readable,
 /// but line-delimited consumers (CLI scripts, the OMP extension) need a single
 /// line per record.
 pub fn to_json_line(w: &Worker) -> String {
-    let mut out = String::from("{");
-    for (i, (k, v)) in json_fields(w, true).iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!("\"{}\":{}", k, v));
-    }
-    out.push('}');
+    let mut out = String::new();
+    write_json(&mut out, w, true, false);
     out
 }
 
@@ -1630,16 +1717,8 @@ pub fn to_json_line(w: &Worker) -> String {
 /// is what `parse` reads back, so it keeps the lifecycle value as recorded
 /// rather than its presentation label.
 pub fn to_json(worker: &Worker) -> String {
-    let mut out = String::from("{\n");
-    let fields = json_fields(worker, false);
-    for (i, (k, v)) in fields.iter().enumerate() {
-        out.push_str(&format!("  \"{}\": {}", k, v));
-        if i + 1 < fields.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str("}\n");
+    let mut out = String::new();
+    write_json(&mut out, worker, false, true);
     out
 }
 
@@ -1674,7 +1753,6 @@ pub fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
     for i in 0..workers.len() {
         buckets[0].push(i);
     }
-    let names: Vec<&str> = workers.iter().map(|w| &*w.name).collect();
 
     let mut seen = vec![false; workers.len()];
     let mut result = Vec::with_capacity(workers.len());
@@ -1696,7 +1774,7 @@ pub fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
         }
         seen[i] = true;
         result.push((i, depth));
-        if let Some(&bucket) = by_parent.get(names[i]) {
+        if let Some(&bucket) = by_parent.get(&*workers[i].name) {
             stack.push((bucket, 0, depth + 1));
         }
     }

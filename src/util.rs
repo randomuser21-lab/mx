@@ -156,7 +156,7 @@ pub fn project_config_path(root: &Path) -> PathBuf {
 }
 
 pub fn slugify(input: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(input.len());
     let mut last_dash = false;
     for ch in input.chars() {
         let folded = fold_latin(ch);
@@ -235,10 +235,20 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 pub fn random_id() -> String {
+    use std::sync::{Mutex, OnceLock};
+    // One buffered `/dev/urandom` handle per process instead of opening the
+    // device on every `atomic_write`. A poisoned lock or an unavailable device
+    // falls back to the time/pid mix, exactly as a failed open used to.
+    static URANDOM: OnceLock<Mutex<Option<fs::File>>> = OnceLock::new();
     let mut bytes = [0u8; 4];
-    let ok = fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
+    let ok = URANDOM
+        .get_or_init(|| Mutex::new(fs::File::open("/dev/urandom").ok()))
+        .lock()
+        .map(|mut guard| match guard.as_mut() {
+            Some(f) => f.read_exact(&mut bytes).is_ok(),
+            None => false,
+        })
+        .unwrap_or(false);
     let n = if ok {
         u32::from_le_bytes(bytes)
     } else {
@@ -260,6 +270,14 @@ pub fn sanitize_terminal_text(input: &str) -> String {
 /// surviving control character, so folding it here is equivalent to a second
 /// pass over the cleaned text.
 fn sanitize_into(out: &mut String, input: &str, flatten_newlines: bool) {
+    // Fast path: when every byte is a printable ASCII or part of a UTF-8
+    // sequence (>= 0x20, not DEL) there is no escape, control, tab or newline
+    // to rewrite, so the sanitized form is the input verbatim. This is the
+    // common case for worker names, tasks and paths, and skips the char walk.
+    if input.bytes().all(|c| c >= 0x20 && c != 0x7f) {
+        out.push_str(input);
+        return;
+    }
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -557,7 +575,7 @@ pub fn boundary_at(s: &str, max_width: usize) -> usize {
 }
 
 pub fn clip(s: &str, max_width: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     clip_into(&mut out, s, max_width);
     out
 }
@@ -691,28 +709,32 @@ pub fn shorten_path(path: &str, max: usize) -> String {
     if display_width(path) <= max || max < 8 {
         return clip(path, max);
     }
-    // Build the tail with a column budget, not a character count: wide glyphs
-    // would otherwise overflow the reserved space. Walk backwards to the byte
-    // boundary the tail may start at, then slice once — no char buffer.
+    // Find the byte offset of the longest suffix that fits the tail budget (the
+    // three dots reserve `max - 3` columns) with one forward sliding window
+    // over the same `char_width`s the old reverse walk used, so the cut is
+    // identical. `start` is always a char boundary.
     let budget = max.saturating_sub(3);
-    let mut used = 0;
-    let mut start = path.len();
-    for (idx, ch) in path.char_indices().rev() {
-        let w = char_width(ch);
-        if used + w > budget {
-            break;
+    let mut start = 0usize;
+    let mut tail = 0usize;
+    for ch in path.chars() {
+        tail += char_width(ch);
+        while tail > budget {
+            let head = path[start..].chars().next().expect("start is a boundary");
+            tail -= char_width(head);
+            start += head.len_utf8();
         }
-        used += w;
-        start = idx;
     }
-    // Hard-clip the final string: the three dots plus the tail must never
-    // exceed the requested column budget (a variation selector can make the
-    // cluster wider than the sum of its `char_width`s, so the budget above is
-    // not by itself the guarantee).
+    // Hard-clip the final string in place: a variation selector can make the
+    // last cluster wider than the sum of its `char_width`s, so the budget above
+    // is not by itself the guarantee. `boundary_at` gives the cut length and
+    // `truncate` reuses the one allocation instead of the old measure-then-clip
+    // that built a second string.
     let mut out = String::with_capacity(3 + (path.len() - start));
     out.push_str("...");
     out.push_str(&path[start..]);
-    clip(&out, max)
+    let keep = boundary_at(&out, max);
+    out.truncate(keep);
+    out
 }
 
 pub fn which(command: &str) -> Option<PathBuf> {
@@ -764,20 +786,43 @@ pub fn ensure_dir(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
+    atomic_write_durable(path, content, true)
+}
+
+/// Write `content` to `path` atomically. When `durable` is true the temp file
+/// and the parent directory are `sync_all`ed so a crash leaves either the old
+/// or the new state; callers that only need atomicity (not crash durability)
+/// pass `false` and skip the two fsyncs.
+pub fn atomic_write_durable(path: &Path, content: &str, durable: bool) -> std::io::Result<()> {
     use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     // A unique temp name keeps concurrent mx processes from writing the same
     // file. sync_all means a crash leaves either the old or the new state.
     let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_id()));
     let mode = fs::metadata(path).ok().map(|m| m.permissions());
     let result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp)?;
-        if let Some(mode) = mode.clone() {
-            // A 0600 file (provider keys live in some of these) must not
-            // widen to 0644 just because mx rewrote it.
-            fs::set_permissions(&tmp, mode)?;
+        // Create the temp with the target's mode up front, so the common case
+        // needs no follow-up `set_permissions` (the umask can still clear bits,
+        // handled below only when the result actually differs).
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        if let Some(mode) = &mode {
+            opts.mode(mode.mode());
+        }
+        let mut file = opts.open(&tmp)?;
+        if let Some(mode) = &mode {
+            // A 0600 file (provider keys live in some of these) must not widen
+            // to 0644 just because mx rewrote it. Only correct the mode when the
+            // created file (after umask) actually differs from the target's.
+            let created = fs::metadata(&tmp).map(|m| m.permissions().mode()).unwrap_or(0);
+            if created & 0o7777 != mode.mode() & 0o7777 {
+                fs::set_permissions(&tmp, mode.clone())?;
+            }
         }
         file.write_all(content.as_bytes())?;
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         fs::rename(&tmp, path)?;
         Ok(())
     })();
@@ -785,9 +830,11 @@ pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result?;
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
+    if durable {
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
         }
     }
     Ok(())

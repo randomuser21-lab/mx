@@ -88,12 +88,35 @@ impl InboxLine {
         self.parsed.as_ref().map(Json::to_json)
     }
 
-    /// `{"line":N,"json":VALUE}`; `json` is null on a malformed line.
+    /// `{"line":N,"json":VALUE}`; `json` is null on a malformed line. The
+    /// production paths render into the caller's buffer (see `render_json`);
+    /// this owned form is what the unit tests pin the bytes with.
+    #[allow(dead_code)]
     pub fn to_json(&self) -> String {
-        match self.json_text() {
-            Some(text) => format!("{{\"line\":{},\"json\":{}}}", self.number, text),
-            None => format!("{{\"line\":{},\"json\":null}}", self.number),
+        let mut out = String::new();
+        self.render_json(&mut out);
+        out
+    }
+
+    /// Render `{"line":N,"json":VALUE}` straight into `out`.
+    ///
+    /// The line number is formatted with `write!` (no per-line `String`
+    /// allocation), and the wrapper is appended in place, so a caller that
+    /// builds the whole array (see [`Outcome::lines_json`]) renders each line
+    /// into its own buffer instead of allocating a throwaway `to_json`
+    /// `String` per line only to copy it. The bytes are identical to
+    /// `to_json`: the value is still the compact re-serialization of
+    /// `parsed`, so a non-compact foreign line is normalized exactly as
+    /// before.
+    fn render_json(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        // `write!` into a `String` is infallible.
+        let _ = write!(out, "{{\"line\":{},\"json\":", self.number);
+        match &self.parsed {
+            Some(value) => out.push_str(&value.to_json()),
+            None => out.push_str("null"),
         }
+        out.push('}');
     }
 }
 
@@ -124,15 +147,16 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn lines_json(&self) -> String {
-        // Build the array in one string instead of collecting an intermediate
-        // `Vec<String>` only to join it: the Vec of per-line buffers is an
-        // allocation the join immediately discards.
+        // Build the array in one string, rendering each line into it directly
+        // (see `InboxLine::render_json`): no intermediate `Vec<String>` and no
+        // per-line `to_json` allocation. The bytes match the previous
+        // join-of-`to_json` exactly.
         let mut out = String::from("[");
         for (i, line) in self.lines.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&line.to_json());
+            line.render_json(&mut out);
         }
         out.push(']');
         out
@@ -147,17 +171,24 @@ impl Outcome {
 /// that is not already a single safe component is replaced by the registry's
 /// derived file stem: unique per name and free of separators.
 pub fn outbox_path(worker: &Worker) -> PathBuf {
-    let name = &*worker.name;
-    let component = if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\'])
-    {
-        crate::registry::file_stem(name)
+    outbox_path_into(&worker.name, &worker.dir)
+}
+
+/// [`outbox_path`] from a borrowed name and directory.
+///
+/// The common case (a name that is already a single safe path component)
+/// borrows the worker's `Box<str>` name instead of allocating a `String` for
+/// the component, so a per-stat caller such as the dashboard's feed scan does
+/// not allocate one `String` per worker per pass. Only a name that has to be
+/// replaced by the registry's derived file stem allocates.
+pub(crate) fn outbox_path_into(name: &str, dir: &Path) -> PathBuf {
+    let component = if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        std::borrow::Cow::Owned(crate::registry::file_stem(name))
     } else {
-        name.to_string()
+        std::borrow::Cow::Borrowed(name)
     };
-    worker
-        .dir
-        .join("sandbox")
-        .join(component)
+    dir.join("sandbox")
+        .join(component.as_ref())
         .join("OUTBOX.jsonl")
 }
 

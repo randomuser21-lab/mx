@@ -8,18 +8,18 @@ pub use crate::backend::PaneInfo;
 #[derive(Debug)]
 pub struct Tmux {
     pub socket: String,
-    /// Whether this handle already set the server's scrollback limit. The
-    /// option is server-wide and `new_session` takes `&self`, so the flag is
-    /// atomic; a `Default` handle starts unset. An atomic rather than a cell
-    /// is what makes `Tmux` `Sync`, and so shareable as a `dyn Backend`.
-    history_set: std::sync::atomic::AtomicBool,
+    /// The server version, parsed once from `-V` and cached on the handle.
+    /// `None` until the first probe (or when the probe failed). A `OnceLock`
+    /// rather than a cell is what keeps `Tmux` `Sync`, and so shareable as a
+    /// `dyn Backend`.
+    version: std::sync::OnceLock<Option<String>>,
 }
 
 impl Default for Tmux {
     fn default() -> Self {
         Tmux {
             socket: String::new(),
-            history_set: std::sync::atomic::AtomicBool::new(false),
+            version: std::sync::OnceLock::new(),
         }
     }
 }
@@ -28,9 +28,7 @@ impl Clone for Tmux {
     fn clone(&self) -> Self {
         Tmux {
             socket: self.socket.clone(),
-            history_set: std::sync::atomic::AtomicBool::new(
-                self.history_set.load(std::sync::atomic::Ordering::Relaxed),
-            ),
+            version: self.version.clone(),
         }
     }
 }
@@ -39,6 +37,16 @@ impl Clone for Tmux {
 /// through this one pipe so untrusted server text stays sanitized.
 fn stderr_of(out: &Output) -> String {
     crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
+}
+
+/// Parse the `major.minor` out of a `tmux -V` line such as `tmux 3.8`.
+/// `None` when the line does not carry a parseable version.
+fn parse_version(raw: &str) -> Option<(u32, u32)> {
+    let token = raw.split_whitespace().find(|t| t.contains('.'))?;
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor))
 }
 
 /// The tmux `send-keys` name for a non-character key, `None` for a key a
@@ -76,7 +84,7 @@ impl Tmux {
     pub fn new(socket: &str) -> Self {
         Tmux {
             socket: socket.trim().to_string(),
-            history_set: std::sync::atomic::AtomicBool::new(false),
+            version: std::sync::OnceLock::new(),
         }
     }
 
@@ -118,9 +126,35 @@ impl Tmux {
     }
 
     pub fn available(&self) -> bool {
-        self.run(["-V"])
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        self.version_string().is_some()
+    }
+
+    /// The raw `-V` output, probed once per handle and cached. `None` when the
+    /// binary could not be run or answered a non-zero status, which is exactly
+    /// what `available()` reports as "no tmux".
+    fn version_string(&self) -> Option<&str> {
+        self.version
+            .get_or_init(|| {
+                self.run(["-V"])
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            })
+            .as_deref()
+    }
+
+    /// `(major, minor)` of the server, parsed once from `-V`. `None` when the
+    /// version could not be read or parsed.
+    fn version(&self) -> Option<(u32, u32)> {
+        parse_version(self.version_string()?)
+    }
+
+    /// Whether `capture-pane -a` (the alternate screen) is worth a fallback
+    /// probe on this server. tmux 3.8 returns an empty grid for `-a` on
+    /// several full-screen harnesses, so the second fork buys nothing there;
+    /// an unknown version keeps the fallback rather than risk a blank read.
+    fn alternate_capture_reliable(&self) -> bool {
+        self.version().map_or(true, |(major, minor)| !matches!((major, minor), (3, 8)))
     }
 
     pub fn has_session(&self, name: &str) -> bool {
@@ -330,19 +364,31 @@ impl Tmux {
     /// everything mx shows. A tmux that rejects the option keeps its default;
     /// the failure is deliberately ignored.
     fn limit_scrollback(&self) {
-        if self.history_set.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let _ = self.run(["set-option", "-g", "history-limit", "2000"]);
-        // No periodic status redraw: the dashboard is the UI, and a status
-        // line redrawn on a timer is pure work for a session nobody is
-        // looking at. `status` itself stays on because the return hint in
-        // `status-right` is only visible while attached. `destroy-unattached`
-        // is deliberately not set: it kills a session the moment no client is
-        // attached, which is every mx worker.
-        let _ = self.run(["set-option", "-g", "status-interval", "0"]);
-        self.history_set
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Both options are server-wide, so one process sets them once: a global
+        // `Once` is the "already set" flag, and the two `set-option -g` ride a
+        // single tmux invocation (commands separated by a bare `;`, the rule
+        // `new_session` already uses) instead of two forks.
+        static HISTORY_SET: std::sync::Once = std::sync::Once::new();
+        HISTORY_SET.call_once(|| {
+            let _ = self.run([
+                "set-option",
+                "-g",
+                "history-limit",
+                "2000",
+                ";",
+                "set-option",
+                "-g",
+                "status-interval",
+                // No periodic status redraw: the dashboard is the UI, and a
+                // status line redrawn on a timer is pure work for a session
+                // nobody is looking at. `status` itself stays on because the
+                // return hint in `status-right` is only visible while attached.
+                // `destroy-unattached` is deliberately not set: it kills a
+                // session the moment no client is attached, which is every mx
+                // worker.
+                "0",
+            ]);
+        });
     }
 
     pub fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
@@ -492,6 +538,86 @@ impl Tmux {
         let _ = self.run(["set-option", "-w", "-t", &target, "extended-keys", "on"]);
     }
 
+    /// Apply a session's launch options in one tmux round trip: the status
+    /// hint, the prefix return-key binding and, for harnesses that need it,
+    /// extended keys. Each present command keeps the exact argv its own method
+    /// builds; they are chained with a bare `;` argument, the rule
+    /// `new_session` uses, so the whole setup is a single fork instead of
+    /// three. A value that is exactly `;` would read as a separator, so that
+    /// case falls back to the per-command methods. Only the return-key binding
+    /// reports failure; the hint and extended keys stay best-effort.
+    pub fn configure_session(
+        &self,
+        session: &str,
+        status_hint: Option<&str>,
+        return_key: Option<(&str, &str)>,
+        extended_keys: bool,
+    ) -> Result<(), String> {
+        let target = format!("={}:", session);
+        let mut commands: Vec<Vec<String>> = Vec::new();
+        if let Some(text) = status_hint {
+            commands.push(vec![
+                "set-option".to_string(),
+                "-t".to_string(),
+                target.clone(),
+                "status-right".to_string(),
+                text.to_string(),
+            ]);
+        }
+        if let Some((key, orchestrator)) = return_key {
+            commands.push(vec![
+                "bind-key".to_string(),
+                "-T".to_string(),
+                "prefix".to_string(),
+                key.to_string(),
+                "switch-client".to_string(),
+                "-t".to_string(),
+                format!("={}", orchestrator),
+            ]);
+        }
+        if extended_keys {
+            commands.push(vec![
+                "set-option".to_string(),
+                "-w".to_string(),
+                "-t".to_string(),
+                target.clone(),
+                "extended-keys".to_string(),
+                "on".to_string(),
+            ]);
+        }
+        if commands.is_empty() {
+            return Ok(());
+        }
+        // A literal `;` value would be read as a command separator, so keep
+        // the per-command calls (and their best-effort error handling) there.
+        if commands.iter().flatten().any(|arg| arg == ";") {
+            if let Some(text) = status_hint {
+                self.set_status_hint(session, text);
+            }
+            let bound = match return_key {
+                Some((key, orchestrator)) => self.bind_return_key(key, orchestrator),
+                None => Ok(()),
+            };
+            if extended_keys {
+                self.enable_extended_keys(session);
+            }
+            return bound;
+        }
+        let mut argv: Vec<String> = Vec::new();
+        for (index, command) in commands.into_iter().enumerate() {
+            if index > 0 {
+                argv.push(";".to_string());
+            }
+            argv.extend(command);
+        }
+        let out = self.run(&argv)?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(stderr_of(&out))
+        }
+    }
+
     /// Submit whatever is in the session's composer. An empty composer ignores
     /// it, so this is safe as a retry.
     pub fn press_enter(&self, session: &str) -> Result<(), String> {
@@ -549,11 +675,13 @@ impl Tmux {
                 return Ok(text);
             }
         }
-        let alternate = self.run(["capture-pane", "-p", "-J", "-t", &target, "-a"])?;
-        if alternate.status.success() {
-            let text = String::from_utf8_lossy(&alternate.stdout).to_string();
-            if !text.trim().is_empty() {
-                return Ok(text);
+        if self.alternate_capture_reliable() {
+            let alternate = self.run(["capture-pane", "-p", "-J", "-t", &target, "-a"])?;
+            if alternate.status.success() {
+                let text = String::from_utf8_lossy(&alternate.stdout).to_string();
+                if !text.trim().is_empty() {
+                    return Ok(text);
+                }
             }
         }
         Ok(String::from_utf8_lossy(&plain.stdout).to_string())

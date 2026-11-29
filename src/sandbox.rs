@@ -116,9 +116,7 @@ pub fn wrap(
     let mut writable: Vec<PathBuf> = Vec::new();
     for path in profile.read_only.iter() {
         let path = expand_path(path, vars)?;
-        args.push("--ro-bind".to_string());
-        args.push(path.display().to_string());
-        args.push(path.display().to_string());
+        push_bind(&mut args, &path, true);
     }
     for path in profile.writable.iter() {
         let path = expand_path(path, vars)?;
@@ -147,9 +145,7 @@ pub fn wrap(
                 )
             })?;
         }
-        args.push("--bind".to_string());
-        args.push(path.display().to_string());
-        args.push(path.display().to_string());
+        push_bind(&mut args, &path, false);
     }
     if let Some(socket) = socket_file {
         // The harness and its MCP children must reach this project's server.
@@ -162,9 +158,7 @@ pub fn wrap(
         // bound read-only instead, which changes nothing for a client:
         // connect(2) and write(2) on a unix socket go through the inode
         // permissions, not the mount flags.
-        args.push("--ro-bind".to_string());
-        args.push(socket.display().to_string());
-        args.push(socket.display().to_string());
+        push_bind(&mut args, &socket, true);
         // Other servers' sockets stay visible through the read-only root but
         // are replaced by /dev/null, so a worker cannot steer a foreign pane
         // or the orchestrator's shell.
@@ -207,9 +201,7 @@ pub fn wrap(
                 display_safe(&e.to_string(), false)
             )
         })?;
-        args.push("--bind".to_string());
-        args.push(path.display().to_string());
-        args.push(path.display().to_string());
+        push_bind(&mut args, &path, false);
     }
     // The one exception is the caller's own status channel: a self-report
     // only, never the policy. Worker records stay unwritable. It must be a
@@ -224,9 +216,7 @@ pub fn wrap(
             display_safe(&e, false)
         )
     })?;
-    args.push("--bind".to_string());
-    args.push(channel.display().to_string());
-    args.push(channel.display().to_string());
+    push_bind(&mut args, &channel, false);
     if profile.mask_sockets {
         for path in socket_masks(vars) {
             push_mask(&mut args, &path);
@@ -278,21 +268,19 @@ pub fn wrap(
     // the ports named in the profile. `spawn_bridge` has already created the
     // socket files; bind them writable after the read-only state bind, for
     // the reason given above.
+    // The bridge runs inside the sandbox, so it is the worker's own `MX_BIN`
+    // that must start it: that variable is the mx that owns the worker, and it
+    // is the only path guaranteed to exist inside the sandbox. Quoted, because
+    // a checkout path can hold spaces. Read once: it is the same for every port.
+    let mx = if std::env::var("MX_BIN").is_ok_and(|v| !v.trim().is_empty()) {
+        "\"$MX_BIN\""
+    } else {
+        "mx"
+    };
     let mut prefix = String::new();
     for port in &profile.loopback {
         let socket = bridge_socket(root, vars.session, *port);
-        args.push("--bind".to_string());
-        args.push(socket.display().to_string());
-        args.push(socket.display().to_string());
-        // The bridge runs inside the sandbox, so it is the worker's own
-        // `MX_BIN` that must start it: that variable is the mx that owns the
-        // worker, and it is the only path guaranteed to exist inside the
-        // sandbox. Quoted, because a checkout path can hold spaces.
-        let mx = if std::env::var("MX_BIN").is_ok_and(|v| !v.trim().is_empty()) {
-            "\"$MX_BIN\""
-        } else {
-            "mx"
-        };
+        push_bind(&mut args, &socket, false);
         prefix.push_str(&format!(
             "{} sandbox bridge-in --socket {} --port {} >/dev/null 2>&1 & ",
             mx,
@@ -941,12 +929,20 @@ fn push_mask(args: &mut Vec<String>, path: &Path) {
     args.push(path.display().to_string());
 }
 
+/// Bind `path` onto itself, read-only when `read_only` is set and read-write
+/// otherwise. The path is rendered once and cloned for the source and the
+/// destination, so a mount costs one `display()` rather than two.
+fn push_bind(args: &mut Vec<String>, path: &Path, read_only: bool) {
+    args.push(if read_only { "--ro-bind" } else { "--bind" }.to_string());
+    let path = path.display().to_string();
+    args.push(path.clone());
+    args.push(path);
+}
+
 /// Mount `path` read-only over itself: the harness keeps reading it, and
 /// cannot leave a modified copy behind.
 fn push_self_bind(args: &mut Vec<String>, path: &Path) {
-    args.push("--ro-bind".to_string());
-    args.push(path.display().to_string());
-    args.push(path.display().to_string());
+    push_bind(args, path, true);
 }
 
 /// Paths inside a writable directory that a worker must not be able to
@@ -991,15 +987,20 @@ fn protect_paths(writable: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Effective uid, read from /proc so mx needs no libc dependency.
 pub fn uid() -> u32 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix("Uid:"))
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(|value| value.parse().ok())
-        })
-        .unwrap_or(0)
+    // The uid cannot change for the life of the process, so the status file is
+    // parsed once and the result cached.
+    static UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("Uid:"))
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|value| value.parse().ok())
+            })
+            .unwrap_or(0)
+    })
 }
 
 fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
@@ -1133,11 +1134,19 @@ mod filter {
         let subnet = format!("100.64.{}.{}/30", third, block);
         let host = host_link(root, vars.session);
         let peer = peer_link(root, vars.session);
+        // `resolved` keeps the (domain, address) pairs the hosts file needs;
+        // `addresses` is the same IPs deduplicated across every domain, built
+        // in one pass with a set so no IP is cloned a second time.
         let mut resolved: Vec<(String, String)> = Vec::new();
+        let mut addresses: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for domain in &profile.allow_domains {
             for address in resolve_ipv4(domain) {
                 if !resolved.iter().any(|(d, a)| d == domain && a == &address) {
-                    resolved.push((domain.clone(), address));
+                    resolved.push((domain.clone(), address.clone()));
+                }
+                if seen.insert(address.clone()) {
+                    addresses.push(address);
                 }
             }
         }
@@ -1152,13 +1161,6 @@ mod filter {
                 display_safe(&e.to_string(), false)
             )
         })?;
-
-        let mut addresses: Vec<String> = Vec::new();
-        for (_, address) in &resolved {
-            if !addresses.contains(address) {
-                addresses.push(address.clone());
-            }
-        }
         let resolvers = host_resolvers();
         let mut rules = String::new();
         rules.push_str(&format!(

@@ -234,6 +234,293 @@ struct Layer {
     sandboxes: Vec<SandboxLayer>,
 }
 
+
+/// One built-in harness as the binary ships it, before any user overlay. Every
+/// field is a `&'static str` (or a slice of them) so the table lives in the
+/// binary's read-only data: a load copies only the fields it needs into owned
+/// `String`/`Vec` values, instead of allocating the whole table afresh.
+struct HarnessSpec {
+    name: &'static str,
+    label: &'static str,
+    command: &'static str,
+    args: &'static [&'static str],
+    prompt: &'static str,
+    brief_args: &'static [&'static str],
+    resume_args: &'static [&'static str],
+    model_args: &'static [&'static str],
+    models: &'static [&'static str],
+    models_command: &'static [&'static str],
+    models_json_key: &'static str,
+    models_column: usize,
+    models_skip_lines: usize,
+    enabled: bool,
+}
+
+/// The built-in harness table. The per-harness comments explain the argv and
+/// flags each driver launches with; they are the contract the tests pin.
+static BUILTIN_HARNESSES: &[HarnessSpec] = &[
+    HarnessSpec {
+        name: "claude",
+        label: "Claude Code",
+        command: "claude",
+        args: &[],
+        prompt: "{task}",
+        // Claude's documented aliases, newest first.
+        brief_args: &["--append-system-prompt", "{brief}"],
+        resume_args: &[],
+        model_args: &["--model", "{model}"],
+        models: &["sonnet", "opus", "haiku"],
+        models_command: &[],
+        models_json_key: "",
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    },
+    HarnessSpec {
+        name: "codex",
+        label: "Codex",
+        command: "codex",
+        // A worker must run unattended, and it must keep its scrollback: Codex's
+        // alternate screen leaves the tmux history empty, which blinds `mx worker
+        // capture`, `read_worker` and the wait heuristic.
+        args: &["-a", "never", "-s", "workspace-write", "--no-alt-screen"],
+        prompt: "{task}",
+        // A worker launched by mx needs the brief in its own argv: the installed
+        // config is shared, while the brief names the worker and the project.
+        // --no-daemon makes the -c explicit so Codex does not warn about
+        // embedded mode.
+        brief_args: &["-c", "developer_instructions={brief}"],
+        resume_args: &[],
+        // Codex takes -m/--model on the command line; it lists no models itself,
+        // so none are shipped here.
+        model_args: &["--model", "{model}"],
+        models: &[],
+        models_command: &[],
+        models_json_key: "",
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    },
+    HarnessSpec {
+        name: "pi",
+        label: "Pi",
+        command: "pi",
+        args: &[],
+        prompt: "{task}",
+        brief_args: &["--append-system-prompt", "{brief}"],
+        resume_args: &[],
+        model_args: &[],
+        models: &[],
+        models_command: &[],
+        models_json_key: "",
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    },
+    HarnessSpec {
+        name: "prime",
+        label: "Prime Agent",
+        command: "prime-agent",
+        args: &[],
+        prompt: "{task}",
+        brief_args: &["--append-system-prompt", "{brief}"],
+        resume_args: &["--resume", "{prime_session_file}"],
+        model_args: &[],
+        models: &[],
+        models_command: &[],
+        models_json_key: "",
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    },
+    HarnessSpec {
+        name: "omp",
+        label: "OMP",
+        command: "omp",
+        args: &[],
+        prompt: "{task}",
+        // OMP's --append-system-prompt replaces .omp/APPEND_SYSTEM.md instead of
+        // adding to it. Its extension receives the brief through MX_BRIEF.
+        brief_args: &[],
+        resume_args: &[],
+        // OMP takes `--model=<value>` (fuzzy names, or provider/name) and prints
+        // its catalog as JSON.
+        model_args: &["--model={model}"],
+        models: &[],
+        models_command: &["omp", "models", "--json"],
+        models_json_key: "selector",
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    },
+    HarnessSpec {
+        name: "freepi",
+        label: "free-pi",
+        // npx keeps the harness on the published CLI, which is what the user
+        // asked for; the pinned `--continue` resume flag is the one free-pi
+        // itself documents.
+        command: "npx",
+        args: &["-y", "free-pi-cli@latest"],
+        // free-pi's own parser refuses a positional prompt, so mx types the task
+        // into its TUI after the pane paints.
+        prompt: "",
+        brief_args: &[],
+        resume_args: &["--continue"],
+        model_args: &[],
+        models: &[],
+        models_command: &[],
+        models_json_key: "",
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    },
+    HarnessSpec {
+        name: "freebuff",
+        label: "Freebuff",
+        command: "freebuff",
+        // Without this freebuff stops on a trust prompt for the project's
+        // `.agents` files and its MCP server list.
+        args: &["--trust-agents"],
+        // Same as free-pi: the positional argument only accepts `login` or
+        // `doctor`.
+        prompt: "",
+        brief_args: &[],
+        resume_args: &["--continue"],
+        model_args: &[],
+        models: &[],
+        models_command: &[],
+        models_json_key: "",
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    },
+    HarnessSpec {
+        name: "fx",
+        label: "fx",
+        command: "fx",
+        args: &[],
+        // `fx "<prompt>"` starts an interactive session with a first prompt;
+        // `fx ask` is the one-shot command a worker must not use, since it exits
+        // after one message.
+        prompt: "{task}",
+        // fx has no system-prompt flag: its project context comes from AGENTS.md
+        // like the other file-reading harnesses.
+        brief_args: &[],
+        // `-c/--continue` resumes the remembered *workspace* session, which
+        // several workers in one project would share. A restart therefore
+        // launches a fresh session and hands the task over again.
+        resume_args: &[],
+        model_args: &["--model", "{model}"],
+        models: &[],
+        // `fx models` prints a header plus ` - name` lines; the JSON form
+        // carries the catalog as one `ids` array, which `models_json_key`
+        // collects in order.
+        models_command: &["fx", "models", "--json"],
+        models_json_key: "ids",
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    },
+    HarnessSpec {
+        name: "jcode",
+        label: "Jcode",
+        command: "jcode",
+        args: &[],
+        // jcode has no positional prompt: `jcode run` exits after one message,
+        // which ends the worker. mx types the task into the TUI instead.
+        prompt: "",
+        brief_args: &[],
+        // `--resume [ID]` lists sessions when the id is omitted, so it cannot be
+        // a restart flag. A restart starts a fresh client and re-types the task;
+        // the per-worker daemon socket in the spawn plan keeps that client's
+        // identity.
+        resume_args: &[],
+        model_args: &["--model", "{model}"],
+        models: &[],
+        models_command: &["jcode", "model", "list"],
+        models_json_key: "",
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    },
+    HarnessSpec {
+        name: "opencode",
+        label: "OpenCode",
+        command: "opencode",
+        args: &[],
+        // OpenCode's TUI takes no positional prompt: `opencode <message>` treats
+        // the first free argument as the directory to start in, and `opencode
+        // run <message>` exits after one answer. mx types the task into the TUI.
+        prompt: "",
+        // The TUI has no system-prompt flag, so the brief reaches the model
+        // through the project AGENTS.md that the spawn writes.
+        brief_args: &[],
+        // `--session ID` is only a restart flag together with a session id mx
+        // does not record; a restart therefore starts a fresh session and
+        // re-types the task.
+        resume_args: &[],
+        model_args: &["--model", "{model}"],
+        models: &[],
+        models_command: &["opencode", "models"],
+        models_json_key: "",
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    },
+    HarnessSpec {
+        name: "unharnessed",
+        label: "Unharnessed",
+        command: "unharnessed",
+        args: &[],
+        // `unharnessed "<prompt>"` starts an interactive session with a first
+        // message, so the task rides in argv.
+        prompt: "{task}",
+        // The brief reaches the model through --append-system-prompt; the project
+        // AGENTS.md is also discovered, but the mx instructions are
+        // session-specific.
+        brief_args: &["--append-system-prompt", "{brief}"],
+        // A restart resumes this worker's own session directory (set by the
+        // driver's spawn plan) with --continue, which replaces the task prompt
+        // so it is not sent twice.
+        resume_args: &["--continue"],
+        model_args: &["--model", "{model}"],
+        models: &[],
+        // `unharnessed model list` prints a fixed-width table (provider, model,
+        // context, ...) with a header row: the model name is the second column,
+        // after that header.
+        models_command: &["unharnessed", "model", "list"],
+        models_json_key: "",
+        models_column: 2,
+        models_skip_lines: 1,
+        enabled: true,
+    },
+];
+
+/// Build the owned default harness table from the static specs. Empty fields
+/// stay allocation-free (`String::new()`/`Vec::new()`); only the non-empty
+/// fields copy, and an overlay replaces them later.
+fn builtin_harnesses() -> Vec<Harness> {
+    BUILTIN_HARNESSES
+        .iter()
+        .map(|s| Harness {
+            name: s.name.to_string(),
+            label: s.label.to_string(),
+            command: s.command.to_string(),
+            args: s.args.iter().map(|a| a.to_string()).collect(),
+            prompt: s.prompt.to_string(),
+            brief_args: s.brief_args.iter().map(|a| a.to_string()).collect(),
+            resume_args: s.resume_args.iter().map(|a| a.to_string()).collect(),
+            model_args: s.model_args.iter().map(|a| a.to_string()).collect(),
+            models: s.models.iter().map(|m| m.to_string()).collect(),
+            models_command: s.models_command.iter().map(|c| c.to_string()).collect(),
+            models_json_key: s.models_json_key.to_string(),
+            models_column: s.models_column,
+            models_skip_lines: s.models_skip_lines,
+            enabled: s.enabled,
+        })
+        .collect()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -255,255 +542,7 @@ impl Default for Config {
                 default_approve: false,
                 approve_timeout_secs: 0,
             },
-            harnesses: vec![
-                Harness {
-                    name: "claude".into(),
-                    label: "Claude Code".into(),
-                    command: "claude".into(),
-                    args: vec![],
-                    prompt: "{task}".into(),
-                    brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
-                    resume_args: Vec::new(),
-                    // Claude's documented aliases, newest first.
-                    model_args: vec!["--model".into(), "{model}".into()],
-                    models: vec!["sonnet".into(), "opus".into(), "haiku".into()],
-                    models_command: Vec::new(),
-                    models_json_key: String::new(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: true,
-                },
-                Harness {
-                    name: "codex".into(),
-                    label: "Codex".into(),
-                    command: "codex".into(),
-                    // A worker must run unattended, and it must keep its
-                    // scrollback: Codex's alternate screen leaves the tmux
-                    // history empty, which blinds `mx worker capture`,
-                    // `read_worker` and the wait heuristic.
-                    args: vec![
-                        "-a".into(),
-                        "never".into(),
-                        "-s".into(),
-                        "workspace-write".into(),
-                        "--no-alt-screen".into(),
-                    ],
-                    prompt: "{task}".into(),
-                    // A worker launched by mx needs the brief in its own argv:
-                    // the installed config is shared, while the brief names the
-                    // worker and the project. --no-daemon makes the -c explicit
-                    // so Codex does not warn about embedded mode.
-                    brief_args: vec!["-c".into(), "developer_instructions={brief}".into()],
-                    resume_args: Vec::new(),
-                    // Codex takes -m/--model on the command line; it lists no
-                    // models itself, so none are shipped here.
-                    model_args: vec!["--model".into(), "{model}".into()],
-                    models: Vec::new(),
-                    models_command: Vec::new(),
-                    models_json_key: String::new(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: true,
-                },
-                Harness {
-                    name: "pi".into(),
-                    label: "Pi".into(),
-                    command: "pi".into(),
-                    args: vec![],
-                    prompt: "{task}".into(),
-                    brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
-                    resume_args: Vec::new(),
-                    model_args: Vec::new(),
-                    models: Vec::new(),
-                    models_command: Vec::new(),
-                    models_json_key: String::new(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: true,
-                },
-                Harness {
-                    name: "prime".into(),
-                    label: "Prime Agent".into(),
-                    command: "prime-agent".into(),
-                    args: vec![],
-                    prompt: "{task}".into(),
-                    brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
-                    resume_args: vec!["--resume".into(), "{prime_session_file}".into()],
-                    model_args: Vec::new(),
-                    models: Vec::new(),
-                    models_command: Vec::new(),
-                    models_json_key: String::new(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: true,
-                },
-                Harness {
-                    name: "omp".into(),
-                    label: "OMP".into(),
-                    command: "omp".into(),
-                    args: vec![],
-                    prompt: "{task}".into(),
-                    // OMP's --append-system-prompt replaces
-                    // .omp/APPEND_SYSTEM.md instead of adding to it. Its
-                    // extension receives the brief through MX_BRIEF.
-                    brief_args: vec![],
-                    resume_args: Vec::new(),
-                    // OMP takes `--model=<value>` (fuzzy names, or
-                    // provider/name) and prints its catalog as JSON.
-                    model_args: vec!["--model={model}".into()],
-                    models: Vec::new(),
-                    models_command: vec!["omp".into(), "models".into(), "--json".into()],
-                    models_json_key: "selector".into(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: true,
-                },
-                Harness {
-                    name: "freepi".into(),
-                    label: "free-pi".into(),
-                    // npx keeps the harness on the published CLI, which is what
-                    // the user asked for; the pinned `--continue` resume flag is
-                    // the one free-pi itself documents.
-                    command: "npx".into(),
-                    args: vec!["-y".into(), "free-pi-cli@latest".into()],
-                    // free-pi's own parser refuses a positional prompt, so mx
-                    // types the task into its TUI after the pane paints.
-                    prompt: String::new(),
-                    brief_args: Vec::new(),
-                    resume_args: vec!["--continue".into()],
-                    model_args: Vec::new(),
-                    models: Vec::new(),
-                    models_command: Vec::new(),
-                    models_json_key: String::new(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: true,
-                },
-                Harness {
-                    name: "freebuff".into(),
-                    label: "Freebuff".into(),
-                    command: "freebuff".into(),
-                    // Without this freebuff stops on a trust prompt for the
-                    // project's `.agents` files and its MCP server list.
-                    args: vec!["--trust-agents".into()],
-                    // Same as free-pi: the positional argument only accepts
-                    // `login` or `doctor`.
-                    prompt: String::new(),
-                    brief_args: Vec::new(),
-                    resume_args: vec!["--continue".into()],
-                    model_args: Vec::new(),
-                    models: Vec::new(),
-                    models_command: Vec::new(),
-                    models_json_key: String::new(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: true,
-                },
-                Harness {
-                    name: "fx".into(),
-                    label: "fx".into(),
-                    command: "fx".into(),
-                    args: vec![],
-                    // `fx "<prompt>"` starts an interactive session with a
-                    // first prompt; `fx ask` is the one-shot command a worker
-                    // must not use, since it exits after one message.
-                    prompt: "{task}".into(),
-                    // fx has no system-prompt flag: its project context comes
-                    // from AGENTS.md like the other file-reading harnesses.
-                    brief_args: Vec::new(),
-                    // `-c/--continue` resumes the remembered *workspace*
-                    // session, which several workers in one project would
-                    // share. A restart therefore launches a fresh session and
-                    // hands the task over again.
-                    resume_args: Vec::new(),
-                    model_args: vec!["--model".into(), "{model}".into()],
-                    models: Vec::new(),
-                    // `fx models` prints a header plus ` - name` lines; the
-                    // JSON form carries the catalog as one `ids` array, which
-                    // `models_json_key` collects in order.
-                    models_command: vec!["fx".into(), "models".into(), "--json".into()],
-                    models_json_key: "ids".into(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: true,
-                },
-                Harness {
-                    name: "jcode".into(),
-                    label: "Jcode".into(),
-                    command: "jcode".into(),
-                    args: vec![],
-                    // jcode has no positional prompt: `jcode run` exits after
-                    // one message, which ends the worker. mx types the task
-                    // into the TUI instead.
-                    prompt: String::new(),
-                    brief_args: Vec::new(),
-                    // `--resume [ID]` lists sessions when the id is omitted, so
-                    // it cannot be a restart flag. A restart starts a fresh
-                    // client and re-types the task; the per-worker daemon
-                    // socket in the spawn plan keeps that client's identity.
-                    resume_args: Vec::new(),
-                    model_args: vec!["--model".into(), "{model}".into()],
-                    models: Vec::new(),
-                    models_command: vec!["jcode".into(), "model".into(), "list".into()],
-                    models_json_key: String::new(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: true,
-                },
-                Harness {
-                    name: "opencode".into(),
-                    label: "OpenCode".into(),
-                    command: "opencode".into(),
-                    args: vec![],
-                    // OpenCode's TUI takes no positional prompt: `opencode
-                    // <message>` treats the first free argument as the
-                    // directory to start in, and `opencode run <message>`
-                    // exits after one answer. mx types the task into the TUI.
-                    prompt: String::new(),
-                    // The TUI has no system-prompt flag, so the brief reaches
-                    // the model through the project AGENTS.md that the spawn
-                    // writes.
-                    brief_args: Vec::new(),
-                    // `--session ID` is only a restart flag together with a
-                    // session id mx does not record; a restart therefore starts
-                    // a fresh session and re-types the task.
-                    resume_args: Vec::new(),
-                    model_args: vec!["--model".into(), "{model}".into()],
-                    models: Vec::new(),
-                    models_command: vec!["opencode".into(), "models".into()],
-                    models_json_key: String::new(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: true,
-                },
-                Harness {
-                    name: "unharnessed".into(),
-                    label: "Unharnessed".into(),
-                    command: "unharnessed".into(),
-                    args: vec![],
-                    // `unharnessed "<prompt>"` starts an interactive session
-                    // with a first message, so the task rides in argv.
-                    prompt: "{task}".into(),
-                    // The brief reaches the model through
-                    // --append-system-prompt; the project AGENTS.md is also
-                    // discovered, but the mx instructions are session-specific.
-                    brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
-                    // A restart resumes this worker's own session directory
-                    // (set by the driver's spawn plan) with --continue, which
-                    // replaces the task prompt so it is not sent twice.
-                    resume_args: vec!["--continue".into()],
-                    model_args: vec!["--model".into(), "{model}".into()],
-                    models: Vec::new(),
-                    // `unharnessed model list` prints a fixed-width table
-                    // (provider, model, context, ...) with a header row: the
-                    // model name is the second column, after that header.
-                    models_command: vec!["unharnessed".into(), "model".into(), "list".into()],
-                    models_json_key: String::new(),
-                    models_column: 2,
-                    models_skip_lines: 1,
-                    enabled: true,
-                },
-            ],
+            harnesses: builtin_harnesses(),
             sandboxes: Vec::new(),
         }
     }
@@ -868,42 +907,62 @@ impl Harness {
     }
 
     fn build(&self, vars: &Vars, resume: bool) -> String {
-        let mut parts: Vec<String> = Vec::new();
+        // Assemble into one pre-sized buffer and append a separating space only
+        // between parts, so the command is built once instead of a `Vec` plus a
+        // final `join` copy. `shell_quote` never returns an empty string (an
+        // empty value quotes to `''`), so the buffer is non-empty after the
+        // first part and the leading-space test stays correct.
+        let mut out = String::new();
+        macro_rules! part {
+            ($quoted:expr) => {{
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&$quoted);
+            }};
+        }
         // `command` is one executable, not a shell snippet. Quoting it keeps
         // paths like "/opt/My Tools/claude" working.
-        parts.push(shell_quote(&expand(self.command.trim(), vars)));
+        part!(shell_quote(&expand(self.command.trim(), vars)));
         for arg in &self.args {
-            parts.push(shell_quote(&expand(arg, vars)));
+            part!(shell_quote(&expand(arg, vars)));
         }
         // Model flags sit with the harness args, before the injected MCP
         // arguments and the prompt: every documented CLI parses its own
         // options up to the first positional, and OMP stops at the message.
         if !vars.model.trim().is_empty() {
             for arg in &self.model_args {
-                parts.push(shell_quote(&expand_model(arg, vars)));
+                part!(shell_quote(&expand_model(arg, vars)));
             }
         }
         for arg in vars.mcp_args {
-            parts.push(shell_quote(arg));
+            part!(shell_quote(arg));
         }
         // A blank brief means the user disabled it: do not inject an empty
         // --append-system-prompt or a literal {brief} placeholder.
         if !vars.brief.trim().is_empty() {
             for arg in &self.brief_args {
-                parts.push(shell_quote(&expand(arg, vars)));
+                // The common `"{brief}"` template expands to the brief verbatim;
+                // quote it straight from `vars.brief` and skip the intermediate
+                // `expand` copy of a multi-kilobyte brief.
+                if arg == "{brief}" {
+                    part!(shell_quote(vars.brief));
+                } else {
+                    part!(shell_quote(&expand(arg, vars)));
+                }
             }
         }
         if resume {
             for arg in &self.resume_args {
-                parts.push(shell_quote(&expand(arg, vars)));
+                part!(shell_quote(&expand(arg, vars)));
             }
         } else {
             let prompt = expand(&self.prompt, vars);
             if !prompt.trim().is_empty() {
-                parts.push(shell_quote(&prompt));
+                part!(shell_quote(&prompt));
             }
         }
-        parts.join(" ")
+        out
     }
 }
 
@@ -1712,48 +1771,57 @@ pub fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
     } else {
         vars.orchestrator
     };
-    let mut lines = vec![
-        format!("You are mx worker {} working in {}.", vars.name, vars.dir),
-        String::new(),
-    ];
+    // Build the brief into one pre-sized buffer, pushing a separating newline
+    // only between lines, instead of allocating ~50 `String`s and joining them.
+    let mut out = String::with_capacity(2048);
+    let mut first = true;
+    macro_rules! line {
+        ($text:expr) => {{
+            if !first {
+                out.push('\n');
+            }
+            out.push_str(&$text);
+            first = false;
+        }};
+    }
+    line!(format!("You are mx worker {} working in {}.", vars.name, vars.dir));
+    line!(String::new());
     // The capability section is one canonical text, narrowed to this worker's
     // policy: a restricted worker must not read an inventory of tools its next
     // call is refused.
-    lines.extend(crate::mcpconfig::capability_lines_for(policy));
+    for l in crate::mcpconfig::capability_lines_for(policy) {
+        line!(l);
+    }
     // The report channel is the way a worker finishes, so it is only useful to a
     // policy that can actually reach the parent; `submit-result` is gated as
     // `message_parent`, and the reader's half names `read_worker`.
     if policy.allows("message_parent") {
-        lines.extend([
-            "- Finish by reporting a result your parent can read back:".to_string(),
-            "    mx worker submit-result --summary \"what you did\" [--files a,b] [--fail]"
-                .to_string(),
-            "  It appends one structured line to your outbox and sets your status, so".to_string(),
-            "  your parent stops waiting for you and gets your answer. `mx worker status"
-                .to_string(),
-            "  done` sets the status alone; use it when there is no result to report.".to_string(),
-        ]);
+        line!("- Finish by reporting a result your parent can read back:".to_string());
+        line!("    mx worker submit-result --summary \"what you did\" [--files a,b] [--fail]"
+            .to_string());
+        line!("  It appends one structured line to your outbox and sets your status, so".to_string());
+        line!("  your parent stops waiting for you and gets your answer. `mx worker status"
+            .to_string());
+        line!("  done` sets the status alone; use it when there is no result to report.".to_string());
         if policy.allows("read_worker") {
-            lines.push(
-                "  Your parent reads the line with `mx worker inbox NAME`, or the".to_string(),
-            );
-            lines.push(
-                "  `read_worker` tool with inbox:true - one read, then it is consumed.".to_string(),
+            line!("  Your parent reads the line with `mx worker inbox NAME`, or the".to_string());
+            line!(
+                "  `read_worker` tool with inbox:true - one read, then it is consumed.".to_string()
             );
         }
     }
-    lines.extend([
-        objective_block(vars),
-        "- When your own task is finished, set your status to done and stop.".to_string(),
-        String::new(),
-        format!("Project root: {}. mx state: {}/.mx", vars.root, vars.root),
-        format!("Working directory: {}.", vars.dir),
-        format!(
-            "Parent: {}. Orchestrator session: {}.",
-            parent, orchestrator
-        ),
-    ]);
-    lines.join("\n")
+    line!(objective_block(vars));
+    line!("- When your own task is finished, set your status to done and stop.".to_string());
+    line!(String::new());
+    line!(format!("Project root: {}. mx state: {}/.mx", vars.root, vars.root));
+    line!(format!("Working directory: {}.", vars.dir));
+    line!(format!(
+        "Parent: {}. Orchestrator session: {}.",
+        parent, orchestrator
+    ));
+    // Silence the unused-assignment warning on the macro's final `first = false`.
+    let _ = first;
+    out
 }
 
 #[cfg(test)]

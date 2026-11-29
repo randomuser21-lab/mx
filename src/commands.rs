@@ -19,6 +19,7 @@ use crate::util::{
 };
 use crate::worker::{self, SpawnRequest};
 use std::collections::HashSet;
+use std::io::Write;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -461,9 +462,19 @@ pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
     }
     if json {
         // Reuse the registry serializer: a hand-written subset silently lost
-        // parent/depth/socket and broke worker-to-children messaging.
-        let items: Vec<String> = workers.iter().map(registry::to_json_line).collect();
-        println!("[{}]", items.join(","));
+        // parent/depth/socket and broke worker-to-children messaging. Stream
+        // the array straight to stdout instead of building every line first.
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        write!(out, "[").map_err(|e| e.to_string())?;
+        for (i, worker) in workers.iter().enumerate() {
+            if i > 0 {
+                write!(out, ",").map_err(|e| e.to_string())?;
+            }
+            write!(out, "{}", registry::to_json_line(worker)).map_err(|e| e.to_string())?;
+        }
+        writeln!(out, "]").map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
         return Ok(0);
     }
     if workers.is_empty() {
@@ -568,8 +579,17 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
     let mut children = worker::subtree(root, &parent, depth)?;
     let _ = refresh_statuses(root, None, &mut children, false);
     if json {
-        let items: Vec<String> = children.iter().map(registry::to_json_line).collect();
-        println!("[{}]", items.join(","));
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        write!(out, "[").map_err(|e| e.to_string())?;
+        for (i, child) in children.iter().enumerate() {
+            if i > 0 {
+                write!(out, ",").map_err(|e| e.to_string())?;
+            }
+            write!(out, "{}", registry::to_json_line(child)).map_err(|e| e.to_string())?;
+        }
+        writeln!(out, "]").map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
         return Ok(0);
     }
     if children.is_empty() {
@@ -1633,9 +1653,12 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
         ));
     }
     let raw = target.capture(&agent.session, lines)?;
+    // Sanitize into one buffer and trim the blank edges in place: the old
+    // `lines().collect()` + repeated `Vec::remove(0)` reallocated and shifted
+    // the whole vector once per leading blank line.
     let mut clean = sanitize_terminal_text(&raw);
     if !json {
-        clean = trim_blank_edges(&clean);
+        trim_blank_edges(&mut clean);
     }
     let clean = clean.trim_end();
     if json {
@@ -1652,15 +1675,41 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
     Ok(0)
 }
 
-fn trim_blank_edges(text: &str) -> String {
-    let mut lines: Vec<&str> = text.lines().collect();
-    while lines.first().is_some_and(|l| l.trim().is_empty()) {
-        lines.remove(0);
+/// Drop leading and trailing blank lines in place, on one buffer.
+///
+/// Leading blanks are cut with a single `drain`, then the trailing blanks are
+/// popped by shrinking the `String` to the end of its last non-blank line. The
+/// old version collected a `Vec<&str>` and `remove(0)`d once per leading blank
+/// line, shifting the whole tail on every iteration.
+fn trim_blank_edges(text: &mut String) {
+    let mut start = 0usize;
+    for line in text.split('\n') {
+        if !line.trim().is_empty() {
+            break;
+        }
+        start += line.len() + 1;
     }
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
+    // A buffer that is nothing but blanks has no trailing newline to account
+    // for: `start` can be one past the end.
+    text.drain(..start.min(text.len()));
+    // Walk back over the trailing blank lines. `split` yields a final empty
+    // piece for a trailing newline, so the newline after the last kept line is
+    // removed with the blank line that follows it. That empty piece makes
+    // `line_start == end`, which must consume the newline or the loop would
+    // never shrink.
+    let mut end = text.len();
+    while end > 0 {
+        let line_start = text[..end].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        if line_start == end {
+            end -= 1;
+            continue;
+        }
+        if !text[line_start..end].trim().is_empty() {
+            break;
+        }
+        end = line_start;
     }
-    lines.join("\n")
+    text.truncate(end);
 }
 
 /// Which channel a [`cmd_channel`] read drains. The inbox and messages
@@ -1783,8 +1832,16 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     let caller = inbox_caller(root);
     let scope = readable_workers_from(&workers, caller.as_deref().unwrap_or_default())?;
     if all {
-        let mut results = Vec::new();
-        for worker in workers {
+        // Drain and print one worker at a time: the whole `--all` report used
+        // to be accumulated in memory before a single byte was written, so a
+        // project with many workers held every channel at once.
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        if json {
+            write!(out, "{{\"workers\":{{").map_err(|e| e.to_string())?;
+        }
+        let mut first = true;
+        for worker in &workers {
             // Out of scope first: a worker whose channel this caller may not
             // read is not even stat'ed, let alone drained.
             if scope
@@ -1794,38 +1851,39 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
                 continue;
             }
             // Only workers that actually have a channel appear in the dict.
-            if !channel.has(root, &worker) {
+            if !channel.has(root, worker) {
                 continue;
             }
-            let outcome = channel.read(root, &worker, &options)?;
+            let outcome = channel.read(root, worker, &options)?;
             for warning in &outcome.warnings {
                 log::warning(label, warning);
             }
-            results.push((worker.name.clone(), outcome));
-        }
-        if json {
-            let items: Vec<String> = results
-                .iter()
-                .map(|(name, outcome)| {
-                    format!(
-                        "{}:{{\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
-                        registry::json_string(name),
-                        outcome
-                            .cursor
-                            .as_ref()
-                            .map(|c| registry::json_string(c))
-                            .unwrap_or_else(|| "null".to_string()),
-                        outcome.lines_json(),
-                        outcome.skipped
-                    )
-                })
-                .collect();
-            println!("{{\"workers\":{{{}}}}}", items.join(","));
-        } else {
-            for (name, outcome) in &results {
-                print_inbox_lines(name, outcome, &mut std::io::stdout());
+            if json {
+                if !first {
+                    write!(out, ",").map_err(|e| e.to_string())?;
+                }
+                first = false;
+                write!(
+                    out,
+                    "{}:{{\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
+                    registry::json_string(&worker.name),
+                    outcome
+                        .cursor
+                        .as_ref()
+                        .map(|c| registry::json_string(c))
+                        .unwrap_or_else(|| "null".to_string()),
+                    outcome.lines_json(),
+                    outcome.skipped
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                print_inbox_lines(&worker.name, &outcome, &mut out);
             }
         }
+        if json {
+            writeln!(out, "}}}}").map_err(|e| e.to_string())?;
+        }
+        out.flush().map_err(|e| e.to_string())?;
         return Ok(0);
     }
     let name = match name {
@@ -1837,7 +1895,12 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
             caller.ok_or_else(|| format!("mx worker {} needs a worker name or --all", label))?
         }
     };
-    let worker = registry::find(root, &name)?
+    // Same snapshot the scope above used: a single-worker read must not
+    // re-parse the registry it already holds.
+    let worker = workers
+        .iter()
+        .find(|w| &*w.name == name)
+        .cloned()
         .ok_or_else(|| format!("unknown worker '{}'", util::display_safe(&name, false)))?;
     if let Some(allowed) = &scope {
         if !allowed.contains(&*worker.name) {
@@ -2351,8 +2414,17 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                 }
             }
             if json {
-                let lines: Vec<String> = entries.iter().map(|entry| entry.to_json_line()).collect();
-                println!("[{}]", lines.join(","));
+                let stdout = std::io::stdout();
+                let mut out = std::io::BufWriter::new(stdout.lock());
+                write!(out, "[").map_err(|e| e.to_string())?;
+                for (i, entry) in entries.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ",").map_err(|e| e.to_string())?;
+                    }
+                    write!(out, "{}", entry.to_json_line()).map_err(|e| e.to_string())?;
+                }
+                writeln!(out, "]").map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
             } else if entries.is_empty() {
                 println!(
                     "No feedback yet. Agents can report with the `report_feedback` tool or\n`mx feedback report --feedback TEXT --context TEXT`."
@@ -2510,20 +2582,35 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             let json = rest.iter().any(|a| a == "--json");
             let workers = registry::list(root)?;
             let entries = crate::objective::list(root);
+            // One pass over the workers to count each objective, instead of a
+            // full scan per objective document (and another per orphan check).
+            let mut counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for worker in &workers {
+                if !worker.objective.is_empty() {
+                    *counts.entry(&worker.objective).or_insert(0) += 1;
+                }
+            }
+            let count = |slug: &str| counts.get(slug).copied().unwrap_or(0);
             if json {
-                let items: Vec<String> = entries
-                    .iter()
-                    .map(|(slug, path)| {
-                        let count = workers.iter().filter(|w| &*w.objective == slug.as_str()).count();
-                        format!(
-                            "{{\"objective\":{},\"workers\":{},\"path\":{}}}",
-                            registry::json_string(slug),
-                            count,
-                            registry::json_string(&path.display().to_string())
-                        )
-                    })
-                    .collect();
-                println!("[{}]", items.join(","));
+                let stdout = std::io::stdout();
+                let mut out = std::io::BufWriter::new(stdout.lock());
+                write!(out, "[").map_err(|e| e.to_string())?;
+                for (i, (slug, path)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ",").map_err(|e| e.to_string())?;
+                    }
+                    write!(
+                        out,
+                        "{{\"objective\":{},\"workers\":{},\"path\":{}}}",
+                        registry::json_string(slug),
+                        count(slug),
+                        registry::json_string(&path.display().to_string())
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                writeln!(out, "]").map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
                 return Ok(0);
             }
             // A worker may carry an objective whose document was never
@@ -2545,11 +2632,10 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             if !entries.is_empty() {
                 println!("{:<28} {:<8} FILE", "OBJECTIVE", "WORKERS");
                 for (slug, path) in &entries {
-                    let count = workers.iter().filter(|w| &*w.objective == slug.as_str()).count();
                     println!(
                         "{:<28} {:<8} {}",
                         util::display_safe(slug, false),
-                        count,
+                        count(slug),
                         shorten_path(&util::display_safe(&path.display().to_string(), false), 60)
                     );
                 }
@@ -3233,8 +3319,17 @@ pub(crate) fn cmd_sandbox_test(
         .map(|name| probe_sandbox(root, &cfg, &tmux, name))
         .collect();
     if json {
-        let items: Vec<String> = reports.iter().map(SandboxReport::to_json_line).collect();
-        println!("[{}]", items.join(","));
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        write!(out, "[").map_err(|e| e.to_string())?;
+        for (i, report) in reports.iter().enumerate() {
+            if i > 0 {
+                write!(out, ",").map_err(|e| e.to_string())?;
+            }
+            write!(out, "{}", report.to_json_line()).map_err(|e| e.to_string())?;
+        }
+        writeln!(out, "]").map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
     } else {
         for report in &reports {
             print!("{}", report.human());
@@ -3275,12 +3370,22 @@ pub(crate) fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
     // error, it is the answer.
     let entries = log::read_tail(&path, lines).unwrap_or_default();
     if json {
-        let items: Vec<String> = entries.iter().map(|l| registry::json_string(l)).collect();
-        println!(
-            "{{\"path\":{},\"lines\":[{}]}}",
-            registry::json_string(&path.display().to_string()),
-            items.join(",")
-        );
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        write!(
+            out,
+            "{{\"path\":{},\"lines\":[",
+            registry::json_string(&path.display().to_string())
+        )
+        .map_err(|e| e.to_string())?;
+        for (i, line) in entries.iter().enumerate() {
+            if i > 0 {
+                write!(out, ",").map_err(|e| e.to_string())?;
+            }
+            write!(out, "{}", registry::json_string(line)).map_err(|e| e.to_string())?;
+        }
+        writeln!(out, "]}}").map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
         return Ok(0);
     }
     if entries.is_empty() {
@@ -3318,12 +3423,22 @@ pub(crate) fn cmd_history(args: &[String]) -> Result<i32, String> {
     }
     let entries = log::read_tail(&path, lines).unwrap_or_default();
     if json {
-        let items: Vec<String> = entries.iter().map(|l| registry::json_string(l)).collect();
-        println!(
-            "{{\"path\":{},\"lines\":[{}]}}",
-            registry::json_string(&path.display().to_string()),
-            items.join(",")
-        );
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        write!(
+            out,
+            "{{\"path\":{},\"lines\":[",
+            registry::json_string(&path.display().to_string())
+        )
+        .map_err(|e| e.to_string())?;
+        for (i, line) in entries.iter().enumerate() {
+            if i > 0 {
+                write!(out, ",").map_err(|e| e.to_string())?;
+            }
+            write!(out, "{}", registry::json_string(line)).map_err(|e| e.to_string())?;
+        }
+        writeln!(out, "]}}").map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
         return Ok(0);
     }
     if entries.is_empty() {
@@ -3451,6 +3566,9 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
             );
         }
     }
+    // `filter_probe` shells out to `ip` and `nft`; the answer is the same for
+    // every profile in this run, so probe once and reuse the verdict.
+    let mut filter_probe: Option<Result<(), String>> = None;
     for sandbox in &cfg.sandboxes {
         // Profile names and commands come from config and are printed several
         // times below; sanitize once so no path can leak an escape.
@@ -3501,7 +3619,9 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
                     name,
                     sandbox.allow_domains.len()
                 );
-                match crate::sandbox::filter_probe() {
+                let probe = filter_probe
+                    .get_or_insert_with(crate::sandbox::filter_probe);
+                match probe {
                     Ok(()) => println!(
                         "sandbox     {:<8} filter available (ip + nft, CAP_NET_ADMIN)",
                         name
@@ -3510,7 +3630,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
                         println!(
                             "sandbox     {:<8} filter unavailable: {}; this profile will fail to start",
                             name,
-                            util::display_safe(&e, false)
+                            util::display_safe(e, false)
                         );
                         problems += 1;
                     }
