@@ -472,18 +472,19 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         name: "opencode",
         label: "OpenCode",
         command: "opencode",
-        args: &[],
-        // OpenCode's TUI takes no positional prompt: `opencode <message>`
-        // treats the first free argument as the directory to start in, and
-        // `opencode run <message>` exits after one answer. mx types the task
-        // into the TUI.
+        // OpenCode 2.4.2's TUI takes the first free argument as the directory
+        // to start in, so the task rides in `--prompt` instead of being typed
+        // into the composer. `--session ses_<name>` creates the session on the
+        // first launch and continues it on a restart: the id is stable per
+        // worker, so a restart resumes the same conversation and re-sends the
+        // task from these args (resume_args stays empty).
+        args: &["--prompt", "{task}", "--session", "ses_{session}"],
         prompt: "",
         // The TUI has no system-prompt flag, so the brief reaches the model
         // through the project AGENTS.md that the spawn writes.
         brief_args: &[],
-        // `--session ID` is only a restart flag together with a session id mx
-        // does not record; a restart therefore starts a fresh session and
-        // re-types the task.
+        // The session is continued by `--session` in `args`, so no resume flag
+        // is needed and the task is re-sent from `args` on a restart.
         resume_args: &[],
         // The bare `opencode` TUI has no --model flag (verified on 2.4.2:
         // `opencode --model x/y` prints the usage and exits 1); only
@@ -2475,12 +2476,17 @@ mod tests {
             cfg.harness("jcode").unwrap().models_command,
             vec!["jcode", "model", "list"]
         );
-        // OpenCode takes no positional prompt and no resume flag, but it does
-        // list its own catalog. It has no --model flag: the bare TUI rejects
-        // it (only `opencode run` has it), so a model pin is refused instead
-        // of killing the pane.
+        // OpenCode takes its task through `--prompt` and pins a stable
+        // `--session` (the first free argument is the directory to start in, so
+        // there is no positional prompt and no resume flag). It has no --model
+        // flag: the bare TUI rejects it (only `opencode run` has it), so a model
+        // pin is refused instead of killing the pane.
         let opencode = cfg.harness("opencode").unwrap();
         assert_eq!(opencode.prompt, "");
+        assert_eq!(
+            opencode.args,
+            vec!["--prompt", "{task}", "--session", "ses_{session}"]
+        );
         assert!(opencode.resume_args.is_empty());
         assert!(opencode.brief_args.is_empty());
         assert!(opencode.model_args.is_empty());

@@ -731,26 +731,22 @@ impl HarnessDriver for OpencodeDriver {
     }
 
     fn task_delivery(&self) -> TaskDelivery {
-        // `opencode <text>` reads the text as the directory to start in, and
-        // `opencode run <text>` streams one answer and exits. The TUI is the
-        // only surface that stays open, so the task is typed into it.
-        TaskDelivery::Keys
+        // OpenCode 2.4.2's TUI takes `--prompt` (the first free argument is the
+        // directory to start in), so the task rides in argv and nothing is
+        // typed into the composer.
+        TaskDelivery::Argv
     }
 
     fn submit_presses(&self) -> u8 {
-        // Measured on opencode 2.3.2: the TUI repaints and grabs the keyboard
-        // for about a second after it starts, and the first Enter that lands
-        // inside that window is dropped, leaving the task in the composer.
-        // Six presses at 1.1 s cover the window; each one after the submit is
-        // a no-op on an empty composer.
-        6
+        // Unused: the task is delivered in argv, so no Enter is pressed.
+        0
     }
 
     fn retypes_task_on_resume(&self) -> bool {
-        // A restart starts a fresh session (OpenCode's --session needs an id mx
-        // does not record), so the task must be typed again or the restarted
-        // worker would sit idle.
-        true
+        // `--session ses_<name>` continues this worker's own session, and the
+        // task is re-sent from `args` on every launch, so there is nothing to
+        // re-type.
+        false
     }
 
     fn login_check(&self) -> Option<LoginCheck> {
@@ -878,13 +874,12 @@ mod tests {
 
     #[test]
     fn a_harness_without_a_prompt_argument_receives_keys() {
-        // The two free harnesses, jcode and OpenCode reject a positional
+        // The two free harnesses, jcode and freebuff, reject a positional
         // prompt, so the spawn has to type the task; every other built-in
-        // keeps it in argv.
+        // keeps it in argv (OpenCode takes it through `--prompt`).
         assert_eq!(HarnessKind::Freepi.task_delivery(), TaskDelivery::Keys);
         assert_eq!(HarnessKind::Freebuff.task_delivery(), TaskDelivery::Keys);
         assert_eq!(HarnessKind::Jcode.task_delivery(), TaskDelivery::Keys);
-        assert_eq!(HarnessKind::Opencode.task_delivery(), TaskDelivery::Keys);
         for kind in [
             HarnessKind::Claude,
             HarnessKind::Codex,
@@ -892,6 +887,7 @@ mod tests {
             HarnessKind::Omp,
             HarnessKind::Pi,
             HarnessKind::Fx,
+            HarnessKind::Opencode,
             HarnessKind::Unharnessed,
             HarnessKind::Custom,
         ] {
@@ -907,10 +903,11 @@ mod tests {
         // freebuff accepted `--continue` and still opened an empty chat, so its
         // restart must hand the task over again.
         assert!(HarnessKind::Freebuff.retypes_task_on_resume());
-        // jcode and opencode have no usable resume flag: a restart starts a
-        // fresh client, so the task has to be typed again or the worker idles.
+        // jcode has no usable resume flag: a restart starts a fresh client, so
+        // the task has to be typed again or the worker idles. OpenCode resumes
+        // its own session through `--session` and re-sends the task from argv.
         assert!(HarnessKind::Jcode.retypes_task_on_resume());
-        assert!(HarnessKind::Opencode.retypes_task_on_resume());
+        assert!(!HarnessKind::Opencode.retypes_task_on_resume());
         for kind in [
             HarnessKind::Claude,
             HarnessKind::Codex,
@@ -918,6 +915,7 @@ mod tests {
             HarnessKind::Omp,
             HarnessKind::Pi,
             HarnessKind::Fx,
+            HarnessKind::Opencode,
             HarnessKind::Unharnessed,
             HarnessKind::Custom,
         ] {
@@ -943,15 +941,12 @@ mod tests {
     }
 
     #[test]
-    fn opencode_keeps_its_multiline_task_and_presses_enter_repeatedly() {
-        // OpenCode's editor takes a bracketed paste, but its TUI drops the
-        // first Enter after it paints: one press left the task in the composer.
-        assert!(HarnessKind::Opencode.multiline_keys());
-        assert!(
-            HarnessKind::Opencode.submit_presses() >= 3,
-            "{}",
-            HarnessKind::Opencode.submit_presses()
-        );
+    fn opencode_delivers_its_task_in_argv_without_typing() {
+        // OpenCode 2.4.2 takes the task through `--prompt` and pins a stable
+        // `--session`, so nothing is typed and no Enter is pressed.
+        assert_eq!(HarnessKind::Opencode.task_delivery(), TaskDelivery::Argv);
+        assert_eq!(HarnessKind::Opencode.submit_presses(), 0);
+        assert!(!HarnessKind::Opencode.retypes_task_on_resume());
     }
 
     #[test]
@@ -1080,12 +1075,13 @@ mod tests {
 
     #[test]
     fn the_key_typed_harnesses_that_start_fresh_retype_on_resume() {
-        // jcode and opencode have no usable resume flag, so a restart launches
-        // a fresh client; without retyping, the worker would sit idle. freebuff
-        // retypes because its --continue opens an empty chat. freepi is the
-        // exception: it keeps its conversation across --continue.
+        // jcode has no usable resume flag, so a restart launches a fresh client;
+        // without retyping, the worker would sit idle. freebuff retypes because
+        // its --continue opens an empty chat. freepi is the exception: it keeps
+        // its conversation across --continue. OpenCode resumes via --session and
+        // re-sends the task from argv, so it never retypes.
         assert!(HarnessKind::Jcode.retypes_task_on_resume());
-        assert!(HarnessKind::Opencode.retypes_task_on_resume());
+        assert!(!HarnessKind::Opencode.retypes_task_on_resume());
         assert!(HarnessKind::Freebuff.retypes_task_on_resume());
         assert!(!HarnessKind::Freepi.retypes_task_on_resume());
     }

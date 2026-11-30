@@ -92,7 +92,7 @@ const SPAWNABLE: &[Expect] = &[
     },
     Expect {
         name: "opencode",
-        delivery: Delivery::Keys,
+        delivery: Delivery::Argv,
         resume_continue: false,
         retypes: true,
     },

@@ -438,9 +438,10 @@ fn install_wires_opencode() {
 
 /// A worker of this harness gets its config in `.opencode/opencode.json`,
 /// which OpenCode loads with the highest precedence; the shared project file is
-/// left alone, and the task is typed because `opencode <text>` reads a directory.
+/// left alone, and the task rides in `--prompt` (with a stable `--session`) so
+/// nothing is typed into the composer.
 #[test]
-fn opencode_spawn_writes_a_per_worker_config_and_types_the_task() {
+fn opencode_spawn_writes_a_per_worker_config_and_passes_the_task_in_argv() {
     let p = Project::new("opencode-spawn");
     let task = "repair the parser";
     let (ok, _, err) = p.run(&[
@@ -455,20 +456,19 @@ fn opencode_spawn_writes_a_per_worker_config_and_types_the_task() {
     ]);
     assert!(ok, "{err}");
 
-    // No prompt in argv: the first free argument is the directory to start in,
-    // and the fake tmux logs the whole respawn command line.
+    // The task rides in `--prompt`, and a stable `--session ses_<name>` pins the
+    // conversation; the fake tmux logs the whole respawn command line.
     let logged = p.logged();
     let command = respawn_commands(&logged).pop().unwrap();
-    assert!(command.ends_with(" opencode"), "{command}");
-    assert!(!command.contains(task), "{command}");
-    assert!(!command.contains(" --session "), "{command}");
+    assert!(command.contains("--prompt"), "{command}");
+    assert!(command.contains(task), "{command}");
+    assert!(command.contains(" --session ses_"), "{command}");
     assert!(!command.contains(" --model "), "{command}");
 
-    // The task is typed into the pane as one bracketed paste (the multiline
-    // path tmux needs), and never as a literal `send-keys` payload.
+    // Nothing is typed into the pane: no bracketed paste, no `send-keys` payload.
     let sends = sent_texts(&p);
-    assert!(sends.contains(task), "{sends}");
-    assert!(logged.contains("paste-buffer"), "{logged}");
+    assert!(!sends.contains(task), "{sends}");
+    assert!(!logged.contains("paste-buffer"), "{logged}");
 
     // The document OpenCode actually loads, and a spawn never writes the
     // shared project file beside it.
