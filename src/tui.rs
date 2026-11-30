@@ -62,6 +62,9 @@ pub struct App {
     /// The count the dashboard has already shown for each worker: viewing a
     /// worker raises it to `feed`, which clears the badge.
     pub seen: HashMap<String, u64>,
+    /// The latest structured result per worker, from the refresh thread. Only
+    /// the SELECTED row renders it, so this is one lookup per frame.
+    pub results: HashMap<String, crate::dashboard::ResultHead>,
     /// True while keystrokes go to the selected worker's pane instead of the
     /// dashboard: the worker's session becomes a terminal you can type into.
     pub input: bool,
@@ -168,7 +171,11 @@ impl NewAgentForm {
         NewAgentForm {
             name: Field::new(""),
             task: Field::new(""),
-            harness_idx: cfg.harness_index(&cfg.general.default_harness),
+            harness_idx: cfg
+                .pickable_harnesses()
+                .iter()
+                .position(|h| h.name == cfg.general.default_harness)
+                .unwrap_or(0),
             model: Field::new(""),
             sandbox_idx: cfg
                 .sandboxes
@@ -196,6 +203,9 @@ pub struct Refresh {
     pub feed: Vec<crate::feed::Feed>,
     /// `window_activity` per session, from the refresh pass's `list-panes -a`.
     pub activity: std::collections::HashMap<String, u64>,
+    /// Latest structured result per worker, read by the refresh thread only for
+    /// workers whose outbox grew this pass. Empty on an idle pass.
+    pub results: Vec<(String, crate::dashboard::ResultHead)>,
 }
 
 pub fn screen_id(app: &App) -> u8 {
@@ -1044,6 +1054,7 @@ mod tests {
             log_scroll: 0,
             feed: HashMap::new(),
             seen: HashMap::new(),
+            results: HashMap::new(),
             input: false,
         }
     }
@@ -1988,6 +1999,72 @@ mod tests {
         assert!(plain.contains("baker error"), "error should be spelled out");
     }
 
+    fn result_of(name: &str, ok: bool, summary: &str, artifact: &str) -> (String, crate::dashboard::ResultHead) {
+        (
+            name.to_string(),
+            crate::dashboard::ResultHead {
+                ok,
+                summary: summary.into(),
+                artifact: artifact.into(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_result_summary_cannot_inject_escape_sequences() {
+        // The selected row's sub-line is the one place external result text is
+        // drawn. It goes through `push_data2`, the same sanitising path as the
+        // task line, so a hostile summary or artifact must not survive.
+        let mut app = app_with(Screen::Browse);
+        app.workers.push(crate::registry::Worker {
+            name: "evil".into(),
+            harness: "omp".into(),
+            task: "x".into(),
+            dir: std::path::PathBuf::from("/tmp").into(),
+            session: "mx-evil".into(),
+            created: 0,
+            updated: 0,
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
+            depth: 0,
+            socket: "".into(),
+            prime_session_file: None,
+            prime_session_id: None,
+            sandbox: "".into(),
+            mx_tools: None,
+            model: "".into(),
+            objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
+            idle: false,
+        });
+        app.results = [result_of(
+            "evil",
+            false,
+            "SUMMARYMARK x\x1b[2Jy\u{9b}2J http\x3a//x\x07\ttab\nline",
+            "/tmp/ARTMARK\x1b]8;;http\x3a//x\x07",
+        )]
+        .into_iter()
+        .collect();
+        let frame = frame_text(&app, 100, 30, false);
+        assert!(!frame.contains("\x1b[2J"), "CSI injection survived");
+        assert!(!frame.contains("\u{9b}"), "C1 CSI injection survived");
+        assert!(!frame.contains("\x07"), "BEL survived");
+        assert!(!frame.contains('\n'), "a newline survived into the frame");
+        assert!(!frame.contains("\x1b]"), "OSC introducer survived");
+        assert!(!frame.contains("\u{9b}]"), "C1 OSC introducer survived");
+        // The row is drawn, and only its sanitised text: the summary and the
+        // artifact pointer are visible with their control bytes removed.
+        let plain = strip_escapes(&frame);
+        assert!(plain.contains("SUMMARYMARK"), "summary missing: {plain:?}");
+        assert!(plain.contains("ARTMARK"), "artifact missing: {plain:?}");
+        assert!(!plain.contains('\u{9b}'), "C1 survived");
+        assert!(!plain.contains('\x07'), "BEL survived");
+    }
+
     fn feed_of(name: &str, lines: u64) -> crate::feed::Feed {
         crate::feed::Feed {
             name: name.to_string(),
@@ -2158,6 +2235,16 @@ mod tests {
         // the fixture carries one on each row: a plain name and the hostile
         // one, which leaves the least room for both.
         browse.feed.insert("alpha".to_string(), 12);
+        // A hostile result on the selected row: wide clusters in the summary and
+        // the artifact must not push the row past the frame width.
+        browse.results = [result_of(
+            "alpha",
+            false,
+            "中文 🚀 tab\there \x1b[2J e\u{301} accent",
+            "❤️ 👨‍👩 🇫🇷 /tmp/中文",
+        )]
+        .into_iter()
+        .collect();
         browse
             .feed
             .insert("中文 name 🚀 tab\there".to_string(), 1234);

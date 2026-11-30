@@ -965,6 +965,10 @@ fn protect_paths(writable: &[PathBuf]) -> Vec<PathBuf> {
                     name.as_ref(),
                     ".git" | ".mx" | ".ssh" | ".aws" | ".config" | ".gnupg" | ".kube"
                         | ".docker" | ".azure" | ".gcloud" | ".mcp.json"
+                        // Per-harness MCP wiring and identity a sandboxed worker
+                        // could otherwise rewrite for the next worker that reads it
+                        // (.pi/mcp.json, .agents/mcp.json, .unharnessed/settings.json).
+                        | ".agents" | ".pi" | ".opencode" | ".unharnessed" | ".jcode"
                 ) || name.starts_with(".env");
                 if sensitive {
                     push_unique(&mut out, entry.path());
@@ -1851,12 +1855,38 @@ mod tests {
         // The denylist is the worker's reach into the user's own files: each
         // of these is a way to run something on the host or to read a secret.
         let dir = crate::util::TempRoot::new("protect-more");
-        for name in [".mx", ".ssh", ".aws", ".config", ".gnupg", ".kube"] {
+        for name in [
+            ".mx",
+            ".ssh",
+            ".aws",
+            ".config",
+            ".gnupg",
+            ".kube",
+            // Per-harness MCP wiring and identity: a sandboxed worker must not
+            // rewrite the file the next worker (or a plain session) reads.
+            ".agents",
+            ".pi",
+            ".opencode",
+            ".unharnessed",
+            ".jcode",
+        ] {
             crate::util::ensure_dir(&dir.join(name)).unwrap();
         }
         crate::util::ensure_dir(&dir.join("src")).unwrap();
         let protected = protect_paths(std::slice::from_ref(&*dir));
-        for name in [".mx", ".ssh", ".aws", ".config", ".gnupg", ".kube"] {
+        for name in [
+            ".mx",
+            ".ssh",
+            ".aws",
+            ".config",
+            ".gnupg",
+            ".kube",
+            ".agents",
+            ".pi",
+            ".opencode",
+            ".unharnessed",
+            ".jcode",
+        ] {
             assert!(
                 protected.contains(&dir.join(name)),
                 "{name} is writable: {protected:?}"

@@ -62,3 +62,36 @@ fn doctor_accepts_an_unattended_codex_configuration() {
     assert!(!out.contains("no approval flag"), "{out}");
     assert!(!out.contains("no --no-alt-screen"), "{out}");
 }
+
+#[test]
+fn doctor_reports_mcp_wiring() {
+    let p = Project::new("doctor-mcp");
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::write(
+        p.dir.join(".mx/config.toml"),
+        "[general]\ndefault_harness = \"pi\"\n\n[harnesses.pi]\ncommand = \"echo\"\nprompt = \"{task}\"\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("mcp         pi"), "{out}");
+    assert!(out.contains("unwired"), "no .pi/mcp.json yet: {out}");
+}
+
+#[test]
+fn doctor_reports_mcp_ok_and_missing_skipped() {
+    let p = Project::new("doctor-mcp-ok");
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::create_dir_all(p.dir.join(".pi")).unwrap();
+    fs::write(p.dir.join(".pi/mcp.json"), "{}").unwrap();
+    fs::write(
+        p.dir.join(".mx/config.toml"),
+        "[general]\ndefault_harness = \"pi\"\n\n[harnesses.pi]\ncommand = \"echo\"\nprompt = \"{task}\"\n\n[harnesses.nope]\ncommand = \"definitely-not-installed-mx\"\nprompt = \"{task}\"\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("mcp         pi       ok"), "{out}");
+    assert!(!out.contains("mcp         pi       unwired"), "{out}");
+    assert!(out.contains("mcp         nope     missing (skipped)"), "{out}");
+}

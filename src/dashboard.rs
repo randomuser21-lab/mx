@@ -162,6 +162,87 @@ const IDLE_REFRESH_PERIOD: Duration = Duration::from_secs(10);
 const MAX_IDLE_REFRESH_PERIOD: Duration = Duration::from_secs(30);
 
 
+/// One worker's latest structured result, as the SELECTED dashboard row shows
+/// it: a status glyph plus a clipped one-line summary and artifact pointer.
+///
+/// Produced by the refresh thread only (see [`RefreshThread::start`]), so the
+/// draw path never touches the filesystem, and clipped there, so it never
+/// measures or trims. Every field is small and `Clone`, so absorbing a pass
+/// allocates only for a worker whose result actually changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultHead {
+    pub ok: bool,
+    pub summary: Box<str>,
+    pub artifact: Box<str>,
+}
+
+/// Cap on the bytes one result read touches: the last 4 KiB of an outbox is
+/// several hundred records, so a pass never walks a worker's history for this.
+const RESULT_TAIL_CAP: u64 = 4 << 10;
+/// Column budget for the summary and the artifact pointer on the row sub-line.
+const RESULT_SUMMARY_COLS: usize = 80;
+const RESULT_ARTIFACT_COLS: usize = 40;
+
+/// Read the last `kind="result"` line of `path` without walking the file.
+///
+/// The caller has already established that the outbox grew this pass, so this
+/// runs at most once per worker per pass that appended a line, and never on an
+/// idle pass. A tail that does not parse yields `None`: a worker mx does not
+/// own, or a record it cannot read, must never block or clear the row.
+fn read_result_head(path: &Path) -> Option<ResultHead> {
+    let len = fs::metadata(path).ok()?.len();
+    let start = len.saturating_sub(RESULT_TAIL_CAP);
+    let mut file = fs::File::open(path).ok()?;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::fs;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::with_capacity((len - start) as usize);
+    file.take(len - start).read_to_end(&mut tail).ok()?;
+    // A tail that begins mid-record would parse as garbage; drop that first
+    // fragment unless the read reached the head of the file.
+    let text = match tail.iter().position(|b| *b == b'\n') {
+        Some(i) if start > 0 => &tail[i + 1..],
+        _ => &tail[..],
+    };
+    let text = String::from_utf8_lossy(text);
+    for line in text.lines().rev() {
+        let Ok(registry::Json::Object(fields)) = registry::Json::parse(line) else {
+            continue;
+        };
+        let field = |key: &str| {
+            fields
+                .iter()
+                .find(|(k, _)| k == key)
+                .and_then(|(_, v)| v.as_str())
+                .unwrap_or("")
+        };
+        if field("kind") != "result" {
+            continue;
+        }
+        // `ok` is written as a JSON bool, not a string.
+        let ok = fields
+            .iter()
+            .find(|(k, _)| k == "ok")
+            .and_then(|(_, v)| v.as_bool())
+            .unwrap_or(false);
+        // --artifact is repeatable: keep every pointer, joined, so the row
+        // reflects all of them before the column clip trims the tail. This is
+        // the same single read pass, so it adds no per-frame IO.
+        let artifact = fields
+            .iter()
+            .find(|(k, _)| k == "artifact")
+            .and_then(|(_, v)| v.as_array_strings())
+            .map(|paths| paths.join(", "))
+            .unwrap_or_default();
+        return Some(ResultHead {
+            ok,
+            summary: crate::util::clip(field("summary"), RESULT_SUMMARY_COLS).into_boxed_str(),
+            artifact: crate::util::clip(&artifact, RESULT_ARTIFACT_COLS).into_boxed_str(),
+        });
+    }
+    None
+}
+
 /// Build the initial `App`: config, restore note, worker list and the status
 /// warning that goes with it. The notes are returned rather than stuffed into
 /// the toast here because the terminal is not up yet and the toast clock only
@@ -212,6 +293,7 @@ fn bootstrap(
         log_scroll: 0,
         feed: std::collections::HashMap::new(),
         seen: std::collections::HashMap::new(),
+        results: std::collections::HashMap::new(),
         input: false,
     };
     Ok((app, restore_note, warning))
@@ -295,12 +377,31 @@ impl RefreshThread {
                             let (warning, activity) =
                                 refresh_statuses(&root, Some(&cfg), &mut listing.workers, true);
                             let feed = counter.scan(&root, &listing.workers);
+                            // The one read that is not a count: the last
+                            // `kind="result"` line of each outbox that grew this
+                            // pass, capped at 4 KiB. Growth comes from the
+                            // counts the scan just took, so an idle pass reads
+                            // nothing and pays no syscall beyond the stats.
+                            let results = listing
+                                .workers
+                                .iter()
+                                .filter(|worker| {
+                                    feed.iter().any(|entry| {
+                                        *entry.name == *worker.name && entry.lines > 0
+                                    })
+                                })
+                                .filter_map(|worker| {
+                                    read_result_head(&crate::inbox::outbox_path(worker))
+                                        .map(|head| (worker.name.to_string(), head))
+                                })
+                                .collect();
                             tui::Refresh {
                                 pass: listing.pass,
                                 workers: listing.workers,
                                 warning,
                                 feed,
                                 activity,
+                                results,
                             }
                         });
                     crate::util::release_free_memory();
@@ -381,6 +482,9 @@ impl RefreshThread {
                             // done at paint time, so nothing here touches the
                             // filesystem.
                             tui::absorb_feed(app, &refresh.feed);
+                            // The selected row's result line: one lookup per
+                            // frame, no filesystem access on the draw path.
+                            app.results = refresh.results.into_iter().collect();
                             // The first change snaps the cadence back to the
                             // 2 s figure.
                             tick.idle_passes = if unchanged {
@@ -744,5 +848,87 @@ fn handle_action(
             app.workers = registry::list(root)?;
             Ok(ActionFlow::Continue)
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Temp dir helper, same pattern as src/log.rs:257.
+    fn temp_dir(tag: &str) -> crate::util::TempRoot {
+        crate::util::TempRoot::new(&format!("dash-{}", tag))
+    }
+
+    // Build one result line exactly as `submit-result` writes it.
+    fn result(ok: bool, summary: &str, artifact: &[String]) -> String {
+        crate::inbox::result_line(&crate::inbox::ResultLine {
+            ok,
+            status: if ok { "done" } else { "error" },
+            summary,
+            files: &[],
+            blocked: "",
+            artifact,
+        })
+    }
+
+    #[test]
+    fn selects_the_last_result_line() {
+        // SELECTION: the last `kind:"result"` line wins; earlier ones and
+        // non-result lines are ignored, and `ok` comes from the selected line.
+        let dir = temp_dir("select");
+        let path = dir.join("OUTBOX.jsonl");
+        let mut buf = String::new();
+        buf.push_str("{\"kind\":\"message\",\"text\":\"hi\"}\n");
+        buf.push_str(&result(true, "first", &[]));
+        buf.push('\n');
+        buf.push_str(&result(false, "second", &[]));
+        buf.push('\n');
+        std::fs::write(&path, buf).unwrap();
+
+        let h = read_result_head(&path).unwrap();
+        assert_eq!(h.summary.as_ref(), "second");
+        assert!(!h.ok);
+    }
+
+    #[test]
+    fn ignores_a_result_older_than_the_tail_cap() {
+        // CAP: a result before the last RESULT_TAIL_CAP bytes is not seen; a
+        // fresh result within the window is (the cap is a window, not a miss).
+        let dir = temp_dir("cap");
+        let path = dir.join("OUTBOX.jsonl");
+        let mut buf = String::new();
+        buf.push_str(&result(true, "old", &[]));
+        buf.push('\n');
+        // More than 4 KiB of filler after the result, so it falls out of the
+        // tail window read_result_head inspects.
+        let filler_line = format!("{{\"kind\":\"message\",\"text\":\"{}\"}}\n", "x".repeat(80));
+        while buf.len() < RESULT_TAIL_CAP as usize + 1024 {
+            buf.push_str(&filler_line);
+        }
+        std::fs::write(&path, &buf).unwrap();
+        assert!(read_result_head(&path).is_none());
+
+        // Positive control: a lone recent result is seen.
+        let fresh = dir.join("FRESH.jsonl");
+        std::fs::write(&fresh, format!("{}\n", result(true, "fresh", &[]))).unwrap();
+        let h = read_result_head(&fresh).unwrap();
+        assert_eq!(h.summary.as_ref(), "fresh");
+    }
+
+    #[test]
+    fn clips_summary_and_artifact_to_their_column_budgets() {
+        // CLIPPING: summary and artifact are each clipped to their column
+        // budget, never wider.
+        let dir = temp_dir("clip");
+        let path = dir.join("OUTBOX.jsonl");
+        let summary = "a".repeat(200);
+        let artifact = vec!["b".repeat(100)];
+        std::fs::write(&path, format!("{}\n", result(true, &summary, &artifact))).unwrap();
+
+        let h = read_result_head(&path).unwrap();
+        assert_eq!(h.summary.chars().count(), RESULT_SUMMARY_COLS);
+        assert_eq!(h.artifact.chars().count(), RESULT_ARTIFACT_COLS);
     }
 }

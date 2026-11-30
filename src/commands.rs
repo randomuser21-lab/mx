@@ -18,7 +18,7 @@ use crate::util::{
     sanitize_terminal_text, shorten_path, which,
 };
 use crate::worker::{self, SpawnRequest};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::env;
 use std::fs;
@@ -415,7 +415,7 @@ fn run_models_command(argv: &[String]) -> Result<Option<String>, String> {
     })
 }
 
-pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
+pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
     let json = args.iter().any(|a| a == "--json");
     let mut objective = None;
     let mut i = 0;
@@ -439,26 +439,12 @@ pub(crate) fn cmd_list(root: &Path, args: &[String]) -> Result<i32, String> {
         let slug = crate::objective::slug(name);
         workers.retain(|w| *w.objective == slug);
     }
-    // Prime consumers need the config, and a hard error there is correct: a
-    // project with Prime workers cannot list them without it. Every other
-    // project loads it best-effort so the idle timeout still applies, but an
-    // invalid file must not stop the listing.
-    let has_prime = workers.iter().any(|w| {
-        crate::harness::HarnessKind::from_name(&w.harness).status_source()
-            == crate::harness::StatusSource::PrimeRoster
-    });
-    let cfg = if has_prime {
-        Some(Config::load(root)?)
-    } else {
-        Config::load(root).ok()
-    };
-    if let Some(cfg) = cfg.as_ref() {
-        let (warning, _) = refresh_statuses(root, Some(cfg), &mut workers, false);
-        if let Some(warning) = warning {
-            log::warning("status", &warning);
-        }
-    } else {
-        let _ = refresh_statuses(root, None, &mut workers, false);
+    // run() already loaded and validated the config; thread it in instead of
+    // loading a second time. A hard config error already aborted before we get
+    // here, so the listing always has a valid config to refresh against.
+    let (warning, _) = refresh_statuses(root, Some(cfg), &mut workers, false);
+    if let Some(warning) = warning {
+        log::warning("status", &warning);
     }
     if json {
         // Reuse the registry serializer: a hand-written subset silently lost
@@ -569,14 +555,17 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
         );
     }
     // A parent nobody can name is a typo, not an empty tree: an empty list
-    // would read as "this worker has no children".
-    if registry::find(root, &parent)?.is_none() {
+    // would read as "this worker has no children". One listing answers both
+    // questions: `subtree_from` walks the records this call already parsed
+    // instead of re-reading the store, so `children` parses the registry once.
+    let all = registry::list(root)?;
+    if !all.iter().any(|w| &*w.name == parent) {
         return Err(format!(
             "unknown worker `{}`",
             util::display_safe(&parent, false)
         ));
     }
-    let mut children = worker::subtree(root, &parent, depth)?;
+    let mut children = worker::subtree_from(&all, &parent, depth)?;
     let _ = refresh_statuses(root, None, &mut children, false);
     if json {
         let stdout = std::io::stdout();
@@ -1602,12 +1591,30 @@ pub(crate) fn cmd_send(root: &Path, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Is `arg` the name of a worker in the registry?
+///
+/// `registry::find` answers this with one direct read and, on the common miss,
+/// a full listing, so a command that has to tell several option-looking
+/// arguments apart from worker names paid that per argument. The listing is
+/// taken once, on the first question, and kept for the rest of the command.
+///
+/// The derived file stem counts as a match, exactly as `find` tries
+/// `<file_stem(name)>.json` before it scans: a record stays reachable by the
+/// name its file carries as well as by the name inside it.
+fn named_in(listed: &mut Option<Vec<Worker>>, root: &Path, arg: &str) -> bool {
+    let all = listed.get_or_insert_with(|| registry::list(root).unwrap_or_default());
+    all.iter()
+        .any(|w| &*w.name == arg || registry::file_stem(&w.name) == arg)
+}
+
 pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     // Options anywhere, the first remaining argument is the name: taking
     // `args[0]` made `mx capture --lines 100 NAME` read `--lines` as the
     // worker. A name may itself start with a dash (spawn accepts them), so an
     // option-looking argument is only rejected when no record carries it.
-    let named = |a: &String| registry::find(root, a).ok().flatten().is_some();
+    // One listing, taken only if a dash-looking argument has to be checked (see
+    // `named_in`): `capture NAME` still parses the store once, in `find_agent`.
+    let mut listed: Option<Vec<Worker>> = None;
     let mut lines = 80usize;
     let mut json = false;
     let mut name: Option<&String> = None;
@@ -1625,7 +1632,7 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
                     .ok_or("--lines needs a number")?;
                 i += 2;
             }
-            other if other.starts_with('-') && !named(&args[i]) => {
+            other if other.starts_with('-') && !named_in(&mut listed, root, &args[i]) => {
                 return Err(format!(
                     "unknown capture option `{}`\n\n  usage: mx worker capture NAME [--lines N] [--json]",
                     util::display_safe(other, false)
@@ -2110,11 +2117,12 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     // A worker name may itself start with dashes - spawn accepts them and
     // `kill` supports them on purpose - so an option-looking argument is only
     // rejected when no record carries that exact name.
-    let named = |a: &String| registry::find(root, a).ok().flatten().is_some();
-    if let Some(flag) = args
-        .iter()
-        .find(|arg| arg.starts_with('-') && arg.len() > 1 && !named(arg))
-    {
+    // The listing behind `named_in` is taken only when an option-looking
+    // argument actually appears, so the common `status NAME` reads it once.
+    let mut listed: Option<Vec<Worker>> = None;
+    if let Some(flag) = args.iter().find(|arg| {
+        arg.starts_with('-') && arg.len() > 1 && !named_in(&mut listed, root, arg.as_str())
+    }) {
         return Err(format!(
             "`{}` is an option, not a worker name or a status\n\n{}",
             util::display_safe(flag, false),
@@ -2157,7 +2165,7 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
 /// A bad value is refused by name. Falling through to "unknown option" would
 /// blame the flag for a value the caller got wrong.
 fn submit_ok_value(arg: &str, flag: &str) -> Result<bool, String> {
-    const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--stdin] [NAME]";
+    const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]";
     let value = &arg[flag.len() + 1..];
     let value = if value.eq_ignore_ascii_case("true") {
         true
@@ -2173,17 +2181,37 @@ fn submit_ok_value(arg: &str, flag: &str) -> Result<bool, String> {
     Ok(if flag == "--fail" { !value } else { value })
 }
 
+/// A pointer is trimmed, must not be empty, and must stay a pointer.
+///
+/// The length cap is what keeps a prose body out of the channel: past it the
+/// caller wrote the report into the line instead of into a file.
+fn check_artifact(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("--artifact needs a path".to_string());
+    }
+    if value.len() > inbox::MAX_ARTIFACT {
+        return Err(format!(
+            "--artifact path is longer than {} bytes: {}",
+            inbox::MAX_ARTIFACT,
+            util::display_safe(value, false)
+        ));
+    }
+    Ok(value.to_string())
+}
+
 /// `mx worker submit-result`: record a structured result and set the status.
 ///
 /// Two writes, in this order: the outbox line first, then the status. A
 /// status without a line would make `wait_workers` return a worker whose
 /// result a parent can never read.
 pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
-    const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--stdin] [NAME]";
+    const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]";
     let mut name: Option<String> = None;
     let mut ok = true;
     let mut summary: Option<String> = None;
     let mut files: Vec<String> = Vec::new();
+    let mut artifact: Vec<String> = Vec::new();
     let mut blocked: Option<String> = None;
     let mut from_stdin = false;
     let env_agent = env_agent();
@@ -2230,6 +2258,15 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             "--blocked" => {
                 blocked = Some(args.get(i + 1).ok_or("--blocked needs text")?.to_string());
                 i += 2;
+            }
+            "--artifact" => {
+                let value = args.get(i + 1).ok_or("--artifact needs a path")?;
+                artifact.push(check_artifact(value)?);
+                i += 2;
+            }
+            other if other.starts_with("--artifact=") => {
+                artifact.push(check_artifact(&other["--artifact=".len()..])?);
+                i += 1;
             }
             other if other.starts_with('-') => {
                 return Err(format!(
@@ -2295,6 +2332,7 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
         summary: &fold_lines(&summary),
         files: &files,
         blocked: &fold_lines(&blocked),
+        artifact: &artifact,
     });
     let path = inbox::append_line(&worker, &line)?;
     let agent = worker::set_status(root, &name, if ok { "done" } else { "error" })?;
@@ -2924,11 +2962,12 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     // them - so an option-looking argument is only rejected when no record
     // carries that exact name. Without this, `kill --weird` could never
     // close the worker `spawn --name --weird` had just created.
-    let named = |a: &String| registry::find(root, a).ok().flatten().is_some();
-    if let Some(other) = args
-        .iter()
-        .find(|a| a.starts_with("--") && *a != "--forget" && !named(a))
-    {
+    // The listing behind `named_in` is taken only when a `--flag` argument
+    // actually appears, so `kill NAME` still parses the store once.
+    let mut listed: Option<Vec<Worker>> = None;
+    if let Some(other) = args.iter().find(|a| {
+        a.starts_with("--") && *a != "--forget" && !named_in(&mut listed, root, a.as_str())
+    }) {
         if other == "--purge" {
             return Err(
                 "unknown kill option `--purge`: not implemented yet; kill closes the tmux\n  session and keeps the record (--forget removes the record)".to_string(),
@@ -3013,11 +3052,15 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     }
     // Default scope is done only; --failed widens it to the error workers.
     let want_done = done || !failed;
-    let selected: Vec<String> = registry::list(root)?
-        .into_iter()
+    // One snapshot for the whole prune: the same records feed the dry-run
+    // listing, the per-worker kill and the descendant walk inside it, so a
+    // large prune does not re-parse the registry once per removed worker.
+    let all = registry::list(root)?;
+    let selected: Vec<Worker> = all
+        .iter()
         .filter(|w| parent.as_ref().is_none_or(|p| &*w.parent == p.as_str()))
         .filter(|w| (want_done && &*w.status == "done") || (failed && &*w.status == "error"))
-        .map(|w| w.name.to_string())
+        .cloned()
         .collect();
     if selected.is_empty() {
         println!("no matching workers to prune");
@@ -3025,16 +3068,16 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     }
     if dry_run {
         println!("would prune {} worker(s):", selected.len());
-        for name in &selected {
-            println!("  {}", util::display_safe(name, false));
+        for w in &selected {
+            println!("  {}", util::display_safe(&w.name, false));
         }
         return Ok(0);
     }
     let mut removed = 0;
-    for name in &selected {
-        worker::kill(root, tmux, name, true)?;
+    for w in &selected {
+        worker::kill_with_list(&all, root, tmux, &w.name, true)?;
         removed += 1;
-        println!("{} pruned", util::display_safe(name, false));
+        println!("{} pruned", util::display_safe(&w.name, false));
     }
     println!("pruned {removed} worker(s)");
     Ok(0)
@@ -3505,11 +3548,22 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         println!("tmux        missing");
         problems += 1;
     }
+    // `which` walks PATH with one `stat` per directory, and doctor asks for
+    // every enabled harness and every sandbox in one pass. Memoize the answer
+    // per binary: the same diagnostics, one PATH walk per distinct command.
+    let mut which_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut which_cached = |bin: &str| {
+        which_cache
+            .entry(bin.to_string())
+            .or_insert_with(|| which(bin))
+            .clone()
+    };
     for h in cfg.enabled_harnesses() {
         let bin = first_token(&h.command);
         let bin = bin.trim().trim_matches('"').trim_matches('\'').to_string();
         let required = h.name == cfg.general.default_harness;
-        match which(&bin) {
+        let installed = which_cached(&bin).is_some();
+        match which_cached(&bin) {
             Some(path) => println!(
                 "harness     {:<8} ok  {}",
                 util::display_safe(&h.name, false),
@@ -3539,6 +3593,36 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
                     util::display_safe(&h.name, false),
                     check.hint
                 );
+            }
+        }
+        // MCP wiring: an unwired server is invisible everywhere else, and a
+        // missing one is the difference between "mx tools work" and "the agent
+        // has no tools". Never fails doctor: lazy wiring is legal, and the
+        // harness row above already owns the only failure (missing default).
+        // An absent binary prints the same `missing (skipped)` as
+        // `mx mcp install` (main.rs:418-424), so the two commands agree.
+        if !installed {
+            println!(
+                "mcp         {:<8} missing (skipped)",
+                util::display_safe(&h.name, false)
+            );
+        } else {
+            let kind = crate::harness::HarnessKind::from_name(&h.name);
+            match crate::mcpconfig::mcp_wiring_path(root, kind) {
+                Some((scope, path)) => {
+                    let status = if path.is_file() { "ok" } else { "unwired" };
+                    println!(
+                        "mcp         {:<8} {:<7} {} {}",
+                        util::display_safe(&h.name, false),
+                        status,
+                        scope,
+                        util::display_safe(&path.display().to_string(), false),
+                    );
+                }
+                None => println!(
+                    "mcp         {:<8} n/a     (per-worker/launch-arg wiring)",
+                    util::display_safe(&h.name, false),
+                ),
             }
         }
         // Codex stalls on its first shell command when it is launched with an
@@ -3574,7 +3658,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         // times below; sanitize once so no path can leak an escape.
         let name = util::display_safe(&sandbox.name, false);
         let command = util::display_safe(&sandbox.command, false);
-        match which(&sandbox.command) {
+        match which_cached(&sandbox.command) {
             Some(path) => println!(
                 "sandbox     {:<8} ok  {}",
                 name,

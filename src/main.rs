@@ -299,12 +299,12 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             // command's own options.
             let Some(sub) = tail.first() else {
                 enforce_worker_policy(&root, "list", &[])?;
-                return cmd_list(&root, &[]);
+                return cmd_list(&root, &cfg, &[]);
             };
             let sub_args = &tail[1..];
             enforce_worker_policy(&root, sub, sub_args)?;
             match sub.as_str() {
-                "list" | "ls" => cmd_list(&root, sub_args),
+                "list" | "ls" => cmd_list(&root, &cfg, sub_args),
                 "children" => cmd_children(&root, sub_args),
                 "spawn" | "new" | "start" => cmd_spawn(&root, &cfg, &tmux, sub_args),
                 "spawn-team" | "spawn_team" | "team" => {
@@ -339,7 +339,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         // by writing `mx list`, `mx kill` and friends.
         "list" | "ls" => {
             enforce_worker_policy(&root, "list", tail)?;
-            cmd_list(&root, tail)
+            cmd_list(&root, &cfg, tail)
         }
         "spawn" | "new" => cmd_spawn(&root, &cfg, &tmux, tail),
         "open" | "attach" | "go" => {
@@ -397,6 +397,10 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             if tail.first().is_some_and(|c| c == "install") {
                 enforce_worker_policy(&root, "install", &[])?;
                 let mut failed = 0;
+                // A harness whose binary is not on PATH is reported `missing` and
+                // never wired: `mcpconfig::install` already refused to run its
+                // setup (that would write a user-level file for a harness that
+                // cannot run), so `ready` below means real wiring.
                 for (name, result) in mcpconfig::install(&root, &cfg) {
                     match result {
                         Ok(setup) if setup.args.is_empty() && setup.files.is_empty() => {
@@ -414,6 +418,10 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                                 " via launch args"
                             },
                             setup.files.len()
+                        ),
+                        Err(e) if e.ends_with("(skipped)") => println!(
+                            "mcp         {:<8} missing (skipped)",
+                            util::display_safe(&name, false)
                         ),
                         Err(e) => {
                             println!(

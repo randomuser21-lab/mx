@@ -146,6 +146,19 @@ pub fn is_finished_status(status: &str) -> bool {
 /// harness that stopped making progress.
 pub const STALL_AFTER_SECS: u64 = 180;
 
+/// How long a pane must be quiet before `wait --idle` settles on it.
+///
+/// This is the 6 s the text-hash rule used, read from the activity stamp
+/// `set_health` derives from the `#{window_activity}` column the status pass
+/// already fetches, instead of a `capture-pane` fork per worker per tick.
+pub const IDLE_SETTLE_SECS: u64 = 6;
+
+/// How often the text-hash fallback samples a pane whose activity stamp is
+/// unusable. The wait tick is 400 ms, so sampling every tick forked
+/// `capture-pane` 2.5 times a second per worker; 2 s still puts three samples
+/// inside the [`IDLE_SETTLE_SECS`] window.
+const IDLE_SAMPLE: Duration = Duration::from_secs(2);
+
 /// How long `wait` keeps waiting for a requested name that no record carries
 /// before it calls the name a typo. A worker spawned by someone else while the
 /// wait runs is legitimate, so the grace period is the whole difference
@@ -1332,6 +1345,31 @@ pub fn spawn(
     tmux: &Tmux,
     request: SpawnRequest,
 ) -> Result<Spawned, String> {
+    // Serialise the check-then-create sequence: two concurrent spawns of the
+    // same name would otherwise both pass the duplicate check.
+    let lock = crate::registry::lock(root)?;
+    // One listing answers the duplicate-name check, the session-occupant
+    // check, orchestrator inference and the depth: a spawn used to list the
+    // registry three times, which was 170 ms of a 360 ms spawn at 1000
+    // workers.
+    let existing = crate::registry::list(root)?;
+    spawn_with_existing(root, cfg, tmux, request, &existing, lock)
+}
+
+/// The body of `spawn`, over a registry snapshot the caller already holds.
+///
+/// `spawn_team` lists once for the whole batch and hands the same slice to
+/// every member, so a team of M costs one parse instead of M+1. The caller
+/// passes the lock it took before the listing; the body drops it at the same
+/// two points `spawn` always did, so the launch never runs under the flock.
+fn spawn_with_existing(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    request: SpawnRequest,
+    existing: &[Worker],
+    lock: crate::registry::RegistryLock,
+) -> Result<Spawned, String> {
     let name = request.name.trim();
     check_name(name)?;
     let slug = session_slug(name, 36);
@@ -1345,14 +1383,6 @@ pub fn spawn(
             session
         ));
     }
-    // Serialise the check-then-create sequence: two concurrent spawns of the
-    // same name would otherwise both pass the duplicate check.
-    let lock = crate::registry::lock(root)?;
-    // One listing answers the duplicate-name check, the session-occupant
-    // check, orchestrator inference and the depth: a spawn used to list the
-    // registry three times, which was 170 ms of a 360 ms spawn at 1000
-    // workers.
-    let existing = crate::registry::list(root)?;
     if existing.iter().any(|a| &*a.name == name) {
         return Err(format!("worker `{}` already exists", name));
     }
@@ -1379,7 +1409,7 @@ pub fn spawn(
     let kind = crate::harness::HarnessKind::from_name(&harness.name);
     let is_prime = is_prime_harness(&harness.name);
     let (prime_session_file, prime_session_id, prime_resume) = prime_state(&request, is_prime);
-    let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, &request, name, &existing)?;
+    let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, &request, name, existing)?;
     let mx_tools = resolve_tools(root, request.mx_tools.as_deref(), &parent)?;
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
     let brief_text = build_brief(
@@ -2355,7 +2385,15 @@ pub fn spawn_team(
     } else {
         for request in requests {
             let name = request.name.trim().to_string();
-            match spawn(root, cfg, tmux, request) {
+            // Reuse the one listing the pre-flight took: the team already
+            // proved the names and sessions are free, so a member cannot
+            // collide with one started earlier in this batch. The lock is
+            // re-taken per member (the team lock was released before the
+            // batch), so the lock window is exactly what a per-member
+            // `spawn` always held; only the redundant re-parse is gone.
+            let result = crate::registry::lock(root)
+                .and_then(|lock| spawn_with_existing(root, cfg, tmux, request, &existing, lock));
+            match result {
                 Ok(spawned) => launch.created.push(spawned),
                 // A failure after the pre-flight is a real one (the harness
                 // binary vanished, tmux refused the session). The workers
@@ -3002,17 +3040,46 @@ pub fn broadcast(
     // scoped "no worker matches" guard needs.
     let mut sendable: Vec<Worker> = Vec::new();
     let mut had_live = false;
+    // Liveness for the whole scope comes from one `list-panes -a` per socket,
+    // not a `session_live` fork per target: the send re-checks the pane in
+    // `locate` anyway, so this pre-scan only decides who is worth queueing and
+    // which dead names to report. A socket that cannot be listed reads as "no
+    // live pane", which is what `session_live` returned for it too.
+    let mut live_panes: std::collections::HashMap<String, Vec<(Box<str>, bool)>> =
+        std::collections::HashMap::new();
+    for w in &all {
+        if !in_scope(scope, w) || excluded.contains(&*w.name) {
+            continue;
+        }
+        let socket = tmux_for(w).socket;
+        if !live_panes.contains_key(&socket) {
+            let listed = Tmux::new(&socket)
+                .panes_state()
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|(session, pane)| (session.into_boxed_str(), !pane.dead))
+                        .collect()
+                })
+                .unwrap_or_default();
+            live_panes.insert(socket, listed);
+        }
+    }
     for w in all {
         if !in_scope(scope, &w) || excluded.contains(&*w.name) {
             continue;
         }
         had_live = true;
-        if !tmux_for(&w).session_live(&w.session) {
+        let socket = tmux_for(&w).socket;
+        let live = live_panes
+            .get(&socket)
+            .is_some_and(|rows| rows.iter().any(|(session, up)| *up && &**session == &*w.session));
+        if !live {
             failed.push(format!("{}: not running", w.name));
         } else {
             sendable.push(w);
         }
     }
+
     if scoped && !had_live {
         return Err(format!("no worker matches {}", scope_label(scope)));
     }
@@ -3895,6 +3962,154 @@ pub fn kill(root: &Path, tmux: &dyn crate::backend::Backend, name: &str, forget:
     Ok(())
 }
 
+pub fn kill_with_list(
+    all: &[Worker],
+    root: &Path,
+    tmux: &dyn crate::backend::Backend,
+    name: &str,
+    forget: bool,
+) -> Result<(), String> {
+    // The read-check-write sequence must be atomic with respect to a spawn of
+    // the same name (and with respect to another kill or status change).
+    let _lock = crate::registry::lock(root)?;
+    let target = match all.iter().find(|w| &*w.name == name).cloned() {
+        Some(worker) => worker,
+        // A corrupt state file makes the worker invisible. `--forget` must
+        // still be able to clean it up by its derived filename.
+        None if forget => {
+            // A crash can leave a tmux session without a record. Close the
+            // session name spawn would have derived on this server.
+            if let Ok(cfg) = Config::load(root) {
+                let session = session_name(&cfg, &session_slug(name.trim(), 36));
+                if let Ok(true) = tmux.session_state(&session) {
+                    let _ = tmux.kill_session(&session);
+                }
+            }
+            crate::registry::remove(root, name)?;
+            // Also clean the cursors: the record this worker owned is gone.
+            crate::inbox::remove_cursor(root, name)?;
+            crate::messages::forget(root, name)?;
+            return Ok(());
+        }
+        None => return Err(unknown_worker_error(name)),
+    };
+    // Children are separate tmux sessions and separate records. Closing a
+    // parent without them would leave orphans that keep running and keep
+    // reporting to a worker that no longer exists.
+    let mut subtree = descendants_from(all, name);
+    subtree.push(target);
+    // Resolve the Prime roster once for the whole subtree. A shared daemon is
+    // queried freshly: kill must not act on an active id cached two seconds
+    // ago, especially after a resume changed that id.
+    let needs_prime = subtree.iter().any(needs_prime_roster);
+    // One fresh snapshot per distinct harness: alias `prime-fast` may point
+    // at a different daemon than the built-in `prime`, so selecting the
+    // first Prime-like record stopped the wrong installation.
+    let mut prime: std::collections::HashMap<
+        String,
+        (crate::config::Harness, crate::prime::Snapshot),
+    > = std::collections::HashMap::new();
+    if needs_prime {
+        let cfg = Config::load(root)?;
+        for worker in subtree.iter().filter(|w| needs_prime_roster(w)) {
+            if prime.contains_key(&*worker.harness) {
+                continue;
+            }
+            let harness = cfg.harness(&worker.harness).ok_or_else(|| {
+                format!(
+                    "Prime harness `{}` is no longer configured",
+                    display_safe(&worker.harness, false)
+                )
+            })?;
+            let snapshot = crate::prime::load(harness);
+            prime.insert(worker.harness.to_string(), (harness.clone(), snapshot));
+        }
+    }
+    for worker in subtree {
+        if needs_prime_roster(&worker) {
+            let (harness, snapshot) = prime
+                .get(&*worker.harness)
+                .expect("Prime roster loaded for this worker harness");
+            if !snapshot.resident_ready {
+                // The daemon's socket is gone (or its roster is unreadable), so
+                // there is no session left to stop. That must not strand the
+                // pane and the record: the reap below is the only handle the
+                // user has on a worker whose Prime side is already gone.
+                let error = snapshot
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "sessions --json failed".to_string());
+                crate::log::warning(
+                    "worker kill",
+                    &format!(
+                        "cannot resolve {}'s Prime session before stop: {}; closing the pane and record anyway",
+                        display_safe(&worker.name, false),
+                        display_safe(&error, false)
+                    ),
+                );
+            } else if let Some(active_id) = snapshot.active_session_id(&worker) {
+                // If stop fails, leave both the pane and the record intact so
+                // the user can retry instead of losing the only handle on a
+                // still-running Prime agent.
+                crate::prime::stop(harness, active_id).map_err(|e| {
+                    format!(
+                        "cannot stop {}'s Prime session: {} (pane and record kept)",
+                        display_safe(&worker.name, false),
+                        display_safe(&e, false)
+                    )
+                })?;
+            }
+        }
+        let handle = tmux_for(&worker);
+        match handle.session_state(&worker.session) {
+            Ok(true) => handle.kill_session(&worker.session)?,
+            Ok(false) => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot check tmux session `{}`: {}",
+                    display_safe(&worker.session, false),
+                    display_safe(&e, false)
+                ))
+            }
+        }
+        if !worker.sandbox.trim().is_empty() {
+            // A filtered sandbox owns a namespace, a veth pair and a host
+            // table. Removing the session is the moment they stop earning
+            // their keep; teardown is a no-op for an isolated/shared profile.
+            crate::sandbox::teardown_network(root, &worker.session);
+            // The memory cap is host state too: drop the worker's cgroup now
+            // that its session is gone (a no-op for a profile without a cap).
+            crate::sandbox::teardown_memory(root, &worker.session);
+        }
+        // The loopback relays outlive the session by design (they are
+        // detached), so the kill is what tells them their sandbox is gone.
+        crate::sandbox::kill_bridges(root, &worker.session);
+        // A status report that raced the kill must not resurrect a live
+        // status on the next refresh.
+        let _ = std::fs::remove_file(crate::registry::status_channel(root, &worker.name));
+        if forget {
+            crate::registry::remove(root, &worker.name)?;
+            // The record is gone, so its inbox cursor would be an orphan:
+            // a later worker reusing the name must start from a clean slate.
+            crate::inbox::remove_cursor(root, &worker.name)?;
+            crate::messages::forget(root, &worker.name)?;
+            if crate::harness::HarnessKind::from_name(&worker.harness).is_omp() {
+                // Keep the transcript on plain kill so restart can resume it,
+                // but a forgotten worker must not leak a conversation into a
+                // future worker that reuses the session name.
+                let _ =
+                    std::fs::remove_dir_all(crate::harness::omp_session_dir(root, &worker.session));
+            }
+        } else {
+            let mut worker = worker;
+            worker.status = "killed".into();
+            worker.updated = crate::util::now_secs();
+            crate::registry::save(root, &worker)?;
+        }
+    }
+    Ok(())
+}
+
 /// All workers below `name`, deepest first, based on the `parent` links.
 pub fn descendants(root: &Path, name: &str) -> Result<Vec<Worker>, String> {
     fn walk(
@@ -3920,6 +4135,28 @@ pub fn descendants(root: &Path, name: &str) -> Result<Vec<Worker>, String> {
     Ok(found)
 }
 
+pub fn descendants_from(all: &[Worker], name: &str) -> Vec<Worker> {
+    fn walk(
+        all: &[Worker],
+        parent: &str,
+        seen: &mut std::collections::HashSet<String>,
+        out: &mut Vec<Worker>,
+    ) {
+        for worker in all.iter().filter(|w| &*w.parent == parent) {
+            if !seen.insert(worker.name.to_string()) {
+                continue;
+            }
+            walk(all, &worker.name, seen, out);
+            out.push(worker.clone());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    // Seed the target so a hand-edited parent cycle cannot add it twice.
+    seen.insert(name.to_string());
+    let mut found = Vec::new();
+    walk(all, name, &mut seen, &mut found);
+    found
+}
 /// Who `wait` is watching, and how it decides a watcher is done.
 ///
 /// `names` is an explicit list; `objective` and `parent` are selectors that
@@ -4114,9 +4351,12 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
             .collect();
         let mut settled: Vec<Box<str>> = Vec::new();
         let now = std::time::Instant::now();
+        // One membership set per tick: the filter used to rescan `pending` for
+        // every worker, which is O(N^2) string compares on a wide wait.
+        let pending_set: HashSet<&str> = pending.iter().map(|n| n.as_str()).collect();
         for w in workers
             .iter()
-            .filter(|w| pending.iter().any(|name| name.as_str() == &*w.name))
+            .filter(|w| pending_set.contains(&*w.name))
         {
             let key = (tmux_for(w).socket, w.session.to_string());
             let handle = handles.get(&key.0).cloned().unwrap_or_else(|| tmux_for(w));
@@ -4139,7 +4379,8 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 match last_prime_state.get(&*w.name) {
                     Some((previous, since)) if *previous == state && idle => {
                         if idle_settle
-                            && now.duration_since(*since) >= std::time::Duration::from_secs(6)
+                            && now.duration_since(*since)
+                                >= Duration::from_secs(IDLE_SETTLE_SECS)
                         {
                             settled.push(w.name.clone());
                         }
@@ -4151,9 +4392,42 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 continue;
             }
             // A scoped wait (`idle_settle` false) never settles on a quiet
-            // pane, so the capture and its hash are pure cost there: skip them.
+            // pane, so the idle rule is pure cost there: skip it.
             if idle_settle {
-                // A failed capture is unknown output, not a stable empty pane.
+                // The idle rule is a quiet period that begins when `wait`
+                // begins, so a pane already quiet before the call is held for
+                // the whole window instead of settling on the first tick. The
+                // free activity stamp (`set_health` derives it from the
+                // `#{window_activity}` column the status pass already reads,
+                // so a quiet pane costs no fork) answers "how long has this
+                // pane been quiet?" in whole seconds. Compare that age with
+                // how long the wait has been running: an age at least as old
+                // as the wait is quiet that began before the call, which only
+                // the wait's own clock can end; a younger age is quiet that
+                // began inside the window and settles on its own age.
+                let watched = now.saturating_duration_since(started).as_secs();
+                let stamp_settles = match w.last_output_secs {
+                    Some(quiet) if quiet >= watched => watched >= IDLE_SETTLE_SECS,
+                    Some(quiet) => quiet >= IDLE_SETTLE_SECS,
+                    None => false,
+                };
+                if stamp_settles {
+                    settled.push(w.name.clone());
+                    continue;
+                }
+                // Fallback for a pane whose stamp is unusable - a backend that
+                // reports no activity, or a TUI that keeps repainting, which
+                // bumps the stamp without the answer changing: the text hash,
+                // sampled every `IDLE_SAMPLE` instead of every tick. A failed
+                // capture is unknown output, not a stable empty pane. The
+                // first sample only starts the quiet window here.
+                let due = match last_hash.get(&*w.name) {
+                    Some((_, at)) => now.duration_since(*at) >= IDLE_SAMPLE,
+                    None => true,
+                };
+                if !due {
+                    continue;
+                }
                 let Some(hash) = handle
                     .capture(&w.session, 40)
                     .ok()
@@ -4161,11 +4435,14 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 else {
                     continue;
                 };
+                // A sample that changes the text is output, so the quiet
+                // window restarts from it, whichever rule is watching.
                 match last_hash.get(&*w.name) {
                     Some((h, since)) if *h == hash => {
-                        if now.duration_since(*since) >= std::time::Duration::from_secs(6) {
+                        if now.duration_since(*since) >= Duration::from_secs(IDLE_SETTLE_SECS) {
                             settled.push(w.name.clone());
                         }
+                        last_hash.insert(w.name.to_string(), (hash, *since));
                     }
                     _ => {
                         last_hash.insert(w.name.to_string(), (hash, now));
@@ -4173,9 +4450,13 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 }
             }
         }
+
+        // One set per tick for the membership tests below, instead of a
+        // rescan of `settled` per pending name.
+        let settled_set: HashSet<&str> = settled.iter().map(|s| &**s).collect();
         let still_working: Vec<String> = pending
             .iter()
-            .filter(|n| !settled.iter().any(|s| &**s == n.as_str()))
+            .filter(|n| !settled_set.contains(n.as_str()))
             .cloned()
             .collect();
         // An unresolved name outranks an empty pending set: reporting
@@ -4197,9 +4478,10 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 .filter(|w| is_finished_status(&w.status))
                 .map(|w| w.name.to_string())
                 .collect();
+            let finished_set: HashSet<&str> = finished.iter().map(|f| f.as_str()).collect();
             let reported_pending: Vec<String> = pending
                 .iter()
-                .filter(|name| !finished.iter().any(|f| f.as_str() == name.as_str()))
+                .filter(|name| !finished_set.contains(name.as_str()))
                 .cloned()
                 .collect();
             // An errored pane is reported with its reason and never as
@@ -4217,7 +4499,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 .iter()
                 .filter(|w| selected(w))
                 .map(|w| {
-                    let note = if settled.contains(&w.name) {
+                    let note = if settled_set.contains(&*w.name) {
                         " (idle)".to_string()
                     } else {
                         health_note(w)

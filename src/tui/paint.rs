@@ -237,6 +237,41 @@ impl Line {
         }
     }
 
+    /// Trusted text under two style prefixes, without the
+    /// `format!("{}{}", a, b)` String the row path used to build.
+    /// The prefixes are dropped together when nothing fitted, exactly as
+    /// `push` drops a single one.
+    fn push2(&mut self, a: &str, b: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let before = self.text.len();
+        self.text.push_str(a);
+        self.text.push_str(b);
+        let used_before = self.used;
+        self.push_bounded(text);
+        if self.used == used_before {
+            self.text.truncate(before);
+        }
+    }
+
+    /// Untrusted text under two style prefixes: sanitised as it is copied, by
+    /// the same `push_display` `push_data` uses.
+    fn push_data2(&mut self, a: &str, b: &str, text: &str) {
+        if self.used >= self.width || text.is_empty() {
+            return;
+        }
+        let before = self.text.len();
+        self.text.push_str(a);
+        self.text.push_str(b);
+        let added =
+            crate::util::push_display(&mut self.text, text, self.width.saturating_sub(self.used));
+        self.used += added;
+        if self.text.len() == before + a.len() + b.len() {
+            self.text.truncate(before);
+        }
+    }
+
     /// Append trusted text, clipped to the remaining columns.
     ///
     /// The clip walks rendered *clusters*, not characters: a variation
@@ -725,20 +760,43 @@ fn draw_agents_row(
     put_row(rows, row, line);
     let mut next = row + 1;
     if is_sel && next < last_row {
+        // The SELECTED row's sub-line carries the worker's latest structured
+        // result when the refresh thread read one: a glyph, a clipped summary
+        // and the first artifact pointer. Everything external goes through
+        // `push_data2`, the same sanitising path the task line uses.
+        let result = app.results.get(&*agent.name);
         let first = agent.task.lines().next().unwrap_or("");
         let mut line = Line::new(width);
         // Start the task under the name, not at a fixed three spaces:
         // margin, selection bar, one guide column per ancestor, the elbow,
         // when nested, then the dot and its trailing space.
         line.push(SEL_BG, &" ".repeat(name_indent(depth, is_sel)));
-        line.push_data(
-            &format!("{}{}", SEL_BG, FAINT),
-            if first.trim().is_empty() {
-                "waiting for input"
-            } else {
-                first
-            },
-        );
+        match result {
+            Some(head) => {
+                let (glyph, glyph_style) = if head.ok {
+                    ("\u{2713}", ACCENT)
+                } else {
+                    ("\u{2715}", "")
+                };
+                line.push2(SEL_BG, glyph_style, glyph);
+                line.push(SEL_BG, " ");
+                line.push_data2(SEL_BG, FAINT, &head.summary);
+                if !head.artifact.is_empty() {
+                    line.push(SEL_BG, " ");
+                    line.push2(SEL_BG, FAINT, "\u{00b7} ");
+                    line.push_data2(SEL_BG, FAINT, &head.artifact);
+                }
+            }
+            None => line.push_data2(
+                SEL_BG,
+                FAINT,
+                if first.trim().is_empty() {
+                    "waiting for input"
+                } else {
+                    first
+                },
+            ),
+        }
         put_row(rows, next, line);
         next += 1;
     }

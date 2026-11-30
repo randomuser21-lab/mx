@@ -1,4 +1,4 @@
-// mx-extension-schema: b8f584b2d01ffafd
+// mx-extension-schema: f1083a1449e0be47
 /**
  * Native OMP extension: exposes mx workers as first-class tools.
  *
@@ -427,17 +427,39 @@ export default function mxExtension(pi: ExtensionAPI) {
       if (kids.length === 0) {
         return { content: [{ type: "text", text: "no children" }] };
       }
-      const results = [];
+      // One `mx worker send` per child is a fresh process that waits out the
+      // same measured 100 ms Enter gap (tmux.rs), so a serial `for await` here
+      // costs >=100 ms * N of pure sleep plus N process starts. mx's own
+      // broadcast fans out on at most 8 threads for that reason; mirror that
+      // bound. `results` is written by index, so the report keeps the child
+      // order even though the sends finish out of order, and `delivered` is
+      // only ever touched from the synchronous part of a pool turn (no await
+      // between the read and the increment), so it cannot race.
+      const MAX_PARALLEL = 8;
+      const results = new Array<string>(kids.length);
       let delivered = 0;
-      for (const name of kids) {
-        const r = await runMx(
-          [...rootArgs(), "worker", "send", name, params.message],
-          ctx.cwd || base,
-          signal,
-        );
-        if (r.code === 0) delivered += 1;
-        results.push(`${name}:${r.code === 0 ? "ok" : "fail"}`);
-      }
+      let next = 0;
+      const pool = Math.min(MAX_PARALLEL, kids.length);
+      await Promise.all(
+        Array.from({ length: pool }, async () => {
+          for (;;) {
+            const index = next;
+            next += 1;
+            const name = kids[index];
+            // Past the end of the queue: this pool turn is done. The check is
+            // on the value, not the index, so `name` is a string below even
+            // under noUncheckedIndexedAccess.
+            if (name === undefined) return;
+            const r = await runMx(
+              [...rootArgs(), "worker", "send", name, params.message],
+              ctx.cwd || base,
+              signal,
+            );
+            if (r.code === 0) delivered += 1;
+            results[index] = `${name}:${r.code === 0 ? "ok" : "fail"}`;
+          }
+        }),
+      );
       // A child whose session died makes send fail. Reporting a successful
       // tool result in that case hides that nothing was delivered.
       return {

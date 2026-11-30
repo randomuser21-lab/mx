@@ -216,16 +216,32 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     if file.seek(SeekFrom::Start(previous.bytes)).is_err() {
         return recount(path, previous, cost);
     }
+    // Stream the delta through a stack buffer: counting newlines needs no
+    // heap allocation of `delta` bytes (up to `MAX_DELTA`), and no BufReader
+    // memcpy on top of the read.
     let delta = len - previous.bytes;
-    let mut added = Vec::with_capacity(delta as usize);
-    if file.take(delta).read_to_end(&mut added).is_err() {
-        return (previous, cost);
+    let mut file = file.take(delta);
+    let mut buf = [0u8; 64 * 1024];
+    let mut read = 0u64;
+    let mut added = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                read += n as u64;
+                added += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
+            }
+            // A signal is not a failure: retry the read rather than
+            // dropping this pass's delta.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return (previous, cost),
+        }
     }
-    cost.bytes_read = added.len() as u64;
+    cost.bytes_read = read;
     (
         Counted {
             bytes: len,
-            lines: previous.lines + added.iter().filter(|b| **b == b'\n').count() as u64,
+            lines: previous.lines + added,
         },
         cost,
     )
@@ -239,17 +255,21 @@ fn recount(path: &Path, previous: Counted, mut cost: Cost) -> (Counted, Cost) {
     };
     cost.opened += 1;
     // Stream, never buffer: the file is worker-controlled and may be large.
-    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    // Read the file straight into the stack buffer; a BufReader here would only
+    // add a 64 KiB heap allocation and, when the read is smaller than its
+    // capacity, a second copy of every byte.
+    let mut file = file;
     let mut buf = [0u8; 64 * 1024];
     let mut bytes = 0u64;
     let mut lines = 0u64;
     loop {
-        match reader.read(&mut buf) {
+        match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 bytes += n as u64;
                 lines += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return (previous, cost),
         }
     }

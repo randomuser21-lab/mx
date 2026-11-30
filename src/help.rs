@@ -274,7 +274,7 @@ Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
 prime_session_file, prime_session_id, sandbox, mx_tools, has_outbox, objective,
-model, health and last_output_secs. --objective keeps only the workers of that
+model, health, idle and last_output_secs. --objective keeps only the workers of that
 team.
 
 health is "ok", "stalled" (the pane is alive but its harness has not written
@@ -493,7 +493,7 @@ const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — report a result 
 
 Usage:
   mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B]
-                          [--blocked TEXT] [--stdin]
+                          [--blocked TEXT] [--artifact PATH] [--stdin]
   mx worker submit-result NAME ...        report about another worker (orchestrator)
 
 Appends one line to the worker's outbox
@@ -502,16 +502,24 @@ sets `done`, `--fail` sets `error`. The parent reads it with
 `mx worker inbox NAME` (or the `read_worker` tool with `inbox: true`), which
 returns each line exactly once.
 
+A long write-up belongs in a file: pass its path with --artifact (repeatable) so the
+line stays a short record your parent can read in one go.
+
 Options:
   --ok, --fail         whether the work succeeded (default: --ok)
   --summary TEXT       what you did, in one line
   --files A,B          files you changed, comma separated
   --blocked TEXT       what stopped you, if anything
+  --artifact PATH      pass the path of the long report here (repeatable); the
+                       line stays one short record. The path is recorded as
+                       given and not checked for existence
   --stdin              read --summary from standard input (multiline allowed)
 
 The line is JSON: {"kind":"result","ok":true,"status":"done","summary":...,
-"files":[...],"blocked":"","at":<epoch>}. A newline inside it is rejected, so
---stdin collapses line breaks into spaces.
+"files":[...],"blocked":"","at":<epoch>[,"artifact":[...]]}. A newline in the
+summary or blocked text is folded to a space, so --stdin collapses line breaks;
+a newline inside an --artifact path is escaped, keeping the line single-line.
+"artifact" is absent unless --artifact was given.
 
 From inside a worker the name is optional: MX_AGENT (or MX_WORKER) is used.
 
@@ -772,7 +780,7 @@ for Jcode, opencode.json for OpenCode and .unharnessed/settings.json for
 Unharnessed.
 "#;
 
-const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, sandbox wrappers and worker state
+const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, login state, host memory, sandbox wrappers and worker state
 "#;
 
 const LOG_HELP: &str = r#"mx log — read the project diagnostics log

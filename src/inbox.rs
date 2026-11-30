@@ -30,6 +30,20 @@ pub struct Cursor {
     pub last_line: u64,
 }
 
+/// The `{"offset":N,"line":M}` shape `Cursor::encode` writes, read without a
+/// JSON tree: both numbers are mandatory, and anything else (whitespace, a
+/// missing key, an extra field) is not this shape and is left to `Json::parse`.
+fn parse_cursor_json(text: &str) -> Option<Cursor> {
+    let rest = text.strip_prefix('{')?.strip_suffix('}')?;
+    let (offset, rest) = rest.split_once(",\"line\":")?;
+    let offset = offset.strip_prefix("\"offset\":")?.parse().ok()?;
+    let line = rest.parse().ok()?;
+    Some(Cursor {
+        byte_offset: offset,
+        last_line: line,
+    })
+}
+
 impl Cursor {
     pub fn zero() -> Cursor {
         Cursor {
@@ -38,8 +52,18 @@ impl Cursor {
         }
     }
 
+    /// The opaque `--since` / `--json` form.
+    ///
+    /// The JSON is built in one reusable buffer and base64-encoded from it, so
+    /// the cursor no longer costs a `format!` `String` plus the base64 `String`
+    /// on top. The bytes are the ones `decode` and the integration tests pin
+    /// (`eyJvZmZzZXQiOjQyMzEsImxpbmUiOjE3fQ==`).
     pub fn encode(&self) -> String {
-        let json = format!(
+        use std::fmt::Write as _;
+        let mut json = String::with_capacity(40);
+        // `write!` into a `String` is infallible.
+        let _ = write!(
+            json,
             "{{\"offset\":{},\"line\":{}}}",
             self.byte_offset, self.last_line
         );
@@ -51,8 +75,17 @@ impl Cursor {
         // caller, and "invalid cursor" is what tells them which argument to
         // fix instead of a bare JSON or UTF-8 complaint.
         let failed = |detail: String| format!("invalid cursor: {}", detail);
-        let bytes = base64_decode(text.trim()).map_err(failed)?;
-        let text = String::from_utf8(bytes).map_err(|_| failed("not UTF-8".to_string()))?;
+        let decoded = base64_decode(text.trim()).map_err(failed)?;
+        // Fast path: `encode` writes exactly `{"offset":N,"line":M}`, so the two
+        // numbers are split out without a UTF-8 `String` and a JSON tree. A
+        // cursor from an older mx, or a hand-written one, falls through to the
+        // parser below.
+        if let Some(text) = std::str::from_utf8(&decoded).ok() {
+            if let Some(cursor) = parse_cursor_json(text) {
+                return Ok(cursor);
+            }
+        }
+        let text = String::from_utf8(decoded).map_err(|_| failed("not UTF-8".to_string()))?;
         let value = Json::parse(&text)
             .map_err(|e| failed(format!("not JSON: {}", display_safe(&e, false))))?;
         let obj = value
@@ -72,11 +105,17 @@ impl Cursor {
 }
 
 /// One complete outbox line.
+///
+/// The line keeps the bytes it was written with plus its parsed form. The text is
+/// built once, from the read buffer, and is the only copy: rendering emits those
+/// bytes verbatim instead of re-serializing the `Json` tree a second time, which
+/// is what made a full read cost ~13 allocations per line.
 #[derive(Clone, Debug)]
 pub struct InboxLine {
     /// 1-based line number in OUTBOX.jsonl.
     pub number: u64,
-    /// The line exactly as written, without the trailing newline.
+    /// The line exactly as written, without the trailing newline or a trailing
+    /// \r.
     pub text: String,
     /// Parsed value; `None` when the line is not valid JSON.
     pub parsed: Option<Json>,
@@ -105,14 +144,20 @@ impl InboxLine {
     /// builds the whole array (see [`Outcome::lines_json`]) renders each line
     /// into its own buffer instead of allocating a throwaway `to_json`
     /// `String` per line only to copy it. The bytes are identical to
-    /// `to_json`: the value is still the compact re-serialization of
-    /// `parsed`, so a non-compact foreign line is normalized exactly as
-    /// before.
+    /// `to_json`.
+    ///
+    /// A well-formed line is emitted as the text it was written with: the reader
+    /// only has to reproduce the line, not re-serialize it. A foreign line whose
+    /// bytes are not the compact form `Json::to_json` would produce is still
+    /// normalized, and a malformed line stays `null`.
     fn render_json(&self, out: &mut String) {
         use std::fmt::Write as _;
         // `write!` into a `String` is infallible.
         let _ = write!(out, "{{\"line\":{},\"json\":", self.number);
         match &self.parsed {
+            Some(value) if value.to_json().as_bytes() == self.text.as_bytes() => {
+                out.push_str(&self.text);
+            }
             Some(value) => out.push_str(&value.to_json()),
             None => out.push_str("null"),
         }
@@ -206,6 +251,8 @@ pub struct ResultLine<'a> {
     pub summary: &'a str,
     pub files: &'a [String],
     pub blocked: &'a str,
+    /// Paths the worker wrote, in the order given to --artifact.
+    pub artifact: &'a [String],
 }
 
 /// The `{"kind":"result",...}` line a worker appends when it finishes.
@@ -213,21 +260,65 @@ pub struct ResultLine<'a> {
 /// Every field is always written, even empty: a parent parses this, and a key
 /// that disappears when it is empty turns a read into a presence check.
 pub fn result_line(result: &ResultLine) -> String {
-    let files = result
-        .files
-        .iter()
-        .map(|f| registry::json_string(f))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{{\"kind\":\"result\",\"ok\":{},\"status\":{},\"summary\":{},\"files\":[{}],\"blocked\":{},\"at\":{}}}",
-        result.ok,
-        registry::json_string(result.status),
-        registry::json_string(result.summary),
-        files,
-        registry::json_string(result.blocked),
-        crate::util::now_secs()
-    )
+    use std::fmt::Write as _;
+    // One buffer for the whole line: the files array used to be a `Vec<String>`
+    // of per-file `json_string` results, joined into a second `String` and then
+    // copied a third time by `format!`.
+    let mut out = String::with_capacity(256);
+    // `write!` into a `String` is infallible.
+    let _ = write!(
+        out,
+        "{{\"kind\":\"result\",\"ok\":{},\"status\":",
+        result.ok
+    );
+    json_string_into(&mut out, result.status);
+    out.push_str(",\"summary\":");
+    json_string_into(&mut out, result.summary);
+    out.push_str(",\"files\":[");
+    for (i, file) in result.files.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_string_into(&mut out, file);
+    }
+    out.push_str("],\"blocked\":");
+    json_string_into(&mut out, result.blocked);
+    let _ = write!(out, ",\"at\":{}", crate::util::now_secs());
+    if !result.artifact.is_empty() {
+        out.push_str(",\"artifact\":[");
+        for (i, path) in result.artifact.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json_string_into(&mut out, path);
+        }
+        out.push(']');
+    }
+    out.push('}');
+    out
+}
+
+/// Append `s` as a JSON string literal to `out`.
+///
+/// The sibling of `registry::json_string`, which allocates a `String` per call:
+/// a line with N string fields is built in one buffer instead of N+1.
+fn json_string_into(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// Append one line to a worker's outbox, creating the directory a sandbox
@@ -619,10 +710,20 @@ pub(crate) fn read_channel(
     }
     let mut lines = Vec::new();
     let mut number = start.last_line + 1;
+    // Each line is parsed straight out of the read buffer and its text is built
+    // once: no second copy, and the renderer emits that text verbatim instead of
+    // re-serializing a second `Json` tree (see `InboxLine::render_json`).
+    // `split_inclusive` keeps the \n on the chunk, so the tail is the line
+    // without it.
     for chunk in buffer[..complete].split_inclusive(|b| *b == b'\n') {
-        let text = String::from_utf8_lossy(&chunk[..chunk.len() - 1])
-            .trim_end_matches('\r')
-            .to_string();
+        let mut end = chunk.len() - 1;
+        if end > 0 && chunk[end - 1] == b'\r' {
+            end -= 1;
+        }
+        // A line that is not UTF-8 cannot be JSON: keep it as a malformed line
+        // instead of failing the whole read, exactly as the lossy conversion did
+        // (U+FFFD never parses).
+        let text = String::from_utf8_lossy(&chunk[..end]).into_owned();
         let parsed = Json::parse(&text).ok();
         lines.push(InboxLine {
             number,
@@ -664,20 +765,25 @@ fn load_cursor(cursor_file: &Path, label: &str) -> (Cursor, Option<String>) {
             )
         }
     };
-    let parsed = Json::parse(&text)
-        .ok()
-        .filter(|value| value.as_object().is_some());
-    let cursor = parsed.and_then(|value| {
-        let obj = value.as_object()?;
-        let field = |key: &str| {
-            obj.iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v)
-                .and_then(Json::as_u64)
-        };
-        Some(Cursor {
-            byte_offset: field("byte_offset")?,
-            last_line: field("last_line").unwrap_or(0),
+    // Fast path: `save_cursor` writes the two long-named fields one per line,
+    // so the common cursor is read without a JSON tree. Anything else (a
+    // hand-edited file, a cursor from an older mx) falls through to the parser.
+    let cursor = parse_cursor_file(&text).or_else(|| {
+        let parsed = Json::parse(&text)
+            .ok()
+            .filter(|value| value.as_object().is_some());
+        parsed.and_then(|value| {
+            let obj = value.as_object()?;
+            let field = |key: &str| {
+                obj.iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v)
+                    .and_then(Json::as_u64)
+            };
+            Some(Cursor {
+                byte_offset: field("byte_offset")?,
+                last_line: field("last_line").unwrap_or(0),
+            })
         })
     });
     match cursor {
@@ -691,6 +797,26 @@ fn load_cursor(cursor_file: &Path, label: &str) -> (Cursor, Option<String>) {
             )),
         ),
     }
+}
+
+/// The pretty shape `save_cursor` writes, read without a JSON tree:
+/// `{\n  "byte_offset": N,\n  "last_line": M\n}\n`. `byte_offset` is
+/// mandatory and `last_line` defaults to 0, exactly as in the slow path.
+fn parse_cursor_file(text: &str) -> Option<Cursor> {
+    let mut offset = None;
+    let mut line = None;
+    for row in text.lines() {
+        let row = row.trim();
+        if let Some(rest) = row.strip_prefix("\"byte_offset\":") {
+            offset = Some(rest.trim().trim_end_matches(',').parse().ok()?);
+        } else if let Some(rest) = row.strip_prefix("\"last_line\":") {
+            line = Some(rest.trim().trim_end_matches(',').parse().ok()?);
+        }
+    }
+    Some(Cursor {
+        byte_offset: offset?,
+        last_line: line.unwrap_or(0),
+    })
 }
 
 fn save_cursor(root: &Path, cursor_file: &Path, cursor: Cursor) -> Result<(), String> {
@@ -713,6 +839,9 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 /// Most bytes one channel read will pull in: enough for thousands of result
 /// lines, small enough that a hostile file cannot exhaust the host.
 const CHANNEL_READ_CAP: u64 = 4 << 20;
+
+/// Longest --artifact pointer kept; a longer one is a prose body, not a pointer.
+pub(crate) const MAX_ARTIFACT: usize = 512;
 
 fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -862,6 +991,30 @@ mod tests {
             outcome.lines[1].to_json(),
             "{\"line\":2,\"json\":{\"ok\":true}}"
         );
+    }
+
+    /// A well-formed line is echoed as the bytes it was written with, and a
+    /// foreign line that is not in the compact form is still normalized, so the
+    /// raw-slice fast path in `render_json` cannot change the JSON bytes.
+    #[test]
+    fn a_line_is_rendered_from_its_own_bytes_but_still_normalized() {
+        let root = project("render");
+        let w = worker(&root, "w");
+        // Compact, as `submit-result` writes it: echoed verbatim.
+        append(&w, "{\"kind\":\"note\"}\n");
+        // Foreign spacing: parsed, then re-serialized compactly.
+        append(&w, "{ \"a\" : 1 }\n");
+        let outcome = read_now(&root, &w);
+        assert_eq!(
+            outcome.lines[0].to_json(),
+            "{\"line\":1,\"json\":{\"kind\":\"note\"}}"
+        );
+        assert_eq!(
+            outcome.lines[1].to_json(),
+            "{\"line\":2,\"json\":{\"a\":1}}"
+        );
+        // The text keeps the line as written, which is what the human path shows.
+        assert_eq!(outcome.lines[1].text, "{ \"a\" : 1 }");
     }
 
     #[test]

@@ -832,6 +832,43 @@ fn restore_skips_a_paused_worker() {
     assert!(!sessions.contains("mx-pausedw"), "{sessions}");
 }
 
+/// `wait --idle` is a quiet period that starts when the wait starts, not a
+/// report on how quiet the pane already was. A pane whose activity stamp is
+/// older than the settle window (so its quiet began before the wait) must
+/// still be held for the whole window before it reads `(idle)`: the stamp fast
+/// path can see that age, but only the wait's own clock may end it.
+#[test]
+fn wait_idle_waits_a_full_quiet_period_after_it_starts() {
+    let p = Project::new("wait-idle-window");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "quiet", "--task", "x"]);
+    assert!(ok, "{err}");
+    // Already quiet long before the wait: the activity stamp is far past the
+    // settle window, so only the post-wait quiet period can end this wait.
+    let old = (epoch_secs() - 600).to_string();
+    let started = std::time::Instant::now();
+    let (ok, out, err) = p.run_env(
+        &["worker", "wait", "quiet", "--idle", "--timeout", "30"],
+        &[("MX_FAKE_ACTIVITY", &old)],
+    );
+    let elapsed = started.elapsed();
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("quiet (idle)=running"), "{out}");
+    assert!(out.contains("finished: none"), "{out}");
+    assert!(out.contains("pending: quiet"), "{out}");
+    // Six seconds of quiet observed after the wait began, not an instant
+    // settle on pre-existing quiet. The upper bound leaves room for a loaded
+    // machine without letting a regression to the old hash cadence pass.
+    assert!(
+        elapsed >= std::time::Duration::from_secs(5),
+        "pre-existing quiet settled after {elapsed:?}, before a quiet period elapsed"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "the quiet period took {elapsed:?}"
+    );
+}
+
 /// A vanished session is finished, not a quiet success with a `running` label.
 #[test]
 fn wait_reports_an_exited_worker_as_finished() {

@@ -234,13 +234,13 @@ impl Server {
                 };
                 let result = self.call_tool(name, args);
                 Some(match result {
-                    Ok(text) => success(id, &tool_result(&text, false)),
+                    Ok(text) => tool_success(&id, &text, false),
                     Err(text) => {
                         // A tool error reaches the harness as text, where it is
                         // easy for a model to swallow. The log is where the
                         // next session finds what actually went wrong.
                         crate::log::error(&format!("mcp {}", name), &text);
-                        success(id, &tool_result(&text, true))
+                        tool_success(&id, &text, true)
                     }
                 })
             }
@@ -992,12 +992,26 @@ fn id_json(id: &Value) -> String {
     }
 }
 
-fn tool_result(text: &str, is_error: bool) -> String {
-    format!(
-        "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":{}}}",
-        registry::json_string(text),
-        is_error
-    )
+/// Assemble a `tools/call` result envelope in one buffer.
+///
+/// Byte-identical to `success(id, &tool_result(text, is_error))`: the JSON-RPC
+/// envelope, the content wrapper and the escaped text are pushed in order, so
+/// the whole response is one allocation instead of three (`text`, the
+/// `tool_result` body, the `success` envelope). The escaper still runs over
+/// every byte; what disappears is the two full-size copies and the two
+/// `format!` invocations.
+fn tool_success(id: &Value, text: &str, is_error: bool) -> String {
+    // ~text.len() + 70: the fixed envelope plus the escaped body. A body that
+    // escapes longer than itself (control chars) grows the String once.
+    let mut out = String::with_capacity(text.len() + 70);
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    out.push_str(&id_json(id));
+    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+    out.push_str(&registry::json_string(text));
+    out.push_str("}],\"isError\":");
+    out.push_str(if is_error { "true" } else { "false" });
+    out.push_str("}}");
+    out
 }
 
 /// Resolve this server's policy from the worker record on the host.
@@ -1414,6 +1428,34 @@ mod tests {
             .unwrap();
         assert!(response.contains("\"isError\":true"), "{}", response);
         assert!(!response.contains("\"error\":"));
+    }
+
+    #[test]
+    fn tool_success_envelope_matches_the_three_step_bytes() {
+        // The envelope is now assembled in one buffer instead of three, so the
+        // bytes are the only contract left. Pin them literally: a key-order or
+        // spacing slip must fail here, not in a client. The expected strings
+        // are `success(id, &tool_result(text, is_error))` for the same inputs.
+        assert_eq!(
+            tool_success(&Value::Number("1".to_string()), "hello", false),
+            r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello"}],"isError":false}}"#
+        );
+        assert_eq!(
+            tool_success(
+                &Value::Number("1".to_string()),
+                "line1\nline2\t\"q\"\\",
+                true
+            ),
+            r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"line1\nline2\t\"q\"\\"}],"isError":true}}"#
+        );
+        assert_eq!(
+            tool_success(&Value::Null, "", false),
+            r#"{"jsonrpc":"2.0","id":null,"result":{"content":[{"type":"text","text":""}],"isError":false}}"#
+        );
+        assert_eq!(
+            tool_success(&Value::String("abc".to_string()), "é\u{9b} x", true),
+            r#"{"jsonrpc":"2.0","id":"abc","result":{"content":[{"type":"text","text":"é\u009b x"}],"isError":true}}"#
+        );
     }
 
     #[test]

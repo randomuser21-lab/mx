@@ -258,11 +258,23 @@ struct HarnessSpec {
 
 /// The built-in harness table. The per-harness comments explain the argv and
 /// flags each driver launches with; they are the contract the tests pin.
+///
+/// `enabled` is a *policy* switch, not a detection result: it stays true for
+/// every harness this build knows how to drive, so a machine that installs one
+/// later needs no config edit. Whether a harness is actually present is
+/// reported by `mx doctor` (it probes PATH and the login store) and enforced
+/// at spawn. On the machine this table was last verified against, `claude`,
+/// `codex`, `fx` and `jcode` are NOT installed; they are marked in
+/// place below and must not be flipped to `enabled: false` here, because
+/// `default_harness` defaults to `claude` and `Config::normalize` rejects a
+/// disabled default harness.
 static BUILTIN_HARNESSES: &[HarnessSpec] = &[
     HarnessSpec {
         name: "claude",
         label: "Claude Code",
         command: "claude",
+        // NOT installed on this machine (no `claude` on PATH): `mx doctor`
+        // reports it missing. enabled stays true; see the table comment.
         args: &[],
         prompt: "{task}",
         // Claude's documented aliases, newest first.
@@ -280,6 +292,8 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         name: "codex",
         label: "Codex",
         command: "codex",
+        // NOT installed on this machine (no `codex` on PATH): `mx doctor`
+        // reports it missing. enabled stays true; see the table comment.
         // A worker must run unattended, and it must keep its scrollback: Codex's
         // alternate screen leaves the tmux history empty, which blinds `mx worker
         // capture`, `read_worker` and the wait heuristic.
@@ -309,18 +323,25 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         prompt: "{task}",
         brief_args: &["--append-system-prompt", "{brief}"],
         resume_args: &[],
-        model_args: &[],
+        // pi 1.7.0 documents `--model <pattern>` (provider/id, globs, fuzzy)
+        // and parses it before it validates the value, so the flag is real.
+        model_args: &["--model", "{model}"],
         models: &[],
-        models_command: &[],
+        // `pi --list-models` prints the same fixed-width table as unharnessed:
+        // `provider  model  context  max-out  thinking  images` plus one header
+        // row, so the model id is column 2 after one skipped line.
+        models_command: &["pi", "--list-models"],
         models_json_key: "",
-        models_column: 0,
-        models_skip_lines: 0,
+        models_column: 2,
+        models_skip_lines: 1,
         enabled: true,
     },
     HarnessSpec {
         name: "prime",
         label: "Prime Agent",
         command: "prime-agent",
+        // NOT installed on this machine as `prime` (doctor probes the
+        // `prime-agent` daemon): enabled stays true; see the table comment.
         args: &[],
         prompt: "{task}",
         brief_args: &["--append-system-prompt", "{brief}"],
@@ -398,6 +419,8 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         name: "fx",
         label: "fx",
         command: "fx",
+        // NOT installed on this machine (no `fx` on PATH): `mx doctor`
+        // reports it missing. enabled stays true; see the table comment.
         args: &[],
         // `fx "<prompt>"` starts an interactive session with a first prompt;
         // `fx ask` is the one-shot command a worker must not use, since it exits
@@ -425,6 +448,8 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         name: "jcode",
         label: "Jcode",
         command: "jcode",
+        // NOT installed on this machine (no `jcode` on PATH): `mx doctor`
+        // reports it missing. enabled stays true; see the table comment.
         args: &[],
         // jcode has no positional prompt: `jcode run` exits after one message,
         // which ends the worker. mx types the task into the TUI instead.
@@ -448,9 +473,10 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         label: "OpenCode",
         command: "opencode",
         args: &[],
-        // OpenCode's TUI takes no positional prompt: `opencode <message>` treats
-        // the first free argument as the directory to start in, and `opencode
-        // run <message>` exits after one answer. mx types the task into the TUI.
+        // OpenCode's TUI takes no positional prompt: `opencode <message>`
+        // treats the first free argument as the directory to start in, and
+        // `opencode run <message>` exits after one answer. mx types the task
+        // into the TUI.
         prompt: "",
         // The TUI has no system-prompt flag, so the brief reaches the model
         // through the project AGENTS.md that the spawn writes.
@@ -459,7 +485,13 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         // does not record; a restart therefore starts a fresh session and
         // re-types the task.
         resume_args: &[],
-        model_args: &["--model", "{model}"],
+        // The bare `opencode` TUI has no --model flag (verified on 2.4.2:
+        // `opencode --model x/y` prints the usage and exits 1); only
+        // `opencode run` accepts it, and that subcommand exits after one
+        // answer, so it cannot host a worker. Empty model_args makes
+        // `--model` a clean refusal instead of a pane that dies at launch;
+        // `opencode models` still feeds `mx models opencode`.
+        model_args: &[],
         models: &[],
         models_command: &["opencode", "models"],
         models_json_key: "",
@@ -804,12 +836,6 @@ impl Config {
         self.sandboxes.iter().find(|s| s.name == name)
     }
 
-    pub fn harness_index(&self, name: &str) -> usize {
-        self.harnesses
-            .iter()
-            .position(|h| h.name == name)
-            .unwrap_or(0)
-    }
 }
 
 pub struct Vars<'a> {
@@ -989,7 +1015,9 @@ fn parse(content: &str) -> Result<Layer, String> {
     let mut pending: Option<(usize, String)> = None;
     for (idx, raw) in content.lines().enumerate() {
         let line_no = idx + 1;
-        let line = strip_comment(raw).trim().to_string();
+        // One pass over the line: strip a trailing comment and find the first
+        // unquoted `=` while borrowing, so the common case allocates nothing.
+        let (line, assignment) = split_line(raw);
         if line.is_empty() {
             continue;
         }
@@ -999,7 +1027,8 @@ fn parse(content: &str) -> Result<Layer, String> {
             if bracket_depth(&joined) > 0 {
                 pending = Some((start_line, joined));
             } else {
-                let (key, value) = split_assignment(&joined)
+                let (_, assignment) = split_line(&joined);
+                let (key, value) = assignment
                     .ok_or_else(|| format!("line {}: expected key = value", start_line))?;
                 apply_value(&mut layer, &section, key, value, start_line)?;
             }
@@ -1042,10 +1071,12 @@ fn parse(content: &str) -> Result<Layer, String> {
             }
             continue;
         }
-        let (key, value) = split_assignment(&line)
+        let (key, value) = assignment
             .ok_or_else(|| format!("line {}: expected key = value", line_no))?;
         if value.trim_start().starts_with('[') && bracket_depth(value) > 0 {
-            pending = Some((line_no, line));
+            // The only allocation left on this path: a multi-line array joins
+            // its lines into one buffer until the brackets balance.
+            pending = Some((line_no, line.to_string()));
             continue;
         }
         apply_value(&mut layer, &section, key, value, line_no)?;
@@ -1299,68 +1330,53 @@ enum Section {
     Ignored,
 }
 
-fn strip_comment(line: &str) -> String {
-    let mut out = String::new();
-    let mut quote: Option<char> = None;
+/// Split one config line in a single pass: strip a trailing `#` comment
+/// (respecting quotes and backslash escapes inside them) and locate the first
+/// unquoted `=`. Returns the comment-free line, trimmed, plus the key/value
+/// slices when the line is an assignment. A blank or comment-only line yields
+/// `("", None)`; a section header (`[name]`) yields the header text and `None`,
+/// and the caller keeps its own `starts_with('[')` branch.
+///
+/// The slices borrow `raw`, so the hot path of `parse` allocates nothing; only
+/// the multi-line array join still builds a `String`.
+fn split_line(raw: &str) -> (&str, Option<(&str, &str)>) {
+    let bytes = raw.as_bytes();
+    let mut quote: Option<u8> = None;
     let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && quote.is_some() {
-            out.push(ch);
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-            out.push(ch);
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            out.push(ch);
-            continue;
-        }
-        if ch == '#' {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn split_assignment(line: &str) -> Option<(&str, &str)> {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
+    let mut eq: Option<usize> = None;
+    let mut end = bytes.len();
+    for (i, &c) in bytes.iter().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
-        if ch == '\\' && quote.is_some() {
-            escaped = true;
-            continue;
-        }
         if let Some(q) = quote {
-            if ch == q {
+            if c == b'\\' {
+                escaped = true;
+            } else if c == q {
                 quote = None;
             }
             continue;
         }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            continue;
-        }
-        if ch == '=' {
-            return Some((&line[..i], &line[i + 1..]));
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'#' => {
+                end = i;
+                break;
+            }
+            b'=' if eq.is_none() => eq = Some(i),
+            _ => {}
         }
     }
-    None
+    // Trim by byte offsets rather than `trim()`, so the `=` index stays valid.
+    let head = &raw[..end];
+    let line = head.trim();
+    let start = head.len() - head.trim_start().len();
+    let assignment = eq.map(|i| {
+        let i = i - start;
+        (&line[..i], &line[i + 1..])
+    });
+    (line, assignment)
 }
 
 fn parse_string(value: &str) -> Result<String, String> {
@@ -2460,13 +2476,20 @@ mod tests {
             vec!["jcode", "model", "list"]
         );
         // OpenCode takes no positional prompt and no resume flag, but it does
-        // take --model and lists its own catalog.
+        // list its own catalog. It has no --model flag: the bare TUI rejects
+        // it (only `opencode run` has it), so a model pin is refused instead
+        // of killing the pane.
         let opencode = cfg.harness("opencode").unwrap();
         assert_eq!(opencode.prompt, "");
         assert!(opencode.resume_args.is_empty());
         assert!(opencode.brief_args.is_empty());
-        assert_eq!(opencode.model_args, vec!["--model", "{model}"]);
+        assert!(opencode.model_args.is_empty());
         assert_eq!(opencode.models_command, vec!["opencode", "models"]);
+        // pi 1.7.0 takes --model <pattern> and prints a table catalog.
+        let pi = cfg.harness("pi").unwrap();
+        assert_eq!(pi.model_args, vec!["--model", "{model}"]);
+        assert_eq!(pi.models_command, vec!["pi", "--list-models"]);
+        assert_eq!((pi.models_column, pi.models_skip_lines), (2, 1));
         // Unharnessed keeps the task in argv, takes --model and
         // --append-system-prompt, and resumes through its per-worker session
         // directory (so resume_args is empty here).
@@ -2491,7 +2514,7 @@ mod tests {
 
     #[test]
     fn hash_inside_a_quoted_value_is_not_a_comment() {
-        // strip_comment must not start a comment inside a quoted value.
+        // split_line must not start a comment inside a quoted value.
         let layer = parse(
             r#"
             [harnesses.claude]
@@ -2514,8 +2537,8 @@ mod tests {
 
     #[test]
     fn equals_inside_a_quoted_value_is_not_the_assignment() {
-        // split_assignment must ignore `=` inside a quoted value and split on
-        // the first (assignment) `=` only.
+        // split_line must ignore `=` inside a quoted value and split on the
+        // first (assignment) `=` only.
         let layer = parse(
             r#"
             [harnesses.claude]

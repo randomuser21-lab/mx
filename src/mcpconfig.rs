@@ -1097,6 +1097,34 @@ pub(crate) fn fx_mcp_path() -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot locate HOME or FX_HOME".to_string())
 }
 
+/// Where a harness's mx MCP wiring lives, for `mx doctor`. Read-only: returns
+/// the path the matching `*_setup` would touch, without creating or writing
+/// anything. `None` = wiring is per-worker / launch-arg / profile based, so
+/// there is no single project or user file whose presence means "wired".
+pub(crate) fn mcp_wiring_path(
+    root: &Path,
+    kind: crate::harness::HarnessKind,
+) -> Option<(&'static str, PathBuf)> {
+    use crate::harness::HarnessKind::*;
+    Some(match kind {
+        // Per-worker file under the state dir, passed with --mcp-config.
+        Claude | Codex | Unharnessed | Custom => return None,
+        // User-level settings file, env: PRIME_AGENT_CODING_AGENT_DIR,
+        // PI_CODING_AGENT_DIR, else ~/.prime/agent/settings.json.
+        Prime => ("user", prime_settings_path().ok()?),
+        // User-level mcp.json, env: FX_HOME, else ~/.fx/mcp.json.
+        Fx => ("user", fx_mcp_path().ok()?),
+        // Project files, relative to the project root.
+        Pi | Freepi => ("project", root.join(PI_MCP_FILE)),
+        Freebuff => ("project", root.join(FREEBUFF_MCP_FILE)),
+        Opencode => ("project", root.join(OPENCODE_PROJECT_CONFIG)),
+        Jcode => ("project", root.join(".jcode").join("mcp.json")),
+        // Primary copy only; the private fallback in the state dir
+        // (<state>/omp/mx-omp.ts) is deliberately not probed.
+        Omp => ("project", root.join(".omp").join("extensions").join("mx-omp.ts")),
+    })
+}
+
 /// Merge an `mx` server into an `mcpServers` document, keeping every other
 /// server and top-level key. The file is user-owned, so invalid JSON is
 /// reported instead of replaced.
@@ -1691,10 +1719,64 @@ pub(crate) fn toml_string(s: &str) -> String {
 
 /// Explicit setup of every harness, for users who want to inspect the files.
 pub fn install(root: &Path, cfg: &Config) -> Vec<(String, Result<McpSetup, String>)> {
+    // A disabled harness is absent everywhere else (spawn, restart, `mx models`,
+    // `mx doctor`), so the all-harness preview must skip it too: reporting it
+    // `ready` would claim wiring the user removed.
+    //
+    // A harness whose binary is not on PATH is skipped *before* its setup runs,
+    // not merely reported as missing afterwards: a setup writes real files
+    // (`fx_setup` merges into `~/.fx/mcp.json`), so deciding in the caller would
+    // still leave a user-level file behind for a harness that cannot run. The
+    // binary name comes from the configured command, which `build_command`
+    // expands before launch, so a placeholder command resolves here too.
     cfg.harnesses
         .iter()
-        .map(|h| (h.name.clone(), setup(root, &h.name)))
+        .filter(|h| h.enabled)
+        .map(|h| {
+            let result = harness_binary(h)
+                .filter(|bin| crate::util::which(bin).is_none())
+                .map_or_else(
+                    || setup(root, &h.name),
+                    |bin| {
+                        Err(format!(
+                            "binary `{}` is not on PATH (skipped)",
+                            crate::util::display_safe(&bin, false)
+                        ))
+                    },
+                );
+            (h.name.clone(), result)
+        })
         .collect()
+}
+
+/// The executable a configured harness launches. Every built-in command is a
+/// bare name; a configured one may carry a placeholder such as `{home}/bin/fx`,
+/// so the command is expanded with empty spawn variables (the way
+/// `Harness::build_command` does before a launch) and the first token is taken.
+/// `None` when nothing is left, which the caller reads as "not known to be
+/// missing" rather than a failure.
+fn harness_binary(h: &crate::config::Harness) -> Option<String> {
+    let vars = crate::config::Vars {
+        name: &h.name,
+        task: "",
+        dir: "",
+        session: "",
+        orchestrator: "",
+        parent: "",
+        root: "",
+        brief: "",
+        model: "",
+        mcp_args: &[],
+        prime_session_file: "",
+        prime_session_id: "",
+        home: "",
+        uid: "",
+        runtime: "",
+        objective: "",
+        objective_text: "",
+    };
+    let bin = crate::util::first_token(&crate::config::expand(h.command.trim(), &vars));
+    (!bin.is_empty()).then_some(bin)
 }
 
 /// Write the integration into the harness's own configuration, so `mx` is
@@ -1820,7 +1902,6 @@ pub(crate) fn install_for(
         }
         "omp" => {
             let dir = root.join(".omp").join("extensions");
-            let mx_path = mx_binary().display().to_string();
             crate::util::ensure_dir(&dir)
                 .map_err(|e| {
         format!(
@@ -1830,7 +1911,10 @@ pub(crate) fn install_for(
         )
     })?;
             let file = dir.join("mx-omp.ts");
-            atomic_write(&file, &omp_extension_body(&mx_path))
+            // The tracked copy keeps the sentinel, never this machine's binary path:
+            // a repository-tracked file must not bake an absolute path, and the template
+            // resolves `mx` on PATH. This is the same body a spawn writes (see omp_setup).
+            atomic_write(&file, &omp_extension_tracked_body())
             .map_err(|e| format!(
             "cannot write {}: {}",
             display_safe(&file.display().to_string(), false),

@@ -176,13 +176,42 @@ fn append_limited(path: &Path, line: &str, limit: u64) {
     }
 }
 
-/// The last `lines` entries, oldest first. The file is capped at
-/// [`MAX_BYTES`], so reading it whole is cheaper than seeking backwards.
+/// The last `lines` entries, oldest first.
+///
+/// Only the tail of the file is read: a bounded window is widened (doubling)
+/// until it holds at least `lines` newlines or reaches the start of the file,
+/// so a `mx log`/`mx history` on the 1 MiB-capped log does not copy the whole
+/// file. When the window starts mid-line the leading fragment is dropped,
+/// which is exactly the line a whole-file `lines()` would not count, keeping
+/// the result byte-identical to reading the file whole.
 pub fn read_tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
-    let text = std::fs::read_to_string(path)?;
-    let all: Vec<&str> = text.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    Ok(all[start..].iter().map(|line| line.to_string()).collect())
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut cap: u64 = 64 * 1024;
+    loop {
+        let start = len.saturating_sub(cap);
+        file.seek(SeekFrom::Start(start))?;
+        // Bound the read to the window: without `take` a log that grows while
+        // we read would be copied past `start + cap`.
+        let mut buf = Vec::new();
+        ((&file).take(cap)).read_to_end(&mut buf)?;
+        let text = String::from_utf8_lossy(&buf);
+        let body = if start == 0 {
+            text.as_ref()
+        } else {
+            match text.find('\n') {
+                Some(i) => &text[i + 1..],
+                None => "",
+            }
+        };
+        let all: Vec<&str> = body.lines().collect();
+        if start == 0 || all.len() >= lines || cap >= len {
+            let skip = all.len().saturating_sub(lines);
+            return Ok(all[skip..].iter().map(|line| line.to_string()).collect());
+        }
+        cap = (cap * 2).min(len);
+    }
 }
 
 fn truncate(text: &mut String, max: usize) {

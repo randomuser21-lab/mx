@@ -21,7 +21,41 @@ use std::path::{Path, PathBuf};
 
 /// `<root>/.mx/workers/<stem>.messages.jsonl`.
 pub fn log_path(root: &Path, name: &str) -> PathBuf {
-    registry::workers_dir(root).join(format!("{}.messages.jsonl", registry::file_stem(name)))
+    let mut out = PathBuf::new();
+    log_path_into(root, name, &mut out);
+    out
+}
+
+/// [`log_path`] into a caller-owned buffer, reusing its allocation.
+///
+/// The borrowed form of the same path: the file stem is hashed into a scratch
+/// `String` and pushed, so a caller that builds one path per worker per pass
+/// (the dashboard's feed scan) allocates no `String` and no second `PathBuf`
+/// per worker. The bytes are exactly [`log_path`]'s.
+pub(crate) fn log_path_into(root: &Path, name: &str, out: &mut PathBuf) {
+    log_path_into_dir(
+        &registry::workers_dir(root),
+        name,
+        &mut String::new(),
+        out,
+    )
+}
+
+/// [`log_path`] against an already-resolved workers directory.
+///
+/// `dir` is `registry::workers_dir(root)`, which canonicalizes the project
+/// root: a caller walking many workers resolves it once per pass and hands it
+/// here, with `stem` as the scratch for [`registry::file_stem_into`].
+pub(crate) fn log_path_into_dir(dir: &Path, name: &str, stem: &mut String, out: &mut PathBuf) {
+    // `file_stem_into` appends, so a reused scratch must be cleared first; the
+    // suffix goes into the same component so the push stays a single path
+    // segment (`<stem>.messages.jsonl`), not a `<stem>/.messages.jsonl` child.
+    stem.clear();
+    registry::file_stem_into(name, stem);
+    stem.push_str(".messages.jsonl");
+    out.clear();
+    out.push(dir);
+    out.push(stem.as_str());
 }
 
 /// `<root>/.mx/workers/<stem>.messages.cursor`.
@@ -124,7 +158,11 @@ const MAILDROP_READ_CAP: usize = 4 << 20;
 /// sandboxed worker can write. The host moves each line into the recipient's
 /// log (`drain_maildrops`) and removes the queue.
 pub fn maildrop_path(worker: &Worker) -> PathBuf {
-    crate::inbox::outbox_path(worker).with_file_name("MESSAGES.jsonl")
+    // `set_file_name` reuses the outbox path's buffer where `with_file_name`
+    // allocated a second `PathBuf` per worker per drain pass.
+    let mut path = crate::inbox::outbox_path(worker);
+    path.set_file_name("MESSAGES.jsonl");
+    path
 }
 
 /// Deliver every queued message whose sender and recipient are known workers.
@@ -150,18 +188,23 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
     for (index, worker) in workers.iter().enumerate() {
         let mut delivered_here = 0usize;
         let path = maildrop_path(worker);
-        // A crash mid-drain leaves the claimed `.<queue>.draining-<pid>-<idx>`
-        // file behind with no live owner; the lines in it would never be
-        // delivered. Under the lock no other drainer is live, so reclaim any
-        // stale claim back to the queue path before reading it.
-        if let Some(dir) = path.parent() {
-            reclaim_stale_draining(dir);
-        }
+        // The common case is no queue at all, so the cheap existence check
+        // comes first: `reclaim_stale_draining` walks the whole directory, and
+        // one walk per worker per 2 s refresh is what this pass must not cost.
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
         if !meta.file_type().is_file() {
             continue;
+        }
+        // A crash mid-drain leaves the claimed `.<queue>.draining-<pid>-<idx>`
+        // file behind with no live owner; the lines in it would never be
+        // delivered. Under the lock no other drainer is live, so reclaim any
+        // stale claim back to the queue path before reading it. Only a live
+        // queue needs it: with no queue there is nothing to deliver, so an
+        // orphaned claim waits here until a queue exists again.
+        if let Some(dir) = path.parent() {
+            reclaim_stale_draining(dir);
         }
         if meta.len() > MAILDROP_MAX {
             warn_once(
@@ -257,14 +300,15 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
             }
             for raw in buffer[..complete].split_inclusive(|b| *b == b'\n') {
                 let body = &raw[..raw.len() - 1];
-                let Some((to, message)) = std::str::from_utf8(body).ok().and_then(route) else {
+                let Some(routed) = std::str::from_utf8(body).ok().and_then(route) else {
                     dropped += 1;
                     continue;
                 };
+                let Routed { to, text } = routed;
                 let known = workers.iter().any(|w| w.name.as_ref() == to);
                 if !known {
                     dropped += 1;
-                } else if append_to(root, &to, &worker.name, &message).is_ok() {
+                } else if append_to(root, &to, &worker.name, &text).is_ok() {
                     delivered += 1;
                     delivered_here += 1;
                 } else if !requeue_bytes(&mut out, &path, raw) {
@@ -446,24 +490,50 @@ fn warn_once(path: &Path, message: &str) {
     thread_local! {
         static WARNED: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
     }
-    let first = WARNED.with(|seen| seen.borrow_mut().insert(path.to_path_buf()));
+    // The dashboard drains on every refresh, so the set would otherwise grow
+    // for the life of the process, one entry per path ever seen. Cap it and
+    // start over: past the cap a repeat warning is a bounded, rare cost,
+    // while the set stays O(1) in memory.
+    const WARNED_MAX: usize = 256;
+    let first = WARNED.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.len() >= WARNED_MAX {
+            seen.clear();
+        }
+        seen.insert(path.to_path_buf())
+    });
     if first {
         crate::log::warning("messages", message);
     }
 }
 
-/// `(recipient, text)` from one queued line, or `None` when it is malformed.
-fn route(body: &str) -> Option<(String, String)> {
-    let value = registry::Json::parse(body).ok()?;
-    let fields = value.as_object()?;
-    let field = |key: &str| {
-        fields
-            .iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, v)| v.as_str())
-            .map(str::to_string)
+/// One queued line, parsed: the recipient and the text.
+///
+/// Only the two fields the drainer reads are kept, so a line costs the parse
+/// plus two moved-out `String`s, and no full `Json` tree stays alive across
+/// the delivery calls.
+struct Routed {
+    to: String,
+    text: String,
+}
+
+/// `Routed` from one queued line, or `None` when it is malformed.
+///
+/// `parse` owns the whole line, so the two fields are moved out of the tree
+/// instead of being copied and then dropped with it.
+fn route(body: &str) -> Option<Routed> {
+    let mut value = registry::Json::parse(body).ok()?;
+    let fields = value.as_object_mut()?;
+    let field = |fields: &mut Vec<(String, registry::Json)>, key: &str| {
+        let index = fields.iter().position(|(k, _)| k == key)?;
+        match &mut fields[index].1 {
+            registry::Json::String(text) => Some(std::mem::take(text)),
+            _ => None,
+        }
     };
-    Some((field("to")?, field("text")?))
+    let to = field(fields, "to")?;
+    let text = field(fields, "text")?;
+    Some(Routed { to, text })
 }
 
 /// Read the messages delivered to this worker since the cursor. The same

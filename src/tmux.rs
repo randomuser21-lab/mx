@@ -287,13 +287,12 @@ impl Tmux {
             // harness that fails instantly still shows pane_dead=0 on the very
             // first sample. Observe a short minimum window before trusting a
             // live reading, otherwise a missing binary looks like a success.
-            let started = std::time::Instant::now();
             let mut dead = false;
             // A successful `list-panes -t =NAME:` already proves the session
             // outlived its harness, so the closing `has-session` is only
             // needed when every probe in the loop failed.
             let mut observed = false;
-            for attempt in 0..8 {
+            for attempt in 0..2 {
                 if let Ok(status) = self.run(["list-panes", "-t", &target, "-F", "#{pane_dead}"]) {
                     if status.status.success() {
                         observed = true;
@@ -306,10 +305,12 @@ impl Tmux {
                         }
                     }
                 }
-                let backoff = 10u64 << attempt.min(4);
-                std::thread::sleep(std::time::Duration::from_millis(backoff));
-                if started.elapsed() >= std::time::Duration::from_millis(120) {
-                    break;
+                // Sleep *between* the samples, never before the first one: the
+                // decisive sample has to land at the end of the window, not
+                // both samples at t=0 (a harness that dies at t=50 ms would
+                // then read as live).
+                if attempt == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
                 }
             }
             if dead {
