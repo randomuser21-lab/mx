@@ -2966,7 +2966,10 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     // actually appears, so `kill NAME` still parses the store once.
     let mut listed: Option<Vec<Worker>> = None;
     if let Some(other) = args.iter().find(|a| {
-        a.starts_with("--") && *a != "--forget" && !named_in(&mut listed, root, a.as_str())
+        a.starts_with("--")
+            && *a != "--forget"
+            && *a != "--force"
+            && !named_in(&mut listed, root, a.as_str())
     }) {
         if other == "--purge" {
             return Err(
@@ -2974,7 +2977,7 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
             );
         }
         return Err(format!(
-            "unknown kill option `{}`\n\n  usage: mx worker kill NAME [--forget]",
+            "unknown kill option `{}`\n\n  usage: mx worker kill NAME [--forget] [--force]",
             util::display_safe(other, false)
         ));
     }
@@ -2982,13 +2985,16 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     // first argument blindly made `--forget` the worker name, so the command
     // printed success while removing nothing.
     let forget = args.iter().any(|a| a == "--forget");
+    // A worker that closes its own session dies before it can report, so the
+    // kill is refused unless the caller insists. See `worker::check_self_kill`.
+    let force = args.iter().any(|a| a == "--force");
     let name = args
         .iter()
-        // Skip only the flag itself: a worker name may legally start with a
-        // single dash, and rejecting it was a regression.
-        .find(|a| a.as_str() != "--forget")
+        // Skip only the flags themselves: a worker name may legally start with
+        // a single dash, and rejecting it was a regression.
+        .find(|a| a.as_str() != "--forget" && a.as_str() != "--force")
         .ok_or("mx kill needs a worker name")?;
-    worker::kill(root, tmux, name, forget)?;
+    worker::kill(root, tmux, name, forget, force)?;
     if forget {
         println!("{} removed", util::display_safe(name, false));
     } else {
@@ -3075,7 +3081,7 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     }
     let mut removed = 0;
     for w in &selected {
-        worker::kill_with_list(&all, root, tmux, &w.name, true)?;
+        worker::kill_with_list(&all, root, tmux, &w.name, true, false)?;
         removed += 1;
         println!("{} pruned", util::display_safe(&w.name, false));
     }
@@ -3189,7 +3195,7 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
     };
     let name = probe_worker_name(profile);
     // A previous run may have died between spawn and cleanup.
-    let _ = worker::kill(root, tmux, &name, true);
+    let _ = worker::kill(root, tmux, &name, true, false);
     let dir = std::env::temp_dir().join(format!("mx-sandbox-test-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     if let Err(e) = ensure_dir(&dir) {
@@ -3292,7 +3298,7 @@ fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> Sandb
             ok: channel_ok,
         },
     ];
-    let _ = worker::kill(root, tmux, &name, true);
+    let _ = worker::kill(root, tmux, &name, true, false);
     let _ = std::fs::remove_dir_all(&dir);
     SandboxReport {
         profile: profile.to_string(),

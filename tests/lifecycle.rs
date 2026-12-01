@@ -1487,3 +1487,74 @@ fn a_denied_worker_keeps_its_record_and_never_starts() {
     let (_, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(json.contains("\"status\":\"denied\""), "{json} {err}");
 }
+
+/// A worker that runs `mx worker kill` on its own name used to close its own
+/// tmux session: the harness died mid-turn, so it never reported and its
+/// parent waited out the timeout with no result. The kill is now refused.
+#[test]
+fn kill_refuses_the_callers_own_session() {
+    let p = Project::new("kill-self");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "solo", "--task", "x"]);
+    assert!(ok, "{err}");
+    let before = p.logged();
+    let (ok, _, err) = p.run_env(&["worker", "kill", "solo"], &[("MX_WORKER", "solo")]);
+    assert!(!ok, "a worker must not close its own session");
+    assert!(err.contains("refusing to close `solo`"), "{err}");
+    assert!(err.contains("--force"), "{err}");
+    // Nothing was closed and the record is untouched.
+    assert_eq!(p.logged(), before, "{}", p.logged());
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"name\":\"solo\""), "{json}");
+    assert!(!json.contains("\"status\":\"killed\""), "{json}");
+}
+
+/// The override is explicit and still works, for a caller that means it.
+#[test]
+fn kill_force_closes_the_callers_own_session() {
+    let p = Project::new("kill-self-force");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "solo", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) =
+        p.run_env(&["worker", "kill", "solo", "--force"], &[("MX_WORKER", "solo")]);
+    assert!(ok, "{err}");
+    assert!(out.contains("solo closed"), "{out}");
+    assert!(p.logged().contains("kill-session"), "{}", p.logged());
+}
+
+/// Killing an ancestor takes its whole subtree with it, so the descendant is
+/// inside the session being closed and is refused for the same reason.
+#[test]
+fn kill_refuses_an_ancestor_of_the_caller() {
+    let p = Project::new("kill-ancestor");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "child", "--task", "x"],
+        &[("MX_AGENT", "lead")],
+    );
+    assert!(ok, "{err}");
+    let before = p.logged();
+    let (ok, _, err) = p.run_env(&["worker", "kill", "lead"], &[("MX_WORKER", "child")]);
+    assert!(!ok, "a worker must not close its ancestor's session");
+    assert!(err.contains("refusing to close `lead`"), "{err}");
+    assert!(err.contains("child"), "{err}");
+    assert_eq!(p.logged(), before, "{}", p.logged());
+}
+
+/// The guard is about the caller's own session only: a worker may still close
+/// a sibling, which is what a supervised fan-out does when it cleans up.
+#[test]
+fn kill_still_closes_another_worker() {
+    let p = Project::new("kill-sibling");
+    write_config(&p.dir);
+    for name in ["lead", "other"] {
+        let (ok, _, err) = p.run(&["worker", "spawn", "--name", name, "--task", "x"]);
+        assert!(ok, "{err}");
+    }
+    let (ok, out, err) = p.run_env(&["worker", "kill", "other"], &[("MX_WORKER", "lead")]);
+    assert!(ok, "{err}");
+    assert!(out.contains("other closed"), "{out}");
+}

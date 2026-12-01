@@ -3820,7 +3820,61 @@ pub fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
     Ok(out)
 }
 
-pub fn kill(root: &Path, tmux: &dyn crate::backend::Backend, name: &str, forget: bool) -> Result<(), String> {
+/// Refuse a kill that would close the session this process runs in.
+///
+/// A worker that closes its own session - or an ancestor's, which takes the
+/// whole subtree with it - dies before it can report, so the parent waits out
+/// its timeout and gets no result at all. The caller comes from
+/// [`caller_identity`], so unsetting MX_WORKER does not turn the guard off.
+/// `force` is the explicit override, for a caller that really means it.
+fn check_self_kill(
+    root: &Path,
+    subtree: &[Worker],
+    target: &str,
+    force: bool,
+) -> Result<(), String> {
+    if force {
+        return Ok(());
+    }
+    let Some(caller) = caller_identity(root) else {
+        return Ok(());
+    };
+    let Some(hit) = subtree.iter().find(|w| w.name.as_ref() == caller) else {
+        return Ok(());
+    };
+    let hint = "finish with `mx worker submit-result` or `mx worker status done` and let \
+                your parent close the session"
+        .to_string();
+    if hit.name.as_ref() == target {
+        return Err(format!(
+            "refusing to close `{}`: this process runs inside that worker's session, so it \\
+             would die before reporting; {} (`mx worker kill {} --force` overrides)",
+            display_safe(target, false),
+            hint,
+            display_safe(target, false),
+        ));
+    }
+    Err(format!(
+        "refusing to close `{}`: this worker (`{}`) is inside its subtree, so the kill would \\
+         take this session with it; {} (`mx worker kill {} --force` overrides)",
+        display_safe(target, false),
+        display_safe(&hit.name, false),
+        hint,
+        display_safe(target, false),
+    ))
+}
+
+/// Close a worker's session, and its whole subtree with it.
+///
+/// `force` overrides [`check_self_kill`]: a caller running inside the target's
+/// session (or inside one of its descendants) is refused by default.
+pub fn kill(
+    root: &Path,
+    tmux: &dyn crate::backend::Backend,
+    name: &str,
+    forget: bool,
+    force: bool,
+) -> Result<(), String> {
     // The read-check-write sequence must be atomic with respect to a spawn of
     // the same name (and with respect to another kill or status change).
     let _lock = crate::registry::lock(root)?;
@@ -3850,6 +3904,7 @@ pub fn kill(root: &Path, tmux: &dyn crate::backend::Backend, name: &str, forget:
     // reporting to a worker that no longer exists.
     let mut subtree = descendants(root, name)?;
     subtree.push(target);
+    check_self_kill(root, &subtree, name, force)?;
     // Resolve the Prime roster once for the whole subtree. A shared daemon is
     // queried freshly: kill must not act on an active id cached two seconds
     // ago, especially after a resume changed that id.
@@ -3968,6 +4023,7 @@ pub fn kill_with_list(
     tmux: &dyn crate::backend::Backend,
     name: &str,
     forget: bool,
+    force: bool,
 ) -> Result<(), String> {
     // The read-check-write sequence must be atomic with respect to a spawn of
     // the same name (and with respect to another kill or status change).
@@ -3998,6 +4054,7 @@ pub fn kill_with_list(
     // reporting to a worker that no longer exists.
     let mut subtree = descendants_from(all, name);
     subtree.push(target);
+    check_self_kill(root, &subtree, name, force)?;
     // Resolve the Prime roster once for the whole subtree. A shared daemon is
     // queried freshly: kill must not act on an active id cached two seconds
     // ago, especially after a resume changed that id.

@@ -764,7 +764,7 @@ fn handle_action(
             Ok(ActionFlow::Continue)
         }
         Action::Kill(name) => {
-            match worker::kill(root, tmux, &name, false) {
+            match worker::kill(root, tmux, &name, false, false) {
                 Ok(()) => app.toast = Some((format!("{} closed", name), now_secs())),
                 Err(e) => {
                     log::error("dashboard kill", &e);
@@ -781,7 +781,7 @@ fn handle_action(
             Ok(ActionFlow::Continue)
         }
         Action::Delete(name) => {
-            match worker::kill(root, tmux, &name, true) {
+            match worker::kill(root, tmux, &name, true, false) {
                 Ok(()) => app.toast = Some((format!("{} deleted", name), now_secs())),
                 Err(e) => {
                     log::error("dashboard delete", &e);

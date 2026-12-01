@@ -464,7 +464,9 @@ target other than the caller is refused after the tool check.
   which harness asks; `0` disables spawning from inside an agent.
 - **Lifecycle is shared.** `mx worker kill NAME` closes the worker and its
   children; killing through MCP is not exposed. A parent that exits does not
-  stop its children - tmux owns them.
+  stop its children - tmux owns them. A worker cannot close its own session
+  (or an ancestor's) by accident: the kill is refused unless `--force` is
+  passed, because the harness would die before it reported.
 - **Status is shared.** Children appear in the parent's `list_workers` with
   `parent`, `depth` and their own tool policy, and `wait_workers` waits on them
   the same way.

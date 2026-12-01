@@ -38,7 +38,7 @@ Usage:
   mx worker wait [NAME...] [--objective NAME]  wait until they finish
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
                              [--model N]  restart; OMP resumes unless --fresh
-  mx worker kill NAME [--forget]  close it; --forget deletes the record
+  mx worker kill NAME [--forget] [--force]  close it; --forget deletes the record
   mx worker prune [--done|--failed] [--forget] [--dry-run] [--parent NAME]
                              bulk-remove finished workers, optionally one subtree
   mx worker approve NAME      start a worker spawned with --approve
@@ -117,7 +117,7 @@ Usage:
                                              wait for workers to finish
   mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
                                              [--model N]  restart; OMP and Prime resume
-  mx worker kill NAME [--forget]             close it; --forget drops the record
+  mx worker kill NAME [--forget] [--force]   close it; --forget drops the record
   mx worker prune [--done] [--failed] [--forget] [--dry-run]
                                              bulk-remove finished workers
 
@@ -577,14 +577,20 @@ the worker no gated mx tools; it can still report its result and use the
 feedback box.
 "#;
 
-const WORKER_KILL_HELP: &str = r#"mx worker kill NAME [--forget] — close a worker's session
+const WORKER_KILL_HELP: &str = r#"mx worker kill NAME [--forget] [--force] — close a worker's session
 
 Usage:
-  mx worker kill NAME [--forget]
+  mx worker kill NAME [--forget] [--force]
 
 Closes the tmux session; the record stays listed until --forget removes it.
 Children of the worker are closed with it. A Prime worker has its resident
 session stopped first.
+
+A caller running inside the target's own session - the worker itself, or a
+descendant of it - is refused: the kill would end that session before it can
+report, and the parent would wait out its timeout with no result. Finish with
+`mx worker submit-result` or `mx worker status done` and let the parent close
+the session. --force closes it anyway.
 "#;
 
 const WORKER_PRUNE_HELP: &str = r#"mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME] — bulk-remove finished workers

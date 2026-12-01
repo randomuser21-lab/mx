@@ -71,6 +71,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   until the size changes.
 - `mx worker kill` closes the whole descendant subtree, deepest first; records stay as
   killed until `--forget`.
+- `mx worker kill` refuses a target whose subtree contains the caller: a worker that
+  closes its own session (or an ancestor's) dies before it can report, and its parent
+  waits out the timeout with no result. The caller is resolved from the tmux pane, so
+  unsetting `MX_WORKER` does not lift the guard; `--force` is the explicit override.
 - The tmux socket recorded on the worker is the lifecycle target, not the socket
   the current command resolved. An empty recorded socket means the shared
   `default` server, so pre-migration workers stay killable and restartable.
