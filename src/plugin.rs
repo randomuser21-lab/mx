@@ -820,10 +820,13 @@ impl PanelCache {
 /// stdout is capped at [`PANEL_MAX_BYTES`] and [`PANEL_MAX_LINES`] lines, and
 /// stdout and stderr are each drained on their own thread so a chatty plugin
 /// cannot fill a pipe and wedge the read. The whole run is bounded by
-/// [`PANEL_TIMEOUT`]: a panel that outlives it is killed and reaped, and the
-/// reader threads are left to finish on their own. Every failure path returns
-/// a `PanelData` with an `error`: a panel that cannot run is drawn as a
-/// problem, never as a panic.
+/// [`PANEL_TIMEOUT`]: a panel that outlives it is killed and reaped. The panel
+/// runs in its own process group, and the group is killed if a reader is still
+/// blocked once the child is gone, so a grandchild that inherited the pipe and
+/// never closed it dies too: the pipe closes, the reader reaches EOF and ends,
+/// and no thread is left blocked in `read_to_end` after the run. Every failure
+/// path returns a `PanelData` with an `error`: a panel that cannot run is drawn
+/// as a problem, never as a panic.
 fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
     let mut data = PanelData {
         name: plugin.name.clone(),
@@ -842,6 +845,13 @@ fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Put the panel in its own process group so the whole group can be killed
+    // after the child exits, reaping any grandchild that inherited the pipe.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -853,6 +863,7 @@ fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
             return data;
         }
     };
+    let pid = child.id();
     let (stx, srx) = std::sync::mpsc::channel();
     if let Some(err) = child.stderr.take() {
         std::thread::spawn(move || {
@@ -864,7 +875,8 @@ fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
     // stdout is read on a thread of its own, and neither reader is ever
     // joined: a panel that hangs, or a grandchild that inherited the pipe,
     // must not be able to wedge the dashboard tick. Each reader sends what it
-    // read once its pipe closes; the receives below are bounded.
+    // read once its pipe closes; the receives below are bounded, and a group
+    // whose pipe is still held is killed so the reader can reach EOF.
     let (tx, rx) = std::sync::mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
@@ -880,17 +892,34 @@ fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
             Ok(Some(status)) => break Ok(status),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(PANEL_POLL),
             Ok(None) => {
-                // The panel never returned: kill it, then reap it, so no
+                // The panel never returned: kill its whole group (so no
+                // grandchild is left holding the pipe), then reap it, so no
                 // zombie is left behind.
                 timed_out = true;
+                kill_process_group(pid);
                 let _ = child.kill();
                 break child.wait();
             }
             Err(e) => break Err(e),
         }
     };
-    let out = rx.recv_timeout(PANEL_READ_GRACE).unwrap_or_default();
-    let stderr = srx.recv_timeout(PANEL_READ_GRACE).unwrap_or_default();
+    // The child is gone (exited, or killed and reaped above). A reader sends
+    // what it read once its pipe closes; a grandchild that inherited the pipe
+    // and never closed it keeps that reader blocked, so kill the group to
+    // close it. Bounded throughout, so a survivor can never hold the tick.
+    let mut out = rx.recv_timeout(PANEL_READ_GRACE).ok();
+    let mut stderr = srx.recv_timeout(PANEL_READ_GRACE).ok();
+    if out.is_none() || stderr.is_none() {
+        kill_process_group(pid);
+        if out.is_none() {
+            out = rx.recv_timeout(PANEL_READ_GRACE).ok();
+        }
+        if stderr.is_none() {
+            stderr = srx.recv_timeout(PANEL_READ_GRACE).ok();
+        }
+    }
+    let out = out.unwrap_or_default();
+    let stderr = stderr.unwrap_or_default();
     data.lines = String::from_utf8_lossy(&out)
         .lines()
         .take(PANEL_MAX_LINES)
@@ -925,6 +954,25 @@ fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
     }
     data
 }
+
+/// Kill the process group led by `pid`, so no grandchild survives the panel.
+///
+/// Best effort and libc-free: the child was started with `process_group(0)`, so
+/// its group id is its pid and `kill -KILL -<pid>` targets the whole group. A
+/// missing `kill` binary or an already-gone group is ignored; the bounded
+/// receives in `run_panel` mean a survivor can never hang the tick.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg(format!("-{pid}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {
@@ -980,5 +1028,24 @@ mod tests {
         // Sleeps past PANEL_TIMEOUT; the panel must be killed, not hang.
         let data = run_panel(root.path(), &panel(root.path(), &["sleep", "30"]));
         assert_eq!(data.error.as_deref(), Some("timed out"));
+    }
+
+    #[test]
+    fn run_panel_does_not_hang_when_a_grandchild_holds_the_pipe() {
+        let root = util::TempRoot::new("panel-grandchild");
+        // The shell exits at once but leaves a grandchild holding stdout open:
+        // the old reader threads blocked in read_to_end and leaked one thread
+        // per refresh. The panel must return promptly, with the line it printed.
+        let start = Instant::now();
+        let data = run_panel(
+            root.path(),
+            &panel(root.path(), &["sh", "-c", "sleep 5 & echo hi; exit 0"]),
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "run_panel hung on a grandchild-held pipe"
+        );
+        assert!(data.error.is_none(), "{:?}", data.error);
+        assert_eq!(data.lines, vec!["hi"]);
     }
 }
