@@ -401,46 +401,72 @@ fn merge_rows(resident: Vec<SessionRow>, catalog: Vec<SessionRow>) -> Vec<Sessio
     rows
 }
 
+/// One roster command's outcome: the parsed rows plus the error to surface, if
+/// the command failed or its output did not parse.
+type RosterResult = (Vec<SessionRow>, Option<String>);
+
+fn load_sessions(harness: &Harness) -> RosterResult {
+    match run_json(harness, &["sessions", "--json"]) {
+        Ok(text) => match parse_sessions(&text) {
+            Ok(rows) => (rows, None),
+            Err(e) => (
+                Vec::new(),
+                Some(format!(
+                    "sessions: {}",
+                    crate::util::display_safe(&e, false)
+                )),
+            ),
+        },
+        Err(e) => (
+            Vec::new(),
+            Some(format!(
+                "sessions: {}",
+                crate::util::display_safe(&e, false)
+            )),
+        ),
+    }
+}
+
+fn load_catalog(harness: &Harness) -> RosterResult {
+    match run_json(harness, &["list", "--all", "--json"]) {
+        Ok(text) => match parse_catalog(&text) {
+            Ok(rows) => (rows, None),
+            Err(e) => (
+                Vec::new(),
+                Some(format!("list: {}", crate::util::display_safe(&e, false))),
+            ),
+        },
+        Err(e) => (
+            Vec::new(),
+            Some(format!("list: {}", crate::util::display_safe(&e, false))),
+        ),
+    }
+}
+
 /// Load a fresh roster snapshot. Both commands are attempted: `sessions`
 /// supplies resident routing ids and activity, while `list --all` supplies the
 /// archived lifecycle. One failing command does not discard the other's rows.
+///
+/// The two CLI calls run concurrently so the worst case is a single
+/// `CLI_TIMEOUT` instead of two back to back.
 pub fn load(harness: &Harness) -> Snapshot {
+    let (sessions, sessions_err, catalog, catalog_err) = std::thread::scope(|scope| {
+        let sessions = scope.spawn(|| load_sessions(harness));
+        let catalog = scope.spawn(|| load_catalog(harness));
+        // A panicking worker must not wedge the dashboard: fall back to the
+        // empty, errored shape the sequential version produced.
+        let (sessions, sessions_err) = sessions.join().unwrap_or((Vec::new(), None));
+        let (catalog, catalog_err) = catalog.join().unwrap_or((Vec::new(), None));
+        (sessions, sessions_err, catalog, catalog_err)
+    });
     let mut errors = Vec::new();
-    let mut resident_ready = true;
-    let sessions = match run_json(harness, &["sessions", "--json"]) {
-        Ok(text) => match parse_sessions(&text) {
-            Ok(rows) => rows,
-            Err(e) => {
-                errors.push(format!(
-                    "sessions: {}",
-                    crate::util::display_safe(&e, false)
-                ));
-                resident_ready = false;
-                Vec::new()
-            }
-        },
-        Err(e) => {
-            errors.push(format!(
-                "sessions: {}",
-                crate::util::display_safe(&e, false)
-            ));
-            resident_ready = false;
-            Vec::new()
-        }
-    };
-    let catalog = match run_json(harness, &["list", "--all", "--json"]) {
-        Ok(text) => match parse_catalog(&text) {
-            Ok(rows) => rows,
-            Err(e) => {
-                errors.push(format!("list: {}", crate::util::display_safe(&e, false)));
-                Vec::new()
-            }
-        },
-        Err(e) => {
-            errors.push(format!("list: {}", crate::util::display_safe(&e, false)));
-            Vec::new()
-        }
-    };
+    if let Some(e) = sessions_err {
+        errors.push(e);
+    }
+    if let Some(e) = catalog_err {
+        errors.push(e);
+    }
+    let resident_ready = !errors.iter().any(|e| e.starts_with("sessions:"));
     let rows = merge_rows(sessions, catalog);
     let index = build_index(&rows);
     Snapshot {
