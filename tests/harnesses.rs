@@ -310,3 +310,29 @@ fn every_builtin_installs_including_prime() {
         );
     }
 }
+
+// `from_name` runs for every worker of every list, so a name that only
+// resolves to a built-in by convention (`omp-local`) must warn once per
+// process, not once per call, and must never panic on the poisoned-lock path.
+// Two records with that harness make one `worker list` call `from_name` several
+// times in a single process; the fake tmux and fake binary keep it hermetic.
+#[test]
+fn undeclared_alias_warns_once_per_process() {
+    let p = Project::new("harness-alias-warn");
+    install_fake_bin(&p);
+    write_config(&p, "omp-local");
+    write_record(&p.dir, "w1.json", "w1", "sess-1", "omp-local", "running", "t", "");
+    write_record(&p.dir, "w2.json", "w2", "sess-2", "omp-local", "running", "t", "");
+
+    let (ok, _out, err) = run_iso(&p, &["worker", "list"]);
+    assert!(ok, "worker list panicked or failed: {err}");
+    assert!(
+        err.contains("omp-local") && err.contains("is not a built-in name"),
+        "expected an undeclared-alias warning: {err}"
+    );
+    assert_eq!(
+        err.matches("is not a built-in name").count(),
+        1,
+        "warn-once per process: {err}"
+    );
+}
