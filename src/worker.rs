@@ -1,10 +1,12 @@
 use crate::backend::Backend;
 use crate::config::{Config, Vars};
+use crate::plugin::Plugin;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::{display_safe, project_state_dir, random_id, truncate_slug};
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub struct SpawnRequest {
@@ -810,12 +812,7 @@ fn resolve_lineage(
         .clone()
         .filter(|o| !o.trim().is_empty())
         .unwrap_or_else(|| orchestrator_session_among(cfg, tmux, existing));
-    let parent = infer_parent(request.parent.as_deref());
-    let parent = if parent == name {
-        String::new()
-    } else {
-        parent
-    };
+    let parent = request_parent(request, name);
     // Depth is only meaningful for agents spawned by another agent; a direct
     // spawn from the orchestrator is depth 0.
     let depth = if parent.is_empty() {
@@ -1218,12 +1215,252 @@ fn record_prime_identity(
     Ok(None)
 }
 
+/// The parent a request records, with a self-reference normalized to none.
+///
+/// Both the spawn body and the spawn hook need it, and the hook runs before
+/// the registry lock, so the rule lives here instead of twice.
+fn request_parent(request: &SpawnRequest, name: &str) -> String {
+    let parent = infer_parent(request.parent.as_deref());
+    if parent == name {
+        String::new()
+    } else {
+        parent
+    }
+}
+
+/// The plugin named after a worker's harness, when it declares `hook`.
+///
+/// A plugin attaches to a worker through the harness name, the same rule the
+/// `mcp` and `install` hooks use: a plugin called `omp` is the plugin of every
+/// worker launched with the `omp` harness.
+fn harness_hook<'a, F>(cfg: &'a Config, harness: &str, declared: F) -> Option<&'a Plugin>
+where
+    F: Fn(&crate::plugin::Hooks) -> bool,
+{
+    cfg.plugins
+        .get(harness)
+        .filter(|p| p.enabled && declared(&p.hooks))
+}
+
+/// One `{"schema":1,"hook":NAME,"ctx":{...}}` request line.
+fn hook_request(hook: &str, ctx: &crate::harness::HarnessCtx) -> String {
+    let mut out = String::with_capacity(192);
+    out.push_str("{\"schema\":1,\"hook\":");
+    out.push_str(&crate::registry::json_string(hook));
+    out.push_str(",\"ctx\":{\"worker\":");
+    out.push_str(&crate::registry::json_string(ctx.worker));
+    out.push_str(",\"parent\":");
+    out.push_str(&crate::registry::json_string(ctx.parent));
+    out.push_str(",\"root\":");
+    out.push_str(&crate::registry::json_string(&ctx.root.display().to_string()));
+    out.push_str(",\"dir\":");
+    out.push_str(&crate::registry::json_string(&ctx.dir.display().to_string()));
+    out.push_str(",\"socket\":");
+    out.push_str(&crate::registry::json_string(ctx.socket));
+    out.push_str(",\"session\":");
+    out.push_str(&crate::registry::json_string(ctx.session));
+    out.push_str(",\"resume\":");
+    out.push_str(if ctx.resume { "true" } else { "false" });
+    out.push_str(",\"fresh\":");
+    out.push_str(if ctx.fresh { "true" } else { "false" });
+    out.push_str("}}");
+    out
+}
+
+/// Cap on the bytes one hook response may occupy.
+const HOOK_MAX_LINE: u64 = 64 << 10;
+/// How long a hook may take before it is killed.
+const HOOK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run a hook argv: one JSON request line on stdin, one JSON line on stdout.
+///
+/// stdin is closed after the request so a hook that reads to EOF is not left
+/// waiting, and stderr is not read because the protocol carries the error. A
+/// hook that has not finished within [`HOOK_TIMEOUT`] is killed, so a wedged
+/// plugin cannot stall a spawn or a status pass. The exit code comes back with
+/// stdout: `hooks.status` is its exit code.
+fn run_hook_line(
+    argv: &[String],
+    request: &str,
+    cwd: &Path,
+) -> Result<(Option<i32>, String), String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let shown = display_safe(&argv[0], false);
+    let mut child = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run hook `{}`: {}", shown, e))?;
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin is piped")
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("cannot feed hook `{}`: {}", shown, e))?;
+    // Close stdin: a hook that reads until EOF would otherwise wait forever.
+    drop(child.stdin.take());
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let mut reader = Some(std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout.take(HOOK_MAX_LINE)).read_line(&mut line);
+        line
+    }));
+    let deadline = std::time::Instant::now() + HOOK_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let line = reader
+                    .take()
+                    .map(|handle| handle.join().unwrap_or_default())
+                    .unwrap_or_default();
+                return Ok((status.code(), line));
+            }
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "hook `{}` did not answer within {}s",
+                    shown,
+                    HOOK_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("cannot wait for hook `{}`: {}", shown, e)),
+        }
+    }
+}
+
+/// `hooks.spawn`: the argv the harness must be launched with.
+///
+/// The plugin answers one JSON line; `ok:false` is the plugin refusing the
+/// spawn, and any other answer is an error naming the plugin.
+fn spawn_hook_args(p: &Plugin, ctx: &crate::harness::HarnessCtx) -> Result<Vec<String>, String> {
+    let argv = p.hooks.spawn.as_ref().expect("caller checked for the hook");
+    let shown = display_safe(&p.name, false);
+    let (code, line) = run_hook_line(argv, &hook_request("spawn", ctx), ctx.root)
+        .map_err(|e| format!("spawn hook `{}`: {}", shown, e))?;
+    if code != Some(0) {
+        return Err(format!(
+            "spawn hook `{}` exited with {}",
+            shown,
+            code.map(|c| c.to_string())
+                .unwrap_or_else(|| "no code".into())
+        ));
+    }
+    let value = crate::registry::Json::parse(line.trim())
+        .map_err(|e| format!("spawn hook `{}`: invalid response: {}", shown, e))?;
+    let fields = value
+        .as_object()
+        .ok_or_else(|| format!("spawn hook `{}`: response is not an object", shown))?;
+    let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    match field("ok").and_then(|v| v.as_bool()) {
+        Some(true) => field("args")
+            .and_then(|v| v.as_array_strings())
+            .ok_or_else(|| format!("spawn hook `{}`: response has no `args`", shown)),
+        Some(false) => Err(field("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("the plugin refused the spawn")
+            .to_string()),
+        None => Err(format!("spawn hook `{}`: response has no `ok`", shown)),
+    }
+}
+
+/// The spawn hook's argv for one request, or `None` when no plugin named after
+/// the harness declares `[hooks.spawn]`.
+///
+/// Called before the registry lock is taken: the hook is an external process
+/// and must never run inside the spawn transaction. An unknown harness keeps
+/// the error the spawn body raises for it, so the hook stays silent here.
+fn spawn_hook_args_for(
+    cfg: &Config,
+    root: &Path,
+    socket: &str,
+    request: &SpawnRequest,
+) -> Result<Option<Vec<String>>, String> {
+    let name = request.name.trim();
+    // An invalid name keeps the error the spawn body raises for it.
+    if check_name(name).is_err() {
+        return Ok(None);
+    }
+    let Some(harness) = resolve_harness(cfg, &request.harness, &request.model).ok() else {
+        return Ok(None);
+    };
+    let Some(plugin) = harness_hook(cfg, &harness.name, |h| h.spawn.is_some()) else {
+        return Ok(None);
+    };
+    let session = session_name(cfg, &session_slug(name, 36));
+    let dir = resolve_working_dir(request.dir.clone().unwrap_or_else(|| root.to_path_buf()))?;
+    let parent = request_parent(request, name);
+    let policy = crate::policy::ToolPolicy::all();
+    let ctx = crate::harness::HarnessCtx {
+        worker: name,
+        parent: &parent,
+        root,
+        dir: &dir,
+        socket,
+        policy: &policy,
+        session: &session,
+        resume: request.resume,
+        fresh: request.fresh,
+    };
+    spawn_hook_args(plugin, &ctx).map(Some)
+}
+
+/// `hooks.status`: the status a plugin reports for one worker.
+///
+/// The exit code is the status: 0 running, 1 waiting, 2 done, 3 error. Any
+/// other code is a load error, so the caller warns and keeps the source it
+/// already had.
+fn status_hook_status(
+    p: &Plugin,
+    ctx: &crate::harness::HarnessCtx,
+) -> Result<&'static str, String> {
+    let argv = p.hooks.status.as_ref().expect("caller checked for the hook");
+    let shown = display_safe(&p.name, false);
+    let (code, _line) = run_hook_line(argv, &hook_request("status", ctx), ctx.root)
+        .map_err(|e| format!("status hook `{}`: {}", shown, e))?;
+    match code {
+        Some(0) => Ok("running"),
+        Some(1) => Ok("waiting"),
+        Some(2) => Ok("done"),
+        Some(3) => Ok("error"),
+        other => Err(format!(
+            "status hook `{}` returned {}",
+            shown,
+            other
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "no exit code".into())
+        )),
+    }
+}
+
+/// Warn about a status hook that cannot answer, once per distinct message.
+///
+/// A status pass runs every tick, so a plugin that keeps answering with an
+/// unknown code would otherwise write the same line to the log every tick.
+fn warn_status_hook_once(message: &str) {
+    static LAST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    let last = LAST.get_or_init(|| Mutex::new(None));
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() == Some(message) {
+        return;
+    }
+    *last = Some(message.to_string());
+    crate::log::warning("plugin", message);
+}
+
 pub fn spawn(
     root: &Path,
     cfg: &Config,
     tmux: &Tmux,
     request: SpawnRequest,
 ) -> Result<Spawned, String> {
+    // The spawn hook is an external process: it runs before the flock, so a
+    // slow plugin can never queue the registry behind it.
+    let hook_args = spawn_hook_args_for(cfg, root, tmux.socket(), &request)?;
     // Serialise the check-then-create sequence: two concurrent spawns of the
     // same name would otherwise both pass the duplicate check.
     let lock = crate::registry::lock(root)?;
@@ -1232,7 +1469,7 @@ pub fn spawn(
     // registry three times, which was 170 ms of a 360 ms spawn at 1000
     // workers.
     let existing = crate::registry::list(root)?;
-    spawn_with_existing(root, cfg, tmux, request, &existing, lock)
+    spawn_with_existing(root, cfg, tmux, request, &existing, lock, hook_args)
 }
 
 /// The body of `spawn`, over a registry snapshot the caller already holds.
@@ -1248,6 +1485,7 @@ fn spawn_with_existing(
     request: SpawnRequest,
     existing: &[Worker],
     lock: crate::registry::RegistryLock,
+    hook_args: Option<Vec<String>>,
 ) -> Result<Spawned, String> {
     let name = request.name.trim();
     check_name(name)?;
@@ -1358,7 +1596,7 @@ fn spawn_with_existing(
         tmux.socket(),
         &mx_tools,
     )?;
-    let plan = kind.driver().spawn_plan(&crate::harness::HarnessCtx {
+    let mut plan = kind.driver().spawn_plan(&crate::harness::HarnessCtx {
         worker: name,
         parent: &parent,
         root,
@@ -1369,6 +1607,10 @@ fn spawn_with_existing(
         resume: request.resume,
         fresh: request.fresh,
     })?;
+    // A plugin named after the harness takes over the launch argv.
+    if let Some(args) = hook_args {
+        plan.args = args;
+    }
     let command_args = [mcp.args.clone(), plan.args].concat();
     let prime_file_text = prime_session_file
         .as_ref()
@@ -2224,14 +2466,23 @@ pub fn spawn_team(
     } else {
         for request in requests {
             let name = request.name.trim().to_string();
+            // The hook runs before the per-member lock, exactly as in `spawn`.
+            let hook_args = match spawn_hook_args_for(cfg, root, tmux.socket(), &request) {
+                Ok(args) => args,
+                Err(e) => {
+                    launch.failed.push((name, e));
+                    continue;
+                }
+            };
             // Reuse the one listing the pre-flight took: the team already
             // proved the names and sessions are free, so a member cannot
             // collide with one started earlier in this batch. The lock is
             // re-taken per member (the team lock was released before the
             // batch), so the lock window is exactly what a per-member
             // `spawn` always held; only the redundant re-parse is gone.
-            let result = crate::registry::lock(root)
-                .and_then(|lock| spawn_with_existing(root, cfg, tmux, request, &existing, lock));
+            let result = crate::registry::lock(root).and_then(|lock| {
+                spawn_with_existing(root, cfg, tmux, request, &existing, lock, hook_args)
+            });
             match result {
                 Ok(spawned) => launch.created.push(spawned),
                 // A failure after the pre-flight is a real one (the harness
@@ -3320,6 +3571,38 @@ pub(crate) fn refresh_statuses_full(
     for worker in workers.iter_mut() {
         let socket = tmux_for(worker).socket;
         let pane = panes.get(&*socket).and_then(|by| by.get(&*worker.session));
+        // A plugin named after the harness owns this worker's status: its hook
+        // answers with the status and the pane pass below is skipped. It runs
+        // before the tmux check, because a plugin that owns status must still
+        // answer when the server is unreachable. A hook that cannot answer
+        // warns once and leaves the usual source in place.
+        if &*worker.status != "pending" {
+            let hook = cfg.and_then(|cfg| {
+                harness_hook(cfg, &worker.harness, |h| h.status.is_some())
+            });
+            if let Some(plugin) = hook {
+                let policy = crate::policy::ToolPolicy::all();
+                let ctx = crate::harness::HarnessCtx {
+                    worker: &worker.name,
+                    parent: &worker.parent,
+                    root,
+                    dir: &worker.dir,
+                    socket: &socket,
+                    policy: &policy,
+                    session: &worker.session,
+                    resume: false,
+                    fresh: false,
+                };
+                match status_hook_status(plugin, &ctx) {
+                    Ok(status) => {
+                        worker.status = status.into();
+                        set_health(worker, pane, now);
+                        continue;
+                    }
+                    Err(e) => warn_status_hook_once(&e),
+                }
+            }
+        }
         if unavailable.contains(&socket) {
             // An unreachable tmux server is unknown, not exited.
             worker.health = Health::Unknown;

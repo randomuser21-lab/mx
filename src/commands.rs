@@ -3339,6 +3339,36 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
             );
         }
     }
+    // A plugin with a `doctor` hook is asked to check itself. A broken plugin
+    // is reported, never fatal: only doctor's own problems fail the command.
+    for plugin in cfg
+        .plugins
+        .plugins
+        .iter()
+        .filter(|p| p.enabled && p.hooks.doctor.is_some())
+    {
+        let argv = plugin.hooks.doctor.as_ref().expect("filtered above");
+        let name = util::display_safe(&plugin.name, false);
+        let ok = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        println!("plugin {} {}", name, if ok { "ok" } else { "ko" });
+        if !ok {
+            log::warning(
+                "plugin",
+                &format!(
+                    "doctor hook `{}` failed",
+                    util::display_safe(&argv[0], false)
+                ),
+            );
+        }
+    }
     let state = project_state_dir(root);
     println!(
         "state       {}",

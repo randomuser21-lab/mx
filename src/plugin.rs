@@ -203,6 +203,10 @@ impl Registry {
     }
 
     /// The enabled plugins that add a verb, in load order.
+    ///
+    /// The dispatch reads the registry by name, so this iterator is the
+    /// contract's enumeration of the same set rather than a hot path.
+    #[allow(dead_code)]
     pub fn verbs(&self) -> impl Iterator<Item = &Plugin> {
         self.plugins
             .iter()
@@ -766,7 +770,7 @@ fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
             return data;
         }
     };
-    let stderr = child.stderr.take().map(|mut err| {
+    let stderr = child.stderr.take().map(|err| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = err.take(PANEL_MAX_BYTES).read_to_end(&mut buf);
@@ -774,7 +778,7 @@ fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
         })
     });
     let mut out = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
+    if let Some(stdout) = child.stdout.take() {
         let _ = stdout.take(PANEL_MAX_BYTES).read_to_end(&mut out);
     }
     let status = child.wait();
