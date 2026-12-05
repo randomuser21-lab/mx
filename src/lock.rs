@@ -23,6 +23,8 @@
 //! in the same process.
 
 use crate::util::{display_safe, fnv1a, project_state_dir};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,7 +36,41 @@ pub struct Token {
     pub pid: u32,
     pub seq: u64,
     /// Kept for its Drop: closing the descriptor is what releases the slot.
-    _file: File,
+    /// `None` for a reentrant token, whose slot is still owned by the outer
+    /// guard's descriptor.
+    _file: Option<File>,
+    /// Which lock this token belongs to, so Drop decrements the right depth
+    /// entry.
+    key: Option<PathBuf>,
+}
+
+// The same thread can take a token it already holds (a nested critical
+// section). A second `flock` on another descriptor of our own slot would block
+// forever with no timeout, so the slots this thread holds are counted here and
+// a re-acquisition returns a token that shares the outer descriptor. Other
+// threads and processes still serialise on the real `flock`.
+thread_local! {
+    static HELD: RefCell<HashMap<PathBuf, Vec<usize>>> = RefCell::new(HashMap::new());
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        // Pop this acquisition off the thread's held-slot stack. Only the
+        // outermost guard for a slot owns a descriptor; the reentrant ones just
+        // decrement the depth, so the slot is released once, by the guard that
+        // took it.
+        if let Some(key) = self.key.take() {
+            HELD.with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some(stack) = held.get_mut(&key) {
+                    stack.pop();
+                    if stack.is_empty() {
+                        held.remove(&key);
+                    }
+                }
+            });
+        }
+    }
 }
 
 impl Token {
@@ -256,6 +292,24 @@ pub fn acquire(
         return Err("--slots needs at least one token".to_string());
     }
     let pid = std::process::id();
+    // Canonicalise so two spellings of the same directory share one depth entry;
+    // otherwise a nested call would not recognise the slot it already holds.
+    let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let held = HELD.with(|h| h.borrow().get(&key).cloned().unwrap_or_default());
+    // Reentrant: this thread already holds every slot, so re-acquiring would
+    // self-deadlock on our own descriptor. Return a token that shares the outer
+    // one; its Drop only decrements the depth.
+    if !held.is_empty() && (0..slots).all(|slot| held.contains(&slot)) {
+        let slot = held[0];
+        HELD.with(|h| h.borrow_mut().entry(key.clone()).or_default().push(slot));
+        return Ok(Token {
+            slot,
+            pid,
+            seq: 0,
+            _file: None,
+            key: Some(key),
+        });
+    }
     let seq = next_seq(&dir);
     let ticket = dir.join(format!("ticket-{seq}-{pid}"));
     let _ = fs::write(&ticket, b"");
@@ -267,6 +321,10 @@ pub fn acquire(
         let mut taken = None;
         if head.is_none_or(|head| head == seq) {
             for slot in 0..slots {
+                // A slot this thread already holds is ours; do not re-`flock` it.
+                if held.contains(&slot) {
+                    continue;
+                }
                 let path = slot_path(&dir, slot);
                 let Ok(file) = OpenOptions::new()
                     .create(true)
@@ -279,13 +337,15 @@ pub fn acquire(
                 if !try_lock(&file, false) {
                     continue;
                 }
+                HELD.with(|h| h.borrow_mut().entry(key.clone()).or_default().push(slot));
                 // Presentation only; `status` reads the kernel, not this.
                 let _ = fs::write(held_path(&dir, slot), format!("{} {}\n", owner.trim(), pid));
                 taken = Some(Token {
                     slot,
                     pid,
                     seq,
-                    _file: file,
+                    _file: Some(file),
+                    key: Some(key.clone()),
                 });
                 break;
             }
@@ -472,10 +532,44 @@ mod tests {
     }
 
     #[test]
+    fn reacquiring_a_full_lock_is_reentrant_not_a_self_deadlock() {
+        let root = root("reentrant");
+        let outer = acquire(&root, "solo", 1, None, "one").unwrap();
+        assert_eq!(outer.slot, 0);
+
+        // A second acquire on the same thread must not deadlock on our own
+        // descriptor; it shares the outer token instead.
+        let inner =
+            acquire(&root, "solo", 1, Some(Duration::from_secs(2)), "one").unwrap();
+        assert_eq!(inner.slot, 0);
+
+        // Dropping the inner guard must not free the slot the outer still holds.
+        drop(inner);
+        assert_eq!(status(&root, "solo").unwrap().held.len(), 1);
+        drop(outer);
+        assert_eq!(status(&root, "solo").unwrap().held.len(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_wait_that_expires_names_the_lock() {
         let root = root("timeout");
         let held = acquire(&root, "busy", 1, None, "one").unwrap();
-        let err = acquire(&root, "busy", 1, Some(Duration::from_millis(80)), "two")
+        // A different thread does not share our reentrance depth, so it must
+        // wait and time out rather than re-enter our token.
+        let waiter_root = root.clone();
+        let waiter = std::thread::spawn(move || {
+            acquire(
+                &waiter_root,
+                "busy",
+                1,
+                Some(Duration::from_millis(80)),
+                "two",
+            )
+        });
+        let err = waiter
+            .join()
+            .unwrap()
             .err()
             .expect("a full lock must time out");
         assert!(err.contains("timed out"), "{err}");
