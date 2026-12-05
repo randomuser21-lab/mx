@@ -4,7 +4,7 @@
 //! `<worker dir>/sandbox/<worker name>/OUTBOX.jsonl`, one JSON value per line,
 //! appended by the worker. `mx worker inbox` returns the complete
 //! lines that appeared since the last read and remembers where it stopped in
-//! `.mx/workers/<stem>.inbox.cursor`, so a crash or a restart never
+//! a cursor file under the project state dir, so a crash or a restart never
 //! loses or duplicates a message it already returned. The outbox is
 //! append-only: `mx worker submit-result` adds one line, and nothing here ever
 //! truncates or deletes the file, because the cursor is what records how much
@@ -46,7 +46,7 @@ fn parse_cursor_json(text: &str) -> Option<Cursor> {
 impl Cursor {
     /// The opaque `--since` / `--json` form.
     ///
-    /// The JSON is built in one reusable buffer and base64-encoded from it, so
+    /// The JSON is built in a single fresh buffer and base64-encoded from it, so
     /// the cursor no longer costs a `format!` `String` plus the base64 `String`
     /// on top. The bytes are the ones `decode` and the integration tests pin
     /// (`eyJvZmZzZXQiOjQyMzEsImxpbmUiOjE3fQ==`).
@@ -444,7 +444,7 @@ pub(crate) fn rotate_past(path: &Path, limit: u64) {
     }
 }
 
-/// `<root>/.mx/workers/<stem>.inbox.cursor`.
+/// `<stem>.inbox.cursor` under the project state dir.
 pub fn cursor_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.inbox.cursor", registry::file_stem(name)))
 }
