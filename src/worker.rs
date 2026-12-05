@@ -3164,6 +3164,32 @@ pub fn subtree_from(all: &[Worker], ancestor: &str, depth: u64) -> Result<Vec<Wo
         .collect())
 }
 
+/// [`subtree_from`] reduced to names: the same walk, no `Worker` clones.
+///
+/// `readable_workers_from` builds a set of names, so cloning every record in
+/// the subtree just to map it back to a name was waste on every channel read.
+pub fn subtree_names_from(
+    all: &[Worker],
+    ancestor: &str,
+    depth: u64,
+) -> Result<Vec<String>, String> {
+    if ancestor.trim().is_empty() || depth == 0 {
+        return Ok(Vec::new());
+    }
+    if depth == 1 {
+        return Ok(all
+            .iter()
+            .filter(|w| &*w.parent == ancestor)
+            .map(|w| w.name.to_string())
+            .collect());
+    }
+    Ok(all
+        .iter()
+        .filter(|w| within(all, ancestor, &w.name, depth))
+        .map(|w| w.name.to_string())
+        .collect())
+}
+
 /// What one broadcast addresses: an objective, or the children of one worker.
 #[derive(Clone, Debug, Default)]
 pub enum BroadcastScope {
