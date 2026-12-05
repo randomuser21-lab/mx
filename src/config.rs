@@ -1232,7 +1232,9 @@ pub(crate) fn parse_plugin(content: &str) -> Result<crate::plugin::Plugin, Strin
             mcp: layer.hooks.mcp,
         },
         path: PathBuf::new(),
-        origin: crate::plugin::Origin::Embedded,
+        // Placeholder: `plugin::parse_file` overwrites both `path` and `origin`
+        // with the real values before the plugin is validated or loaded.
+        origin: crate::plugin::Origin::Project,
     })
 }
 

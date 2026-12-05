@@ -187,8 +187,6 @@ impl Hooks {
 /// Where a plugin was found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Origin {
-    /// Compiled into the binary; not read from disk.
-    Embedded,
     /// `~/.mx/plugins`, shared by every project.
     Global,
     /// `<root>/.mx/plugins`, this project only.
@@ -199,7 +197,6 @@ impl Origin {
     /// The word `mx plugins list` prints.
     pub fn as_str(self) -> &'static str {
         match self {
-            Origin::Embedded => "embedded",
             Origin::Global => "global",
             Origin::Project => "project",
         }
@@ -285,7 +282,7 @@ pub fn global_plugins_dir() -> Option<PathBuf> {
 ///
 /// The returned plugin carries `path` and `origin`; every other field comes
 /// from [`config::parse_plugin`], which parses the TOML subset and leaves
-/// `path` empty and `origin` [`Origin::Embedded`].
+/// `path` empty and `origin` a placeholder that `parse_file` overwrites.
 pub fn parse_file(path: &Path, origin: Origin) -> Result<Plugin, String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("{}: {}", display_path(path), e))?;
