@@ -210,10 +210,6 @@ impl Server {
                 let available = names.join(", ");
                 let instructions = if self.policy.is_unrestricted() {
                     format!("The mx worker tools are available in this session: {available}.")
-                } else if available.is_empty() {
-                    // `describe()` says "none" for this case too; an empty
-                    // list after the colon read as a truncated sentence.
-                    "This worker may call no mx tools.".to_string()
                 } else {
                     format!("This worker may call only these mx tools: {available}.")
                 };
