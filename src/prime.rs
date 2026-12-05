@@ -9,6 +9,7 @@
 
 use crate::config::Harness;
 use crate::registry::{Json, Worker};
+use crate::util::parse_rfc3339_secs;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -692,86 +693,6 @@ fn kill_process_group(_pid: u32) {
 
 fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Parse the timestamp Prime writes (`2026-11-12T20:58:32.810Z`). Date math is
-/// enough for a creation window and avoids pulling in a date dependency.
-fn parse_rfc3339_secs(text: &str) -> Option<u64> {
-    let (date, rest) = text.split_once('T')?;
-    let mut date = date.split('-');
-    let year: i64 = date.next()?.parse().ok()?;
-    let month: i64 = date.next()?.parse().ok()?;
-    let day: i64 = date.next()?.parse().ok()?;
-    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let time = rest.trim_end_matches('Z');
-    // A non-UTC offset must be applied, not ignored: dropping it made a
-    // session created at 22:00+02:00 look two hours newer than it is and
-    // could push it outside the discovery window.
-    //
-    // Order matters: RFC 3339 puts the fraction *before* the offset
-    // (`20:58:32.810-05:00`), so the offset has to be split off first.
-    // Stripping the fraction first silently discarded a negative offset.
-    let (time, offset) = match time.find(['+', '-']) {
-        Some(pos) => {
-            let sign = if time.as_bytes()[pos] == b'+' { 1 } else { -1 };
-            let offset = sign * parse_offset(&time[pos + 1..])?;
-            (time[..pos].to_string(), offset)
-        }
-        None => (time.to_string(), 0),
-    };
-    let time = time.split('.').next()?;
-    let mut time = time.split(':');
-    let hour: i64 = time.next()?.parse().ok()?;
-    let minute: i64 = time.next()?.parse().ok()?;
-    let second: i64 = time.next()?.parse().ok()?;
-    if hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    let seconds = days.checked_mul(86_400)? + hour * 3_600 + minute * 60 + second - offset;
-    u64::try_from(seconds).ok()
-}
-
-/// Seconds east of UTC for an RFC 3339 offset body: "02:00", "0200" or "02".
-fn parse_offset(body: &str) -> Option<i64> {
-    // Validate the shape instead of collecting digits from anywhere in the
-    // string: filtering let `+aa11` through as an eleven-hour shift and
-    // accepted `+02:00junk` as +02:00.
-    if !body.is_ascii() {
-        return None;
-    }
-    let (hours, minutes) = match body.len() {
-        2 => (body, ""),
-        4 => (&body[..2], &body[2..]),
-        5 if body.as_bytes()[2] == b':' => (&body[..2], &body[3..]),
-        _ => return None,
-    };
-    if !hours.bytes().all(|b| b.is_ascii_digit()) || !minutes.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let hours: i64 = hours.parse().ok()?;
-    let minutes: i64 = if minutes.is_empty() {
-        0
-    } else {
-        minutes.parse().ok()?
-    };
-    if hours > 23 || minutes > 59 {
-        return None;
-    }
-    Some(hours * 3_600 + minutes * 60)
-}
-
-// Howard Hinnant's civil-date conversion, with 1970-01-01 as day zero.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let month = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * month + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]
