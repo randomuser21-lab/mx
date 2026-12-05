@@ -89,10 +89,6 @@ pub struct Counter {
 }
 
 impl Counter {
-    pub fn new() -> Self {
-        Counter::default()
-    }
-
     /// What the last `scan` cost. A pass over unchanged files reports
     /// `opened == 0, bytes_read == 0` and exactly one `stat` per channel.
     #[cfg(test)]
@@ -352,7 +348,7 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\ntwo\n").unwrap();
-        let mut counter = Counter::new();
+        let mut counter = Counter::default();
         let first = counter.scan(&tmp, std::slice::from_ref(&w));
         assert_eq!(first[0].lines, 2);
 
@@ -369,7 +365,7 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\n").unwrap();
-        let mut counter = Counter::new();
+        let mut counter = Counter::default();
         let first = counter.scan(&tmp, std::slice::from_ref(&w));
         let second = counter.scan(&tmp, &[w]);
         assert_eq!(first[0].lines, second[0].lines, "the count must not drift");
@@ -386,7 +382,7 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\n").unwrap();
-        let mut counter = Counter::new();
+        let mut counter = Counter::default();
         assert!(counter.scan(&tmp, std::slice::from_ref(&w))[0].grew);
         assert!(!counter.scan(&tmp, std::slice::from_ref(&w))[0].grew, "idle pass grows nothing");
 
@@ -407,7 +403,7 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\ntwo\nthree\n").unwrap();
-        let mut counter = Counter::new();
+        let mut counter = Counter::default();
         assert_eq!(counter.scan(&tmp, std::slice::from_ref(&w))[0].lines, 3);
 
         fs::write(&outbox, "fresh\n").unwrap();
@@ -431,7 +427,7 @@ mod tests {
         fs::create_dir_all(out_b.parent().unwrap()).unwrap();
         fs::write(&out_a, "one\n").unwrap();
         fs::write(&out_b, "a\nb\nc\nd\ne\n").unwrap();
-        let mut counter = Counter::new();
+        let mut counter = Counter::default();
         assert_eq!(counter.scan(&tmp, std::slice::from_ref(&wa))[0].lines, 1);
         let feed = counter.scan(&tmp, &[wb]);
         assert_eq!(
@@ -448,7 +444,7 @@ mod tests {
         fs::write(&outbox, "result\n").unwrap();
         messages::append(&tmp, "alpha", "boss", "hi").unwrap();
         messages::append(&tmp, "alpha", "boss", "again").unwrap();
-        let feed = Counter::new().scan(&tmp, &[w]);
+        let feed = Counter::default().scan(&tmp, &[w]);
         assert_eq!(feed[0].lines, 3, "one outbox line plus two messages");
     }
 
@@ -463,7 +459,7 @@ mod tests {
         let workers: Vec<Worker> = (0..1000)
             .map(|i| worker(&tmp, &format!("worker-{}", i)))
             .collect();
-        let mut counter = Counter::new();
+        let mut counter = Counter::default();
         let first = counter.scan(&tmp, &workers);
         assert_eq!(first.len(), 1000);
         assert_eq!(
@@ -512,7 +508,7 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\n").unwrap();
-        let mut counter = Counter::new();
+        let mut counter = Counter::default();
         counter.scan(&tmp, std::slice::from_ref(&w));
         assert_eq!(
             counter.cost(),
@@ -549,7 +545,7 @@ mod tests {
     fn a_worker_without_channels_counts_zero() {
         let tmp = crate::util::TempRoot::new("empty");
         let w = worker(&tmp, "alpha");
-        let feed = Counter::new().scan(&tmp, &[w]);
+        let feed = Counter::default().scan(&tmp, &[w]);
         assert_eq!(feed[0].lines, 0);
     }
 
@@ -563,7 +559,7 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let outbox = outbox_of(&tmp, "alpha");
         fs::write(&outbox, "one\n").unwrap();
-        let mut counter = Counter::new();
+        let mut counter = Counter::default();
         counter.scan(&tmp, std::slice::from_ref(&w));
 
         // Append more than MAX_DELTA in one go: two lines of ~0.6 MiB each.
@@ -594,7 +590,7 @@ mod tests {
     #[test]
     fn name_churn_at_constant_size_does_not_grow_the_memo() {
         let tmp = crate::util::TempRoot::new("churn");
-        let mut counter = Counter::new();
+        let mut counter = Counter::default();
         for i in 0..8 {
             let w = worker(&tmp, &format!("worker-{}", i));
             counter.scan(&tmp, std::slice::from_ref(&w));
@@ -623,7 +619,7 @@ mod tests {
         let target = tmp.join("elsewhere");
         std::fs::write(&target, "a\nb\nc\n").unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        let mut counter = Counter::new();
+        let mut counter = Counter::default();
         let feed = counter.scan(&tmp, &[w]);
         assert_eq!(feed[0].lines, 0, "a symlink must not be counted");
         assert_eq!(counter.cost().bytes_read, 0, "and must not be read");

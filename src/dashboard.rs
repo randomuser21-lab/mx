@@ -377,7 +377,7 @@ impl RefreshThread {
                 let mut previous: Option<registry::Listing> = None;
                 // Line counts memo, kept here so a pass stats each channel and
                 // reads only the bytes appended since the previous one.
-                let mut counter = crate::feed::Counter::new();
+                let mut counter = crate::feed::Counter::default();
                 while request_rx.recv().is_ok() {
                     // Keep only the newest handed-back list; anything older is
                     // already superseded.
