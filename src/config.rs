@@ -178,28 +178,24 @@ struct HarnessSpec {
     models_json_key: &'static str,
     models_column: usize,
     models_skip_lines: usize,
-    enabled: bool,
 }
 
 /// The built-in harness table. The per-harness comments explain the argv and
 /// flags each driver launches with; they are the contract the tests pin.
 ///
-/// `enabled` is a *policy* switch, not a detection result: it stays true for
-/// every harness this build knows how to drive, so a machine that installs one
-/// later needs no config edit. Whether a harness is actually present is
-/// reported by `mx doctor` (it probes PATH and the login store) and enforced
-/// at spawn. On the machine this table was last verified against, `claude`,
-/// `codex`, `fx` and `jcode` are NOT installed; they are marked in
-/// place below and must not be flipped to `enabled: false` here, because
-/// `default_harness` defaults to `claude` and `Config::normalize` rejects a
-/// disabled default harness.
+/// Every built-in is enabled: `builtin_harnesses` sets `enabled: true` on each
+/// one, so a machine that installs a harness later needs no config edit.
+/// Whether a harness is actually present is reported by `mx doctor` (it probes
+/// PATH and the login store) and enforced at spawn. On the machine this table
+/// was last verified against, `claude`, `codex`, `fx` and `jcode` are NOT
+/// installed; they are marked in place below.
 static BUILTIN_HARNESSES: &[HarnessSpec] = &[
     HarnessSpec {
         name: "claude",
         label: "Claude Code",
         command: "claude",
         // NOT installed on this machine (no `claude` on PATH): `mx doctor`
-        // reports it missing. enabled stays true; see the table comment.
+        // reports it missing.
         args: &[],
         prompt: "{task}",
         // Claude's documented aliases, newest first.
@@ -211,14 +207,13 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "",
         models_column: 0,
         models_skip_lines: 0,
-        enabled: true,
     },
     HarnessSpec {
         name: "codex",
         label: "Codex",
         command: "codex",
         // NOT installed on this machine (no `codex` on PATH): `mx doctor`
-        // reports it missing. enabled stays true; see the table comment.
+        // reports it missing.
         // A worker must run unattended, and it must keep its scrollback: Codex's
         // alternate screen leaves the tmux history empty, which blinds `mx worker
         // capture`, `read_worker` and the wait heuristic.
@@ -238,7 +233,6 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "",
         models_column: 0,
         models_skip_lines: 0,
-        enabled: true,
     },
     HarnessSpec {
         name: "pi",
@@ -259,14 +253,13 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "",
         models_column: 2,
         models_skip_lines: 1,
-        enabled: true,
     },
     HarnessSpec {
         name: "prime",
         label: "Prime Agent",
         command: "prime-agent",
         // NOT installed on this machine as `prime` (doctor probes the
-        // `prime-agent` daemon): enabled stays true; see the table comment.
+        // `prime-agent` daemon): it is reported missing.
         args: &[],
         prompt: "{task}",
         brief_args: &["--append-system-prompt", "{brief}"],
@@ -277,7 +270,6 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "",
         models_column: 0,
         models_skip_lines: 0,
-        enabled: true,
     },
     HarnessSpec {
         name: "omp",
@@ -297,7 +289,6 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "selector",
         models_column: 0,
         models_skip_lines: 0,
-        enabled: true,
     },
     HarnessSpec {
         name: "freepi",
@@ -318,7 +309,6 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "",
         models_column: 0,
         models_skip_lines: 0,
-        enabled: true,
     },
     HarnessSpec {
         name: "freebuff",
@@ -338,14 +328,13 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "",
         models_column: 0,
         models_skip_lines: 0,
-        enabled: true,
     },
     HarnessSpec {
         name: "fx",
         label: "fx",
         command: "fx",
         // NOT installed on this machine (no `fx` on PATH): `mx doctor`
-        // reports it missing. enabled stays true; see the table comment.
+        // reports it missing.
         args: &[],
         // `fx "<prompt>"` starts an interactive session with a first prompt;
         // `fx ask` is the one-shot command a worker must not use, since it exits
@@ -367,14 +356,13 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "ids",
         models_column: 0,
         models_skip_lines: 0,
-        enabled: true,
     },
     HarnessSpec {
         name: "jcode",
         label: "Jcode",
         command: "jcode",
         // NOT installed on this machine (no `jcode` on PATH): `mx doctor`
-        // reports it missing. enabled stays true; see the table comment.
+        // reports it missing.
         args: &[],
         // jcode has no positional prompt: `jcode run` exits after one message,
         // which ends the worker. mx types the task into the TUI instead.
@@ -391,7 +379,6 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "",
         models_column: 0,
         models_skip_lines: 0,
-        enabled: true,
     },
     HarnessSpec {
         name: "opencode",
@@ -423,7 +410,6 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "",
         models_column: 0,
         models_skip_lines: 0,
-        enabled: true,
     },
     HarnessSpec {
         name: "unharnessed",
@@ -450,7 +436,6 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_json_key: "",
         models_column: 2,
         models_skip_lines: 1,
-        enabled: true,
     },
 ];
 
@@ -474,7 +459,7 @@ fn builtin_harnesses() -> Vec<Harness> {
             models_json_key: s.models_json_key.to_string(),
             models_column: s.models_column,
             models_skip_lines: s.models_skip_lines,
-            enabled: s.enabled,
+            enabled: true,
         })
         .collect()
 }
