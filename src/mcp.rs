@@ -864,7 +864,7 @@ impl Server {
             "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\n{}: {}\nCursor: {}\n\n{}",
             crate::util::display_safe(&a.name, false),
             crate::util::display_safe(&a.harness, false),
-            a.status_label(),
+            crate::util::display_safe(&a.status_label(), false),
             crate::util::display_safe(&a.task, false),
             label,
             crate::util::display_safe(&outcome.path.display().to_string(), false),
@@ -892,7 +892,7 @@ fn worker_text(name: &str, harness: &str, status: &str, task: &str, output: &str
         "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\n\n{}",
         display_safe(name, false),
         display_safe(harness, false),
-        status,
+        display_safe(status, false),
         display_safe(task, false),
         output
     )
