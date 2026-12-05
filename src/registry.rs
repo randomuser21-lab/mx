@@ -365,7 +365,7 @@ thread_local! {
     /// That buys a steady-state pass that parses nothing: without it, the
     /// same project re-reads all 2000 files every refresh, which costs a
     /// hundred-odd milliseconds of CPU per pass.
-    static RECORD_STAMPS: RefCell<Memo> = RefCell::new(Memo::new());
+    static RECORD_STAMPS: RefCell<Memo> = RefCell::new(Memo::default());
     /// Bumped once per pass. A record whose `seen` is behind is gone, and the
     /// memo drops it; that costs one integer per record instead of the
     /// `PathBuf` clone a "paths seen this pass" set would need.
@@ -427,10 +427,6 @@ struct Memo {
 }
 
 impl Memo {
-    fn new() -> Self {
-        Memo::default()
-    }
-
     fn find(&self, dir: u8, file: &str) -> Option<usize> {
         self.entries
             .binary_search_by(|e| e.key().cmp(&(dir, file)))
