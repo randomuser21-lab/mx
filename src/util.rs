@@ -615,6 +615,17 @@ pub fn boundary_at(s: &str, max_width: usize) -> usize {
     }
 }
 
+/// Largest prefix of `s` that fits `max_width` display columns.
+///
+/// **Precondition:** `s` must already be sanitized for terminal output. This
+/// function only *measures* clusters and cuts on a cluster boundary; it does
+/// not strip control characters, CSI/OSC/DCS escapes or tabs. A raw record
+/// field passed straight in would leak those bytes into the terminal. Callers
+/// must sanitize first (e.g. [`display_safe`] / [`sanitize_terminal_text`], or
+/// the `SanitizedChars` walk used by [`push_display`]); the current callers
+/// do, which is the only reason this is safe. A future caller with raw text
+/// must sanitize before calling, or use [`push_display`] which sanitizes and
+/// clips in one pass.
 pub fn clip(s: &str, max_width: usize) -> String {
     let mut out = String::with_capacity(s.len());
     clip_into(&mut out, s, max_width);
