@@ -17,7 +17,7 @@
 use crate::registry::{self, Worker};
 use crate::term::{Key, KeyParser, Terminal};
 use crate::tui;
-use crate::util::{display_safe, project_state_dir, push_display, state_home};
+use crate::util::{display_safe, project_store_dir, push_display, state_home};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -100,7 +100,7 @@ fn project_root(dir: &Path, store: &Path) -> PathBuf {
     let original = dir;
     let mut dir = dir;
     loop {
-        if project_state_dir(dir).as_path() == store {
+        if project_store_dir(dir).as_path() == store {
             return dir.to_path_buf();
         }
         match dir.parent() {
