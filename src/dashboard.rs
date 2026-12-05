@@ -73,12 +73,6 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
             expire_toast(&mut app, &mut tick);
             refresh.drain(&mut app, &mut tick);
             refresh.maybe_request(&mut tick);
-            // A frame is composed only when an input actually moved or a
-            // refresh is due: the row diff already makes an idle screen write
-            // nothing, so skip the compose outright instead.
-            if tick.dirty || tick.refresh_due() {
-                tick.compose_due = true;
-            }
             if tick.dirty {
                 draw(&mut terminal, &app, &mut tick)?;
             }
@@ -125,10 +119,6 @@ struct LoopState {
     /// One clock reading per tick, shared by the toast deadline and the wait
     /// computation so neither calls `now_secs` again.
     now: u64,
-    /// Set when a frame input moved (a keystroke, an applied pass, a resize)
-    /// and not yet consumed by `draw`, which clears it. Keeps the compose off
-    /// the idle path.
-    compose_due: bool,
     /// Passes that came back byte-identical in a row; the idle refresh backs
     /// off while this climbs and snaps back on the first change.
     idle_passes: u32,
@@ -149,7 +139,6 @@ impl LoopState {
             // without waiting out a full period.
             last_refresh: Instant::now() - Duration::from_secs(10),
             now,
-            compose_due: true,
             idle_passes: 0,
             held_pass: 0,
         }
@@ -672,12 +661,6 @@ fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> Result<(), 
             .map_err(|e| format!("cannot clear: {}", e))?;
         tick.painted = None;
     }
-    // An idle screen has nothing new to compose: the caller marks the frame
-    // due only when an input actually moved.
-    if !tick.compose_due {
-        tick.dirty = false;
-        return Ok(());
-    }
     let frame = tui::compose(app, size.0, size.1);
     let mut out = String::with_capacity(size.0 * 4 + 256);
     tui::paint(&frame, tick.painted.as_ref(), &mut out);
@@ -687,7 +670,6 @@ fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> Result<(), 
             .map_err(|e| format!("cannot draw: {}", e))?;
     }
     tick.painted = Some(frame);
-    tick.compose_due = false;
     tick.dirty = false;
     Ok(())
 }
