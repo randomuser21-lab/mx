@@ -780,7 +780,7 @@ mod tests {
             &root,
             &w,
             &Options {
-                since: Some(Cursor::zero()),
+                since: Some(Cursor::default()),
                 ..Default::default()
             },
         )
