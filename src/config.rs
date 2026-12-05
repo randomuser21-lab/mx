@@ -1016,6 +1016,15 @@ fn section_end(line: &str) -> Option<usize> {
     None
 }
 
+/// Parse `value` as a number, tagging any error with its line and `what`.
+/// Each numeric key is one `field = Some(number(value, line_no, "...")?)`.
+fn number<T: std::str::FromStr>(value: &str, line_no: usize, what: &str) -> Result<T, String> {
+    value
+        .trim()
+        .parse::<T>()
+        .map_err(|_| format!("line {}: {}", line_no, what))
+}
+
 fn apply_value(
     layer: &mut Layer,
     section: &Section,
@@ -1051,46 +1060,37 @@ fn apply_value(
                 "brief" => g.brief = Some(boolean(value)?),
                 "brief_extra" => g.brief_extra = Some(string(value)?),
                 "max_depth" => {
-                    g.max_depth = Some(
-                        value
-                            .trim()
-                            .parse()
-                            .map_err(|_| format!("line {}: max_depth must be a number", line_no))?,
-                    )
+                    g.max_depth = Some(number(value, line_no, "max_depth must be a number")?)
                 }
                 "restore_on_start" => g.restore_on_start = Some(boolean(value)?),
                 "turn_retry_max" => {
-                    g.turn_retry_max = Some(
-                        value
-                            .trim()
-                            .parse()
-                            .map_err(|_| format!("line {}: turn_retry_max must be a number", line_no))?,
-                    )
+                    g.turn_retry_max = Some(number(
+                        value,
+                        line_no,
+                        "turn_retry_max must be a number",
+                    )?)
                 }
                 "turn_retry_backoff_ms" => {
-                    g.turn_retry_backoff_ms = Some(
-                        value
-                            .trim()
-                            .parse()
-                            .map_err(|_| format!("line {}: turn_retry_backoff_ms must be a number", line_no))?,
-                    )
+                    g.turn_retry_backoff_ms = Some(number(
+                        value,
+                        line_no,
+                        "turn_retry_backoff_ms must be a number",
+                    )?)
                 }
                 "idle_timeout_secs" => {
-                    g.idle_timeout_secs = Some(
-                        value
-                            .trim()
-                            .parse()
-                            .map_err(|_| format!("line {}: idle_timeout_secs must be a number", line_no))?,
-                    )
+                    g.idle_timeout_secs = Some(number(
+                        value,
+                        line_no,
+                        "idle_timeout_secs must be a number",
+                    )?)
                 }
                 "default_approve" => g.default_approve = Some(boolean(value)?),
                 "approve_timeout_secs" => {
-                    g.approve_timeout_secs = Some(
-                        value
-                            .trim()
-                            .parse()
-                            .map_err(|_| format!("line {}: approve_timeout_secs must be a number", line_no))?,
-                    )
+                    g.approve_timeout_secs = Some(number(
+                        value,
+                        line_no,
+                        "approve_timeout_secs must be a number",
+                    )?)
                 }
                 other => {
                     return Err(format!(
@@ -1140,24 +1140,18 @@ fn apply_value(
                 "mcp" => p.mcp = Some(string(value)?),
                 "engines" => p.engines = Some(string(value)?),
                 "schema_version" => {
-                    p.schema_version = Some(
-                        value.trim().parse().map_err(|_| {
-                            format!(
-                                "line {}: schema_version must be a non-negative whole number",
-                                line_no
-                            )
-                        })?,
-                    )
+                    p.schema_version = Some(number(
+                        value,
+                        line_no,
+                        "schema_version must be a non-negative whole number",
+                    )?)
                 }
                 "interval" => {
-                    p.interval = Some(
-                        value.trim().parse().map_err(|_| {
-                            format!(
-                                "line {}: interval must be a non-negative whole number",
-                                line_no
-                            )
-                        })?,
-                    )
+                    p.interval = Some(number(
+                        value,
+                        line_no,
+                        "interval must be a non-negative whole number",
+                    )?)
                 }
                 other => {
                     return Err(format!(
