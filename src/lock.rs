@@ -223,14 +223,18 @@ fn tickets(dir: &Path) -> Vec<(u64, u32, PathBuf)> {
     out
 }
 
-/// Drop tickets whose owner is gone. Without this a waiter killed by the user
-/// would keep the queue waiting for a process that will never take a slot.
-fn reap_tickets(dir: &Path) {
-    for (_, pid, path) in tickets(dir) {
-        if !pid_alive(pid) {
+/// Drop tickets whose owner is gone, in place. Without this a waiter killed by
+/// the user would keep the queue waiting for a process that will never take a
+/// slot. Survivors stay in `tickets`, oldest first.
+fn reap_tickets(tickets: &mut Vec<(u64, u32, PathBuf)>) {
+    tickets.retain(|(_, pid, path)| {
+        if pid_alive(*pid) {
+            true
+        } else {
             let _ = fs::remove_file(path);
+            false
         }
-    }
+    });
 }
 
 fn next_seq(dir: &Path) -> u64 {
@@ -315,9 +319,12 @@ pub fn acquire(
     let _ = fs::write(&ticket, b"");
     let started = Instant::now();
     let token = loop {
-        reap_tickets(&dir);
+        // One listing per tick: reap the dead, then reuse the survivors for the
+        // head instead of a second read_dir.
+        let mut live = tickets(&dir);
+        reap_tickets(&mut live);
         // FIFO: only the oldest live ticket may try the slots.
-        let head = tickets(&dir).first().map(|(seq, _, _)| *seq);
+        let head = live.first().map(|(seq, _, _)| *seq);
         let mut taken = None;
         if head.is_none_or(|head| head == seq) {
             for slot in 0..slots {
@@ -355,7 +362,7 @@ pub fn acquire(
         }
         if let Some(wait) = wait {
             if started.elapsed() >= wait {
-                let waiting = tickets(&dir).len();
+                let waiting = live.len();
                 let _ = fs::remove_file(&ticket);
                 return Err(format!(
                     "timed out after {}s waiting for `{}` ({} token(s), {} waiting)",
