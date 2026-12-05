@@ -42,17 +42,48 @@ fn master_lists_workers_from_every_project() {
     );
     assert!(ok, "{err}");
 
+    let beta_record = fs::read_dir(state.join("projects"))
+        .unwrap()
+        .flatten()
+        .map(|p| p.path().join("workers"))
+        .find(|w| w.is_dir())
+        .map(|w| {
+            fs::read_dir(w)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.extension().and_then(|x| x.to_str()) == Some("json")
+                        && fs::read_to_string(p)
+                            .map(|s| s.contains("\"name\": \"beta\""))
+                            .unwrap_or(false)
+                })
+                .expect("beta record missing")
+        })
+        .expect("workers dir missing");
+    let beta_json = fs::read_to_string(&beta_record).unwrap();
+    fs::write(
+        &beta_record,
+        beta_json.replace("\"name\": \"beta\"", "\"name\": \"项目\""),
+    )
+    .unwrap();
+
     // --json names both projects and both workers.
     let (ok, json, err) = a.run_global(&["master", "--json"], &state, &[]);
     assert!(ok, "{err}");
     assert!(json.contains("alpha"), "alpha missing: {json}");
-    assert!(json.contains("beta"), "beta missing: {json}");
+    assert!(json.contains("项目"), "项目 missing: {json}");
     assert!(json.contains("\"root\""), "no root key: {json}");
 
     // --list is the human view and also carries both.
     let (ok, list, err) = a.run_global(&["master", "--list"], &state, &[]);
     assert!(ok, "{err}");
-    assert!(list.contains("alpha") && list.contains("beta"), "{list}");
+    assert!(list.contains("alpha") && list.contains("项目"), "{list}");
+    let alpha_line = list.lines().find(|l| l.contains("alpha")).unwrap();
+    let beta_line = list.lines().find(|l| l.contains("项目")).unwrap();
+    let alpha_w = alpha_line[..alpha_line.find('x').unwrap()].chars().count();
+    let beta_w = beta_line[..beta_line.find('y').unwrap()].chars().count();
+    assert_eq!(alpha_w - 2, beta_w, "CJK name misaligned --list: {list}");
 
     let _ = fs::remove_dir_all(&state);
 }
