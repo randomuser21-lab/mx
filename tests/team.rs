@@ -2,6 +2,20 @@ mod common;
 
 use common::*;
 use std::fs;
+
+/// The order of a wait report's pending list is not a contract (it follows
+/// registry slot order), so compare the names as sets.
+fn pending_is(out: &str, expected: &[&str]) -> bool {
+    let Some((_, rest)) = out.split_once("pending: ") else {
+        return false;
+    };
+    let list = rest.split('.').next().unwrap_or("");
+    let mut got: Vec<&str> = list.split(", ").collect();
+    let mut want: Vec<&str> = expected.to_vec();
+    got.sort();
+    want.sort();
+    got == want
+}
 #[test]
 fn spawn_team_starts_every_member_from_one_spec() {
     let p = Project::new("team");
@@ -339,7 +353,7 @@ fn a_scoped_wait_settles_on_idle_output_only_when_asked() {
     // panes are alive and quiet, which must not read as "finished".
     let (ok, out, err) = p.run(&["worker", "wait", "--objective", "wave", "--timeout", "1"]);
     assert!(ok, "{err}");
-    assert!(out.contains("pending: one, two"), "{out}");
+    assert!(pending_is(&out, &["one", "two"]), "{out}");
     assert!(!out.contains("(idle)"), "{out}");
 
     // Asking for the idle rule ends the wait early, but the panes are still
@@ -355,7 +369,7 @@ fn a_scoped_wait_settles_on_idle_output_only_when_asked() {
     ]);
     assert!(ok, "{err}");
     assert!(out.contains("finished: none"), "{out}");
-    assert!(out.contains("pending: one, two"), "{out}");
+    assert!(pending_is(&out, &["one", "two"]), "{out}");
     assert!(out.contains("(idle)"), "{out}");
 }
 
@@ -372,7 +386,7 @@ fn a_named_wait_does_not_settle_on_idle_output_by_default() {
     let (ok, out, err) = p.run(&["worker", "wait", "one", "two", "--timeout", "1"]);
     assert!(ok, "{err}");
     assert!(out.contains("finished: none"), "{out}");
-    assert!(out.contains("pending: one, two"), "{out}");
+    assert!(pending_is(&out, &["one", "two"]), "{out}");
     assert!(!out.contains("(idle)"), "{out}");
 }
 
