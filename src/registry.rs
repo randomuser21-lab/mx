@@ -4,6 +4,8 @@ use crate::util::{
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -907,6 +909,11 @@ pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(),
         })
 }
 
+/// `O_NOFOLLOW` for Linux (asm-generic and x86 value, `00400000`). Used to
+/// refuse a symlink planted at a worker-writable status channel path. Spelled
+/// here because the crate stays zero-dependency (no `libc`).
+const O_NOFOLLOW: i32 = 0o400000;
+
 /// Merge the pending status channels into an already-loaded worker list and
 /// persist the ones that changed. A worker that cannot write its own
 /// record, so they report through `<root>/.mx/status/<stem>.status`
@@ -961,9 +968,25 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             let _ = fs::remove_file(&path);
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
+        // Re-open by the same path with O_NOFOLLOW: the worker controls this
+        // directory and could replace the regular file with a symlink to
+        // /dev/zero between the `symlink_metadata` above and a plain open,
+        // which would then read forever and stall the 2 s refresh. O_NOFOLLOW
+        // refuses that final-component symlink (ELOOP), and `.take(4096)`
+        // bounds the read on the very same descriptor, so even a racing
+        // replacement cannot exceed the cap.
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(_) => continue,
         };
+        let mut text = String::new();
+        if file.take(4096).read_to_string(&mut text).is_err() {
+            continue;
+        }
         let mut lines = text.lines();
         let Some(status) = lines.next().map(str::trim) else {
             continue;
