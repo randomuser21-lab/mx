@@ -1448,6 +1448,16 @@ fn spawn_hook_args(p: &Plugin, ctx: &crate::harness::HarnessCtx) -> Result<Vec<S
 /// Called before the registry lock is taken: the hook is an external process
 /// and must never run inside the spawn transaction. An unknown harness keeps
 /// the error the spawn body raises for it, so the hook stays silent here.
+/// Whether a spawn hook would run for this request. `spawn_hook_args_for`
+/// resolves the same harness; `spawn` asks here so the cheap validation can
+/// reject a doomed request before the hook's side effects happen.
+fn spawn_hook_declared(cfg: &Config, request: &SpawnRequest) -> bool {
+    match resolve_harness(cfg, &request.harness, &request.model) {
+        Ok(harness) => harness_hook(cfg, &harness.name, |h| h.spawn.is_some()).is_some(),
+        Err(_) => false,
+    }
+}
+
 fn spawn_hook_args_for(
     cfg: &Config,
     root: &Path,
@@ -1560,12 +1570,31 @@ pub fn spawn(
     tmux: &Tmux,
     mut request: SpawnRequest,
 ) -> Result<Spawned, String> {
+    // A spawn hook is an external process with side effects of its own, so a
+    // spawn that validation will refuse must not trigger it. When a hook is
+    // declared, the cheap validation runs first against a lock-free snapshot:
+    // an invalid name, harness or collision is rejected before the plugin
+    // sees the request. The authoritative check-then-create sequence under the
+    // flock below is unchanged; this pre-check only decides whether to call
+    // the hook at all.
+    if !request.pending && request.hook_args.is_none() && spawn_hook_declared(cfg, &request) {
+        let name = request.name.trim();
+        check_name(name)?;
+        resolve_harness(cfg, &request.harness, &request.model)?;
+        let session = session_name(cfg, &session_slug(name, 36));
+        check_spawn_collisions(&crate::registry::list(root)?, name, &session)?;
+        if tmux.has_session(&session) {
+            return Err(format!(
+                "tmux session `{}` already exists but is not tracked; close it or choose another name",
+                display_safe(&session, false)
+            ));
+        }
+    }
     // The spawn hook is an external process: it runs before the flock, so a
     // slow plugin can never queue the registry behind it. A caller that ran it
-    // earlier (restart before the kill, approve after the pending pass) hands
-    // the answer over so it is not run twice.
-    // A pending worker is only a record: the hook belongs to the real launch,
-    // so `approve` runs it once instead of running it here and again there.
+    // earlier (restart before the kill) hands the answer over so it is not
+    // run twice. A pending worker is only a record: the hook belongs to the
+    // real launch, so `approve` runs it once instead of here and again there.
     let hook_args = if request.pending {
         None
     } else {
@@ -1587,11 +1616,11 @@ pub fn spawn(
 
 /// The body of `spawn`, over a registry snapshot the caller already holds.
 ///
-/// `spawn_team` lists once for the whole batch and hands the same slice to
-/// every member, so a team of M costs one parse instead of M+1. The caller
-/// passes the lock it took before the listing; the body drops it at the same
-/// three points `spawn` always did, so neither the mcp hook nor the launch
-/// ever runs under the flock.
+/// The caller passes the lock it took before the listing; the body drops it at
+/// the same three points `spawn` always did, so neither the mcp hook nor the
+/// launch ever runs under the flock. `spawn_team` lists again under each
+/// member's lock before calling this, so the snapshot is fresh at the moment
+/// the collision check runs.
 fn spawn_with_existing(
     root: &Path,
     cfg: &Config,
@@ -2591,13 +2620,12 @@ pub fn spawn_team(
                     continue;
                 }
             };
-            // Reuse the one listing the pre-flight took: the team already
-            // proved the names and sessions are free, so a member cannot
-            // collide with one started earlier in this batch. The lock is
-            // re-taken per member (the team lock was released before the
-            // batch), so the lock window is exactly what a per-member
-            // `spawn` always held; only the redundant re-parse is gone.
+            // Re-list under each member's lock: the pre-flight listing is
+            // seconds old by the time a batch reaches the last member, and a
+            // concurrent spawn in that gap must not slip through the
+            // collision check. The hook already ran above, outside the lock.
             let result = crate::registry::lock(root).and_then(|lock| {
+                let existing = crate::registry::list(root)?;
                 spawn_with_existing(root, cfg, tmux, request, &existing, lock, hook_args)
             });
             match result {

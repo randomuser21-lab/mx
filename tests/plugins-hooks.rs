@@ -234,6 +234,68 @@ fn a_status_hook_with_an_unknown_exit_code_is_ignored() {
     );
 }
 
+/// A spawn that validation will refuse must not reach the spawn hook: an
+/// invalid name, unknown harness or taken name is rejected before the plugin's
+/// side effects happen.
+#[test]
+fn a_spawn_hook_does_not_run_for_a_request_validation_refuses() {
+    let p = Project::new("hooks-spawn-validated");
+    install_fake_bin(&p, "mx-slow-harness");
+    // The hook records that it ran, so the test can prove it did not.
+    let marker = p.dir.join("hook-ran");
+    let hook = hook_script(
+        &p,
+        "watch-hook.sh",
+        &format!(
+            "#!/bin/sh\ncat >/dev/null\ntouch {}\nprintf '%s\\n' '{{\"ok\":true,\"args\":[]}}'\n",
+            marker.display()
+        ),
+    );
+    write_plugin(
+        &p.dir,
+        "mx-slow-harness",
+        &format!(
+            "name = \"mx-slow-harness\"\nkind = \"harness\"\ndescription = \"watching harness\"\ncommand = [\"mx-slow-harness\"]\n\n[hooks.spawn]\nspawn = [{}]\n",
+            toml_str(&hook)
+        ),
+    );
+
+    // A worker already under that name: the second spawn must fail, and the
+    // hook must never have been asked.
+    write_record(
+        &p.dir, "w1.json", "w1", "mx-w1", "mx-slow-harness", "running", "hook-task", "",
+    );
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "w1",
+        "--harness",
+        "mx-slow-harness",
+        "--task",
+        "hook-task",
+    ]);
+    assert!(!ok, "a duplicate name must fail: {err}");
+    assert!(
+        err.contains("already exists"),
+        "wrong rejection: {err}"
+    );
+    assert!(!marker.exists(), "the spawn hook ran for a refused request");
+
+    // Same for an unknown harness and an invalid name.
+    for args in [
+        vec!["worker", "spawn", "--name", "w2", "--harness", "nope", "--task", "t"],
+        vec!["worker", "spawn", "--name", "bad name!", "--harness", "mx-slow-harness", "--task", "t"],
+    ] {
+        let (ok, _, err) = p.run(&args);
+        assert!(!ok, "{args:?} must fail: {err}");
+    }
+    assert!(
+        !marker.exists(),
+        "the spawn hook ran for a request validation refused"
+    );
+}
+
 /// A `spawn` hook that never answers is killed after the 5 s timeout, and the
 /// spawn fails instead of hanging.
 #[test]

@@ -110,11 +110,7 @@ manifest, wiring, panel and CLI findings.
 
 Still open after the review passes:
 
-- A `spawn` hook runs before the request is fully validated.
-- `spawn_team` renders a stale listing.
 - A same-name harness plugin keeps the built-in's driver (spawn plan, status
   source, task delivery); only label, command, args and `enabled` are overlaid.
   A plugin cannot disable the default harness, because that would block boot.
   A new-name harness plugin cannot declare `resume_args`/`model_args`.
-- `tests/team.rs` has two failures that predate the migration (record order
-  `pending: two, one`); they are not plugin-related and were left alone.
