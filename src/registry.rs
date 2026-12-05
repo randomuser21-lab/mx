@@ -281,7 +281,7 @@ const LOCK_TIMEOUT_SECS: u64 = 10;
 /// one POSIX lock call it needs. The fd stays owned by the guard; closing it
 /// releases the lock after the manual unlock in `Drop` for the outermost guard.
 #[cfg(unix)]
-fn lock_file(file: &fs::File) -> std::io::Result<()> {
+pub(crate) fn lock_file(file: &fs::File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
@@ -309,7 +309,7 @@ fn lock_file(file: &fs::File) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn lock_file(_file: &fs::File) -> std::io::Result<()> {
+pub(crate) fn lock_file(_file: &fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
