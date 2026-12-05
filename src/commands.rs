@@ -29,6 +29,29 @@ use std::path::{Path, PathBuf};
 /// silently broke one of the two paths.
 const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
 
+/// Stream `items` as a JSON array to `out`: `[`, comma-separated `write_item`
+/// output, `]`. The trailing newline and the flush are the caller's job (a bare
+/// newline for a top-level array, `}`/`]}` when the array is wrapped in an
+/// object), so the byte stream stays exactly what each command wrote before.
+fn write_json_array<W, T, F>(
+    out: &mut W,
+    items: &[T],
+    mut write_item: F,
+) -> std::io::Result<()>
+where
+    W: Write,
+    F: FnMut(&mut W, &T) -> std::io::Result<()>,
+{
+    write!(out, "[")?;
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?;
+        }
+        write_item(out, item)?;
+    }
+    write!(out, "]")
+}
+
 pub(crate) fn cmd_restore(root: &Path, cfg: &Config) -> Result<i32, String> {
     let restored = worker::restore(root, cfg)?;
     if restored.is_empty() {
@@ -584,14 +607,11 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
         // the array straight to stdout instead of building every line first.
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
-        write!(out, "[").map_err(|e| e.to_string())?;
-        for (i, worker) in workers.iter().enumerate() {
-            if i > 0 {
-                write!(out, ",").map_err(|e| e.to_string())?;
-            }
-            write!(out, "{}", registry::to_json_line(worker)).map_err(|e| e.to_string())?;
-        }
-        writeln!(out, "]").map_err(|e| e.to_string())?;
+        write_json_array(&mut out, &workers, |w, worker| {
+            write!(w, "{}", registry::to_json_line(worker))
+        })
+        .map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
         return Ok(0);
     }
@@ -702,14 +722,11 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
     if json {
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
-        write!(out, "[").map_err(|e| e.to_string())?;
-        for (i, child) in children.iter().enumerate() {
-            if i > 0 {
-                write!(out, ",").map_err(|e| e.to_string())?;
-            }
-            write!(out, "{}", registry::to_json_line(child)).map_err(|e| e.to_string())?;
-        }
-        writeln!(out, "]").map_err(|e| e.to_string())?;
+        write_json_array(&mut out, &children, |w, child| {
+            write!(w, "{}", registry::to_json_line(child))
+        })
+        .map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
         return Ok(0);
     }
@@ -2576,14 +2593,11 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
             if json {
                 let stdout = std::io::stdout();
                 let mut out = std::io::BufWriter::new(stdout.lock());
-                write!(out, "[").map_err(|e| e.to_string())?;
-                for (i, entry) in entries.iter().enumerate() {
-                    if i > 0 {
-                        write!(out, ",").map_err(|e| e.to_string())?;
-                    }
-                    write!(out, "{}", entry.to_json_line()).map_err(|e| e.to_string())?;
-                }
-                writeln!(out, "]").map_err(|e| e.to_string())?;
+                write_json_array(&mut out, &entries, |w, entry| {
+                    write!(w, "{}", entry.to_json_line())
+                })
+                .map_err(|e| e.to_string())?;
+                writeln!(out).map_err(|e| e.to_string())?;
                 out.flush().map_err(|e| e.to_string())?;
             } else if entries.is_empty() {
                 println!(
@@ -2758,21 +2772,17 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             if json {
                 let stdout = std::io::stdout();
                 let mut out = std::io::BufWriter::new(stdout.lock());
-                write!(out, "[").map_err(|e| e.to_string())?;
-                for (i, (slug, path)) in entries.iter().enumerate() {
-                    if i > 0 {
-                        write!(out, ",").map_err(|e| e.to_string())?;
-                    }
+                write_json_array(&mut out, &entries, |w, (slug, path)| {
                     write!(
-                        out,
+                        w,
                         "{{\"objective\":{},\"workers\":{},\"path\":{}}}",
                         registry::json_string(slug),
                         count(slug),
                         registry::json_string(&path.display().to_string())
                     )
-                    .map_err(|e| e.to_string())?;
-                }
-                writeln!(out, "]").map_err(|e| e.to_string())?;
+                })
+                .map_err(|e| e.to_string())?;
+                writeln!(out).map_err(|e| e.to_string())?;
                 out.flush().map_err(|e| e.to_string())?;
                 return Ok(0);
             }
@@ -3240,17 +3250,15 @@ fn dump_log(path: PathBuf, args: &[String]) -> Result<i32, String> {
         let mut out = std::io::BufWriter::new(stdout.lock());
         write!(
             out,
-            "{{\"path\":{},\"lines\":[",
+            "{{\"path\":{},\"lines\":",
             registry::json_string(&path.display().to_string())
         )
         .map_err(|e| e.to_string())?;
-        for (i, line) in entries.iter().enumerate() {
-            if i > 0 {
-                write!(out, ",").map_err(|e| e.to_string())?;
-            }
-            write!(out, "{}", registry::json_string(line)).map_err(|e| e.to_string())?;
-        }
-        writeln!(out, "]}}").map_err(|e| e.to_string())?;
+        write_json_array(&mut out, &entries, |w, line| {
+            write!(w, "{}", registry::json_string(line))
+        })
+        .map_err(|e| e.to_string())?;
+        writeln!(out, "}}").map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
         return Ok(0);
     }
