@@ -601,6 +601,12 @@ fn a_wait_settles_on_a_wedged_worker_and_names_the_error() {
         &[("MX_FAKE_ACTIVITY", &old), ("MX_FAKE_PANE", tail)],
     );
     assert!(ok, "{err}\n{out}");
+    // The full clause order and separators are the CLI/MCP contract: a client
+    // that drops `errors:` misreads a wedged worker as still running.
+    assert!(
+        out.contains("finished: none. pending: none. errors: wedged ("),
+        "{out}"
+    );
     assert!(out.contains("finished: none"), "{out}");
     assert!(out.contains("errors: wedged ("), "{out}");
     assert!(out.contains("deepseek-v4.1-flash-1017"), "{out}");

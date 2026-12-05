@@ -98,7 +98,11 @@ it afterwards.
 ### wait_workers
 
 A worker counts as finished when its status is `done`, `error` or `killed`.
-The result is `finished: <names>. pending: <names>. statuses: <name=status,...>`.
+The result is
+`finished: <names>. pending: <names>. errors: <name (reason),...>. statuses: <name=status,...>`.
+`errors:` lists workers whose health probe failed (a wedged pane or an error
+tail), each as `name (reason)`; such a worker settles the wait and is never
+counted under `finished:`.
 Stable output for six seconds (with `idle_settle`) only ends the wait early: an
 idle worker stays in `pending`, with `(idle)` in `statuses`, because its status
 is still running. A false "finished" would invite a second wave over live
