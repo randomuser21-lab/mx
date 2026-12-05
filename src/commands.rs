@@ -3500,13 +3500,14 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
 }
 
 fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {
-    // Exact name first: a file read, not a full listing. Misses fall through
-    // to one shared listing that also builds the hint, so a failed lookup
-    // parses the registry once instead of twice.
-    if let Some(a) = registry::find(root, name)? {
+    // Exact name first: a file read, not a full listing. A miss reuses the one
+    // listing `find_with_listing` built to also build the hint, so a failed
+    // lookup parses the registry once instead of twice.
+    let (found, known) = registry::find_with_listing(root, name)?;
+    if let Some(a) = found {
         return Ok(a);
     }
-    let known = registry::list(root)?;
+    let known = known.unwrap_or_default();
     if let Some(a) = known.iter().find(|a| &*a.session == name) {
         return Ok(a.clone());
     }
