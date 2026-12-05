@@ -1777,6 +1777,12 @@ pub fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
 
 pub fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
+    json_string_into(&mut out, s);
+    out
+}
+
+/// Append the JSON string literal for `s` to `out` without allocating.
+pub fn json_string_into(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -1792,7 +1798,6 @@ pub fn json_string(s: &str) -> String {
         }
     }
     out.push('"');
-    out
 }
 
 /// Shared lightweight JSON value, used by the state files and the MCP server.
@@ -1874,27 +1879,41 @@ impl Json {
     /// Serialize a value as compact JSON. Used to rewrite settings files that
     /// mx only partially owns, so untouched keys keep their exact meaning.
     pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_into(&mut out);
+        out
+    }
+
+    /// Append the compact JSON form of `self` to `out` without allocating a
+    /// throwaway `String` per value. `to_json` is the owned wrapper around this.
+    pub fn write_into(&self, out: &mut String) {
         match self {
-            Json::Null => "null".to_string(),
-            Json::Bool(b) => b.to_string(),
-            Json::Number(n) => n.clone(),
-            Json::String(s) => json_string(s),
-            Json::Array(items) => format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(Json::to_json)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Json::Object(items) => format!(
-                "{{{}}}",
-                items
-                    .iter()
-                    .map(|(k, v)| format!("{}:{}", json_string(k), v.to_json()))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Json::Number(n) => out.push_str(n),
+            Json::String(s) => json_string_into(out, s),
+            Json::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_into(out);
+                }
+                out.push(']');
+            }
+            Json::Object(items) => {
+                out.push('{');
+                for (i, (k, v)) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    json_string_into(out, k);
+                    out.push(':');
+                    v.write_into(out);
+                }
+                out.push('}');
+            }
         }
     }
 
