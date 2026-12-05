@@ -198,3 +198,116 @@ fn the_home_scope_is_read_first_and_the_project_scope_wins() {
     );
     assert!(out.contains("project"), "origin must be project:\n{out}");
 }
+
+/// Write an executable `mx-<verb>` into the project directory, which
+/// `Project::new` puts first on PATH. `body` is the script body; the caller
+/// passes the recording it wants.
+fn write_external_verb(p: &Project, verb: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let file = p.dir.join(format!("mx-{verb}"));
+    fs::write(&file, body).unwrap();
+    let mut perms = fs::metadata(&file).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&file, perms).unwrap();
+}
+
+#[test]
+fn an_external_mx_verb_runs_with_its_tail() {
+    let p = Project::new("plugins-external");
+    let args_log = p.dir.join("external-args.log");
+    write_external_verb(
+        &p,
+        "foo",
+        &format!(
+            "#!/bin/sh\necho \"$@\" >> {}\n",
+            shell_quote(&args_log.display().to_string())
+        ),
+    );
+
+    let (ok, _out, err) = p.run(&["foo", "a", "b"]);
+    assert!(ok, "mx foo must succeed: {err}");
+    assert_eq!(
+        fs::read_to_string(&args_log).unwrap(),
+        "a b\n",
+        "the tail must reach the external verb"
+    );
+}
+
+#[test]
+fn a_configured_cli_plugin_runs_with_its_tail() {
+    let p = Project::new("plugins-verbs");
+    write_plugin(
+        &p.dir.join(".mx"),
+        "demo",
+        "name = \"demo\"\nkind = \"cli\"\ndescription = \"un verbe de demo\"\ncommand = [\"echo\", \"plugin-argv\"]\n",
+    );
+
+    let (ok, out, err) = p.run(&["demo", "a", "b"]);
+    assert!(ok, "mx demo must succeed: {err}");
+    assert_eq!(out.trim(), "plugin-argv a b", "{out}");
+}
+
+#[test]
+fn a_core_verb_never_reaches_an_external_mx_binary() {
+    let p = Project::new("plugins-core-verb");
+    let marker = p.dir.join("external-spawn-ran");
+    write_external_verb(
+        &p,
+        "spawn",
+        &format!(
+            "#!/bin/sh\ntouch {}\n",
+            shell_quote(&marker.display().to_string())
+        ),
+    );
+
+    let (ok, _out, err) = p.run(&["spawn", "--definitely-not-a-flag"]);
+    assert!(!ok, "spawn must fail on an unknown option: {err}");
+    assert!(err.contains("unknown spawn option"), "{err}");
+    assert!(
+        !marker.exists(),
+        "the core verb must win over an external mx-spawn"
+    );
+}
+
+#[test]
+fn a_plugin_named_after_a_core_verb_is_refused_at_load() {
+    let p = Project::new("plugins-protected");
+    let marker = p.dir.join("protected-ran");
+    write_plugin(
+        &p.dir.join(".mx"),
+        "spawn",
+        &format!(
+            "name = \"spawn\"\nkind = \"cli\"\ndescription = \"refuse\"\ncommand = [\"touch\", \"{}\"]\n",
+            marker.display().to_string()
+        ),
+    );
+
+    let (ok, out, err) = p.run(&["plugins", "list"]);
+    assert!(ok, "list must survive a broken manifest: {err}");
+    assert!(err.contains("core verb"), "load warning missing: {err}");
+    assert!(
+        !out.contains("spawn"),
+        "a refused plugin must not be listed:\n{out}"
+    );
+
+    let (ok, _out, err) = p.run(&["list"]);
+    assert!(ok, "mx list must stay a core command: {err}");
+    assert!(!marker.exists(), "the refused plugin must not run");
+}
+
+#[test]
+fn an_unknown_command_names_the_configured_plugins() {
+    let p = Project::new("plugins-unknown");
+    write_plugin(
+        &p.dir.join(".mx"),
+        "demo",
+        "name = \"demo\"\nkind = \"cli\"\ndescription = \"demo\"\ncommand = [\"echo\", \"x\"]\n",
+    );
+
+    let (ok, _out, err) = p.run(&["nope"]);
+    assert!(!ok, "an unknown command must fail");
+    assert!(
+        err.contains("(configured plugins: demo)"),
+        "configured plugins missing from:\n{err}"
+    );
+}

@@ -816,7 +816,8 @@ const DASHBOARD_HELP: &str = r#"mx — the worker dashboard
 
 j/k move, enter attaches to a session, / filters the list by name, harness,
 status or task, enter applies the filter and esc clears it, ? shows the keys,
-n creates a worker, r restarts, d marks done, p pauses, x closes the session
+n creates a worker, r restarts, d marks done, P pauses, p opens the plugin
+panels, x closes the session
 (history stays listed), X deletes the record permanently, q quits. The preview
 keeps the whole capture: pgup/pgdn scroll it a page and home/end jump to the
 oldest line and back to the live tail. L opens .mx/mx.log, the

@@ -31,6 +31,9 @@ pub enum Screen {
     /// on text that is already in memory, so nothing stats or tails the file
     /// while the overlay is up.
     Log,
+    /// The panel plugins' output. An overlay that owns the screen, like the
+    /// log box: `p` opens it and closes it again.
+    Panels,
 }
 
 pub struct App {
@@ -65,6 +68,9 @@ pub struct App {
     /// The latest structured result per worker, from the refresh thread. Only
     /// the SELECTED row renders it, so this is one lookup per frame.
     pub results: HashMap<String, crate::dashboard::ResultHead>,
+    /// The latest output of every enabled panel plugin, filled by the loop
+    /// from [`crate::plugin::PanelCache`] and read by the painters.
+    pub panels: Vec<crate::plugin::PanelData>,
     /// True while keystrokes go to the selected worker's pane instead of the
     /// dashboard: the worker's session becomes a terminal you can type into.
     pub input: bool,
@@ -223,6 +229,9 @@ pub fn screen_id(app: &App) -> u8 {
         // The log overlay owns the screen like the help box, so the loop has
         // to clear on open and on close instead of diffing across both.
         Screen::Log => 8,
+        // The panels overlay owns the screen like the log box, so the loop
+        // clears on open and on close instead of diffing across both.
+        Screen::Panels => 9,
     }
 }
 
@@ -604,6 +613,7 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         Screen::New(_) => handle_new_form_key(app, key, form_visible),
         Screen::Log => handle_log_key(app, key),
         Screen::Help => handle_help_key(app, key),
+        Screen::Panels => handle_panels_key(app, key),
     }
 }
 
@@ -695,7 +705,11 @@ fn handle_browse_key(app: &mut App, key: Key) -> Option<Action> {
             .workers
             .get(app.selected)
             .map(|a| Action::Status(a.name.to_string(), "done".to_string())),
-        Key::Char('p') => app
+        Key::Char('p') => {
+            app.screen = Screen::Panels;
+            None
+        }
+        Key::Char('P') => app
             .workers
             .get(app.selected)
             .map(|a| Action::Status(a.name.to_string(), "paused".to_string())),
@@ -956,6 +970,14 @@ fn handle_help_key(app: &mut App, key: Key) -> Option<Action> {
     }
 }
 
+/// Keys on the panels overlay: any dismiss key closes it, none may quit.
+fn handle_panels_key(app: &mut App, key: Key) -> Option<Action> {
+    if matches!(key, Key::Esc | Key::Char('p') | Key::Char('q') | Key::CtrlC) {
+        app.screen = Screen::Browse;
+    }
+    None
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
@@ -1019,6 +1041,7 @@ mod tests {
             feed: HashMap::new(),
             seen: HashMap::new(),
             results: HashMap::new(),
+            panels: Vec::new(),
             input: false,
         }
     }
@@ -2067,6 +2090,39 @@ mod tests {
         absorb_feed(&mut app, &[feed_of("alpha", 5), feed_of("beta", 2)]);
         assert_eq!(unread_for(&app, "alpha"), 0, "alpha's figure was re-read");
         assert_eq!(unread_for(&app, "beta"), 2, "a new record is unread");
+    }
+
+    /// A panel column and the panels overlay are rows like any other: each one
+    /// must carry exactly the frame width, or a wider previous frame shows
+    /// through the gap.
+    #[test]
+    fn panel_rows_are_exactly_the_frame_width() {
+        fn panels_app(screen: Screen) -> App {
+            let mut app = app_with(screen);
+            app.panels = vec![
+                crate::plugin::PanelData {
+                    name: "demo".into(),
+                    title: "demo panel".into(),
+                    lines: (0..8).map(|n| format!("line {n}")).collect(),
+                    error: None,
+                },
+                crate::plugin::PanelData {
+                    name: "broken".into(),
+                    title: "broken".into(),
+                    lines: Vec::new(),
+                    error: Some("exit 3".into()),
+                },
+            ];
+            app
+        }
+        for (width, height) in [(48, 12), (80, 20), (100, 30), (150, 40)] {
+            assert_rows_exact(&panels_app(Screen::Browse), "panels column", width, height);
+            assert_rows_exact(&panels_app(Screen::Panels), "panels overlay", width, height);
+        }
+        let overlay = compose(&panels_app(Screen::Panels), 100, 30);
+        let text: String = (0..30).map(|row| strip_escapes(overlay.row(row))).collect();
+        assert!(text.contains("demo panel"), "panel title missing:\n{text}");
+        assert!(text.contains("exit 3"), "panel error missing:\n{text}");
     }
 
     /// A pane row that is short leaves the previous frame's tail on screen;

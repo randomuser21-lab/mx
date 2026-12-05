@@ -43,6 +43,9 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
     }
     let refresh = RefreshThread::start(root.clone(), app.cfg.clone());
     let mut tick = LoopState::new(now_secs());
+    // Panel plugins are the only surface the loop itself runs: the cache is
+    // what keeps that to one process per plugin per interval.
+    let mut panels = crate::plugin::PanelCache::default();
     // The body is a closure only so `?` still returns the loop's error to the
     // teardown below instead of skipping it.
     let result = (|| -> Result<i32, String> {
@@ -51,6 +54,17 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
                 break Ok(0);
             }
             tick.now = now_secs();
+            panels.refresh(&root, &app.cfg.plugins);
+            // Copy only when a panel actually changed: an idle tick must not
+            // allocate a fresh vector for the painter to read.
+            if app.panels.len() != panels.data().len()
+                || app.panels.iter().zip(panels.data()).any(|(a, b)| a != b)
+            {
+                app.panels = panels.data().to_vec();
+                // A panel that changed is a frame input like any other: the
+                // compose is skipped on an idle tick, so mark it here.
+                tick.dirty = true;
+            }
             resize(&mut terminal, &mut app, &mut tick)?;
             expire_toast(&mut app, &mut tick);
             refresh.drain(&mut app, &mut tick);
@@ -294,6 +308,7 @@ fn bootstrap(
         feed: std::collections::HashMap::new(),
         seen: std::collections::HashMap::new(),
         results: std::collections::HashMap::new(),
+        panels: Vec::new(),
         input: false,
     };
     Ok((app, restore_note, warning))

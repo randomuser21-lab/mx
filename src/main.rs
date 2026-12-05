@@ -455,11 +455,62 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             print!("{}", config::orchestrator_instructions());
             Ok(0)
         }
-        other => Err(format!(
-            "unknown command `{}`\n\n{}",
-            util::display_safe(other, false),
-            HELP
-        )),
+        other => {
+            // A configured plugin that adds a verb runs here, with the tail
+            // passed through untouched: the plugin owns its own argv.
+            if let Some(found) = cfg.plugins.get(other) {
+                let runs = found.kind == plugin::Kind::Cli
+                    || (found.kind == plugin::Kind::Hook && !found.command.is_empty());
+                if runs {
+                    let mut command = std::process::Command::new(&found.command[0]);
+                    command.args(found.command[1..].iter()).args(tail);
+                    return command
+                        .status()
+                        .map(|status| status.code().unwrap_or(1))
+                        .map_err(|e| {
+                            format!(
+                                "could not run plugin `{}`: {}",
+                                util::display_safe(other, false),
+                                util::display_safe(&e.to_string(), false)
+                            )
+                        });
+                }
+            }
+            // Second barrier: loading already refuses a plugin named after a
+            // core verb, so this only fires for a registry built another way.
+            if plugin::PROTECTED_VERBS.contains(&other) {
+                return Err(format!(
+                    "verb `{}` is part of the core",
+                    util::display_safe(other, false)
+                ));
+            }
+            // An external `mx-<verb>` on PATH is the last extension point.
+            if let Some(bin) = util::which(&format!("mx-{}", other)) {
+                let status = std::process::Command::new(bin).args(tail).status().map_err(|e| {
+                    format!(
+                        "could not run `mx-{}`: {}",
+                        util::display_safe(other, false),
+                        util::display_safe(&e.to_string(), false)
+                    )
+                })?;
+                return Ok(status.code().unwrap_or(1));
+            }
+            let mut message = format!(
+                "unknown command `{}`\n\n{}",
+                util::display_safe(other, false),
+                HELP
+            );
+            let configured: Vec<&str> = cfg
+                .plugins
+                .plugins
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect();
+            if !configured.is_empty() {
+                message.push_str(&format!("\n(configured plugins: {})", configured.join(", ")));
+            }
+            Err(message)
+        }
     }
 }
 

@@ -19,8 +19,12 @@
 use crate::config;
 use crate::log;
 use crate::util;
+use std::collections::VecDeque;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
 
 /// Version of the manifest schema this build reads.
 ///
@@ -653,4 +657,151 @@ fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
     let minor = parts.next().and_then(head_number).unwrap_or(0);
     let patch = parts.next().and_then(head_number).unwrap_or(0);
     Some((major, minor, patch))
+}
+
+/// Cap on the lines one panel keeps: a panel is a glance, not a log.
+const PANEL_MAX_LINES: usize = 64;
+/// Cap on the bytes one panel read touches, stdout and stderr alike.
+const PANEL_MAX_BYTES: u64 = 8 << 10;
+
+/// One panel's latest output, ready to draw.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PanelData {
+    /// Plugin name, so two panels never blur together.
+    pub name: String,
+    /// What the panel is called on screen: the manifest description, or the
+    /// name when the manifest carries none.
+    pub title: String,
+    /// The panel's own lines, sanitized and clipped.
+    pub lines: Vec<String>,
+    /// Why the panel has nothing to show, when it failed.
+    pub error: Option<String>,
+}
+
+/// Cached panel output: one entry per enabled panel plugin, plus the instant
+/// each was last run.
+///
+/// The cache is what makes a panel cheap: the dashboard asks for a refresh
+/// every tick, and only a plugin whose `interval` has elapsed is run again.
+#[derive(Debug, Default)]
+pub struct PanelCache {
+    data: Vec<PanelData>,
+    last: VecDeque<(String, Instant)>,
+}
+
+impl PanelCache {
+    /// The panels to draw, in load order.
+    pub fn data(&self) -> &[PanelData] {
+        &self.data
+    }
+
+    /// Run every enabled panel whose interval elapsed, keep the others.
+    ///
+    /// A plugin that vanished from the registry loses its entry. A plugin that
+    /// fails keeps an empty `lines` and a filled `error`, so a broken panel is
+    /// visible instead of fatal. An idle tick allocates nothing: the registry
+    /// is walked through [`Registry::of_kind`], never copied.
+    pub fn refresh(&mut self, root: &Path, plugins: &Registry) {
+        let now = Instant::now();
+        self.data
+            .retain(|data| plugins.of_kind(Kind::Panel).any(|p| p.name == data.name));
+        self.last
+            .retain(|(name, _)| plugins.of_kind(Kind::Panel).any(|p| p.name == *name));
+        for plugin in plugins.of_kind(Kind::Panel) {
+            let due = match self.last.iter().find(|(name, _)| *name == plugin.name) {
+                Some((_, at)) => now.duration_since(*at).as_secs() >= plugin.interval,
+                None => true,
+            };
+            if !due {
+                continue;
+            }
+            let data = run_panel(root, plugin);
+            match self.data.iter_mut().find(|data| data.name == plugin.name) {
+                Some(slot) => *slot = data,
+                None => self.data.push(data),
+            }
+            match self.last.iter_mut().find(|(name, _)| *name == plugin.name) {
+                Some(slot) => slot.1 = now,
+                None => self.last.push_back((plugin.name.clone(), now)),
+            }
+        }
+    }
+}
+
+/// Run one panel plugin once and read what it printed.
+///
+/// stdout is capped at [`PANEL_MAX_BYTES`] and [`PANEL_MAX_LINES`] lines, and
+/// stderr is drained on its own thread so a chatty plugin cannot fill the pipe
+/// and wedge the read. Every failure path returns a `PanelData` with an
+/// `error`: a panel that cannot run is drawn as a problem, never as a panic.
+fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
+    let mut data = PanelData {
+        name: plugin.name.clone(),
+        title: if plugin.description.trim().is_empty() {
+            plugin.name.clone()
+        } else {
+            plugin.description.clone()
+        },
+        lines: Vec::new(),
+        error: None,
+    };
+    let mut command = Command::new(&plugin.command[0]);
+    command
+        .args(&plugin.command[1..])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            data.error = Some(format!(
+                "{}: {}",
+                util::display_safe(&plugin.command[0], false),
+                e
+            ));
+            return data;
+        }
+    };
+    let stderr = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.take(PANEL_MAX_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.take(PANEL_MAX_BYTES).read_to_end(&mut out);
+    }
+    let status = child.wait();
+    let stderr = stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    data.lines = String::from_utf8_lossy(&out)
+        .lines()
+        .take(PANEL_MAX_LINES)
+        .map(|line| util::display_safe(line.trim_end(), false))
+        .collect();
+    while data.lines.last().is_some_and(|line| line.is_empty()) {
+        data.lines.pop();
+    }
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            data.error = Some(match status.code() {
+                Some(code) => format!("exit {code}"),
+                None => "killed by a signal".to_string(),
+            });
+        }
+        Err(e) => data.error = Some(format!("wait: {e}")),
+    }
+    if data.error.is_none() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let stderr = stderr.trim();
+        if !stderr.is_empty() {
+            data.error = Some(util::display_safe(stderr, false));
+        }
+    }
+    data
 }

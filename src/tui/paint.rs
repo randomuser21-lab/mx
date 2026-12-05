@@ -5,6 +5,10 @@ use super::*;
 use crate::registry::Worker;
 pub(super) use crate::util::{display_width, human_age, shorten_path};
 
+/// Narrowest the panel column may get, and the widest it grows to.
+const PANEL_MIN_WIDTH: usize = 24;
+const PANEL_MAX_WIDTH: usize = 48;
+
 /// Write `frame` to `out`, skipping every row identical to `prev`. An idle
 /// dashboard therefore writes nothing at all.
 pub fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
@@ -59,7 +63,16 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         let mut rows = vec![String::new(); body_height];
         let shown = shown_indices(app);
         let shown = shown.as_deref();
-        draw_agents(&mut rows, app, width, body_height, shown);
+        // The panel column takes the right of the body; the list keeps the
+        // rest, so each is composed at its own width and concatenated.
+        let panel_w = panel_column_width(app, width);
+        draw_agents(&mut rows, app, width - panel_w, body_height, shown);
+        if panel_w > 0 {
+            for (offset, row) in rows.iter_mut().enumerate() {
+                let cell = panel_cell(app, offset, panel_w);
+                row.push_str(&cell.finish(BG_BOX));
+            }
+        }
         for (offset, line) in rows.into_iter().enumerate() {
             frame.put(body_top + offset, line);
         }
@@ -72,6 +85,7 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         Screen::ConfirmDelete(name) => draw_delete_confirm(&mut frame, name, width, height),
         Screen::Help => draw_help(&mut frame, width, height),
         Screen::Log => draw_log(&mut frame, app, width, height),
+        Screen::Panels => draw_panels(&mut frame, app, width, height),
     }
     // Footer last: an overlay is drawn over the body, so the key bar and the
     // toast must be composed after it.
@@ -127,7 +141,7 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
     let full = match &app.screen {
         Screen::Browse if app.filtering => "enter apply  esc clear cancel",
         Screen::Browse => {
-            "j/k move  enter jump  / filter  ? help  n new  r restart  d done  p pause  x kill  X delete  q quit"
+            "j/k move  enter jump  / filter  ? help  n new  r restart  d done  p panels  P pause  x kill  X delete  q quit"
         }
         Screen::New(_) => "tab field  h/l harness  enter create  esc cancel",
         Screen::ConfirmRestart(_) => "y restart  esc cancel",
@@ -138,6 +152,7 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
             "pgup/pgdn scroll  home/end oldest/newest  L / esc close"
         }
         Screen::Log => "L / esc close",
+        Screen::Panels => "p / esc close",
     };
     if display_width(full) + 2 <= width {
         return full;
@@ -152,6 +167,7 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::Help => "?  esc",
         Screen::Log if log_scrollable(app) && width >= 40 => "pgup/pgdn  L / esc  close",
         Screen::Log => "esc close",
+        Screen::Panels => "p / esc close",
     }
 }
 
@@ -1248,6 +1264,116 @@ fn draw_log(frame: &mut Frame, app: &App, width: usize, height: usize) {
     set_box_row(frame.rows_mut(), y + h - 3, fw, x, w, actions);
 }
 
+/// Columns the side panel takes from the list, 0 when there is no room for one.
+///
+/// The list keeps the 48 columns the layout needs, so a narrow terminal shows
+/// the panels through the `p` overlay instead of squeezing the worker rows.
+fn panel_column_width(app: &App, width: usize) -> usize {
+    if app.panels.is_empty() || width < 48 + PANEL_MIN_WIDTH {
+        return 0;
+    }
+    (width / 3).clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH)
+}
+
+/// One row of the side panel: a panel title, one of its lines, its error, or a
+/// blank separator. `finish` pads it to exactly `w` columns.
+fn panel_cell(app: &App, row: usize, w: usize) -> Line {
+    let mut line = Line::new(w);
+    let mut index = 0;
+    for panel in &app.panels {
+        if index == row {
+            line.push_data2(BOLD, ACCENT, &panel.title);
+            return line;
+        }
+        index += 1;
+        for text in &panel.lines {
+            if index == row {
+                line.push_data(FG, text);
+                return line;
+            }
+            index += 1;
+        }
+        if let Some(error) = &panel.error {
+            if index == row {
+                line.push_data(RED, error);
+                return line;
+            }
+            index += 1;
+        }
+        // The separator between two panels.
+        if index == row {
+            return line;
+        }
+        index += 1;
+    }
+    line
+}
+
+/// The panels overlay: every panel's latest output in one full-frame box.
+///
+/// `compose` has already dimmed the rows under the box, so this only stamps the
+/// box; every row it leaves alone stays a full-width blank.
+fn draw_panels(frame: &mut Frame, app: &App, width: usize, height: usize) {
+    let fw = frame.width();
+    let footer_row = height - 1;
+    let w = width.saturating_sub(4).clamp(20, width);
+    let h = footer_row.saturating_sub(2).max(3).min(height);
+    let x = (width.saturating_sub(w)) / 2 + 1;
+    let y = 2;
+    draw_box(frame.rows_mut(), fw, x, y, w, h);
+    let iw = w.saturating_sub(4);
+    let mut title = Line::new(iw);
+    title.push(BOLD, "panels");
+    set_box_row(frame.rows_mut(), y, fw, x, w, title);
+    // The action row owns the last interior row, so the panels share the rest.
+    let limit = y + h - 3;
+    let mut row = y + 1;
+    for panel in &app.panels {
+        if row >= limit {
+            break;
+        }
+        let mut line = Line::new(iw);
+        line.push_data2(BOLD, ACCENT, &panel.title);
+        set_box_row(frame.rows_mut(), row, fw, x, w, line);
+        row += 1;
+        for text in &panel.lines {
+            if row >= limit {
+                break;
+            }
+            let mut line = Line::new(iw);
+            line.push_data(FG, text);
+            set_box_row(frame.rows_mut(), row, fw, x, w, line);
+            row += 1;
+        }
+        if let Some(error) = &panel.error {
+            if row >= limit {
+                break;
+            }
+            let mut line = Line::new(iw);
+            line.push_data(RED, error);
+            set_box_row(frame.rows_mut(), row, fw, x, w, line);
+            row += 1;
+        }
+        if row < limit {
+            set_box_row(frame.rows_mut(), row, fw, x, w, Line::new(iw));
+            row += 1;
+        }
+    }
+    if row == y + 1 {
+        let mut hint = Line::new(iw);
+        hint.push(MUTED, "no panel plugin is enabled");
+        set_box_row(frame.rows_mut(), row, fw, x, w, hint);
+    }
+    if h >= 5 {
+        let mut actions = Line::new(iw);
+        actions.push(FAINT, "p");
+        actions.push(MUTED, " or ");
+        actions.push(FAINT, "esc");
+        actions.push(MUTED, " close");
+        set_box_row(frame.rows_mut(), y + h - 3, fw, x, w, actions);
+    }
+}
+
 /// The `?` overlay: every browse key in one box, dismissible with `?`, `esc`
 /// or `q` — never quitting. The box is clamped to the frame so a short
 /// terminal still shows the top of the list rather than indexing past it.
@@ -1255,7 +1381,7 @@ fn draw_help(frame: &mut Frame, width: usize, height: usize) {
     // (key, meaning) pairs; keys come straight from `handle_key`'s Browse arm.
     // Order matters: a small box clips the tail, so the keys a new reader needs
     // first (move, scroll, filter, help) come before the destructive ones.
-    let rows: [(&str, &str); 14] = [
+    let rows: [(&str, &str); 15] = [
         ("j / k, up / down", "move the selection"),
         ("g / G", "jump to the top / bottom of the list"),
         ("enter", "attach to the selected session"),
@@ -1266,7 +1392,8 @@ fn draw_help(frame: &mut Frame, width: usize, height: usize) {
         ("n", "new worker"),
         ("r", "restart the selected worker"),
         ("d", "mark done"),
-        ("p", "pause"),
+        ("p", "panels"),
+        ("P", "pause the selected worker"),
         ("x", "close the session (history stays)"),
         ("X, delete", "delete the record permanently"),
         ("q", "quit the dashboard"),
