@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The persisted file stores the fields under their long names
 /// (`byte_offset`, `last_line`); `encode`/`decode` turn a cursor into the
 /// opaque base64 value that `--json` prints and `--since` accepts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
     /// Bytes consumed in OUTBOX.jsonl.
     pub byte_offset: u64,
@@ -44,13 +44,6 @@ fn parse_cursor_json(text: &str) -> Option<Cursor> {
 }
 
 impl Cursor {
-    pub fn zero() -> Cursor {
-        Cursor {
-            byte_offset: 0,
-            last_line: 0,
-        }
-    }
-
     /// The opaque `--since` / `--json` form.
     ///
     /// The JSON is built in one reusable buffer and base64-encoded from it, so
@@ -572,7 +565,7 @@ pub(crate) fn read_channel(
     let mut persist = options.persist;
     let (mut start, warning) = match options.since {
         Some(since) => (since, None),
-        None if options.reset => (Cursor::zero(), None),
+        None if options.reset => (Cursor::default(), None),
         None => {
             let _lock = if persist {
                 match registry::lock(root) {
@@ -638,7 +631,7 @@ pub(crate) fn read_channel(
             "{}: truncated, cursor reset",
             display_safe(&read.display().to_string(), false)
         ));
-        start = Cursor::zero();
+        start = Cursor::default();
     }
     if 0 < start.byte_offset && start.byte_offset <= size {
         // An opaque cursor from another channel, or a hand-edited one, can
@@ -654,7 +647,7 @@ pub(crate) fn read_channel(
                 "{}: cursor is not at a line boundary, reset",
                 display_safe(&read.display().to_string(), false)
             ));
-            start = Cursor::zero();
+            start = Cursor::default();
         }
     }
     // Bounded read: a worker controls this file, and a 4 GiB line with no
@@ -801,10 +794,10 @@ pub(crate) fn read_channel(
 fn load_cursor(cursor_file: &Path, label: &str) -> (Cursor, Option<String>) {
     let text = match fs::read_to_string(cursor_file) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Cursor::zero(), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Cursor::default(), None),
         Err(e) => {
             return (
-                Cursor::zero(),
+                Cursor::default(),
                 Some(format!(
                     "cannot read {}: {}",
                     display_safe(&cursor_file.display().to_string(), false),
@@ -837,7 +830,7 @@ fn load_cursor(cursor_file: &Path, label: &str) -> (Cursor, Option<String>) {
     match cursor {
         Some(cursor) => (cursor, None),
         None => (
-            Cursor::zero(),
+            Cursor::default(),
             Some(format!(
                 "{}: unreadable {} cursor, reading from the start",
                 display_safe(&cursor_file.display().to_string(), false),
@@ -1115,7 +1108,7 @@ mod tests {
             &root,
             &w,
             &Options {
-                since: Some(Cursor::zero()),
+                since: Some(Cursor::default()),
                 reset: false,
                 persist: false,
             },
