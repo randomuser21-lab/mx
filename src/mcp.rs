@@ -8,10 +8,22 @@ use crate::tmux::Tmux;
 use crate::worker::{self, SpawnRequest};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 /// MCP revisions this server can speak. The list is oldest to newest.
 const PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Longest input line accepted, in bytes. A line that never sees a `\n` (a
+/// broken harness, or a hostile peer) would otherwise grow until the process
+/// OOMs; past this cap the read is refused and the connection ends.
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Most `wait_workers`/`spawn_team` calls allowed to run on their own thread at
+/// once. Each one parks a thread for up to WAIT_WORKERS_MAX_SEC; a harness that
+/// loops those calls would otherwise exhaust threads and memory. Beyond this the
+/// read loop waits for a slot (backpressure), so the thread count stays bounded.
+const MAX_BLOCKING_CALLS: usize = 8;
 
 /// Statuses accepted by the set_worker_status tool. This must stay in sync
 /// with the enum in its input schema.
@@ -80,9 +92,23 @@ impl Server {
         // the loop keeps reading: a `ping` or a `list_workers` is answered
         // while they wait. Every other call stays inline, which keeps the
         // responses in request order.
+        //
+        // The number of such threads is bounded by a semaphore: a harness that
+        // loops these calls cannot spawn threads without limit. When the limit
+        // is reached the read loop blocks on a token (backpressure) instead of
+        // spawning, so the worst case is a fixed thread count, not an OOM.
+        let (slots_tx, slots_rx) = mpsc::sync_channel(MAX_BLOCKING_CALLS);
+        for _ in 0..MAX_BLOCKING_CALLS {
+            slots_tx.send(()).ok();
+        }
         let mut blocking = Vec::new();
-        for line in stdin.lock().lines() {
-            let line = line.map_err(|e| format!("cannot read MCP input: {}", e))?;
+        let mut input = stdin.lock();
+        loop {
+            let line = match read_line(&mut input, MAX_LINE_BYTES) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(err) => return Err(format!("cannot read MCP input: {}", err)),
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -90,12 +116,20 @@ impl Server {
             // and the handler, so a request is no longer parsed twice.
             let request = Value::parse(&line).ok();
             if blocks_the_loop(&request) {
+                // Take a slot before spawning; this parks the loop when the
+                // in-flight blocking calls are already at the cap.
+                if slots_rx.recv().is_err() {
+                    break;
+                }
                 let mut server = self.clone();
+                let slots_tx = slots_tx.clone();
                 blocking.push(std::thread::spawn(move || {
                     let response = server.handle_line(request);
                     if let Err(err) = write_response(response.as_deref()) {
                         crate::log::error("mcp", &err);
                     }
+                    // Return the slot so the next blocking call may proceed.
+                    let _ = slots_tx.send(());
                 }));
                 continue;
             }
@@ -929,6 +963,53 @@ fn blocks_the_loop(request: &Option<Value>) -> bool {
     )
 }
 
+/// Read one newline-terminated line from `reader`, refusing a line longer than
+/// `cap` bytes.
+///
+/// `BufRead::lines()` grows its buffer without limit, so a peer that never
+/// sends `\n` (a bug, or a hostile harness) would make the process OOM. This
+/// peeks the buffered bytes, consumes only up to the first newline, and errors
+/// once the pending line would cross `cap` - the trailing `\n` and a `\r` are
+/// stripped the way `lines()` did. `Ok(None)` is a clean end of input.
+fn read_line<R: BufRead>(reader: &mut R, cap: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            // End of input: a final line without a newline is still a line.
+            return Ok(if buf.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            });
+        }
+        let take = available
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(available.len());
+        if buf.len() + take > cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("input line exceeds {} bytes", cap),
+            ));
+        }
+        let ended = available[take - 1] == b'\n';
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if ended {
+            // Drop the trailing newline and an optional carriage return.
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+    }
+}
+
 /// Write one response line. The lock covers body and newline together: a
 /// blocking tool answering on its own thread must not slip between them.
 fn write_response(response: Option<&str>) -> Result<(), String> {
@@ -1514,6 +1595,24 @@ mod tests {
             .unwrap();
         assert!(listed.contains("allowed: message_parent"), "{listed}");
         assert!(!listed.contains("mx worker status done"), "{listed}");
+    }
+
+    #[test]
+    fn read_line_caps_length_and_strips_newline() {
+        // A normal line comes back without its terminator, like `lines()`.
+        let mut input = std::io::BufReader::new(&b"one\ntwo\r\n"[..]);
+        assert_eq!(read_line(&mut input, 1024).unwrap(), Some("one".to_string()));
+        assert_eq!(read_line(&mut input, 1024).unwrap(), Some("two".to_string()));
+        assert_eq!(read_line(&mut input, 1024).unwrap(), None);
+
+        // A final line with no trailing newline is still a line.
+        let mut input = std::io::BufReader::new(&b"tail"[..]);
+        assert_eq!(read_line(&mut input, 1024).unwrap(), Some("tail".to_string()));
+        assert_eq!(read_line(&mut input, 1024).unwrap(), None);
+
+        // A line longer than the cap is refused instead of growing without end.
+        let mut input = std::io::BufReader::new(&b"0123456789\n"[..]);
+        assert!(read_line(&mut input, 4).is_err());
     }
 
     #[test]
