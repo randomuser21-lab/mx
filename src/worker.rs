@@ -2913,6 +2913,21 @@ mod tests {
     }
 
     #[test]
+    fn session_slug_folds_accents_without_hashing() {
+        // An accent that folds cleanly keeps the plain session it has always
+        // had: hashing it would orphan the OMP conversation directory on the
+        // next restart.
+        assert_eq!(session_slug("café", 36), "cafe");
+        // No hash suffix: the degenerate/truncated branches append `-xxxx`.
+        assert!(!session_slug("café", 36).contains('-'));
+        // Restart reuses the same session: the name is unchanged, so the slug
+        // is stable across calls (spawn and restart both derive it from the
+        // name), and it stays distinct from the degenerate `worker` fallback.
+        assert_eq!(session_slug("café", 36), session_slug("café", 36));
+        assert_ne!(session_slug("café", 36), session_slug("日本", 36));
+    }
+
+    #[test]
     fn an_objective_scope_selects_only_its_workers() {
         let all = [
             worker("alpha", "", "ship it"),
