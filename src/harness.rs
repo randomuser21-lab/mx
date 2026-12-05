@@ -383,7 +383,7 @@ pub fn omp_session_dir(root: &Path, session: &str) -> PathBuf {
 /// tmux session name. Unharnessed otherwise stores every conversation of a
 /// project in one place, so `--continue` would resume whichever worker last
 /// wrote there; a dedicated directory isolates this worker from its siblings.
-pub fn unharnessed_session_dir(root: &Path, session: &str) -> PathBuf {
+fn unharnessed_session_dir(root: &Path, session: &str) -> PathBuf {
     crate::util::project_state_dir(root)
         .join("unharnessed")
         .join("sessions")
