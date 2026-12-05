@@ -16,6 +16,7 @@
 
 use crate::registry::{self, Worker};
 use crate::term::{Key, KeyParser, Terminal};
+use crate::tui;
 use crate::util::{display_safe, project_state_dir, push_display, state_home};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -299,6 +300,12 @@ fn interactive() -> Result<i32, String> {
     // rows keeps the cursor on the same project or worker.
     let mut key = String::new();
     let mut top = 0usize;
+    // The frame the dashboard cached for its diff, reused here so an unchanged
+    // row is never rewritten: the interactive view paints through the same
+    // `tui::paint` diff as the project dashboard rather than clearing and
+    // redrawing the whole screen each keystroke.
+    let mut painted: Option<tui::Frame> = None;
+    let mut out = String::new();
 
     let result = (|| -> Result<i32, String> {
         loop {
@@ -316,32 +323,50 @@ fn interactive() -> Result<i32, String> {
                 top = selected + 1 - list_height;
             }
 
-            let mut frame = String::from("\x1b[2J\x1b[H");
+            // Compose one frame, row by row, exactly the way the dashboard
+            // does: every row is `width` columns so the diff can skip the ones
+            // that did not change without leaving stale cells underneath.
+            let mut frame = tui::Frame::new(width, height);
             let total: usize = groups.iter().map(|g| g.workers.len()).sum();
             let title = format!(
                 "mx master — {} project(s), {} worker(s)",
                 groups.len(),
                 total
             );
-            frame.push_str(&fit(&title, width));
-            frame.push_str("\r\n");
-            for (index, row) in rows.iter().enumerate().take(top + list_height).skip(top) {
-                let text = render_row(&groups, row, width);
-                if index == selected {
-                    frame.push_str("\x1b[7m");
-                    frame.push_str(&text);
-                    frame.push_str("\x1b[0m");
+            let lines = frame.rows_mut();
+            lines[0] = fit(&title, width);
+            if height >= 2 {
+                if rows.is_empty() {
+                    lines[1] = fit("no workers in the global store yet", width);
                 } else {
-                    frame.push_str(&text);
+                    for (index, row) in rows.iter().enumerate().take(top + list_height).skip(top) {
+                        let text = render_row(&groups, row, width);
+                        // The selection bar is the only styling: reverse video
+                        // over the full-width row, zero display columns of
+                        // escape codes.
+                        lines[1 + (index - top)] = if index == selected {
+                            format!("\x1b[7m{}\x1b[0m", text)
+                        } else {
+                            text
+                        };
+                    }
                 }
-                frame.push_str("\r\n");
+                lines[height - 1] = fit("up/down move · enter open · r rescan · q quit", width);
             }
-            if rows.is_empty() {
-                frame.push_str(&fit("no workers in the global store yet", width));
-                frame.push_str("\r\n");
+            // Blank every row the body did not fill, so the frame always covers
+            // what the previous one left behind.
+            for line in lines.iter_mut() {
+                if line.is_empty() {
+                    *line = fit("", width);
+                }
             }
-            frame.push_str(&fit("up/down move · enter open · r rescan · q quit", width));
-            term.draw(&frame).map_err(|e| e.to_string())?;
+
+            out.clear();
+            tui::paint(&frame, painted.as_ref(), &mut out);
+            if !out.is_empty() {
+                term.draw(&out).map_err(|e| e.to_string())?;
+            }
+            painted = Some(frame);
 
             if !term.wait_readable(std::time::Duration::from_millis(500)) {
                 continue;
