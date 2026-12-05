@@ -89,6 +89,139 @@ fn mcp_hook_selects_claude_wiring_and_runs() {
     assert!(text.contains("\"mx\""), "{text}");
 }
 
+/// A plugin whose `mcp` hook refuses (exit 3) must not leave the base wiring
+/// behind: `remove_base_wiring` deletes the `--mcp-config` file the launch
+/// would have used. A control spawn first learns the path from the fake tmux
+/// log; the refused spawn must make that same file disappear.
+#[test]
+fn mcp_hook_refusal_removes_claude_wiring() {
+    let p = Project::new("wiring-mcp-refuse");
+    install_fake_bin(&p, "claude");
+    let refuse = p.dir.join("refuse");
+    let hook = p.dir.join("mcp-hook.sh");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nif [ -f {refuse} ]; then exit 3; fi\nprintf '%s\\n' '{{\"ok\":true,\"args\":[]}}'\n",
+            refuse = shell_quote(&refuse.display().to_string()),
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&hook).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&hook, perms).unwrap();
+    write_plugin(
+        &p.dir,
+        "claude",
+        &format!(
+            "name = \"claude\"\nkind = \"tool\"\ndescription = \"wiring\"\ncommand = [\"true\"]\nmcp = \"claude\"\n\n[hooks.mcp]\nmcp = [\"{}\"]\n",
+            hook.display()
+        ),
+    );
+
+    // Control spawn: the hook accepts, the launch records the wiring path.
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "w1",
+        "--harness",
+        "claude",
+        "--task",
+        "wiring-task",
+    ]);
+    assert!(ok, "{err}");
+    let wiring = claude_wiring_path(&p.logged());
+    assert!(
+        wiring.exists(),
+        "control wiring file missing: {}",
+        wiring.display()
+    );
+
+    // Free the name so the refused spawn reuses the same deterministic path.
+    let (ok, _, err) = p.run(&["worker", "kill", "w1", "--forget"]);
+    assert!(ok, "{err}");
+
+    // Now the hook refuses: the spawn fails and the wiring is cleaned up.
+    fs::write(&refuse, "1").unwrap();
+    let (ok, _, _err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "w1",
+        "--harness",
+        "claude",
+        "--task",
+        "wiring-task",
+    ]);
+    assert!(!ok, "a refused mcp hook must fail the spawn, got success");
+    assert!(
+        !wiring.exists(),
+        "refused hook left the wiring file: {}",
+        wiring.display()
+    );
+}
+
+/// Same guarantee for a `prime`-based hook (no `mcp` key, so the base is the
+/// built-in `prime_setup`): the base wiring is Prime's user-level
+/// `settings.json`, and a refused hook must remove it.
+#[test]
+fn mcp_hook_refusal_removes_prime_settings() {
+    let mut p = Project::new("wiring-prime-refuse");
+    write_prime_config(&p.dir);
+    // The fake daemon does not write transcripts; a resident session fixture
+    // lets the control spawn run the way the other prime tests do.
+    fs::write(p.dir.join("sess-1.jsonl"), "{}").unwrap();
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-1", &p.dir, &created, "idle")
+    );
+    p.with_prime(&sessions, &sessions);
+    let settings = p.dir.join("prime-agent-dir").join("settings.json");
+
+    let refuse = p.dir.join("refuse");
+    let hook = p.dir.join("mcp-hook.sh");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nif [ -f {refuse} ]; then exit 3; fi\nprintf '%s\\n' '{{\"ok\":true,\"args\":[]}}'\n",
+            refuse = shell_quote(&refuse.display().to_string()),
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&hook).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&hook, perms).unwrap();
+    write_plugin(
+        &p.dir,
+        "prime",
+        &format!(
+            "name = \"prime\"\nkind = \"tool\"\ndescription = \"wiring\"\ncommand = [\"true\"]\n\n[hooks.mcp]\nmcp = [\"{}\"]\n",
+            hook.display()
+        ),
+    );
+
+    // Control spawn: the hook accepts and Prime's settings gain the mx server.
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "w1", "--task", "x"]);
+    assert!(ok, "{err}");
+    assert!(
+        settings.exists(),
+        "control settings file missing: {}",
+        settings.display()
+    );
+
+    // The refused spawn must remove it.
+    fs::write(&refuse, "1").unwrap();
+    let (ok, _, _err) = p.run(&["worker", "spawn", "--name", "w2", "--task", "x"]);
+    assert!(!ok, "a refused mcp hook must fail the spawn, got success");
+    assert!(
+        !settings.exists(),
+        "refused hook left Prime settings: {}",
+        settings.display()
+    );
+}
+
 /// A plugin named after the harness with an `[hooks.install]` runs it instead
 /// of the built-in wiring, and `mx install <harness>` still exits 0.
 #[test]
