@@ -1427,10 +1427,11 @@ pub(crate) fn cmd_spawn_team(
             ),
         );
     }
-    // A batch where nothing started is a failure even though the report was
-    // produced: an orchestrator parsing the exit code must not read a
-    // team of zero as success.
-    if team.created.is_empty() || !team.deferred.is_empty() {
+    // A batch where nothing started, one the budget stopped early, or one with
+    // a member that failed after pre-flight is a failure even though the report
+    // was produced: an orchestrator parsing the exit code must not read a
+    // partial team as success.
+    if team.created.is_empty() || !team.deferred.is_empty() || !team.failed.is_empty() {
         return Ok(1);
     }
     Ok(0)

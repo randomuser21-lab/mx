@@ -2,6 +2,7 @@ mod common;
 
 use common::*;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 /// The order of a wait report's pending list is not a contract (it follows
 /// registry slot order), so compare the names as sets.
@@ -519,6 +520,60 @@ fn spawn_team_defers_the_rest_when_a_member_never_settles() {
     assert!(listed.contains("\"name\":\"one\""), "{listed}");
     assert!(!listed.contains("\"name\":\"two\""), "{listed}");
     assert!(err.is_empty(), "{err}");
+}
+
+/// A member that fails after pre-flight must not read as success: here the
+/// `codex` member's `mcp` hook refuses, so it lands in `failed` while the
+/// `claude` member starts and nothing is deferred. The exit code is non-zero,
+/// or an orchestrator would read a half-failed batch as a clean one.
+#[test]
+fn spawn_team_exits_nonzero_when_a_member_fails_after_preflight() {
+    let p = Project::new("team-failed");
+    write_config(&p.dir);
+    // A `tool` plugin named after the `codex` harness whose `mcp` hook exits
+    // non-zero: `setup_for` writes the base wiring, the hook refuses, and the
+    // spawn fails for that member alone. `claude` has no such plugin and starts.
+    let hook = p.dir.join("mcp-fail.sh");
+    fs::write(&hook, "#!/bin/sh\ncat >/dev/null\nexit 1\n").unwrap();
+    let mut perms = fs::metadata(&hook).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&hook, perms).unwrap();
+    let plugin = p.dir.join(".mx/plugins/codex");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        format!(
+            "name = \"codex\"\nkind = \"tool\"\ndescription = \"mcp fail\"\ncommand = [\"true\"]\nmcp = \"none\"\n\n[hooks.mcp]\nmcp = [\"{}\"]\n",
+            hook.display()
+        ),
+    )
+    .unwrap();
+    let spec = p.dir.join("fail.json");
+    fs::write(
+        &spec,
+        r#"{"workers": [
+  {"name": "ok", "task": "a"},
+  {"name": "bad", "task": "b", "harness": "codex"}
+]}"#,
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
+    assert!(
+        !ok,
+        "a team with a failed member read as success\nout={out}\nerr={err}"
+    );
+    assert!(out.contains("\"name\":\"ok\""), "out={out}\nerr={err}");
+    assert!(
+        out.contains("\"failed\":[{\"name\":\"bad\""),
+        "the report must name the failed member: {out}"
+    );
+    // The failed member never started: no session, no record.
+    let log = p.logged();
+    assert_eq!(log.matches("new-session").count(), 1, "{log}");
+    let (ok, listed, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(listed.contains("\"name\":\"ok\""), "{listed}");
+    assert!(!listed.contains("\"name\":\"bad\""), "{listed}");
 }
 
 /// The budget fields are part of the spec, so a spec a worker writes carries
