@@ -4,7 +4,7 @@
 pub(crate) const HELP: &str = r#"mx — workers in isolated harness sessions
 
 Usage:
-  mx                         open the worker dashboard
+  mx | mx tui | mx dashboard open the worker dashboard
   mx master                  browse every project's workers from one screen
   mx init                    create .mx/config.toml
   mx worker list [--json]    list workers and their sessions
@@ -891,15 +891,14 @@ values, including a disabled one.
   kind = "panel"
   description = "one line, shown by mx plugins list"
   command = ["status-panel", "--watch"]
-  requires = ["tmux"]
+  requires = ["STATUS", "ARGV"]
   enabled = true
   replaces = "legacy-status"
   engines = "mx>=1.0"
   interval = 30
 
   [hooks.status]
-  command = ["status-panel", "--line"]
-  interval = 5
+  status = ["status-panel", "--line"]
 
 Kinds:
   cli      a command mx runs; `command` is its argv
@@ -908,11 +907,12 @@ Kinds:
   harness  a coding harness driver: launch args, wiring, status source
   hook     a command mx runs at a lifecycle point, such as [hooks.status]
 
-`requires` names what must be on PATH before the plugin is usable, `replaces`
-retires the older plugin of that name, `engines` bounds the mx versions it
-supports and `interval` is the default refresh in seconds. `enabled = false`
-hides a plugin from `mx plugins list` without deleting it, and `show` still
-prints it.
+`requires` names the capabilities the plugin needs (`STATUS`, `ARGV`),
+`replaces` retires the older plugin of that name, `engines` bounds the mx
+versions it supports and `interval` is the default refresh in seconds, for a
+panel only. A hook is a table of argv arrays keyed by lifecycle point
+(`status`, `install`, `doctor`, `spawn`, `mcp`). `enabled = false` hides a
+plugin from `mx plugins list` without deleting it, and `show` still prints it.
 "#;
 
 /// Map a command path to its help page. "None" means the path is not a
@@ -1023,7 +1023,7 @@ pub(crate) fn help_request(args: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::HELP;
+    use super::{HELP, PLUGINS_HELP};
 
     /// The index is the only discovery surface before config loads. A command
     /// that dispatch answers but the index omits is invisible to an agent, so
@@ -1033,6 +1033,9 @@ mod tests {
         for needle in [
             "mx init",
             "mx worker list",
+            "mx tui",
+            "mx dashboard",
+            "mx history",
             "mx worker children",
             "mx worker spawn",
             "mx worker spawn-team",
@@ -1068,5 +1071,30 @@ mod tests {
         ] {
             assert!(HELP.contains(needle), "HELP index lost `{needle}`");
         }
+    }
+
+    /// The manifest in [`PLUGINS_HELP`] is the contract an agent copies: a
+    /// page that teaches a manifest the parser refuses is worse than no page.
+    #[test]
+    fn the_plugins_help_manifest_parses() {
+        let start = PLUGINS_HELP
+            .find("schema_version = 1")
+            .expect("the example manifest has a schema_version line");
+        let end = PLUGINS_HELP[start..]
+            .find("\n\nKinds:")
+            .map(|i| start + i)
+            .unwrap_or(PLUGINS_HELP.len());
+        let example = &PLUGINS_HELP[start..end];
+        let plugin = crate::config::parse_plugin(example)
+            .unwrap_or_else(|e| panic!("PLUGINS_HELP manifest refused: {e}\n{example}"));
+        assert_eq!(plugin.name, "status-panel");
+        assert_eq!(plugin.kind, crate::plugin::Kind::Panel);
+        assert_eq!(plugin.requires, ["STATUS", "ARGV"]);
+        assert_eq!(plugin.interval, 30);
+        assert!(plugin.enabled);
+        assert_eq!(
+            plugin.hooks.status.as_deref(),
+            Some(&["status-panel".to_string(), "--line".to_string()][..])
+        );
     }
 }

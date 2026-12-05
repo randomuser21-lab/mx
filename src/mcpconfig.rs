@@ -510,23 +510,6 @@ pub struct McpSetup {
     pub files: Vec<PathBuf>,
 }
 
-/// Prepare the MCP wiring for one harness in this project.
-///
-/// Claude and Codex accept a per-invocation config, which keeps the user's
-/// global configuration untouched. Pi and OMP get project-scoped files; Prime
-/// reads only its user-level settings, so its entry goes there.
-pub fn setup(root: &Path, harness: &str) -> Result<McpSetup, String> {
-    setup_in(
-        root,
-        harness,
-        "",
-        "",
-        root,
-        "",
-        &crate::policy::ToolPolicy::all(),
-    )
-}
-
 /// Prepare the MCP wiring for one worker session of `harness`.
 ///
 /// `worker` is the session's own name; `parent` is the worker that spawned it.
@@ -600,7 +583,13 @@ pub fn setup_for(
         ("socket".into(), Json::String(socket.to_string())),
     ])
     .to_json();
-    run_hook(argv, &context, root)?;
+    let message = run_hook(argv, &context, root)?;
+    // The hook's stdout is a message, not wiring: a hook that reports a
+    // problem there must not lose it.
+    let message = message.trim();
+    if !message.is_empty() {
+        crate::log::warning("plugin", &format!("mcp hook `{}`: {}", argv[0], message));
+    }
     Ok(base)
 }
 
@@ -1798,68 +1787,6 @@ pub(crate) fn toml_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Explicit setup of every harness, for users who want to inspect the files.
-pub fn install(root: &Path, cfg: &Config) -> Vec<(String, Result<McpSetup, String>)> {
-    // A disabled harness is absent everywhere else (spawn, restart, `mx models`,
-    // `mx doctor`), so the all-harness preview must skip it too: reporting it
-    // `ready` would claim wiring the user removed.
-    //
-    // A harness whose binary is not on PATH is skipped *before* its setup runs,
-    // not merely reported as missing afterwards: a setup writes real files
-    // (`fx_setup` merges into `~/.fx/mcp.json`), so deciding in the caller would
-    // still leave a user-level file behind for a harness that cannot run. The
-    // binary name comes from the configured command, which `build_command`
-    // expands before launch, so a placeholder command resolves here too.
-    cfg.harnesses
-        .iter()
-        .filter(|h| h.enabled)
-        .map(|h| {
-            let result = harness_binary(h)
-                .filter(|bin| crate::util::which(bin).is_none())
-                .map_or_else(
-                    || setup(root, &h.name),
-                    |bin| {
-                        Err(format!(
-                            "binary `{}` is not on PATH (skipped)",
-                            crate::util::display_safe(&bin, false)
-                        ))
-                    },
-                );
-            (h.name.clone(), result)
-        })
-        .collect()
-}
-
-/// The executable a configured harness launches. Every built-in command is a
-/// bare name; a configured one may carry a placeholder such as `{home}/bin/fx`,
-/// so the command is expanded with empty spawn variables (the way
-/// `Harness::build_command` does before a launch) and the first token is taken.
-/// `None` when nothing is left, which the caller reads as "not known to be
-/// missing" rather than a failure.
-fn harness_binary(h: &crate::config::Harness) -> Option<String> {
-    let vars = crate::config::Vars {
-        name: &h.name,
-        task: "",
-        dir: "",
-        session: "",
-        orchestrator: "",
-        parent: "",
-        root: "",
-        brief: "",
-        model: "",
-        mcp_args: &[],
-        prime_session_file: "",
-        prime_session_id: "",
-        home: "",
-        uid: "",
-        runtime: "",
-        objective: "",
-        objective_text: "",
-    };
-    let bin = crate::util::first_token(&crate::config::expand(h.command.trim(), &vars));
-    (!bin.is_empty()).then_some(bin)
-}
-
 /// Write the integration into the harness's own configuration, so `mx` is
 /// available there without launching through mx.
 ///
@@ -2082,13 +2009,19 @@ pub(crate) fn install_for_kind(
     }
 }
 
-/// The plugin-aware entry `mx install` uses: a plugin named after the harness
-/// with an `install` hook runs it instead of the built-in wiring.
+/// The plugin-aware entry `mx install` uses: a `tool` or `harness` plugin
+/// named after the harness with an `install` hook runs it instead of the
+/// built-in wiring. Any other kind is ignored, the way [`setup_for`] ignores
+/// it: a panel or a `cli` plugin has no business rewiring a harness.
 pub fn install_for(root: &Path, cfg: &Config, harness: &str) -> Result<Vec<PathBuf>, String> {
-    let plugin = cfg
-        .plugins
-        .get(harness)
-        .filter(|p| p.enabled && p.hooks.install.is_some());
+    let plugin = cfg.plugins.get(harness).filter(|p| {
+        p.enabled
+            && matches!(
+                p.kind,
+                crate::plugin::Kind::Tool | crate::plugin::Kind::Harness
+            )
+            && p.hooks.install.is_some()
+    });
     if let Some(plugin) = plugin {
         let argv = plugin.hooks.install.as_ref().expect("filtered above");
         let status = std::process::Command::new(&argv[0])
@@ -2446,7 +2379,16 @@ mod tests {
     fn omp_setup_loads_native_extension_without_blocking_tools() {
         let root = crate::util::TempRoot::new("mcpo");
         std::fs::create_dir_all(&root).unwrap();
-        let setup = setup(&root, "omp").unwrap();
+        let setup = setup_in(
+            &root,
+            "omp",
+            "",
+            "",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
         // The extension is loaded explicitly and no built-in tool is excluded.
         assert_eq!(setup.args.first().map(String::as_str), Some("-e"));
         assert!(!setup.args.iter().any(|a| a == "--exclude-tools"));
@@ -2704,7 +2646,16 @@ mod tests {
     #[test]
     fn codex_setup_inherits_worker_env() {
         let root = crate::util::TempRoot::new("mcpx");
-        let setup = setup(&root, "codex").unwrap();
+        let setup = setup_in(
+            &root,
+            "codex",
+            "",
+            "",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
         // Declaring `env` replaces the inherited environment, which drops
         // MX_AGENT and flattens the worker tree. Keep the table env-free.
         let joined = setup.args.join(" ");
@@ -2749,7 +2700,16 @@ mod tests {
         }
         assert!(!joined.contains("back_to_orchestrator"), "{joined}");
 
-        let unparented = setup(&root, "codex").unwrap();
+        let unparented = setup_in(
+            &root,
+            "codex",
+            "",
+            "",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
         let joined = unparented.args.join(" ");
         assert!(!joined.contains("--parent"), "{joined}");
         assert!(joined.contains("\"--self\",\"\""), "{joined}");

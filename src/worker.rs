@@ -1279,7 +1279,9 @@ const HOOK_TIMEOUT: Duration = Duration::from_secs(5);
 /// hook that has not finished within [`HOOK_TIMEOUT`] is killed, so a wedged
 /// plugin cannot stall a spawn or a status pass. The exit code comes back with
 /// stdout: `hooks.status` is its exit code.
-fn run_hook_line(
+///
+/// Shared with `mx doctor`, whose hook gets an empty request line.
+pub(crate) fn run_hook_line(
     argv: &[String],
     request: &str,
     cwd: &Path,
@@ -1437,19 +1439,51 @@ fn status_hook_status(
     }
 }
 
-/// Warn about a status hook that cannot answer, once per distinct message.
+/// Warn about a status hook that cannot answer, once per plugin and message.
 ///
 /// A status pass runs every tick, so a plugin that keeps answering with an
 /// unknown code would otherwise write the same line to the log every tick.
-fn warn_status_hook_once(message: &str) {
-    static LAST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-    let last = LAST.get_or_init(|| Mutex::new(None));
+/// The table is keyed by plugin: one broken plugin must not silence another,
+/// and a plugin that changes its message every tick cannot grow it past
+/// `MAX_TRACKED`.
+fn warn_status_hook_once(plugin: &str, message: &str) {
+    // How many plugin messages are remembered.
+    const MAX_TRACKED: usize = 16;
+    static LAST: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    let last = LAST.get_or_init(|| Mutex::new(Vec::new()));
     let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
-    if last.as_deref() == Some(message) {
+    if last
+        .iter()
+        .any(|(name, seen)| name.as_str() == plugin && seen.as_str() == message)
+    {
         return;
     }
-    *last = Some(message.to_string());
+    last.retain(|(name, _)| name.as_str() != plugin);
+    // A plugin the table has never seen evicts the oldest entry.
+    if last.len() >= MAX_TRACKED {
+        last.remove(0);
+    }
+    last.push((plugin.to_string(), message.to_string()));
     crate::log::warning("plugin", message);
+}
+
+/// The two name collisions a spawn refuses, over one registry snapshot.
+///
+/// The spawn body runs this twice: on the snapshot the caller listed, and
+/// again under the lock once the mcp hook has run outside it, so the
+/// check-then-create sequence stays one transaction.
+fn check_spawn_collisions(existing: &[Worker], name: &str, session: &str) -> Result<(), String> {
+    if existing.iter().any(|a| &*a.name == name) {
+        return Err(format!("worker `{}` already exists", name));
+    }
+    if let Some(occupant) = existing.iter().find(|a| &*a.session == session) {
+        return Err(format!(
+            "session `{}` is already used by `{}`; choose a more distinctive name",
+            display_safe(session, false),
+            display_safe(&occupant.name, false)
+        ));
+    }
+    Ok(())
 }
 
 pub fn spawn(
@@ -1477,7 +1511,8 @@ pub fn spawn(
 /// `spawn_team` lists once for the whole batch and hands the same slice to
 /// every member, so a team of M costs one parse instead of M+1. The caller
 /// passes the lock it took before the listing; the body drops it at the same
-/// two points `spawn` always did, so the launch never runs under the flock.
+/// three points `spawn` always did, so neither the mcp hook nor the launch
+/// ever runs under the flock.
 fn spawn_with_existing(
     root: &Path,
     cfg: &Config,
@@ -1500,16 +1535,7 @@ fn spawn_with_existing(
             session
         ));
     }
-    if existing.iter().any(|a| &*a.name == name) {
-        return Err(format!("worker `{}` already exists", name));
-    }
-    if let Some(occupant) = existing.iter().find(|a| *a.session == session) {
-        return Err(format!(
-            "session `{}` is already used by `{}`; choose a more distinctive name",
-            display_safe(&session, false),
-            display_safe(&occupant.name, false)
-        ));
-    }
+    check_spawn_collisions(existing, name, &session)?;
     if tmux.has_session(&session) {
         return Err(format!(
             "tmux session `{}` already exists but is not tracked; close it or choose another name",
@@ -1586,6 +1612,12 @@ fn spawn_with_existing(
         });
     }
 
+    // `hooks.mcp` is an external process: it must not run under the flock, or
+    // a slow plugin queues every registry writer behind it. The lock goes for
+    // the wiring and comes back for the record, and the collisions are
+    // re-checked under it so the check-then-create sequence stays one
+    // transaction.
+    drop(lock);
     let mcp = crate::mcpconfig::setup_for(
         root,
         cfg,
@@ -1596,6 +1628,9 @@ fn spawn_with_existing(
         tmux.socket(),
         &mx_tools,
     )?;
+    let lock = crate::registry::lock(root)?;
+    let existing = crate::registry::list(root)?;
+    check_spawn_collisions(&existing, name, &session)?;
     let mut plan = kind.driver().spawn_plan(&crate::harness::HarnessCtx {
         worker: name,
         parent: &parent,
@@ -1607,9 +1642,11 @@ fn spawn_with_existing(
         resume: request.resume,
         fresh: request.fresh,
     })?;
-    // A plugin named after the harness takes over the launch argv.
+    // A plugin named after the harness adds arguments to the launch argv: the
+    // driver's own flags (`--session-dir`, `--socket`) must survive, or a
+    // resumed worker would not find its session.
     if let Some(args) = hook_args {
-        plan.args = args;
+        plan.args.extend(args);
     }
     let command_args = [mcp.args.clone(), plan.args].concat();
     let prime_file_text = prime_session_file
@@ -3599,7 +3636,7 @@ pub(crate) fn refresh_statuses_full(
                         set_health(worker, pane, now);
                         continue;
                     }
-                    Err(e) => warn_status_hook_once(&e),
+                    Err(e) => warn_status_hook_once(&plugin.name, &e),
                 }
             }
         }

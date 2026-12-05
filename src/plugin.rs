@@ -12,19 +12,19 @@
 //! duplicate name inside one directory is an error, because the caller cannot
 //! tell which of the two it would run.
 //!
-//! The module depends on [`crate::config`] for the TOML subset, [`crate::util`]
-//! for paths, versions and display sanitizing, and [`crate::log`] to report
-//! warnings; nothing else.
+//! The module depends on [`crate::config`] for the TOML subset and
+//! [`crate::util`] for paths, versions and display sanitizing; nothing else.
+//! A broken manifest is a warning in [`Registry::warnings`], which
+//! [`crate::config::Config::load`] reports; nothing here prints.
 
 use crate::config;
-use crate::log;
 use crate::util;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Version of the manifest schema this build reads.
 ///
@@ -42,10 +42,12 @@ pub const CAPS: &[&str] = &["STATUS", "ARGV"];
 
 /// Verbs a plugin may never replace.
 ///
-/// These commands move, kill or rewire sessions, or define the plugin surface
-/// itself; a plugin that shadows one of them would make the transaction
-/// impossible to reason about, so `replaces` naming one is refused.
+/// Every verb `main` dispatches is listed, not only the ones that move or kill
+/// sessions: a plugin named `config` or `status` would load, list and validate
+/// perfectly, then never run, because the core arm answers first. `replaces`
+/// naming one of these is refused for the same reason.
 pub const PROTECTED_VERBS: &[&str] = &[
+    // Sessions: moving, killing, reattaching.
     "spawn",
     "new",
     "restart",
@@ -55,11 +57,46 @@ pub const PROTECTED_VERBS: &[&str] = &[
     "restore",
     "worker",
     "workers",
+    "list",
+    "ls",
+    "open",
+    "attach",
+    "go",
+    "send",
+    "message",
+    "capture",
+    "tail",
+    "read",
+    "wait",
+    "status",
+    "back",
+    "home",
+    // The surfaces themselves.
     "tui",
     "dashboard",
     "plugins",
     "plugin",
+    "config",
+    "mcp",
+    "doctor",
+    "install",
+    "init",
     "help",
+    // Reading the machine.
+    "log",
+    "logs",
+    "history",
+    "master",
+    "models",
+    "objective",
+    "objectives",
+    "feedback",
+    "feedbacks",
+    "lock",
+    "orchestrator-prompt",
+    "prompt",
+    "orchestrator-skill",
+    "supervision",
 ];
 
 /// What a plugin is mounted as.
@@ -419,14 +456,12 @@ pub fn version_at_least(engines: &str, have: &str) -> bool {
 
 /// `mx plugins list`: one line per enabled plugin, or a JSON document.
 ///
-/// Warnings are reported through [`log::warning`] first, so a skipped plugin
-/// is visible before the table that omits it. The JSON shape is a contract:
-/// keys in this order, one object per enabled plugin.
+/// The registry's warnings are reported by [`crate::config::Config::load`],
+/// which every command runs first, so a skipped plugin is visible before the
+/// table that omits it. The JSON shape is a contract: keys in this order, one
+/// object per enabled plugin.
 pub fn list(root: &Path, json: bool) -> Result<i32, String> {
     let registry = load(root)?;
-    for warning in &registry.warnings {
-        log::warning("plugin", warning);
-    }
     let enabled: Vec<&Plugin> = registry.plugins.iter().filter(|p| p.enabled).collect();
     if json {
         let mut out = String::from("{\"plugins\":[");
@@ -511,9 +546,6 @@ pub fn list(root: &Path, json: bool) -> Result<i32, String> {
 /// error naming the plugins that do exist.
 pub fn show(root: &Path, name: &str) -> Result<i32, String> {
     let registry = load(root)?;
-    for warning in &registry.warnings {
-        log::warning("plugin", warning);
-    }
     let plugin = match registry.get(name) {
         Some(plugin) => plugin,
         None => {
@@ -670,6 +702,13 @@ fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
 const PANEL_MAX_LINES: usize = 64;
 /// Cap on the bytes one panel read touches, stdout and stderr alike.
 const PANEL_MAX_BYTES: u64 = 8 << 10;
+/// How long one panel may run before it is killed.
+const PANEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a panel that is still running is polled.
+const PANEL_POLL: Duration = Duration::from_millis(10);
+/// How long a reader thread gets to hand over what it read once the child is
+/// gone. Bounded, because a grandchild holding the pipe must not hold the tick.
+const PANEL_READ_GRACE: Duration = Duration::from_millis(100);
 
 /// One panel's latest output, ready to draw.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -738,9 +777,12 @@ impl PanelCache {
 /// Run one panel plugin once and read what it printed.
 ///
 /// stdout is capped at [`PANEL_MAX_BYTES`] and [`PANEL_MAX_LINES`] lines, and
-/// stderr is drained on its own thread so a chatty plugin cannot fill the pipe
-/// and wedge the read. Every failure path returns a `PanelData` with an
-/// `error`: a panel that cannot run is drawn as a problem, never as a panic.
+/// stdout and stderr are each drained on their own thread so a chatty plugin
+/// cannot fill a pipe and wedge the read. The whole run is bounded by
+/// [`PANEL_TIMEOUT`]: a panel that outlives it is killed and reaped, and the
+/// reader threads are left to finish on their own. Every failure path returns
+/// a `PanelData` with an `error`: a panel that cannot run is drawn as a
+/// problem, never as a panic.
 fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
     let mut data = PanelData {
         name: plugin.name.clone(),
@@ -770,21 +812,44 @@ fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
             return data;
         }
     };
-    let stderr = child.stderr.take().map(|err| {
+    let (stx, srx) = std::sync::mpsc::channel();
+    if let Some(err) = child.stderr.take() {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = err.take(PANEL_MAX_BYTES).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(PANEL_MAX_BYTES).read_to_end(&mut out);
+            let _ = stx.send(buf);
+        });
     }
-    let status = child.wait();
-    let stderr = stderr
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
+    // stdout is read on a thread of its own, and neither reader is ever
+    // joined: a panel that hangs, or a grandchild that inherited the pipe,
+    // must not be able to wedge the dashboard tick. Each reader sends what it
+    // read once its pipe closes; the receives below are bounded.
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(PANEL_MAX_BYTES).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    }
+    let deadline = Instant::now() + PANEL_TIMEOUT;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(PANEL_POLL),
+            Ok(None) => {
+                // The panel never returned: kill it, then reap it, so no
+                // zombie is left behind.
+                timed_out = true;
+                let _ = child.kill();
+                break child.wait();
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let out = rx.recv_timeout(PANEL_READ_GRACE).unwrap_or_default();
+    let stderr = srx.recv_timeout(PANEL_READ_GRACE).unwrap_or_default();
     data.lines = String::from_utf8_lossy(&out)
         .lines()
         .take(PANEL_MAX_LINES)
@@ -793,15 +858,19 @@ fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
     while data.lines.last().is_some_and(|line| line.is_empty()) {
         data.lines.pop();
     }
-    match status {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            data.error = Some(match status.code() {
-                Some(code) => format!("exit {code}"),
-                None => "killed by a signal".to_string(),
-            });
+    if timed_out {
+        data.error = Some("timed out".to_string());
+    } else {
+        match status {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                data.error = Some(match status.code() {
+                    Some(code) => format!("exit {code}"),
+                    None => "killed by a signal".to_string(),
+                });
+            }
+            Err(e) => data.error = Some(format!("wait: {e}")),
         }
-        Err(e) => data.error = Some(format!("wait: {e}")),
     }
     if data.error.is_none() {
         let stderr = String::from_utf8_lossy(&stderr);

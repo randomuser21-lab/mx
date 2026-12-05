@@ -28,8 +28,8 @@ mod worker;
 use crate::commands::{
     cmd_approve, cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_deny,
     cmd_doctor, cmd_feedback, cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
-    cmd_lock, cmd_log, cmd_messages, cmd_models, cmd_objective, cmd_open, cmd_prune, cmd_restart,
-    cmd_restore, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
+    cmd_lock, cmd_log, cmd_mcp_install, cmd_messages, cmd_models, cmd_objective, cmd_open,
+    cmd_prune, cmd_restart, cmd_restore, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
     cmd_submit_result, cmd_wait, enforce_objective_policy, enforce_worker_policy,
 };
 use crate::config::Config;
@@ -141,6 +141,13 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     // `mx --root DIR --version` should not get "unknown command".
     if rest.first().is_some_and(|a| a == "--version" || a == "-V") {
         println!("mx {}", util::version());
+        return Ok(0);
+    }
+    // `mx --root DIR help [COMMAND]` is the help page, not a verb: the
+    // catch-all below would read `help` as a plugin or an external command.
+    if rest.first().is_some_and(|a| a == "help") {
+        let page = command_help(&command_path(&rest[1..])).unwrap_or_else(|| HELP.to_string());
+        print!("{}", page);
         return Ok(0);
     }
     // After the command, still honour --root/--socket for subcommands that do
@@ -379,46 +386,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         "mcp" => {
             if tail.first().is_some_and(|c| c == "install") {
                 enforce_worker_policy(&root, "install", &[])?;
-                let mut failed = 0;
                 // A harness whose binary is not on PATH is reported `missing` and
-                // never wired: `mcpconfig::install` already refused to run its
-                // setup (that would write a user-level file for a harness that
+                // never wired: the plugin-aware setup already refused to run its
+                // hooks (that would write a user-level file for a harness that
                 // cannot run), so `ready` below means real wiring.
-                for (name, result) in mcpconfig::install(&root, &cfg) {
-                    match result {
-                        Ok(setup) if setup.args.is_empty() && setup.files.is_empty() => {
-                            println!(
-                                "mcp         {:<8} not supported yet",
-                                util::display_safe(&name, false)
-                            );
-                        }
-                        Ok(setup) => println!(
-                            "mcp         {:<8} ready{} ({} file(s))",
-                            util::display_safe(&name, false),
-                            if setup.args.is_empty() {
-                                " via project config"
-                            } else {
-                                " via launch args"
-                            },
-                            setup.files.len()
-                        ),
-                        Err(e) if e.ends_with("(skipped)") => println!(
-                            "mcp         {:<8} missing (skipped)",
-                            util::display_safe(&name, false)
-                        ),
-                        Err(e) => {
-                            println!(
-                                "mcp         {:<8} failed: {}",
-                                util::display_safe(&name, false),
-                                util::display_safe(&e, false)
-                            );
-                            failed += 1;
-                        }
-                    }
-                }
-                if failed > 0 {
-                    return Err(format!("{} harness(es) could not be configured", failed));
-                }
+                cmd_mcp_install(&root, &cfg)?;
                 Ok(0)
             } else if let Some(other) = unknown_mcp_arg(tail) {
                 // `mx mcp` with no argument is the stdio server, but a typo
@@ -457,8 +429,14 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         }
         other => {
             // A configured plugin that adds a verb runs here, with the tail
-            // passed through untouched: the plugin owns its own argv.
-            if let Some(found) = cfg.plugins.get(other) {
+            // passed through untouched: the plugin owns its own argv. A
+            // disabled plugin is inert, so it must not answer either.
+            if let Some(found) = cfg
+                .plugins
+                .plugins
+                .iter()
+                .find(|p| p.enabled && p.name == other)
+            {
                 let runs = found.kind == plugin::Kind::Cli
                     || (found.kind == plugin::Kind::Hook && !found.command.is_empty());
                 if runs {
@@ -500,10 +478,13 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 util::display_safe(other, false),
                 HELP
             );
+            // The same set `mx plugins list` prints: a disabled plugin is not
+            // an available verb, so naming it here would be a dead end.
             let configured: Vec<&str> = cfg
                 .plugins
                 .plugins
                 .iter()
+                .filter(|p| p.enabled)
                 .map(|p| p.name.as_str())
                 .collect();
             if !configured.is_empty() {
@@ -519,35 +500,37 @@ const PLUGINS_USAGE: &str = "usage: mx plugins list [--json] | validate <fichier
 
 /// `mx plugins list|validate|show`: the plugin registry surface.
 ///
-/// The first `--json` is consumed here instead of being passed on, so the
-/// module keeps positional signatures while the CLI keeps the flag shape the
-/// other read commands use. Everything else is positional: `list` takes no
-/// argument, `validate` one manifest path, `show` one plugin name.
+/// Every option is validated here, the way the rest of the CLI does: `--json`
+/// belongs to `list` alone, and a free argument or an unknown flag is a usage
+/// error rather than a positional that happens to fit.
 fn plugin_cli(root: &Path, tail: &[String]) -> Result<i32, String> {
-    let mut json = false;
-    let mut args: Vec<&str> = Vec::with_capacity(tail.len());
-    for arg in tail {
-        if arg == "--json" && !json {
-            json = true;
-        } else {
-            args.push(arg.as_str());
-        }
-    }
-    match args.as_slice() {
-        [] => Err(PLUGINS_USAGE.to_string()),
-        ["list", ..] => plugin::list(root, json),
-        ["validate", path] => {
-            let p = plugin::validate(Path::new(path))?;
-            // Both fields come from a manifest file, so they are terminal text
-            // like any other config value.
-            println!(
-                "ok: {} ({})",
-                util::display_safe(&p.name, false),
-                util::display_safe(p.kind.as_str(), false)
-            );
-            Ok(0)
-        }
-        ["show", name] => plugin::show(root, name),
+    let Some((verb, rest)) = tail.split_first() else {
+        return Err(PLUGINS_USAGE.to_string());
+    };
+    match verb.as_str() {
+        "list" => match rest {
+            [] => plugin::list(root, false),
+            [flag] if flag == "--json" => plugin::list(root, true),
+            _ => Err(PLUGINS_USAGE.to_string()),
+        },
+        "validate" => match rest {
+            [path] => {
+                let p = plugin::validate(Path::new(path))?;
+                // Both fields come from a manifest file, so they are terminal
+                // text like any other config value.
+                println!(
+                    "ok: {} ({})",
+                    util::display_safe(&p.name, false),
+                    util::display_safe(p.kind.as_str(), false)
+                );
+                Ok(0)
+            }
+            _ => Err(PLUGINS_USAGE.to_string()),
+        },
+        "show" => match rest {
+            [name] => plugin::show(root, name),
+            _ => Err(PLUGINS_USAGE.to_string()),
+        },
         _ => Err(PLUGINS_USAGE.to_string()),
     }
 }

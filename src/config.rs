@@ -529,6 +529,12 @@ impl Config {
             cfg.apply(layer);
         }
         let plugins = crate::plugin::load(project_root)?;
+        // A broken manifest must not be silent: `mx config` and `mx doctor`
+        // are how a user diagnoses a plugin that never loaded, and the
+        // registry's warnings are the only record of why.
+        for warning in &plugins.warnings {
+            crate::log::warning("plugin", warning);
+        }
         for p in plugins.of_kind(crate::plugin::Kind::Harness) {
             let harness = Harness {
                 label: p.description.clone(),
