@@ -638,6 +638,12 @@ fn prune_dry_run_leaves_the_file_alone() {
         &env,
     );
     assert!(ok, "{err}");
+    // The whole stdout must be one JSON object: no human `would drop` line
+    // before it, or a JSON reader chokes.
+    let trimmed = out.trim();
+    assert!(trimmed.starts_with('{') && trimmed.ends_with('}'), "{out}");
+    assert_eq!(trimmed.lines().count(), 1, "extra text around JSON: {out}");
+    assert!(!out.contains("would drop"), "{out}");
     assert!(out.contains("\"kept\":1"), "{out}");
     assert!(out.contains("\"dropped\":1"), "{out}");
     assert_eq!(fs::read_to_string(&file).unwrap(), before);
