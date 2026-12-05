@@ -4070,7 +4070,7 @@ pub fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
     let workers = crate::registry::list(root)?;
     let mut out = Vec::new();
     for worker in workers {
-        if matches!(&*worker.status, "killed" | "done" | "paused") {
+        if is_terminal_status(&worker.status) {
             continue;
         }
         let handle = tmux_for(&worker);
@@ -4102,7 +4102,7 @@ pub fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
                 _ => continue,
             }
         };
-        if matches!(&*current.status, "killed" | "done" | "paused") {
+        if is_terminal_status(&current.status) {
             continue;
         }
         let result =
