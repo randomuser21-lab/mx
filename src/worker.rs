@@ -3463,7 +3463,7 @@ pub fn adopt_prime_identities(
     root: &Path,
     cfg: &Config,
     workers: &mut [Worker],
-    snapshots: &std::collections::HashMap<String, crate::prime::Snapshot>,
+    snapshots: &std::collections::HashMap<String, std::sync::Arc<crate::prime::Snapshot>>,
 ) {
     let mut claimed = claimed_prime_ids(root, "");
     for worker in workers.iter() {
@@ -3729,7 +3729,8 @@ pub(crate) fn refresh_statuses_full(
     }
     // One snapshot per harness: an alias may point at a different daemon
     // than the built-in Prime one, so a single roster reads the wrong one.
-    let mut prime_snapshots: HashMap<String, crate::prime::Snapshot> = HashMap::new();
+    let mut prime_snapshots: HashMap<String, std::sync::Arc<crate::prime::Snapshot>> =
+        HashMap::new();
     let mut warning = tmux_warning;
     if let Some(cfg) = cfg {
         let mut harnesses: Vec<String> = workers
@@ -3873,7 +3874,10 @@ fn pane_activity(
 /// Load the Prime roster for a worker's own harness. Two aliases can point
 /// at two different daemons, so a single snapshot for the whole project
 /// would read (and later stop) the wrong installation.
-pub fn prime_snapshot(cfg: &Config, harness_name: &str) -> Option<crate::prime::Snapshot> {
+pub fn prime_snapshot(
+    cfg: &Config,
+    harness_name: &str,
+) -> Option<std::sync::Arc<crate::prime::Snapshot>> {
     let harness = cfg.harness(harness_name)?;
     Some(crate::prime::snapshot(harness))
 }
@@ -4433,7 +4437,8 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
     };
     // Snapshots are keyed by the worker harness: an alias may point at a
     // different daemon than the built-in `prime`.
-    let mut prime_snapshots: HashMap<String, Option<crate::prime::Snapshot>> = HashMap::new();
+    let mut prime_snapshots: HashMap<String, Option<std::sync::Arc<crate::prime::Snapshot>>> =
+        HashMap::new();
     if let Some(cfg) = prime_cfg.as_ref() {
         for w in known.iter().filter(|w| wants_prime(w)) {
             prime_snapshots
