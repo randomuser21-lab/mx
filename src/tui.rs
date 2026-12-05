@@ -346,10 +346,17 @@ struct TreeRow {
     is_last: bool,
 }
 
+/// Case-insensitive substring test with no allocation: a windowed search that
+/// ASCII-case-folds each candidate slice with `eq_ignore_ascii_case`. `needle`
+/// must be non-empty.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    h.len() >= n.len() && (0..=h.len() - n.len()).any(|i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
 /// Case-insensitive substring test over the fields a user would search by:
-/// name, harness, status and task text. One allocation per field per call is
-/// fine because this only runs while a filter is active — the unfiltered
-/// 1000-worker path never pays for it.
+/// name, harness, status and task text. Allocation-free: the unfiltered
+/// 1000-worker path never pays for it, and neither does the filtered one.
 fn matches_filter(worker: &Worker, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -361,7 +368,7 @@ fn matches_filter(worker: &Worker, needle: &str) -> bool {
         &*worker.task,
     ]
     .iter()
-    .any(|field| field.to_lowercase().contains(needle))
+    .any(|field| contains_ignore_ascii_case(field, needle))
 }
 
 /// Indices of the workers passing the filter, in list order. `None` when no
@@ -370,14 +377,13 @@ fn shown_indices(app: &App) -> Option<Vec<usize>> {
     if app.filter.text.is_empty() {
         return None;
     }
-    // Lowercase the needle once, not once per worker: at N=1000 the old
-    // per-call `to_lowercase` was a thousand short Strings per frame.
-    let needle = app.filter.text.to_lowercase();
+    // Pass the raw needle: `matches_filter` case-folds both sides without
+    // allocating, so there is nothing to pre-lowercase here.
     Some(
         app.workers
             .iter()
             .enumerate()
-            .filter(|(_, w)| matches_filter(w, &needle))
+            .filter(|(_, w)| matches_filter(w, &app.filter.text))
             .map(|(i, _)| i)
             .collect(),
     )
