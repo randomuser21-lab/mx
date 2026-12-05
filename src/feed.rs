@@ -145,10 +145,14 @@ impl Counter {
                 grew,
             });
         }
-        if self.counted.len() != workers.len() {
-            self.counted
-                .retain(|_, channels| channels.seen == generation);
-        }
+        // Always evict by generation, not only when the lengths disagree: a
+        // registry of constant size with name churn (kill + spawn) keeps
+        // `counted.len() == workers.len()` while a dead entry lingers, so a
+        // length guard would let the memo grow without bound. The retain is
+        // O(registry) and keeps the memo the size of the registry, not its
+        // history.
+        self.counted
+            .retain(|_, channels| channels.seen == generation);
         self.read += cost.bytes_read;
         self.cost = cost;
         feed
@@ -505,6 +509,33 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let feed = Counter::new().scan(&tmp, &[w]);
         assert_eq!(feed[0].lines, 0);
+    }
+
+    /// A registry of constant size with name churn (kill one, spawn one) keeps
+    /// `counted.len() == workers.len()` every pass, so the old length guard
+    /// never fired and dead entries accumulated without bound. The memo must
+    /// stay the size of the registry, not its history.
+    #[test]
+    fn name_churn_at_constant_size_does_not_grow_the_memo() {
+        let tmp = crate::util::TempRoot::new("churn");
+        let mut counter = Counter::new();
+        for i in 0..8 {
+            let w = worker(&tmp, &format!("worker-{}", i));
+            counter.scan(&tmp, std::slice::from_ref(&w));
+        }
+        assert_eq!(counter.counted.len(), 1, "only the last name is ever live");
+
+        // Steady state: two live names, one dies and one is born each pass.
+        let a = worker(&tmp, "a");
+        let b = worker(&tmp, "b");
+        counter.scan(&tmp, &[a.clone(), b.clone()]);
+        for i in 0..50 {
+            let fresh = worker(&tmp, &format!("fresh-{}", i));
+            let live = if i % 2 == 0 { &a } else { &b };
+            counter.scan(&tmp, std::slice::from_ref(live));
+            counter.scan(&tmp, &[live.clone(), fresh]);
+        }
+        assert_eq!(counter.counted.len(), 2, "the memo tracks the registry, not history");
     }
 
     #[test]
