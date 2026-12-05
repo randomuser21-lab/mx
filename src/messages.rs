@@ -464,6 +464,34 @@ fn pid_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{}", pid)).exists()
 }
 
+/// A claim at least this old is treated as abandoned even when its pid is
+/// still alive. A crashed owner's pid can be recycled by an unrelated process,
+/// which would otherwise strand the claim forever; the age check reclaims it.
+/// A live claim never reaches this age: its ctime is the rename that created
+/// it, and a drain is bounded and finishes in well under a second.
+const STALE_CLAIM_AGE_SECS: u64 = 60;
+
+/// Whether a `.draining-<pid>-<idx>` claim is abandoned: its owner is gone, or
+/// the claim is old enough that a recycled pid can no longer vouch for it.
+fn claim_is_stale(pid: u32, age_secs: u64) -> bool {
+    !pid_alive(pid) || age_secs > STALE_CLAIM_AGE_SECS
+}
+
+/// Seconds since the claim's inode last changed. `rename` sets a file's ctime
+/// to the moment it is claimed, so this is the claim's age even when the queue
+/// it came from was last written long ago (which an mtime would misreport).
+fn claim_age_secs(claimed: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(claimed) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(meta.ctime());
+    (now - meta.ctime()).max(0) as u64
+}
+
 /// Reclaim `.{queue}.draining-{pid}-{idx}` files whose owning process is dead
 /// back to their queue path, so a crash mid-drain does not strand messages.
 /// The drain holds the project lock, so any claim still owned by a live pid is
@@ -492,7 +520,7 @@ fn reclaim_stale_draining(dir: &Path) {
         let Ok(pid) = pid.parse::<u32>() else {
             continue;
         };
-        if pid_alive(pid) {
+        if !claim_is_stale(pid, claim_age_secs(&claimed)) {
             continue;
         }
         let target = dir.join(base);
@@ -689,6 +717,18 @@ mod tests {
         let mut rotated = log_path(root, name).as_os_str().to_owned();
         rotated.push(".1");
         PathBuf::from(rotated)
+    }
+
+    #[test]
+    fn a_claim_is_stale_when_its_pid_is_dead_or_too_old() {
+        let alive = std::process::id();
+        let dead = 999_999_999u32;
+        // Dead owner: stale regardless of age.
+        assert!(claim_is_stale(dead, 0));
+        // Live owner, fresh claim: not stale (nominal behaviour unchanged).
+        assert!(!claim_is_stale(alive, 0));
+        // Live owner but the claim is old: a recycled pid must not strand it.
+        assert!(claim_is_stale(alive, STALE_CLAIM_AGE_SECS + 1));
     }
 
     fn append_two(root: &Path, name: &str) {
