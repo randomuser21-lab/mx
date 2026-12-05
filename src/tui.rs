@@ -669,15 +669,15 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         Screen::Browse => handle_browse_key(app, key),
         Screen::ConfirmKill(ref name) => {
             let name = name.clone();
-            handle_confirm_kill_key(app, &name, key)
+            handle_confirm_key(app, &name, key, Action::Kill, true)
         }
         Screen::ConfirmRestart(ref name) => {
             let name = name.clone();
-            handle_confirm_restart_key(app, &name, key)
+            handle_confirm_key(app, &name, key, Action::Restart, true)
         }
         Screen::ConfirmDelete(ref name) => {
             let name = name.clone();
-            handle_confirm_delete_key(app, &name, key)
+            handle_confirm_key(app, &name, key, Action::Delete, false)
         }
         Screen::New(_) => handle_new_form_key(app, key, form_visible),
         Screen::Log => handle_log_key(app, key),
@@ -803,51 +803,27 @@ fn handle_browse_key(app: &mut App, key: Key) -> Option<Action> {
     }
 }
 
-/// Confirm-kill overlay: y confirms, the dismiss keys back out.
-fn handle_confirm_kill_key(app: &mut App, name: &str, key: Key) -> Option<Action> {
-    match key {
-        Key::Char('y') | Key::Char('Y') | Key::Enter => {
-            let n = name.to_string();
-            app.screen = Screen::Browse;
-            Some(Action::Kill(n))
-        }
-        Key::Esc | Key::Char('n') | Key::Char('N') | Key::CtrlC => {
-            app.screen = Screen::Browse;
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Confirm-restart overlay: y confirms, the dismiss keys back out.
-fn handle_confirm_restart_key(app: &mut App, name: &str, key: Key) -> Option<Action> {
-    match key {
-        Key::Char('y') | Key::Char('Y') | Key::Enter => {
-            let n = name.to_string();
-            app.screen = Screen::Browse;
-            Some(Action::Restart(n))
-        }
-        Key::Esc | Key::Char('n') | Key::Char('N') | Key::CtrlC => {
-            app.screen = Screen::Browse;
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Confirm-delete overlay: y confirms, the dismiss keys back out.
-fn handle_confirm_delete_key(app: &mut App, name: &str, key: Key) -> Option<Action> {
-    match key {
-        Key::Char('y') | Key::Char('Y') => {
-            let n = name.to_string();
-            app.screen = Screen::Browse;
-            Some(Action::Delete(n))
-        }
-        Key::Esc | Key::Char('n') | Key::Char('N') | Key::CtrlC => {
-            app.screen = Screen::Browse;
-            None
-        }
-        _ => None,
+/// Confirm overlay (kill / restart / delete): y confirms, the dismiss keys back
+/// out. `action` builds the resulting variant; `enter_confirms` is false for
+/// delete, where Enter is a no-op.
+fn handle_confirm_key(
+    app: &mut App,
+    name: &str,
+    key: Key,
+    action: fn(String) -> Action,
+    enter_confirms: bool,
+) -> Option<Action> {
+    let confirms =
+        matches!(key, Key::Char('y') | Key::Char('Y')) || (enter_confirms && key == Key::Enter);
+    if confirms {
+        let n = name.to_string();
+        app.screen = Screen::Browse;
+        Some(action(n))
+    } else if matches!(key, Key::Esc | Key::Char('n') | Key::Char('N') | Key::CtrlC) {
+        app.screen = Screen::Browse;
+        None
+    } else {
+        None
     }
 }
 
