@@ -266,17 +266,17 @@ pub fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
     // costs nothing to check; only a registry that gained or lost a record pays
     // the sweep.
     let unchanged =
-        app.feed.len() == feed.len() && feed.iter().all(|entry| app.feed.contains_key(&entry.name));
+        app.feed.len() == feed.len() && feed.iter().all(|entry| app.feed.contains_key(&*entry.name));
     if !unchanged {
-        let live: HashSet<&str> = feed.iter().map(|entry| entry.name.as_str()).collect();
+        let live: HashSet<&str> = feed.iter().map(|entry| &*entry.name).collect();
         app.feed.retain(|name, _| live.contains(name.as_str()));
         app.seen.retain(|name, _| live.contains(name.as_str()));
     }
     for entry in feed {
-        match app.feed.get_mut(&entry.name) {
+        match app.feed.get_mut(&*entry.name) {
             Some(lines) => *lines = entry.lines,
             None => {
-                app.feed.insert(entry.name.clone(), entry.lines);
+                app.feed.insert(entry.name.to_string(), entry.lines);
             }
         }
     }
@@ -2050,7 +2050,7 @@ mod tests {
 
     fn feed_of(name: &str, lines: u64) -> crate::feed::Feed {
         crate::feed::Feed {
-            name: name.to_string(),
+            name: name.into(),
             lines,
             grew: false,
         }
