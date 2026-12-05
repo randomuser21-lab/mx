@@ -922,6 +922,17 @@ fn parse_file(path: &Path) -> Result<Layer, String> {
 }
 
 fn parse(content: &str) -> Result<Layer, String> {
+    parse_inner(content, false)
+}
+
+/// Parse a plugin manifest, whose root keys describe the plugin. A
+/// `config.toml` goes through [`parse`], which rejects root keys instead of
+/// silently swallowing them into the plugin layer.
+fn parse_manifest(content: &str) -> Result<Layer, String> {
+    parse_inner(content, true)
+}
+
+fn parse_inner(content: &str, allow_root_keys: bool) -> Result<Layer, String> {
     let mut layer = Layer::default();
     let mut section = Section::Root;
     let mut pending: Option<(usize, String)> = None;
@@ -942,7 +953,7 @@ fn parse(content: &str) -> Result<Layer, String> {
                 let (_, assignment) = split_line(&joined);
                 let (key, value) = assignment
                     .ok_or_else(|| format!("line {}: expected key = value", start_line))?;
-                apply_value(&mut layer, &section, key, value, start_line)?;
+                apply_value(&mut layer, &section, key, value, start_line, allow_root_keys)?;
             }
             continue;
         }
@@ -995,7 +1006,7 @@ fn parse(content: &str) -> Result<Layer, String> {
             pending = Some((line_no, line.to_string()));
             continue;
         }
-        apply_value(&mut layer, &section, key, value, line_no)?;
+        apply_value(&mut layer, &section, key, value, line_no, allow_root_keys)?;
     }
     if let Some((line_no, _)) = pending {
         return Err(format!("line {}: unterminated array", line_no));
@@ -1033,6 +1044,7 @@ fn apply_value(
     raw_key: &str,
     value: &str,
     line_no: usize,
+    allow_root_keys: bool,
 ) -> Result<(), String> {
     let key = unquote(raw_key.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
     // Each helper parses `value` and tags any error with its line, so the match
@@ -1131,6 +1143,16 @@ fn apply_value(
             }
         }
         Section::Root => {
+            // A config.toml has no root keys: they belong to a plugin manifest.
+            // Reject them loudly instead of swallowing them into `layer.plugin`,
+            // where `apply` never reads them.
+            if !allow_root_keys {
+                return Err(format!(
+                    "line {}: key `{}` is not valid at the root of config.toml (root keys belong to a plugin manifest; use [general] or [harnesses.NAME])",
+                    line_no,
+                    display_safe(&key, false)
+                ));
+            }
             let p = &mut layer.plugin;
             match key.as_str() {
                 "name" => p.name = Some(string(value)?),
@@ -1200,7 +1222,7 @@ fn apply_value(
 /// Parse a plugin manifest: a flat TOML document whose root keys describe the
 /// plugin, `kind` required. Everything else is left to `plugin::validate`.
 pub(crate) fn parse_plugin(content: &str) -> Result<crate::plugin::Plugin, String> {
-    let layer = parse(content)?.plugin;
+    let layer = parse_manifest(content)?.plugin;
     let kind = match layer.kind {
         Some(k) => crate::plugin::Kind::parse(&k).ok_or_else(|| {
             format!("unknown kind `{}` (known: cli, panel, tool, harness, hook)", k)
@@ -1749,6 +1771,22 @@ mod tests {
         assert!(err.contains("[general]"), "got: {err}");
         assert!(err.contains("[harnesses.NAME]"), "got: {err}");
         assert!(err.contains("[hooks.NAME]"), "got: {err}");
+    }
+
+    #[test]
+    fn plugin_root_keys_in_a_config_are_rejected() {
+        // A config.toml has no root keys: a plugin key at the root used to be
+        // swallowed into `layer.plugin` and silently ignored by `apply`.
+        for key in ["name", "kind", "description", "command", "enabled", "mcp", "interval"] {
+            let text = format!("{key} = \"x\"\n[general]\ndefault_harness = \"claude\"\n");
+            let err = parse(&text).unwrap_err();
+            assert!(err.starts_with("line 1:"), "got: {err}");
+            assert!(err.contains(&format!("`{key}`")), "got: {err}");
+            assert!(err.contains("config.toml"), "got: {err}");
+        }
+        // The nominal config still parses: sections only, no root keys.
+        let layer = parse("[general]\ndefault_harness = \"codex\"\n").unwrap();
+        assert_eq!(layer.general.default_harness.as_deref(), Some("codex"));
     }
 
     #[test]
