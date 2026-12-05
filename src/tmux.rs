@@ -562,7 +562,7 @@ impl Tmux {
                 "-t".to_string(),
                 target.clone(),
                 "status-right".to_string(),
-                text.to_string(),
+                escape_status_text(text),
             ]);
         }
         if let Some((key, orchestrator)) = return_key {
@@ -949,6 +949,7 @@ mod tests {
     fn status_text_cannot_expand_tmux_format() {
         let out = escape_status_text("mx | returns to x#(touch /tmp/pwned) #[fg=red]\x1b[2J");
         assert!(out.contains("##("), "{out}");
+        assert!(!out.contains("x#("), "unescaped #( survived: {out}");
         assert!(out.contains("##[fg=red]"), "{out}");
         assert!(!out.contains('\x1b'), "control character survived: {out:?}");
     }
