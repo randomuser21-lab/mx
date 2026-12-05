@@ -362,13 +362,6 @@ pub struct KeyParser {
     pasting: bool,
     /// Bytes dropped since the paste started, for that bound.
     pasted: usize,
-    /// An incomplete CSI (ESC[ with no final byte) was parked in `buf` by the
-    /// previous read. A `q` arriving in the next read is a valid final byte
-    /// (0x71 is in 0x40..=0x7e), so without this the introducer would eat it
-    /// as its terminator and the dashboard would freeze with no way to quit.
-    /// The flag makes the next read abandon the parked bytes and re-parse
-    /// them as keys.
-    parked_csi: bool,
 }
 
 const PASTE_START: &[u8] = b"\x1b[200~";
@@ -379,10 +372,6 @@ const PASTE_MAX: usize = 1 << 20;
 
 impl KeyParser {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Key> {
-        // A new read ends the previous one. The ESC of a bare `ESC[` was
-        // already dropped when it was parked; clearing the flag lets the
-        // `[` and this read's bytes re-parse as keys.
-        self.parked_csi = false;
         self.buf.extend_from_slice(bytes);
         let mut keys = Vec::new();
         loop {
@@ -453,7 +442,6 @@ impl KeyParser {
                 // sequence and freeze the dashboard with no way to quit.
                 if self.buf.len() == 2 {
                     self.buf.remove(0);
-                    self.parked_csi = true;
                     return None;
                 }
                 // A real sequence split across reads: wait for the rest.
