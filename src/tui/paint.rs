@@ -68,7 +68,7 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         // The panel column takes the right of the body; the list keeps the
         // rest, so each is composed at its own width and concatenated.
         let panel_w = panel_column_width(app, width);
-        draw_agents(&mut rows, app, width - panel_w, body_height, shown);
+        draw_workers(&mut rows, app, width - panel_w, body_height, shown);
         if panel_w > 0 {
             for (offset, row) in rows.iter_mut().enumerate() {
                 let cell = panel_cell(app, offset, panel_w);
@@ -449,18 +449,18 @@ fn name_indent(depth: usize, selected: bool) -> usize {
 
 /// The list pane. Fills exactly `height` rows so the composed frame always
 /// covers the previous one, and never leaves a stale line behind.
-fn draw_agents(
+fn draw_workers(
     rows: &mut [String],
     app: &App,
     width: usize,
     height: usize,
     shown: Option<&[usize]>,
 ) {
-    draw_agents_inner(rows, app, width, height, shown);
+    draw_workers_inner(rows, app, width, height, shown);
     blank_unwritten(rows, width);
 }
 
-fn draw_agents_inner(
+fn draw_workers_inner(
     rows: &mut [String],
     app: &App,
     width: usize,
@@ -472,7 +472,7 @@ fn draw_agents_inner(
     }
     let total = app.workers.len();
     let shown_len = shown.map_or(total, <[usize]>::len);
-    draw_agents_title(rows, app, width, shown, total);
+    draw_workers_title(rows, app, width, shown, total);
 
     // The prompt bar owns the last row of the pane while it is open.
     let prompt_row = app.filtering.then_some(height.saturating_sub(1));
@@ -483,11 +483,11 @@ fn draw_agents_inner(
     };
     let visible = list_height.saturating_sub(2).max(1);
     if app.workers.is_empty() {
-        draw_agents_note(rows, width, "  press n to start a worker session");
+        draw_workers_note(rows, width, "  press n to start a worker session");
         return;
     }
     if shown_len == 0 {
-        draw_agents_note(rows, width, "  no workers match — esc clears the filter");
+        draw_workers_note(rows, width, "  no workers match — esc clears the filter");
         return;
     }
     let shown_pos = shown.map(|s| {
@@ -533,13 +533,13 @@ fn draw_agents_inner(
             break;
         }
         let i = at(pos);
-        row = draw_agents_row(
+        row = draw_workers_row(
             rows,
             row,
             last_row,
             app,
-            AgentRow {
-                agent: &app.workers[i],
+            WorkerRow {
+                worker: &app.workers[i],
                 info: tree.get(pos - start),
                 selected: i == selected,
             },
@@ -565,7 +565,7 @@ fn draw_agents_inner(
 
 /// The title row: what the pane holds, how many objectives it spans, and the
 /// active filter with its match count.
-fn draw_agents_title(
+fn draw_workers_title(
     rows: &mut [String],
     app: &App,
     width: usize,
@@ -599,7 +599,7 @@ fn draw_agents_title(
 
 /// The single hint line that stands in for the rows when there is nothing to
 /// list: no worker at all, or none matching the filter.
-fn draw_agents_note(rows: &mut [String], width: usize, note: &str) {
+fn draw_workers_note(rows: &mut [String], width: usize, note: &str) {
     let mut line = Line::new(width);
     line.push(&[MUTED], note);
     put_row(rows, 2, line);
@@ -607,29 +607,29 @@ fn draw_agents_note(rows: &mut [String], width: usize, note: &str) {
 
 /// One row's subject: the record, its place in the tree, and whether it is the
 /// selected row. Bundled so the row drawer stays within the argument limit.
-struct AgentRow<'a> {
-    agent: &'a Worker,
+struct WorkerRow<'a> {
+    worker: &'a Worker,
     info: Option<&'a TreeRow>,
     selected: bool,
 }
 
 /// One worker's row, plus the task line under it while it is selected. Returns
 /// the next free row of the pane, so the caller only advances `pos`.
-fn draw_agents_row(
+fn draw_workers_row(
     rows: &mut [String],
     row: usize,
     last_row: usize,
     app: &App,
-    entry: AgentRow<'_>,
+    entry: WorkerRow<'_>,
     width: usize,
 ) -> usize {
-    let AgentRow {
-        agent,
+    let WorkerRow {
+        worker,
         info,
         selected: is_sel,
     } = entry;
     let bg = if is_sel { SEL_BG } else { "" };
-    let status = agent.status_label();
+    let status = worker.status_label();
     let (dot, color) = status_style(status);
     // An unknown status comes straight from the record, so it can carry a
     // tab or a newline that `push_data` will render as spaces; measure the
@@ -637,25 +637,25 @@ fn draw_agents_row(
     let status = crate::util::sanitize_terminal_text(status);
     // The age is when the worker was created. `updated` moves on every status
     // write, so using it here made the column jump back to "now" each time an
-    // agent reported anything.
+    // worker reported anything.
     // `push_data` sanitizes on the way to the row, but the columns are
     // reserved from the raw text: a tab or newline in a record would
     // reserve nothing and then render as spaces.
     // A wedged harness keeps `status: "running"`, so the row says so: the
     // dot is the status, this suffix is the liveness mx derived from the
     // pane. Without it a 404 loop and a working worker look identical.
-    let health = match &agent.health {
+    let health = match &worker.health {
         crate::worker::Health::Stalled => " · stalled",
         crate::worker::Health::Error(_) => " · error",
         // The status word already reads `waiting` for an idle worker; this
         // suffix says the wait is derived from inactivity, not reported.
-        _ if agent.idle && &*agent.status == "running" => " · idle",
+        _ if worker.idle && &*worker.status == "running" => " · idle",
         _ => "",
     };
     let right = format!(
         "{} · {}{}",
-        crate::util::sanitize_terminal_text(&agent.harness),
-        human_age(agent.created),
+        crate::util::sanitize_terminal_text(&worker.harness),
+        human_age(worker.created),
         health
     );
     let mut line = Line::new(width);
@@ -680,7 +680,7 @@ fn draw_agents_row(
     // Unread channels: one marker and the line count, drawn just before
     // the right column. It is a subtraction between two maps the refresh
     // thread filled, so building a row never touches the filesystem.
-    let unread = unread_for(app, &agent.name);
+    let unread = unread_for(app, &worker.name);
     // Past four digits the exact figure stops being readable at a glance and
     // starts eating the name's room, so cap the display; the count itself
     // stays exact for the tests.
@@ -702,7 +702,7 @@ fn draw_agents_row(
     let mut name = Line::new(room);
     name.push_data(&[
         &format!("{}{}", bg, if is_sel { BOLD } else { "" })],
-        &agent.name);
+        &worker.name);
     line.append(name);
     // Show the status word, not just the dot, so a stuck or failed worker
     // is legible even without colour; error and exited rows use the
@@ -725,8 +725,8 @@ fn draw_agents_row(
         // result when the refresh thread read one: a glyph, a clipped summary
         // and the first artifact pointer. Everything external goes through
         // `push_data2`, the same sanitising path the task line uses.
-        let result = app.results.get(&*agent.name);
-        let first = agent.task.lines().next().unwrap_or("");
+        let result = app.results.get(&*worker.name);
+        let first = worker.task.lines().next().unwrap_or("");
         let mut line = Line::new(width);
         // Start the task under the name, not at a fixed three spaces:
         // margin, selection bar, one guide column per ancestor, the elbow,
