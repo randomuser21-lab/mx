@@ -979,7 +979,11 @@ fn parse(content: &str) -> Result<Layer, String> {
                     ));
                 }
             } else {
-                section = Section::Ignored;
+                return Err(format!(
+                    "line {}: unknown section [{}] (expected [general], [harnesses.NAME] or [hooks.NAME])",
+                    line_no,
+                    display_safe(inner, false)
+                ));
             }
             continue;
         }
@@ -1189,12 +1193,6 @@ fn apply_value(
                 }
             }
         }
-        Section::Ignored => {
-            return Err(format!(
-            "line {}: unknown section (expected [general] or [harnesses.NAME])",
-            line_no
-        ))
-        }
     }
     Ok(())
 }
@@ -1270,7 +1268,6 @@ enum Section {
     General,
     Harness(String),
     Hook(String),
-    Ignored,
 }
 
 /// Split one config line in a single pass: strip a trailing `#` comment
@@ -1740,6 +1737,18 @@ mod tests {
         assert_eq!(claude.args, vec!["--model", "opus"]);
         assert_eq!(claude.prompt, "");
         assert_eq!(cfg.harness("zed").unwrap().label, "Zed");
+    }
+
+    #[test]
+    fn unknown_section_is_reported_at_the_header_line() {
+        // The error must point at the `[section]` header, not the first key
+        // under it, and name the real set of valid sections.
+        let err = parse("[general]\ndefault_harness = \"codex\"\n\n[bogus]\nkey = 1\n").unwrap_err();
+        assert!(err.starts_with("line 4:"), "got: {err}");
+        assert!(err.contains("[bogus]"), "got: {err}");
+        assert!(err.contains("[general]"), "got: {err}");
+        assert!(err.contains("[harnesses.NAME]"), "got: {err}");
+        assert!(err.contains("[hooks.NAME]"), "got: {err}");
     }
 
     #[test]
