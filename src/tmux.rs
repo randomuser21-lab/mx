@@ -42,10 +42,7 @@ fn stderr_of(out: &Output) -> String {
 /// Parse the `major.minor` out of a `tmux -V` line such as `tmux 3.8`.
 /// `None` when the line does not carry a parseable version.
 fn parse_version(raw: &str) -> Option<(u32, u32)> {
-    let token = raw.split_whitespace().find(|t| t.contains('.'))?;
-    let mut parts = token.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let (major, minor, _) = crate::util::parse_version(raw)?;
     Some((major, minor))
 }
 

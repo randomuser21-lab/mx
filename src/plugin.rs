@@ -495,7 +495,7 @@ pub fn load(root: &Path) -> Result<Registry, String> {
 /// either side answers `true`: refusing to boot over an unreadable string is
 /// worse than running a plugin that might not fit.
 pub fn version_at_least(engines: &str, have: &str) -> bool {
-    match (parse_version(engines), parse_version(have)) {
+    match (util::parse_version(engines), util::parse_version(have)) {
         (Some(want), Some(have)) => have >= want,
         _ => true,
     }
@@ -715,27 +715,6 @@ fn is_slug(s: &str) -> bool {
         _ => return false,
     }
     s.len() <= 32 && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-/// The leading number of `s`, or `None` when it does not start with one.
-fn head_number(s: &str) -> Option<u32> {
-    let end = s
-        .bytes()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(s.len());
-    if end == 0 {
-        return None;
-    }
-    s[..end].parse().ok()
-}
-
-/// `(major, minor, patch)` from a version string, missing components as 0.
-fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = s.split('.');
-    let major = head_number(parts.next()?)?;
-    let minor = parts.next().and_then(head_number).unwrap_or(0);
-    let patch = parts.next().and_then(head_number).unwrap_or(0);
-    Some((major, minor, patch))
 }
 
 /// Cap on the lines one panel keeps: a panel is a glance, not a log.
