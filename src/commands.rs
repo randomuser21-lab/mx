@@ -2676,6 +2676,9 @@ fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
         let dropped: Vec<&crate::feedback::Entry> =
             entries.iter().filter(|entry| doomed(entry)).collect();
         for entry in &dropped {
+            if json {
+                continue;
+            }
             println!(
                 "would drop {}  worker={}  {}",
                 crate::log::iso8601(entry.ts),
