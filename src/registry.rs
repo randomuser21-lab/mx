@@ -708,7 +708,7 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
         .into_iter()
         .map(|at| slots[at].take().expect("a filled slot"))
         .collect();
-    // `find` and `list` both consume this order; tree order keeps children
+    // `list` consumes this order; tree order keeps children
     // next to their parent in the dashboard.
     let order = tree_order(&workers);
     if order.len() == workers.len() {
