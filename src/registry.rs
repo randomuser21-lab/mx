@@ -738,15 +738,27 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
 }
 
 pub fn find(root: &Path, name: &str) -> Result<Option<Worker>, String> {
+    Ok(find_with_listing(root, name)?.0)
+}
+
+/// Like [`find`], but on a miss also returns the listing it built, so a caller
+/// that needs the full set (for a hint) reuses it instead of parsing the
+/// registry a second time. The listing is `None` on the fast direct-read hit.
+pub fn find_with_listing(
+    root: &Path,
+    name: &str,
+) -> Result<(Option<Worker>, Option<Vec<Worker>>), String> {
     // The filename is deterministic, so the common case is one open instead of
     // parsing the whole registry. Fall back to a scan for renamed files.
     let direct = workers_dir(root).join(format!("{}.json", file_stem(name)));
     if let Ok(worker) = read_worker(&direct) {
         if &*worker.name == name {
-            return Ok(Some(worker));
+            return Ok((Some(worker), None));
         }
     }
-    Ok(list(root)?.into_iter().find(|a| &*a.name == name))
+    let known = list(root)?;
+    let found = known.iter().find(|a| &*a.name == name).cloned();
+    Ok((found, Some(known)))
 }
 
 pub fn save(root: &Path, worker: &Worker) -> Result<(), String> {
