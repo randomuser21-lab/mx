@@ -1030,4 +1030,76 @@ mod tests {
         assert!(data.error.is_none(), "{:?}", data.error);
         assert_eq!(data.lines, vec!["hi"]);
     }
+
+    /// A panel plugin with a custom name, interval and argv, for `refresh`.
+    fn panel_cfg(root: &Path, name: &str, interval: u64, argv: &[&str]) -> Plugin {
+        Plugin {
+            name: name.into(),
+            kind: Kind::Panel,
+            description: "a panel".into(),
+            command: argv.iter().map(|s| s.to_string()).collect(),
+            requires: Vec::new(),
+            enabled: true,
+            mcp: None,
+            schema_version: SCHEMA_VERSION,
+            engines: None,
+            interval,
+            hooks: Hooks::default(),
+            path: root.join("plugin.toml"),
+            origin: Origin::Project,
+        }
+    }
+
+    /// A registry holding exactly `plugins`, no warnings.
+    fn registry_of(plugins: Vec<Plugin>) -> Registry {
+        Registry {
+            plugins,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn refresh_skips_a_panel_whose_interval_has_not_elapsed() {
+        let root = util::TempRoot::new("panel-gating");
+        // The panel appends one line per run, so the file counts its runs.
+        let counter = root.path().join("runs");
+        let script = format!("echo x >> {}", counter.display());
+        let plugin = panel_cfg(root.path(), "gate", 5, &["sh", "-c", script.as_str()]);
+        let reg = registry_of(vec![plugin]);
+        let mut cache = PanelCache::default();
+
+        // First tick: `last` has no entry, so the panel is due and runs once.
+        cache.refresh(root.path(), &reg);
+        assert_eq!(cache.data().len(), 1, "first refresh must run the panel");
+        assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+
+        // The 5 s interval has not elapsed: no relaunch, but the cached entry
+        // must survive the idle tick.
+        cache.refresh(root.path(), &reg);
+        assert_eq!(cache.data().len(), 1, "an idle tick must keep the cached panel");
+        assert_eq!(
+            fs::read_to_string(&counter).unwrap().lines().count(),
+            1,
+            "a panel was re-run before its interval elapsed"
+        );
+    }
+
+    #[test]
+    fn refresh_drops_a_panel_that_vanished_from_the_registry() {
+        let root = util::TempRoot::new("panel-vanish");
+        let plugin = panel_cfg(root.path(), "gone", 5, &["true"]);
+        let mut cache = PanelCache::default();
+
+        cache.refresh(root.path(), &registry_of(vec![plugin]));
+        assert_eq!(cache.data().len(), 1, "the panel must be cached after the first refresh");
+
+        // The plugin is gone from the registry: its cached entry must be dropped,
+        // never leaked.
+        cache.refresh(root.path(), &registry_of(Vec::new()));
+        assert!(
+            cache.data().is_empty(),
+            "a vanished panel leaked its cache entry: {:?}",
+            cache.data()
+        );
+    }
 }
