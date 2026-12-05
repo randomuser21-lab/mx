@@ -154,10 +154,11 @@ impl InboxLine {
         // `write!` into a `String` is infallible.
         let _ = write!(out, "{{\"line\":{},\"json\":", self.number);
         match &self.parsed {
-            Some(value) if value.to_json().as_bytes() == self.text.as_bytes() => {
-                out.push_str(&self.text);
-            }
-            Some(value) => out.push_str(&value.to_json()),
+            // The compact form is streamed straight into `out`: for a line that
+            // was already compact this reproduces `text` byte for byte, and for a
+            // foreign one it normalizes, so no `to_json` `String` is allocated
+            // just to compare against `text`.
+            Some(value) => value.write_into(out),
             None => out.push_str("null"),
         }
         out.push('}');

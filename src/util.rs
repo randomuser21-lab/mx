@@ -350,6 +350,12 @@ pub fn char_width(ch: char) -> usize {
     if cp == 0 || ch.is_control() {
         return 0;
     }
+    // ASCII and Latin-1 printable: one column, and the common case by far.
+    // Every zero-width and wide range below starts at 0x300 or higher, so this
+    // skips ~45 range comparisons per character on the per-frame path.
+    if cp < 0x300 {
+        return 1;
+    }
     // Common combining marks and zero-width characters.
     if (0x0300..=0x036f).contains(&cp)
         || (0xfe00..=0xfe0f).contains(&cp)
