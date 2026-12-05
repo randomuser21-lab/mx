@@ -147,7 +147,14 @@ pub fn history(level: &str, message: &str) {
 }
 
 fn command_line() -> String {
-    let mut joined = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    // `args_os` + `to_string_lossy`: `std::env::args()` panics on a non-UTF8
+    // argv, and this runs on the error path (record -> history), where a panic
+    // would turn a logged failure into a dead mx.
+    let mut joined = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut clean = crate::util::display_safe(&joined, false);
     truncate(&mut clean, MAX_COMMAND);
     joined.clear();
