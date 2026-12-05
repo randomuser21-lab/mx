@@ -219,7 +219,7 @@ impl Snapshot {
                 continue;
             }
             if claimed.contains(&row.session_id)
-                || claimed.contains(&row.session_file.to_string_lossy().to_string())
+                || claimed.contains(row.session_file.to_string_lossy().as_ref())
             {
                 continue;
             }
