@@ -92,7 +92,7 @@ pub fn has_log(root: &Path, name: &str) -> bool {
 /// One delivered message, as `worker::send` records it. Every field is
 /// always written: a reader parses this shape, so a key that disappears
 /// when it is empty turns a read into a presence check.
-pub fn line(from: &str, to: &str, text: &str) -> String {
+pub fn line(to: &str, from: &str, text: &str) -> String {
     format!(
         "{{\"kind\":\"message\",\"ts\":{},\"from\":{},\"to\":{},\"text\":{}}}",
         crate::util::now_secs(),
@@ -129,7 +129,7 @@ pub fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf
     let Some(worker) = worker else {
         return Err(first);
     };
-    crate::inbox::append_line_path(&maildrop_path(&worker), &line(from, name, text))
+    crate::inbox::append_line_path(&maildrop_path(&worker), &line(name, from, text))
         .map_err(|queue| format!("{first}; queueing it failed too: {queue}"))
 }
 
@@ -143,13 +143,13 @@ pub fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf
 /// inside one would drop the earlier lines.
 const MESSAGE_LOG_MAX: u64 = 8 << 20;
 
-fn append_to(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf, String> {
-    let path = log_path(root, name);
+fn append_to(root: &Path, to: &str, from: &str, text: &str) -> Result<PathBuf, String> {
+    let path = log_path(root, to);
     // Bound the append-only log by rotation: a reader whose cursor the rename
     // left past the fresh file resets to the start, the same path
     // `read_channel` already takes for a truncated log.
     crate::inbox::rotate_past(&path, MESSAGE_LOG_MAX);
-    crate::inbox::append_line_path(&path, &line(from, name, text))
+    crate::inbox::append_line_path(&path, &line(to, from, text))
 }
 
 /// Bytes one drain pass reads from a queue before re-streaming the rest.
@@ -1024,7 +1024,7 @@ mod tests {
         let body = "x".repeat(1_500_000);
         let mut queue = String::new();
         for n in 0..3 {
-            queue.push_str(&line("child", "lead", &format!("{n}{body}")));
+            queue.push_str(&line("lead", "child", &format!("{n}{body}")));
             queue.push('\n');
         }
         fs::write(&path, &queue).unwrap();
@@ -1046,7 +1046,7 @@ mod tests {
         let lead = worker_in(&root, "lead");
         let path = maildrop_path(&child);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let whole = line("child", "lead", "done");
+        let whole = line("lead", "child", "done");
         let (complete, partial) = whole.split_at(10);
         fs::write(&path, complete).unwrap();
         assert_eq!(drain_maildrops(&root, &[child.clone(), lead.clone()], true), 0);
@@ -1128,10 +1128,10 @@ mod tests {
             path.file_name().unwrap().to_string_lossy(),
             dead_pid
         ));
-        fs::write(&claimed, format!("{}\n", line("child", "lead", "from the crash"))).unwrap();
+        fs::write(&claimed, format!("{}\n", line("lead", "child", "from the crash"))).unwrap();
         // A message queued *after* the crash: the live queue the old code
         // would have overwritten with the stale claim.
-        fs::write(&path, format!("{}\n", line("child", "lead", "after the crash"))).unwrap();
+        fs::write(&path, format!("{}\n", line("lead", "child", "after the crash"))).unwrap();
 
         // The reclaim folds the stale lines into the live queue, then the
         // pass delivers both: nothing is lost.
@@ -1153,7 +1153,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         // A read-only child queues a message to its parent, which is not in
         // the subtree slice a `mx worker children` pass holds.
-        fs::write(&path, format!("{}\n", line("child", "lead", "status?"))).unwrap();
+        fs::write(&path, format!("{}\n", line("lead", "child", "status?"))).unwrap();
 
         // Partial pass (complete = false): the line is requeued, not dropped.
         assert_eq!(drain_maildrops(&root, std::slice::from_ref(&child), false), 0);
