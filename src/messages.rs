@@ -159,11 +159,22 @@ const MAILDROP_READ_CAP: usize = 4 << 20;
 /// worker can write. The host moves each line into the recipient's
 /// log (`drain_maildrops`) and removes the queue.
 pub fn maildrop_path(worker: &Worker) -> PathBuf {
-    // `set_file_name` reuses the outbox path's buffer where `with_file_name`
-    // allocated a second `PathBuf` per worker per drain pass.
-    let mut path = crate::inbox::outbox_path(worker);
-    path.set_file_name("MESSAGES.jsonl");
-    path
+    let mut out = PathBuf::new();
+    maildrop_path_into(worker, &mut out);
+    out
+}
+
+/// [`maildrop_path`] into a caller-owned buffer, reusing its allocation.
+///
+/// `drain_maildrops` builds one path per worker per pass, and the common case
+/// (no queue) only needs it for the existence check: refilling one scratch
+/// `PathBuf` per worker keeps that pass free of a fresh allocation per worker.
+/// The bytes are exactly [`maildrop_path`]'s.
+pub(crate) fn maildrop_path_into(worker: &Worker, out: &mut PathBuf) {
+    // Reuse the outbox path's buffer, then swap the file name in place, so no
+    // second `PathBuf` is allocated per worker per drain pass.
+    crate::inbox::outbox_path_into_buf(&worker.name, &worker.dir, out);
+    out.set_file_name("MESSAGES.jsonl");
 }
 
 /// Deliver every queued message whose sender and recipient are known workers.
@@ -199,9 +210,13 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
     // so each queued line is an O(1) membership test instead of an O(n) scan
     // over every worker.
     let known: HashSet<&str> = workers.iter().map(|w| w.name.as_ref()).collect();
+    // One scratch buffer refilled per worker: the common case (no queue) only
+    // needs the path for the existence check, so the pass allocates no fresh
+    // `PathBuf` per worker.
+    let mut path = PathBuf::new();
     for (index, worker) in workers.iter().enumerate() {
         let mut delivered_here = 0usize;
-        let path = maildrop_path(worker);
+        maildrop_path_into(worker, &mut path);
         // The common case is no queue at all, so the cheap existence check
         // comes first: `reclaim_stale_draining` walks the whole directory, and
         // one walk per worker per 2 s refresh is what this pass must not cost.
