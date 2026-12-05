@@ -365,31 +365,44 @@ impl Tmux {
     /// everything mx shows. A tmux that rejects the option keeps its default;
     /// the failure is deliberately ignored.
     fn limit_scrollback(&self) {
-        // Both options are server-wide, so one process sets them once: a global
-        // `Once` is the "already set" flag, and the two `set-option -g` ride a
-        // single tmux invocation (commands separated by a bare `;`, the rule
-        // `new_session` already uses) instead of two forks.
-        static HISTORY_SET: std::sync::Once = std::sync::Once::new();
-        HISTORY_SET.call_once(|| {
-            let _ = self.run([
-                "set-option",
-                "-g",
-                "history-limit",
-                "2000",
-                ";",
-                "set-option",
-                "-g",
-                "status-interval",
-                // No periodic status redraw: the dashboard is the UI, and a
-                // status line redrawn on a timer is pure work for a session
-                // nobody is looking at. `status` itself stays on because the
-                // return hint in `status-right` is only visible while attached.
-                // `destroy-unattached` is deliberately not set: it kills a
-                // session the moment no client is attached, which is every mx
-                // worker.
-                "0",
-            ]);
-        });
+        // Both options are server-wide, so one process sets them once *per
+        // socket*: a process that spawns toward two servers must set them on
+        // each, or the second server's panes keep the 50000-line default. The
+        // "already set" flag is therefore keyed by socket, not a process-global
+        // `Once`. The two `set-option -g` ride a single tmux invocation
+        // (commands separated by a bare `;`, the rule `new_session` already
+        // uses) instead of two forks.
+        static HISTORY_SET: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<String>>,
+        > = std::sync::OnceLock::new();
+        let set = HISTORY_SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut set = match set.lock() {
+            Ok(guard) => guard,
+            // A poisoned lock only means a previous holder panicked mid-set;
+            // recovering the guard is safe and keeps the flag usable.
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !set.insert(self.socket.clone()) {
+            return;
+        }
+        let _ = self.run([
+            "set-option",
+            "-g",
+            "history-limit",
+            "2000",
+            ";",
+            "set-option",
+            "-g",
+            "status-interval",
+            // No periodic status redraw: the dashboard is the UI, and a
+            // status line redrawn on a timer is pure work for a session
+            // nobody is looking at. `status` itself stays on because the
+            // return hint in `status-right` is only visible while attached.
+            // `destroy-unattached` is deliberately not set: it kills a
+            // session the moment no client is attached, which is every mx
+            // worker.
+            "0",
+        ]);
     }
 
     pub fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
