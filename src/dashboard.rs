@@ -775,8 +775,14 @@ fn handle_action(
                 return Ok(ActionFlow::Continue);
             }
             if tmux::inside_tmux() {
-                target.switch_client(&session)?;
-                return Ok(ActionFlow::Quit);
+                match target.switch_client(&session) {
+                    Ok(()) => return Ok(ActionFlow::Quit),
+                    Err(e) => {
+                        log::error("dashboard switch_client", &e);
+                        app.toast = Some((format!("switch: {}", e), now_secs()));
+                        return Ok(ActionFlow::Continue);
+                    }
+                }
             }
             terminal.suspend();
             let attached = target.attach(&session);
@@ -826,7 +832,13 @@ fn handle_action(
                 Ok(spawned) => {
                     let warnings = spawned.warnings;
                     app.screen = Screen::Browse;
-                    app.workers = registry::list(root)?;
+                    match registry::list(root) {
+                        Ok(list) => app.workers = list,
+                        Err(e) => {
+                            log::error("dashboard list", &e);
+                            app.toast = Some((e, now_secs()));
+                        }
+                    }
                     app.selected = app
                         .workers
                         .iter()
@@ -856,7 +868,13 @@ fn handle_action(
                     app.toast = Some((e, now_secs()));
                 }
             }
-            app.workers = registry::list(root)?;
+            match registry::list(root) {
+                Ok(list) => app.workers = list,
+                Err(e) => {
+                    log::error("dashboard list", &e);
+                    app.toast = Some((e, now_secs()));
+                }
+            }
             Ok(ActionFlow::Continue)
         }
         Action::Kill(name) => {
@@ -867,7 +885,14 @@ fn handle_action(
                     app.toast = Some((e, now_secs()));
                 }
             }
-            let mut list = registry::list(root)?;
+            let mut list = match registry::list(root) {
+                Ok(list) => list,
+                Err(e) => {
+                    log::error("dashboard list", &e);
+                    app.toast = Some((e, now_secs()));
+                    return Ok(ActionFlow::Continue);
+                }
+            };
             let (warning, activity) = refresh_statuses(root, Some(&app.cfg), &mut list, true);
             if let Some(warning) = warning {
                 app.toast = Some((warning, now_secs()));
@@ -884,7 +909,14 @@ fn handle_action(
                     app.toast = Some((e, now_secs()));
                 }
             }
-            let mut list = registry::list(root)?;
+            let mut list = match registry::list(root) {
+                Ok(list) => list,
+                Err(e) => {
+                    log::error("dashboard list", &e);
+                    app.toast = Some((e, now_secs()));
+                    return Ok(ActionFlow::Continue);
+                }
+            };
             let (warning, activity) = refresh_statuses(root, Some(&app.cfg), &mut list, true);
             if let Some(warning) = warning {
                 app.toast = Some((warning, now_secs()));
@@ -941,7 +973,13 @@ fn handle_action(
                     app.toast = Some((e, now_secs()));
                 }
             }
-            app.workers = registry::list(root)?;
+            match registry::list(root) {
+                Ok(list) => app.workers = list,
+                Err(e) => {
+                    log::error("dashboard list", &e);
+                    app.toast = Some((e, now_secs()));
+                }
+            }
             Ok(ActionFlow::Continue)
         }
     }
