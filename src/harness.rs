@@ -684,23 +684,15 @@ impl HarnessDriver for OpencodeDriver {
         crate::mcpconfig::install_for_kind(root, name, HarnessKind::Opencode)
     }
 
-    fn task_delivery(&self) -> TaskDelivery {
-        // OpenCode 2.4.2's TUI takes `--prompt` (the first free argument is the
-        // directory to start in), so the task rides in argv and nothing is
-        // typed into the composer.
-        TaskDelivery::Argv
-    }
-
+    // `task_delivery` and `retypes_task_on_resume` keep the trait defaults
+    // (Argv, false): OpenCode 2.4.2's TUI takes `--prompt` (the first free
+    // argument is the directory to start in), so the task rides in argv and
+    // nothing is typed into the composer; and `--session ses_<name>` continues
+    // this worker's own session with the task re-sent from `args` on every
+    // launch, so there is nothing to re-type.
     fn submit_presses(&self) -> u8 {
         // Unused: the task is delivered in argv, so no Enter is pressed.
         0
-    }
-
-    fn retypes_task_on_resume(&self) -> bool {
-        // `--session ses_<name>` continues this worker's own session, and the
-        // task is re-sent from `args` on every launch, so there is nothing to
-        // re-type.
-        false
     }
 
     fn login_check(&self) -> Option<LoginCheck> {
