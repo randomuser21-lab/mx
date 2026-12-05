@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::registry::Worker;
+use std::collections::HashMap;
 pub(super) use crate::util::{display_width, human_age, shorten_path};
 
 /// Narrowest the panel column may get, and the widest it grows to.
@@ -554,7 +555,7 @@ fn draw_agents_inner(
     let end = start.saturating_add(list_height).min(shown_len);
     let tree = match shown {
         Some(s) => tree_rows_filtered(&app.workers, s, start, end),
-        None => tree_rows(&app.workers, start, end),
+        None => tree_rows(app, start, end),
     };
     let tree = &tree;
     // Map a row offset in the pane to its worker index.
@@ -625,17 +626,12 @@ fn draw_agents_title(
     if !app.workers.is_empty() {
         title.push(FAINT, &format!("  {}", app.workers.len()));
     }
-    let teams: std::collections::HashSet<&str> = app
-        .workers
-        .iter()
-        .map(|w| &*w.objective)
-        .filter(|name| !name.is_empty())
-        .collect();
-    if !teams.is_empty() {
-        title.push(FAINT, &format!("  ·  {}", teams.len()));
+    let teams = objective_count(app);
+    if teams > 0 {
+        title.push(FAINT, &format!("  ·  {}", teams));
         title.push(
             FAINT,
-            if teams.len() == 1 {
+            if teams == 1 {
                 " objective"
             } else {
                 " objectives"
@@ -821,33 +817,31 @@ fn draw_agents_row(
 
 /// Ancestry for every worker, in one pass. The previous version re-scanned the
 /// whole list for each ancestor and each sibling, which made a 1000-worker
-/// dashboard spend 128 ms per frame; this is O(n) and shares no data.
-fn tree_rows(
-    workers: &[crate::registry::Worker],
+/// dashboard spend 128 ms per frame. The name→position index and sibling flags
+/// are memoized per list generation (see [`super::rebuild_tree_cache`]); this
+/// only walks the visible window, so a frame reuses them instead of rebuilding.
+fn tree_rows(app: &App, start: usize, end: usize) -> Vec<TreeRow> {
+    let workers = &app.workers;
+    if app.tree_last_child.len() == workers.len() {
+        tree_rows_with(workers, &app.tree_index, &app.tree_last_child, start, end)
+    } else {
+        // A list set without a refresh (a fresh app, a test): build the index
+        // once for this compose rather than trusting a stale cache.
+        let (index, last_child) = build_tree_index(workers);
+        tree_rows_with(workers, &index, &last_child, start, end)
+    }
+}
+
+/// Build a `TreeRow` only for the visible window `[start, end)` from a
+/// precomputed index and sibling flags; the per-row allocation is bounded by the
+/// window, and the O(n) passes live in `build_tree_index`.
+fn tree_rows_with(
+    workers: &[Worker],
+    index: &HashMap<String, usize>,
+    last_child: &[bool],
     start: usize,
     end: usize,
 ) -> Vec<TreeRow> {
-    use std::collections::HashMap;
-    let index: HashMap<&str, usize> = workers
-        .iter()
-        .enumerate()
-        .map(|(i, w)| (&*w.name, i))
-        .collect();
-    // `is_last` is about siblings, and the registry keeps children right after
-    // their parent, so the last worker seen for a parent is the last child.
-    let mut last_child = vec![true; workers.len()];
-    let mut seen: HashMap<&str, usize> = HashMap::new();
-    for i in (0..workers.len()).rev() {
-        let parent = &*workers[i].parent;
-        if parent.is_empty() {
-            continue;
-        }
-        if seen.insert(parent, i).is_some() {
-            last_child[i] = false;
-        }
-    }
-    // Build a row only for the visible window `[start, end)`; the ancestry and
-    // sibling passes above are still O(n) but allocate no per-row `Vec<bool>`.
     (start..end)
         .map(|i| {
             let worker = &workers[i];
