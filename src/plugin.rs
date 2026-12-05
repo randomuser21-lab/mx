@@ -163,6 +163,9 @@ pub struct Plugin {
     pub enabled: bool,
     /// The single verb this plugin takes over, if any.
     pub replaces: Option<String>,
+    /// How the plugin wires MCP for a harness of the same name: `claude`,
+    /// `codex`, or `none` (absent = `none`). Read by `mcpconfig::setup_for`.
+    pub mcp: Option<String>,
     /// Manifest schema version the plugin was written against.
     pub schema_version: u32,
     /// Required mx version, `MAJOR.MINOR`, when the manifest pins one.

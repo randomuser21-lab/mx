@@ -65,7 +65,8 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
             util::display_safe(extra, false)
         ));
     }
-    match mcpconfig::install_into_harness(root, harness) {
+    let cfg = Config::load(root)?;
+    match mcpconfig::install_for(root, &cfg, harness.as_str()) {
         Ok(files) => {
             println!(
                 "{} integration installed for {}",

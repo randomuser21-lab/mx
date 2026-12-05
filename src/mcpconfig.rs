@@ -555,6 +555,89 @@ pub fn setup_in(
         ))
 }
 
+/// Prepare the MCP wiring for one worker of `harness`, honouring a plugin of
+/// that name.
+///
+/// A plugin of kind `tool` or `harness` named `harness` with an `mcp` hook
+/// takes over: the manifest `mcp` key selects the base wiring (`claude`,
+/// `codex`, or the built-in `setup_in` for `none`/absent), then the hook argv
+/// runs with the worker context on stdin. Without such a plugin this is
+/// `setup_in` unchanged.
+pub fn setup_for(
+    root: &Path,
+    cfg: &Config,
+    harness: &str,
+    worker: &str,
+    parent: &str,
+    dir: &Path,
+    socket: &str,
+    policy: &crate::policy::ToolPolicy,
+) -> Result<McpSetup, String> {
+    let plugin = cfg.plugins.get(harness).filter(|p| {
+        p.enabled
+            && matches!(
+                p.kind,
+                crate::plugin::Kind::Tool | crate::plugin::Kind::Harness
+            )
+            && p.hooks.mcp.is_some()
+    });
+    let Some(plugin) = plugin else {
+        return setup_in(root, harness, worker, parent, dir, socket, policy);
+    };
+    let ctx = crate::harness::HarnessCtx::new(root, worker, parent, dir, socket, policy);
+    let base = match plugin.mcp.as_deref() {
+        Some("claude") => claude_setup(&ctx)?,
+        Some("codex") => codex_setup(&ctx)?,
+        _ => setup_in(root, harness, worker, parent, dir, socket, policy)?,
+    };
+    let argv = plugin.hooks.mcp.as_ref().expect("filtered above");
+    let context = Json::Object(vec![
+        ("harness".into(), Json::String(harness.to_string())),
+        ("worker".into(), Json::String(worker.to_string())),
+        ("parent".into(), Json::String(parent.to_string())),
+        ("root".into(), Json::String(root.display().to_string())),
+        ("dir".into(), Json::String(dir.display().to_string())),
+        ("socket".into(), Json::String(socket.to_string())),
+    ])
+    .to_json();
+    run_hook(argv, &context, root)?;
+    Ok(base)
+}
+
+/// Run a plugin hook argv with `stdin` fed to the child and its stdout captured.
+/// A non-zero exit is an error carrying the child's last message.
+fn run_hook(argv: &[String], stdin: &str, cwd: &Path) -> Result<String, String> {
+    use std::io::Write;
+    let shown = display_safe(&argv[0], false);
+    let mut child = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run mcp hook `{}`: {}", shown, e))?;
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin is piped")
+        .write_all(stdin.as_bytes())
+        .map_err(|e| format!("cannot feed mcp hook `{}`: {}", shown, e))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("cannot read mcp hook `{}`: {}", shown, e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let message = if stderr.trim().is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(format!("mcp hook `{}` failed: {}", shown, message));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 /// Claude Code reads MCP servers from `--mcp-config`, and
 /// `--strict-mcp-config` keeps a worker's toolset deterministic: no project
 /// `.mcp.json` approval prompt can stall a fresh session. Identity travels in
@@ -1802,10 +1885,9 @@ fn install_result(
     Ok(files)
 }
 
-/// The body of `mx install <harness>`, shared by every driver arm. `name` is
-/// the configured name so an alias keeps its own spelling in messages; `kind`
-/// selects the integration.
-pub(crate) fn install_for(
+/// The per-kind body the harness drivers call: `name` is the configured name so
+/// an alias keeps its own spelling in messages, `kind` selects the integration.
+pub(crate) fn install_for_kind(
     root: &Path,
     name: &str,
     kind: crate::harness::HarnessKind,
@@ -1998,6 +2080,37 @@ pub(crate) fn install_for(
             crate::util::display_safe(&name.to_ascii_lowercase(), false)
         )),
     }
+}
+
+/// The plugin-aware entry `mx install` uses: a plugin named after the harness
+/// with an `install` hook runs it instead of the built-in wiring.
+pub fn install_for(root: &Path, cfg: &Config, harness: &str) -> Result<Vec<PathBuf>, String> {
+    let plugin = cfg
+        .plugins
+        .get(harness)
+        .filter(|p| p.enabled && p.hooks.install.is_some());
+    if let Some(plugin) = plugin {
+        let argv = plugin.hooks.install.as_ref().expect("filtered above");
+        let status = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(root)
+            .status()
+            .map_err(|e| {
+                format!(
+                    "cannot run install hook `{}`: {}",
+                    display_safe(&argv[0], false),
+                    e
+                )
+            })?;
+        if !status.success() {
+            return Err(format!(
+                "install hook `{}` failed",
+                display_safe(&argv[0], false)
+            ));
+        }
+        return Ok(vec![]);
+    }
+    install_into_harness(root, harness)
 }
 
 #[cfg(test)]

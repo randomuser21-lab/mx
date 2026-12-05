@@ -1348,8 +1348,9 @@ fn spawn_with_existing(
         });
     }
 
-    let mcp = crate::mcpconfig::setup_in(
+    let mcp = crate::mcpconfig::setup_for(
         root,
+        cfg,
         &harness.name,
         name,
         &parent,

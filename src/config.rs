@@ -137,6 +137,7 @@ struct PluginLayer {
     requires: Option<Vec<String>>,
     enabled: Option<bool>,
     replaces: Option<String>,
+    mcp: Option<String>,
     schema_version: Option<u32>,
     engines: Option<String>,
     interval: Option<u64>,
@@ -1103,6 +1104,7 @@ fn apply_value(
                 "requires" => p.requires = Some(array(value)?),
                 "enabled" => p.enabled = Some(boolean(value)?),
                 "replaces" => p.replaces = Some(string(value)?),
+                "mcp" => p.mcp = Some(string(value)?),
                 "engines" => p.engines = Some(string(value)?),
                 "schema_version" => {
                     p.schema_version = Some(
@@ -1126,7 +1128,7 @@ fn apply_value(
                 }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in plugin (known: schema_version, name, kind, description, command, requires, enabled, replaces, engines, interval)",
+                        "line {}: unknown key `{}` in plugin (known: schema_version, name, kind, description, command, requires, enabled, replaces, mcp, engines, interval)",
                         line_no,
                         display_safe(other, false)
                     ))
@@ -1181,6 +1183,7 @@ pub(crate) fn parse_plugin(content: &str) -> Result<crate::plugin::Plugin, Strin
         requires: layer.requires.unwrap_or_default(),
         enabled: layer.enabled.unwrap_or(true),
         replaces: layer.replaces,
+        mcp: layer.mcp,
         schema_version: layer
             .schema_version
             .unwrap_or(crate::plugin::SCHEMA_VERSION),

@@ -483,7 +483,7 @@ impl HarnessDriver for OmpDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Omp)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Omp)
     }
 
     fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
@@ -513,7 +513,7 @@ impl HarnessDriver for CodexDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Codex)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Codex)
     }
 
     fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
@@ -531,7 +531,7 @@ impl HarnessDriver for PrimeDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Prime)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Prime)
     }
 
     fn status_source(&self) -> StatusSource {
@@ -549,7 +549,7 @@ impl HarnessDriver for ClaudeDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Claude)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Claude)
     }
 }
 
@@ -559,7 +559,7 @@ impl HarnessDriver for PiDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Pi)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Pi)
     }
 }
 
@@ -569,7 +569,7 @@ impl HarnessDriver for FreebuffDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Freebuff)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Freebuff)
     }
 
     fn task_delivery(&self) -> TaskDelivery {
@@ -598,7 +598,7 @@ impl HarnessDriver for FreepiDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Freepi)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Freepi)
     }
 
     fn task_delivery(&self) -> TaskDelivery {
@@ -638,7 +638,7 @@ impl HarnessDriver for FxDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Fx)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Fx)
     }
 }
 
@@ -648,7 +648,7 @@ impl HarnessDriver for JcodeDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Jcode)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Jcode)
     }
 
     fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
@@ -699,7 +699,7 @@ impl HarnessDriver for OpencodeDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Opencode)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Opencode)
     }
 
     fn task_delivery(&self) -> TaskDelivery {
@@ -737,7 +737,7 @@ impl HarnessDriver for UnharnessedDriver {
     }
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for(root, name, HarnessKind::Unharnessed)
+        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Unharnessed)
     }
 
     fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
