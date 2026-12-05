@@ -118,6 +118,8 @@ Usage:
   mx worker kill NAME [--forget] [--force]   close it; --forget drops the record
   mx worker prune [--done] [--failed] [--forget] [--dry-run]
                                              bulk-remove finished workers
+  mx worker approve NAME                     start a worker spawned with --approve
+  mx worker deny NAME [REASON]               refuse one; the record stays as `denied`
 
 Run "mx worker <subcommand> --help" for one command's options.
 "#;
@@ -814,15 +816,14 @@ Keys:
 
 const DASHBOARD_HELP: &str = r#"mx — the worker dashboard
 
-j/k move, enter attaches to a session, / filters the list by name, harness,
-status or task, enter applies the filter and esc clears it, ? shows the keys,
-n creates a worker, r restarts, d marks done, P pauses, p opens the plugin
-panels, x closes the session
-(history stays listed), X deletes the record permanently, q quits. The preview
-keeps the whole capture: pgup/pgdn scroll it a page and home/end jump to the
-oldest line and back to the live tail. L opens .mx/mx.log, the
-dashboard's own log, with the same scroll keys; L, esc or q closes it. It
-refreshes every two seconds.
+j/k move, i types into the selected worker's session (esc leaves typing mode),
+g/G jump to the first/last worker, enter or o attaches to a session, / filters
+the list by name, harness, status or task, enter applies the filter and esc
+clears it, ? shows the keys, n creates a worker, r restarts, d marks done, P
+pauses, p opens the plugin panels, x closes the session (history stays listed),
+X deletes the record permanently, q quits. L opens .mx/mx.log, the dashboard's
+own log: pgup/pgdn scroll it a page and home/end jump to the oldest line and
+back to the live tail; L, esc or q closes it. It refreshes every two seconds.
 "#;
 
 const BACK_HELP: &str = r#"mx back — return to the orchestrator session
