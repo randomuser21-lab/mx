@@ -34,19 +34,33 @@ fn claude_wiring_path(log: &str) -> PathBuf {
 }
 
 /// A `tool` plugin named after the harness, with `mcp = "claude"` and an
-/// `[hooks.mcp]` that logs its invocation, produces the same wiring as
-/// `claude_setup` and runs the hook.
+/// `[hooks.mcp]` that logs its invocation and answers the one-line protocol,
+/// produces the same wiring as `claude_setup` and runs the hook.
 #[test]
 fn mcp_hook_selects_claude_wiring_and_runs() {
     let p = Project::new("wiring-mcp");
     install_fake_bin(&p, "claude");
     let hook_log = p.dir.join("hook.log");
-    let script = format!("echo called >> {}", shell_quote(&hook_log.display().to_string()));
+    // A script file, not an inline argv: the JSON reply carries quotes that
+    // would break the TOML subset's string parsing.
+    let hook = p.dir.join("mcp-hook.sh");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\necho called >> {}\ncat >/dev/null\nprintf '%s\\n' '{{\"ok\":true,\"args\":[]}}'\n",
+            shell_quote(&hook_log.display().to_string())
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&hook).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&hook, perms).unwrap();
     write_plugin(
         &p.dir,
         "claude",
         &format!(
-            "name = \"claude\"\nkind = \"tool\"\ndescription = \"wiring\"\ncommand = [\"true\"]\nmcp = \"claude\"\n\n[hooks.mcp]\nmcp = [\"sh\", \"-c\", \"{script}\"]\n"
+            "name = \"claude\"\nkind = \"tool\"\ndescription = \"wiring\"\ncommand = [\"true\"]\nmcp = \"claude\"\n\n[hooks.mcp]\nmcp = [\"{}\"]\n",
+            hook.display()
         ),
     );
 
@@ -92,7 +106,10 @@ fn install_hook_runs_and_succeeds() {
 
     let (ok, out, err) = p.run(&["install", "omp"]);
     assert!(ok, "{err}");
-    assert!(out.contains("installed"), "{out}");
+    assert!(
+        out.contains("install hook ran"),
+        "the install hook must be reported as run, not as files:\n{out}"
+    );
     assert!(marker.exists(), "install hook did not create the marker");
 }
 

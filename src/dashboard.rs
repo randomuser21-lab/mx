@@ -54,7 +54,11 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
                 break Ok(0);
             }
             tick.now = now_secs();
-            panels.refresh(&root, &app.cfg.plugins);
+            // Refresh panels only when a frame is due anyway: an idle tick must
+            // not re-fork every panel plugin just because the loop woke up.
+            if tick.dirty || tick.refresh_due() {
+                panels.refresh(&root, &app.cfg.plugins);
+            }
             // Copy only when a panel actually changed: an idle tick must not
             // allocate a fresh vector for the painter to read.
             if app.panels.len() != panels.data().len()
@@ -738,6 +742,7 @@ fn handle_action(
                     memory_mb: None,
                     pending: false,
                     approve_timeout_secs: 0,
+                    hook_args: None,
                 },
             ) {
                 Ok(spawned) => {

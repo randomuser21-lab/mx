@@ -44,8 +44,7 @@ pub const CAPS: &[&str] = &["STATUS", "ARGV"];
 ///
 /// Every verb `main` dispatches is listed, not only the ones that move or kill
 /// sessions: a plugin named `config` or `status` would load, list and validate
-/// perfectly, then never run, because the core arm answers first. `replaces`
-/// naming one of these is refused for the same reason.
+/// perfectly, then never run, because the core arm answers first.
 pub const PROTECTED_VERBS: &[&str] = &[
     // Sessions: moving, killing, reattaching.
     "spawn",
@@ -198,8 +197,6 @@ pub struct Plugin {
     /// Whether the plugin is active. A disabled plugin is still listed and
     /// shown, it just does not run.
     pub enabled: bool,
-    /// The single verb this plugin takes over, if any.
-    pub replaces: Option<String>,
     /// How the plugin wires MCP for a harness of the same name: `claude`,
     /// `codex`, or `none` (absent = `none`). Read by `mcpconfig::setup_for`.
     pub mcp: Option<String>,
@@ -319,11 +316,45 @@ pub fn validate(path: &Path) -> Result<Plugin, String> {
             shown
         ));
     }
-    if plugin.command.is_empty() {
-        return Err(format!("plugin `{}` has no command", shown));
+    // A `hook` plugin adds hooks without a verb, and a `tool` plugin may only
+    // carry wiring/install hooks, so neither needs a `command`. Every other
+    // kind is run as a command and must carry one.
+    if plugin.kind != Kind::Hook
+        && !(plugin.kind == Kind::Tool
+            && (plugin.hooks.status.is_some()
+                || plugin.hooks.install.is_some()
+                || plugin.hooks.doctor.is_some()
+                || plugin.hooks.spawn.is_some()
+                || plugin.hooks.mcp.is_some()))
+    {
+        if plugin.command.is_empty() {
+            return Err(format!("plugin `{}` has no command", shown));
+        }
+        if plugin.command[0].trim().is_empty() {
+            return Err(format!("plugin `{}` has an empty command[0]", shown));
+        }
     }
-    if plugin.command[0].trim().is_empty() {
+    if plugin.kind == Kind::Hook && !plugin.command.is_empty() && plugin.command[0].trim().is_empty() {
         return Err(format!("plugin `{}` has an empty command[0]", shown));
+    }
+    // A hook with an empty argv parses to `Some(vec![])` and would panic at
+    // `argv[0]` when it runs; reject it here, the same way `command` is checked.
+    let hooks = [
+        ("status", &plugin.hooks.status),
+        ("install", &plugin.hooks.install),
+        ("doctor", &plugin.hooks.doctor),
+        ("spawn", &plugin.hooks.spawn),
+        ("mcp", &plugin.hooks.mcp),
+    ];
+    for (label, argv) in hooks {
+        if let Some(argv) = argv {
+            if argv.is_empty() || argv[0].trim().is_empty() {
+                return Err(format!(
+                    "plugin `{}` has an empty [{}] argv",
+                    shown, label
+                ));
+            }
+        }
     }
     for cap in &plugin.requires {
         if !CAPS.contains(&cap.as_str()) {
@@ -335,19 +366,32 @@ pub fn validate(path: &Path) -> Result<Plugin, String> {
             ));
         }
     }
-    if let Some(replaces) = &plugin.replaces {
-        if replaces.chars().any(|c| matches!(c, '*' | '?' | '[')) {
+    // A `hook` plugin with a command is dispatched as a verb; one without a
+    // command needs at least one hook to be useful.
+    if plugin.kind == Kind::Hook
+        && plugin.command.is_empty()
+        && plugin.hooks.status.is_none()
+        && plugin.hooks.install.is_none()
+        && plugin.hooks.doctor.is_none()
+        && plugin.hooks.spawn.is_none()
+        && plugin.hooks.mcp.is_none()
+    {
+        return Err(format!("plugin `{}` is a hook but declares no hook", shown));
+    }
+    if plugin.kind == Kind::Harness && plugin.description.trim().is_empty() {
+        return Err(format!(
+            "plugin `{}` is a harness but has an empty description",
+            shown
+        ));
+    }
+    // `mcp` selects the base wiring; an unknown value would silently fall back
+    // to the built-in setup, so refuse it here.
+    if let Some(mcp) = &plugin.mcp {
+        if !matches!(mcp.as_str(), "claude" | "codex" | "none") {
             return Err(format!(
-                "plugin `{}` replaces `{}` with a glob character",
+                "plugin `{}` has unknown mcp `{}` (known: claude, codex, none)",
                 shown,
-                util::display_safe(replaces, false)
-            ));
-        }
-        if PROTECTED_VERBS.contains(&replaces.as_str()) {
-            return Err(format!(
-                "plugin `{}` replaces `{}`, a transactional verb that cannot be replaced",
-                shown,
-                util::display_safe(replaces, false)
+                util::display_safe(mcp, false)
             ));
         }
     }
@@ -401,22 +445,18 @@ pub fn load(root: &Path) -> Result<Registry, String> {
                 }
             };
             plugin.origin = origin;
-            if registry
-                .plugins
-                .iter()
-                .any(|p| p.name == plugin.name && p.origin == origin)
-            {
-                return Err(format!(
-                    "duplicate plugin `{}` in {}",
-                    plugin.name,
-                    plugin_dir.display()
-                ));
-            }
+            // `validate` forces `name = dir name` and sibling directories are
+            // unique, so two same-name plugins in one tier cannot occur.
             if let Some(slot) = registry
                 .plugins
                 .iter()
                 .position(|p| p.name == plugin.name)
             {
+                // Check engines first: a plugin that needs a newer mx is
+                // skipped, so it must not leave an "overrides" warning behind.
+                if !engines_ok(&mut registry.warnings, &plugin) {
+                    continue;
+                }
                 let from = registry.plugins[slot].origin.as_str();
                 registry.warnings.push(format!(
                     "plugin `{}` from {} overrides {}",
@@ -424,9 +464,6 @@ pub fn load(root: &Path) -> Result<Registry, String> {
                     origin.as_str(),
                     from
                 ));
-                if !engines_ok(&mut registry.warnings, &plugin) {
-                    continue;
-                }
                 registry.plugins[slot] = plugin;
                 continue;
             }
@@ -749,11 +786,12 @@ impl PanelCache {
     /// is walked through [`Registry::of_kind`], never copied.
     pub fn refresh(&mut self, root: &Path, plugins: &Registry) {
         let now = Instant::now();
-        self.data
-            .retain(|data| plugins.of_kind(Kind::Panel).any(|p| p.name == data.name));
-        self.last
-            .retain(|(name, _)| plugins.of_kind(Kind::Panel).any(|p| p.name == *name));
-        for plugin in plugins.of_kind(Kind::Panel) {
+        // One pass over the registry, not one per retain/loop: a panel-heavy
+        // registry used to re-filter the whole plugin list three times a tick.
+        let panels: Vec<&Plugin> = plugins.of_kind(Kind::Panel).collect();
+        self.data.retain(|data| panels.iter().any(|p| p.name == data.name));
+        self.last.retain(|(name, _)| panels.iter().any(|p| p.name == *name));
+        for plugin in panels {
             let due = match self.last.iter().find(|(name, _)| *name == plugin.name) {
                 Some((_, at)) => now.duration_since(*at).as_secs() >= plugin.interval,
                 None => true,
@@ -762,13 +800,16 @@ impl PanelCache {
                 continue;
             }
             let data = run_panel(root, plugin);
+            // Stamp after the run: a panel that took 5 s to time out would
+            // otherwise be immediately due again with the pre-run `now`.
+            let stamped = Instant::now();
             match self.data.iter_mut().find(|data| data.name == plugin.name) {
                 Some(slot) => *slot = data,
                 None => self.data.push(data),
             }
             match self.last.iter_mut().find(|(name, _)| *name == plugin.name) {
-                Some(slot) => slot.1 = now,
-                None => self.last.push_back((plugin.name.clone(), now)),
+                Some(slot) => slot.1 = stamped,
+                None => self.last.push_back((plugin.name.clone(), stamped)),
             }
         }
     }
@@ -873,11 +914,71 @@ fn run_panel(root: &Path, plugin: &Plugin) -> PanelData {
         }
     }
     if data.error.is_none() {
+        // stderr is a note, not a verdict: a panel that prints valid lines and
+        // a warning must still show its lines. Only a panel with nothing on
+        // stdout is an error.
         let stderr = String::from_utf8_lossy(&stderr);
         let stderr = stderr.trim();
-        if !stderr.is_empty() {
+        if !stderr.is_empty() && data.lines.is_empty() {
             data.error = Some(util::display_safe(stderr, false));
         }
     }
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panel plugin with `argv` as its command, for `run_panel`.
+    fn panel(root: &Path, argv: &[&str]) -> Plugin {
+        Plugin {
+            name: "panel-test".into(),
+            kind: Kind::Panel,
+            description: "a panel".into(),
+            command: argv.iter().map(|s| s.to_string()).collect(),
+            requires: Vec::new(),
+            enabled: true,
+            mcp: None,
+            schema_version: SCHEMA_VERSION,
+            engines: None,
+            interval: 1,
+            hooks: Hooks::default(),
+            path: root.join("plugin.toml"),
+            origin: Origin::Project,
+        }
+    }
+
+    #[test]
+    fn run_panel_collects_stdout_lines() {
+        let root = util::TempRoot::new("panel-lines");
+        let data = run_panel(root.path(), &panel(root.path(), &["printf", "one\\ntwo\\n"]));
+        assert!(data.error.is_none(), "{:?}", data.error);
+        assert_eq!(data.lines, vec!["one", "two"]);
+    }
+
+    #[test]
+    fn run_panel_caps_lines_at_the_limit() {
+        let root = util::TempRoot::new("panel-cap");
+        // 100 numbered lines; only PANEL_MAX_LINES survive.
+        let body = "for i in $(seq 1 100); do echo \"$i\"; done";
+        let data = run_panel(root.path(), &panel(root.path(), &["sh", "-c", body]));
+        assert!(data.error.is_none(), "{:?}", data.error);
+        assert_eq!(data.lines.len(), PANEL_MAX_LINES);
+    }
+
+    #[test]
+    fn run_panel_reports_a_non_zero_exit() {
+        let root = util::TempRoot::new("panel-exit");
+        let data = run_panel(root.path(), &panel(root.path(), &["sh", "-c", "exit 3"]));
+        assert_eq!(data.error.as_deref(), Some("exit 3"));
+    }
+
+    #[test]
+    fn run_panel_kills_a_panel_that_outlives_the_timeout() {
+        let root = util::TempRoot::new("panel-timeout");
+        // Sleeps past PANEL_TIMEOUT; the panel must be killed, not hang.
+        let data = run_panel(root.path(), &panel(root.path(), &["sleep", "30"]));
+        assert_eq!(data.error.as_deref(), Some("timed out"));
+    }
 }
