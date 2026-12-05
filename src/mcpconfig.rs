@@ -2027,6 +2027,121 @@ pub fn install_for(root: &Path, cfg: &Config, harness: &str) -> Result<Vec<PathB
     install_into_harness(root, harness)
 }
 
+/// True when a TOML table header names the mx server exactly, so a different
+/// server whose name merely starts with `mx` (`[mcp_servers.mx-backup]`) is
+/// kept. A trailing comment and quoted keys are accepted.
+fn is_mx_server_table(trimmed: &str) -> bool {
+    let Some(inner) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let Some(end) = inner.find(']') else {
+        return false;
+    };
+    inner[..end]
+        .trim()
+        .chars()
+        .filter(|c| *c != '"')
+        .eq("mcp_servers.mx".chars())
+}
+
+/// Rewrite a Codex config so the mx table is current and
+/// `developer_instructions` sits at the root, before any table header.
+///
+/// TOML binds a key to the last opened table: writing the key at EOF put it
+/// under `[mcp_servers.mx]`, where Codex ignored it.
+pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) -> String {
+    // Keep the file's structure intact: root keys stay before the first table,
+    // comments stay where they are, and only the mx table plus any
+    // developer_instructions line are replaced.
+    let mut kept: Vec<String> = Vec::new();
+    let mut skipping_mx = false;
+    let mut first_table = None;
+    let mut lines = existing.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        let drop_di = !skipping_mx
+            && (trimmed.split('=').next().map(str::trim) == Some("developer_instructions")
+                || trimmed.contains("mcp_servers.mx.developer_instructions"));
+        // Track multi-line TOML values ("""…""" / '''…''') for ANY key, not
+        // just developer_instructions. A `[mcp_servers.mx]` line inside a
+        // multi-line string must not be mistaken for a table header, or the
+        // rewrite drops everything down to the next real header and corrupts
+        // the file.
+        if let Some(rest) = trimmed.split_once('=').map(|(_, v)| v.trim_start()) {
+            if rest.starts_with("\"\"\"") || rest.starts_with("'''") {
+                let delim = &rest[..3];
+                let closed = rest.len() > 3 && rest[3..].contains(delim);
+                if !closed {
+                    for next in lines.by_ref() {
+                        if !skipping_mx && !drop_di {
+                            kept.push(next.to_string());
+                        }
+                        if next.contains(delim) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if trimmed.starts_with('[') {
+            skipping_mx = is_mx_server_table(trimmed);
+            if !skipping_mx && first_table.is_none() {
+                first_table = Some(kept.len());
+            }
+            if skipping_mx {
+                continue;
+            }
+            kept.push(line.to_string());
+            continue;
+        }
+        if skipping_mx || drop_di {
+            continue;
+        }
+        kept.push(line.to_string());
+    }
+    while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        kept.pop();
+    }
+    let note_line = format!("developer_instructions = {}", toml_string(note));
+    match first_table {
+        Some(idx) => {
+            kept.insert(idx, note_line);
+            kept.insert(idx + 1, String::new());
+        }
+        None => {
+            if !kept.is_empty() {
+                kept.push(String::new());
+            }
+            kept.push(note_line);
+        }
+    }
+    let mut out = kept.join("\n");
+    // Collapse the blank runs introduced by removing the old table in a single
+    // pass: keep at most two consecutive newlines, dropping the rest. This is
+    // equivalent to repeatedly replacing "\n\n\n" with "\n\n" without the
+    // quadratic re-scan of the whole buffer each round.
+    {
+        let mut collapsed = String::with_capacity(out.len());
+        let mut run = 0u32;
+        for ch in out.chars() {
+            if ch == '\n' {
+                run += 1;
+                if run <= 2 {
+                    collapsed.push(ch);
+                }
+            } else {
+                run = 0;
+                collapsed.push(ch);
+            }
+        }
+        out = collapsed;
+    }
+    out.push_str("\n\n");
+    out.push_str(mcp_block.trim_start_matches('\n').trim_end());
+    out.push('\n');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3085,121 +3200,6 @@ mod tests {
         let joined = setup.args.join(" ");
         assert!(joined.contains("\"--socket\",\"mx-socket\""), "{joined}");
     }
-}
-
-/// True when a TOML table header names the mx server exactly, so a different
-/// server whose name merely starts with `mx` (`[mcp_servers.mx-backup]`) is
-/// kept. A trailing comment and quoted keys are accepted.
-fn is_mx_server_table(trimmed: &str) -> bool {
-    let Some(inner) = trimmed.strip_prefix('[') else {
-        return false;
-    };
-    let Some(end) = inner.find(']') else {
-        return false;
-    };
-    inner[..end]
-        .trim()
-        .chars()
-        .filter(|c| *c != '"')
-        .eq("mcp_servers.mx".chars())
-}
-
-/// Rewrite a Codex config so the mx table is current and
-/// `developer_instructions` sits at the root, before any table header.
-///
-/// TOML binds a key to the last opened table: writing the key at EOF put it
-/// under `[mcp_servers.mx]`, where Codex ignored it.
-pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) -> String {
-    // Keep the file's structure intact: root keys stay before the first table,
-    // comments stay where they are, and only the mx table plus any
-    // developer_instructions line are replaced.
-    let mut kept: Vec<String> = Vec::new();
-    let mut skipping_mx = false;
-    let mut first_table = None;
-    let mut lines = existing.lines().peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        let drop_di = !skipping_mx
-            && (trimmed.split('=').next().map(str::trim) == Some("developer_instructions")
-                || trimmed.contains("mcp_servers.mx.developer_instructions"));
-        // Track multi-line TOML values ("""…""" / '''…''') for ANY key, not
-        // just developer_instructions. A `[mcp_servers.mx]` line inside a
-        // multi-line string must not be mistaken for a table header, or the
-        // rewrite drops everything down to the next real header and corrupts
-        // the file.
-        if let Some(rest) = trimmed.split_once('=').map(|(_, v)| v.trim_start()) {
-            if rest.starts_with("\"\"\"") || rest.starts_with("'''") {
-                let delim = &rest[..3];
-                let closed = rest.len() > 3 && rest[3..].contains(delim);
-                if !closed {
-                    for next in lines.by_ref() {
-                        if !skipping_mx && !drop_di {
-                            kept.push(next.to_string());
-                        }
-                        if next.contains(delim) {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if trimmed.starts_with('[') {
-            skipping_mx = is_mx_server_table(trimmed);
-            if !skipping_mx && first_table.is_none() {
-                first_table = Some(kept.len());
-            }
-            if skipping_mx {
-                continue;
-            }
-            kept.push(line.to_string());
-            continue;
-        }
-        if skipping_mx || drop_di {
-            continue;
-        }
-        kept.push(line.to_string());
-    }
-    while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
-        kept.pop();
-    }
-    let note_line = format!("developer_instructions = {}", toml_string(note));
-    match first_table {
-        Some(idx) => {
-            kept.insert(idx, note_line);
-            kept.insert(idx + 1, String::new());
-        }
-        None => {
-            if !kept.is_empty() {
-                kept.push(String::new());
-            }
-            kept.push(note_line);
-        }
-    }
-    let mut out = kept.join("\n");
-    // Collapse the blank runs introduced by removing the old table in a single
-    // pass: keep at most two consecutive newlines, dropping the rest. This is
-    // equivalent to repeatedly replacing "\n\n\n" with "\n\n" without the
-    // quadratic re-scan of the whole buffer each round.
-    {
-        let mut collapsed = String::with_capacity(out.len());
-        let mut run = 0u32;
-        for ch in out.chars() {
-            if ch == '\n' {
-                run += 1;
-                if run <= 2 {
-                    collapsed.push(ch);
-                }
-            } else {
-                run = 0;
-                collapsed.push(ch);
-            }
-        }
-        out = collapsed;
-    }
-    out.push_str("\n\n");
-    out.push_str(mcp_block.trim_start_matches('\n').trim_end());
-    out.push('\n');
-    out
 }
 
 #[cfg(test)]
