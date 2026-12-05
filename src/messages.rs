@@ -15,7 +15,7 @@
 use crate::inbox::{Options, Outcome};
 use crate::registry::{self, Worker};
 use crate::util::display_safe;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -204,6 +204,12 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
     // so each queued line is an O(1) membership test instead of an O(n) scan
     // over every worker.
     let known: HashSet<&str> = workers.iter().map(|w| w.name.as_ref()).collect();
+    // Bytes delivered to each recipient so far this pass. A single pass can
+    // read up to MAILDROP_MAX (64 MiB) from one queue, but the log rotates to
+    // a single `.1` slot at MESSAGE_LOG_MAX (8 MiB): delivering more than the
+    // cap to one recipient in one pass would rotate twice and overwrite the
+    // earlier lines. Stop at the cap and requeue the rest for the next pass.
+    let mut delivered_bytes: HashMap<String, u64> = HashMap::new();
     // One scratch buffer refilled per worker: the common case (no queue) only
     // needs the path for the existence check, so the pass allocates no fresh
     // `PathBuf` per worker.
@@ -368,7 +374,18 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
                     if !requeue_bytes(&mut out, &path, raw) {
                         requeue_failed = true;
                     }
+                } else if delivered_bytes
+                    .get(to.as_str())
+                    .is_some_and(|seen| *seen + raw.len() as u64 > MESSAGE_LOG_MAX)
+                {
+                    // This recipient's log would rotate a second time in this
+                    // pass, overwriting `.1` and losing lines delivered earlier
+                    // in the same pass: requeue the line for the next pass.
+                    if !requeue_bytes(&mut out, &path, raw) {
+                        requeue_failed = true;
+                    }
                 } else if append_to(root, &to, &worker.name, &text).is_ok() {
+                    *delivered_bytes.entry(to).or_insert(0) += raw.len() as u64;
                     delivered += 1;
                     delivered_here += 1;
                 } else if !requeue_bytes(&mut out, &path, raw) {
@@ -1165,6 +1182,49 @@ mod tests {
         assert!(log.contains("\"after the crash\""), "{log}");
         assert!(log.contains("\"from the crash\""), "{log}");
         assert_eq!(log.lines().count(), 2, "no line lost or duplicated: {log}");
+    }
+
+    #[test]
+    fn a_single_drain_never_rotates_the_log_twice() {
+        let root = temp_root("maildrop-rotate");
+        let child = worker_in(&root, "child");
+        let lead = worker_in(&root, "lead");
+        let path = maildrop_path(&child);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A queue several times the log cap: one pass that delivered it all
+        // would rotate the log more than once and overwrite the single `.1`
+        // slot, losing the lines delivered earlier in the same pass.
+        let body = "x".repeat(1 << 20);
+        let mut queue = String::new();
+        for n in 0..20 {
+            queue.push_str(&line("lead", "child", &format!("{n}{body}")));
+            queue.push('\n');
+        }
+        fs::write(&path, &queue).unwrap();
+
+        let delivered = drain_maildrops(&root, &[child.clone(), lead.clone()], true);
+        // Delivery to one recipient stops at the log cap, so a fresh log never
+        // rotates within the pass.
+        assert!(delivered > 0 && delivered < 20, "delivered {delivered}");
+        assert!(
+            !rotated_log_path(&root, "lead").exists(),
+            "a single pass must not rotate the log"
+        );
+        let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+        assert_eq!(log.lines().count(), delivered, "no delivered line lost");
+        assert!(path.exists(), "the undelivered tail stays queued");
+
+        // A later pass delivers more; still at most one rotation per pass, and
+        // every delivered line is readable across the log and its `.1`.
+        let more = drain_maildrops(&root, &[child, lead], true);
+        assert!(more > 0);
+        let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+        let rotated = fs::read_to_string(rotated_log_path(&root, "lead")).unwrap_or_default();
+        assert_eq!(
+            log.lines().count() + rotated.lines().count(),
+            delivered + more,
+            "no line lost or duplicated across the rotation"
+        );
     }
 
     #[test]
