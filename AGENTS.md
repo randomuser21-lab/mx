@@ -14,8 +14,8 @@ harness.
   watch or steer it, or when it needs its own context window.
 - Start one with:
     mx worker spawn --name NAME --harness HARNESS --task "..."
-- HARNESS is claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode or
-  opencode; NAME is a short role name.
+- HARNESS is claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode, opencode or
+  unharnessed; NAME is a short role name.
 - Add `--mx-tools parent-only` to let it answer you and nothing else.
 - Tools available in this session, like the harness's own tools:
   - `spawn_worker(name, task, harness?, model?, mx_tools?, directory?, objective?)` — start one worker in its own tmux session. It keeps running after your turn, so use it for work that must outlive the turn, for a different harness (`--harness`), or for a context window of its own.
