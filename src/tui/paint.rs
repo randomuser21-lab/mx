@@ -857,7 +857,7 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
         set_box_row(frame.rows_mut(), row, fw, x, w, line);
     };
 
-    let pickable = app.cfg.pickable_harnesses();
+    let pickable = app.cfg.enabled_harnesses().collect::<Vec<_>>();
     let Some(harness) = pickable.get(form.harness_idx) else {
         let mut line = Line::new(inner);
         line.push(&[RED], "No harness is configured.");
