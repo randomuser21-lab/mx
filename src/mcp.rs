@@ -227,8 +227,8 @@ impl Server {
                     ),
                 ))
             }
-            // The cached payload is already an owned String; `success` only
-            // needs `&str`, so no clone of the schema text happens here.
+            // `tools_json` returns a cached `Arc<str>`; `success` only needs
+            // `&str`, so this clones the refcount, never the schema text.
             "tools/list" => {
                 let payload = tools_json(&self.policy);
                 Some(success(id, &payload))
@@ -1134,16 +1134,16 @@ pub(crate) fn spawn_worker_description() -> String {
 /// the policy, so a server that answers `tools/list` on every turn was
 /// rebuilding the same string each time. The cache is keyed by the policy
 /// itself, which is `Eq`, and lives for the process.
-fn tools_json(policy: &crate::policy::ToolPolicy) -> String {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Vec<(crate::policy::ToolPolicy, String)>>> = OnceLock::new();
+fn tools_json(policy: &crate::policy::ToolPolicy) -> std::sync::Arc<str> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(crate::policy::ToolPolicy, Arc<str>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, json)) = cache.iter().find(|(p, _)| p == policy) {
-        return json.clone();
+        return Arc::clone(json);
     }
-    let json = tools_json_uncached(policy);
-    cache.push((policy.clone(), json.clone()));
+    let json: Arc<str> = Arc::from(tools_json_uncached(policy));
+    cache.push((policy.clone(), Arc::clone(&json)));
     json
 }
 
