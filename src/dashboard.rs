@@ -125,6 +125,9 @@ struct LoopState {
     /// Generation of the list in `app.workers`; 0 means "read at an unknown
     /// generation", so the refresher must parse instead of recycling.
     held_pass: u32,
+    /// Compose buffer reused across frames so the paint path does not
+    /// reallocate every tick. Cleared before each paint.
+    out: String,
 }
 
 impl LoopState {
@@ -141,6 +144,7 @@ impl LoopState {
             now,
             idle_passes: 0,
             held_pass: 0,
+            out: String::with_capacity(256),
         }
     }
 
@@ -662,11 +666,12 @@ fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> Result<(), 
         tick.painted = None;
     }
     let frame = tui::compose(app, size.0, size.1);
-    let mut out = String::with_capacity(size.0 * 4 + 256);
-    tui::paint(&frame, tick.painted.as_ref(), &mut out);
+    let out = &mut tick.out;
+    out.clear();
+    tui::paint(&frame, tick.painted.as_ref(), out);
     if !out.is_empty() {
         terminal
-            .draw(&out)
+            .draw(out)
             .map_err(|e| format!("cannot draw: {}", e))?;
     }
     tick.painted = Some(frame);
