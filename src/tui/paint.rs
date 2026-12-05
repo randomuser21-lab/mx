@@ -4,6 +4,7 @@
 use super::*;
 use crate::registry::Worker;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 pub(super) use crate::util::{display_width, human_age, shorten_path};
 
 /// Narrowest the panel column may get, and the widest it grows to.
@@ -465,29 +466,11 @@ fn put_row(rows: &mut [String], index: usize, line: Line) {
 
 pub(super) fn place(buf: &mut String, row: usize, col: usize, line: &str) {
     buf.push_str("\x1b[");
-    push_num(buf, row);
+    write!(buf, "{}", row).unwrap();
     buf.push(';');
-    push_num(buf, col);
+    write!(buf, "{}", col).unwrap();
     buf.push('H');
     buf.push_str(line);
-}
-
-/// Decimal formatting without a `format!` temporary. Row and column numbers
-/// are per-cell hot in `paint`, and `write!` would show up in a profile.
-fn push_num(buf: &mut String, mut n: usize) {
-    let mut digits = [0u8; 20];
-    let mut len = 0;
-    loop {
-        digits[len] = b'0' + (n % 10) as u8;
-        len += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    for i in (0..len).rev() {
-        buf.push(digits[i] as char);
-    }
 }
 /// Columns a worker's name starts at on the first list row: the margin, the
 /// selection bar, one three-column guide per ancestor, one elbow when nested,
