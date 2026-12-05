@@ -531,6 +531,48 @@ fn objective_count(app: &App) -> usize {
     }
 }
 
+/// Build a `TreeRow` for each index in `indices`, walking `index` for ancestry
+/// and `last_child` for sibling guides. The single row builder shared by the
+/// cached full-list path (`paint`) and the filtered shown-set path; only the
+/// index and the index iterator differ. `K` is the index key type — `String`
+/// for the cached list, `&str` for the filtered set rebuilt each compose.
+fn tree_rows<K, I>(
+    workers: &[Worker],
+    index: &HashMap<K, usize>,
+    last_child: &[bool],
+    indices: I,
+) -> Vec<TreeRow>
+where
+    K: std::borrow::Borrow<str> + std::hash::Hash + Eq,
+    I: Iterator<Item = usize>,
+{
+    indices
+        .map(|i| {
+            let worker = &workers[i];
+            let mut chain: Vec<usize> = Vec::new();
+            let mut current = worker;
+            let mut guard = 0;
+            // The chain ends at the first ancestor missing from `index`, which
+            // makes the row root-level (a hidden parent in the filtered view).
+            while !current.parent.is_empty() && guard < 32 {
+                let Some(&parent) = index.get(&*current.parent) else {
+                    break;
+                };
+                chain.push(parent);
+                current = &workers[parent];
+                guard += 1;
+            }
+            chain.reverse();
+            let guides = chain.iter().map(|&idx| !last_child[idx]).collect();
+            TreeRow {
+                depth: chain.len(),
+                guides,
+                is_last: last_child[i],
+            }
+        })
+        .collect()
+}
+
 /// Ancestry over the shown rows only. Design choice: a filtered row whose
 /// parent is hidden becomes a root-level row — keeping the parent chain
 /// visible would fight the filter, and a broken guide column reads worse
@@ -557,32 +599,7 @@ fn tree_rows_filtered(
         }
     }
     // Only the visible window `[start, end)` of the shown set needs a row.
-    shown[start..end]
-        .iter()
-        .map(|&i| {
-            let worker = &workers[i];
-            let mut chain: Vec<usize> = Vec::new();
-            let mut current = worker;
-            let mut guard = 0;
-            // The chain ends at the first hidden ancestor, which makes the
-            // row root-level in the filtered view.
-            while !current.parent.is_empty() && guard < 32 {
-                let Some(&parent) = index.get(&*current.parent) else {
-                    break;
-                };
-                chain.push(parent);
-                current = &workers[parent];
-                guard += 1;
-            }
-            chain.reverse();
-            let guides = chain.iter().map(|&idx| !last_child[idx]).collect();
-            TreeRow {
-                depth: chain.len(),
-                guides,
-                is_last: last_child[i],
-            }
-        })
-        .collect()
+    tree_rows(workers, &index, &last_child, shown[start..end].iter().copied())
 }
 
 /// Lines the log overlay loads. `log::read_tail` runs once when the overlay
