@@ -278,7 +278,7 @@ impl Line {
         if n == 0 {
             return;
         }
-        self.text.extend(std::iter::repeat(' ').take(n));
+        push_blanks(&mut self.text, n);
         self.used += n;
     }
 
@@ -311,14 +311,18 @@ impl Line {
         self.text
     }
 }
+/// The one blank-fill path: append `n` spaces to `text`. Every place that pads
+/// a row with blanks goes through here, so the fill cannot drift between sites.
+fn push_blanks(text: &mut String, n: usize) {
+    text.extend(std::iter::repeat(' ').take(n));
+}
+
 /// A body row that is always exactly the frame width: optional background,
 /// then blanks, then a reset so the row cannot bleed into the next one.
 fn blank_row(width: usize, bg: &str) -> String {
     let mut text = String::with_capacity(bg.len() + width + RESET.len());
     text.push_str(bg);
-    for _ in 0..width {
-        text.push(' ');
-    }
+    push_blanks(&mut text, width);
     text.push_str(RESET);
     text
 }
@@ -357,16 +361,12 @@ fn set_overlay_row(
     };
     let mut text = String::with_capacity(BG_DIM.len() + x + w + RESET.len());
     text.push_str(BG_DIM);
-    for _ in 0..x - 1 {
-        text.push(' ');
-    }
+    push_blanks(&mut text, x - 1);
     text.push_str(&line.finish(bg));
     let covered = x - 1 + w;
     if covered < width {
         text.push_str(BG_DIM);
-        for _ in 0..width - covered {
-            text.push(' ');
-        }
+        push_blanks(&mut text, width - covered);
         text.push_str(RESET);
     }
     *slot = text;
