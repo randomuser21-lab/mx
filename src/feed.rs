@@ -31,6 +31,11 @@ pub struct Feed {
     pub name: String,
     /// Lines in the outbox plus lines in the message log.
     pub lines: u64,
+    /// Whether the channels gained at least one line this pass. An idle pass
+    /// reports `false` for every worker, so a caller can skip the one read that
+    /// is not a count (the result head) without re-deriving growth from the
+    /// cumulative `lines`.
+    pub grew: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -109,19 +114,21 @@ impl Counter {
             // reports. One `&str` serves both the memo key and the reported
             // row's label.
             let name = &*worker.name;
-            let channels = match self.counted.get_mut(name) {
+            let (channels, grew) = match self.counted.get_mut(name) {
                 Some(slot) => {
+                    let before = slot.outbox.lines + slot.messages.lines;
                     let (channels, channel_cost) = scan_one(root, worker, *slot);
                     add(&mut cost, channel_cost);
                     *slot = Channels {
                         seen: generation,
                         ..channels
                     };
-                    channels
+                    (channels, channels.outbox.lines + channels.messages.lines > before)
                 }
                 None => {
                     let (channels, channel_cost) = scan_one(root, worker, Channels::default());
                     add(&mut cost, channel_cost);
+                    let grew = channels.outbox.lines + channels.messages.lines > 0;
                     self.counted.insert(
                         name.to_string(),
                         Channels {
@@ -129,12 +136,13 @@ impl Counter {
                             ..channels
                         },
                     );
-                    channels
+                    (channels, grew)
                 }
             };
             feed.push(Feed {
                 name: name.to_string(),
                 lines: channels.outbox.lines + channels.messages.lines,
+                grew,
             });
         }
         if self.counted.len() != workers.len() {
@@ -343,7 +351,33 @@ mod tests {
         let mut counter = Counter::new();
         let first = counter.scan(&tmp, std::slice::from_ref(&w));
         let second = counter.scan(&tmp, &[w]);
-        assert_eq!(first, second);
+        assert_eq!(first[0].lines, second[0].lines, "the count must not drift");
+        assert!(first[0].grew, "the first pass sees the existing line as new");
+        assert!(!second[0].grew, "an unchanged pass reports no growth");
+    }
+
+    /// The dashboard gates its one non-count read (the result head) on this:
+    /// a pass that appended nothing must report `grew == false` for every
+    /// worker, so no outbox is reopened.
+    #[test]
+    fn grew_is_true_only_on_the_pass_that_appended() {
+        let tmp = crate::util::TempRoot::new("grew");
+        let w = worker(&tmp, "alpha");
+        let outbox = outbox_of(&tmp, "alpha");
+        fs::write(&outbox, "one\n").unwrap();
+        let mut counter = Counter::new();
+        assert!(counter.scan(&tmp, std::slice::from_ref(&w))[0].grew);
+        assert!(!counter.scan(&tmp, std::slice::from_ref(&w))[0].grew, "idle pass grows nothing");
+
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&outbox)
+            .unwrap()
+            .write_all(b"two\n")
+            .unwrap();
+        assert!(counter.scan(&tmp, std::slice::from_ref(&w))[0].grew, "the appended line grows");
+        assert!(!counter.scan(&tmp, std::slice::from_ref(&w))[0].grew, "and only that pass");
     }
 
     #[test]

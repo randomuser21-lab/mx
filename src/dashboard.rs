@@ -401,17 +401,17 @@ impl RefreshThread {
                             // The one read that is not a count: the last
                             // `kind="result"` line of each outbox that grew this
                             // pass, capped at 4 KiB. Growth comes from the
-                            // counts the scan just took, so an idle pass reads
-                            // nothing and pays no syscall beyond the stats.
+                            // counts the scan just took (`Feed::grew`), so an
+                            // idle pass reads nothing and pays no syscall beyond
+                            // the stats. The feed is built in worker order, so
+                            // the zip pairs each worker with its own entry in
+                            // one pass instead of a scan per worker.
                             let results = listing
                                 .workers
                                 .iter()
-                                .filter(|worker| {
-                                    feed.iter().any(|entry| {
-                                        *entry.name == *worker.name && entry.lines > 0
-                                    })
-                                })
-                                .filter_map(|worker| {
+                                .zip(feed.iter())
+                                .filter(|(_, entry)| entry.grew)
+                                .filter_map(|(worker, _)| {
                                     read_result_head(&crate::inbox::outbox_path(worker))
                                         .map(|head| (worker.name.to_string(), head))
                                 })

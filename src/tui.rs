@@ -2004,6 +2004,7 @@ mod tests {
         crate::feed::Feed {
             name: name.to_string(),
             lines,
+            grew: false,
         }
     }
 
