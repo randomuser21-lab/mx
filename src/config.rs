@@ -752,8 +752,7 @@ pub struct Vars<'a> {
     pub home: &'a str,
     /// Effective uid, for the `{uid}` placeholder.
     pub uid: &'a str,
-    /// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), for the `{runtime}` placeholder.
-    /// mask the sockets that live there with `{runtime}`.
+    /// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), for the `{runtime}` placeholder; mask the sockets that live there with `{runtime}`.
     pub runtime: &'a str,
     /// Shared objective slug, empty when the worker belongs to no objective.
     /// `brief` is a pure function, so the file is read by the caller and the
