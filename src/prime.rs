@@ -15,6 +15,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(2);
@@ -71,6 +72,45 @@ pub struct Snapshot {
     /// this half of the roster (resident routing ids), so a failing catalog
     /// command must not block a stop.
     pub resident_ready: bool,
+    /// Rows indexed by durable identity, built once at parse time. Without it
+    /// every `row_for_identity` call (one per Prime worker per 2s tick) walked
+    /// the whole roster and allocated a `Vec<&SessionRow>`. Both keys map to
+    /// the same row when a resident/catalog merge produced one identity.
+    index: HashMap<IdentityKey, usize>,
+}
+
+/// A durable row key. A worker may carry only one of the two, so identity
+/// resolution looks up whichever it has and the index answers in O(1).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IdentityKey {
+    session_id: Option<String>,
+    session_file_canon: Option<PathBuf>,
+}
+
+impl IdentityKey {
+    fn by_id(id: &str) -> Self {
+        Self {
+            session_id: Some(id.to_string()),
+            session_file_canon: None,
+        }
+    }
+
+    fn by_file(canon: &Path) -> Self {
+        Self {
+            session_id: None,
+            session_file_canon: Some(canon.to_path_buf()),
+        }
+    }
+}
+
+/// Build the identity index for a finished roster. Called once per load.
+fn build_index(rows: &[SessionRow]) -> HashMap<IdentityKey, usize> {
+    let mut index = HashMap::with_capacity(rows.len() * 2);
+    for (i, row) in rows.iter().enumerate() {
+        index.insert(IdentityKey::by_id(&row.session_id), i);
+        index.insert(IdentityKey::by_file(&row.session_file_canon), i);
+    }
+    index
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,22 +167,26 @@ impl Snapshot {
         // The worker's file is not a parsed row, so canonicalize it once here
         // rather than once per row; the row side is already cached.
         let target_canon = session_file.map(canonical);
-        let found: Vec<&SessionRow> = self
-            .rows
-            .iter()
-            .filter(|row| {
-                let id_match = session_id.is_some_and(|id| row.session_id == id);
-                let file_match = target_canon
-                    .as_ref()
-                    .is_some_and(|target| &row.session_file_canon == target);
-                id_match || file_match
-            })
-            .collect();
-        let first = *found.first()?;
+        // Two O(1) lookups instead of a full-roster scan plus a Vec alloc.
+        let mut found: Vec<usize> = Vec::with_capacity(2);
+        if let Some(id) = session_id {
+            if let Some(&i) = self.index.get(&IdentityKey::by_id(id)) {
+                found.push(i);
+            }
+        }
+        if let Some(target) = target_canon.as_ref() {
+            if let Some(&i) = self.index.get(&IdentityKey::by_file(target)) {
+                if !found.contains(&i) {
+                    found.push(i);
+                }
+            }
+        }
+        let first = self.rows.get(*found.first()?)?;
         // The roster merges the resident and catalog views of the same
         // conversation. They are one identity when either key agrees, so the
         // duplicate is reduced before ambiguity is judged.
-        if found.iter().skip(1).any(|other| {
+        if found.iter().skip(1).any(|&i| {
+            let other = &self.rows[i];
             !(other.session_id == first.session_id
                 || other.session_file_canon == first.session_file_canon)
         }) {
@@ -372,25 +416,29 @@ pub fn load(harness: &Harness) -> Snapshot {
             Vec::new()
         }
     };
+    let rows = merge_rows(sessions, catalog);
+    let index = build_index(&rows);
     Snapshot {
-        rows: merge_rows(sessions, catalog),
+        rows,
         error: if errors.is_empty() {
             None
         } else {
             Some(errors.join("; "))
         },
         resident_ready,
+        index,
     }
 }
 
 thread_local! {
-    static CACHE: RefCell<HashMap<String, (Instant, Snapshot)>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<String, (Instant, Arc<Snapshot>)>> = RefCell::new(HashMap::new());
     static LAST_WARNING: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Cached roster for status ticks. A TUI refresh every two seconds must not
-/// spawn two CLI processes per worker.
-pub fn snapshot(harness: &Harness) -> Snapshot {
+/// spawn two CLI processes per worker. The `Arc` is handed out instead of a
+/// deep clone: every caller only reads the snapshot.
+pub fn snapshot(harness: &Harness) -> Arc<Snapshot> {
     let key = harness.command.trim().to_string();
     if let Some((_, cached)) = CACHE.with(|cache| {
         cache
@@ -401,23 +449,23 @@ pub fn snapshot(harness: &Harness) -> Snapshot {
     }) {
         return cached;
     }
-    let loaded = load(harness);
+    let loaded = Arc::new(load(harness));
     CACHE.with(|cache| {
         cache
             .borrow_mut()
-            .insert(key, (Instant::now(), loaded.clone()));
+            .insert(key, (Instant::now(), Arc::clone(&loaded)));
     });
     loaded
 }
 
 /// Bypass the two-second cache. Spawn discovery polls every 250 ms and must
 /// observe a session that appeared after the previous call.
-pub fn snapshot_fresh(harness: &Harness) -> Snapshot {
-    let loaded = load(harness);
+pub fn snapshot_fresh(harness: &Harness) -> Arc<Snapshot> {
+    let loaded = Arc::new(load(harness));
     CACHE.with(|cache| {
         cache.borrow_mut().insert(
             harness.command.trim().to_string(),
-            (Instant::now(), loaded.clone()),
+            (Instant::now(), Arc::clone(&loaded)),
         );
     });
     loaded
@@ -802,8 +850,10 @@ mod tests {
                 "2026-11-12T20:58:32.810Z"
             )
         );
+        let rows = parse_sessions(&text).unwrap();
         let snapshot = Snapshot {
-            rows: parse_sessions(&text).unwrap(),
+            index: build_index(&rows),
+            rows,
             error: None,
             resident_ready: true,
         };
@@ -824,8 +874,10 @@ mod tests {
             row_json("s1", "/tmp/s1.jsonl", "/project", created),
             row_json("s2", "/tmp/s2.jsonl", "/project", created)
         );
+        let rows = parse_sessions(&text).unwrap();
         let snapshot = Snapshot {
-            rows: parse_sessions(&text).unwrap(),
+            index: build_index(&rows),
+            rows,
             error: None,
             resident_ready: true,
         };
