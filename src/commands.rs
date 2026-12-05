@@ -718,7 +718,10 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
         ));
     }
     let mut children = worker::subtree_from(&all, &parent, depth)?;
-    let _ = refresh_statuses(root, None, &mut children, false);
+    let (warning, _) = refresh_statuses(root, None, &mut children, false);
+    if let Some(warning) = warning {
+        log::warning("status", &warning);
+    }
     if json {
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
