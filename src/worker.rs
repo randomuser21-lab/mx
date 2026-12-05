@@ -2041,18 +2041,9 @@ pub fn sweep_approvals(root: &Path, cfg: &Config, workers: &mut [Worker]) -> Vec
     denied
 }
 
-/// The three lists a team report is built from, filled by whichever launch
-/// path ran. Bundled so the launcher takes one output parameter instead of
-/// three.
-#[derive(Default)]
-struct TeamLaunch {
-    created: Vec<Spawned>,
-    failed: Vec<(String, String)>,
-    deferred: Vec<String>,
-}
-
 /// One team spawn: the workers created, the ones that failed, and — when a
 /// streaming budget stopped the batch early — the ones that never started.
+#[derive(Default)]
 pub struct TeamSpawned {
     pub created: Vec<Spawned>,
     pub failed: Vec<(String, String)>,
@@ -2622,7 +2613,7 @@ pub fn spawn_team(
         }
     }
     drop(lock);
-    let mut launch = TeamLaunch::default();
+    let mut launch = TeamSpawned::default();
     // The plan is arithmetic over the requests, so it is decided before the
     // first session exists and cannot drift mid-batch.
     let declared: Vec<Option<u64>> = requests.iter().map(|r| r.memory_mb).collect();
@@ -2667,11 +2658,7 @@ pub fn spawn_team(
             }
         }
     }
-    Ok(TeamSpawned {
-        created: launch.created,
-        failed: launch.failed,
-        deferred: launch.deferred,
-    })
+    Ok(launch)
 }
 
 /// How long a stream waits for members to settle before it stops and reports
@@ -2696,7 +2683,7 @@ fn launch_streaming(
     requests: Vec<SpawnRequest>,
     plan: &StreamPlan,
     timeout: Duration,
-    out: &mut TeamLaunch,
+    out: &mut TeamSpawned,
 ) {
     let mut slots: Vec<Option<SpawnRequest>> = requests.into_iter().map(Some).collect();
     let deadline = std::time::Instant::now() + timeout;
