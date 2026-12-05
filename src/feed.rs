@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::inbox;
@@ -42,6 +43,11 @@ pub struct Feed {
 struct Counted {
     bytes: u64,
     lines: u64,
+    /// Identity of the file these counts came from (`(dev, ino)`), or `None`
+    /// when there was no file. A reused worker name in a different `dir` points
+    /// at a different outbox; a differing identity forces a recount instead of
+    /// resuming the old file's byte offset in the new one.
+    id: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -210,6 +216,13 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
         return (Counted::default(), cost);
     }
     let len = meta.len();
+    let id = Some((meta.dev(), meta.ino()));
+    // A different file (a reused name in another dir, or a replacement) must
+    // not resume from the previous file's byte offset: that would skip the
+    // first `previous.bytes` of the new file and undercount its lines.
+    if id != previous.id {
+        return recount(path, previous, id, cost);
+    }
     if len == previous.bytes {
         return (previous, cost);
     }
@@ -219,14 +232,14 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
         return (previous, cost);
     }
     if len < previous.bytes || (len - previous.bytes) > MAX_DELTA {
-        return recount(path, previous, cost);
+        return recount(path, previous, id, cost);
     }
     let Ok(mut file) = fs::File::open(path) else {
         return (previous, cost);
     };
     cost.opened += 1;
     if file.seek(SeekFrom::Start(previous.bytes)).is_err() {
-        return recount(path, previous, cost);
+        return recount(path, previous, id, cost);
     }
     // Stream the delta through a stack buffer: counting newlines needs no
     // heap allocation of `delta` bytes (up to `MAX_DELTA`), and no BufReader
@@ -254,12 +267,13 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
         Counted {
             bytes: len,
             lines: previous.lines + added,
+            id,
         },
         cost,
     )
 }
 
-fn recount(path: &Path, previous: Counted, mut cost: Cost) -> (Counted, Cost) {
+fn recount(path: &Path, previous: Counted, id: Option<(u64, u64)>, mut cost: Cost) -> (Counted, Cost) {
     // A failed open or read must not be memoised: caching `len` with zero
     // lines would hide the worker's unread badge until the file grew again.
     let Ok(file) = fs::File::open(path) else {
@@ -288,7 +302,7 @@ fn recount(path: &Path, previous: Counted, mut cost: Cost) -> (Counted, Cost) {
     // Trust the bytes actually read over the `stat` that preceded them: the
     // file can grow between the two calls.
     cost.bytes_read = bytes;
-    (Counted { bytes, lines }, cost)
+    (Counted { bytes, lines, id }, cost)
 }
 
 #[cfg(test)]
@@ -396,6 +410,31 @@ mod tests {
         fs::write(&outbox, "fresh\n").unwrap();
         let after = counter.scan(&tmp, &[w]);
         assert_eq!(after[0].lines, 1, "a rotated file starts over");
+    }
+
+    /// A name reused in a different `dir` points at a different outbox file.
+    /// The memo is keyed by name, so without a file-identity check the second
+    /// worker would resume from the first file's byte offset and undercount.
+    #[test]
+    fn a_reused_name_in_another_dir_is_recounted() {
+        let tmp = crate::util::TempRoot::new("reused");
+        let dir_a = tmp.join("a");
+        let dir_b = tmp.join("b");
+        let wa = worker(&dir_a, "alpha");
+        let wb = worker(&dir_b, "alpha");
+        let out_a = inbox::outbox_path(&wa);
+        let out_b = inbox::outbox_path(&wb);
+        fs::create_dir_all(out_a.parent().unwrap()).unwrap();
+        fs::create_dir_all(out_b.parent().unwrap()).unwrap();
+        fs::write(&out_a, "one\n").unwrap();
+        fs::write(&out_b, "a\nb\nc\nd\ne\n").unwrap();
+        let mut counter = Counter::new();
+        assert_eq!(counter.scan(&tmp, std::slice::from_ref(&wa))[0].lines, 1);
+        let feed = counter.scan(&tmp, &[wb]);
+        assert_eq!(
+            feed[0].lines, 5,
+            "a reused name in a new dir must not resume the old file's offset"
+        );
     }
 
     #[test]
