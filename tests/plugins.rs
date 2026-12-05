@@ -95,7 +95,7 @@ fn validate_accepts_a_valid_manifest_and_rejects_each_invalid_one() {
 
     // One manifest per rejection reason, each in its own folder so a failure
     // names the case that produced it.
-    let cases: [(&str, &str, &str); 6] = [
+    let cases: [(&str, &str, &str); 10] = [
         (
             "kind-inconnu",
             "bad-kind",
@@ -105,6 +105,26 @@ fn validate_accepts_a_valid_manifest_and_rejects_each_invalid_one() {
             "command-vide",
             "bad-command",
             "name = \"bad-command\"\nkind = \"cli\"\ndescription = \"x\"\ncommand = []\n",
+        ),
+        (
+            "argv0-vide",
+            "bad-argv0",
+            "name = \"bad-argv0\"\nkind = \"cli\"\ndescription = \"x\"\ncommand = [\"\"]\n",
+        ),
+        (
+            "hook-sans-hook",
+            "bad-hook",
+            "name = \"bad-hook\"\nkind = \"hook\"\ndescription = \"x\"\n",
+        ),
+        (
+            "panel-interval-0",
+            "bad-interval-0",
+            "name = \"bad-interval-0\"\nkind = \"panel\"\ndescription = \"x\"\ncommand = [\"echo\"]\ninterval = 0\n",
+        ),
+        (
+            "panel-interval-3601",
+            "bad-interval-hi",
+            "name = \"bad-interval-hi\"\nkind = \"panel\"\ndescription = \"x\"\ncommand = [\"echo\"]\ninterval = 3601\n",
         ),
         (
             "requires-spawn",
