@@ -1334,24 +1334,41 @@ fn parse_string(value: &str) -> Result<String, String> {
 
 pub(crate) fn unquote(v: &str) -> Result<String, String> {
     let v = v.trim();
-    if v.starts_with('"') || v.starts_with('\'') {
-        let quote = v.chars().next().unwrap();
-        if v.len() < 2 || !v.ends_with(quote) {
-            return Err(format!("unterminated string (missing closing {})", quote));
+    let quote = match v.chars().next() {
+        Some(c @ ('"' | '\'')) => c,
+        _ => return Ok(v.to_string()),
+    };
+    // Walk to the real closing quote, honoring `\"` escapes in basic (double)
+    // strings; literal (single) strings have no escapes. Anything non-blank
+    // after the close is a config mistake, not part of the value.
+    let bytes = v.as_bytes();
+    let mut escaped = false;
+    let mut close = None;
+    for (i, &c) in bytes.iter().enumerate().skip(1) {
+        if quote == '"' && escaped {
+            escaped = false;
+            continue;
         }
-        // Reject trailing text after the closing quote: `"echo" extra` is a
-        // config mistake, not an executable name containing spaces.
-        let inner = &v[1..v.len() - 1];
-        if quote == '"' && inner.contains('"') && !inner.contains("\\\"") {
-            return Err("unexpected text after closing quote".to_string());
+        if quote == '"' && c == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if c == quote as u8 {
+            close = Some(i);
+            break;
         }
     }
-    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        unescape(&v[1..v.len() - 1])
-    } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
-        Ok(v[1..v.len() - 1].to_string())
+    let close = close.ok_or_else(|| {
+        format!("unterminated string (missing closing {})", quote)
+    })?;
+    if !v[close + 1..].trim().is_empty() {
+        return Err("unexpected text after closing quote".to_string());
+    }
+    let inner = &v[1..close];
+    if quote == '"' {
+        unescape(inner)
     } else {
-        Ok(v.to_string())
+        Ok(inner.to_string())
     }
 }
 
@@ -2250,6 +2267,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(layer.harnesses[0].prompt.as_deref(), Some("a=b=c"));
+    }
+
+    #[test]
+    fn trailing_text_after_closing_quote_is_rejected() {
+        // A real parser must reject parasite text after the closing quote,
+        // including when an escaped quote appears earlier in the value.
+        for bad in ["\"a\"b", "\"a\"b\\\"c\"", "\"echo\" extra"] {
+            let text = format!("[harnesses.claude]\nprompt = {}\n", bad);
+            assert!(parse(&text).is_err(), "expected reject: {bad}");
+        }
+        // The nominal cases still parse.
+        let layer = parse(
+            r#"
+            [harnesses.claude]
+            prompt = "a\"b"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(layer.harnesses[0].prompt.as_deref(), Some("a\"b"));
     }
 
     #[test]
