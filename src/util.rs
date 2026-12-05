@@ -270,11 +270,14 @@ pub fn sanitize_terminal_text(input: &str) -> String {
 /// surviving control character, so folding it here is equivalent to a second
 /// pass over the cleaned text.
 fn sanitize_into(out: &mut String, input: &str, flatten_newlines: bool) {
-    // Fast path: when every byte is a printable ASCII or part of a UTF-8
-    // sequence (>= 0x20, not DEL) there is no escape, control, tab or newline
-    // to rewrite, so the sanitized form is the input verbatim. This is the
-    // common case for worker names, tasks and paths, and skips the char walk.
-    if input.bytes().all(|c| c >= 0x20 && c != 0x7f) {
+    // Fast path: when the input is pure printable ASCII (every byte >= 0x20,
+    // not DEL) there is no escape, control, tab or newline to rewrite, so the
+    // sanitized form is the input verbatim. This is the common case for worker
+    // names, tasks and paths, and skips the char walk. The `is_ascii` guard is
+    // load-bearing: a non-ASCII char (e.g. the 8-bit CSI U+009B, bytes
+    // 0xC2 0x9B) has bytes >= 0x20 but is a C1 control the walk must strip, so
+    // anything non-ASCII has to take the slow path.
+    if input.is_ascii() && input.bytes().all(|c| c >= 0x20 && c != 0x7f) {
         out.push_str(input);
         return;
     }
