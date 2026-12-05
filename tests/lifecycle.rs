@@ -1574,3 +1574,49 @@ fn kill_still_closes_another_worker() {
     assert!(ok, "{err}");
     assert!(out.contains("other closed"), "{out}");
 }
+
+/// `maybe_retry_turn_failure` is the state machine that ends a provider-down
+/// loop: a live worker whose pane keeps printing `turn failed` must, once its
+/// retry budget is spent, be persisted as `status = "error"` and leave an
+/// abandon line in `mx log`. A regression in the gate or the `registry::update`
+/// save would leave the worker `running` forever — the exact bug this fixes.
+///
+/// `turn_retry_max = 0` disables the retry, so the first sighting is already
+/// exhausted and one `worker list` drives the whole transition: the budget is
+/// per-process and never persisted, so a larger max could not reach the cap
+/// across separate CLI invocations.
+#[test]
+fn a_turn_failure_loop_ends_in_error_status_and_a_log_line() {
+    let p = Project::new("turn-retry");
+    write_config(&p.dir);
+    // Spend the whole retry budget on the first sighting.
+    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
+    let cfg = cfg.replacen("[general]\n", "[general]\nturn_retry_max = 0\n", 1);
+    fs::write(p.dir.join(".mx/config.toml"), cfg).unwrap();
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "wedged", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    // The pane keeps printing the provider-down signature the harness retries.
+    let (ok, json, err) = p.run_env(
+        &["worker", "list", "--json"],
+        &[("MX_FAKE_PANE", "turn failed: 503 all providers failed")],
+    );
+    assert!(ok, "{err}");
+    assert!(json.contains("\"status\":\"error\""), "{json}");
+    assert!(json.contains("\"health\":\"error\""), "{json}");
+
+    // The abandon line reached the project log, naming the worker and the cause.
+    let (ok, out, err) = p.run(&["log"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("wedged turn failed"), "{out}");
+    assert!(out.contains("giving up after"), "{out}");
+
+    // A clean pane leaves a fresh worker running: the transition is the
+    // failure, not the refresh pass.
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "healthy", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    let healthy = json.split("\"name\":\"healthy\"").nth(1).unwrap();
+    assert!(healthy.contains("\"status\":\"running\""), "{healthy}");
+}
