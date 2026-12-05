@@ -1240,7 +1240,11 @@ pub(crate) fn mcp_wiring_path(
     use crate::harness::HarnessKind::*;
     Some(match kind {
         // Per-worker file under the state dir, passed with --mcp-config.
-        Claude | Codex | Unharnessed | Custom => return None,
+        Claude | Codex | Custom => return None,
+        // `mx install` writes the project file a plain session loads, so that
+        // is the path doctor probes (not the per-worker `.opencode` file).
+        Opencode => ("project", root.join("opencode.json")),
+        Unharnessed => ("project", root.join(".unharnessed").join("settings.json")),
         // User-level settings file, env: PRIME_AGENT_CODING_AGENT_DIR,
         // PI_CODING_AGENT_DIR, else ~/.prime/agent/settings.json.
         Prime => ("user", prime_settings_path().ok()?),
@@ -1249,7 +1253,6 @@ pub(crate) fn mcp_wiring_path(
         // Project files, relative to the project root.
         Pi | Freepi => ("project", root.join(PI_MCP_FILE)),
         Freebuff => ("project", root.join(FREEBUFF_MCP_FILE)),
-        Opencode => ("project", root.join(OPENCODE_PROJECT_CONFIG)),
         Jcode => ("project", root.join(".jcode").join("mcp.json")),
         // Primary copy only; the private fallback in the state dir
         // (<state>/omp/mx-omp.ts) is deliberately not probed.
