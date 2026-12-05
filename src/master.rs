@@ -137,10 +137,10 @@ fn print_list(groups: &[Group]) {
             // the way `mx worker list` does, so a name or a task cannot type
             // escape codes onto a script's terminal.
             println!(
-                "  {:<24} {:<10} {:<8} {}",
-                display_safe(&worker.name, false),
-                display_safe(&worker.harness, false),
-                display_safe(worker.status_label(), false),
+                "  {} {} {} {}",
+                fit(&worker.name, 24),
+                fit(&worker.harness, 10),
+                fit(worker.status_label(), 8),
                 display_safe(worker.task.trim(), false)
             );
         }
@@ -394,6 +394,7 @@ mod tests {
     fn fit_is_exactly_the_requested_width() {
         assert_eq!(display_width(&fit("hello", 10)), 10);
         assert_eq!(display_width(&fit("hello world", 4)), 4);
+        assert_eq!(display_width(&fit("项目名", 10)), 10);
     }
 
     #[test]
