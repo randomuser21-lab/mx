@@ -2251,6 +2251,11 @@ fn settle_any(
         let _ = refresh_statuses(root, Some(cfg), &mut workers, true);
         live.retain(|name| {
             let Some(worker) = workers.iter().find(|w| &*w.name == name.as_str()) else {
+                // A record that vanished is settled: it no longer holds a
+                // slot, and dropping it from `live` without reporting it
+                // would leave the caller's `running` spinning on a name that
+                // can never settle again.
+                settled.push(name.clone());
                 return false;
             };
             if is_finished_status(&worker.status) {
