@@ -606,8 +606,10 @@ fn skip_to_newline(file: &mut fs::File) -> Option<u64> {
     }
 }
 
-/// Warn about one path at most once per process: the dashboard drains on
-/// every refresh, and a permanent condition must not spam the log.
+/// Warn about one path at most once per process until the 256-entry cache
+/// resets: the dashboard drains on every refresh, and a permanent condition
+/// must not spam the log. Past `WARNED_MAX` distinct paths the set clears, so
+/// a repeat warning can reappear (bounded, rare).
 fn warn_once(path: &Path, message: &str) {
     use std::cell::RefCell;
     use std::collections::HashSet;
