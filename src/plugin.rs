@@ -613,7 +613,7 @@ pub fn show(root: &Path, name: &str) -> Result<i32, String> {
     println!("schema:      {}", plugin.schema_version);
     println!(
         "path:        {}",
-        util::display_safe(&plugin.path.display().to_string(), false)
+        display_path(&plugin.path)
     );
     println!(
         "status:      {}",
