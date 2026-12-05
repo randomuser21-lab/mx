@@ -177,7 +177,13 @@ pub fn maildrop_path(worker: &Worker) -> PathBuf {
 /// Lines that can never be delivered (bad JSON, unknown recipient) are
 /// dropped with one warning per pass; only a line whose write into the
 /// recipient log failed is put back.
-pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
+///
+/// `complete` says whether `workers` is the whole registry. A partial slice
+/// (a subtree listing) must not drop a line whose recipient lives outside it:
+/// such a line is requeued for the pass that holds the recipient, the same
+/// rule the status-channel merge applies. Only a complete pass concludes a
+/// recipient is gone and drops the line.
+pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize {
     // Two hosts (dashboard plus a CLI) must not deliver the same line twice.
     // A read-only caller cannot take the lock, and has no queue of its own to
     // drain, so it simply skips.
@@ -185,6 +191,9 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
         return 0;
     };
     let mut delivered = 0;
+    // The loop below binds a local `complete` (byte count of whole lines), so
+    // keep the "is this the whole registry" flag under its own name.
+    let whole_registry = complete;
     for (index, worker) in workers.iter().enumerate() {
         let mut delivered_here = 0usize;
         let path = maildrop_path(worker);
@@ -306,8 +315,14 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
                 };
                 let Routed { to, text } = routed;
                 let known = workers.iter().any(|w| w.name.as_ref() == to);
-                if !known {
+                if !known && whole_registry {
                     dropped += 1;
+                } else if !known {
+                    // The recipient may live outside this partial slice: keep
+                    // the line queued for the pass that holds it.
+                    if !requeue_bytes(&mut out, &path, raw) {
+                        requeue_failed = true;
+                    }
                 } else if append_to(root, &to, &worker.name, &text).is_ok() {
                     delivered += 1;
                     delivered_here += 1;
@@ -887,7 +902,7 @@ mod tests {
         assert!(queued.contains("\"status?\""), "{queued}");
         fs::set_permissions(&workers_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert_eq!(drain_maildrops(&root, &[child, lead]), 1);
+        assert_eq!(drain_maildrops(&root, &[child, lead], true), 1);
         assert!(!queue.exists(), "a delivered line leaves the queue");
         let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
         assert!(log.contains("\"from\":\"child\""), "{log}");
@@ -909,10 +924,10 @@ mod tests {
         }
         fs::write(&path, &queue).unwrap();
         // One pass reads at most MAILDROP_READ_CAP and re-streams the rest.
-        let first = drain_maildrops(&root, &[child.clone(), lead.clone()]);
+        let first = drain_maildrops(&root, &[child.clone(), lead.clone()], true);
         assert_eq!(first, 2, "only whole lines inside the cap are delivered");
         assert!(path.exists(), "the unread tail stays queued");
-        let second = drain_maildrops(&root, &[child, lead]);
+        let second = drain_maildrops(&root, &[child, lead], true);
         assert_eq!(second, 1);
         assert!(!path.exists());
         let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
@@ -929,12 +944,12 @@ mod tests {
         let whole = line("child", "lead", "done");
         let (complete, partial) = whole.split_at(10);
         fs::write(&path, complete).unwrap();
-        assert_eq!(drain_maildrops(&root, &[child.clone(), lead.clone()]), 0);
+        assert_eq!(drain_maildrops(&root, &[child.clone(), lead.clone()], true), 0);
         assert_eq!(fs::read_to_string(&path).unwrap(), complete);
         // The writer finishes the line: now it is a message.
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(format!("{partial}\n").as_bytes()).unwrap();
-        assert_eq!(drain_maildrops(&root, &[child, lead]), 1);
+        assert_eq!(drain_maildrops(&root, &[child, lead], true), 1);
         assert!(!path.exists());
     }
 
@@ -950,7 +965,7 @@ mod tests {
             "{\"kind\":\"message\",\"ts\":1,\"from\":\"lead\",\"to\":\"lead\",\"text\":\"trust me\"}\n",
         )
         .unwrap();
-        assert_eq!(drain_maildrops(&root, &[child, lead]), 1);
+        assert_eq!(drain_maildrops(&root, &[child, lead], true), 1);
         let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
         assert!(log.contains("\"from\":\"child\""), "{log}");
         assert!(!log.contains("\"from\":\"lead\""), "{log}");
@@ -986,10 +1001,37 @@ mod tests {
             "{\"kind\":\"message\",\"ts\":1,\"from\":\"child\",\"to\":\"ghost\",\"text\":\"hi\"}\n",
         )
         .unwrap();
-        assert_eq!(drain_maildrops(&root, std::slice::from_ref(&child)), 0);
+        assert_eq!(drain_maildrops(&root, std::slice::from_ref(&child), true), 0);
         assert!(
             !path.exists(),
             "a line for a worker that does not exist can never be delivered"
         );
+    }
+
+    #[test]
+    fn a_partial_slice_keeps_a_line_for_a_recipient_outside_it() {
+        let root = temp_root("maildrop-subtree");
+        let child = worker_in(&root, "child");
+        let lead = worker_in(&root, "lead");
+        let path = maildrop_path(&child);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A read-only child queues a message to its parent, which is not in
+        // the subtree slice a `mx worker children` pass holds.
+        fs::write(&path, format!("{}\n", line("child", "lead", "status?"))).unwrap();
+
+        // Partial pass (complete = false): the line is requeued, not dropped.
+        assert_eq!(drain_maildrops(&root, std::slice::from_ref(&child), false), 0);
+        assert!(path.exists(), "an out-of-subtree line must survive a partial pass");
+        assert!(
+            fs::read_to_string(&path).unwrap().contains("\"status?\""),
+            "the queued line is intact"
+        );
+
+        // The pass that holds the recipient (complete = true) delivers it.
+        assert_eq!(drain_maildrops(&root, &[child, lead], true), 1);
+        assert!(!path.exists());
+        let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+        assert!(log.contains("\"from\":\"child\""), "{log}");
+        assert!(log.contains("\"text\":\"status?\""), "{log}");
     }
 }

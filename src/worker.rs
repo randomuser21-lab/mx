@@ -3678,7 +3678,7 @@ pub(crate) fn refresh_statuses_full(
     crate::registry::merge_status_channels_into(root, workers, complete);
     // A worker may queue outbound messages beside its OUTBOX; deliver
     // them now that the caller has the records to validate the recipient.
-    crate::messages::drain_maildrops(root, workers);
+    crate::messages::drain_maildrops(root, workers, complete);
     // A pending worker nobody answered stops being pending once its deadline
     // passes; without this the record waits forever and `wait` blocks on it.
     if let Some(cfg) = cfg {
