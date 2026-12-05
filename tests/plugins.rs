@@ -95,7 +95,7 @@ fn validate_accepts_a_valid_manifest_and_rejects_each_invalid_one() {
 
     // One manifest per rejection reason, each in its own folder so a failure
     // names the case that produced it.
-    let cases: [(&str, &str, &str); 7] = [
+    let cases: [(&str, &str, &str); 6] = [
         (
             "kind-inconnu",
             "bad-kind",
@@ -110,11 +110,6 @@ fn validate_accepts_a_valid_manifest_and_rejects_each_invalid_one() {
             "requires-spawn",
             "bad-requires",
             "name = \"bad-requires\"\nkind = \"cli\"\ndescription = \"x\"\ncommand = [\"echo\"]\nrequires = [\"SPAWN\"]\n",
-        ),
-        (
-            "replaces-joker",
-            "bad-replaces",
-            "name = \"bad-replaces\"\nkind = \"cli\"\ndescription = \"x\"\ncommand = [\"echo\"]\nreplaces = \"sp*w\"\n",
         ),
         (
             "schema-version-2",

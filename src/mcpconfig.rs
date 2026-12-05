@@ -571,60 +571,61 @@ pub fn setup_for(
     let base = match plugin.mcp.as_deref() {
         Some("claude") => claude_setup(&ctx)?,
         Some("codex") => codex_setup(&ctx)?,
-        _ => setup_in(root, harness, worker, parent, dir, socket, policy)?,
+        // `validate` rejects any other value; `none`/absent is the built-in.
+        Some("none") | None => setup_in(root, harness, worker, parent, dir, socket, policy)?,
+        Some(other) => {
+            return Err(format!(
+                "plugin `{}` has unknown mcp `{}` (known: claude, codex, none)",
+                plugin.name,
+                display_safe(other, false)
+            ))
+        }
     };
     let argv = plugin.hooks.mcp.as_ref().expect("filtered above");
-    let context = Json::Object(vec![
-        ("harness".into(), Json::String(harness.to_string())),
-        ("worker".into(), Json::String(worker.to_string())),
-        ("parent".into(), Json::String(parent.to_string())),
-        ("root".into(), Json::String(root.display().to_string())),
-        ("dir".into(), Json::String(dir.display().to_string())),
-        ("socket".into(), Json::String(socket.to_string())),
-    ])
-    .to_json();
-    let message = run_hook(argv, &context, root)?;
-    // The hook's stdout is a message, not wiring: a hook that reports a
-    // problem there must not lose it.
-    let message = message.trim();
-    if !message.is_empty() {
-        crate::log::warning("plugin", &format!("mcp hook `{}`: {}", argv[0], message));
-    }
+    let shown = display_safe(&argv[0], false);
+    let request = crate::worker::hook_request("mcp", &ctx);
+    let hook_args = match crate::worker::run_hook_line(argv, &request, root) {
+        Ok((Some(0), line)) => crate::worker::parse_hook_args(line.trim(), "mcp", &argv[0]),
+        Ok((code, _)) => {
+            remove_base_wiring(&base);
+            return Err(format!(
+                "mcp hook `{}` exited with {}",
+                shown,
+                code.map(|c| c.to_string())
+                    .unwrap_or_else(|| "no code".into())
+            ));
+        }
+        Err(e) => {
+            remove_base_wiring(&base);
+            return Err(format!("mcp hook `{}`: {}", shown, e));
+        }
+    };
+    let hook_args = match hook_args {
+        Ok(args) => args,
+        Err(e) => {
+            // The base wiring was already written: a hook that refuses must not
+            // leave an orphan config file behind.
+            remove_base_wiring(&base);
+            return Err(e);
+        }
+    };
+    let mut base = base;
+    base.args.extend(hook_args);
     Ok(base)
 }
 
-/// Run a plugin hook argv with `stdin` fed to the child and its stdout captured.
-/// A non-zero exit is an error carrying the child's last message.
-fn run_hook(argv: &[String], stdin: &str, cwd: &Path) -> Result<String, String> {
-    use std::io::Write;
-    let shown = display_safe(&argv[0], false);
-    let mut child = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run mcp hook `{}`: {}", shown, e))?;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin is piped")
-        .write_all(stdin.as_bytes())
-        .map_err(|e| format!("cannot feed mcp hook `{}`: {}", shown, e))?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("cannot read mcp hook `{}`: {}", shown, e))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let message = if stderr.trim().is_empty() {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        } else {
-            stderr.trim().to_string()
-        };
-        return Err(format!("mcp hook `{}` failed: {}", shown, message));
+/// Remove the files a base wiring wrote, so a hook that refuses leaves nothing
+/// behind. Best-effort: a missing file is not an error. `files` covers the
+/// `setup_in` bases (prime/pi/omp/…); `--mcp-config=` covers claude/codex.
+fn remove_base_wiring(setup: &McpSetup) {
+    for file in &setup.files {
+        let _ = std::fs::remove_file(file);
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    for arg in &setup.args {
+        if let Some(path) = arg.strip_prefix("--mcp-config=") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Claude Code reads MCP servers from `--mcp-config`, and
@@ -2024,23 +2025,15 @@ pub fn install_for(root: &Path, cfg: &Config, harness: &str) -> Result<Vec<PathB
     });
     if let Some(plugin) = plugin {
         let argv = plugin.hooks.install.as_ref().expect("filtered above");
-        let status = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(root)
-            .status()
-            .map_err(|e| {
-                format!(
-                    "cannot run install hook `{}`: {}",
-                    display_safe(&argv[0], false),
-                    e
-                )
-            })?;
-        if !status.success() {
-            return Err(format!(
-                "install hook `{}` failed",
-                display_safe(&argv[0], false)
-            ));
-        }
+        // Inherit stdio so the user sees the hook's output, bounded by the 5 s
+        // timeout so a wedged install hook cannot hang `mx install`.
+        crate::worker::run_hook_inherit(argv, root).map_err(|e| {
+            format!(
+                "install hook `{}`: {}",
+                display_safe(&argv[0], false),
+                e
+            )
+        })?;
         return Ok(vec![]);
     }
     install_into_harness(root, harness)

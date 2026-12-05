@@ -50,6 +50,10 @@ pub struct SpawnRequest {
     /// Seconds the pending worker may wait for approval. 0 means no deadline;
     /// the config default applies when this is left at 0.
     pub approve_timeout_secs: u64,
+    /// Hook argv computed by the caller before a disruptive step (a restart's
+    /// session kill, a pending spawn's first pass). `spawn` reuses it instead
+    /// of running the hook a second time.
+    pub hook_args: Option<Vec<String>>,
 }
 
 /// A request with every optional field empty: the spawn a plain CLI call
@@ -76,6 +80,7 @@ impl Default for SpawnRequest {
             memory_mb: None,
             pending: false,
             approve_timeout_secs: 0,
+            hook_args: None,
         }
     }
 }
@@ -1243,7 +1248,7 @@ where
 }
 
 /// One `{"schema":1,"hook":NAME,"ctx":{...}}` request line.
-fn hook_request(hook: &str, ctx: &crate::harness::HarnessCtx) -> String {
+pub(crate) fn hook_request(hook: &str, ctx: &crate::harness::HarnessCtx) -> String {
     let mut out = String::with_capacity(192);
     out.push_str("{\"schema\":1,\"hook\":");
     out.push_str(&crate::registry::json_string(hook));
@@ -1301,23 +1306,32 @@ pub(crate) fn run_hook_line(
         .as_mut()
         .expect("stdin is piped")
         .write_all(request.as_bytes())
-        .map_err(|e| format!("cannot feed hook `{}`: {}", shown, e))?;
+        .map_err(|e| {
+            // Reap the child so a write error (EPIPE) does not leave a zombie.
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("cannot feed hook `{}`: {}", shown, e)
+        })?;
     // Close stdin: a hook that reads until EOF would otherwise wait forever.
     drop(child.stdin.take());
     let stdout = child.stdout.take().expect("stdout is piped");
-    let mut reader = Some(std::thread::spawn(move || {
+    // The reader sends the line over a channel so the wait is bounded: a hook
+    // that exits while a grandchild holds stdout open would otherwise block
+    // `join` forever, past the timeout.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut line = String::new();
         let _ = BufReader::new(stdout.take(HOOK_MAX_LINE)).read_line(&mut line);
-        line
-    }));
+        let _ = tx.send(line);
+    });
     let deadline = std::time::Instant::now() + HOOK_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let line = reader
-                    .take()
-                    .map(|handle| handle.join().unwrap_or_default())
-                    .unwrap_or_default();
+                // The child is gone; give the reader the rest of the budget to
+                // hand over what it read, then move on.
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let line = rx.recv_timeout(remaining).unwrap_or_default();
                 return Ok((status.code(), line));
             }
             Ok(None) if std::time::Instant::now() >= deadline => {
@@ -1332,6 +1346,79 @@ pub(crate) fn run_hook_line(
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => return Err(format!("cannot wait for hook `{}`: {}", shown, e)),
         }
+    }
+}
+
+/// Run a hook argv with inherited stdio, bounded by [`HOOK_TIMEOUT`].
+///
+/// The install hook has no stdin/stdout contract: its output is for the user,
+/// so stdio is inherited rather than captured. A hook that outlives the
+/// timeout is killed and reaped, so a wedged install hook cannot hang
+/// `mx install`.
+pub(crate) fn run_hook_inherit(argv: &[String], cwd: &Path) -> Result<(), String> {
+    let shown = display_safe(&argv[0], false);
+    let mut child = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .spawn()
+        .map_err(|e| format!("cannot run hook `{}`: {}", shown, e))?;
+    let deadline = std::time::Instant::now() + HOOK_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "hook `{}` exited with {}",
+                    shown,
+                    status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "no code".into())
+                ));
+            }
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "hook `{}` did not answer within {}s",
+                    shown,
+                    HOOK_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("cannot wait for hook `{}`: {}", shown, e)),
+        }
+    }
+}
+
+/// Parse one hook reply line: `{"ok":true,"args":[…]}` yields the args,
+/// `{"ok":false,"error":…}` is the plugin refusing, anything else is an error.
+///
+/// Shared by every hook that answers with an argv (`spawn`, `mcp`) so the two
+/// cannot drift apart.
+pub(crate) fn parse_hook_args(line: &str, hook: &str, plugin: &str) -> Result<Vec<String>, String> {
+    let value = crate::registry::Json::parse(line.trim())
+        .map_err(|e| format!("{} hook `{}`: invalid response: {}", hook, plugin, e))?;
+    let fields = value
+        .as_object()
+        .ok_or_else(|| format!("{} hook `{}`: response is not an object", hook, plugin))?;
+    let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    match field("ok").and_then(|v| v.as_bool()) {
+        // A hook that only approves the base wiring may omit `args`: that is an
+        // empty addition. A present but malformed `args` is an error.
+        Some(true) => match field("args") {
+            None => Ok(Vec::new()),
+            Some(v) => v.as_array_strings().ok_or_else(|| {
+                format!("{} hook `{}`: `args` is not a string array", hook, plugin)
+            }),
+        },
+        Some(false) => Err(field("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("the plugin refused")
+            .to_string()),
+        None => Err(format!("{} hook `{}`: response has no `ok`", hook, plugin)),
     }
 }
 
@@ -1352,22 +1439,7 @@ fn spawn_hook_args(p: &Plugin, ctx: &crate::harness::HarnessCtx) -> Result<Vec<S
                 .unwrap_or_else(|| "no code".into())
         ));
     }
-    let value = crate::registry::Json::parse(line.trim())
-        .map_err(|e| format!("spawn hook `{}`: invalid response: {}", shown, e))?;
-    let fields = value
-        .as_object()
-        .ok_or_else(|| format!("spawn hook `{}`: response is not an object", shown))?;
-    let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-    match field("ok").and_then(|v| v.as_bool()) {
-        Some(true) => field("args")
-            .and_then(|v| v.as_array_strings())
-            .ok_or_else(|| format!("spawn hook `{}`: response has no `args`", shown)),
-        Some(false) => Err(field("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("the plugin refused the spawn")
-            .to_string()),
-        None => Err(format!("spawn hook `{}`: response has no `ok`", shown)),
-    }
+    parse_hook_args(line.trim(), "spawn", &p.name)
 }
 
 /// The spawn hook's argv for one request, or `None` when no plugin named after
@@ -1439,31 +1511,27 @@ fn status_hook_status(
     }
 }
 
-/// Warn about a status hook that cannot answer, once per plugin and message.
+/// Warn about a status hook that cannot answer, once per plugin.
 ///
 /// A status pass runs every tick, so a plugin that keeps answering with an
 /// unknown code would otherwise write the same line to the log every tick.
-/// The table is keyed by plugin: one broken plugin must not silence another,
-/// and a plugin that changes its message every tick cannot grow it past
+/// The table is keyed by plugin alone: one broken plugin must not silence
+/// another, and a plugin that alternates messages cannot grow the table past
 /// `MAX_TRACKED`.
 fn warn_status_hook_once(plugin: &str, message: &str) {
-    // How many plugin messages are remembered.
+    // How many plugins are remembered.
     const MAX_TRACKED: usize = 16;
-    static LAST: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    static LAST: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     let last = LAST.get_or_init(|| Mutex::new(Vec::new()));
     let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
-    if last
-        .iter()
-        .any(|(name, seen)| name.as_str() == plugin && seen.as_str() == message)
-    {
+    if last.iter().any(|seen| seen.as_str() == plugin) {
         return;
     }
-    last.retain(|(name, _)| name.as_str() != plugin);
     // A plugin the table has never seen evicts the oldest entry.
     if last.len() >= MAX_TRACKED {
         last.remove(0);
     }
-    last.push((plugin.to_string(), message.to_string()));
+    last.push(plugin.to_string());
     crate::log::warning("plugin", message);
 }
 
@@ -1490,11 +1558,22 @@ pub fn spawn(
     root: &Path,
     cfg: &Config,
     tmux: &Tmux,
-    request: SpawnRequest,
+    mut request: SpawnRequest,
 ) -> Result<Spawned, String> {
     // The spawn hook is an external process: it runs before the flock, so a
-    // slow plugin can never queue the registry behind it.
-    let hook_args = spawn_hook_args_for(cfg, root, tmux.socket(), &request)?;
+    // slow plugin can never queue the registry behind it. A caller that ran it
+    // earlier (restart before the kill, approve after the pending pass) hands
+    // the answer over so it is not run twice.
+    // A pending worker is only a record: the hook belongs to the real launch,
+    // so `approve` runs it once instead of running it here and again there.
+    let hook_args = if request.pending {
+        None
+    } else {
+        match request.hook_args.take() {
+            Some(args) => Some(args),
+            None => spawn_hook_args_for(cfg, root, tmux.socket(), &request)?,
+        }
+    };
     // Serialise the check-then-create sequence: two concurrent spawns of the
     // same name would otherwise both pass the duplicate check.
     let lock = crate::registry::lock(root)?;
@@ -1793,6 +1872,7 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
         memory_mb: None,
         pending: false,
         approve_timeout_secs: 0,
+        hook_args: None,
     };
     crate::registry::remove(root, name)?;
     set_approval_deadline(root, name, None);
@@ -3467,6 +3547,20 @@ pub fn restart_with(
         ));
     }
     let target = tmux_for(&candidate);
+    // Run the spawn hook before the kill: a refusal or timeout must leave the
+    // live harness running, not a dead session with a restored record. Build
+    // the request the hook expects from the record being restarted.
+    let hook_request = SpawnRequest {
+        name: candidate.name.to_string(),
+        harness: candidate.harness.to_string(),
+        dir: Some(candidate.dir.to_path_buf()),
+        resume: true,
+        fresh,
+        parent: Some(candidate.parent.to_string()),
+        model: candidate.model.to_string(),
+        ..SpawnRequest::default()
+    };
+    let hook_args = spawn_hook_args_for(cfg, root, &target.socket, &hook_request)?;
     match target.session_state(&candidate.session) {
         Ok(true) => target.kill_session(&candidate.session)?,
         Ok(false) => {}
@@ -3481,7 +3575,7 @@ pub fn restart_with(
     // Do not hold the flock through respawn's Prime discovery. The expected
     // record comparison makes the gap safe against a concurrent spawn.
     drop(lock);
-    let result = respawn_record(root, cfg, &target, &candidate, true, fresh, Some(&original));
+    let result = respawn_record(root, cfg, &target, &candidate, true, fresh, Some(&original), hook_args);
     if result.is_err() {
         // Never persist a policy change from a restart that failed,
         // and never overwrite a record another process created in the gap.
@@ -3613,7 +3707,7 @@ pub(crate) fn refresh_statuses_full(
         // before the tmux check, because a plugin that owns status must still
         // answer when the server is unreachable. A hook that cannot answer
         // warns once and leaves the usual source in place.
-        if &*worker.status != "pending" {
+        if &*worker.status != "pending" && !is_terminal_status(&worker.status) {
             let hook = cfg.and_then(|cfg| {
                 harness_hook(cfg, &worker.harness, |h| h.status.is_some())
             });
@@ -3730,6 +3824,7 @@ pub fn prime_snapshot(cfg: &Config, harness_name: &str) -> Option<crate::prime::
 
 /// Recreate a worker from its saved record, without touching a live session.
 /// Used by restart and by restore after a reboot.
+#[allow(clippy::too_many_arguments)]
 fn respawn_record(
     root: &Path,
     cfg: &Config,
@@ -3738,6 +3833,7 @@ fn respawn_record(
     resume: bool,
     fresh: bool,
     expected: Option<&Worker>,
+    hook_args: Option<Vec<String>>,
 ) -> Result<Worker, String> {
     // Hold the lock for the expected-record check and the removal. `spawn`
     // re-checks duplicates itself, so the lock can be released before its
@@ -3839,6 +3935,7 @@ fn respawn_record(
             memory_mb: None,
             pending: false,
             approve_timeout_secs: 0,
+            hook_args,
         },
     );
     match result {
@@ -3922,7 +4019,7 @@ pub fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
             continue;
         }
         let result =
-            respawn_record(root, cfg, &handle, &current, true, false, Some(&current)).map(|w| {
+            respawn_record(root, cfg, &handle, &current, true, false, Some(&current), None).map(|w| {
                 format!(
                     "{} ({})",
                     display_safe(&w.name, false),

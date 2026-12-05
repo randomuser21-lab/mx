@@ -877,8 +877,8 @@ pub(crate) const PLUGINS_HELP: &str = r#"mx plugins — inspect the configured p
 
 Usage:
   mx plugins list [--json]
-  mx plugins validate <fichier>
-  mx plugins show <nom>
+  mx plugins validate <file>
+  mx plugins show <name>
 
 A plugin is a manifest at .mx/plugins/<name>/plugin.toml in the project, or
 ~/.mx/plugins/<name>/plugin.toml for the whole machine; the project scope wins
@@ -889,12 +889,11 @@ values, including a disabled one.
   schema_version = 1
   name = "status-panel"
   kind = "panel"
-  description = "one line, shown by mx plugins list"
+  description = "one line, shown by mx plugins show"
   command = ["status-panel", "--watch"]
   requires = ["STATUS", "ARGV"]
   enabled = true
-  replaces = "legacy-status"
-  engines = "mx>=1.0"
+  engines = "0.2"
   interval = 30
 
   [hooks.status]
@@ -903,16 +902,16 @@ values, including a disabled one.
 Kinds:
   cli      a command mx runs; `command` is its argv
   panel    a read-only surface rendered inside the dashboard
-  tool     an MCP tool contributed to the harnesses mx wires
-  harness  a coding harness driver: launch args, wiring, status source
+  tool     a wiring/install recipe override for a harness of the same name
+  harness  a harness overlay: label, command and args; keeps the driver's resume/model/status source
   hook     a command mx runs at a lifecycle point, such as [hooks.status]
 
 `requires` names the capabilities the plugin needs (`STATUS`, `ARGV`),
-`replaces` retires the older plugin of that name, `engines` bounds the mx
-versions it supports and `interval` is the default refresh in seconds, for a
-panel only. A hook is a table of argv arrays keyed by lifecycle point
-(`status`, `install`, `doctor`, `spawn`, `mcp`). `enabled = false` hides a
-plugin from `mx plugins list` without deleting it, and `show` still prints it.
+`engines` bounds the mx versions it supports and `interval` is the default
+refresh in seconds, for a panel only. A hook is a table of argv arrays keyed by
+lifecycle point (`status`, `install`, `doctor`, `spawn`, `mcp`). `enabled =
+false` hides a plugin from `mx plugins list` without deleting it, and `show`
+still prints it.
 "#;
 
 /// Map a command path to its help page. "None" means the path is not a

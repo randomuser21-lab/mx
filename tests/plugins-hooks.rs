@@ -74,7 +74,7 @@ fn a_status_hook_exit_code_2_marks_the_worker_done() {
 /// A `spawn` hook answers with the argv the harness is launched with; the fake
 /// tmux log pins it next to the task prompt.
 #[test]
-fn a_spawn_hook_replaces_the_launch_argv() {
+fn a_spawn_hook_appends_to_the_launch_argv() {
     let p = Project::new("hooks-spawn");
     install_fake_bin(&p, "mx-hooks-harness");
     let hook = hook_script(
@@ -133,5 +133,244 @@ fn doctor_reports_a_doctor_hook_that_succeeds() {
     assert!(
         out.contains("plugin doc-hook ok"),
         "doctor hook not reported: {out}"
+    );
+}
+
+/// A `doctor` hook that exits non-zero is reported `ko` and never fails
+/// `mx doctor`.
+#[test]
+fn doctor_reports_a_failing_doctor_hook_as_ko() {
+    let p = Project::new("hooks-doctor-ko");
+    write_config(&p.dir);
+    let hook = hook_script(&p, "doctor-ko.sh", "#!/bin/sh\nexit 1\n");
+    write_plugin(
+        &p.dir,
+        "doc-ko",
+        &format!(
+            "name = \"doc-ko\"\nkind = \"hook\"\ndescription = \"failing doctor hook\"\ncommand = [\"true\"]\n\n[hooks.doctor]\ndoctor = [{}]\n",
+            toml_str(&hook)
+        ),
+    );
+
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "a failing doctor hook must not fail doctor: {err}");
+    assert!(
+        out.contains("plugin doc-ko ko"),
+        "failing doctor hook not reported: {out}"
+    );
+}
+
+/// A `spawn` hook that answers `ok:false` refuses the spawn, and its error
+/// reaches the caller.
+#[test]
+fn a_spawn_hook_that_refuses_fails_the_spawn() {
+    let p = Project::new("hooks-spawn-refuse");
+    install_fake_bin(&p, "mx-refuse-harness");
+    let hook = hook_script(
+        &p,
+        "refuse-hook.sh",
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"ok\":false,\"error\":\"nope\"}'\n",
+    );
+    write_plugin(
+        &p.dir,
+        "mx-refuse-harness",
+        &format!(
+            "name = \"mx-refuse-harness\"\nkind = \"harness\"\ndescription = \"refuse hook\"\ncommand = [\"mx-refuse-harness\"]\n\n[hooks.spawn]\nspawn = [{}]\n",
+            toml_str(&hook)
+        ),
+    );
+
+    let (ok, _out, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "w1",
+        "--harness",
+        "mx-refuse-harness",
+        "--task",
+        "hook-task",
+    ]);
+    assert!(!ok, "a refusing spawn hook must fail the spawn");
+    assert!(err.contains("nope"), "refusal error missing: {err}");
+}
+
+/// A `status` hook that returns an unknown exit code is ignored: the worker
+/// keeps the status it had, and the pass warns instead of failing.
+#[test]
+fn a_status_hook_with_an_unknown_exit_code_is_ignored() {
+    let p = Project::new("hooks-status-unknown");
+    write_config(&p.dir);
+    let hook = hook_script(&p, "status-hook.sh", "#!/bin/sh\ncat >/dev/null\nexit 4\n");
+    write_plugin(
+        &p.dir,
+        "claude",
+        &format!(
+            "name = \"claude\"\nkind = \"tool\"\ndescription = \"status hook\"\ncommand = [\"true\"]\n\n[hooks.status]\nstatus = [{}]\n",
+            toml_str(&hook)
+        ),
+    );
+    write_record(
+        &p.dir, "w1.json", "w1", "mx-w1", "claude", "running", "hook-task", "",
+    );
+    // Seed the fake tmux session list so the pane pass has a live session to
+    // fall back to when the status hook returns an unknown exit code.
+    fs::write(p.dir.join("sessions"), "mx-w1\n").unwrap();
+
+    let (ok, out, err) = p.run(&["worker", "list"]);
+    assert!(ok, "{err}");
+    let row = out
+        .lines()
+        .find(|line| line.split_whitespace().any(|field| field == "w1"))
+        .unwrap_or_else(|| panic!("no row for w1 in:\n{out}"));
+    assert!(
+        row.contains("running"),
+        "an unknown status code must keep the stored status: {row}"
+    );
+    // The pass must warn once through the project log, not silently swallow it.
+    let (_, log, _) = p.run(&["log"]);
+    assert!(
+        log.contains("status hook `claude` returned 4"),
+        "the unknown status code must be logged once: {log}"
+    );
+}
+
+/// A `spawn` hook that never answers is killed after the 5 s timeout, and the
+/// spawn fails instead of hanging.
+#[test]
+fn a_spawn_hook_that_never_answers_is_killed() {
+    let p = Project::new("hooks-spawn-timeout");
+    install_fake_bin(&p, "mx-slow-harness");
+    let hook = hook_script(&p, "slow-hook.sh", "#!/bin/sh\ncat >/dev/null\nsleep 30\n");
+    write_plugin(
+        &p.dir,
+        "mx-slow-harness",
+        &format!(
+            "name = \"mx-slow-harness\"\nkind = \"harness\"\ndescription = \"slow hook\"\ncommand = [\"mx-slow-harness\"]\n\n[hooks.spawn]\nspawn = [{}]\n",
+            toml_str(&hook)
+        ),
+    );
+
+    let (ok, _out, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "w1",
+        "--harness",
+        "mx-slow-harness",
+        "--task",
+        "hook-task",
+    ]);
+    assert!(!ok, "a timed-out spawn hook must fail the spawn");
+    assert!(
+        err.contains("did not answer within 5s"),
+        "timeout error missing: {err}"
+    );
+}
+
+/// A disabled `cli` plugin is not dispatched as a verb.
+#[test]
+fn a_disabled_cli_plugin_is_not_runnable() {
+    let p = Project::new("hooks-disabled");
+    write_plugin(
+        &p.dir.join(".mx"),
+        "off-demo",
+        "name = \"off-demo\"\nkind = \"cli\"\ndescription = \"off\"\ncommand = [\"echo\", \"off\"]\nenabled = false\n",
+    );
+    let (ok, out, err) = p.run(&["off-demo"]);
+    let all = format!("{out}{err}");
+    assert!(!ok, "a disabled plugin must not run: {all}");
+    assert!(
+        all.contains("unknown command `off-demo`"),
+        "the disabled plugin must not be dispatched: {all}"
+    );
+}
+
+/// An `mcp = "codex"` base must be visible in the launch argv, not just the
+/// hook's appended args.
+#[test]
+fn an_mcp_hook_with_codex_base_uses_codex_wiring() {
+    let p = Project::new("hooks-mcp-codex");
+    write_config(&p.dir);
+    let hook = hook_script(
+        &p,
+        "mcp-codex.sh",
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"ok\":true,\"args\":[]}'\n",
+    );
+    write_plugin(
+        &p.dir,
+        "claude",
+        &format!(
+            "name = \"claude\"\nkind = \"tool\"\ndescription = \"mcp codex\"\ncommand = [\"true\"]\nmcp = \"codex\"\n\n[hooks.mcp]\nmcp = [{}]\n",
+            toml_str(&hook)
+        ),
+    );
+
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "w1",
+        "--harness",
+        "claude",
+        "--task",
+        "hook-task",
+    ]);
+    assert!(ok, "{err}");
+    let log = p.logged();
+    let spawn = log
+        .lines()
+        .find(|line| line.starts_with("respawn-pane "))
+        .unwrap_or_else(|| panic!("no respawn-pane in:\n{log}"));
+    assert!(
+        spawn.contains("mcp_servers.mx") || spawn.contains("--no-daemon"),
+        "codex base wiring missing: {spawn}"
+    );
+}
+/// An `mcp` hook's `args` are appended to the MCP wiring argv. The hook reply
+/// is parsed, not logged.
+#[test]
+fn an_mcp_hook_args_reach_the_launch_argv() {
+    let p = Project::new("hooks-mcp");
+    write_config(&p.dir);
+    let hook = hook_script(
+        &p,
+        "mcp-hook.sh",
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"ok\":true,\"args\":[\"--mcp-hook-arg\"]}'\n",
+    );
+    // A `tool` plugin named after a configured harness: `claude` is in
+    // `write_config`, so the spawn resolves it and the mcp hook takes over.
+    write_plugin(
+        &p.dir,
+        "claude",
+        &format!(
+            "name = \"claude\"\nkind = \"tool\"\ndescription = \"mcp hook\"\ncommand = [\"true\"]\nmcp = \"codex\"\n\n[hooks.mcp]\nmcp = [{}]\n",
+            toml_str(&hook)
+        ),
+    );
+
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "w1",
+        "--harness",
+        "claude",
+        "--task",
+        "hook-task",
+    ]);
+    assert!(ok, "{err}");
+
+    let log = p.logged();
+    let spawn = log
+        .lines()
+        .find(|line| line.starts_with("respawn-pane "))
+        .unwrap_or_else(|| panic!("no respawn-pane in:\n{log}"));
+    assert!(
+        spawn.contains("--mcp-hook-arg"),
+        "mcp hook argv missing: {spawn}"
+    );
+    assert!(
+        log.contains("hook-task"),
+        "task prompt missing from the launch:\n{log}"
     );
 }

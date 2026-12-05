@@ -136,7 +136,6 @@ struct PluginLayer {
     command: Option<Vec<String>>,
     requires: Option<Vec<String>>,
     enabled: Option<bool>,
-    replaces: Option<String>,
     mcp: Option<String>,
     schema_version: Option<u32>,
     engines: Option<String>,
@@ -535,31 +534,60 @@ impl Config {
         for warning in &plugins.warnings {
             crate::log::warning("plugin", warning);
         }
-        for p in plugins.of_kind(crate::plugin::Kind::Harness) {
-            let harness = Harness {
-                label: p.description.clone(),
-                name: p.name.clone(),
-                command: p.command[0].clone(),
-                args: p.command[1..].to_vec(),
-                prompt: "{task}".into(),
-                brief_args: vec![],
-                resume_args: vec![],
-                model_args: vec![],
-                models: vec![],
-                models_command: vec![],
-                models_json_key: String::new(),
-                models_column: 0,
-                models_skip_lines: 0,
-                enabled: p.enabled,
+        // Iterate every harness plugin, enabled or not: a disabled same-name
+        // plugin must still be able to disable the built-in it shadows.
+        for p in plugins.plugins.iter().filter(|p| p.kind == crate::plugin::Kind::Harness) {
+            let label = if p.description.trim().is_empty() {
+                p.name.clone()
+            } else {
+                p.description.clone()
             };
             if let Some(existing) = cfg.harnesses.iter_mut().find(|h| h.name == p.name) {
                 crate::log::warning(
                     "plugin",
-                    &format!("harness `{}` from plugin overrides the built-in", p.name),
+                    &format!("harness `{}` from plugin overrides the configured harness", p.name),
                 );
-                *existing = harness;
-            } else {
-                cfg.harnesses.push(harness);
+                // A plugin may retarget a harness but must not disable the
+                // default one: `normalize` would then fail and block every
+                // command, which breaks "loading never blocks the boot".
+                let enabled = if !p.enabled
+                    && p.name == cfg.general.default_harness
+                {
+                    crate::log::warning(
+                        "plugin",
+                        &format!("harness `{}` is the default and stays enabled", p.name),
+                    );
+                    true
+                } else {
+                    p.enabled
+                };
+                // Overlay only what the manifest declares: a same-name plugin
+                // keeps the built-in's resume/model/brief argv and status
+                // source, which the flat manifest cannot re-declare. A wholesale
+                // replace left a resumed worker without its `--resume` flag.
+                existing.label = label;
+                existing.command = p.command[0].clone();
+                existing.args = p.command[1..].to_vec();
+                existing.enabled = enabled;
+            } else if p.enabled {
+                // A disabled plugin with a new name is inert: it must not add a
+                // harness that is switched off before it is ever used.
+                cfg.harnesses.push(Harness {
+                    label,
+                    name: p.name.clone(),
+                    command: p.command[0].clone(),
+                    args: p.command[1..].to_vec(),
+                    prompt: "{task}".into(),
+                    brief_args: vec![],
+                    resume_args: vec![],
+                    model_args: vec![],
+                    models: vec![],
+                    models_command: vec![],
+                    models_json_key: String::new(),
+                    models_column: 0,
+                    models_skip_lines: 0,
+                    enabled: p.enabled,
+                });
             }
         }
         cfg.plugins = plugins;
@@ -1109,7 +1137,6 @@ fn apply_value(
                 "command" => p.command = Some(array(value)?),
                 "requires" => p.requires = Some(array(value)?),
                 "enabled" => p.enabled = Some(boolean(value)?),
-                "replaces" => p.replaces = Some(string(value)?),
                 "mcp" => p.mcp = Some(string(value)?),
                 "engines" => p.engines = Some(string(value)?),
                 "schema_version" => {
@@ -1134,7 +1161,7 @@ fn apply_value(
                 }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in plugin (known: schema_version, name, kind, description, command, requires, enabled, replaces, mcp, engines, interval)",
+                        "line {}: unknown key `{}` in plugin (known: schema_version, name, kind, description, command, requires, enabled, mcp, engines, interval)",
                         line_no,
                         display_safe(other, false)
                     ))
@@ -1143,6 +1170,16 @@ fn apply_value(
         }
         Section::Hook(hook) => {
             let p = &mut layer.plugin;
+            // The section name is the hook: `[hooks.status] doctor = [...]` is
+            // a typo, not a doctor hook.
+            if key.as_str() != hook.as_str() {
+                return Err(format!(
+                    "line {}: key `{}` does not match [hooks.{}]",
+                    line_no,
+                    display_safe(&key, false),
+                    display_safe(hook, false)
+                ));
+            }
             match key.as_str() {
                 "status" => p.hooks.status = Some(array(value)?),
                 "install" => p.hooks.install = Some(array(value)?),
@@ -1188,7 +1225,6 @@ pub(crate) fn parse_plugin(content: &str) -> Result<crate::plugin::Plugin, Strin
         command: layer.command.unwrap_or_default(),
         requires: layer.requires.unwrap_or_default(),
         enabled: layer.enabled.unwrap_or(true),
-        replaces: layer.replaces,
         mcp: layer.mcp,
         schema_version: layer
             .schema_version

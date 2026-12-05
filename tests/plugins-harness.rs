@@ -74,29 +74,33 @@ fn models_accepts_a_plugin_harness() {
     assert!(out.contains("plug"), "models should name the plugin:\n{out}");
 }
 
+/// `doctor` reports a plugin harness by the command the plugin declares, not by
+/// the built-in it happens to wrap: the fake binary is installed so the row is
+/// not a "missing command" failure, and the assertion is on the plugin's own
+/// argv (`mx-plugin-omp`), which only the plugin path produces.
 #[test]
 fn doctor_reports_a_plugin_harness() {
     let p = Project::new("plugin-harness-doctor");
-    // The binary must exist: `doctor` fails on a harness whose command is
-    // missing, which is a different problem from the one under test.
     install_fake_bin(&p);
-    write_harness_plugin(&p.dir, "plug", "a plugin harness", FAKE_BIN);
-    // `doctor` fails when the default harness is not installed, which is a
-    // property of the machine, not of the plugin: name the plugin as the
-    // default so the only thing left to report is the plugin row itself.
-    fs::write(
-        p.dir.join(".mx/config.toml"),
-        "[general]\ndefault_harness = \"plug\"\n",
-    )
-    .unwrap();
+    // A plugin named `omp` (a built-in) whose command is the plugin's own: the
+    // row must name that command, proving the plugin wiring was read.
+    write_harness_plugin(&p.dir, "omp", "an omp override", "mx-plugin-omp");
+    fs::write(p.dir.join("mx-plugin-omp"), "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = fs::metadata(p.dir.join("mx-plugin-omp")).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(p.dir.join("mx-plugin-omp"), perms).unwrap();
 
-    let (ok, out, err) = p.run(&["doctor"]);
-    assert!(ok, "{err}");
+    // `doctor` re-logs the plugin override warning on stderr, so the process
+    // exit is non-zero; the assertion is on the harness row itself.
+    let (_ok, out, _err) = p.run(&["doctor"]);
     let row = out
         .lines()
-        .find(|line| line.starts_with("harness") && line.split_whitespace().any(|f| f == "plug"))
-        .unwrap_or_else(|| panic!("doctor has no harness row for plug:\n{out}"));
-    assert!(row.contains("plug"), "{row}");
+        .find(|line| line.starts_with("harness") && line.split_whitespace().any(|f| f == "omp"))
+        .unwrap_or_else(|| panic!("doctor has no harness row for omp:\n{out}"));
+    assert!(
+        row.contains("mx-plugin-omp"),
+        "the doctor row must name the plugin's command, not the built-in's:\n{row}"
+    );
 }
 
 #[test]

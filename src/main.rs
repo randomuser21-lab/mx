@@ -94,6 +94,8 @@ const SAFE_COMMANDS: &[&str] = &[
     "delete",
     "doctor",
     "config",
+    "plugins",
+    "plugin",
     "restore",
     "init",
     "install",
@@ -223,6 +225,15 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             "install" => {
                 enforce_worker_policy(&root, "install", &[])?;
                 return cmd_install(&root, &rest[1..]);
+            }
+            // `plugins validate` and the bare usage form read no config: answer
+            // before Config::load, or the manifest that breaks the load is the
+            // one it cannot validate.
+            "plugins" | "plugin"
+                if !matches!(rest.get(1).map(String::as_str), Some("list" | "show")) =>
+            {
+                enforce_worker_policy(&root, "plugins", &rest[1..])?;
+                return plugin_cli(&root, &rest[1..]);
             }
             // The playbook is baked into the binary, not read from the project:
             // a broken config must not hide the guidance, and every harness
@@ -478,13 +489,17 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 util::display_safe(other, false),
                 HELP
             );
-            // The same set `mx plugins list` prints: a disabled plugin is not
-            // an available verb, so naming it here would be a dead end.
+            // Only plugins dispatch can actually run: a panel/tool/harness or
+            // a command-less hook is not a verb, so naming it is a dead end.
             let configured: Vec<&str> = cfg
                 .plugins
                 .plugins
                 .iter()
-                .filter(|p| p.enabled)
+                .filter(|p| {
+                    p.enabled
+                        && (p.kind == plugin::Kind::Cli
+                            || (p.kind == plugin::Kind::Hook && !p.command.is_empty()))
+                })
                 .map(|p| p.name.as_str())
                 .collect();
             if !configured.is_empty() {
@@ -496,7 +511,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
 }
 
 /// The usage of `mx plugins`, printed for an empty or unrecognised tail.
-const PLUGINS_USAGE: &str = "usage: mx plugins list [--json] | validate <fichier> | show <nom>";
+const PLUGINS_USAGE: &str = "usage: mx plugins list [--json] | validate <file> | show <name>";
 
 /// `mx plugins list|validate|show`: the plugin registry surface.
 ///

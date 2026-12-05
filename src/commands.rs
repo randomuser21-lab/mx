@@ -68,6 +68,18 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
     let cfg = Config::load(root)?;
     match mcpconfig::install_for(root, &cfg, harness.as_str()) {
         Ok(files) => {
+            // A plugin install hook returns no files: say the hook ran, not that
+            // files were written.
+            if files.is_empty() {
+                println!(
+                    "{} install hook ran for {}",
+                    util::display_safe(harness, false),
+                    util::display_safe(&root.display().to_string(), false)
+                );
+                // The hook owns the install; built-in restart advice does not
+                // apply to a wiring mx did not write.
+                return Ok(0);
+            }
             println!(
                 "{} integration installed for {}",
                 util::display_safe(harness, false),
@@ -106,7 +118,10 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
                 "unharnessed" => println!(
                     "  restart unharnessed in this project, then check with `unharnessed mcp list`"
                 ),
-                _ => println!("  restart omp in this project, then check with `/tools`"),
+                _ => println!(
+                    "  restart {} in this project, then check its MCP server list",
+                    harness
+                ),
             }
             Ok(0)
         }
@@ -117,14 +132,8 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
 /// `mx mcp install`: explicit setup of every enabled harness, through the
 /// plugins.
 ///
-/// The contract is `mcpconfig::install`'s: a disabled harness is absent, and a
-/// harness whose binary is not on PATH is reported `missing` and never wired,
-/// so `ready` means real wiring. The wiring itself goes through
-/// `mcpconfig::setup_for`, so a plugin named after the harness with an `mcp`
-/// hook takes over instead of the built-in setup.
-// `mx mcp install` dispatches here from main.rs; that call site is outside
-// this change, so the function stays unreachable until it is switched.
-#[allow(dead_code)]
+/// The wiring itself goes through `mcpconfig::setup_for`, so a plugin named
+/// after the harness with an `mcp` hook takes over instead of the built-in setup.
 pub(crate) fn cmd_mcp_install(root: &Path, cfg: &Config) -> Result<i32, String> {
     let mut failed = 0;
     for h in cfg.enabled_harnesses() {
@@ -855,6 +864,7 @@ pub(crate) fn cmd_spawn(
             memory_mb: None,
             pending: approve.unwrap_or(cfg.general.default_approve),
             approve_timeout_secs: approve_timeout.unwrap_or(0),
+            hook_args: None,
         },
     )?;
     for warning in &spawned.warnings {
@@ -3386,7 +3396,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         // has no tools". Never fails doctor: lazy wiring is legal, and the
         // harness row above already owns the only failure (missing default).
         // An absent binary prints the same `missing (skipped)` as
-        // `mx mcp install` (main.rs:418-424), so the two commands agree.
+        // Keep the mcp diagnostic in step with `mx mcp install`, so the two agree.
         if !installed {
             println!(
                 "mcp         {:<8} missing (skipped)",

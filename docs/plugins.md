@@ -14,10 +14,9 @@ This page describes what exists, then what is still open.
 ```
 
 Both tiers load, global first; a project plugin of the same name replaces the
-global one with a warning. A duplicate name inside one tier is an error, because
-the caller could not tell which of the two it would run. Loading never blocks
-the boot: a broken manifest becomes a warning in `Registry::warnings`, and
-`Config::load` reports each one through `log::warning`.
+global one with a warning. Loading never blocks the boot: a broken manifest
+becomes a warning in `Registry::warnings`, and `Config::load` reports each one
+through `log::warning`.
 
 ## Manifest
 
@@ -31,7 +30,6 @@ description = "un panneau"
 command = ["printf", "one\ntwo\n"]
 requires = ["STATUS"]       # subset of STATUS, ARGV
 enabled = true
-replaces = "old-plugin"     # one name, no glob, never a core verb
 engines = "0.2"             # MAJOR.MINOR; unsatisfied -> warning + skip
 interval = 5                # panel only, 1..=3600
 
@@ -77,13 +75,18 @@ One JSON line per message, `schema` always `1`.
 {"ok":false,"error":"…"}
 ```
 
+`spawn`, `status`, `doctor` and `mcp` all read this envelope; `install` has no
+stdin contract and inherits stdio so its output reaches the user. A hook that
+answers `ok:true` may omit `args` (= no addition). Every hook rejects an empty
+argv at load.
+
 | hook | contract |
 |---|---|
 | `spawn` | the answer's `args` are **appended** to the driver's argv; runs before the registry lock, never under it |
-| `status` | exit code is the status: 0 running, 1 waiting, 2 done, 3 error; any other code warns once per plugin and keeps the usual source |
+| `status` | exit code is the status: 0 running, 1 waiting, 2 done, 3 error; any other code warns once per plugin and keeps the usual source; terminal statuses are never re-classified |
 | `doctor` | `plugin <name> ok|ko`, never fails `mx doctor` |
-| `mcp` | replaces the per-worker MCP wiring; the `mcp` key picks the `claude`/`codex` base |
-| `install` | replaces the per-harness install; runs with `cwd` = project root |
+| `mcp` | replaces the per-worker MCP wiring; the `mcp` key picks the `claude`/`codex`/`none` base; `args` are appended to the base wiring and a refusal removes the base files |
+| `install` | replaces the per-harness install; runs with `cwd` = project root, stdio inherited |
 
 Every hook is bounded by a 5 s timeout and killed on expiry, so a wedged plugin
 cannot stall a spawn, a status pass, or `mx doctor`.
@@ -100,32 +103,18 @@ draw; `p` opens the panel screen, `P` pauses.
 Tranches 0-5 of the migration are merged: contract and `mx plugins`, external
 verbs, harness plugins, wiring recipes, panels, hooks. `cargo check` is clean
 and the plugin suites (`plugins`, `plugins-harness`, `plugins-panels`,
-`plugins-wiring`, `plugins-hooks`) pass.
+`plugins-wiring`, `plugins-hooks`) pass. Two review passes closed the hook,
+manifest, wiring, panel and CLI findings.
 
 ## Remaining
 
-Not fixed by the review pass, in rough priority order:
+Still open after the review passes:
 
-- `Config::load` still drops nothing, but the override warning in
-  `config.rs` says "built-in" for a plugin that replaced a `[harnesses.NAME]`
-  entry.
-- Two JSON stdin shapes coexist for the `mcp` hook (`mcpconfig::run_hook` and
-  `worker::run_hook_line`); they should be one protocol.
-- `mx plugins validate` sits behind `Config::load`, so a manifest that breaks
-  the load cannot be validated — the one case where it is needed.
-- A `spawn` hook runs before the request is fully validated, and twice for a
-  worker spawned with `--approve`.
-- `restart` kills the session before the spawn hook runs; a terminal status can
-  be overwritten by the hook pass; `spawn_team` renders a stale listing.
-- `install_for` and `setup_for` validate the `mcp` key nowhere; an empty
-  `description` yields an empty harness label.
-- `commands.rs` still advises `restart omp` for any installed plugin in its
-  fallback arm.
-- `plugin::list` allocates four `String`s per row where `kind`/`origin` are
-  `&'static str`; the index test in `help.rs` is still a hand-written list.
-- Test gaps: hook timeout/kill, `ok:false`, hook-under-flock, `mcp = "codex"`,
-  a hook exiting non-zero, a disabled plugin not runnable, the protected-verb
-  barrier, a failing `doctor` hook. `tests/plugins-harness.rs` has one
-  tautological case (the fake binary exists, so it proves nothing).
+- A `spawn` hook runs before the request is fully validated.
+- `spawn_team` renders a stale listing.
+- A same-name harness plugin keeps the built-in's driver (spawn plan, status
+  source, task delivery); only label, command, args and `enabled` are overlaid.
+  A plugin cannot disable the default harness, because that would block boot.
+  A new-name harness plugin cannot declare `resume_args`/`model_args`.
 - `tests/team.rs` has two failures that predate the migration (record order
   `pending: two, one`); they are not plugin-related and were left alone.
