@@ -27,9 +27,6 @@ pub struct SpawnRequest {
     /// Durable Prime identity propagated by restart/restore.
     pub prime_session_file: Option<PathBuf>,
     pub prime_session_id: Option<String>,
-    /// Sandbox profile name. `None` falls back to `general.default_sandbox`;
-    /// `Some("none")` explicitly disables it.
-    pub sandbox: Option<String>,
     /// Requested mx tool policy. `None` means "inherit from the parent"; for
     /// an orchestrator that resolves to every tool.
     pub mx_tools: Option<String>,
@@ -71,7 +68,6 @@ impl Default for SpawnRequest {
             parent: None,
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: None,
             mx_tools: None,
             objective: String::new(),
             model: String::new(),
@@ -272,13 +268,11 @@ fn diagnose_tail(text: &str, command: &str) -> Option<String> {
     }
     if lower.contains("couldn't connect to") || lower.contains("connection refused") {
         return Some(
-            "the harness cannot reach its provider; a sandboxed worker needs `loopback = [PORT]` \
-             in its sandbox profile, or `network = true`"
-                .to_string(),
+            "the harness cannot reach its provider (connection refused)".to_string(),
         );
     }
     if lower.contains("erofs") || lower.contains("read-only file system") {
-        return Some("the sandbox mounts that path read-only".to_string());
+        return Some("the harness tried to write to a read-only file system".to_string());
     }
     if lower.contains("429") || lower.contains("daily usage limit exceeded") {
         return Some(match retry_after_secs(&lower) {
@@ -629,7 +623,7 @@ fn caller_from_pane_or_tty(root: &Path) -> Option<String> {
         }
     }
     let tty = controlling_tty()?;
-    let dir = crate::sandbox::socket_dir()?;
+    let dir = crate::util::socket_dir()?;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let Some(socket) = entry.file_name().to_str().map(str::to_string) else {
             continue;
@@ -937,96 +931,6 @@ fn build_brief(
     }
 }
 
-/// Resolve the sandbox, start the loopback relays and wrap the command.
-///
-/// This runs before tmux starts: a bad profile must fail the spawn instead of
-/// leaving a half-started session behind. Returns the resolved profile name,
-/// the wrapped command, the relays to tear down on failure, and the resolved
-/// profile (used to tear down the network namespace).
-#[allow(clippy::too_many_arguments)]
-fn prepare_sandbox(
-    root: &Path,
-    cfg: &Config,
-    socket: &str,
-    session: &str,
-    name: &str,
-    requested: Option<&str>,
-    default_sandbox: &str,
-    vars: &Vars,
-    command: String,
-) -> Result<
-    (
-        String,
-        String,
-        Vec<crate::sandbox::Bridge>,
-        Option<crate::sandbox::Resolved>,
-    ),
-    String,
-> {
-    let sandbox_name = requested
-        .map(str::to_string)
-        .unwrap_or_else(|| default_sandbox.to_string());
-    let socket_file = crate::sandbox::socket_file(socket);
-    // Clear any leftover self-report before the sandbox resolves: a stale
-    // channel from an earlier worker with this name must not be merged into
-    // the new record, and sandbox::wrap recreates the channel it binds.
-    let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
-    let wrapped = crate::sandbox::wrap(root, cfg, &sandbox_name, vars, socket_file.as_deref())?;
-    // The loopback holes must exist before bwrap runs: it refuses a `--bind`
-    // whose source is missing. Each relay is detached and stops when its socket
-    // file is removed, which is what `kill` does.
-    let mut bridges = Vec::new();
-    if let Some(profile) = cfg.sandbox(&sandbox_name) {
-        for port in &profile.loopback {
-            match crate::sandbox::spawn_bridge(root, session, *port) {
-                Ok(bridge) => bridges.push(bridge),
-                Err(e) => {
-                    // `wrap` already ran `ip netns add` and `setup_memory`:
-                    // without this teardown a same-name retry hits EEXIST on
-                    // the netns and the cgroup is leaked.
-                    for bridge in &bridges {
-                        bridge.kill();
-                    }
-                    if let Some(profile) = &wrapped {
-                        crate::sandbox::teardown_memory(root, session);
-                        if profile.netns.is_some() {
-                            crate::sandbox::teardown_network(root, session);
-                        }
-                    }
-                    return Err(e);
-                }
-            }
-        }
-    }
-    let mut command = match &wrapped {
-        Some(profile) => {
-            let binary = cfg
-                .sandbox(&profile.name)
-                .map(|s| s.command.clone())
-                .unwrap_or_else(|| "bwrap".to_string());
-            match profile.netns.as_deref() {
-                Some(netns) => {
-                    crate::sandbox::wrap_netns_command(netns, &binary, &profile.args, &command)
-                }
-                None => crate::sandbox::wrap_command(&binary, &profile.args, &command),
-            }
-        }
-        None => command,
-    };
-    // The wrapper starts the in-sandbox half of each relay before the harness,
-    // in the same shell: bwrap has no hook to run a second process.
-    if let Some(profile) = &wrapped {
-        if !profile.prefix.is_empty() {
-            command = format!("{}{}", profile.prefix, command);
-        }
-    }
-    let sandbox_name = wrapped
-        .as_ref()
-        .map(|profile| profile.name.clone())
-        .unwrap_or_default();
-    Ok((sandbox_name, command, bridges, wrapped))
-}
-
 /// Build the environment list handed to `tmux new-session`. The order is the
 /// contract the fake-tmux tests pin.
 #[allow(clippy::too_many_arguments)]
@@ -1081,7 +985,6 @@ fn build_record(
     socket: &str,
     prime_session_file: Option<PathBuf>,
     prime_session_id: Option<String>,
-    sandbox_name: &str,
     mx_tools: &crate::policy::ToolPolicy,
     objective_slug: &str,
     now: u64,
@@ -1108,7 +1011,6 @@ fn build_record(
         socket: socket.into(),
         prime_session_file: prime_session_file.map(Box::from),
         prime_session_id: prime_session_id.map(Box::from),
-        sandbox: sandbox_name.into(),
         mx_tools: if mx_tools.is_unrestricted() {
             None
         } else {
@@ -1125,31 +1027,12 @@ fn build_record(
     }
 }
 
-/// Undo a spawn that never got a session: close the bridges and give back the
-/// sandbox resources it had already taken.
-fn teardown_spawn(
-    root: &Path,
-    session: &str,
-    bridges: &[crate::sandbox::Bridge],
-    wrapped: &Option<crate::sandbox::Resolved>,
-) {
-    for bridge in bridges {
-        bridge.kill();
-    }
-    if wrapped.as_ref().is_some_and(|p| p.netns.is_some()) {
-        crate::sandbox::teardown_network(root, session);
-    }
-    if wrapped.as_ref().is_some_and(|p| p.cgroup.is_some()) {
-        crate::sandbox::teardown_memory(root, session);
-    }
-}
-
 /// Create the session for a record that is already saved.
 ///
 /// The caller must have written the record and released the registry lock: the
 /// launch below starts the harness process and can block for seconds, and the
 /// flock must not cover it. A launch that fails leaves no record, no session
-/// and no sandbox behind.
+/// and nothing left behind.
 #[allow(clippy::too_many_arguments)]
 fn start_session(
     root: &Path,
@@ -1161,12 +1044,9 @@ fn start_session(
     command: &str,
     envs: &[(String, String)],
     agent: &Worker,
-    bridges: &[crate::sandbox::Bridge],
-    wrapped: &Option<crate::sandbox::Resolved>,
 ) -> Result<(), String> {
     if let Err(e) = tmux.new_session(session, dir.to_str().unwrap_or(""), command, envs) {
         let _ = crate::registry::remove(root, &agent.name);
-        teardown_spawn(root, session, bridges, wrapped);
         // A pane shell reports a missing binary as "command not found: claude",
         // which names neither the harness nor what is installed. Turn that one
         // case into the mx-level error `mx doctor` already knows how to state.
@@ -1185,7 +1065,6 @@ fn start_session(
             if current.created == agent.created && current.session == agent.session => {}
         Ok(_) => {
             let _ = tmux.kill_session(session);
-            teardown_spawn(root, session, bridges, wrapped);
             return Err(format!(
                 "worker `{}` was removed while it was starting",
                 display_safe(&agent.name, false)
@@ -1427,13 +1306,9 @@ fn spawn_with_existing(
     );
 
     // `--approve`: the request is validated and recorded, then stops here. No
-    // MCP wiring is written and no sandbox is created, so a denied worker
+    // MCP wiring is written and no session is created, so a denied worker
     // leaves nothing behind but the record the audit needs.
     if request.pending {
-        let sandbox_name = request
-            .sandbox
-            .clone()
-            .unwrap_or_else(|| cfg.general.default_sandbox.clone());
         let mut agent = build_record(
             &request,
             name,
@@ -1447,7 +1322,6 @@ fn spawn_with_existing(
             tmux.socket(),
             prime_session_file,
             prime_session_id,
-            &sandbox_name,
             &mx_tools,
             &objective_slug,
             crate::util::now_secs(),
@@ -1518,8 +1392,8 @@ fn spawn_with_existing(
         home: &crate::util::home_dir()
             .map(|h| h.display().to_string())
             .unwrap_or_default(),
-        uid: &crate::sandbox::uid().to_string(),
-        runtime: &crate::sandbox::runtime_dir(),
+        uid: &crate::util::uid().to_string(),
+        runtime: &crate::util::runtime_dir(),
         objective: &objective_slug,
         objective_text: &objective_doc,
     };
@@ -1539,18 +1413,6 @@ fn spawn_with_existing(
         harness.build_command(&vars)
     };
 
-    // Resolve the sandbox before tmux starts, then wrap the command.
-    let (sandbox_name, command, bridges, wrapped) = prepare_sandbox(
-        root,
-        cfg,
-        tmux.socket(),
-        &session,
-        name,
-        request.sandbox.as_deref(),
-        &cfg.general.default_sandbox,
-        &vars,
-        command,
-    )?;
     let envs = build_envs(
         name,
         &session,
@@ -1576,7 +1438,6 @@ fn spawn_with_existing(
         tmux.socket(),
         prime_session_file,
         prime_session_id,
-        &sandbox_name,
         &mx_tools,
         &objective_slug,
         now,
@@ -1585,7 +1446,6 @@ fn spawn_with_existing(
     // before the lock goes, so a concurrent spawn of the same name still fails
     // its duplicate check.
     if let Err(e) = crate::registry::save(root, &agent) {
-        teardown_spawn(root, &session, &bridges, &wrapped);
         return Err(format!(
             "cannot save agent state: {}",
             display_safe(&e, false)
@@ -1595,25 +1455,7 @@ fn spawn_with_existing(
     // harness process and can block for seconds, which used to queue every
     // other registry writer behind the slowest spawn.
     drop(lock);
-    start_session(
-        root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent, &bridges, &wrapped,
-    )?;
-    // The cgroup exists but is empty until the worker has a pid. Now that the
-    // session runs, move its pane (the wrapper shell, and so the whole harness
-    // tree under it) into the capped cgroup. Best effort inside `attach_pid`.
-    if let Some(cgroup) = wrapped.as_ref().and_then(|p| p.cgroup.as_ref()) {
-        match tmux.display_message(&session, "#{pane_pid}") {
-            Some(pid) => crate::sandbox::attach_pid(cgroup, &pid),
-            None => crate::log::warning(
-                "sandbox",
-                &format!(
-                    "memory limit: cannot read the pid of session {}; the worker runs uncapped",
-                    display_safe(&session, false)
-                ),
-            ),
-        }
-    }
-
+    start_session(root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent)?;
     let mut warnings = post_session_warnings(
         cfg,
         tmux,
@@ -1665,7 +1507,6 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
         parent: Some(pending.parent.to_string()),
         prime_session_file: pending.prime_session_file.as_ref().map(|p| p.to_path_buf()),
         prime_session_id: pending.prime_session_id.as_ref().map(|s| s.to_string()),
-        sandbox: Some(pending.sandbox.to_string()),
         mx_tools: pending.mx_tools.as_ref().map(|names| names.join(",")),
         objective: pending.objective.to_string(),
         model: pending.model.to_string(),
@@ -2068,7 +1909,6 @@ pub struct TeamMember {
 pub struct TeamSpec {
     pub objective: String,
     pub directory: Option<PathBuf>,
-    pub sandbox: Option<String>,
     pub mx_tools: Option<String>,
     /// Harness for every member that names none. A team usually runs one
     /// harness, and repeating it in twelve members is how a spec drifts.
@@ -2093,7 +1933,6 @@ impl TeamSpec {
                 task: member.task,
                 dir: self.directory.clone(),
                 parent: parent.clone(),
-                sandbox: self.sandbox.clone(),
                 // A member may narrow the team policy; a member that names
                 // none inherits the team's.
                 mx_tools: member.mx_tools.or_else(|| self.mx_tools.clone()),
@@ -2107,7 +1946,7 @@ impl TeamSpec {
 }
 
 /// Read a team specification from the JSON shape both surfaces accept:
-/// `{"objective":…,"directory":…,"sandbox":…,"mx_tools":…,"workers":[…]}`
+/// `{"objective":…,"directory":…,"mx_tools":…,"workers":[…]}`
 /// where each worker is `{"name":…,"task":…,"harness":…,"mx_tools":…}`.
 pub fn team_spec_from_json(
     spec: &crate::registry::Json,
@@ -2173,7 +2012,6 @@ pub fn team_spec_from_json(
     Ok(TeamSpec {
         objective: text("objective")?.unwrap_or_default(),
         directory: text("directory")?.map(PathBuf::from),
-        sandbox: text("sandbox")?,
         mx_tools: text("mx_tools")?,
         harness: text("harness")?,
         budget: StreamBudget::from_json(object)?,
@@ -2602,7 +2440,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: crate::objective::slug(objective).into(),
@@ -2767,8 +2604,7 @@ mod tests {
 
     #[test]
     fn diagnose_tail_reports_a_provider_connection_failure() {
-        let expected = "the harness cannot reach its provider; a sandboxed worker needs \
-             `loopback = [PORT]` in its sandbox profile, or `network = true`";
+        let expected = "the harness cannot reach its provider (connection refused)";
         assert_eq!(
             diagnose_tail("Error: couldn't connect to server", "omp").unwrap(),
             expected
@@ -2783,11 +2619,11 @@ mod tests {
     fn diagnose_tail_reports_a_read_only_mount() {
         assert_eq!(
             diagnose_tail("write failed: Read-only file system", "omp").unwrap(),
-            "the sandbox mounts that path read-only"
+            "the harness tried to write to a read-only file system"
         );
         assert_eq!(
             diagnose_tail("mkdir: EROFS: read-only filesystem", "omp").unwrap(),
-            "the sandbox mounts that path read-only"
+            "the harness tried to write to a read-only file system"
         );
     }
 
@@ -3266,28 +3102,9 @@ pub fn adopt_prime_identities(
     let _ = cfg;
 }
 
-/// The error both a spawn and a restart give for a profile name that is not
-/// configured. Kept in one place so the two paths cannot word it differently.
-fn unknown_sandbox_error(cfg: &Config, name: &str) -> String {
-    format!(
-        "unknown sandbox `{}` (available: {})",
-        display_safe(name, false),
-        if cfg.sandboxes.is_empty() {
-            "none configured; add [sandboxes.NAME] to .mx/config.toml".to_string()
-        } else {
-            cfg.sandboxes
-                .iter()
-                .map(|s| display_safe(&s.name, false))
-                .collect::<Vec<_>>()
-                .join(", ")
-        }
-    )
-}
-
 /// What a restart may replace. `None`/`false` keeps the recorded value.
 pub struct RestartOptions {
     pub fresh: bool,
-    pub sandbox: Option<String>,
     pub mx_tools: Option<String>,
     pub model: Option<String>,
 }
@@ -3295,7 +3112,6 @@ pub struct RestartOptions {
 pub fn restart(root: &Path, cfg: &Config, name: &str, fresh: bool) -> Result<Worker, String> {
     let options = RestartOptions {
         fresh,
-        sandbox: None,
         mx_tools: None,
         model: None,
     };
@@ -3312,20 +3128,12 @@ pub fn restart_with(
 ) -> Result<Worker, String> {
     let RestartOptions {
         fresh,
-        sandbox,
         mx_tools,
         model,
     } = options;
     let lock = crate::registry::lock(root)?;
     let original = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
     let mut candidate = original.clone();
-    if let Some(sandbox) = sandbox {
-        candidate.sandbox = if sandbox.trim() == "none" {
-            "".into()
-        } else {
-            sandbox.into()
-        };
-    }
     if let Some(spec) = mx_tools {
         let policy = crate::policy::ToolPolicy::parse(&spec)?;
         candidate.mx_tools = if policy.is_unrestricted() {
@@ -3360,12 +3168,6 @@ pub fn restart_with(
         }
         candidate.model = model.trim().into();
     }
-    if !candidate.sandbox.trim().is_empty()
-        && candidate.sandbox.trim() != "none"
-        && cfg.sandbox(candidate.sandbox.trim()).is_none()
-    {
-        return Err(unknown_sandbox_error(cfg, candidate.sandbox.trim()));
-    }
     let inherited = inherited_tools(root, &candidate.parent)?;
     let requested = policy_for_record(&candidate);
     if !requested.is_subset_of(&inherited) {
@@ -3387,17 +3189,12 @@ pub fn restart_with(
             ))
         }
     }
-    if !candidate.sandbox.trim().is_empty() {
-        // The respawn creates a fresh namespace; the old one must go first or
-        // `ip netns add` fails with EEXIST.
-        crate::sandbox::teardown_network(root, &candidate.session);
-    }
     // Do not hold the flock through respawn's Prime discovery. The expected
     // record comparison makes the gap safe against a concurrent spawn.
     drop(lock);
     let result = respawn_record(root, cfg, &target, &candidate, true, fresh, Some(&original));
     if result.is_err() {
-        // Never persist a sandbox/policy change from a restart that failed,
+        // Never persist a policy change from a restart that failed,
         // and never overwrite a record another process created in the gap.
         let _lock = crate::registry::lock(root)?;
         if crate::registry::find(root, &original.name)?.is_none() {
@@ -3435,12 +3232,12 @@ pub(crate) fn refresh_statuses_full(
     std::collections::HashMap<String, std::collections::HashMap<Box<str>, Pane>>,
 ) {
     use std::collections::{HashMap, HashSet};
-    // Sandboxed workers report through a writable channel because their
-    // records are read-only. Merge those reports before computing anything.
+    // A worker may report through a writable status channel when its record
+    // is read-only to it. Merge those reports before computing anything.
     // The caller already holds the records, so merging in place avoids a
     // second full registry parse on every refresh.
     crate::registry::merge_status_channels_into(root, workers, complete);
-    // A sandboxed worker queues outbound messages beside its OUTBOX; deliver
+    // A worker may queue outbound messages beside its OUTBOX; deliver
     // them now that the caller has the records to validate the recipient.
     crate::messages::drain_maildrops(root, workers);
     // A pending worker nobody answered stops being pending once its deadline
@@ -3710,7 +3507,6 @@ fn respawn_record(
             // Restart and restore keep the recorded restrictions. Go through
             // `spec()` so an empty allowlist becomes `none` instead of the
             // empty string, which every consumer reads as unrestricted.
-            sandbox: Some(old.sandbox.to_string()),
             mx_tools: Some(match old.mx_tools.as_ref() {
                 Some(names) => crate::policy::ToolPolicy::from_names(names.iter().cloned()).spec(),
                 // `None` means unrestricted. Passing `None` here would mean
@@ -3979,18 +3775,6 @@ pub fn kill(
                 ))
             }
         }
-        if !worker.sandbox.trim().is_empty() {
-            // A filtered sandbox owns a namespace, a veth pair and a host
-            // table. Removing the session is the moment they stop earning
-            // their keep; teardown is a no-op for an isolated/shared profile.
-            crate::sandbox::teardown_network(root, &worker.session);
-            // The memory cap is host state too: drop the worker's cgroup now
-            // that its session is gone (a no-op for a profile without a cap).
-            crate::sandbox::teardown_memory(root, &worker.session);
-        }
-        // The loopback relays outlive the session by design (they are
-        // detached), so the kill is what tells them their sandbox is gone.
-        crate::sandbox::kill_bridges(root, &worker.session);
         // A status report that raced the kill must not resurrect a live
         // status on the next refresh.
         let _ = std::fs::remove_file(crate::registry::status_channel(root, &worker.name));
@@ -4129,18 +3913,6 @@ pub fn kill_with_list(
                 ))
             }
         }
-        if !worker.sandbox.trim().is_empty() {
-            // A filtered sandbox owns a namespace, a veth pair and a host
-            // table. Removing the session is the moment they stop earning
-            // their keep; teardown is a no-op for an isolated/shared profile.
-            crate::sandbox::teardown_network(root, &worker.session);
-            // The memory cap is host state too: drop the worker's cgroup now
-            // that its session is gone (a no-op for a profile without a cap).
-            crate::sandbox::teardown_memory(root, &worker.session);
-        }
-        // The loopback relays outlive the session by design (they are
-        // detached), so the kill is what tells them their sandbox is gone.
-        crate::sandbox::kill_bridges(root, &worker.session);
         // A status report that raced the kill must not resurrect a live
         // status on the next refresh.
         let _ = std::fs::remove_file(crate::registry::status_channel(root, &worker.name));
@@ -4818,7 +4590,7 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
     })();
     match outcome {
         Ok(agent) => {
-            // A channel left over from an earlier sandboxed self-report would
+            // A channel left over from an earlier self-report would
             // otherwise be merged back on the next refresh: apply_status_channels
             // rewrites the record whenever the channel's status differs, and it
             // carries the old timestamp. The record just written wins.
@@ -4826,11 +4598,11 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
             Ok(agent)
         }
         Err(first) => {
-            // Inside a sandbox `.mx` is read-only, so even the
-            // registry lock cannot be taken. Leave the self-report in this
-            // worker's channel; the host merges it on the next refresh. Only
-            // the caller's own status can be reported this way: no other
-            // channel file is writable in the sandbox.
+            // When `.mx` is read-only to the worker, even the registry lock
+            // cannot be taken. Leave the self-report in this worker's channel;
+            // the host merges it on the next refresh. Only the caller's own
+            // status can be reported this way: no other channel file is
+            // writable.
             crate::registry::write_status_channel(root, name, status).map_err(|e| {
                 format!("{} (the shared record could not be updated: {})", e, first)
             })?;
@@ -4865,8 +4637,8 @@ pub fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker
     if text.trim().is_empty() {
         return Err("message cannot be empty".to_string());
     }
-    // Inside a sandbox the state directory is read-only, so the lock cannot
-    // be taken. That is the shape of a worker messaging its parent: fall back
+    // When the state directory is read-only to the caller, the lock cannot be
+    // taken. That is the shape of a worker messaging its parent: fall back
     // to a lock-free send that leaves the record alone and queues the log
     // line in the worker's maildrop (see `messages::append`).
     let locate = || -> Result<(Tmux, Box<str>, Worker), String> {
@@ -4883,7 +4655,7 @@ pub fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker
         }
         Ok((target, agent.session.clone(), agent))
     };
-    // The lock is a host-side write; inside a sandbox it cannot be taken.
+    // The lock is a host-side write; a read-only caller cannot take it.
     // Either branch locates the worker, but only the locked one may save.
     let (gate, lock_free) = match crate::registry::lock(root) {
         Ok(_guard) => (locate()?, false),

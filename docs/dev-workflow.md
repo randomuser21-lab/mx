@@ -68,7 +68,7 @@ cargo build --offline
 ./target/debug/mx doctor
 ```
 
-`mx doctor` checks tmux, every configured harness, sandbox wrappers and the
+`mx doctor` checks tmux, every configured harness and the
 worker count. It is faster than debugging a spawn failure.
 
 When a command fails, `./target/debug/mx log` prints the tail of

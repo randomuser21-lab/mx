@@ -2,7 +2,7 @@
 //! stays there and every command lands here, so the file stays reviewable
 //! and the policy gates stay visible next to the commands they guard.
 
-use crate::config::{self, Config, NetworkMode};
+use crate::config::{self, Config};
 use crate::dashboard::refresh_statuses;
 use crate::help::{FEEDBACK_HELP, OBJECTIVE_HELP};
 use crate::inbox;
@@ -614,7 +614,6 @@ pub(crate) fn cmd_spawn(
     let mut harness = None;
     let mut task = None;
     let mut dir = None;
-    let mut sandbox = None;
     let mut mx_tools = None;
     let mut objective = String::new();
     let mut model = String::new();
@@ -641,14 +640,6 @@ pub(crate) fn cmd_spawn(
             }
             "--dir" | "-d" => {
                 dir = Some(args.get(i + 1).ok_or("--dir needs a value")?.clone());
-                i += 2;
-            }
-            "--sandbox" | "-S" => {
-                sandbox = Some(
-                    args.get(i + 1)
-                        .ok_or("--sandbox needs a profile name")?
-                        .clone(),
-                );
                 i += 2;
             }
             "--mx-tools" => {
@@ -752,7 +743,6 @@ pub(crate) fn cmd_spawn(
             parent: None,
             prime_session_file: None,
             prime_session_id: None,
-            sandbox,
             mx_tools,
             objective,
             model,
@@ -1760,8 +1750,8 @@ impl Channel {
 }
 
 /// Shared body of `mx worker inbox` and `mx worker messages`: read a JSONL
-/// channel a worker writes from inside its sandbox, advancing a persisted
-/// cursor so messages are read exactly once. Pull-only and read-only: the
+/// channel a worker writes, advancing a persisted cursor so messages are read
+/// exactly once. Pull-only and read-only: the
 /// channel itself is never modified. `channel` selects the outbox or the
 /// message log; every label in the output derives from it.
 fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, String> {
@@ -1952,9 +1942,9 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     Ok(0)
 }
 
-/// `mx worker inbox`: read the JSONL outbox a worker writes from inside its
-/// sandbox, advancing a persisted cursor so messages are read exactly once.
-/// Pull-only and read-only: the outbox itself is never modified.
+/// `mx worker inbox`: read the JSONL outbox a worker writes, advancing a
+/// persisted cursor so messages are read exactly once. Pull-only and read-only:
+/// the outbox itself is never modified.
 pub(crate) fn cmd_inbox(root: &Path, args: &[String]) -> Result<i32, String> {
     cmd_channel(Channel::Inbox, root, args)
 }
@@ -2890,7 +2880,6 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
 pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
     let mut name = None;
     let mut fresh = false;
-    let mut sandbox = None;
     let mut mx_tools = None;
     let mut model = None;
     let mut i = 0;
@@ -2899,14 +2888,6 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<
             "--fresh" => {
                 fresh = true;
                 i += 1;
-            }
-            "--sandbox" | "-S" => {
-                sandbox = Some(
-                    args.get(i + 1)
-                        .ok_or("--sandbox needs a profile name")?
-                        .clone(),
-                );
-                i += 2;
             }
             "--mx-tools" => {
                 mx_tools = Some(
@@ -2926,7 +2907,7 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<
             }
             other if other.starts_with('-') => {
                 return Err(format!(
-                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh] [--sandbox NAME|none] [--mx-tools all|parent-only|none|LIST] [--model NAME]",
+                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh] [--mx-tools all|parent-only|none|LIST] [--model NAME]",
                     util::display_safe(other, false)
                 ))
             }
@@ -2942,7 +2923,6 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<
     let name = name.ok_or("mx worker restart needs a worker name")?;
     let options = worker::RestartOptions {
         fresh,
-        sandbox,
         mx_tools,
         model,
     };
@@ -3010,7 +2990,7 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
 /// prune does the same kill+forget for every selected record in a single pass.
 ///
 /// It reuses [`worker::kill`] with `forget = true`, so the tmux argv, the
-/// descendant cascade, the sandbox teardown and the Prime stop are byte for
+/// descendant cascade and the Prime stop are byte for
 /// byte what `mx worker kill NAME --forget` already does - the fake-tmux log
 /// contract is unchanged. A worker already taken by an earlier cascade (a
 /// selected child of a selected parent) is a harmless no-op inside
@@ -3087,312 +3067,6 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     }
     println!("pruned {removed} worker(s)");
     Ok(0)
-}
-
-/// Harness name a sandbox probe uses: a fresh /bin/sh, never a configured one.
-const PROBE_HARNESS: &str = "mx-sandbox-probe";
-
-/// One named check a probe performed.
-struct SandboxCheck {
-    label: String,
-    ok: bool,
-}
-
-/// What a probe observed for a single profile.
-struct SandboxReport {
-    profile: String,
-    launched: bool,
-    detail: String,
-    output: String,
-    checks: Vec<SandboxCheck>,
-}
-
-impl SandboxReport {
-    fn ok(&self) -> bool {
-        self.launched && self.checks.iter().all(|check| check.ok)
-    }
-
-    fn human(&self) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        // Profile names, probe details and check labels come from config and
-        // from a launched process, so they are untrusted display data.
-        let profile = crate::util::display_safe(&self.profile, false);
-        if self.launched && self.ok() {
-            let _ = writeln!(out, "sandbox {}   ok", profile);
-        } else if self.launched {
-            let _ = writeln!(out, "sandbox {}   FAILED", profile);
-        } else {
-            let _ = writeln!(
-                out,
-                "sandbox {}   did not launch: {}",
-                profile,
-                crate::util::display_safe(&self.detail, false)
-            );
-        }
-        for check in &self.checks {
-            let mark = if check.ok { "ok" } else { "failed" };
-            let _ = writeln!(
-                out,
-                "    {:<28} {}",
-                crate::util::display_safe(&check.label, false),
-                mark
-            );
-        }
-        out
-    }
-
-    fn to_json_line(&self) -> String {
-        let checks: Vec<String> = self
-            .checks
-            .iter()
-            .map(|check| {
-                format!(
-                    r#"{{"name":{},"ok":{}}}"#,
-                    registry::json_string(&check.label),
-                    check.ok
-                )
-            })
-            .collect();
-        format!(
-            r#"{{"profile":{},"launched":{},"ok":{},"detail":{},"checks":[{}],"output":{}}}"#,
-            registry::json_string(&self.profile),
-            self.launched,
-            self.ok(),
-            registry::json_string(&self.detail),
-            checks.join(","),
-            registry::json_string(&self.output)
-        )
-    }
-}
-
-/// Worker name for a profile probe: Latin, short, and safe to clean up.
-fn probe_worker_name(profile: &str) -> String {
-    let mut name = String::from("mx-sbprobe-");
-    for c in profile.chars() {
-        if name.chars().count() >= 44 {
-            break;
-        }
-        if c.is_ascii_alphanumeric() || "-_.".contains(c) {
-            name.push(c);
-        } else {
-            name.push('.');
-        }
-    }
-    name
-}
-
-/// Launch a throwaway worker inside one profile and report what it isolates.
-/// mx doctor checks the wrapper binary and the network probe; only a real
-/// spawn proves the profile starts and that the mounts hold.
-fn probe_sandbox(root: &Path, cfg: &Config, tmux: &Tmux, profile: &str) -> SandboxReport {
-    let unlaunched = |detail: String| SandboxReport {
-        profile: profile.to_string(),
-        launched: false,
-        detail,
-        output: String::new(),
-        checks: Vec::new(),
-    };
-    let name = probe_worker_name(profile);
-    // A previous run may have died between spawn and cleanup.
-    let _ = worker::kill(root, tmux, &name, true, false);
-    let dir = std::env::temp_dir().join(format!("mx-sandbox-test-{}-{}", name, std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    if let Err(e) = ensure_dir(&dir) {
-        return unlaunched(e.to_string());
-    }
-    let channel = registry::status_channel(root, &name);
-    let state = project_state_dir(root);
-    let mut script = String::new();
-    script.push_str("echo mxprobe-start; ");
-    script.push_str("echo mxprobe-uid=$(id -u); ");
-    script.push_str("if ( : > ./mxprobe-write ) 2>/dev/null; then echo mxprobe-cwd=yes; else echo mxprobe-cwd=no; fi; ");
-    script.push_str(&format!(
-        "if ( : > {} ) 2>/dev/null; then echo mxprobe-state=writable; else echo mxprobe-state=readonly; fi; ",
-        crate::util::shell_quote(&state.join("mxprobe-nope").display().to_string())
-    ));
-    script.push_str(&format!(
-        "if ( echo done; date +%s ) > {} 2>/dev/null; then echo mxprobe-channel=yes; else echo mxprobe-channel=no; fi; ",
-        crate::util::shell_quote(&channel.display().to_string())
-    ));
-    script.push_str("echo mxprobe-end; sleep 8");
-    let mut probe_cfg = cfg.clone();
-    probe_cfg.harnesses.push(crate::config::Harness {
-        name: PROBE_HARNESS.to_string(),
-        label: "Sandbox probe".to_string(),
-        command: "/bin/sh".to_string(),
-        args: vec!["-c".to_string()],
-        prompt: "{task}".to_string(),
-        brief_args: Vec::new(),
-        resume_args: Vec::new(),
-        model_args: Vec::new(),
-        models: Vec::new(),
-        models_command: Vec::new(),
-        models_json_key: String::new(),
-        models_column: 0,
-        models_skip_lines: 0,
-        enabled: true,
-    });
-    let spawned = match worker::spawn(
-        root,
-        &probe_cfg,
-        tmux,
-        SpawnRequest {
-            name: name.clone(),
-            harness: PROBE_HARNESS.to_string(),
-            task: script,
-            dir: Some(dir.clone()),
-            resume: false,
-            fresh: true,
-            created: None,
-            orchestrator: None,
-            parent: None,
-            prime_session_file: None,
-            prime_session_id: None,
-            sandbox: Some(profile.to_string()),
-            mx_tools: Some("none".to_string()),
-            objective: String::new(),
-            model: String::new(),
-            memory_mb: None,
-            pending: false,
-            approve_timeout_secs: 0,
-        },
-    ) {
-        Ok(spawned) => spawned,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&dir);
-            return unlaunched(e);
-        }
-    };
-    let mut output = String::new();
-    for _ in 0..15 {
-        if let Ok(raw) = worker::tmux_for(&spawned.agent).capture(&spawned.agent.session, 200) {
-            output = sanitize_terminal_text(&raw);
-            if output.contains("mxprobe-end") {
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    let channel_text = std::fs::read_to_string(&channel).unwrap_or_default();
-    let channel_ok = channel_text.lines().next().map(str::trim) == Some("done");
-    // A writable `.mx` is the failure this check looks for; never
-    // leave the probe file behind when the profile is misconfigured.
-    let _ = std::fs::remove_file(state.join("mxprobe-nope"));
-    let uid = output
-        .lines()
-        .find(|line| line.contains("mxprobe-uid="))
-        .map(|line| line.trim().to_string())
-        .unwrap_or_else(|| "no probe output".to_string());
-    let checks = vec![
-        SandboxCheck {
-            label: "worker dir writable".to_string(),
-            ok: output.contains("mxprobe-cwd=yes"),
-        },
-        SandboxCheck {
-            label: ".mx read-only".to_string(),
-            ok: output.contains("mxprobe-state=readonly"),
-        },
-        SandboxCheck {
-            label: "status channel writable".to_string(),
-            ok: channel_ok,
-        },
-    ];
-    let _ = worker::kill(root, tmux, &name, true, false);
-    let _ = std::fs::remove_dir_all(&dir);
-    SandboxReport {
-        profile: profile.to_string(),
-        launched: true,
-        detail: uid,
-        output,
-        checks,
-    }
-}
-
-/// mx sandbox test [NAME] [--json] — launch a throwaway worker in each profile
-/// (or a single NAME) and report what the isolation actually does. It is the
-/// command that catches a profile which resolves but cannot start.
-pub(crate) fn cmd_sandbox_test(
-    root: &Path,
-    socket_arg: Option<String>,
-    args: &[String],
-) -> Result<i32, String> {
-    let json = args.iter().any(|a| a == "--json");
-    let requested = args
-        .iter()
-        .find(|a| !a.starts_with("-"))
-        .map(|a| a.to_string());
-    let cfg = Config::load(root)?;
-    let tmux = Tmux::new(&socket_for(&cfg, root, socket_arg));
-    if !tmux.available() {
-        return Err("tmux is required but was not found in PATH".to_string());
-    }
-    let names: Vec<String> = match requested {
-        Some(name) => {
-            if cfg.sandbox(&name).is_none() {
-                let available: Vec<&str> = cfg.sandboxes.iter().map(|s| s.name.as_str()).collect();
-                let available = if available.is_empty() {
-                    "none configured".to_string()
-                } else {
-                    available.join(", ")
-                };
-                return Err(format!(
-                    "unknown sandbox `{}` (available: {})",
-                    util::display_safe(&name, false),
-                    util::display_safe(&available, false)
-                ));
-            }
-            vec![name]
-        }
-        None => {
-            let mut names: Vec<String> = cfg.sandboxes.iter().map(|s| s.name.clone()).collect();
-            names.sort();
-            names
-        }
-    };
-    if names.is_empty() {
-        // "Nothing to test" is not a pass: a scripted `mx sandbox test && …`
-        // must not read an absent profile as verified isolation.
-        if json {
-            println!("[]");
-        } else {
-            println!(
-                "no [sandboxes.NAME] profiles in {}; nothing was tested",
-                util::display_safe(&project_config_path(root).display().to_string(), false)
-            );
-        }
-        return Ok(1);
-    }
-    let reports: Vec<SandboxReport> = names
-        .iter()
-        .map(|name| probe_sandbox(root, &cfg, &tmux, name))
-        .collect();
-    if json {
-        let stdout = std::io::stdout();
-        let mut out = std::io::BufWriter::new(stdout.lock());
-        write!(out, "[").map_err(|e| e.to_string())?;
-        for (i, report) in reports.iter().enumerate() {
-            if i > 0 {
-                write!(out, ",").map_err(|e| e.to_string())?;
-            }
-            write!(out, "{}", report.to_json_line()).map_err(|e| e.to_string())?;
-        }
-        writeln!(out, "]").map_err(|e| e.to_string())?;
-        out.flush().map_err(|e| e.to_string())?;
-    } else {
-        for report in &reports {
-            print!("{}", report.human());
-        }
-    }
-    let failed = reports.iter().filter(|report| !report.ok()).count();
-    if failed > 0 {
-        eprintln!(
-            "mx: {} of {} sandbox profile(s) failed",
-            failed,
-            reports.len()
-        );
-    }
-    Ok(if failed == 0 { 0 } else { 1 })
 }
 
 pub(crate) fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
@@ -3555,7 +3229,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         problems += 1;
     }
     // `which` walks PATH with one `stat` per directory, and doctor asks for
-    // every enabled harness and every sandbox in one pass. Memoize the answer
+    // every enabled harness in one pass. Memoize the answer
     // per binary: the same diagnostics, one PATH walk per distinct command.
     let mut which_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut which_cached = |bin: &str| {
@@ -3654,78 +3328,6 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
             println!(
                 "warning     codex    no --no-alt-screen: capture only sees the visible screen"
             );
-        }
-    }
-    // `filter_probe` shells out to `ip` and `nft`; the answer is the same for
-    // every profile in this run, so probe once and reuse the verdict.
-    let mut filter_probe: Option<Result<(), String>> = None;
-    for sandbox in &cfg.sandboxes {
-        // Profile names and commands come from config and are printed several
-        // times below; sanitize once so no path can leak an escape.
-        let name = util::display_safe(&sandbox.name, false);
-        let command = util::display_safe(&sandbox.command, false);
-        match which_cached(&sandbox.command) {
-            Some(path) => println!(
-                "sandbox     {:<8} ok  {}",
-                name,
-                util::display_safe(&path.display().to_string(), false)
-            ),
-            None => {
-                println!("sandbox     {:<8} missing  {}", name, command);
-                problems += 1;
-            }
-        }
-        match sandbox.network {
-            NetworkMode::Shared => {}
-            NetworkMode::Isolated => {
-                if crate::sandbox::network_isolation_available(&sandbox.command) {
-                    println!("sandbox     {:<8} network isolation available", name);
-                } else {
-                    println!(
-                        "sandbox     {:<8} network isolation unavailable; this profile will fail to start",
-                        name
-                    );
-                    problems += 1;
-                }
-            }
-            NetworkMode::Filtered if sandbox.allow_domains.is_empty() => {
-                // An empty allowlist is `network = false`.
-                if crate::sandbox::network_isolation_available(&sandbox.command) {
-                    println!(
-                        "sandbox     {:<8} network isolation available (empty allowlist)",
-                        name
-                    );
-                } else {
-                    println!(
-                        "sandbox     {:<8} network isolation unavailable; this profile will fail to start",
-                        name
-                    );
-                    problems += 1;
-                }
-            }
-            NetworkMode::Filtered => {
-                println!(
-                    "sandbox     {:<8} filtered network: {} allowlisted domain(s)",
-                    name,
-                    sandbox.allow_domains.len()
-                );
-                let probe = filter_probe
-                    .get_or_insert_with(crate::sandbox::filter_probe);
-                match probe {
-                    Ok(()) => println!(
-                        "sandbox     {:<8} filter available (ip + nft, CAP_NET_ADMIN)",
-                        name
-                    ),
-                    Err(e) => {
-                        println!(
-                            "sandbox     {:<8} filter unavailable: {}; this profile will fail to start",
-                            name,
-                            util::display_safe(e, false)
-                        );
-                        problems += 1;
-                    }
-                }
-            }
         }
     }
     let state = project_state_dir(root);
@@ -3883,10 +3485,7 @@ mod cli_tests {
             (&["worker", "list", "--help"], "prime_session_file"),
             (&["worker", "inbox", "--help"], "--since CURSOR"),
             (&["worker", "--help"], "mx worker capture NAME"),
-            (&["sandbox", "--help"], "[sandboxes.NAME]"),
-            (&["spawn", "--help"], "--sandbox"),
             (&["help", "worker", "spawn"], "--harness, -H NAME"),
-            (&["help", "sandbox"], "network = false"),
             (&["init", "--help"], "config.toml.invalid"),
             (&["restore", "--help"], "restore_on_start"),
             (&["mcp", "--help"], "spawn_worker"),

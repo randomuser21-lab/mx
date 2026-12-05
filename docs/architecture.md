@@ -32,8 +32,8 @@ argv
 ```
 
 A spawn flows through `worker::spawn`: ask the harness driver (`harness.rs`) for
-its MCP wiring and launch plan, build the harness command from `config.rs`, add
-the sandbox wrapper if requested, persist the record through `registry.rs`, then
+its MCP wiring and launch plan, build the harness command from `config.rs`,
+persist the record through `registry.rs`, then
 create the session through `tmux.rs` (plus the status hint and return-key
 binding). The prologue lists the registry once and derives the duplicate-name
 check, the session-occupant check, the inferred orchestrator and the nesting
@@ -65,7 +65,7 @@ around the function, not the file.
 | `src/tui.rs` | 2516 | dashboard `App` state, `handle_key`, filter/confirm/new/log screens, preview scroll | changing keys, state, or screen flow |
 | `src/tui/paint.rs` | 1521 | `compose`/`paint`, every row and overlay painter, `Frame` diffing | changing the dashboard layout or styling |
 | `src/term.rs` | 647 | raw `/dev/tty`: ioctl size, `poll` wait, ANSI/width handling | changing terminal input and output |
-| `src/worker.rs` | 3643 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; lock-free send for a sandboxed caller; caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
+| `src/worker.rs` | 3643 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; lock-free send for a read-only caller; caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
 | `src/registry.rs` | 2637 | `Worker` record, JSON store, flock, tree order, legacy records, status channels | changing the record shape, listing, ordering, persistence, or self-reports |
 | `src/backend.rs` | 121 | the session-backend contract: `Backend` (24 methods) plus `PaneInfo`, object-safe and `Send + Sync` | adding a backend, or changing what the lifecycle may ask of one |
 | `src/tmux.rs` | 829 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint; `impl Backend for Tmux` | changing how mx talks to tmux; never call tmux elsewhere |
@@ -75,9 +75,8 @@ around the function, not the file.
 | `src/feedback.rs` | 532 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
 | `src/mcpconfig.rs` | 2891 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy.rs` | 448 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
-| `src/sandbox.rs` | 1718 | bubblewrap profile parsing and argv construction; binds one tmux socket, one status channel and the per-worker harness state dir; `loopback` relay (`bridge-in` inside, `bridge-out` on the host) | changing isolation, mounts, network, or socket masking |
 | `src/inbox.rs` | 1064 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor, path-safe channel names | changing worker reporting or cursor semantics |
-| `src/messages.rs` | 835 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a sandboxed sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
+| `src/messages.rs` | 835 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a read-only sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
 | `src/feed.rs` | 463 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |
 | `src/objective.rs` | 209 | shared objective document: slug, `.mx/objectives/<slug>.md`, bounded brief text | changing how a team shares one goal |
 | `src/prime.rs` | 806 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
@@ -95,7 +94,7 @@ lifecycle hub — is typed against `&dyn Backend` rather than the concrete
 `registry` each depend on `util` plus one peer (`mcpconfig` and `inbox`).
 `harness` sits between `config` and the lifecycle: it depends on `mcpconfig`,
 `policy` and `util`, and is the only place a built-in harness name is compared.
-`worker` pulls in config, registry, backend, sandbox, prime, inbox, mcpconfig,
+`worker` pulls in config, registry, backend, prime, inbox, mcpconfig,
 harness and policy. `commands` is the CLI hub (it may read every module a
 command drives), `dashboard` is the TUI hub (registry, tmux, feed, worker,
 tui), and `main` is the composition root: it may import every module, no
@@ -109,7 +108,7 @@ module should import `main`. A few intentional cross-edges exist (`config`
 | Task | Start | Then | Pinned by |
 |---|---|---|---|
 | Add or change a CLI command/flag | `src/help.rs` page + `src/main.rs` parser and dispatch | the `cmd_*` body in `src/commands.rs` | `tests/` command tests |
-| Change spawn/restart argv, env, launch flags | `src/worker.rs` | `src/config.rs` placeholders, `src/sandbox.rs` wrapper | fake tmux log assertions |
+| Change spawn/restart argv, env, launch flags | `src/worker.rs` | `src/config.rs` placeholders | fake tmux log assertions |
 | Change a worker record or `list --json` | `src/registry.rs` | `src/commands.rs` JSON output, `src/mcp.rs` tool result | `tests/` JSON shape |
 | Change tmux behavior | `src/tmux.rs` | - | command tests |
 | Add a second session backend | `src/backend.rs` (the contract) + `impl Backend for …` | retype the `&Tmux` at the edges (`main.rs`, `mcp.rs`, `dashboard.rs`) to the new handle | command tests, `tests/common/mod.rs` argv log |
@@ -117,7 +116,6 @@ module should import `main`. A few intentional cross-edges exist (`config`
 | Add/modify an MCP tool | `src/mcp.rs` | `src/policy.rs`, `src/mcpconfig.rs`, both `tools/*.ts` if native | policy + MCP tests |
 | Change the feedback box | `src/feedback.rs` | `src/mcp.rs` (tool), `src/commands.rs` (`mx feedback`), docs | feedback unit + integration tests |
 | Change the dashboard | `src/tui/paint.rs` (compose/paint), `src/tui.rs` (keys/state) | `src/dashboard.rs` loop and refresh thread, `src/term.rs` | tui injection + `paint_only_rewrites_changed_rows` |
-| Change sandbox profiles | `src/sandbox.rs` | `mx sandbox --help` text | sandbox tests |
 | Change worker inbox or a result report | `src/inbox.rs` | `src/commands.rs` `submit-result`, `src/registry.rs` `has_outbox` field | inbox and submit-result tests |
 | Change the shared objective | `src/objective.rs` | `src/worker.rs` spawn/restart, `src/config.rs` `brief`/`Vars`, `src/commands.rs` `cmd_objective` | objective tests |
 | Change Prime | `src/prime.rs` | `docs/prime-sessions.md` | prime tests |
@@ -238,8 +236,8 @@ repaint what did not change.
   keys move a page, `home`/`end` jump to the oldest line and back to the live
   tail, and the head row reports `lines 25-48 of 120` while the view is parked.
   Scrolling never re-captures: it moves an offset.
-- **Low-cardinality record text is shared.** `harness`, `status`, `socket`,
-  `sandbox` and `model` are `Arc<str>` interned through `registry::intern`, so
+- **Low-cardinality record text is shared.** `harness`, `status`, `socket`
+  and `model` are `Arc<str>` interned through `registry::intern`, so
   2000 records that all say `running` hold one allocation between them rather
   than 2000 (0.32 MB at 1000 workers, 0.64 MB at 2000). The cache is keyed by
   the distinct values only, so it stays a handful of short strings however many
@@ -399,15 +397,11 @@ resolves the tmux socket recorded on the worker (`socket` empty means the
 pre-migration shared server), so older sessions stay killable and restartable
 after the move to per-project servers.
 
-Sandbox profiles (`[sandboxes.NAME]`, bubblewrap) and tool policies
-(`--mx-tools all|parent-only|none|LIST`) are documented by the CLI:
-`mx sandbox --help` and `mx worker spawn --help`. A worker can narrow a child's
-policy but never widen it. `network = "filtered"` adds a per-sandbox network
-namespace, veth pair and nftables table that allow TCP:443 only to the
-resolved `allow_domains`; the table and namespace are removed with the worker.
-Inside a sandbox `.mx` is read-only (records and policies included),
-except the worker's own status channel, which the host merges into the record.
-Prime's session model is in `docs/prime-sessions.md`.
+Tool policies (`--mx-tools all|parent-only|none|LIST`) are documented by the
+CLI: `mx worker spawn --help`. A worker can narrow a child's policy but never
+widen it. A worker that cannot write its own record reports through a status
+channel, which the host merges into the record. Prime's session model is in
+`docs/prime-sessions.md`.
 
 ## Testing
 
@@ -417,7 +411,7 @@ but no tmux and no real harness.
 - Unit tests live beside the code (`#[cfg(test)]` in the module).
 - `tests/` (one crate per file, shared `tests/common/mod.rs`) prepends a fake
   `tmux` script to PATH and asserts on the argv it logged. That log is the
-  contract for spawn/restart/kill/send, sandbox wrapping, MCP wiring, installs
+  contract for spawn/restart/kill/send, MCP wiring, installs
   and JSON output.
 - Dashboard tests include a terminal-injection test and a paint-diff test; keep
   both green when touching `tui.rs`, `src/term.rs` or

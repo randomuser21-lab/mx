@@ -159,8 +159,6 @@ pub struct NewAgentForm {
     pub harness_idx: usize,
     /// Model pinned on the harness command line, blank for its default.
     pub model: Field,
-    /// Index into `app.cfg.sandboxes`; 0 is "none" and the profiles follow.
-    pub sandbox_idx: usize,
     pub mx_tools: Field,
     pub focus: usize,
     pub error: Option<String>,
@@ -177,12 +175,6 @@ impl NewAgentForm {
                 .position(|h| h.name == cfg.general.default_harness)
                 .unwrap_or(0),
             model: Field::new(""),
-            sandbox_idx: cfg
-                .sandboxes
-                .iter()
-                .position(|s| s.name == cfg.general.default_sandbox)
-                .map(|i| i + 1)
-                .unwrap_or(0),
             mx_tools: Field::new(""),
             focus: 0,
             error: None,
@@ -776,7 +768,7 @@ fn handle_confirm_delete_key(app: &mut App, name: &str, key: Key) -> Option<Acti
     }
 }
 
-/// Keys on the new-agent form: field focus, sandbox/harness cycling, and the
+/// Keys on the new-agent form: field focus, harness cycling, and the
 /// create action. The form lives inside `app.screen`; it is taken out for the
 /// duration of the call and put back unless the key moved off the form.
 fn handle_new_form_key(app: &mut App, key: Key, form_visible: bool) -> Option<Action> {
@@ -815,40 +807,20 @@ fn new_form_key(
             (None, false)
         }
         Key::Tab => {
-            form.focus = (form.focus + 1) % 6;
+            form.focus = (form.focus + 1) % 5;
             (None, true)
         }
         Key::BackTab => {
-            form.focus = (form.focus + 5) % 6;
+            form.focus = (form.focus + 4) % 5;
             (None, true)
         }
         // Enter in the task field inserts a newline: tasks are often
         // multi-line. Ctrl-S creates the worker from any field.
-        Key::Enter if form.focus == 4 => {
+        Key::Enter if form.focus == 3 => {
             form.task.insert('\n');
             (None, true)
         }
         Key::CtrlS | Key::Enter => (spawn_from_form(app, form), true),
-        Key::Left if form.focus == 3 => {
-            let n = app.cfg.sandboxes.len() + 1;
-            form.sandbox_idx = (form.sandbox_idx + n - 1) % n;
-            (None, true)
-        }
-        Key::Right if form.focus == 3 => {
-            let n = app.cfg.sandboxes.len() + 1;
-            form.sandbox_idx = (form.sandbox_idx + 1) % n;
-            (None, true)
-        }
-        Key::Char('h') if form.focus == 3 => {
-            let n = app.cfg.sandboxes.len() + 1;
-            form.sandbox_idx = (form.sandbox_idx + n - 1) % n;
-            (None, true)
-        }
-        Key::Char('l') if form.focus == 3 => {
-            let n = app.cfg.sandboxes.len() + 1;
-            form.sandbox_idx = (form.sandbox_idx + 1) % n;
-            (None, true)
-        }
         key @ (Key::Left | Key::Right | Key::Char('h') | Key::Char('l')) if form.focus == 1 => {
             let n = app.cfg.pickable_harnesses().len();
             if n > 0 {
@@ -866,8 +838,8 @@ fn new_form_key(
             let field = match form.focus {
                 0 => &mut form.name,
                 2 => &mut form.model,
-                4 => &mut form.task,
-                5 => &mut form.mx_tools,
+                3 => &mut form.task,
+                4 => &mut form.mx_tools,
                 _ => return (None, true),
             };
             form.error = None;
@@ -909,19 +881,13 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
     let harness = harness.name.clone();
     let task = form.task.text.trim().to_string();
     let model = form.model.text.trim().to_string();
-    // Index 0 is an explicit "none": it must override
-    // `general.default_sandbox`, not fall back to it.
-    let sandbox = match form.sandbox_idx.checked_sub(1) {
-        Some(i) => app.cfg.sandboxes.get(i).map(|s| s.name.clone()),
-        None => Some("none".to_string()),
-    };
     let tools_text = form.mx_tools.text.trim().to_string();
     let mx_tools = if tools_text.is_empty() {
         None
     } else {
         if let Err(e) = crate::policy::ToolPolicy::parse(&tools_text) {
             form.error = Some(e);
-            form.focus = 5;
+            form.focus = 4;
             return None;
         }
         Some(tools_text)
@@ -944,7 +910,6 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
         name,
         harness,
         task,
-        sandbox,
         mx_tools,
         model,
     })
@@ -1000,7 +965,6 @@ pub enum Action {
         name: String,
         harness: String,
         task: String,
-        sandbox: Option<String>,
         mx_tools: Option<String>,
         model: String,
     },
@@ -1075,7 +1039,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -1220,7 +1183,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -1256,7 +1218,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -1293,7 +1254,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "de-risk-mx".into(),
@@ -1540,7 +1500,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -1586,7 +1545,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -1643,38 +1601,6 @@ mod tests {
         assert!(matches!(app.screen, Screen::New(_)));
     }
 
-    #[test]
-    fn form_shows_sandbox_and_tool_rows() {
-        let mut cfg = Config::default();
-        cfg.sandboxes.push(crate::config::Sandbox {
-            name: "strict".into(),
-            command: "bwrap".into(),
-            read_only: vec!["/".into()],
-            writable: vec!["{dir}".into()],
-            network: crate::config::NetworkMode::Shared,
-            allow_domains: Vec::new(),
-            loopback: Vec::new(),
-            devices: true,
-            unshare_user: false,
-            unshare_cgroup: false,
-            mask_sockets: true,
-            protect_repo: true,
-            memory_mb: None,
-            extra_args: vec![],
-        });
-        let mut app = app_with(Screen::New(NewAgentForm::new(&cfg)));
-        // `app_with` starts from the default config; the form reads profiles
-        // from the app, not from the screen.
-        app.cfg = cfg;
-        if let Screen::New(form) = &mut app.screen {
-            form.sandbox_idx = 1;
-        }
-        let frame = frame_text(&app, 100, 30, true);
-        for label in ["sandbox", "mx tools", "strict", "parent-only"] {
-            assert!(frame.contains(label), "{label} missing from the form");
-        }
-    }
-
     /// Every row of a box must carry its own sides. A dialog whose text rows
     /// were stamped without them looked like a box with the middle punched
     /// out, which is exactly what the missing sides looked like on screen.
@@ -1696,7 +1622,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -1726,45 +1651,6 @@ mod tests {
                 "six body rows plus the title row: {:?}",
                 frame.rows()
             );
-        }
-    }
-
-    #[test]
-    fn choosing_no_sandbox_is_an_explicit_none() {
-        let mut cfg = Config::default();
-        cfg.sandboxes.push(crate::config::Sandbox {
-            name: "strict".into(),
-            command: "bwrap".into(),
-            read_only: vec!["/".into()],
-            writable: vec!["{dir}".into()],
-            network: crate::config::NetworkMode::Shared,
-            allow_domains: Vec::new(),
-            loopback: Vec::new(),
-            devices: true,
-            unshare_user: false,
-            unshare_cgroup: false,
-            mask_sockets: true,
-            protect_repo: true,
-            memory_mb: None,
-            extra_args: vec![],
-        });
-        let mut app = app_with(Screen::New(NewAgentForm::new(&cfg)));
-        app.cfg = cfg;
-        app.size = (100, 30);
-        if let Screen::New(form) = &mut app.screen {
-            form.name.text = "agent".into();
-            form.name.cursor = 5;
-            form.sandbox_idx = 0;
-        }
-        let action = handle_key(&mut app, Key::CtrlS);
-        match action {
-            Some(Action::Spawn {
-                sandbox, mx_tools, ..
-            }) => {
-                assert_eq!(sandbox.as_deref(), Some("none"));
-                assert!(mx_tools.is_none());
-            }
-            _ => panic!("expected a spawn action"),
         }
     }
 
@@ -1831,7 +1717,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -2031,7 +1916,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),

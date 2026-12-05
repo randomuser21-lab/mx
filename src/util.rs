@@ -849,6 +849,45 @@ pub fn fnv1a(s: &str) -> u64 {
     hash
 }
 
+/// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), for the `{runtime}` placeholder.
+/// Empty when the session did not set it.
+pub fn runtime_dir() -> String {
+    std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_default()
+}
+
+/// Directory holding the per-user tmux sockets.
+pub fn socket_dir() -> Option<PathBuf> {
+    // tmux places its per-user sockets under TMPDIR (usually /tmp) in a
+    // directory named after the uid.
+    let base = std::env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    Some(base.join(format!("tmux-{}", uid())))
+}
+
+
+/// Effective uid, read from /proc so mx needs no libc dependency.
+pub fn uid() -> u32 {
+    // The uid cannot change for the life of the process, so the status file is
+    // parsed once and the result cached.
+    static UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("Uid:"))
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|value| value.parse().ok())
+            })
+            .unwrap_or(0)
+    })
+}
+
 /// A temp directory that removes itself when it is dropped.
 ///
 /// Unit tests run on every `cargo test`, so a test that leaks a directory per

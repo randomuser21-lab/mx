@@ -226,11 +226,11 @@ pub const TOOL_NAMES: &[&str] = &[
 pub const TOOL_DOCS: &[(&str, &str)] = &[
     (
         "spawn_worker",
-        "`spawn_worker(name, task, harness?, model?, sandbox?, mx_tools?, directory?, objective?)` — start one worker in its own tmux session. It keeps running after your turn, so use it for work that must outlive the turn, for a different harness (`--harness`), or for a context window of its own.",
+        "`spawn_worker(name, task, harness?, model?, mx_tools?, directory?, objective?)` — start one worker in its own tmux session. It keeps running after your turn, so use it for work that must outlive the turn, for a different harness (`--harness`), or for a context window of its own.",
     ),
     (
         "spawn_team",
-        "`spawn_team(workers[], objective?, directory?, sandbox?, mx_tools?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.",
+        "`spawn_team(workers[], objective?, directory?, mx_tools?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.",
     ),
     (
         "wait_workers",
@@ -311,8 +311,7 @@ pub fn capability_cli_lines() -> Vec<String> {
         "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
         "- HARNESS is claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode or".to_string(),
         "  opencode; NAME is a short role name.".to_string(),
-        "- Add `--sandbox PROFILE` to run it inside bubblewrap, and `--mx-tools".to_string(),
-        "  parent-only` to let it answer you and nothing else.".to_string(),
+        "- Add `--mx-tools parent-only` to let it answer you and nothing else.".to_string(),
     ]
 }
 
@@ -348,11 +347,10 @@ pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<Stri
         );
     }
     lines.push(
-        "- mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and".to_string(),
+        "- mx documents itself: `mx worker spawn --help` and".to_string(),
     );
     lines
-        .push("  `mx worker --help` print the exact options. `mx sandbox --help` also".to_string());
-    lines.push("  lists what that surface does not implement yet, so read it before".to_string());
+        .push("  `mx worker --help` print the exact options, so read them before".to_string());
     lines.push("  working around a missing feature.".to_string());
     // The playbook is compiled into mx, so this pointer reaches every harness
     // through the brief, the project context file and the Codex note. A harness
@@ -706,8 +704,8 @@ pub(crate) fn omp_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, St
     let mx_s = ctx.mx();
     let installed = ctx.root.join(".omp").join("extensions").join("mx-omp.ts");
     // A copy written by an older mx keeps advertising the tool schema of that
-    // binary: an upgrade would leave workers without the new arguments (sandbox,
-    // mx_tools) forever. Refresh a stale copy in place; when the project is
+    // binary: an upgrade would leave workers without the new arguments (mx_tools)
+    // forever. Refresh a stale copy in place; when the project is
     // read-only the spawn still proceeds with the private copy below, and "mx
     // install omp" is the repair.
     if installed.exists() {

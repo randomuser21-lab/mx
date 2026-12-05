@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 /// value instead of growing an allocation in place.
 ///
 /// The fields whose value comes from a small closed set (`harness`, `status`,
-/// `socket`, `sandbox`, `model`) are `Arc<str>` instead, interned through
+/// `socket`, `model`) are `Arc<str>` instead, interned through
 /// [`intern`]: 2000 records that all say `running` and `omp` hold one
 /// allocation between them, not 2000. The saving is 0.32 MB at 1000 workers
 /// and 0.64 MB at 2000, and it costs one atomic increment per clone.
@@ -43,8 +43,6 @@ pub struct Worker {
     /// Durable Prime Agent session id (the transcript identity), never the
     /// ephemeral routing id used by the daemon.
     pub prime_session_id: Option<Box<str>>,
-    /// Sandbox profile this worker runs in. Empty means none.
-    pub sandbox: Arc<str>,
     /// mx tools this worker may use. `None` (key absent) means every tool, so
     /// records written before the policy existed keep working.
     pub mx_tools: Option<Vec<String>>,
@@ -81,7 +79,7 @@ pub struct Worker {
 /// Share one allocation for a value drawn from a small closed set.
 ///
 /// The cache is process-wide and never evicted: its keys are the distinct
-/// values of `harness`, `status`, `socket`, `sandbox` and `model`, so it holds
+/// values of `harness`, `status`, `socket` and `model`, so it holds
 /// a handful of short strings however many records are parsed. A poisoned lock
 /// is taken as-is: the cache is a copy of data that still exists in every
 /// record, so losing it costs memory, never correctness.
@@ -828,9 +826,9 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Per-worker file a sandboxed worker may write to report its own status.
+/// Per-worker file a worker may write to report its own status.
 /// Worker records (and the `mx_tools` policy inside them) are mounted
-/// read-only inside a sandbox, so a self-report travels through this channel
+/// read-only to the worker, so a self-report travels through this channel
 /// and the host merges it into the record.
 pub fn status_channel(root: &Path, name: &str) -> PathBuf {
     project_state_dir(root)
@@ -839,7 +837,7 @@ pub fn status_channel(root: &Path, name: &str) -> PathBuf {
 }
 
 /// Write a status channel. Called only when the record itself cannot be
-/// written, which inside a sandbox is every status write.
+/// written, which is every status write for a read-only caller.
 pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(), String> {
     let path = status_channel(root, name);
     if let Some(parent) = path.parent() {
@@ -851,7 +849,7 @@ pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(),
             )
         })?;
     }
-    // Inside a sandbox the channel is a bind-mounted regular file, but its
+    // The channel may be a bind-mounted regular file, but its
     // parent directory is still read-only: a temp file plus rename cannot
     // work there. `prepare_status_channel` has already replaced a symlink
     // before the bind, so an in-place truncate is the right write.
@@ -876,41 +874,8 @@ pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(),
         })
 }
 
-/// Make sure the status channel is a regular file before a sandbox binds it
-/// read-write. A symlink here would make `bwrap --bind` hand the linked host
-/// file to the worker as writable; replace it with an empty file instead.
-pub fn prepare_status_channel(root: &Path, name: &str) -> Result<(), String> {
-    let path = status_channel(root, name);
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent).map_err(|e| e.to_string())?;
-    }
-    for _ in 0..3 {
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() => return Ok(()),
-            Ok(_) => {
-                let _ = fs::remove_file(&path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
-        }
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Err(format!(
-        "{} stays a non-regular file",
-        display_safe(&path.display().to_string(), false)
-    ))
-}
-
 /// Merge the pending status channels into an already-loaded worker list and
-/// persist the ones that changed. Sandboxed workers cannot write their own
+/// persist the ones that changed. A worker that cannot write its own
 /// record, so they report through `<root>/.mx/status/<stem>.status`
 /// and the host applies it here. One pass: the caller has already paid for the
 /// listing. Returns how many records were updated.
@@ -1145,7 +1110,6 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
     let mut socket = None;
     let mut prime_session_file = None;
     let mut prime_session_id = None;
-    let mut sandbox = None;
     let mut mx_tools = None;
     let mut objective = None;
     let mut model = None;
@@ -1186,7 +1150,6 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
             "prime_session_id" if prime_session_id.is_none() => {
                 prime_session_id = scan.nullable_string()?
             }
-            "sandbox" if sandbox.is_none() => sandbox = Some(scan.string()?),
             "mx_tools" if mx_tools.is_none() => mx_tools = scan.string_array()?,
             "objective" if objective.is_none() => objective = Some(scan.string()?),
             "model" if model.is_none() => model = Some(scan.string()?),
@@ -1220,7 +1183,6 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
         prime_session_id: prime_session_id
             .filter(|s| !s.trim().is_empty())
             .map(Box::from),
-        sandbox: intern(&sandbox.unwrap_or_default()),
         mx_tools,
         objective: objective.unwrap_or_default().into(),
         model: intern(&model.unwrap_or_default()),
@@ -1673,7 +1635,6 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
         "prime_session_id",
         optional_string(w.prime_session_id.as_deref())
     );
-    field!("sandbox", json_string(&w.sandbox));
     field!("mx_tools", mx_tools);
     if presentation {
         // Lets `mx worker inbox --all` and its consumers see which workers
@@ -2169,7 +2130,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -2275,7 +2235,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: Some(PathBuf::from("/tmp/sessions/a b.jsonl").into()),
             prime_session_id: Some("01a1d1a4-bf7b-76ac-beb0-05463bc29971".into()),
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -2364,7 +2323,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -2401,7 +2359,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "strict".into(),
             mx_tools: Some(vec!["message_parent".into()]),
             model: "".into(),
             objective: "".into(),
@@ -2418,7 +2375,7 @@ mod tests {
         let merged = find(&root, "sandboxed").unwrap().unwrap();
         assert_eq!(merged.status, "done".into());
         // The channel carries a status only: the policy in the record is not
-        // something the sandbox can rewrite.
+        // something the worker can rewrite.
         assert_eq!(merged.mx_tools, Some(vec!["message_parent".into()]));
         assert!(!status_channel(&root, "sandboxed").exists());
     }
@@ -2442,7 +2399,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -2488,7 +2444,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -2528,7 +2483,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -2566,7 +2520,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -2589,7 +2542,6 @@ mod tests {
             + field(&worker.orchestrator)
             + field(&worker.parent)
             + field(&worker.socket)
-            + field(&worker.sandbox)
             + field(&worker.objective)
             + worker.dir.as_os_str().len()
             + worker
@@ -2784,7 +2736,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -2896,7 +2847,6 @@ mod status_tests {
             socket: String::new().into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: String::new().into(),
             mx_tools: None,
             model: String::new().into(),
             objective: String::new().into(),
@@ -2917,12 +2867,7 @@ mod status_tests {
         fs::write(&target, "keep me").unwrap();
         let channel = status_channel(&root, "alpha");
         std::os::unix::fs::symlink(&target, &channel).unwrap();
-        prepare_status_channel(&root, "alpha").unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
-        assert!(fs::symlink_metadata(&channel)
-            .unwrap()
-            .file_type()
-            .is_file());
         write_status_channel(&root, "alpha", "done").unwrap();
         assert_eq!(
             fs::read_to_string(&channel).unwrap().lines().next(),
@@ -2946,19 +2891,4 @@ mod status_tests {
         assert!(!channel.exists());
     }
 
-    #[test]
-    fn a_status_write_works_while_its_directory_is_read_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = crate::util::TempRoot::new("status-ro-dir");
-        prepare_status_channel(&root, "alpha").unwrap();
-        let dir = project_state_dir(&root).join("status");
-        let perms = fs::Permissions::from_mode(0o555);
-        fs::set_permissions(&dir, perms).unwrap();
-        // This is the sandbox shape: the channel file is writable, its
-        // directory is not (only the file is bind-mounted read-write).
-        write_status_channel(&root, "alpha", "done").unwrap();
-        let text = fs::read_to_string(status_channel(&root, "alpha")).unwrap();
-        assert_eq!(text.lines().next(), Some("done"));
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-    }
 }

@@ -10,7 +10,7 @@ Usage:
   mx worker list [--json]    list workers and their sessions
   mx worker children [NAME] [--json] [--depth N]  list a worker's children
   mx worker spawn --name NAME [--harness H] [--task TEXT] [-d DIR]
-                    [--model NAME] [--sandbox PROFILE]
+                    [--model NAME]
                     [--mx-tools all|parent-only|none|LIST]
                     [--objective NAME] [--open]
   mx worker spawn-team --file SPEC.json  start a whole team from one spec
@@ -36,7 +36,7 @@ Usage:
                              drop old reports from the feedback box
   mx feedback path            print where the feedback box lives
   mx worker wait [NAME...] [--objective NAME]  wait until they finish
-  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
+  mx worker restart NAME [--fresh] [--mx-tools ...]
                              [--model N]  restart; OMP resumes unless --fresh
   mx worker kill NAME [--forget] [--force]  close it; --forget deletes the record
   mx worker prune [--done|--failed] [--forget] [--dry-run] [--parent NAME]
@@ -58,7 +58,6 @@ Usage:
   mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed
                                         install mx into the harness's own config
   mx restore                 recreate workers lost to a reboot
-  mx sandbox --help          explain [sandboxes.NAME] isolation profiles
   mx orchestrator-prompt     print notes meant for the orchestrator
   mx orchestrator-skill      print the supervision playbook; --checklist
                               prints the full reference
@@ -71,15 +70,14 @@ Global options:
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
   mx worker spawn --name tests --harness codex --task "Add tests for parser.rs"
-  mx worker spawn --name audit --sandbox strict --mx-tools parent-only \
+  mx worker spawn --name audit --mx-tools parent-only \
       --task "Read the config and report to me"
   mx objective write de-risk-mx "Harden the spawn path" --force
   mx worker spawn --name api --objective de-risk-mx --task "Audit spawn"
   mx worker open auth
 
-Sandbox profiles live in [sandboxes.NAME]; see `mx init`. `--mx-tools`
-limits which mx tools the worker may call: `all`, `parent-only`, or a
-comma-separated list such as `message_parent,read_worker`.
+`--mx-tools` limits which mx tools the worker may call: `all`, `parent-only`,
+or a comma-separated list such as `message_parent,read_worker`.
 
 The old top-level spellings still work as aliases: `mx list` (or `ls`),
 `mx spawn` (or `new`), `mx open` (or `attach`, `go`), `mx send`,
@@ -89,8 +87,7 @@ The old top-level spellings still work as aliases: `mx list` (or `ls`),
 top-level alias; use `mx worker inbox|children|submit-result|spawn-team`.
 
 Every command answers --help: mx worker spawn --help prints that command's
-options, mx sandbox --help explains the [sandboxes.NAME] profiles, and
-mx help COMMAND prints the same page.
+options, and mx help COMMAND prints the same page.
 "#;
 
 /// Worker overview, printed for "mx worker --help" and whenever a help flag
@@ -115,7 +112,7 @@ Usage:
   mx worker submit-result [--ok|--fail] ...  record a result and set the status
   mx worker wait [NAME...] [--objective NAME] [--parent NAME]
                                              wait for workers to finish
-  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools ...]
+  mx worker restart NAME [--fresh] [--mx-tools ...]
                                              [--model N]  restart; OMP and Prime resume
   mx worker kill NAME [--forget] [--force]   close it; --forget drops the record
   mx worker prune [--done] [--failed] [--forget] [--dry-run]
@@ -131,7 +128,7 @@ const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker in its own
 
 Usage:
   mx worker spawn --name NAME [--harness HARNESS] [--task TEXT] [-d DIR]
-                  [--model NAME] [--sandbox PROFILE]
+                  [--model NAME]
                   [--mx-tools all|parent-only|none|LIST]
                   [--objective NAME] [--open]
                   [--approve] [--approve-timeout SECS]
@@ -152,8 +149,6 @@ Options:
                        relaunches the same model. "mx models HARNESS" lists
                        what a harness offers. A harness with no model_args
                        rejects the flag instead of dropping it.
-  --sandbox, -S NAME   run inside a [sandboxes.NAME] profile; see
-                       "mx sandbox --help". "none" disables it for this worker.
   --mx-tools SPEC      which mx tools the worker may call: all, parent-only,
                        none, or a comma-separated list such as
                        message_parent,read_worker. `set_worker_status:self`
@@ -180,7 +175,7 @@ Options:
 
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
-  mx worker spawn --name audit --sandbox strict --mx-tools parent-only --task "Read the config"
+  mx worker spawn --name audit --mx-tools parent-only --task "Read the config"
   mx worker spawn --name api --objective de-risk-mx --task "Harden the spawn path"
   mx worker spawn --name migrate --approve --task "Run the migration"
   mx worker approve migrate    then, and only then, it starts
@@ -205,7 +200,6 @@ handed to a worker unchanged:
   {
     "objective": "de-risk-mx",
     "directory": "/path/to/tree",
-    "sandbox": "strict",
     "mx_tools": "parent-only",
     "workers": [
       {"name": "spawn-audit", "task": "Audit the spawn path", "harness": "omp", "model": "opus"},
@@ -273,14 +267,14 @@ Usage:
 Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
-prime_session_file, prime_session_id, sandbox, mx_tools, has_outbox, objective,
+prime_session_file, prime_session_id, mx_tools, has_outbox, objective,
 model, health, idle and last_output_secs. --objective keeps only the workers of that
 team.
 
 health is "ok", "stalled" (the pane is alive but its harness has not written
 for three minutes), "error" (the pane's tail names a cause that will not
-recover: a 404 naming a model, an unreachable provider, a read-only sandbox
-mount, an exhausted quota) or "unknown" (nothing has looked at tmux yet).
+recover: a 404 naming a model, an unreachable provider, a read-only mount, an
+exhausted quota) or "unknown" (nothing has looked at tmux yet).
 last_output_secs is how long ago the pane last wrote, or null. health never
 changes status: a wedged harness still reads "running".
 "#;
@@ -331,7 +325,7 @@ const WORKER_INBOX_HELP: &str = r#"mx worker inbox — read what a worker wrote 
 Usage:
   mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
 
-A sandboxed worker appends one JSON value per line to
+A worker appends one JSON value per line to its
 <dir>/sandbox/<name>/OUTBOX.jsonl. The inbox returns the complete lines that
 appeared since the last read and stores its position in
 .mx/workers/<stem>.inbox.cursor, so nothing is returned twice.
@@ -560,16 +554,16 @@ is still running. The report line is
 "finished: ... . pending: ... . errors: ... . statuses: ...".
 "#;
 
-const WORKER_RESTART_HELP: &str = r#"mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC] [--model NAME]
+const WORKER_RESTART_HELP: &str = r#"mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
 
 Usage:
-  mx worker restart NAME [--fresh] [--sandbox P|none] [--mx-tools SPEC] [--model NAME]
+  mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
 
 Restarts the worker's harness in the same session. An OMP worker resumes its
 last conversation and a Prime worker resumes its session file; --fresh starts
-a new conversation instead. Omitted options keep the recorded sandbox and tool
-policy, as does the pinned model; `--sandbox none` lifts the sandbox and
-`--mx-tools all` restores an unrestricted policy where the parent allows it.
+a new conversation instead. Omitted options keep the recorded tool policy, as
+does the pinned model; `--mx-tools all` restores an unrestricted policy where
+the parent allows it.
 `--model NAME` pins a new model (an empty value clears it) and needs a harness
 with `model_args`. A child can never widen its parent's policy, so a request
 that would do so fails before the worker is stopped. `--mx-tools none` gives
@@ -626,7 +620,7 @@ general.default_approve = true) is recorded as `pending`: it shows up in
 `mx worker list`, its harness has not started, and its inbox is untouched.
 
   approve   launches it, exactly as if the spawn had not asked. The parent,
-            sandbox, tool policy and objective are the ones the request
+            tool policy and objective are the ones the request
             recorded, not the ones the approver's environment would imply.
   deny      leaves the record as `denied` with the reason in the log. Nothing
             is launched and nothing is deleted: the request is the audit trail.
@@ -679,96 +673,6 @@ Examples:
   mx lock status gpu
 "#;
 
-pub(crate) const SANDBOX_HELP: &str = r#"mx sandbox — bubblewrap isolation profiles for workers
-
-A sandbox profile is a [sandboxes.NAME] table in .mx/config.toml.
-Select one per launch:
-
-  mx worker spawn --name audit --sandbox strict --task "Read the config"
-
-or apply it to every worker with general.default_sandbox. "mx worker spawn
---sandbox none" launches a single worker without isolation.
-
-   mx sandbox test [NAME] [--json]   start a throwaway worker in every
-                                     profile (or NAME) and report what the
-                                     isolation actually does
-
-  [sandboxes.strict]
-  command = "bwrap"
-  read_only = ["/"]
-  writable = ["{dir}", "{home}/.codex"]
-  network = true
-  # network = "filtered"     # own namespace + egress allowlist
-  # allow_domains = ["pypi.org", "files.pythonhosted.org"]
-  # loopback = [8080]        # reach host 127.0.0.1 ports, one hole per port
-  devices = true
-  unshare_user = false
-  unshare_cgroup = false
-  mask_sockets = true
-  protect_repo = true
-  memory_mb = 2048        # cap RAM via cgroup v2 memory.max (best effort)
-  extra_args = []
-
-mx always mounts the worker's directory and this project's tmux socket
-read-only, and .mx read-only. The tmux socket is a command channel, so a
-writable bind of it would hand the worker the host's shell through the
-orchestrator's panes. Two things under .mx stay writable: the caller's own
-status channel, used by `mx worker status done` and merged by the host, and the
-worker's own harness state directory (`omp/sessions/<session>`, the jcode socket
-directory), created by mx and bound read-write after the read-only bind -
-without it omp and jcode log EROFS on every write and omp never starts. A
-worker's record (and its mx_tools policy) still cannot be edited from inside the
-sandbox.
-Placeholders: {dir}, {root}, {home}, {session}, {name}, {uid}, {runtime}.
-A profile with network = false is checked before tmux starts, so a host that
-forbids network namespaces fails the launch with an explicit message instead
-of running unsandboxed. network = "filtered" gives the worker its own
-namespace plus a veth pair and an nftables table that allow TCP:443 only to
-the resolved addresses of allow_domains, plus DNS to the host resolver; a
-connection to loopback, RFC1918 or link-local space is dropped. An empty
-allow_domains behaves exactly like network = false. The filter needs `ip`,
-`nft` and CAP_NET_ADMIN and is removed when the worker is killed.
-An isolated network also isolates the worker from a provider that answers on
-the host's 127.0.0.1: `loopback = [PORT, ...]` reopens exactly those ports, over
-a unix socket mx binds into the sandbox (one host-side relay per port, no egress
-added). Without it a local provider reads as `connection refused`, and the
-worker now reports `health: "error"` instead of idling silently.
-mx doctor reports the wrapper binary and the network probe for every profile.
-
-Two protections are on by default. mask_sockets mounts over the host sockets
-that hand out privileges (the systemd/D-Bus user bus, docker, podman,
-containerd, the system bus): "systemd-run --user" otherwise runs a command on
-the host, outside the sandbox. protect_repo keeps .git (hooks, config and a
-worktree's .git file), .mx, .ssh, .aws, .config, .gnupg, .kube, .docker and
-.env files read-only inside every writable directory, and masks sockets found
-there, so a worker cannot leave a hook or a config for the next command the
-user runs there, reach the user's credentials, or talk to a service that
-listens in the repository. Masking only touches paths that exist: bubblewrap
-creates a missing mount point and leaves it behind on the host.
-
-devices mounts bubblewrap's private /dev and a private /proc after the
-recursive read-only bind (mounts are applied in order; mounted earlier they
-are replaced by the host's). unshare_user adds --unshare-user
---disable-userns so a worker cannot build a user namespace inside the
-sandbox; it is off by default because it also stops bubblewrap itself from
-running inside the sandbox, and some harnesses wrap their own commands.
-unshare_cgroup adds --unshare-cgroup-try. --new-session stays off: it closes
-TIOCSTI but also removes /dev/tty, which harnesses need.
-
-memory_mb caps the worker's resident memory through the host's cgroup v2
-`memory.max` (value is mebibytes; 1 GB = 1024), so parallel workers cannot
-exhaust RAM and push the box into swap. mx creates a per-project cgroup under
-the cgroup v2 root (/sys/fs/cgroup, or $MX_CGROUP_ROOT), writes memory.max and
-moves the worker's pid into it once the session runs; the cap covers the
-harness and every child it spawns. It is best effort: a host without a writable
-cgroup v2 hierarchy logs a warning and runs the worker unlimited rather than
-failing the launch, and the cgroup is removed when the worker is killed.
-
-Not implemented yet: --deadline/--warn-at, mx worker spawn --brief, and purging
-a worker's files (mx worker rm --purge).
-mx sandbox test and "mx doctor" are the checks that exist today.
-"#;
-
 const INIT_HELP: &str = r#"mx init — write .mx/config.toml and .mx/ORCHESTRATOR.md
 
 An existing valid config is kept. If the file no longer parses, mx saves a
@@ -786,7 +690,7 @@ for Jcode, opencode.json for OpenCode and .unharnessed/settings.json for
 Unharnessed.
 "#;
 
-const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, login state, host memory, sandbox wrappers and worker state
+const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, login state, host memory and worker state
 "#;
 
 const LOG_HELP: &str = r#"mx log — read the project diagnostics log
@@ -878,7 +782,7 @@ The tools are spawn_worker, spawn_team, wait_workers, list_workers,
 list_models, read_worker, message_worker, message_parent, message_children,
 message_objective and set_worker_status. report_feedback is always available,
 even under a restricted tool policy.
-spawn_worker accepts name, task, harness, model, directory, sandbox, mx_tools
+spawn_worker accepts name, task, harness, model, directory, mx_tools
 and objective; list_models returns the model names a harness offers, so an
 worker can pick one before spawning. spawn_team accepts the same spec-level
 arguments plus a workers array and starts the whole team in one call;
@@ -994,7 +898,6 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("worker" | "workers", Some("approve")) => WORKER_APPROVE_HELP,
         ("worker" | "workers", Some("deny")) => WORKER_APPROVE_HELP,
         ("worker" | "workers", _) => WORKER_HELP,
-        ("sandbox", _) => SANDBOX_HELP,
         ("objective" | "objectives", _) => OBJECTIVE_HELP,
         ("feedback" | "feedbacks", _) => FEEDBACK_HELP,
         ("lock", _) => LOCK_HELP,
@@ -1052,7 +955,6 @@ pub(crate) fn unknown_mcp_arg(tail: &[String]) -> Option<String> {
 pub(crate) fn unimplemented_worker_hint(sub: &str) -> &'static str {
     match sub {
         "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
-        "test" => "\n\n  not implemented; check a profile with mx sandbox test PROFILE",
         _ => "",
     }
 }
@@ -1112,7 +1014,6 @@ mod tests {
             "mx mcp",
             "mx install",
             "mx restore",
-            "mx sandbox",
             "mx orchestrator-prompt",
             "mx orchestrator-skill",
             "mx models",

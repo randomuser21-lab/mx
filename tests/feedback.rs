@@ -228,7 +228,7 @@ fn read_worker_inbox_without_an_outbox_is_empty_not_an_error() {
     assert!(out.contains("hello from fake pane"), "{out}");
 }
 
-/// A status a worker reported from inside a sandbox must not survive the host
+/// A status a worker reported on its own must not survive the host
 /// setting one afterwards. The channel is consumed by the next refresh, and it
 /// carries an older timestamp than the record it would overwrite.
 #[test]

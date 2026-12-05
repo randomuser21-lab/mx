@@ -1,9 +1,8 @@
-//! Worker inbox: read the JSONL outbox a worker writes from inside its
-//! sandbox.
+//! Worker inbox: read the JSONL outbox a worker writes.
 //!
 //! A worker leaves messages for its orchestrator in
 //! `<worker dir>/sandbox/<worker name>/OUTBOX.jsonl`, one JSON value per line,
-//! appended from inside the sandbox. `mx worker inbox` returns the complete
+//! appended by the worker. `mx worker inbox` returns the complete
 //! lines that appeared since the last read and remembers where it stopped in
 //! `.mx/workers/<stem>.inbox.cursor`, so a crash or a restart never
 //! loses or duplicates a message it already returned. The outbox is
@@ -321,8 +320,8 @@ fn json_string_into(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Append one line to a worker's outbox, creating the directory a sandbox
-/// makes writable so a fresh worker can report without a harness running.
+/// Append one line to a worker's outbox, creating the directory the worker
+/// writes so a fresh worker can report without a harness running.
 ///
 /// The outbox is append-only. A rewrite would invisible-shift every byte the
 /// stored cursor points at, so nothing here opens the file for anything but
@@ -554,7 +553,7 @@ pub(crate) fn read_channel(
         match registry::lock(root) {
             Ok(lock) => Some(lock),
             Err(e) => {
-                // A sandboxed reader cannot write the state directory. Read
+                // A read-only caller cannot write the state directory. Read
                 // without moving the cursor instead of failing the read: the
                 // worker still gets the lines, it just replays them next time.
                 persist = false;
@@ -919,7 +918,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -1163,7 +1161,7 @@ mod tests {
         let w = worker(&root, "w");
         append(&w, "{\"n\":1}\n");
         let state = root.join(".mx");
-        // The sandbox shape: the lock cannot be created, but the channel is
+        // The read-only shape: the lock cannot be created, but the channel is
         // readable. The read must still return the lines.
         fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
         let outcome = read_now(&root, &w);

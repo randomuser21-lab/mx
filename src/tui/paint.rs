@@ -859,8 +859,8 @@ fn tree_rows(
 
 fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize, height: usize) {
     let fw = frame.width();
-    // The form grew two rows for sandbox, mx tools and the model field;
-    // below this the info line and the error line would overlap the border.
+    // The form has rows for the model and mx tools fields; below this the
+    // info line and the error line would overlap the border.
     if width < FORM_MIN_SIZE.0 || height < FORM_MIN_SIZE.1 {
         let room = width.saturating_sub(4);
         let mut line = Line::new(room);
@@ -917,7 +917,7 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
     header.push(MUTED, "   isolated harness session");
     stamp(frame, y, header);
 
-    let labels = ["name", "harness", "model", "sandbox", "task", "mx tools"];
+    let labels = ["name", "harness", "model", "task", "mx tools"];
     for (idx, label) in labels.iter().enumerate() {
         let fy = y + 3 + idx * 2;
         let focused = form.focus == idx;
@@ -941,26 +941,7 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
                 };
                 row.append(field_line(&form.model, field, focused, placeholder));
             }
-            3 => {
-                // Index 0 is "no sandbox"; the configured profiles follow.
-                let name = form
-                    .sandbox_idx
-                    .checked_sub(1)
-                    .and_then(|i| app.cfg.sandboxes.get(i))
-                    .map(|s| s.name.clone());
-                let mut value = Line::new(field);
-                match &name {
-                    Some(name) => value.push(FG, name),
-                    None => value.push(FAINT, "none"),
-                }
-                if app.cfg.sandboxes.is_empty() {
-                    value.push(FAINT, "  (add [sandboxes.NAME])");
-                } else if focused {
-                    value.push(ACCENT, "  ◀▶");
-                }
-                row.append(value);
-            }
-            4 => row.append(field_line(
+            3 => row.append(field_line(
                 &form.task,
                 field,
                 focused,
@@ -975,11 +956,10 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
         }
         stamp(frame, fy, row);
 
-        // The harness and sandbox rows take a second line for their arrows,
-        // so the marker sits under the value and nothing shifts sideways.
+        // The harness row takes a second line for its arrows, so the marker
+        // sits under the value and nothing shifts sideways.
         let arrows = match idx {
             1 if focused => Some(ACCENT),
-            3 if focused && !app.cfg.sandboxes.is_empty() => Some(ACCENT),
             _ => None,
         };
         if let Some(color) = arrows {
@@ -1006,20 +986,7 @@ fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize
             "model: harness default · configure models = [...] to list choices".to_string()
         }
         2 => format!("models: {}", harness.models.join(" / ")),
-        3 => format!(
-            "sandboxes: {}",
-            if app.cfg.sandboxes.is_empty() {
-                "none configured".to_string()
-            } else {
-                app.cfg
-                    .sandboxes
-                    .iter()
-                    .map(|s| s.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" / ")
-            }
-        ),
-        5 => "mx tools: blank inherits from the parent; parent-only = message_parent".to_string(),
+        4 => "mx tools: blank inherits from the parent; parent-only = message_parent".to_string(),
         _ => format!(
             "starts {} in a new tmux session · leave task empty to open it interactively",
             harness.label

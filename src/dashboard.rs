@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 /// Status refresh shared by `list` and the dashboard. `cfg` is `None` when
 /// the project has no Prime worker, so a broken config must not hide the
-/// registry; refresh staples the sandbox status channels first, which needs
+/// registry; refresh staples the status channels first, which needs
 /// the real root rather than the config.
 pub(crate) fn refresh_statuses(
     root: &Path,
@@ -698,7 +698,6 @@ fn handle_action(
             name,
             harness,
             task,
-            sandbox,
             mx_tools,
             model,
         } => {
@@ -718,7 +717,6 @@ fn handle_action(
                     parent: None,
                     prime_session_file: None,
                     prime_session_id: None,
-                    sandbox,
                     mx_tools,
                     objective: String::new(),
                     model,

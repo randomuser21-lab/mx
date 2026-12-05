@@ -7,8 +7,8 @@
 //! so a team that is already running cannot have its shared goal rewritten
 //! under it; re-running `mx objective write` is what changes it.
 //!
-//! `.mx` is read-only inside a sandbox, so the file is readable from
-//! a sandboxed worker (and the brief reproduces it in full anyway).
+//! `.mx` may be read-only to a worker, so the file is readable from
+//! any worker (and the brief reproduces it in full anyway).
 
 use crate::util::{atomic_write, display_safe, ensure_dir, fnv1a, project_state_dir, slugify};
 use std::fs;

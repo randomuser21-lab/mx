@@ -16,11 +16,10 @@ harness.
     mx worker spawn --name NAME --harness HARNESS --task "..."
 - HARNESS is claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode or
   opencode; NAME is a short role name.
-- Add `--sandbox PROFILE` to run it inside bubblewrap, and `--mx-tools
-  parent-only` to let it answer you and nothing else.
+- Add `--mx-tools parent-only` to let it answer you and nothing else.
 - Tools available in this session, like the harness's own tools:
-  - `spawn_worker(name, task, harness?, model?, sandbox?, mx_tools?, directory?, objective?)` — start one worker in its own tmux session. It keeps running after your turn, so use it for work that must outlive the turn, for a different harness (`--harness`), or for a context window of its own.
-  - `spawn_team(workers[], objective?, directory?, sandbox?, mx_tools?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.
+  - `spawn_worker(name, task, harness?, model?, mx_tools?, directory?, objective?)` — start one worker in its own tmux session. It keeps running after your turn, so use it for work that must outlive the turn, for a different harness (`--harness`), or for a context window of its own.
+  - `spawn_team(workers[], objective?, directory?, mx_tools?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.
   - `wait_workers(names?, objective?, parent?, timeout_seconds?)` — block, server-side, until the workers finish. Use it instead of polling `list_workers` in a loop.
   - `list_workers(objective?, parent?)` — list the workers with their status, harness, session and parent, as JSON.
   - `list_models(harness?)` — the model names a harness offers, so a model pinned at spawn is one the harness actually has.
@@ -32,9 +31,8 @@ harness.
   - `set_worker_status(name, status)` — set a worker to running, waiting, done, error or paused.
   - `report_feedback(feedback, context?)` — report a problem, a missing capability or confusing behaviour to the human running mx; always available, even under a restricted tool policy.
 - Prime Agent reaches them through `await mcp.call_tool("mx", name, args)`.
-- mx documents itself: `mx worker spawn --help`, `mx sandbox --help` and
-  `mx worker --help` print the exact options. `mx sandbox --help` also
-  lists what that surface does not implement yet, so read it before
+- mx documents itself: `mx worker spawn --help` and
+  `mx worker --help` print the exact options, so read them before
   working around a missing feature.
 - Before spawning your first worker, run `mx orchestrator-skill` to read
   the supervision playbook (`mx orchestrator-skill --checklist` for the

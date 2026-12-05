@@ -12,17 +12,11 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `mx tui` is on the safe list. A `--root=/x` inside a `--task` stays payload.
 - Exit codes: 0 on success; errors print `mx: ...` on stderr and exit 1. `mx worker
   rm --purge` exits 1 with guidance.
-- `mx sandbox test [NAME] [--json]` starts a throwaway worker in every profile (or
-  NAME) and reports the launch, the worker directory, the read-only `.mx`
-  and the writable status channel, then removes the worker and its temp directory.
-  With no profile configured it tests nothing and exits 1, so a script cannot read
-  "no profiles" as verified isolation. `mx doctor` validates the wrapper binary and
-  the network probe; only this proves a profile actually starts.
-- The status channel `.mx/status/<stem>.status` is created by
-  `sandbox::wrap` and bound read-write. `spawn` clears a leftover channel *before*
-  the sandbox resolves, never after: deleting it later removes the bind source and
-  every sandboxed launch dies inside bwrap. `mx worker list` and `mx worker children`
-  merge the channels with the project root, with or without a Prime worker.
+- The status channel `.mx/status/<stem>.status` is how a worker that cannot write
+  its own record reports a status. `spawn` clears a leftover channel first, so a
+  stale report is never merged into the new record. `mx worker list` and
+  `mx worker children` merge the channels with the project root, with or without a
+  Prime worker.
 - `mx worker kill --forget NAME` and `mx worker kill NAME --forget` both work (the flag
   is no longer read as the name).
 - The legacy aliases (`mx list/open/send/capture/status/kill`) go through the same
@@ -30,16 +24,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   identified by its tmux pane (`MX_TMUX_SOCKET` plus `TMUX_PANE`) before the
   environment, so unsetting MX_AGENT/MX_WORKER does not lift the gate.
 - `MX_TOOLS` is not authoritative: the MCP server and the CLI gate read the policy
-  from the host-side worker record. Inside a sandbox `.mx` is read-only,
-  with two writable exceptions: the status channel and the worker's own harness
-  state directory (see "Boundaries and privileges").
-- `network = false` unshares the network namespace, which drops loopback too. A
-  harness whose model endpoint is on `127.0.0.1` (OMP's local proxy, for one)
-  cannot reach it. `loopback = [PORT, ...]` in the profile reopens exactly those
-  ports over a unix socket (`mx sandbox bridge-out` on the host, `bridge-in`
-  inside); nothing else is reachable and no egress is added. Without the key the
-  worker now reports `health: "error"` with the connection refused instead of
-  idling silently.
+  from the host-side worker record.
 - `mx worker status NAME killed` is refused: `killed` is the record of a closed
   tmux session, and only `mx worker kill` closes one.
 - A harness that stays alive while its model endpoint fails (a 404 model, an
@@ -102,17 +87,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `--mx-tools` policy; the environment is consulted only for a process with no
   controlling tty (pipes, non-Linux). Both the CLI gate and `mx mcp` use this
   resolver. Residual: a process that fully detaches from its pty (`setsid`) is
-  indistinguishable from an orchestrator. Do not run an untrusted harness
-  outside a sandbox and expect the tool policy to contain it.
-- A sandbox binds one file from `/tmp/tmux-<uid>`: this project's server socket.
-  Every other socket present at launch is masked with `--ro-bind /dev/null`.
-  Binding the whole directory let a worker drive the user's other tmux servers,
-  including the orchestrator's shell. A foreign server started after the
-  sandbox is up is not masked; the read-only root still keeps the directory
-  itself unwritable from inside.
-- `restore`, `init`, `install`, `mcp install` and `sandbox test` have no MCP
-  tool, so the policy map denies them to a restricted worker. `restore` and
-  `sandbox test` are spawns under another name and are gated as `spawn_worker`.
+  indistinguishable from an orchestrator.
+- `restore`, `init`, `install` and `mcp install` have no MCP tool, so the
+  policy map denies them to a restricted worker. `restore` is a spawn under
+  another name and is gated as `spawn_worker`.
 - `util::atomic_write` keeps the target's mode. Nine provider-key files are the
   reason: a rewrite must not turn a 0600 file into 0644.
 - `tmux::set_status_hint` assigns `status-right` (never `-a`, which grew it by
@@ -131,28 +109,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - `inbox::outbox_path` replaces a name containing `/` (allowed for team names
   such as `api/v1`) with `registry::file_stem`, so the outbox stays inside
   `<dir>/sandbox/`.
-  The per-worker status channel and the per-worker harness state directories
-  (`harness::state_paths`: omp's session dir, the jcode socket directory) are
-  the only exceptions to the read-only `.mx`. They are created on the
-  host and bound read-write *after* the read-only bind of the state dir, because
-  bwrap applies mounts in order and an earlier rw bind is overwritten by the
-  later ro bind. omp and jcode otherwise log EROFS on every write and omp never
-  starts. The status channel is prepared as a regular file before the bind (a
-  symlink would hand over its target) and merged only when regular and under
-  4 KiB. Writes truncate that file in place: inside the sandbox its directory
-  is read-only, so a temp file plus rename cannot work.
-- A profile's `loopback = [PORT, …]` is the only hole in an isolated network,
-  and it is per port: mx binds a unix socket into the sandbox and prefixes the
-  harness command with `mx sandbox bridge-in`, while a host-side
-  `mx sandbox bridge-out` relays that socket to `127.0.0.1:PORT`. No egress is
-  added and `--unshare-net` stays, so a worker can reach exactly the declared
-  local services (its model provider on 8080, say) and nothing else. The socket
-  is unlinked when the relay ends; a stale file is replaced at the next spawn.
-  Without the key, a harness whose provider is on the host loopback fails with
-  `connection refused` and now surfaces as `health: "error"` in `list --json`
-  instead of idling silently.
+  The per-worker status channel is merged only when it is a regular file under
+  4 KiB; writes truncate it in place, so a temp file plus rename is never used.
 - Outbound messages take the same path. `messages::append` writes the shared
-  `<stem>.messages.jsonl`; when that is not writable (sandboxed sender) it
+  `<stem>.messages.jsonl`; when that is not writable (a read-only sender) it
   queues the line in the sender's own `sandbox/<name>/MESSAGES.jsonl` beside
   `OUTBOX.jsonl`, and `messages::drain_maildrops` delivers it on the next host
   refresh. The queue is worker-controlled, so the delivered sender is always
@@ -161,7 +121,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   line longer than that, drops lines that can never be delivered (bad JSON,
   no such worker) with one warning, and leaves a batch it cannot requeue on
   disk under its claimed name; a queue past 64 MiB is ignored. `mx worker
-  send` from inside a sandbox also skips the record write (`updated`), because
+  send` from a read-only caller also skips the record write (`updated`), because
   the registry lock is a host-side write. An unwritable registry takes the
   same lock-free path on the host, which loses only that timestamp write.
 - Every worker-controlled channel is read defensively: the feed counter refuses
@@ -194,10 +154,9 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - Placeholders: `{name} {task} {dir} {root} {session} {orchestrator} {parent} {brief}
   {prime_session_file} {prime_session_id} {home} {uid} {runtime} {objective} {model}`.
   `{model}` is expanded only in `model_args`; elsewhere it stays literal so a task
-  text cannot leak it. `{uid}` and `{runtime}` exist for sandbox profiles
-  (`{runtime}` is `XDG_RUNTIME_DIR`, so a profile can mask the sockets there), and
-  `{objective}` is the shared objective slug, empty for a worker that belongs to no
-  objective. Expansion is single-pass, and unknown placeholders stay literal.
+  text cannot leak it. `{uid}` is the effective uid and `{runtime}` is
+  `XDG_RUNTIME_DIR`. `{objective}` is the shared objective slug, empty for a worker
+  that belongs to no objective. Expansion is single-pass, and unknown placeholders stay literal.
 - OMP receives the brief only through MX_BRIEF (`brief_args` stays `[]`; the legacy
   vector is auto-cleared at load).
 - Editing `tools/mx-omp.ts` changes the extension fingerprint and refreshes installed

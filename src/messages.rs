@@ -114,7 +114,7 @@ pub fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf
         Ok(path) => return Ok(path),
         Err(first) => first,
     };
-    // A sandboxed worker cannot write the shared workers directory. Queue the
+    // A worker that cannot write the shared workers directory queues the
     // message beside its own OUTBOX instead; the host drains the queue on
     // refresh, so a queued line is a pending delivery, not a failure.
     let worker = if from.trim().is_empty() {
@@ -155,7 +155,7 @@ fn append_to(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf,
 const MAILDROP_READ_CAP: usize = 4 << 20;
 
 /// `<worker dir>/sandbox/<component>/MESSAGES.jsonl`: the outbound queue a
-/// sandboxed worker can write. The host moves each line into the recipient's
+/// worker can write. The host moves each line into the recipient's
 /// log (`drain_maildrops`) and removes the queue.
 pub fn maildrop_path(worker: &Worker) -> PathBuf {
     // `set_file_name` reuses the outbox path's buffer where `with_file_name`
@@ -168,7 +168,7 @@ pub fn maildrop_path(worker: &Worker) -> PathBuf {
 /// Deliver every queued message whose sender and recipient are known workers.
 ///
 /// The queue is worker-controlled, so the sender is taken from the record
-/// that owns the queue, never from the line: a sandboxed worker cannot forge
+/// that owns the queue, never from the line: a worker cannot forge
 /// a message from another name.
 ///
 /// Work per pass is bounded: at most [`MAILDROP_READ_CAP`] bytes are parsed at
@@ -179,7 +179,7 @@ pub fn maildrop_path(worker: &Worker) -> PathBuf {
 /// recipient log failed is put back.
 pub fn drain_maildrops(root: &Path, workers: &[Worker]) -> usize {
     // Two hosts (dashboard plus a CLI) must not deliver the same line twice.
-    // A sandboxed caller cannot take the lock, and has no queue of its own to
+    // A read-only caller cannot take the lock, and has no queue of its own to
     // drain, so it simply skips.
     let Ok(_lock) = crate::registry::lock(root) else {
         return 0;
@@ -582,7 +582,6 @@ mod tests {
             socket: "".into(),
             prime_session_file: None,
             prime_session_id: None,
-            sandbox: "".into(),
             mx_tools: None,
             model: "".into(),
             objective: "".into(),
@@ -878,7 +877,7 @@ mod tests {
         registry::save(&root, &lead).unwrap();
         let workers_dir = registry::workers_dir(&root);
         fs::set_permissions(&workers_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        // The sandbox shape: the log is not writable, the queue is.
+        // The read-only shape: the log is not writable, the queue is.
         assert_eq!(
             append(&root, "lead", "child", "status?").unwrap(),
             maildrop_path(&child)

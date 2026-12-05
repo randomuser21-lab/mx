@@ -2,20 +2,11 @@ mod common;
 
 use common::*;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 #[test]
-fn spawn_records_sandbox_and_tool_policy() {
+fn spawn_records_tool_policy() {
     let p = Project::new("limits");
     write_config(&p.dir);
-    // A sandbox profile whose wrapper is `true`: the launch is recorded, not
-    // executed, by the fake tmux.
-    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
-    fs::write(
-        p.dir.join(".mx/config.toml"),
-        format!("{cfg}\n[sandboxes.box]\ncommand = \"true\"\nread_only = [\"/\"]\nwritable = [\"{{dir}}\"]\n"),
-    )
-    .unwrap();
     let (ok, _, err) = p.run(&[
         "worker",
         "spawn",
@@ -23,89 +14,27 @@ fn spawn_records_sandbox_and_tool_policy() {
         "audit",
         "--task",
         "look",
-        "--sandbox",
-        "box",
         "--mx-tools",
         "parent-only",
     ]);
     assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    assert!(json.contains("\"sandbox\":\"box\""), "{json}");
     assert!(json.contains("\"mx_tools\":[\"message_parent\"]"), "{json}");
-    let command = respawn_commands(&p.logged()).pop().unwrap();
-    assert!(command.contains("true --die-with-parent"), "{command}");
 
-    // Restart without options keeps both.
+    // Restart without options keeps it.
     let (ok, _, err) = p.run(&["worker", "restart", "audit"]);
     assert!(ok, "{err}");
-    let command = respawn_commands(&p.logged()).pop().unwrap();
-    assert!(command.contains("true --die-with-parent"), "{command}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(json.contains("\"mx_tools\":[\"message_parent\"]"), "{json}");
 
     // Explicit release restores the unrestricted behaviour.
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "restart",
-        "audit",
-        "--sandbox",
-        "none",
-        "--mx-tools",
-        "all",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "restart", "audit", "--mx-tools", "all"]);
     assert!(ok, "{err}");
-    let command = respawn_commands(&p.logged()).pop().unwrap();
-    assert!(!command.contains("true --die-with-parent"), "{command}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    assert!(json.contains("\"sandbox\":\"\""), "{json}");
     assert!(json.contains("\"mx_tools\":null"), "{json}");
 }
 
-/// A sandboxed spawn must leave the status channel it binds on disk. The
-/// leftover-self-report cleanup used to run after the sandbox had created the
-/// channel, deleting the bind source and failing every sandboxed launch with
-/// "bwrap: Can't find source path .../status/<name>.status".
-#[test]
-fn sandboxed_spawn_leaves_the_bound_status_channel() {
-    let p = Project::new("status-bind");
-    write_config(&p.dir);
-    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
-    fs::write(
-        p.dir.join(".mx/config.toml"),
-        format!("{cfg}\n[sandboxes.box]\ncommand = \"true\"\nread_only = [\"/\"]\n"),
-    )
-    .unwrap();
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "spawn",
-        "--name",
-        "audit",
-        "--task",
-        "look",
-        "--sandbox",
-        "box",
-    ]);
-    assert!(ok, "{err}");
-    let command = respawn_commands(&p.logged()).pop().unwrap();
-    let status_dir = p.dir.join(".mx/status");
-    let channels: Vec<PathBuf> = fs::read_dir(&status_dir)
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.path())
-        .collect();
-    assert_eq!(
-        channels.len(),
-        1,
-        "expected exactly one status channel in {}",
-        status_dir.display()
-    );
-    assert!(
-        command.contains(channels[0].to_str().unwrap()),
-        "the wrapper must bind the channel that exists: {command}"
-    );
-}
-
-/// mx worker list must merge a sandboxed worker's self-report even without a
+/// mx worker list must merge a worker's self-report even without a
 /// Prime worker: the no-config shortcut read the status channel from the
 /// current directory instead of the project root, so the report was invisible.
 #[test]
@@ -159,57 +88,10 @@ fn list_merges_a_status_channel_without_prime_workers() {
     assert!(!channel.exists(), "the merged channel must be consumed");
 }
 
-/// mx sandbox test must exist, reject an unknown profile, and report a
-/// profile it cannot verify instead of passing it.
 #[test]
-fn sandbox_test_reports_profiles_and_unknown_names() {
-    let p = Project::new("sandbox-test");
-    write_config(&p.dir);
-    // No profiles yet: nothing was tested, so the command fails rather than
-    // reporting a pass a script would read as verified isolation.
-    let (ok, out, err) = p.run(&["sandbox", "test"]);
-    assert!(!ok, "an empty sweep must not read as a pass: {out} {err}");
-    // An unknown profile is a hard error, not a silent skip.
-    let (ok, _, err) = p.run(&["sandbox", "test", "nope"]);
-    assert!(!ok);
-    assert!(err.contains("unknown sandbox"), "{err}");
-    // A profile that resolves but cannot be verified must report a failure.
-    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
-    fs::write(
-        p.dir.join(".mx/config.toml"),
-        format!("{cfg}\n[sandboxes.box]\ncommand = \"true\"\nread_only = [\"/\"]\n"),
-    )
-    .unwrap();
-    let (ok, out, err) = p.run(&["sandbox", "test"]);
-    assert!(!ok, "an unverifiable profile must fail: {out} {err}");
-    assert!(out.contains("sandbox box"), "{out}");
-    assert!(out.contains("worker dir writable"), "{out}");
-    let (_, json, _) = p.run(&["sandbox", "test", "box", "--json"]);
-    assert!(json.contains("\"profile\":\"box\""), "{json}");
-    // The probe never survives a run: no record, no leftover session.
-    let (_, list, _) = p.run(&["worker", "list", "--json"]);
-    assert_eq!(list.trim(), "[]", "{list}");
-    // Help advertises the command instead of calling it missing.
-    let (_, help, _) = p.run(&["sandbox", "--help"]);
-    assert!(help.contains("mx sandbox test"), "{help}");
-}
-
-#[test]
-fn unknown_sandbox_and_tool_name_are_rejected() {
+fn unknown_tool_name_is_rejected() {
     let p = Project::new("limits-bad");
     write_config(&p.dir);
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "spawn",
-        "--name",
-        "a",
-        "--task",
-        "x",
-        "--sandbox",
-        "nope",
-    ]);
-    assert!(!ok);
-    assert!(err.contains("unknown sandbox"), "{err}");
     let (ok, _, err) = p.run(&[
         "worker",
         "spawn",
@@ -345,7 +227,7 @@ fn mcp_hides_and_refuses_tools_outside_the_policy() {
         "parent-only",
     ]);
     assert!(ok, "{err}");
-    // MX_TOOLS is tamperable inside the sandbox; the record wins.
+    // MX_TOOLS is tamperable by the worker; the record wins.
     let env = [("MX_AGENT", "child"), ("MX_TOOLS", "all")];
     let listed = mcp_call(
         &p,
@@ -406,7 +288,6 @@ fn help_is_specific_and_survives_a_bare_project() {
     let (ok, out, err) = p.run(&["worker", "spawn", "--help"]);
     assert!(ok, "{err}");
     for needle in [
-        "--sandbox, -S NAME",
         "--mx-tools SPEC",
         "--harness, -H NAME",
         "--objective, -O NAME",
@@ -422,12 +303,8 @@ fn help_is_specific_and_survives_a_bare_project() {
     let (ok, out, _) = p.run(&["objective", "write", "--help"]);
     assert!(ok);
     assert!(out.contains("--force"), "{out}");
-    let (ok, out, _) = p.run(&["sandbox", "--help"]);
-    assert!(ok);
-    assert!(out.contains("[sandboxes.NAME]"), "{out}");
-    assert!(out.contains("Not implemented yet"), "{out}");
-    // The flags the sandbox spec asks for are named as missing instead of
-    // failing as typos, so a preflight can record the gap and move on.
+    // The flags mx does not implement are named as missing instead of failing
+    // as typos, so a preflight can record the gap and move on.
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "x", "--brief", "/tmp/b"]);
     assert!(!ok);
     assert!(err.contains("not implemented yet"), "{err}");
@@ -684,10 +561,10 @@ fn the_tmux_pane_keeps_a_restricted_worker_identified() {
     assert!(err.contains("list_workers"), "{err}");
 }
 
-/// `restore`, `install`, `init`, `mcp install` and `sandbox test` are spawns or
-/// project writers with no MCP tool behind them. A restricted worker must not
-/// reach the ones that fall through the policy map, and must not recreate dead
-/// sessions (`restore`) or probe new ones (`sandbox test`) either.
+/// `restore`, `install`, `init` and `mcp install` are spawns or project writers
+/// with no MCP tool behind them. A restricted worker must not reach the ones
+/// that fall through the policy map, and must not recreate dead sessions
+/// (`restore`) either.
 #[test]
 fn restricted_worker_cannot_install_restore_or_probe() {
     let p = Project::new("policy-admin");
@@ -709,7 +586,6 @@ fn restricted_worker_cannot_install_restore_or_probe() {
         vec!["install", "codex"],
         vec!["init"],
         vec!["mcp", "install"],
-        vec!["sandbox", "test", "box"],
     ] {
         let (ok, _, err) = p.run_env(&args, &env);
         assert!(!ok, "{args:?} must be refused for a restricted worker");

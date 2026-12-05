@@ -530,7 +530,7 @@ pub fn write_record(
 ) {
     fs::create_dir_all(dir.join(".mx/workers")).unwrap();
     let record = format!(
-        "{{\"name\":{},\"harness\":{},\"task\":{},\"dir\":{},\"session\":{},\"created\":1,\"updated\":1,\"status\":{},\"orchestrator\":\"\",\"parent\":{},\"depth\":0,\"socket\":\"\",\"sandbox\":\"\",\"mx_tools\":null}}",
+        "{{\"name\":{},\"harness\":{},\"task\":{},\"dir\":{},\"session\":{},\"created\":1,\"updated\":1,\"status\":{},\"orchestrator\":\"\",\"parent\":{},\"depth\":0,\"socket\":\"\",\"mx_tools\":null}}",
         json_lit(name),
         json_lit(harness),
         json_lit(task),
@@ -553,7 +553,7 @@ pub fn assert_no_escapes(stream: &str, what: &str) {
     );
 }
 /// Append raw bytes to a worker's outbox, creating `sandbox/<name>/` the way
-/// a worker inside its own sandbox would.
+/// a worker writes it.
 pub fn outbox_append(project: &Project, name: &str, text: &str) {
     use std::io::Write;
     let dir = project.dir.join("sandbox").join(name);

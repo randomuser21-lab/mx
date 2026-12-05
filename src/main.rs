@@ -17,7 +17,6 @@ mod objective;
 mod policy;
 mod prime;
 mod registry;
-mod sandbox;
 mod skill;
 mod term;
 mod tmux;
@@ -29,14 +28,14 @@ use crate::commands::{
     cmd_approve, cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_deny,
     cmd_doctor, cmd_feedback, cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
     cmd_lock, cmd_log, cmd_messages, cmd_models, cmd_objective, cmd_open, cmd_prune, cmd_restart,
-    cmd_restore, cmd_sandbox_test, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
+    cmd_restore, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
     cmd_submit_result, cmd_wait, enforce_objective_policy, enforce_worker_policy,
 };
 use crate::config::Config;
 use crate::dashboard::run_tui;
 use crate::help::{
     command_help, command_path, help_request, unimplemented_worker_hint, unknown_mcp_arg, HELP,
-    MCP_HELP, ORCHESTRATOR_SKILL_HELP, SANDBOX_HELP,
+    MCP_HELP, ORCHESTRATOR_SKILL_HELP,
 };
 use crate::tmux::Tmux;
 use std::env;
@@ -97,7 +96,6 @@ const SAFE_COMMANDS: &[&str] = &[
     "restore",
     "init",
     "install",
-    "sandbox",
     "mcp",
     "spawn",
     "new",
@@ -239,23 +237,6 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 print!("{}", text);
                 return Ok(0);
             }
-            "sandbox" => {
-                if rest.get(1).is_some_and(|c| c == "test") {
-                    enforce_worker_policy(&root, "sandbox-test", &rest[2..])?;
-                    return cmd_sandbox_test(&root, socket_arg, &rest[2..]);
-                }
-                // The two halves of a sandbox loopback hole. They run where
-                // the socket lives, so they resolve before the config: a
-                // sandboxed worker may not be able to read it.
-                if matches!(
-                    rest.get(1).map(String::as_str),
-                    Some("bridge-out") | Some("bridge-in")
-                ) {
-                    return crate::sandbox::bridge_main(&rest[1..]);
-                }
-                print!("{}", SANDBOX_HELP);
-                return Ok(0);
-            }
             _ => {}
         }
     }
@@ -275,9 +256,6 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         }
         "config" => cmd_config(&root, &cfg),
         "models" => cmd_models(&cfg, tail),
-        // sandbox is dispatched before the config loads: its page must be
-        // readable while a profile is the thing that is broken.
-        "sandbox" => unreachable!("sandbox is handled before config loading"),
         // The objective document is shared state: rewriting it mid-flight
         // would move the goal under a team that already read it. It belongs
         // to the orchestrator, so a restricted worker is refused outright

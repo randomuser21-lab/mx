@@ -32,8 +32,8 @@ request is a JSON-RPC `-32602` instead.
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `model`, `sandbox`, `mx_tools`, `objective` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
-| `spawn_team` | `workers` (required array of `{name, task, harness?, mx_tools?, model?}`); `objective`, `directory`, `sandbox`, `mx_tools` (optional) | Start a whole team in one call: every member shares the parent, the directory, the objective and the default tool policy. Returns `{"created": [...], "failed": [...]}`; see below for the partial-failure contract. |
+| `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `model`, `mx_tools`, `objective` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
+| `spawn_team` | `workers` (required array of `{name, task, harness?, mx_tools?, model?}`); `objective`, `directory`, `mx_tools` (optional) | Start a whole team in one call: every member shares the parent, the directory, the objective and the default tool policy. Returns `{"created": [...], "failed": [...]}`; see below for the partial-failure contract. |
 | `wait_workers` | `names` (string array, optional), `objective`, `parent`, `idle_settle` (optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
 | `list_workers` | `objective`, `parent` (optional) | Every worker in the project as JSON, with refreshed statuses. Either filter narrows the list before the status probe, so a big team does not pay for the members you did not ask about. |
 | `list_models` | `harness` (optional) | The model names a harness offers, from its `models_command` or static list. Omit `harness` for `general.default_harness`. |
@@ -54,9 +54,7 @@ request is a JSON-RPC `-32602` instead.
 - `harness` defaults to `general.default_harness` (built-ins: `claude`,
   `codex`, `prime`, `pi`, `omp`, `freepi`, `freebuff`, `fx`, `jcode`;
   `mx config` lists configured ones).
-- `directory` defaults to the project root; `sandbox` selects a
-  `[sandboxes.NAME]` profile (or `none`), otherwise `general.default_sandbox`
-  applies.
+- `directory` defaults to the project root.
 - `model` pins a model on the harness command line. The flag lands where the
   harness's `model_args` template says; a harness without `model_args` rejects
   it. `list_models` reports what a harness offers, and the record keeps the
@@ -123,12 +121,12 @@ Returns `{"calling_agent": ..., "parent": ..., "workers": [...]}` where each
 worker carries the same fields as `mx worker list --json`: `name`, `harness`,
 `task`, `dir`, `session`, `created`, `updated`, `status`, `orchestrator`,
 `parent`, `depth`, `socket`, `prime_session_file`, `prime_session_id`,
-`sandbox`, `mx_tools`, `has_outbox`, `objective` and `model`. Statuses are
+`mx_tools`, `has_outbox`, `objective` and `model`. Statuses are
 refreshed before the listing, using the same code as the CLI, so a Prime worker
 reports the state of its daemon session rather than a stale record.
 
-`sandbox` is always a string (empty when unset). `mx_tools` is `null` when the
-worker inherits its parent's policy and an array when it carries its own - an
+`mx_tools` is `null` when the worker inherits its parent's policy and an array
+when it carries its own - an
 empty array is the explicit `none`, which is a different thing from inheriting.
 
 ### list_models
@@ -210,7 +208,7 @@ refresh. A worker reports itself with `mx worker submit-result` (status and a
 readable result line) or, when there is nothing to report,
 `mx worker status done`; both resolve the worker's own name from the tmux pane
 first and `MX_AGENT`/`MX_WORKER` second. On the host side a successful write
-also deletes the worker's status channel, so a sandboxed self-report that was
+also deletes the worker's status channel, so a self-report that was
 never merged cannot overwrite the newer record. `set_worker_status` keeps the
 historical any-target behaviour; the
 policy value `set_worker_status:self` narrows it so the caller may only change
@@ -382,13 +380,13 @@ Rules:
   worker naming another worker is refused - and it is not a way to change a
   status (`mx worker status` stays gated).
 - **Restart keeps it.** `mx worker restart` and `mx restore` reuse the recorded
-  policy unless an option is given; `--sandbox none` lifts the sandbox,
-  `--mx-tools all` lifts the policy, and `--mx-tools none` removes every gated
+  policy unless an option is given; `--mx-tools all` lifts the policy, and
+  `--mx-tools none` removes every gated
   tool (the completion channel and `report_feedback` stay).
-- **Enforced in five places.** `tools/list` hides disallowed tools; `call_tool`
+- **Enforced in four places.** `tools/list` hides disallowed tools; `call_tool`
   refuses them by name; the CLI gate refuses the equivalent `mx worker` verbs
-  and `mx back`; the OMP extension filters at registration time; and a sandbox
-  mounts `.mx` read-only. A record that names a tool this mx no
+  and `mx back`; and the OMP extension filters at registration time. A record
+  that names a tool this mx no
   longer defines simply allows nothing under that name; the policy serializes
   as `none`, so the extension registers nothing either.
 
@@ -399,15 +397,11 @@ the record is the host-side authority. The MCP server reads it at connection
 setup instead of `MX_TOOLS`, so unsetting the environment does not widen the
 policy. The CLI gate identifies the caller by its tmux pane (`MX_TMUX_SOCKET`
 plus `TMUX_PANE`) and reads the same record; `MX_AGENT`/`MX_WORKER` are only a
-fallback for harnesses that run mx without a pane. Inside a sandbox
-`.mx` is mounted read-only, so the record, and with it `mx_tools`,
-cannot be rewritten. The one writable exception is the worker's own status
-channel (`.mx/status/<stem>.status`), which carries a status report
-only; the host merges it into the record. A worker whose record was deleted
-while it still runs is restricted to no tools until it is killed.
-
-`bwrap` is still the boundary: this policy protects the tool surface, not a
-worker that escapes the sandbox.
+fallback for harnesses that run mx without a pane. A worker that cannot
+write its own record reports through its own status channel
+(`.mx/status/<stem>.status`), which carries a status report only; the host
+merges it into the record. A worker whose record was deleted while it still
+runs is restricted to no tools until it is killed.
 
 ### CLI gate
 
@@ -439,7 +433,7 @@ worker, a record without a policy, and the orchestrator are never gated.
 document belongs to the orchestrator, so a restricted worker is refused even if
 it holds `spawn_worker` - rewriting the objective mid-flight would move the goal
 under a team that already read it.
-`mx doctor`, `mx init`, `mx sandbox`, `mx config` and `mx mcp` are not part of
+`mx doctor`, `mx init`, `mx config` and `mx mcp` are not part of
 the gate. Under `set_worker_status:self`, a `status` invocation that names a
 target other than the caller is refused after the tool check.
 
@@ -491,8 +485,8 @@ One document, one slug, many workers:
   document does not exist yet, `mx objective list` reports the slug under
   "workers with no document", and the worker still shares the slug so a later
   `mx worker list --objective NAME` finds it.
-- The file lives inside `.mx`, which a sandbox mounts read-only, so a
-  sandboxed worker can read the goal but cannot rewrite it.
+- The file lives inside `.mx`; a worker can read the goal but the brief is
+  the shared copy it answers to.
 - `mx worker list --objective NAME` filters by slug. `mx worker restart`
   preserves a worker's objective.
 
@@ -555,8 +549,7 @@ result instead.
   test suite asserts it stays out.
 - `mx worker log`/`logs`, `mx worker rm --purge`, `--deadline`/`--warn-at`
   and `mx worker spawn --brief` are documented as not implemented;
-  `mx worker capture`, `mx doctor` and `mx sandbox test` are the supported
-  checks (`docs/sharp-edges.md` says what `mx sandbox test` verifies).
+  `mx worker capture` and `mx doctor` are the supported checks.
 - Custom harnesses configured in `[harnesses.*]` receive no native tools until
   `src/harness.rs` learns them; they keep the CLI.
 

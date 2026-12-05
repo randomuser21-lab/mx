@@ -658,7 +658,7 @@ fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
         }
         std::fs::write(
             &record,
-            r#"{"name":"late","harness":"claude","task":"x","dir":"/tmp","session":"mx-late","created":1,"updated":1,"status":"waiting","orchestrator":"","parent":"","depth":0,"socket":"","sandbox":"","mx_tools":null}"#,
+            r#"{"name":"late","harness":"claude","task":"x","dir":"/tmp","session":"mx-late","created":1,"updated":1,"status":"waiting","orchestrator":"","parent":"","depth":0,"socket":"","mx_tools":null}"#,
         )
         .unwrap();
     });
@@ -805,13 +805,13 @@ fn failed_restart_validates_before_stopping_and_keeps_the_record() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "keep", "--task", "x"]);
     assert!(ok, "{err}");
     let before = p.logged();
-    let (ok, _, err) = p.run(&["worker", "restart", "keep", "--sandbox", "typo"]);
+    let (ok, _, err) = p.run(&["worker", "restart", "keep", "--bogus"]);
     assert!(!ok);
-    assert!(err.contains("unknown sandbox"), "{err}");
+    assert!(err.contains("unknown restart option"), "{err}");
     assert_eq!(before, p.logged(), "a failed restart touched tmux");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(json.contains("\"name\":\"keep\""), "{json}");
-    assert!(!json.contains("typo"), "{json}");
+    assert!(!json.contains("bogus"), "{json}");
     let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
     assert!(sessions.contains("mx-keep"), "{sessions}");
 }

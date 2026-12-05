@@ -388,23 +388,6 @@ pub trait HarnessDriver: Sync {
     }
 }
 
-/// Every per-worker path a harness persists under the project state directory.
-///
-/// A sandboxed worker gets `.mx` read-only (its record and its
-/// policy must stay out of reach), so a harness that writes there fails on its
-/// first write: OMP logged `EROFS` on every conversation write and never
-/// started. The sandbox re-binds exactly these directories writable, which is
-/// why this list has to stay in one place: a harness added here is a harness
-/// that works sandboxed, and a harness that persists nothing is not listed at
-/// all.
-pub fn state_paths(root: &Path, session: &str) -> Vec<PathBuf> {
-    vec![
-        omp_session_dir(root, session),
-        jcode_socket_dir(root, session),
-        unharnessed_session_dir(root, session),
-    ]
-}
-
 /// Directory holding one worker's OMP conversations, keyed by its tmux session
 /// name. The prefix and slug are already validated, so the path stays simple.
 pub fn omp_session_dir(root: &Path, session: &str) -> PathBuf {
@@ -441,17 +424,17 @@ fn jcode_socket(root: &Path, session: &str) -> PathBuf {
     // A Unix socket path is capped at 108 bytes (sun_path). A deep project
     // root plus a long worker name overflows it, so fall back to a short
     // per-worker directory outside the project: `<runtime or tmp>` plus
-    // `mx-jcode-<uid>-<hash>` names the worker, so two sandboxed jcode
+    // `mx-jcode-<uid>-<hash>` names the worker, so two jcode
     // workers never share one daemon (and one identity).
     if in_state.as_os_str().len() > 96 {
         let key = crate::util::fnv1a(&format!("{}:{}", root.display(), session));
-        let runtime = crate::sandbox::runtime_dir();
+        let runtime = crate::util::runtime_dir();
         let base = if runtime.is_empty() {
             std::env::temp_dir()
         } else {
             PathBuf::from(runtime)
         };
-        let dir = base.join(format!("mx-jcode-{}-{:x}", crate::sandbox::uid(), key));
+        let dir = base.join(format!("mx-jcode-{}-{:x}", crate::util::uid(), key));
         // The worker slug in `name` can be long enough to push the socket past
         // the same sun_path cap this fallback exists for. Hash it down rather
         // than truncate the path: a cut path could collide or lose the `.sock`
@@ -464,15 +447,6 @@ fn jcode_socket(root: &Path, session: &str) -> PathBuf {
         return dir.join(file);
     }
     in_state
-}
-
-/// The directory holding that socket, created on the host by the spawn and
-/// re-bound writable inside a sandbox (see [`state_paths`]).
-fn jcode_socket_dir(root: &Path, session: &str) -> PathBuf {
-    jcode_socket(root, session)
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| crate::util::project_state_dir(root).join("jcode"))
 }
 
 struct ClaudeDriver;
@@ -678,10 +652,8 @@ impl HarnessDriver for JcodeDriver {
     }
 
     fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
-        // The path comes from `jcode_socket`, which is also what the sandbox
-        // re-binds writable (see `state_paths`): the socket's directory must
-        // exist on the host before jcode binds it, and be writable inside the
-        // sandbox, or the daemon never starts.
+        // The path comes from `jcode_socket`: the socket's directory must
+        // exist before jcode binds it, or the daemon never starts.
         let socket = jcode_socket(ctx.root, ctx.session);
         let dir = socket.parent().expect("a .sock path has a parent");
         crate::util::ensure_dir(dir).map_err(|e| {
@@ -1006,26 +978,6 @@ mod tests {
     }
 
     #[test]
-    fn state_paths_are_the_omp_jcode_and_unharnessed_directories() {
-        let root = crate::util::TempRoot::new("hstate");
-        let state = crate::util::project_state_dir(root.path());
-        let paths = state_paths(root.path(), "mx-w");
-        assert_eq!(
-            paths,
-            vec![
-                state.join("omp").join("sessions").join("mx-w"),
-                state.join("jcode"),
-                state.join("unharnessed").join("sessions").join("mx-w"),
-            ],
-            "the sandbox binds this list writable; it must not invent paths"
-        );
-        // The one accessor callers use for OMP returns the same path, so a
-        // worker cannot be launched with one directory and sandboxed with
-        // another.
-        assert_eq!(omp_session_dir(root.path(), "mx-w"), paths[0]);
-    }
-
-    #[test]
     fn unharnessed_gets_a_private_session_directory_on_every_launch() {
         let root = crate::util::TempRoot::new("huh");
         let policy = crate::policy::ToolPolicy::all();
@@ -1183,11 +1135,11 @@ mod tests {
         );
         assert!(
             socket.starts_with(std::env::temp_dir())
-                || socket.starts_with(crate::sandbox::runtime_dir()),
+                || socket.starts_with(crate::util::runtime_dir()),
             "{} is not under a runtime directory",
             socket.display()
         );
-        // Two sandboxed jcode workers must never share a directory, or they
+        // Two jcode workers must never share a directory, or they
         // would share one daemon and one identity.
         let second = HarnessKind::Jcode
             .driver()

@@ -128,7 +128,7 @@ fn children_sanitize_record_fields() {
 }
 
 /// The inbox reads a worker name from the record and outbox lines from a file
-/// the worker writes from inside its sandbox: both are printed on a human
+/// the worker writes: both are printed on a human
 /// path, both must be sanitized, and both must survive escaped in `--json`.
 #[test]
 fn inbox_sanitizes_name_and_outbox_lines() {
@@ -209,8 +209,6 @@ command = "no-such-binary{evil}"
 args = ["--fake"]
 prompt = "{{task}}"
 
-[sandboxes.evil]
-command = "no-such-sandbox{evil}"
 "#
         ),
     )

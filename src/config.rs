@@ -61,8 +61,6 @@ pub struct General {
     /// Recreate workers whose tmux session disappeared (for example after a
     /// reboot) when the dashboard starts.
     pub restore_on_start: bool,
-    /// Sandbox profile applied when `--sandbox` is omitted. Empty means none.
-    pub default_sandbox: String,
     /// How many times mx re-checks a worker whose provider keeps failing a
     /// turn (for example `503 all providers failed`) before it gives up and
     /// marks the worker `error`. 0 disables the retry and errors on the first
@@ -84,91 +82,10 @@ pub struct General {
     pub approve_timeout_secs: u64,
 }
 
-/// How a sandbox reaches the network.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NetworkMode {
-    /// Keep the host network namespace, as `network = true` always did.
-    #[default]
-    Shared,
-    /// Own network namespace with no route out, as `network = false` did.
-    Isolated,
-    /// Own network namespace connected through a per-sandbox filter that
-    /// allows TCP:443 to the resolved addresses in `allow_domains`.
-    Filtered,
-}
-
-impl NetworkMode {
-    pub fn is_isolated(self) -> bool {
-        matches!(self, NetworkMode::Isolated)
-    }
-
-    pub fn is_filtered(self) -> bool {
-        matches!(self, NetworkMode::Filtered)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Sandbox {
-    pub name: String,
-    /// Wrapper binary, normally `bwrap`.
-    pub command: String,
-    /// Paths mounted read-only. `["/"]` gives the harness the whole system
-    /// while everything else stays read-only.
-    pub read_only: Vec<String>,
-    /// Paths mounted read-write. `{dir}`, `{root}`, `{home}`, `{session}` and
-    /// `{name}` are expanded.
-    pub writable: Vec<String>,
-    /// `true`, `false` or `"filtered"`; see [`NetworkMode`].
-    pub network: NetworkMode,
-    /// Host names allowed outbound when `network = "filtered"`. The filter is
-    /// IP + TCP:443, so these are resolved when the worker starts.
-    pub allow_domains: Vec<String>,
-    /// Host TCP ports this worker may reach through a per-worker bridge socket.
-    ///
-    /// A sandbox with `network = false` gets its own network namespace, and a
-    /// new namespace has its own loopback: a provider that answers on
-    /// `127.0.0.1:8080` is unreachable from inside, so the harness idles
-    /// forever on "connection refused". Each declared port gets a unix socket
-    /// that `sandbox::wrap` binds and `mx sandbox bridge-in`/`bridge-out`
-    /// relay to the host's port. Empty (the default) means no hole.
-    ///
-    /// Only meaningful on a profile that isolates the network: with
-    /// `network = true` the worker already reaches the host loopback, and a
-    /// second listener on the same port would fight the real one.
-    pub loopback: Vec<u16>,
-    /// Mount `bwrap`'s private `/dev` and a fresh `/proc` (default `true`).
-    /// Turning it off is only for wrappers that are not bubblewrap.
-    pub devices: bool,
-    /// Give the sandbox its own user namespace and forbid nested ones
-    /// (`--unshare-user --disable-userns`). A sandboxed process can otherwise
-    /// create a user namespace inside the sandbox, where its capabilities
-    /// apply to the sandbox's own namespaces, and escape through them.
-    pub unshare_user: bool,
-    /// Unshare the cgroup namespace (`--unshare-cgroup-try`). Ignored by a
-    /// wrapper that does not know the flag.
-    pub unshare_cgroup: bool,
-    /// Mask the host sockets that hand out privileges: the systemd/D-Bus user
-    /// bus (which runs commands on the host through `systemd-run --user`) and
-    /// container daemons such as Docker. On by default.
-    pub mask_sockets: bool,
-    /// Keep `.git/config`, `.git/hooks` and the environment files inside the
-    /// writable directories read-only, so a worker cannot graft a hook or a
-    /// config onto the next command the user runs on the host. On by default.
-    pub protect_repo: bool,
-    /// Cap the worker's resident memory through cgroup v2 `memory.max`, in
-    /// mebibytes. `None` (the default) leaves the worker unlimited. The limit
-    /// is best effort: a host without a writable cgroup v2 hierarchy logs a
-    /// warning and runs the worker unlimited rather than failing the spawn.
-    pub memory_mb: Option<u64>,
-    /// Extra wrapper arguments, appended after the generated mounts.
-    pub extra_args: Vec<String>,
-}
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub general: General,
     pub harnesses: Vec<Harness>,
-    pub sandboxes: Vec<Sandbox>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -183,30 +100,11 @@ struct GeneralLayer {
     brief_extra: Option<String>,
     max_depth: Option<usize>,
     restore_on_start: Option<bool>,
-    default_sandbox: Option<String>,
     turn_retry_max: Option<u32>,
     turn_retry_backoff_ms: Option<u64>,
     idle_timeout_secs: Option<u64>,
     default_approve: Option<bool>,
     approve_timeout_secs: Option<u64>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct SandboxLayer {
-    name: String,
-    command: Option<String>,
-    read_only: Option<Vec<String>>,
-    writable: Option<Vec<String>>,
-    network: Option<NetworkMode>,
-    allow_domains: Option<Vec<String>>,
-    loopback: Option<Vec<u16>>,
-    devices: Option<bool>,
-    unshare_user: Option<bool>,
-    unshare_cgroup: Option<bool>,
-    mask_sockets: Option<bool>,
-    protect_repo: Option<bool>,
-    memory_mb: Option<u64>,
-    extra_args: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -231,7 +129,6 @@ struct HarnessLayer {
 struct Layer {
     general: GeneralLayer,
     harnesses: Vec<HarnessLayer>,
-    sandboxes: Vec<SandboxLayer>,
 }
 
 
@@ -568,7 +465,6 @@ impl Default for Config {
                 brief_extra: String::new(),
                 max_depth: 4,
                 restore_on_start: false,
-                default_sandbox: String::new(),
                 turn_retry_max: 3,
                 turn_retry_backoff_ms: 1000,
                 idle_timeout_secs: 0,
@@ -576,7 +472,6 @@ impl Default for Config {
                 approve_timeout_secs: 0,
             },
             harnesses: builtin_harnesses(),
-            sandboxes: Vec::new(),
         }
     }
 }
@@ -622,7 +517,6 @@ impl Config {
         overlay(&mut g.brief_extra, layer.general.brief_extra);
         overlay(&mut g.max_depth, layer.general.max_depth);
         overlay(&mut g.restore_on_start, layer.general.restore_on_start);
-        overlay(&mut g.default_sandbox, layer.general.default_sandbox);
         overlay(&mut g.turn_retry_max, layer.general.turn_retry_max);
         overlay(
             &mut g.turn_retry_backoff_ms,
@@ -669,88 +563,12 @@ impl Config {
                 });
             }
         }
-        for s in layer.sandboxes {
-            if let Some(existing) = self.sandboxes.iter_mut().find(|x| x.name == s.name) {
-                overlay(&mut existing.command, s.command);
-                overlay(&mut existing.read_only, s.read_only);
-                overlay(&mut existing.writable, s.writable);
-                overlay(&mut existing.network, s.network);
-                overlay(&mut existing.allow_domains, s.allow_domains);
-                overlay(&mut existing.loopback, s.loopback);
-                overlay(&mut existing.devices, s.devices);
-                overlay(&mut existing.unshare_user, s.unshare_user);
-                overlay(&mut existing.unshare_cgroup, s.unshare_cgroup);
-                overlay(&mut existing.mask_sockets, s.mask_sockets);
-                overlay(&mut existing.protect_repo, s.protect_repo);
-                // `memory_mb` is itself optional, so the generic `overlay`
-                // (which layers a present value over a default) does not fit:
-                // a layer that omits it must keep the existing cap.
-                if s.memory_mb.is_some() {
-                    existing.memory_mb = s.memory_mb;
-                }
-                overlay(&mut existing.extra_args, s.extra_args);
-            } else {
-                self.sandboxes.push(Sandbox {
-                    command: s.command.unwrap_or_else(|| "bwrap".to_string()),
-                    name: s.name,
-                    read_only: s.read_only.unwrap_or_else(|| vec!["/".to_string()]),
-                    writable: s.writable.unwrap_or_default(),
-                    network: s.network.unwrap_or_default(),
-                    allow_domains: s.allow_domains.unwrap_or_default(),
-                    loopback: s.loopback.unwrap_or_default(),
-                    devices: s.devices.unwrap_or(true),
-                    unshare_user: s.unshare_user.unwrap_or(false),
-                    unshare_cgroup: s.unshare_cgroup.unwrap_or(false),
-                    mask_sockets: s.mask_sockets.unwrap_or(true),
-                    protect_repo: s.protect_repo.unwrap_or(true),
-                    memory_mb: s.memory_mb,
-                    extra_args: s.extra_args.unwrap_or_default(),
-                });
-            }
-        }
     }
 
     fn normalize(&mut self) -> Result<(), String> {
         if self.harnesses.is_empty() {
             return Err("no harness is configured".to_string());
         }
-        for s in &self.sandboxes {
-            if s.name.trim().is_empty() {
-                return Err("a sandbox has an empty name".to_string());
-            }
-            if s.command.trim().is_empty() {
-                return Err(format!(
-                    "sandbox `{}` has an empty command",
-                    display_safe(&s.name, false)
-                ));
-            }
-            if s.read_only.is_empty() {
-                return Err(format!(
-                    "sandbox `{}` needs at least one read-only path (usually \"/\")",
-                    display_safe(&s.name, false)
-                ));
-            }
-            if !s.allow_domains.is_empty() && !s.network.is_filtered() {
-                return Err(format!(
-                    "sandbox `{}` has allow_domains but network is not \"filtered\"",
-                    display_safe(&s.name, false)
-                ));
-            }
-        }
-        if !self.general.default_sandbox.trim().is_empty()
-            && self.sandbox(self.general.default_sandbox.trim()).is_none()
-        {
-            return Err(format!(
-                "default_sandbox `{}` is not configured (available: {})",
-                display_safe(&self.general.default_sandbox, false),
-                self.sandboxes
-                    .iter()
-                    .map(|s| display_safe(&s.name, false))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        self.general.default_sandbox = self.general.default_sandbox.trim().to_string();
         for h in &mut self.harnesses {
             if h.name.trim().is_empty() {
                 return Err("a harness has an empty name".to_string());
@@ -833,10 +651,6 @@ impl Config {
         self.enabled_harnesses().collect()
     }
 
-    pub fn sandbox(&self, name: &str) -> Option<&Sandbox> {
-        self.sandboxes.iter().find(|s| s.name == name)
-    }
-
 }
 
 pub struct Vars<'a> {
@@ -856,11 +670,11 @@ pub struct Vars<'a> {
     pub mcp_args: &'a [String],
     pub prime_session_file: &'a str,
     pub prime_session_id: &'a str,
-    /// User home directory, so sandbox profiles can use `{home}`.
+    /// User home directory, for the `{home}` placeholder.
     pub home: &'a str,
-    /// Effective uid, so sandbox profiles can use `{uid}`.
+    /// Effective uid, for the `{uid}` placeholder.
     pub uid: &'a str,
-    /// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), so sandbox profiles can
+    /// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), for the `{runtime}` placeholder.
     /// mask the sockets that live there with `{runtime}`.
     pub runtime: &'a str,
     /// Shared objective slug, empty when the worker belongs to no objective.
@@ -1055,18 +869,6 @@ fn parse(content: &str) -> Result<Layer, String> {
                     });
                 }
                 section = Section::Harness(name);
-            } else if let Some(name) = inner.strip_prefix("sandboxes.") {
-                let name = unquote(name.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
-                if name.is_empty() {
-                    return Err(format!("line {}: empty sandbox name", line_no));
-                }
-                if !layer.sandboxes.iter().any(|s| s.name == name) {
-                    layer.sandboxes.push(SandboxLayer {
-                        name: name.clone(),
-                        ..SandboxLayer::default()
-                    });
-                }
-                section = Section::Sandbox(name);
             } else {
                 section = Section::Ignored;
             }
@@ -1125,7 +927,6 @@ fn apply_value(
             )
         })
     };
-    let network = |v: &str| parse_network(v).map_err(|e| format!("line {}: {}", line_no, e));
     match section {
         Section::General => {
             let g = &mut layer.general;
@@ -1147,7 +948,6 @@ fn apply_value(
                     )
                 }
                 "restore_on_start" => g.restore_on_start = Some(boolean(value)?),
-                "default_sandbox" => g.default_sandbox = Some(string(value)?),
                 "turn_retry_max" => {
                     g.turn_retry_max = Some(
                         value
@@ -1183,68 +983,8 @@ fn apply_value(
                 }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, default_sandbox, turn_retry_max, turn_retry_backoff_ms, idle_timeout_secs, default_approve, approve_timeout_secs)",
+                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, turn_retry_max, turn_retry_backoff_ms, idle_timeout_secs, default_approve, approve_timeout_secs)",
                         line_no, display_safe(other, false)
-                    ))
-                }
-            }
-        }
-        Section::Sandbox(name) => {
-            let s = layer
-                .sandboxes
-                .iter_mut()
-                .find(|s| &s.name == name)
-                .expect("sandbox section exists");
-            match key.as_str() {
-                "command" => s.command = Some(string(value)?),
-                "read_only" => s.read_only = Some(array(value)?),
-                "writable" => s.writable = Some(array(value)?),
-                "network" => s.network = Some(network(value)?),
-                "allow_domains" => {
-                    let domains = array(value)?;
-                    // A typo in a host name must fail here, with its line,
-                    // rather than producing a filter that allows nothing.
-                    for domain in &domains {
-                        validate_domain(domain)
-                            .map_err(|e| format!("line {}: {}", line_no, e))?;
-                    }
-                    s.allow_domains = Some(domains);
-                }
-                "loopback" => {
-                    let values = array(value)?;
-                    let mut ports = Vec::with_capacity(values.len());
-                    for raw in &values {
-                        // A port list is never placeholder-expanded: it is not
-                        // a path, and `{dir}` is not a port.
-                        ports.push(parse_port(raw).map_err(|e| {
-                            format!("{} in sandbox `{}`", e, display_safe(name, false))
-                        })?);
-                    }
-                    s.loopback = Some(ports);
-                }
-                "devices" => s.devices = Some(boolean(value)?),
-                "unshare_user" => s.unshare_user = Some(boolean(value)?),
-                "unshare_cgroup" => s.unshare_cgroup = Some(boolean(value)?),
-                "mask_sockets" => s.mask_sockets = Some(boolean(value)?),
-                "protect_repo" => s.protect_repo = Some(boolean(value)?),
-                "memory_mb" => {
-                    let mb = value
-                        .trim()
-                        .parse::<u64>()
-                        .map_err(|_| format!("line {}: memory_mb must be a whole number of mebibytes", line_no))?;
-                    if mb == 0 {
-                        return Err(format!(
-                            "line {}: memory_mb must be at least 1 (0 would deny all memory)",
-                            line_no
-                        ));
-                    }
-                    s.memory_mb = Some(mb);
-                }
-                "extra_args" => s.extra_args = Some(array(value)?),
-                other => {
-                    return Err(format!(
-                        "line {}: unknown key `{}` in sandbox `{}` (known: command, read_only, writable, network, allow_domains, loopback, devices, unshare_user, unshare_cgroup, mask_sockets, protect_repo, memory_mb, extra_args)",
-                        line_no, display_safe(other, false), display_safe(name, false)
                     ))
                 }
             }
@@ -1286,7 +1026,7 @@ fn apply_value(
         }
         Section::Ignored => {
             return Err(format!(
-            "line {}: unknown section (expected [general], [harnesses.NAME] or [sandboxes.NAME])",
+            "line {}: unknown section (expected [general] or [harnesses.NAME])",
             line_no
         ))
         }
@@ -1327,7 +1067,6 @@ enum Section {
     Root,
     General,
     Harness(String),
-    Sandbox(String),
     Ignored,
 }
 
@@ -1446,81 +1185,6 @@ fn parse_bool(value: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_network(value: &str) -> Result<NetworkMode, String> {
-    match value.trim() {
-        "true" => Ok(NetworkMode::Shared),
-        "false" => Ok(NetworkMode::Isolated),
-        "\"filtered\"" | "'filtered'" | "filtered" => Ok(NetworkMode::Filtered),
-        other => Err(format!(
-            "expected true, false or \"filtered\", got `{}`",
-            display_safe(other, false)
-        )),
-    }
-}
-
-/// A TCP port a profile may bridge in from the host loopback.
-///
-/// `0` is refused even though it parses: binding port 0 asks the kernel for an
-/// ephemeral port, which is never the port the harness dials. The caller names
-/// the profile; this only names the bad value.
-pub(crate) fn parse_port(value: &str) -> Result<u16, String> {
-    let text = value.trim();
-    let port: u32 = text
-        .parse()
-        .map_err(|_| format!("port `{}` is not a number", display_safe(text, false)))?;
-    if !(1..=u16::MAX as u32).contains(&port) {
-        return Err(format!(
-            "port `{}` is out of range (1-65535)",
-            display_safe(text, false)
-        ));
-    }
-    Ok(port as u16)
-}
-
-/// A host name the filter can resolve. Reject URLs, ports and wildcards here:
-/// accepting one would generate a rule for a name that never resolves, so the
-/// sandbox would silently reach nothing.
-fn validate_domain(domain: &str) -> Result<(), String> {
-    let fail = |why: &str| {
-        Err(format!(
-            "invalid domain `{}` in allow_domains: {}",
-            display_safe(domain, false),
-            why
-        ))
-    };
-    if domain.is_empty() {
-        return fail("empty name");
-    }
-    if domain.len() > 253 {
-        return fail("longer than 253 characters");
-    }
-    if domain != domain.trim() {
-        return fail("leading or trailing whitespace");
-    }
-    if domain.contains("://")
-        || domain.contains('/')
-        || domain.contains(':')
-        || domain.contains(' ')
-    {
-        return fail("expected a bare host name, not a URL or address:port");
-    }
-    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
-        return fail("empty label");
-    }
-    for label in domain.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return fail("each label must be 1..63 characters");
-        }
-        if label.starts_with('-') || label.ends_with('-') {
-            return fail("a label cannot start or end with '-'");
-        }
-        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return fail("only ASCII letters, digits, '-' and '.' are allowed");
-        }
-    }
-    Ok(())
-}
-
 fn parse_array(value: &str) -> Result<Vec<String>, String> {
     let v = value.trim();
     if !v.starts_with('[') || !v.ends_with(']') {
@@ -1601,7 +1265,6 @@ pub fn default_config_text() -> String {
     out.push_str("# restore_on_start = true   # recreate workers after a reboot\n");
     out.push_str("# orchestrator_session = \"main\"\n");
     out.push_str("# socket = \"default\"\n");
-    out.push_str("# default_sandbox = \"strict\"   # apply a [sandboxes.*] profile by default\n");
     out.push_str(&format!(
         "turn_retry_max = {}          # re-check a failing turn this many times, then set status=error\n",
         cfg.general.turn_retry_max
@@ -1650,24 +1313,6 @@ pub fn default_config_text() -> String {
         }
         out.push('\n');
     }
-    out.push_str("# A worker can run inside bubblewrap:\n");
-    out.push_str(
-        "#   mx worker spawn --name audit --sandbox strict --mx-tools parent-only --task \"...\"\n",
-    );
-    out.push_str("# [sandboxes.research]\n");
-    out.push_str("# command = \"bwrap\"\n");
-    out.push_str("# read_only = [\"/\"]\n");
-    out.push_str("# network = \"filtered\"   # true, false, or filtered + allow_domains\n");
-    out.push_str("# allow_domains = [\"pypi.org\", \"files.pythonhosted.org\"]\n\n");
-    out.push_str("# [sandboxes.strict]\n");
-    out.push_str("# command = \"bwrap\"\n");
-    out.push_str("# read_only = [\"/\"]\n");
-    out.push_str(
-        "# writable = [\"{dir}\"]   # harness state dirs go here too, e.g. \"{home}/.codex\"\n",
-    );
-    out.push_str("# network = true          # false needs working --unshare-net\n");
-    out.push_str("# memory_mb = 2048        # cap RAM via cgroup v2 memory.max (best effort)\n");
-    out.push_str("# extra_args = []\n");
     out
 }
 
@@ -1701,14 +1346,13 @@ Create a worker:
 
     mx worker spawn --name reviewer --harness claude --task "Review the auth changes"
 
-Restrict a worker and isolate it:
+Restrict a worker:
 
-    mx worker spawn --name audit --sandbox strict --mx-tools parent-only \
+    mx worker spawn --name audit --mx-tools parent-only \
         --task "Read the config and report back"
 
 `--mx-tools parent-only` lets the worker call only `message_parent`; the mx
-MCP server refuses every other tool. `--sandbox PROFILE` applies a
-[sandboxes.PROFILE] bubblewrap profile.
+MCP server refuses every other tool.
 
 Useful commands:
 
@@ -1721,9 +1365,8 @@ Useful commands:
     mx worker kill reviewer       close the session
 
 The interface documents itself: `mx worker spawn --help` lists the exact
-spawn options, and `mx sandbox --help` explains the isolation profiles. Both
-name the capabilities that are not implemented yet, so prefer them over
-reconstructing behaviour from the mx source tree.
+spawn options and names the capabilities that are not implemented yet, so
+prefer it over reconstructing behaviour from the mx source tree.
 
 Keep one task per worker, name workers by role, and ask them to report completion
 with `mx worker status done` from inside their session. Inspect them with `mx worker open`.
@@ -2130,158 +1773,7 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_profiles_merge_and_validate() {
-        let layer = parse(
-            r#"
-            [general]
-            default_sandbox = "strict"
-
-            [sandboxes.strict]
-            read_only = ["/"]
-            writable = ["{dir}", "{home}/.codex"]
-            network = false
-
-            [sandboxes.loose]
-            command = "/usr/bin/bwrap"
-            "#,
-        )
-        .unwrap();
-        let mut cfg = Config::default();
-        cfg.apply(layer);
-        cfg.normalize().unwrap();
-        assert_eq!(cfg.general.default_sandbox, "strict");
-        let strict = cfg.sandbox("strict").unwrap();
-        assert_eq!(strict.command, "bwrap");
-        assert_eq!(strict.network, NetworkMode::Isolated);
-        assert_eq!(strict.writable.len(), 2);
-        let loose = cfg.sandbox("loose").unwrap();
-        assert_eq!(loose.read_only, vec!["/"]);
-        assert_eq!(loose.network, NetworkMode::Shared);
-    }
-
-    #[test]
-    fn filtered_network_parses_with_allow_domains() {
-        let layer = parse(
-            r#"
-            [sandboxes.research]
-            read_only = ["/"]
-            network = "filtered"
-            allow_domains = ["pypi.org", "api.binance.com", "export.arxiv.org"]
-            "#,
-        )
-        .unwrap();
-        let mut cfg = Config::default();
-        cfg.apply(layer);
-        cfg.normalize().unwrap();
-        let research = cfg.sandbox("research").unwrap();
-        assert_eq!(research.network, NetworkMode::Filtered);
-        assert_eq!(
-            research.allow_domains,
-            vec!["pypi.org", "api.binance.com", "export.arxiv.org"]
-        );
-    }
-
-    #[test]
-    fn invalid_allow_domain_fails_with_its_line() {
-        let err = parse(
-            "[sandboxes.research]\nnetwork = \"filtered\"\nallow_domains = [\n  \"https://pypi.org/simple\",\n]\n",
-        )
-        .unwrap_err();
-        assert!(err.contains("line 3"), "{err}");
-        assert!(err.contains("invalid domain"), "{err}");
-    }
-
-    #[test]
-    fn allow_domains_require_a_filtered_network() {
-        let layer = parse("[sandboxes.research]\nnetwork = true\nallow_domains = [\"pypi.org\"]\n")
-            .unwrap();
-        let mut cfg = Config::default();
-        cfg.apply(layer);
-        let err = cfg.normalize().unwrap_err();
-        assert!(err.contains("network is not \"filtered\""), "{err}");
-    }
-
-    #[test]
-    fn loopback_ports_parse_and_are_validated() {
-        let layer =
-            parse("[sandboxes.netoff]\nnetwork = false\nloopback = [8080, 3000]\n").unwrap();
-        let mut cfg = Config::default();
-        cfg.apply(layer);
-        cfg.normalize().unwrap();
-        assert_eq!(cfg.sandbox("netoff").unwrap().loopback, vec![8080, 3000]);
-
-        // 0 is not a port (it asks the kernel for an ephemeral one), and a
-        // port above 65535 does not fit the type. Both errors name the profile
-        // and the value, so the offending line is obvious.
-        for bad in ["0", "65536", "99999"] {
-            let err = parse(&format!(
-                "[sandboxes.netoff]\nnetwork = false\nloopback = [{bad}]\n"
-            ))
-            .unwrap_err();
-            assert!(err.contains("netoff"), "{err}");
-            assert!(err.contains(bad), "{err}");
-        }
-        // A port list is not a path list: a placeholder is never expanded
-        // into a number, it is refused as one.
-        let err =
-            parse("[sandboxes.netoff]\nnetwork = false\nloopback = [\"{dir}\"]\n").unwrap_err();
-        assert!(err.contains("not a number"), "{err}");
-        assert_eq!(65535, parse_port("65535").unwrap());
-        assert!(parse_port("-1").is_err());
-    }
-
-    #[test]
-    fn memory_mb_parses_and_is_validated() {
-        let layer = parse("[sandboxes.capped]\nmemory_mb = 2048\n").unwrap();
-        let mut cfg = Config::default();
-        cfg.apply(layer);
-        cfg.normalize().unwrap();
-        assert_eq!(cfg.sandbox("capped").unwrap().memory_mb, Some(2048));
-
-        // Absent means unlimited: a profile that does not set it stays `None`.
-        let layer = parse("[sandboxes.strict]\nread_only = [\"/\"]\n").unwrap();
-        let mut cfg = Config::default();
-        cfg.apply(layer);
-        cfg.normalize().unwrap();
-        assert_eq!(cfg.sandbox("strict").unwrap().memory_mb, None);
-
-        // 0 would deny all memory, and a non-number is not a mebibyte count:
-        // both fail at parse time with the offending line.
-        for bad in ["0", "not-a-number", "-1"] {
-            let err = parse(&format!("[sandboxes.capped]\nmemory_mb = {bad}\n")).unwrap_err();
-            assert!(err.contains("memory_mb"), "{bad}: {err}");
-        }
-    }
-
-    #[test]
-    fn a_profile_without_loopback_has_no_bridge() {
-        let layer = parse("[sandboxes.strict]\nread_only = [\"/\"]\n").unwrap();
-        let mut cfg = Config::default();
-        cfg.apply(layer);
-        cfg.normalize().unwrap();
-        assert!(cfg.sandbox("strict").unwrap().loopback.is_empty());
-    }
-
-    #[test]
-    fn unknown_default_sandbox_is_rejected() {
-        let layer = parse("[general]\ndefault_sandbox = \"nope\"\n").unwrap();
-        let mut cfg = Config::default();
-        cfg.apply(layer);
-        let err = cfg.normalize().unwrap_err();
-        assert!(err.contains("not configured"), "{err}");
-    }
-
-    #[test]
-    fn sandbox_without_a_read_only_path_is_rejected() {
-        let layer = parse("[sandboxes.x]\nread_only = []\n").unwrap();
-        let mut cfg = Config::default();
-        cfg.apply(layer);
-        let err = cfg.normalize().unwrap_err();
-        assert!(err.contains("read-only"), "{err}");
-    }
-
-    #[test]
-    fn health_placeholder_expands_only_in_sandbox_paths() {
+    fn home_placeholder_expands_but_not_in_a_task() {
         let cfg = Config::default();
         let h = cfg.harness("claude").unwrap();
         let vars = Vars {
