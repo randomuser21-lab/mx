@@ -183,7 +183,8 @@ impl NewAgentForm {
             name: Field::new(""),
             task: Field::new(""),
             harness_idx: cfg
-                .pickable_harnesses()
+                .enabled_harnesses()
+                .collect::<Vec<_>>()
                 .iter()
                 .position(|h| h.name == cfg.general.default_harness)
                 .unwrap_or(0),
@@ -898,7 +899,7 @@ fn new_form_key(
         }
         Key::CtrlS | Key::Enter => (spawn_from_form(app, form), true),
         key @ (Key::Left | Key::Right | Key::Char('h') | Key::Char('l')) if form.focus == 1 => {
-            let n = app.cfg.pickable_harnesses().len();
+            let n = app.cfg.enabled_harnesses().count();
             if n > 0 {
                 // Left/h go back, right/l go forward; a disabled harness
                 // never appears, so the index always names a real target.
@@ -949,7 +950,7 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
         form.focus = 0;
         return None;
     }
-    let pickable = app.cfg.pickable_harnesses();
+    let pickable = app.cfg.enabled_harnesses().collect::<Vec<_>>();
     let Some(harness) = pickable.get(form.harness_idx) else {
         form.error = Some("No harness is configured.".to_string());
         return None;

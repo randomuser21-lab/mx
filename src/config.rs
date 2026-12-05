@@ -738,14 +738,10 @@ impl Config {
         self.harnesses.iter().find(|h| h.name == name && h.enabled)
     }
 
-    /// Every harness a user can pick, in config order.
+    /// Every harness a user can pick, in config order. The new-worker form
+    /// cycles through this list; `harness_idx` indexes it.
     pub fn enabled_harnesses(&self) -> impl Iterator<Item = &Harness> {
         self.harnesses.iter().filter(|h| h.enabled)
-    }
-
-    /// The new-worker form cycles through this list; `harness_idx` indexes it.
-    pub fn pickable_harnesses(&self) -> Vec<&Harness> {
-        self.enabled_harnesses().collect()
     }
 
 }
@@ -1813,7 +1809,7 @@ mod tests {
             .iter()
             .any(|h| h.name == "claude" && !h.enabled));
         assert!(cfg.harness("claude").is_none());
-        assert!(!cfg.pickable_harnesses().iter().any(|h| h.name == "claude"));
+        assert!(!cfg.enabled_harnesses().any(|h| h.name == "claude"));
         assert_eq!(cfg.harness("mine").unwrap().models_json_key, "selector");
         assert_eq!(cfg.general.default_harness, "mine");
     }
