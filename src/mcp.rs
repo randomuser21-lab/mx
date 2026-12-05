@@ -257,7 +257,7 @@ impl Server {
                 }
                 let args = match obj_get(params, "arguments") {
                     None | Some(Value::Null) => None,
-                    Some(Value::Object(items)) => Some(items),
+                    Some(Value::Object(items)) => Some(items.as_slice()),
                     Some(_) => {
                         return Some(error_response(
                             id,
@@ -286,7 +286,7 @@ impl Server {
     fn call_tool(
         &mut self,
         name: &str,
-        args: Option<&Vec<(String, Value)>>,
+        args: Option<&[(String, Value)]>,
     ) -> Result<String, String> {
         // The feedback box is a safety valve: even a `none` worker must be able
         // to say that something is broken. It is served before the allowlist,
@@ -326,7 +326,7 @@ impl Server {
         }
     }
 
-    fn spawn_worker(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn spawn_worker(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let agent_name = string_arg(args, "name")?;
         // `task` is required by the schema: an empty task would create
         // a waiting worker instead of reporting the client mistake.
@@ -389,7 +389,7 @@ impl Server {
         ))
     }
 
-    fn spawn_team(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn spawn_team(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let workers = array_arg(args, "workers")?;
         let mut object = Vec::new();
         if let Some(value) = args.and_then(|a| obj_get(a, "objective")) {
@@ -404,7 +404,7 @@ impl Server {
         if let Some(value) = args.and_then(|a| obj_get(a, "harness")) {
             object.push(("harness".to_string(), value.clone()));
         }
-        object.push(("workers".to_string(), Value::Array(workers.clone())));
+        object.push(("workers".to_string(), Value::Array(workers.to_vec())));
         // Streaming budget. Absent means "start everyone at once", which is
         // what the tool did before; a member may also declare its own
         // `memory_mb` inside the workers array.
@@ -447,7 +447,7 @@ impl Server {
         Ok(team.to_json())
     }
 
-    fn list_workers(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn list_workers(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let objective = optional_string_arg(args, "objective")?;
         let parent = optional_string_arg(args, "parent")?;
         let mut workers = registry::list(&self.root)?;
@@ -493,7 +493,7 @@ impl Server {
         Ok(out)
     }
 
-    fn list_models(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn list_models(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let name = optional_string_arg(args, "harness")?
             .unwrap_or_else(|| self.cfg.general.default_harness.clone());
         let harness = crate::commands::resolve_harness(&self.cfg, &name)?;
@@ -510,7 +510,7 @@ impl Server {
         ))
     }
 
-    fn read_worker(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn read_worker(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let name = string_arg(args, "name")?;
         let mut a = find(&self.root, &name)?;
         // `inbox: true` reads the structured reports a worker
@@ -556,7 +556,7 @@ impl Server {
         ))
     }
 
-    fn message_worker(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn message_worker(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let name = string_arg(args, "name")?;
         let message = string_arg(args, "message")?;
         // An empty string would just press Enter in the target
@@ -586,7 +586,7 @@ impl Server {
         ))
     }
 
-    fn message_parent(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn message_parent(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let message = string_arg(args, "message")?;
         if message.trim().is_empty() {
             return Err("argument `message` must not be empty".to_string());
@@ -609,7 +609,7 @@ impl Server {
         ))
     }
 
-    fn message_children(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn message_children(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let message = string_arg(args, "message")?;
         if message.trim().is_empty() {
             return Err("argument `message` must not be empty".to_string());
@@ -680,7 +680,7 @@ impl Server {
         Ok(report)
     }
 
-    fn message_objective(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn message_objective(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let message = string_arg(args, "message")?;
         if message.trim().is_empty() {
             return Err("argument `message` must not be empty".to_string());
@@ -729,7 +729,7 @@ impl Server {
         Ok(report)
     }
 
-    fn set_worker_status(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn set_worker_status(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let name = string_arg(args, "name")?;
         // `:self` is enforced against the identity the server was
         // started with, not against a value the worker can send.
@@ -755,7 +755,7 @@ impl Server {
         ))
     }
 
-    fn wait_workers(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn wait_workers(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let timeout = optional_u64_arg(args, "timeout_seconds")?
             .unwrap_or(45)
             .clamp(1, crate::mcpconfig::WAIT_WORKERS_MAX_SEC);
@@ -791,7 +791,7 @@ impl Server {
     /// Append one report to the machine-wide feedback box. The context is
     /// whatever the agent chose to include; the identity is mx's, so the human
     /// reading the box knows which worker and project to look at.
-    fn report_feedback(&self, args: Option<&Vec<(String, Value)>>) -> Result<String, String> {
+    fn report_feedback(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let feedback = string_arg(args, "feedback")?;
         if feedback.trim().is_empty() {
             return Err("argument `feedback` must not be empty".to_string());
@@ -817,7 +817,7 @@ impl Server {
     /// the output strings must stay byte-identical to the old branches.
     fn read_channel(
         &self,
-        args: Option<&Vec<(String, Value)>>,
+        args: Option<&[(String, Value)]>,
         a: &registry::Worker,
         inbox: bool,
     ) -> Result<String, String> {
@@ -898,7 +898,7 @@ fn worker_text(name: &str, harness: &str, status: &str, task: &str, output: &str
     )
 }
 
-fn string_arg(args: Option<&Vec<(String, Value)>>, key: &str) -> Result<String, String> {
+fn string_arg(args: Option<&[(String, Value)]>, key: &str) -> Result<String, String> {
     args.and_then(|a| obj_get(a, key))
         .and_then(Value::as_str)
         .map(|s| s.to_string())
@@ -907,7 +907,7 @@ fn string_arg(args: Option<&Vec<(String, Value)>>, key: &str) -> Result<String, 
 
 /// Distinguish an absent optional argument from a wrongly typed one.
 fn optional_string_arg(
-    args: Option<&Vec<(String, Value)>>,
+    args: Option<&[(String, Value)]>,
     key: &str,
 ) -> Result<Option<String>, String> {
     match args.and_then(|a| obj_get(a, key)) {
@@ -919,7 +919,7 @@ fn optional_string_arg(
 
 /// Distinguish an absent optional integer from a wrongly typed one, the way
 /// [`optional_string_arg`] does: a typo must fail, not fall back to a default.
-fn optional_u64_arg(args: Option<&Vec<(String, Value)>>, key: &str) -> Result<Option<u64>, String> {
+fn optional_u64_arg(args: Option<&[(String, Value)]>, key: &str) -> Result<Option<u64>, String> {
     match args.and_then(|a| obj_get(a, key)) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
@@ -932,7 +932,7 @@ fn optional_u64_arg(args: Option<&Vec<(String, Value)>>, key: &str) -> Result<Op
 
 /// Distinguish an absent optional boolean from a wrongly typed one.
 fn optional_bool_arg(
-    args: Option<&Vec<(String, Value)>>,
+    args: Option<&[(String, Value)]>,
     key: &str,
 ) -> Result<Option<bool>, String> {
     match args.and_then(|a| obj_get(a, key)) {
@@ -1032,9 +1032,9 @@ fn obj_get<'a>(obj: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
 /// one into its own object; `Value` has no generic array accessor because
 /// every existing caller wanted strings.
 fn array_arg<'a>(
-    args: Option<&'a Vec<(String, Value)>>,
+    args: Option<&'a [(String, Value)]>,
     key: &str,
-) -> Result<&'a Vec<Value>, String> {
+) -> Result<&'a [Value], String> {
     match args.and_then(|a| obj_get(a, key)) {
         None | Some(Value::Null) => Err(format!("argument `{}` is required", key)),
         Some(Value::Array(items)) => Ok(items),
