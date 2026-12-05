@@ -852,11 +852,8 @@ impl Server {
             crate::log::warning(tag, warning);
         }
         Ok(format!(
-            "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\n{}: {}\nCursor: {}\n\n{}",
-            crate::util::display_safe(&a.name, false),
-            crate::util::display_safe(&a.harness, false),
-            crate::util::display_safe(&a.status_label(), false),
-            crate::util::display_safe(&a.task, false),
+            "{}\n{}: {}\nCursor: {}\n\n{}",
+            worker_header(&a.name, &a.harness, &a.status_label(), &a.task),
             label,
             crate::util::display_safe(&outcome.path.display().to_string(), false),
             outcome.cursor.clone().unwrap_or_else(|| "null".to_string()),
@@ -874,19 +871,26 @@ fn find(root: &Path, name: &str) -> Result<registry::Worker, String> {
     })
 }
 
-/// Format a worker report with record fields treated as untrusted display
-/// data. The captured pane is sanitized by the caller; `task` is free text from
-/// a record and could otherwise carry terminal escapes into a client.
-fn worker_text(name: &str, harness: &str, status: &str, task: &str, output: &str) -> String {
+/// Format the shared `Worker/Harness/Status/Task` header used by both the
+/// `read_worker` channel report and the `capture` report. Record fields are
+/// untrusted display data, so each is passed through `display_safe`; `task` is
+/// free text from a record and could otherwise carry terminal escapes into a
+/// client.
+fn worker_header(name: &str, harness: &str, status: &str, task: &str) -> String {
     use crate::util::display_safe;
     format!(
-        "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}\n\n{}",
+        "Worker: {}\nHarness: {}\nStatus: {}\nTask: {}",
         display_safe(name, false),
         display_safe(harness, false),
         display_safe(status, false),
-        display_safe(task, false),
-        output
+        display_safe(task, false)
     )
+}
+
+/// Format a worker report with record fields treated as untrusted display
+/// data. The captured pane is sanitized by the caller.
+fn worker_text(name: &str, harness: &str, status: &str, task: &str, output: &str) -> String {
+    format!("{}\n\n{}", worker_header(name, harness, status, task), output)
 }
 
 fn string_arg(args: Option<&[(String, Value)]>, key: &str) -> Result<String, String> {
