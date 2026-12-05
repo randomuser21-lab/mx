@@ -3468,7 +3468,9 @@ pub fn adopt_prime_identities(
     workers: &mut [Worker],
     snapshots: &std::collections::HashMap<String, std::sync::Arc<crate::prime::Snapshot>>,
 ) {
-    let mut claimed = claimed_prime_ids(root, "");
+    // Build the claimed set from the slice already in hand; a fresh
+    // `registry::list` here would re-read the store on every 2s tick.
+    let mut claimed = std::collections::HashSet::new();
     for worker in workers.iter() {
         if let Some(id) = &worker.prime_session_id {
             claimed.insert(id.to_string());
