@@ -187,6 +187,24 @@ fn restart_recreates_a_session_whose_server_died_with_the_machine() {
 }
 
 #[test]
+fn restart_reuses_the_accent_folded_session() {
+    // `café` folds to the plain session `mx-cafe`; a restart must reuse it,
+    // not hash it into a new session that orphans the conversation dir.
+    let p = Project::new("restart-accent");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "café", "--task", "do it"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "restart", "café"]);
+    assert!(ok, "{err}");
+    let log = p.logged();
+    assert!(
+        log.matches("new-session -d -s mx-cafe").count() >= 2,
+        "{log}"
+    );
+    assert!(!log.contains("mx-cafe-"), "restart hashed the session: {log}");
+}
+
+#[test]
 fn list_json_exposes_the_parent_tree_shape() {
     let p = Project::new("json-parent");
     write_config(&p.dir);
