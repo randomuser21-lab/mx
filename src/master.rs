@@ -96,6 +96,7 @@ pub fn scan() -> Vec<Group> {
 /// directory whose store is this one. A `dir` outside the project has no such
 /// ancestor, and is then all there is to report.
 fn project_root(dir: &Path, store: &Path) -> PathBuf {
+    let original = dir;
     let mut dir = dir;
     loop {
         if project_state_dir(dir).as_path() == store {
@@ -103,7 +104,9 @@ fn project_root(dir: &Path, store: &Path) -> PathBuf {
         }
         match dir.parent() {
             Some(parent) => dir = parent,
-            None => return dir.to_path_buf(),
+            // No ancestor's store matches: `dir` is all there is to report,
+            // not the filesystem root the walk happened to end on.
+            None => return original.to_path_buf(),
         }
     }
 }
@@ -398,5 +401,14 @@ mod tests {
         let row = fit("\x1b[31mred\x1b[0m", 8);
         assert!(!row.contains('\x1b'));
         assert_eq!(display_width(&row), 8);
+    }
+
+    #[test]
+    fn project_root_falls_back_to_the_dir_when_no_ancestor_matches() {
+        // A store no ancestor of `dir` maps to: the walk must report `dir`
+        // itself, never the filesystem root it ends on.
+        let dir = Path::new("/nonexistent-mx-probe/a/b");
+        let store = Path::new("/nonexistent-mx-probe/store");
+        assert_eq!(project_root(dir, store), dir);
     }
 }
