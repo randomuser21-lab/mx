@@ -175,6 +175,14 @@ pub fn project_state_dir(root: &Path) -> PathBuf {
     if local {
         return root.join(".mx");
     }
+    project_store_dir(root)
+}
+
+/// The global per-project store directory (`state_home()/projects/<key>`),
+/// regardless of `MX_STATE_MODE`. `master` reads this store directly, so it
+/// must recover a project root by comparing against it, not against the
+/// local `root/.mx` that `project_state_dir` returns in local mode.
+pub fn project_store_dir(root: &Path) -> PathBuf {
     state_home().join("projects").join(project_key(root))
 }
 
