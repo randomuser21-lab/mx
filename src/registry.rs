@@ -738,8 +738,11 @@ pub fn find(root: &Path, name: &str) -> Result<Option<Worker>, String> {
 }
 
 pub fn save(root: &Path, worker: &Worker) -> Result<(), String> {
-    // Every write goes through the same advisory lock as `spawn`, so two
-    // concurrent spawns cannot overwrite each other's newly created record.
+    // This lock covers the write only, not the read-modify-write around it:
+    // two callers that each `find` a record, mutate their own snapshot and
+    // `save` it back can still clobber each other (a concurrent kill lost to a
+    // stale error/denied write). A caller that read-checks-writes must hold
+    // [`lock`] across the `find`+`save`, or use [`update`], which does.
     let _lock = lock(root)?;
     ensure_state(root)?;
     let path = workers_dir(root).join(format!("{}.json", file_stem(&worker.name)));
@@ -751,6 +754,36 @@ pub fn save(root: &Path, worker: &Worker) -> Result<(), String> {
             display_safe(&e.to_string(), false)
         )
     })
+}
+
+/// Locked read-modify-write of one record, by name.
+///
+/// Takes the advisory lock, re-reads the live record (so a concurrent
+/// `kill --forget`, respawn or status change is seen, not clobbered), and only
+/// then applies `f`. `f` returns `true` to persist the mutated record, `false`
+/// to leave it untouched. The fresh record is saved under the same lock.
+///
+/// Returns `Ok(Some(record))` with the persisted record, `Ok(None)` when the
+/// record is gone (a concurrent forget removed it — never recreated from a
+/// stale snapshot) or now belongs to a different worker (killed and respawned
+/// under the same name), or when `f` declined to write. The snapshot identity
+/// (`created` + `session`) is matched against the live record for that check.
+pub fn update<F>(root: &Path, snapshot: &Worker, f: F) -> Result<Option<Worker>, String>
+where
+    F: FnOnce(&mut Worker) -> bool,
+{
+    let _lock = lock(root)?;
+    let Some(mut live) = find(root, &snapshot.name)? else {
+        return Ok(None);
+    };
+    if live.created != snapshot.created || live.session != snapshot.session {
+        return Ok(None);
+    }
+    if !f(&mut live) {
+        return Ok(None);
+    }
+    save(root, &live)?;
+    Ok(Some(live))
 }
 
 pub fn remove(root: &Path, name: &str) -> Result<(), String> {
@@ -2464,6 +2497,85 @@ mod tests {
             }
         });
         assert_eq!(list(&root).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn update_rereads_under_lock_and_never_resurrects() {
+        let root = TempRoot::new("regupdate");
+        ensure_state(&root).unwrap();
+        let make = |status: &str| Worker {
+            name: "w".into(),
+            harness: "omp".into(),
+            task: "t".into(),
+            dir: PathBuf::from("/tmp").into(),
+            session: "mx-w".into(),
+            created: 1,
+            updated: 1,
+            status: status.into(),
+            orchestrator: "".into(),
+            parent: "".into(),
+            depth: 0,
+            socket: "".into(),
+            prime_session_file: None,
+            prime_session_id: None,
+            mx_tools: None,
+            model: "".into(),
+            objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
+            idle: false,
+        };
+        // A stale snapshot (running) must not clobber a record a concurrent
+        // writer already moved to a terminal state: the closure sees the live
+        // status and declines.
+        save(&root, &make("killed")).unwrap();
+        let stale = make("running");
+        let wrote = update(&root, &stale, |live| {
+            if crate::worker::is_terminal_status(&live.status) {
+                return false;
+            }
+            live.status = "error".into();
+            true
+        })
+        .unwrap();
+        assert!(wrote.is_none());
+        assert_eq!(find(&root, "w").unwrap().unwrap().status, "killed".into());
+
+        // A live, non-terminal record is mutated on the fresh copy and saved.
+        save(&root, &make("running")).unwrap();
+        let fresh = update(&root, &stale, |live| {
+            live.status = "error".into();
+            true
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(fresh.status, "error".into());
+        assert_eq!(find(&root, "w").unwrap().unwrap().status, "error".into());
+
+        // A concurrent forget removes the record: update must not recreate it.
+        remove(&root, "w").unwrap();
+        let gone = update(&root, &stale, |live| {
+            live.status = "error".into();
+            true
+        })
+        .unwrap();
+        assert!(gone.is_none());
+        assert!(find(&root, "w").unwrap().is_none());
+
+        // A respawn under the same name (different identity) is not ours to
+        // write: update declines even though the name resolves.
+        let mut respawned = make("running");
+        respawned.created = 2;
+        save(&root, &respawned).unwrap();
+        let mismatched = update(&root, &stale, |live| {
+            live.status = "error".into();
+            true
+        })
+        .unwrap();
+        assert!(mismatched.is_none());
+        assert_eq!(find(&root, "w").unwrap().unwrap().status, "running".into());
     }
 
     #[test]

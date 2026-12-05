@@ -437,9 +437,6 @@ fn maybe_retry_turn_failure(
         }
         Some(reason) => {
             if turn_retry_exhausted(worker.turn_failures, max) {
-                worker.status = "error".into();
-                worker.health = Health::Error(reason.clone());
-                worker.turn_retry_at = None;
                 crate::log::error(
                     &format!("{} turn failed", worker.name),
                     &format!(
@@ -447,10 +444,25 @@ fn maybe_retry_turn_failure(
                         worker.turn_failures, reason
                     ),
                 );
-                // Persist so the dashboard, `mx worker list` and the MCP
-                // server all see the terminal status, not just this process.
-                if let Err(e) = crate::registry::save(root, worker) {
-                    crate::log::warning("turn-failure save", &e);
+                // Persist the terminal status through a locked re-read: a
+                // concurrent `kill --forget` or respawn must not be clobbered
+                // (the snapshot was loaded before this lock), and a record a
+                // concurrent writer already moved to a terminal state is left
+                // alone. `update` re-finds under the lock and matches identity.
+                match crate::registry::update(root, worker, |live| {
+                    if is_terminal_status(&live.status) {
+                        return false;
+                    }
+                    live.status = "error".into();
+                    live.health = Health::Error(reason);
+                    live.turn_retry_at = None;
+                    true
+                }) {
+                    Ok(Some(fresh)) => *worker = fresh,
+                    // Gone, replaced, or already terminal: keep the snapshot
+                    // truthful instead of resurrecting a stale error.
+                    Ok(None) => {}
+                    Err(e) => crate::log::warning("turn-failure save", &e),
                 }
             } else {
                 worker.turn_failures += 1;
@@ -1997,17 +2009,33 @@ pub fn sweep_approvals(root: &Path, cfg: &Config, workers: &mut [Worker]) -> Vec
         if now < deadline {
             continue;
         }
-        worker.status = "denied".into();
-        crate::log::warning(
-            "approve",
-            &format!(
-                "worker `{}` was not approved in time and is denied",
-                display_safe(&worker.name, false)
-            ),
-        );
-        if crate::registry::save(root, worker).is_ok() {
-            set_approval_deadline(root, &worker.name, None);
-            denied.push(worker.name.to_string());
+        // Deny through a locked re-read: the snapshot was loaded before this
+        // lock, so a concurrent approve/kill must not be clobbered. `update`
+        // re-finds under the lock, matches identity, and only writes when the
+        // live record is still pending.
+        match crate::registry::update(root, worker, |live| {
+            if &*live.status != "pending" {
+                return false;
+            }
+            live.status = "denied".into();
+            true
+        }) {
+            Ok(Some(fresh)) => {
+                crate::log::warning(
+                    "approve",
+                    &format!(
+                        "worker `{}` was not approved in time and is denied",
+                        display_safe(&worker.name, false)
+                    ),
+                );
+                set_approval_deadline(root, &worker.name, None);
+                denied.push(worker.name.to_string());
+                // Keep the caller's snapshot truthful about what was persisted.
+                *worker = fresh;
+            }
+            // Gone, replaced, or no longer pending: nothing to deny.
+            Ok(None) => {}
+            Err(e) => crate::log::warning("approve sweep save", &e),
         }
     }
     denied
