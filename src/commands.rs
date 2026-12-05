@@ -23,6 +23,12 @@ use std::io::Write;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// The status words a worker record can carry. One source of truth: both
+/// `status_is_write` and `cmd_status` matched their own copy, so a new state
+/// silently broke one of the two paths.
+const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
+
 pub(crate) fn cmd_restore(root: &Path, cfg: &Config) -> Result<i32, String> {
     let restored = worker::restore(root, cfg)?;
     if restored.is_empty() {
@@ -1677,7 +1683,6 @@ fn status_target(args: &[String]) -> Option<&str> {
 /// self-write shorthand). Everything else — no argument, or one argument that
 /// is not a state — is a read.
 fn status_is_write(args: &[String]) -> bool {
-    const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
     match args.first() {
         Some(_) if args.len() > 1 => true,
         Some(single) => STATES.contains(&single.as_str()) && env_agent().is_some(),
@@ -2227,7 +2232,6 @@ fn print_status(root: &Path, name: &str) -> Result<i32, String> {
 /// worker literally named `done` cannot be read with one argument — the price
 /// of the shorthand is `mx worker list --json` for that case.
 pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
-    const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
     // An option in a positional slot is a usage mistake, not a status value:
     // `mx worker status NAME --json` used to reach `set_status` and come back
     // as "invalid status `--json`", which reads as if the flag had been
