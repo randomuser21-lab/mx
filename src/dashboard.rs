@@ -536,6 +536,18 @@ impl RefreshThread {
             }
             *dirty = true;
         }
+        // The channel is empty now. If it is also disconnected, the refresh
+        // thread is gone — it panicked mid-pass. Left alone, `refreshing` stays
+        // true forever, no new pass is ever requested, and the dashboard
+        // silently freezes on its last list. Log it and clear the flag so the
+        // next tick asks for a fresh pass.
+        if matches!(
+            self.result_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ) {
+            log::error("dashboard refresh", "refresh thread stopped unexpectedly");
+            tick.refreshing = false;
+        }
     }
 }
 
@@ -549,7 +561,9 @@ impl Drop for RefreshThread {
         self.request_tx.take();
         self.recycle_tx.take();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            if let Err(e) = handle.join() {
+                log::error("dashboard refresh", &format!("refresh thread panicked: {e:?}"));
+            }
         }
     }
 }
