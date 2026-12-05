@@ -586,6 +586,7 @@ fn tree_rows_filtered(
         .collect()
 }
 
+/// Lines the log overlay loads. `log::read_tail` runs once when the overlay
 /// opens, so this is a read budget for that one call, never a per-frame one.
 pub const LOG_LINES: usize = 200;
 
