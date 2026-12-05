@@ -100,6 +100,19 @@ pub fn tmux_for(worker: &Worker) -> Tmux {
     Tmux::for_record(&worker.socket)
 }
 
+/// The socket a worker lives on, as a borrow. Same resolution as
+/// [`tmux_for`] (empty is the pre-migration `default` server), but without the
+/// `String` a `Tmux` allocates: the status tick reads this three times per
+/// worker and only needs the name.
+pub fn socket_ref(worker: &Worker) -> &str {
+    let socket = worker.socket.trim();
+    if socket.is_empty() {
+        "default"
+    } else {
+        socket
+    }
+}
+
 /// Statuses that must not be overwritten by a refresh or counted as pending.
 ///
 /// `denied` is terminal because a refused request never starts: a `wait` that
@@ -3676,19 +3689,19 @@ pub(crate) fn refresh_statuses_full(
     }
     // Query each recorded server once. A record with an empty socket is the
     // pre-migration shared server, not whatever socket this process resolved.
-    let mut sockets: Vec<String> = workers.iter().map(|w| tmux_for(w).socket).collect();
+    let mut sockets: Vec<&str> = workers.iter().map(socket_ref).collect();
     sockets.sort();
     sockets.dedup();
     let mut panes_by_socket: HashMap<String, Vec<(String, crate::tmux::PaneInfo)>> = HashMap::new();
     let mut unavailable: HashSet<String> = HashSet::new();
     let mut tmux_warning = None;
     for socket in sockets {
-        match Tmux::new(&socket).panes_state() {
+        match Tmux::new(socket).panes_state() {
             Ok(panes) => {
-                panes_by_socket.insert(socket, panes);
+                panes_by_socket.insert(socket.to_string(), panes);
             }
             Err(e) => {
-                unavailable.insert(socket.clone());
+                unavailable.insert(socket.to_string());
                 if tmux_warning.is_none() {
                     tmux_warning = Some(format!(
                         "tmux sessions on `{}` unavailable: {}",
@@ -3747,8 +3760,8 @@ pub(crate) fn refresh_statuses_full(
     }
     let now = crate::util::now_secs();
     for worker in workers.iter_mut() {
-        let socket = tmux_for(worker).socket;
-        let pane = panes.get(&*socket).and_then(|by| by.get(&*worker.session));
+        let socket = socket_ref(worker);
+        let pane = panes.get(socket).and_then(|by| by.get(&*worker.session));
         // A plugin named after the harness owns this worker's status: its hook
         // answers with the status and the pane pass below is skipped. It runs
         // before the tmux check, because a plugin that owns status must still
@@ -3765,7 +3778,7 @@ pub(crate) fn refresh_statuses_full(
                     parent: &worker.parent,
                     root,
                     dir: &worker.dir,
-                    socket: &socket,
+                    socket,
                     policy: &policy,
                     session: &worker.session,
                     resume: false,
@@ -3781,7 +3794,7 @@ pub(crate) fn refresh_statuses_full(
                 }
             }
         }
-        if unavailable.contains(&socket) {
+        if unavailable.contains(socket) {
             // An unreachable tmux server is unknown, not exited.
             worker.health = Health::Unknown;
             worker.last_output_secs = None;
@@ -3848,9 +3861,9 @@ fn pane_activity(
 ) -> std::collections::HashMap<String, u64> {
     let mut activity = std::collections::HashMap::with_capacity(workers.len());
     for worker in workers {
-        let socket = tmux_for(worker).socket;
+        let socket = socket_ref(worker);
         let Some(stamp) = panes
-            .get(&*socket)
+            .get(socket)
             .and_then(|by| by.get(&*worker.session))
             .map(|pane| pane.activity)
         else {
