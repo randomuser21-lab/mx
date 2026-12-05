@@ -541,7 +541,6 @@ fn tree_rows_filtered(
     start: usize,
     end: usize,
 ) -> Vec<TreeRow> {
-    use std::collections::HashMap;
     let mut index: HashMap<&str, usize> = HashMap::with_capacity(shown.len());
     for &i in shown {
         index.insert(&*workers[i].name, i);
