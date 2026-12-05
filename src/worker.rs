@@ -40,7 +40,7 @@ pub struct SpawnRequest {
     pub model: String,
     /// Declared memory footprint in MB. `None` means "undeclared": a team
     /// with a memory budget then assumes an even share of it. The field is
-    /// the one a per-worker memory limit consumes; the streaming budget only
+    /// consumed only by the streaming budget; no per-worker memory limit
     /// reads it.
     pub memory_mb: Option<u64>,
     /// Write the record and stop: the harness is not launched until
