@@ -15,6 +15,7 @@
 use crate::inbox::{Options, Outcome};
 use crate::registry::{self, Worker};
 use crate::util::display_safe;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -194,6 +195,10 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
     // The loop below binds a local `complete` (byte count of whole lines), so
     // keep the "is this the whole registry" flag under its own name.
     let whole_registry = complete;
+    // Recipient names never change during a drain: build the lookup set once
+    // so each queued line is an O(1) membership test instead of an O(n) scan
+    // over every worker.
+    let known: HashSet<&str> = workers.iter().map(|w| w.name.as_ref()).collect();
     for (index, worker) in workers.iter().enumerate() {
         let mut delivered_here = 0usize;
         let path = maildrop_path(worker);
@@ -314,10 +319,10 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
                     continue;
                 };
                 let Routed { to, text } = routed;
-                let known = workers.iter().any(|w| w.name.as_ref() == to);
-                if !known && whole_registry {
+                let is_known = known.contains(to.as_str());
+                if !is_known && whole_registry {
                     dropped += 1;
-                } else if !known {
+                } else if !is_known {
                     // The recipient may live outside this partial slice: keep
                     // the line queued for the pass that holds it.
                     if !requeue_bytes(&mut out, &path, raw) {
