@@ -319,7 +319,7 @@ pub fn release(root: &Path, name: &str, id: String) -> Result<(), String> {
     let Some((slot, pid, seq)) = Token::parse_id(&id) else {
         return Err(format!("invalid token `{}`", display_safe(&id, false)));
     };
-    if pid != std::process::id() {
+    if pid != std::process::id() && pid_alive(pid) {
         return Err(format!(
             "token `{}` is held by pid {}, which is still running; only the holder releases it",
             display_safe(&id, false),
