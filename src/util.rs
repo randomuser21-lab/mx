@@ -289,7 +289,15 @@ pub fn random_id() -> String {
     format!("{:06x}", n & 0x00ff_ffff)
 }
 
-/// Remove ANSI escapes and control characters from a captured terminal pane.
+/// Remove ANSI escapes and control characters from a captured terminal pane,
+/// keeping newlines.
+///
+/// This is an alias for [`display_safe`] with `keep_newlines = true`: both
+/// route through the same [`sanitize_into`] walk, so they cannot drift. The
+/// name exists for call sites that read as "sanitize this capture" and to
+/// preserve the line structure of multi-line terminal output (the preview
+/// joins captured lines before drawing). Use [`display_safe`] directly when
+/// you need the flattened, single-line form (`keep_newlines = false`).
 pub fn sanitize_terminal_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     sanitize_into(&mut out, input, false);
