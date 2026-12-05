@@ -41,10 +41,6 @@ pub struct SessionRow {
     pub session_id: String,
     pub session_file: PathBuf,
     pub active_session_id: Option<String>,
-    /// The raw `cwd` as the daemon reported it. Production compares
-    /// `cwd_canon`; the unit tests pin the parsed value.
-    #[allow(dead_code)]
-    pub cwd: PathBuf,
     pub lifecycle: String,
     pub activity: String,
     pub is_streaming: bool,
@@ -319,16 +315,15 @@ fn parse_rows(text: &str, resident: bool) -> Result<Vec<SessionRow>, String> {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
         let session_file = PathBuf::from(session_file);
-        let cwd = PathBuf::from(field(fields, "cwd").and_then(Json::as_str).unwrap_or(""));
         // Canonicalize once here so the per-row comparisons in `row_for`,
         // `merge_rows` and `discover` never touch the filesystem again.
         let session_file_canon = canonical(&session_file);
+        let cwd = PathBuf::from(field(fields, "cwd").and_then(Json::as_str).unwrap_or(""));
         let cwd_canon = canonical(&cwd);
         rows.push(SessionRow {
             session_id: session_id.to_string(),
             session_file,
             active_session_id,
-            cwd,
             lifecycle: field(fields, "lifecycle")
                 .and_then(Json::as_str)
                 .unwrap_or("live")
@@ -960,7 +955,6 @@ mod tests {
             session_id: "s".into(),
             session_file: PathBuf::from("/tmp/s"),
             active_session_id: Some("a".into()),
-            cwd: PathBuf::from("/p"),
             lifecycle: "live".into(),
             activity: activity.into(),
             is_streaming: streaming,
