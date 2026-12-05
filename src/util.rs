@@ -260,6 +260,39 @@ pub fn sanitize_terminal_text(input: &str) -> String {
     out
 }
 
+/// Skip the body of an escape sequence whose leading `ESC` the caller already
+/// consumed. CSI (`ESC [`) runs to a final byte in `@..=~`; OSC (`ESC ]`) and
+/// DCS/SOS/PM/APC (`ESC P/^/_/X`) run to BEL or ST (`ESC \`). This is the one
+/// copy of the skip state machine: both [`sanitize_into`] and
+/// [`SanitizedChars`] route through it, so the buffered and streaming
+/// sanitizers cannot drift apart and leak an injection.
+fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.next() {
+        Some('[') => {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+        Some(']' | 'P' | '^' | '_' | 'X') => skip_string(chars),
+        _ => {}
+    }
+}
+
+/// Skip an OSC/DCS/SOS/PM/APC string body up to BEL or ST (`ESC \`).
+fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        if c == '\x07' {
+            break;
+        }
+        if c == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
 /// Shared walk behind the sanitizer and [`display_safe`]. `flatten_newlines`
 /// turns `\n` into a space; the sanitizer only ever emits `\n` as its sole
 /// surviving control character, so folding it here is equivalent to a second
@@ -279,39 +312,7 @@ fn sanitize_into(out: &mut String, input: &str, flatten_newlines: bool) {
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '\x1b' => match chars.next() {
-                Some('[') => {
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                // DCS, SOS, PM and APC strings run until ST (ESC \\) or BEL.
-                Some('P' | '^' | '_' | 'X') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            },
+            '\x1b' => skip_escape(&mut chars),
             '\n' if flatten_newlines => out.push(' '),
             '\n' => out.push('\n'),
             '\t' => out.push_str("    "),
@@ -646,18 +647,6 @@ impl<'a> SanitizedChars<'a> {
             ready_len: 0,
         }
     }
-
-    fn skip_string(&mut self) {
-        while let Some(c) = self.src.next() {
-            if c == '\x07' {
-                break;
-            }
-            if c == '\x1b' && self.src.peek() == Some(&'\\') {
-                self.src.next();
-                break;
-            }
-        }
-    }
 }
 
 impl Iterator for SanitizedChars<'_> {
@@ -670,17 +659,7 @@ impl Iterator for SanitizedChars<'_> {
         }
         while let Some(ch) = self.src.next() {
             match ch {
-                '\x1b' => match self.src.next() {
-                    Some('[') => {
-                        for c in self.src.by_ref() {
-                            if ('@'..='~').contains(&c) {
-                                break;
-                            }
-                        }
-                    }
-                    Some(']' | 'P' | '^' | '_' | 'X') => self.skip_string(),
-                    _ => {}
-                },
+                '\x1b' => skip_escape(&mut self.src),
                 '\n' => return Some(' '),
                 '\t' => {
                     self.ready_len = 3;
