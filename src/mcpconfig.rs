@@ -27,6 +27,55 @@ fn read_or_empty(path: &Path) -> Result<String, String> {
     }
 }
 
+/// Advisory lock guarding one config file's read-merge-write. Returned as the
+/// held lock file: it releases on drop. A project file uses a sidecar
+/// `<path>.lock`; a user-level file uses a global `state_home()/locks/<hash>.lock`
+/// so two spawns in *different* projects still serialise on the one file they
+/// share (a per-project `registry::lock` would not). The lock is a separate
+/// inode from the config, so the atomic rename that writes the config never
+/// swaps the locked file out from under a waiter.
+fn lock_config(path: &Path, user_level: bool) -> Result<std::fs::File, String> {
+    let lock_path = if user_level {
+        let hash = crate::util::fnv1a(&path.display().to_string());
+        crate::util::state_home()
+            .join("locks")
+            .join(format!("mcpconfig-{:016x}.lock", hash))
+    } else {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".lock");
+        PathBuf::from(name)
+    };
+    if let Some(dir) = lock_path.parent() {
+        crate::util::ensure_dir(dir).map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&dir.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            format!(
+                "cannot open {}: {}",
+                display_safe(&lock_path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    registry::lock_file(&file).map_err(|e| {
+        format!(
+            "cannot lock {}: {}",
+            display_safe(&lock_path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(file)
+}
+
 /// The declaration `omp_extension_body` rewrites. A file still carrying it was
 /// written before the rule existed (or by a template copy) and must not be
 /// treated as current: the fingerprint covers the template *and* the rule, so a
@@ -477,6 +526,9 @@ pub(crate) fn enabled_tools_toml(policy: &crate::policy::ToolPolicy) -> String {
 
 pub fn write_instructions(root: &Path, file_name: &str) -> Result<PathBuf, String> {
     let path = root.join(file_name);
+    // Hold the per-file lock across the read-merge-write so two concurrent
+    // installs/spawns cannot clobber each other's block.
+    let _lock = lock_config(&path, false)?;
     let existing = read_or_empty(&path)?;
     let block = instructions_text();
     let body = if let (Some(start), Some(end)) = (
@@ -690,6 +742,9 @@ pub(crate) fn prime_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, 
             )
         })?;
     }
+    // User-level file shared by every project: a global lock serialises the
+    // read-merge-write across processes.
+    let _lock = lock_config(&file, true)?;
     let existing = read_or_empty(&file)?;
     let body = merge_prime_settings(&existing, &mx_s).map_err(|e| {
         format!(
@@ -909,6 +964,8 @@ pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, Stri
             )
         })?;
     }
+    // Project file: sidecar lock guards the read-merge-write.
+    let _lock = lock_config(&path, false)?;
     let existing = read_or_empty(&path)?;
     let mut parsed = if existing.trim().is_empty() {
         Json::Object(Vec::new())
@@ -1002,6 +1059,8 @@ fn trust_freepi_project_in(agent_dir: &Path, root: &Path) -> Result<PathBuf, Str
         .unwrap_or_else(|_| root.to_path_buf())
         .display()
         .to_string();
+    // User-level trust store shared across projects: global lock.
+    let _lock = lock_config(&path, true)?;
     let existing = read_or_empty(&path)?;
     let mut parsed = if existing.trim().is_empty() {
         Json::Object(Vec::new())
@@ -1083,6 +1142,8 @@ pub(crate) fn write_freebuff_mcp_config(root: &Path, mx: &str) -> Result<PathBuf
             )
         })?;
     }
+    // Project file: sidecar lock guards the read-merge-write.
+    let _lock = lock_config(&path, false)?;
     let existing = read_or_empty(&path)?;
     let mut parsed = if existing.trim().is_empty() {
         Json::Object(Vec::new())
@@ -1199,7 +1260,7 @@ pub(crate) fn mcp_wiring_path(
 /// Merge an `mx` server into an `mcpServers` document, keeping every other
 /// server and top-level key. The file is user-owned, so invalid JSON is
 /// reported instead of replaced.
-fn merge_mcp_server(path: &Path, entry: Json) -> Result<PathBuf, String> {
+fn merge_mcp_server(path: &Path, user_level: bool, entry: Json) -> Result<PathBuf, String> {
     if let Some(dir) = path.parent() {
         crate::util::ensure_dir(dir).map_err(|e| {
             format!(
@@ -1209,6 +1270,9 @@ fn merge_mcp_server(path: &Path, entry: Json) -> Result<PathBuf, String> {
             )
         })?;
     }
+    // Hold the per-file lock (global for a user-level file) across the
+    // read-merge-write so concurrent spawns cannot lose each other's entry.
+    let _lock = lock_config(path, user_level)?;
     let existing = read_or_empty(path)?;
     let mut parsed = if existing.trim().is_empty() {
         Json::Object(Vec::new())
@@ -1282,7 +1346,7 @@ fn fx_mcp_entry(mx: &str) -> Json {
 /// servers need an interactive approval, and the global file wins a name
 /// collision, so the worker entry belongs here.
 pub(crate) fn fx_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
-    let file = merge_mcp_server(&fx_mcp_path()?, fx_mcp_entry(&ctx.mx()))?;
+    let file = merge_mcp_server(&fx_mcp_path()?, true, fx_mcp_entry(&ctx.mx()))?;
     Ok(McpSetup {
         args: vec![],
         files: vec![file],
@@ -1305,6 +1369,7 @@ fn jcode_mcp_entry(mx: &str) -> Json {
 pub(crate) fn jcode_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup, String> {
     let file = merge_mcp_server(
         &ctx.root.join(".jcode").join("mcp.json"),
+        false,
         jcode_mcp_entry(&ctx.mx()),
     )?;
     Ok(McpSetup {
@@ -1469,6 +1534,8 @@ pub(crate) fn write_opencode_config(
             display_safe(&e.to_string(), false)
         )
     })?;
+    // Project file: sidecar lock guards the read-merge-write.
+    let _lock = lock_config(file, false)?;
     let existing = read_or_empty(file)?;
     let body = merge_opencode_config(&existing, opencode_mcp_entry(mx, root, dir))?;
     atomic_write(file, &body).map_err(|e| {
@@ -1523,7 +1590,7 @@ pub(crate) fn unharnessed_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpS
     let file = ctx.dir.join(".unharnessed").join("settings.json");
     let args = identity_args(ctx.root, ctx.worker, ctx.parent, ctx.socket);
     let entry = unharnessed_mcp_entry(&ctx.mx(), &args);
-    let path = merge_mcp_server(&file, entry)?;
+    let path = merge_mcp_server(&file, false, entry)?;
     Ok(McpSetup {
         args: vec![],
         files: vec![path],
@@ -1824,6 +1891,8 @@ pub(crate) fn install_for_kind(
         "claude" => {
             let file = root.join(".mcp.json");
             let mx = mx_binary().display().to_string();
+            // Project file: sidecar lock guards the read-merge-write.
+            let _lock = lock_config(&file, false)?;
             let existing = read_or_empty(&file)?;
             let body = merge_mcp_servers_json(
                 &existing,
@@ -1864,6 +1933,8 @@ pub(crate) fn install_for_kind(
                     display_safe(&e.to_string(), false)
                 )
             })?;
+            // User-level file shared across projects: global lock.
+            let _lock = lock_config(&file, true)?;
             let existing = read_or_empty(&file)?;
             let mx = mx_binary().display().to_string();
             let body = merge_prime_settings(&existing, &mx)?;
@@ -1893,6 +1964,8 @@ pub(crate) fn install_for_kind(
                 TOOL_TIMEOUT_SEC,
                 enabled_tools_toml(&crate::policy::ToolPolicy::all()),
             );
+            // Global Codex config shared by every session: global lock.
+            let _lock = lock_config(&config, true)?;
             let existing = read_or_empty(&config)?;
             // `developer_instructions` is a ROOT key: it must appear before the
             // first [table], otherwise TOML binds it to that table and Codex
@@ -1970,13 +2043,13 @@ pub(crate) fn install_for_kind(
             // prompt.
             let mx = mx_binary().display().to_string();
             let entry = fx_mcp_entry(&mx);
-            let mcp_file = merge_mcp_server(&fx_mcp_path()?, entry)?;
+            let mcp_file = merge_mcp_server(&fx_mcp_path()?, true, entry)?;
             install_result(root, vec![mcp_file], "AGENTS.md")
         }
         "jcode" => {
             let mx = mx_binary().display().to_string();
             let entry = jcode_mcp_entry(&mx);
-            let mcp_file = merge_mcp_server(&root.join(".jcode").join("mcp.json"), entry)?;
+            let mcp_file = merge_mcp_server(&root.join(".jcode").join("mcp.json"), false, entry)?;
             install_result(root, vec![mcp_file], "AGENTS.md")
         }
         "opencode" => {
@@ -1999,7 +2072,7 @@ pub(crate) fn install_for_kind(
             let mx = mx_binary().display().to_string();
             let args = vec!["mcp".to_string(), "--root".to_string(), root.display().to_string()];
             let entry = unharnessed_mcp_entry(&mx, &args);
-            let path = merge_mcp_server(&file, entry)?;
+            let path = merge_mcp_server(&file, false, entry)?;
             // Unharnessed discovers AGENTS.md, which carries the brief.
             install_result(root, vec![path], "AGENTS.md")
         }
@@ -2079,7 +2152,7 @@ mod tests {
             r#"{"mcpServers":{"other":{"command":"/bin/true"}},"keep":1}"#,
         )
         .unwrap();
-        merge_mcp_server(&path, entry).unwrap();
+        merge_mcp_server(&path, true, entry).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed = Json::parse(&text).unwrap();
         let top = parsed.as_object().unwrap();
