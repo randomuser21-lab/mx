@@ -204,7 +204,7 @@ impl Tmux {
                 o.status.success()
                     && String::from_utf8_lossy(&o.stdout)
                         .lines()
-                        .any(|l| l.rsplit('\t').next().map(str::trim) == Some("0"))
+                        .any(|l| l.trim() == "0")
             })
             .unwrap_or(false)
     }
