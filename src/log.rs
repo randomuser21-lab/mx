@@ -121,7 +121,9 @@ pub fn warning(scope: &str, message: &str) {
 /// Unlike `mx.log` (per project, and only written once the project has a state
 /// directory), this lives under `state_home()` and is always written: it is the
 /// audit trail the user reads to see what mx was asked to do, in every project,
-/// and what went wrong.
+/// and what went wrong. "Always" is per invocation; like `mx.log` the file is
+/// rotated to `history.log.1` once it reaches the 1 MiB cap (`MAX_BYTES`), so
+/// only the current and previous file are kept.
 pub fn history_path() -> PathBuf {
     crate::util::state_home().join("history.log")
 }
