@@ -755,7 +755,7 @@ pub struct Vars<'a> {
     /// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), for the `{runtime}` placeholder; mask the sockets that live there with `{runtime}`.
     pub runtime: &'a str,
     /// Shared objective slug, empty when the worker belongs to no objective.
-    /// `brief` is a pure function, so the file is read by the caller and the
+    /// `brief` is deterministic given vars+policy, so the file is read by the caller and the
     /// two halves are passed in here.
     pub objective: &'a str,
     /// The objective document, already truncated. Empty when absent.
