@@ -44,7 +44,9 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let started = std::time::Instant::now();
-    let args: Vec<String> = env::args().skip(1).collect();
+    // args_os, not args: a path or worker name carrying non-UTF8 bytes makes
+    // args() panic before dispatch. Lossy conversion keeps mx running.
+    let args: Vec<String> = env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     // One history line per invocation: the audit trail of every tool launched
     // through mx, in every project. The matching `exit` line carries the code
     // and duration, so a report can pair a call with its outcome.
