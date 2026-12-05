@@ -159,6 +159,18 @@ fn append(path: &Path, line: &str) {
 }
 
 fn append_limited(path: &Path, line: &str, limit: u64) {
+    // Rotation and the append are one critical section. Without a lock, a
+    // concurrent appender that opened `path` before the rename keeps writing to
+    // the now-renamed inode: its lines land in `mx.log.1` and vanish from
+    // `mx log`. The lock lives on a sidecar file that is never renamed, so
+    // every process serialises on the same inode regardless of the rotation.
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(lock_path(path));
+    if let Ok(ref file) = lock {
+        let _ = crate::registry::lock_file(file);
+    }
     // Rotation keeps the log bounded without a daemon: the previous file is
     // one rename away, and losing the oldest lines is the right trade for a
     // diagnostics trail. No fsync: a log line is not worth stalling the
@@ -176,6 +188,14 @@ fn append_limited(path: &Path, line: &str, limit: u64) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(line.as_bytes());
     }
+}
+
+/// The sidecar lock path for `path`: never renamed, so it is a stable rendezvous
+/// for every process appending to the same log.
+fn lock_path(path: &Path) -> PathBuf {
+    let mut locked = path.as_os_str().to_owned();
+    locked.push(".lock");
+    PathBuf::from(locked)
 }
 
 /// The last `lines` entries, oldest first.
