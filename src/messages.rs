@@ -196,12 +196,6 @@ pub(crate) fn maildrop_path_into(worker: &Worker, out: &mut PathBuf) {
 /// rule the status-channel merge applies. Only a complete pass concludes a
 /// recipient is gone and drops the line.
 pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize {
-    // Two hosts (dashboard plus a CLI) must not deliver the same line twice.
-    // A read-only caller cannot take the lock, and has no queue of its own to
-    // drain, so it simply skips.
-    let Ok(_lock) = crate::registry::lock(root) else {
-        return 0;
-    };
     let mut delivered = 0;
     // The loop below binds a local `complete` (byte count of whole lines), so
     // keep the "is this the whole registry" flag under its own name.
@@ -215,6 +209,14 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
     // `PathBuf` per worker.
     let mut path = PathBuf::new();
     for (index, worker) in workers.iter().enumerate() {
+        // Two hosts (dashboard plus a CLI) must not deliver the same line
+        // twice, so the lock is taken per worker rather than held across the
+        // whole sweep: a slow multi-worker drain must not block a concurrent
+        // spawn/kill/list/save for up to 10 s. A read-only caller cannot take
+        // the lock, and has no queue of its own to drain, so it skips.
+        let Ok(_lock) = crate::registry::lock(root) else {
+            continue;
+        };
         let mut delivered_here = 0usize;
         maildrop_path_into(worker, &mut path);
         // The common case is no queue at all, so the cheap existence check
