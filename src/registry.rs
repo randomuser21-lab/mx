@@ -662,18 +662,28 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
     // no ordering of the records at all.
     slots.extend(parsed_new);
     let total = slots.len();
-    // Rank of each slot in that index space, or `None` for a previous slot
-    // whose file is gone this pass (it must not be emitted). Every file the
-    // scan saw was pushed to `ranked` exactly once, so this is a fill.
-    let mut rank_of: Vec<Option<(u8, u8, u64)>> = vec![None; total];
-    for (rank, at) in &ranked {
-        rank_of[*at] = Some(*rank);
-    }
-    // One record per name, kept at its best-ranked slot. The previous order is
-    // the output order, so the first slot of a name that carries the best rank
-    // is the one emitted; names are compared through a map, never sorted. The
-    // block ends the shared borrows of `slots` before the records move out.
-    let order: Vec<usize> = {
+    // Steady state: every slot is still on disk (`ranked.len() == total`) and
+    // nothing was parsed this pass (`total == frozen`, since `parsed_new` was
+    // just extended in). The previous list is already deduplicated, so its
+    // unique-name slots are the output order as-is: skip the rank_of/best/
+    // emitted scaffolding and its three O(registry) allocations on every 2 s
+    // refresh. A vanished file or a parsed record falls through to the general
+    // path, which is also what a duplicate name needs.
+    let order: Vec<usize> = if total == frozen && ranked.len() == total {
+        (0..total).collect()
+    } else {
+        // Rank of each slot in that index space, or `None` for a previous slot
+        // whose file is gone this pass (it must not be emitted). Every file the
+        // scan saw was pushed to `ranked` exactly once, so this is a fill.
+        let mut rank_of: Vec<Option<(u8, u8, u64)>> = vec![None; total];
+        for (rank, at) in &ranked {
+            rank_of[*at] = Some(*rank);
+        }
+        // One record per name, kept at its best-ranked slot. The previous order
+        // is the output order, so the first slot of a name that carries the best
+        // rank is the one emitted; names are compared through a map, never
+        // sorted. The block ends the shared borrows of `slots` before the
+        // records move out.
         let name_of: Vec<&str> = slots
             .iter()
             .map(|s| &*s.as_ref().expect("a filled slot").name)
