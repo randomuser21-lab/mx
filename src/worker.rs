@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+#[derive(Default)]
 pub struct SpawnRequest {
     pub name: String,
     pub harness: String,
@@ -54,35 +55,6 @@ pub struct SpawnRequest {
     /// session kill, a pending spawn's first pass). `spawn` reuses it instead
     /// of running the hook a second time.
     pub hook_args: Option<Vec<String>>,
-}
-
-/// A request with every optional field empty: the spawn a plain CLI call
-/// makes. `Default` keeps the construction sites that only set a handful of
-/// fields from repeating the fifteen-field boilerplate, and a new field
-/// defaults instead of breaking every call site.
-impl Default for SpawnRequest {
-    fn default() -> SpawnRequest {
-        SpawnRequest {
-            name: String::new(),
-            harness: String::new(),
-            task: String::new(),
-            dir: None,
-            resume: false,
-            fresh: false,
-            created: None,
-            orchestrator: None,
-            parent: None,
-            prime_session_file: None,
-            prime_session_id: None,
-            mx_tools: None,
-            objective: String::new(),
-            model: String::new(),
-            memory_mb: None,
-            pending: false,
-            approve_timeout_secs: 0,
-            hook_args: None,
-        }
-    }
 }
 
 pub struct Spawned {
@@ -4739,7 +4711,6 @@ fn deliver_task_by_keys(
     text: &str,
     kind: crate::harness::HarnessKind,
 ) -> Result<Vec<String>, String> {
-    use std::time::Duration;
     wait_for_pane_ready(tmux, session);
     // free-pi's `extended-keys` is set by `configure_session` at launch (it is
     // best-effort and only needs to be on before the TUI paints), so it is not
