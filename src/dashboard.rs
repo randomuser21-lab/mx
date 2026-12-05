@@ -491,7 +491,11 @@ impl RefreshThread {
                                     .workers
                                     .iter()
                                     .zip(old.iter())
-                                    .all(|(a, b)| a.name == b.name && a.status == b.status);
+                                    .all(|(a, b)| {
+                                        a.name == b.name
+                                            && a.status == b.status
+                                            && a.updated == b.updated
+                                    });
                             if !old.is_empty() {
                                 if let Some(recycle) = recycle {
                                     let _ = recycle.try_send(registry::Listing {
