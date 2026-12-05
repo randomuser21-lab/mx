@@ -42,10 +42,11 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
         app.toast = Some((warning, now_secs()));
     }
     let refresh = RefreshThread::start(root.clone(), app.cfg.clone());
+    // Panel plugins run on their own thread: the cache is what keeps that to
+    // one process per plugin per interval, and the thread is what keeps a
+    // hanging plugin off the draw loop. The loop only ever reads `app.panels`.
+    let panels = PanelThread::start(root.clone(), app.cfg.plugins.clone());
     let mut tick = LoopState::new(now_secs());
-    // Panel plugins are the only surface the loop itself runs: the cache is
-    // what keeps that to one process per plugin per interval.
-    let mut panels = crate::plugin::PanelCache::default();
     // The body is a closure only so `?` still returns the loop's error to the
     // teardown below instead of skipping it.
     let result = (|| -> Result<i32, String> {
@@ -54,17 +55,17 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
                 break Ok(0);
             }
             tick.now = now_secs();
-            // Refresh panels only when a frame is due anyway: an idle tick must
-            // not re-fork every panel plugin just because the loop woke up.
+            // Ask the panel thread to refresh only when a frame is due anyway:
+            // an idle tick must not re-fork every panel plugin just because the
+            // loop woke up. The thread coalesces, so a request that piles up
+            // behind a slow panel is dropped, never queued.
             if tick.dirty || tick.refresh_due() {
-                panels.refresh(&root, &app.cfg.plugins);
+                panels.request();
             }
-            // Copy only when a panel actually changed: an idle tick must not
-            // allocate a fresh vector for the painter to read.
-            if app.panels.len() != panels.data().len()
-                || app.panels.iter().zip(panels.data()).any(|(a, b)| a != b)
-            {
-                app.panels = panels.data().to_vec();
+            // Absorb whatever the panel thread has produced. The paint path
+            // only ever reads `app.panels`, so a hanging plugin can no longer
+            // stall the draw loop.
+            if panels.drain(&mut app) {
                 // A panel that changed is a frame input like any other: the
                 // compose is skipped on an idle tick, so mark it here.
                 tick.dirty = true;
@@ -102,9 +103,10 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
             }
         }
     })();
-    // Dropping the refresh handle ends the helper's `recv`, so the thread
-    // exits before the terminal is restored.
+    // Dropping the refresh and panel handles ends their helpers' `recv`, so the
+    // threads exit before the terminal is restored.
     drop(refresh);
+    drop(panels);
     terminal.leave_raw();
     result
 }
@@ -533,6 +535,82 @@ impl Drop for RefreshThread {
         // so `q` froze instead of leaving.
         self.request_tx.take();
         self.recycle_tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// What the UI asks the panel helper to do.
+struct PanelMsg;
+
+/// The panel helper: one thread that owns the [`crate::plugin::PanelCache`] and
+/// runs the panel plugins, so the draw loop never blocks on one that hangs.
+///
+/// This is the same shape as [`RefreshThread`]: the dashboard asks for a
+/// refresh and keeps drawing the panels it already has until the answer
+/// arrives. The cache and the per-plugin interval are unchanged, so the visible
+/// behaviour is identical — a panel is still run at most once per interval, and
+/// a plugin that is not due is never re-forked. The only difference is *where*
+/// `run_panel` runs: on this thread, never on the paint path.
+struct PanelThread {
+    request_tx: Option<std::sync::mpsc::Sender<PanelMsg>>,
+    result_rx: std::sync::mpsc::Receiver<Vec<crate::plugin::PanelData>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PanelThread {
+    fn start(root: PathBuf, plugins: crate::plugin::Registry) -> Self {
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<PanelMsg>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<Vec<crate::plugin::PanelData>>();
+        let handle = std::thread::spawn(move || {
+            let mut panels = crate::plugin::PanelCache::default();
+            while request_rx.recv().is_ok() {
+                panels.refresh(&root, &plugins);
+                // Send the cache back so the loop can absorb it. A send error
+                // means the dashboard is gone: stop.
+                if result_tx.send(panels.data().to_vec()).is_err() {
+                    break;
+                }
+                // Coalesce whatever piled up while this refresh ran: a request
+                // already superseded by a newer one is dropped here, so a slow
+                // panel never builds a backlog the loop has to drain.
+                while request_rx.try_recv().is_ok() {}
+            }
+        });
+        Self {
+            request_tx: Some(request_tx),
+            result_rx,
+            handle: Some(handle),
+        }
+    }
+
+    /// Ask for a refresh. The helper coalesces, so this never blocks.
+    fn request(&self) {
+        let _ = self.request_tx.as_ref().map(|tx| tx.send(PanelMsg));
+    }
+
+    /// Apply every answer waiting on the channel. Returns whether any panel
+    /// actually changed, so the caller can mark the frame due.
+    fn drain(&self, app: &mut App) -> bool {
+        let mut changed = false;
+        while let Ok(data) = self.result_rx.try_recv() {
+            if app.panels.len() != data.len()
+                || app.panels.iter().zip(data.iter()).any(|(a, b)| a != b)
+            {
+                app.panels = data;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+impl Drop for PanelThread {
+    fn drop(&mut self) {
+        // Same ordering as `RefreshThread`: drop the sender first so the
+        // helper's `recv()` ends, then join.
+        self.request_tx.take();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
