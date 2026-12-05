@@ -736,7 +736,14 @@ pub(crate) fn read_channel(
         last_line: number - 1,
     };
     if persist {
-        save_cursor(root, cursor_file, end)?;
+        if let Err(e) = save_cursor(root, cursor_file, end) {
+            // A read that succeeded must not become a hard error because the
+            // cursor could not be written (disk full, read-only FS). Degrade
+            // soft, exactly as the lock-failure path above: keep the lines,
+            // leave the cursor unchanged so they replay next time.
+            persist = false;
+            warnings.push(format!("cursor not saved: {}", display_safe(&e, false)));
+        }
     }
     let skipped = lines.iter().filter(|line| line.parsed.is_none()).count();
     Ok(Outcome {
