@@ -1745,7 +1745,29 @@ pub(crate) fn merge_prime_settings(existing: &str, mx: &str) -> Result<String, S
 }
 
 pub(crate) fn toml_string(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    // Escape `\`, `"`, and every control character. TOML forbids raw control
+    // chars (U+0000–U+001F, U+007F) in basic strings, and a raw newline would
+    // terminate the value and inject arbitrary keys. `\b`, `\t`, `\n`, `\f`,
+    // `\r` have short escapes; the rest use `\uXXXX`.
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{08}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Write the integration into the harness's own configuration, so `mx` is
@@ -2832,6 +2854,24 @@ mod tests {
         let note = prompt_note();
         assert!(!note.contains('\n'), "{note}");
         assert!(!note.contains('\r'), "{note}");
+    }
+
+    /// A path or socket may legally contain a newline or control char on Linux.
+    /// Left raw it would terminate the TOML basic string and inject keys, so
+    /// `toml_string` must escape it.
+    #[test]
+    fn toml_string_escapes_newlines_and_control_chars() {
+        assert_eq!(toml_string("a\nb"), "\"a\\nb\"");
+        assert_eq!(toml_string("a\rb"), "\"a\\rb\"");
+        assert_eq!(toml_string("a\tb"), "\"a\\tb\"");
+        assert_eq!(toml_string("a\u{0c}b"), "\"a\\fb\"");
+        assert_eq!(toml_string("a\u{08}b"), "\"a\\bb\"");
+        // Other control chars use the \uXXXX form; no raw newline survives.
+        assert_eq!(toml_string("a\u{01}b"), "\"a\\u0001b\"");
+        assert!(!toml_string("k = 1\ninject = 2").contains('\n'));
+        // Nominal values are unchanged.
+        assert_eq!(toml_string("/plain/path"), "\"/plain/path\"");
+        assert_eq!(toml_string("a\\\"b"), "\"a\\\\\\\"b\"");
     }
 
     /// The decision rule is the one thing every surface must state identically:
