@@ -392,17 +392,8 @@ impl Server {
     fn spawn_team(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let workers = array_arg(args, "workers")?;
         let mut object = Vec::new();
-        if let Some(value) = args.and_then(|a| obj_get(a, "objective")) {
-            object.push(("objective".to_string(), value.clone()));
-        }
-        if let Some(value) = args.and_then(|a| obj_get(a, "directory")) {
-            object.push(("directory".to_string(), value.clone()));
-        }
-        if let Some(value) = args.and_then(|a| obj_get(a, "mx_tools")) {
-            object.push(("mx_tools".to_string(), value.clone()));
-        }
-        if let Some(value) = args.and_then(|a| obj_get(a, "harness")) {
-            object.push(("harness".to_string(), value.clone()));
+        for key in ["objective", "directory", "mx_tools", "harness"] {
+            push_opt(&mut object, args, key);
         }
         object.push(("workers".to_string(), Value::Array(workers.to_vec())));
         // Streaming budget. Absent means "start everyone at once", which is
@@ -1026,6 +1017,13 @@ fn write_response(response: Option<&str>) -> Result<(), String> {
 
 fn obj_get<'a>(obj: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
     obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+/// Copy `key` from `args` into `object` when present, preserving order.
+fn push_opt(object: &mut Vec<(String, Value)>, args: Option<&[(String, Value)]>, key: &str) {
+    if let Some(value) = args.and_then(|a| obj_get(a, key)) {
+        object.push((key.to_string(), value.clone()));
+    }
 }
 
 /// Required array argument. Returns the elements so a caller can turn each
