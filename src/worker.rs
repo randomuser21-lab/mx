@@ -3354,7 +3354,7 @@ pub fn broadcast(
                     // One target at a time per thread: the queue, not the
                     // thread count, decides who sends next.
                     let next = {
-                        let mut q = queue.lock().unwrap();
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         q.pop().map(|w| {
                             let from = caller.to_string();
                             (w, from)
@@ -3362,11 +3362,11 @@ pub fn broadcast(
                     };
                     let Some((w, from)) = next else { break };
                     let outcome = send_as(root, &w.name, &from, message);
-                    collected.lock().unwrap().push((w.name.clone(), outcome));
+                    collected.lock().unwrap_or_else(|e| e.into_inner()).push((w.name.clone(), outcome));
                 });
             }
         });
-        collected.into_inner().unwrap()
+        collected.into_inner().unwrap_or_else(|e| e.into_inner())
     };
     for (name, outcome) in results {
         match outcome {
