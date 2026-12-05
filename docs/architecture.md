@@ -1,6 +1,6 @@
 # Architecture
 
-mx is a dependency-free Rust binary (~33k lines across `src/`, plus a ~6.9k-line
+mx is a dependency-free Rust binary (~37k lines across `src/`, plus a ~9.1k-line
 integration suite) that starts and supervises coding harnesses in tmux and
 renders a dashboard above them. This page is the map: read the flow, then only
 the module your task names. You should not need to read a source file end to
@@ -57,33 +57,35 @@ around the function, not the file.
 
 | Module | ~Lines | Owns | Read when |
 |---|---:|---|---|
-| `src/main.rs` | 660 | argv, global options, dispatch, the `mx install`/`restore`/`mcp install` entry points | adding or changing a command, flag, or top-level flow |
-| `src/commands.rs` | 3023 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install | changing what a CLI command does after dispatch |
-| `src/help.rs` | 946 | the static help pages and `command_help` path map; they answer before config loads | adding a command's `--help`, or fixing what an option list promises |
-| `src/skill.rs` | 49 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
-| `src/dashboard.rs` | 760 | the dashboard loop: refresh thread, recycle channel, preview timing, key/action bridge | changing what a tick does or how the list is refreshed |
-| `src/tui.rs` | 2516 | dashboard `App` state, `handle_key`, filter/confirm/new/log screens, preview scroll | changing keys, state, or screen flow |
-| `src/tui/paint.rs` | 1521 | `compose`/`paint`, every row and overlay painter, `Frame` diffing | changing the dashboard layout or styling |
-| `src/term.rs` | 647 | raw `/dev/tty`: ioctl size, `poll` wait, ANSI/width handling | changing terminal input and output |
-| `src/worker.rs` | 3643 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; lock-free send for a read-only caller; caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
-| `src/registry.rs` | 2637 | `Worker` record, JSON store, flock, tree order, legacy records, status channels | changing the record shape, listing, ordering, persistence, or self-reports |
-| `src/backend.rs` | 121 | the session-backend contract: `Backend` (24 methods) plus `PaneInfo`, object-safe and `Send + Sync` | adding a backend, or changing what the lifecycle may ask of one |
-| `src/tmux.rs` | 829 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint; `impl Backend for Tmux` | changing how mx talks to tmux; never call tmux elsewhere |
-| `src/config.rs` | 2272 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, built-in harnesses | adding an arg, placeholder, or config key |
-| `src/harness.rs` | 1120 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source, task delivery, login marker | adding a built-in harness or changing what one of them needs at launch |
-| `src/mcp.rs` | 1354 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
-| `src/feedback.rs` | 532 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
-| `src/mcpconfig.rs` | 2891 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
-| `src/policy.rs` | 448 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
-| `src/inbox.rs` | 1064 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor, path-safe channel names | changing worker reporting or cursor semantics |
-| `src/messages.rs` | 835 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a read-only sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
-| `src/feed.rs` | 463 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |
-| `src/objective.rs` | 209 | shared objective document: slug, `.mx/objectives/<slug>.md`, bounded brief text | changing how a team shares one goal |
-| `src/prime.rs` | 806 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
-| `src/util.rs` | 1184 | slug, fnv1a, atomic write (mode-preserving), shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
-| `src/master.rs` | 369 | `mx master`: cross-project browser over the global store (`state_home()/projects`), grouped by the store key of each record's project root (resolved from its `dir`, so a `--directory` worker lands under its own project); `--list`/`--json` and a re-exec selector | adding or changing the master view |
-| `src/log.rs` | 284 | the project diagnostics log: `.mx/mx.log`, one line per event, 1 MiB rotation, `mx log` reader | adding a failure path that must survive the session, or changing the log format |
-| `tests/` | 6892 | fake tmux `PATH` shim (`common/mod.rs`), argv/JSON contract, end-to-end command tests (`lifecycle`, `team`, `prime`, `policy`, `inbox`, `sanitize`, `install`, `mcp`, ...) | changing any argv, env var, launch flag, or JSON shape |
+| `src/main.rs` | 724 | argv, global options, dispatch, the `mx install`/`restore`/`mcp install` entry points | adding or changing a command, flag, or top-level flow |
+| `src/commands.rs` | 3698 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install | changing what a CLI command does after dispatch |
+| `src/help.rs` | 1099 | the static help pages and `command_help` path map; they answer before config loads | adding a command's `--help`, or fixing what an option list promises |
+| `src/skill.rs` | 53 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
+| `src/dashboard.rs` | 952 | the dashboard loop: refresh thread, recycle channel, key/action bridge | changing what a tick does or how the list is refreshed |
+| `src/tui.rs` | 2254 | dashboard `App` state, `handle_key`, filter/confirm/new/log screens | changing keys, state, or screen flow |
+| `src/tui/paint.rs` | 1547 | `compose`/`paint`, every row and overlay painter, `Frame` diffing | changing the dashboard layout or styling |
+| `src/term.rs` | 737 | raw `/dev/tty`: ioctl size, `poll` wait, ANSI/width handling | changing terminal input and output |
+| `src/worker.rs` | 5215 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; lock-free send for a read-only caller; caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
+| `src/registry.rs` | 2894 | `Worker` record, JSON store, flock, tree order, legacy records, status channels | changing the record shape, listing, ordering, persistence, or self-reports |
+| `src/backend.rs` | 120 | the session-backend contract: `Backend` (24 methods) plus `PaneInfo`, object-safe and `Send + Sync` | adding a backend, or changing what the lifecycle may ask of one |
+| `src/tmux.rs` | 969 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint; `impl Backend for Tmux` | changing how mx talks to tmux; never call tmux elsewhere |
+| `src/config.rs` | 2315 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, built-in harnesses | adding an arg, placeholder, or config key |
+| `src/harness.rs` | 1155 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source, task delivery, login marker | adding a built-in harness or changing what one of them needs at launch |
+| `src/mcp.rs` | 1549 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
+| `src/feedback.rs` | 528 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
+| `src/mcpconfig.rs` | 3271 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
+| `src/policy.rs` | 521 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
+| `src/plugin.rs` | 984 | the plugin contract: manifest model (`Plugin`, `Kind`, `Hooks`), validation, and the global-then-project on-disk load order | adding or changing a plugin, hook, or manifest field |
+| `src/lock.rs` | 486 | `mx lock`: a named, N-token advisory lock with a FIFO wait queue over `flock`ed slots under `.mx/locks/` | changing lock acquisition, release, or the `mx lock` surface |
+| `src/inbox.rs` | 1307 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor, path-safe channel names | changing worker reporting or cursor semantics |
+| `src/messages.rs` | 995 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a read-only sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
+| `src/feed.rs` | 490 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |
+| `src/objective.rs` | 220 | shared objective document: slug, `.mx/objectives/<slug>.md`, bounded brief text | changing how a team shares one goal |
+| `src/prime.rs` | 842 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
+| `src/util.rs` | 1292 | slug, fnv1a, atomic write (mode-preserving), shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
+| `src/master.rs` | 402 | `mx master`: cross-project browser over the global store (`state_home()/projects`), grouped by the store key of each record's project root (resolved from its `dir`, so a `--directory` worker lands under its own project); `--list`/`--json` and a re-exec selector | adding or changing the master view |
+| `src/log.rs` | 311 | the project diagnostics log: `.mx/mx.log`, one line per event, 1 MiB rotation, `mx log` reader | adding a failure path that must survive the session, or changing the log format |
+| `tests/` | 9092 | fake tmux `PATH` shim (`common/mod.rs`), argv/JSON contract, end-to-end command tests (`lifecycle`, `team`, `prime`, `policy`, `inbox`, `sanitize`, `install`, `mcp`, ...) | changing any argv, env var, launch flag, or JSON shape |
 | `tools/mx-omp.ts`, `tools/mx-pi.ts` | - | extension templates embedded with `include_str!` | changing native OMP/Pi tools; keep `__MX_BIN__` semantics |
 
 Dependency shape: `util` and `term` are leaves; `help` and `skill` are leaves
@@ -121,6 +123,8 @@ module should import `main`. A few intentional cross-edges exist (`config`
 | Change Prime | `src/prime.rs` | `docs/prime-sessions.md` | prime tests |
 | Add a logged failure or warning | `src/log.rs` `error`/`warning` | the failing call site in `src/commands.rs`, `src/mcp.rs`, `src/worker.rs` | the log integration test |
 | Change install/wiring | `src/mcpconfig.rs` | help text; never test against real global config (`mx install`, `mx mcp install`) | mcpconfig tests |
+| Add or change a plugin, hook, or manifest field | `src/plugin.rs` | the dashboard plugin panels in `src/tui.rs`/`src/tui/paint.rs` | plugin tests |
+| Change `mx lock` or advisory locking | `src/lock.rs` | the call site that needs the lock | lock tests |
 
 ## The dashboard
 
@@ -171,7 +175,7 @@ repaint what did not change.
   selection follows the same record or snaps into the shown set, and a
   filtered row whose parent is hidden becomes a root-level row
   (`tree_rows_filtered`) instead of drawing a guide to nowhere. An empty
-  result clears the preview and shows a hint instead of wedging it. The
+  result shows a hint instead of wedging the list. The
   per-tick `snap_selection` costs one comparison in that state: it only walks
   a shown set when a filter is applied.
 - **Unread is measured, not guessed.** A worker reports through two
@@ -186,8 +190,8 @@ repaint what did not change.
   count it has already displayed). `unread_for` is their difference, so the
   badge is a subtraction at paint time and `compose` still touches no
   filesystem. A worker starts at zero read lines — the dashboard has displayed
-  nothing yet, so everything its channels hold is unread — and the preview
-  raises `seen` to `feed` for the worker it displays, the way opening an inbox
+  nothing yet, so everything its channels hold is unread — and attaching to a
+  worker raises `seen` to `feed` for it, the way opening an inbox
   clears its unread count. The row shows `•N`, capped at `•9999+` so a long
   history cannot crowd out the name. The budget is asserted, not argued:
   `Counter::cost` records what the last pass did — one `stat` per channel, one
@@ -215,27 +219,6 @@ repaint what did not change.
   between refreshes. Both are kept small on purpose — a `Worker` is 256 bytes
   of struct with every text field boxed, and the memo is a key-sorted `Vec`
   rather than a `HashMap`.
-- **Preview capture follows output, off the draw thread.** The refresh pass
-  already reads every pane's `window_activity` in its one `list-panes -a`
-  sweep, and the preview reads the selected session's stamp from that snapshot
-  instead of forking `tmux::activity` once a tick. When the stamp moved, or a
-  slow resync (`PREVIEW_RESYNC`, since the stamp has one-second resolution) is
-  due, the loop *asks* the helper thread for the capture and keeps the text it
-  already has: the fork and the ~30 ms tmux round trip happen there, never
-  between a keystroke and the frame it should paint. The reply carries its
-  session, so an answer a newer request superseded is dropped, and
-  `App.preview_pending` keeps one request in flight at a time.
-- **The capture is the scrollback; the pane is a window on it.** `App.preview`
-  holds the whole sanitized capture (the last `PREVIEW_CAPTURE_LINES`, 200, of
-  the session), not the lines that fit. `preview_scroll` counts back from
-  the tail — zero is follow mode — so a parked view keeps the same text under it
-  when new output arrives (`after_capture` grows the offset by the lines the
-  capture gained), and only a view already at the tail rides the new output.
-  The painter windows the buffer with `preview_plan`, which both `draw_preview`
-  and the key handler call, so a scroll key can never park past the end. Page
-  keys move a page, `home`/`end` jump to the oldest line and back to the live
-  tail, and the head row reports `lines 25-48 of 120` while the view is parked.
-  Scrolling never re-captures: it moves an offset.
 - **Low-cardinality record text is shared.** `harness`, `status`, `socket`
   and `model` are `Arc<str>` interned through `registry::intern`, so
   2000 records that all say `running` hold one allocation between them rather
@@ -266,7 +249,7 @@ the worker count; `compose` stays flat (~3-4 ms) from 8 to 1000 workers.
 Measured resident set and CPU over a 20 s run, debug build, 150x40 pty, fake
 tmux on `PATH`, same project for both binaries, median of three runs. `main`
 is the dashboard before record recycling; `this tree` adds record recycling,
-the slimmer memo and records, the activity-gated preview, the browse filter,
+the slimmer memo and records, the browse filter,
 the unread badge and the log overlay:
 
 | workers | main RSS / CPU | this tree RSS / CPU |
