@@ -1439,12 +1439,6 @@ fn spawn_hook_args(p: &Plugin, ctx: &crate::harness::HarnessCtx) -> Result<Vec<S
     parse_hook_args(line.trim(), "spawn", &p.name)
 }
 
-/// The spawn hook's argv for one request, or `None` when no plugin named after
-/// the harness declares `[hooks.spawn]`.
-///
-/// Called before the registry lock is taken: the hook is an external process
-/// and must never run inside the spawn transaction. An unknown harness keeps
-/// the error the spawn body raises for it, so the hook stays silent here.
 /// Whether a spawn hook would run for this request. `spawn_hook_args_for`
 /// resolves the same harness; `spawn` asks here so the cheap validation can
 /// reject a doomed request before the hook's side effects happen.
@@ -1455,6 +1449,12 @@ fn spawn_hook_declared(cfg: &Config, request: &SpawnRequest) -> bool {
     }
 }
 
+/// The spawn hook's argv for one request, or `None` when no plugin named after
+/// the harness declares `[hooks.spawn]`.
+///
+/// Called before the registry lock is taken: the hook is an external process
+/// and must never run inside the spawn transaction. An unknown harness keeps
+/// the error the spawn body raises for it, so the hook stays silent here.
 fn spawn_hook_args_for(
     cfg: &Config,
     root: &Path,
