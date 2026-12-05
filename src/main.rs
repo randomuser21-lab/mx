@@ -141,7 +141,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         println!("mx {}", util::version());
         return Ok(0);
     }
-    let (mut root_arg, mut socket_arg, mut rest) = extract_globals(&args)?;
+    let Globals {
+        root: mut root_arg,
+        socket: mut socket_arg,
+        mut rest,
+    } = extract_globals(&args)?;
     // Also answer after the global options, the way --help does: the help
     // page lists --version beside --root and --socket, and a user typing
     // `mx --root DIR --version` should not get "unknown command".
@@ -583,7 +587,11 @@ pub fn project_socket(root: &Path) -> String {
     format!("mx-{}-{:08x}", name, hash as u32)
 }
 
-type Globals = (Option<String>, Option<String>, Vec<String>);
+struct Globals {
+    root: Option<String>,
+    socket: Option<String>,
+    rest: Vec<String>,
+}
 
 fn extract_globals(args: &[String]) -> Result<Globals, String> {
     let mut root = None;
@@ -642,7 +650,7 @@ fn extract_globals(args: &[String]) -> Result<Globals, String> {
             }
         }
     }
-    Ok((root, socket, rest))
+    Ok(Globals { root, socket, rest })
 }
 
 fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
