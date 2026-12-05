@@ -3079,6 +3079,30 @@ pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) 
     let mut lines = existing.lines().peekable();
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
+        let drop_di = !skipping_mx
+            && (trimmed.split('=').next().map(str::trim) == Some("developer_instructions")
+                || trimmed.contains("mcp_servers.mx.developer_instructions"));
+        // Track multi-line TOML values ("""…""" / '''…''') for ANY key, not
+        // just developer_instructions. A `[mcp_servers.mx]` line inside a
+        // multi-line string must not be mistaken for a table header, or the
+        // rewrite drops everything down to the next real header and corrupts
+        // the file.
+        if let Some(rest) = trimmed.split_once('=').map(|(_, v)| v.trim_start()) {
+            if rest.starts_with("\"\"\"") || rest.starts_with("'''") {
+                let delim = &rest[..3];
+                let closed = rest.len() > 3 && rest[3..].contains(delim);
+                if !closed {
+                    for next in lines.by_ref() {
+                        if !skipping_mx && !drop_di {
+                            kept.push(next.to_string());
+                        }
+                        if next.contains(delim) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if trimmed.starts_with('[') {
             skipping_mx = is_mx_server_table(trimmed);
             if !skipping_mx && first_table.is_none() {
@@ -3090,27 +3114,7 @@ pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) 
             kept.push(line.to_string());
             continue;
         }
-        if skipping_mx {
-            continue;
-        }
-        if trimmed.starts_with("developer_instructions")
-            || trimmed.contains("mcp_servers.mx.developer_instructions")
-        {
-            // A multi-line TOML value ("""…""") spans several lines. Skipping
-            // only the key line leaves the body orphaned and corrupts the file.
-            if let Some(rest) = trimmed.split_once('=').map(|(_, v)| v.trim_start()) {
-                if rest.starts_with("\"\"\"") || rest.starts_with("'''") {
-                    let delim = &rest[..3];
-                    let closed = rest.len() > 3 && rest[3..].contains(delim);
-                    if !closed {
-                        for next in lines.by_ref() {
-                            if next.contains(delim) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+        if skipping_mx || drop_di {
             continue;
         }
         kept.push(line.to_string());
@@ -3233,5 +3237,30 @@ mod codex_rewrite_tests {
         assert!(out.contains("command = \"backup\""), "{out}");
         assert_eq!(out.matches("[mcp_servers.mx]").count(), 1, "{out}");
         assert!(!out.contains("command = \"old\""), "{out}");
+    }
+
+    /// A `[mcp_servers.mx]` line living inside a multi-line TOML string is data,
+    /// not a table header. Treating it as a header flipped skipping_mx and
+    /// dropped everything to the next header, corrupting the file. A key whose
+    /// name merely starts with `developer_instructions` must also survive.
+    #[test]
+    fn multiline_value_and_prefixed_key_survive() {
+        let existing = "model = \"x\"\n\
+prompt = \"\"\"\n\
+[mcp_servers.mx]\n\
+not a real table\n\
+\"\"\"\n\
+developer_instructions_extra = \"keep me\"\n\
+\n\
+[features]\n\
+hooks = true\n";
+        let out = rewrite_codex_config(existing, "\n[mcp_servers.mx]\ncommand = \"mx\"\n", "NOTE");
+        assert!(out.contains("[features]"), "{out}");
+        assert!(out.contains("hooks = true"), "{out}");
+        assert!(out.contains("developer_instructions_extra = \"keep me\""), "{out}");
+        assert!(out.contains("not a real table"), "{out}");
+        // Only the freshly written note remains as developer_instructions.
+        assert_eq!(out.matches("developer_instructions =").count(), 1, "{out}");
+        assert_eq!(out.matches("[mcp_servers.mx]").count(), 2, "{out}");
     }
 }
