@@ -400,6 +400,11 @@ pub struct KeyParser {
     pasting: bool,
     /// Bytes dropped since the paste started, for that bound.
     pasted: usize,
+    /// A bare `ESC[` held over from the previous read, waiting to see whether
+    /// the next read completes a sequence split across reads (`ESC[` then `A`
+    /// reassembling into `Up`). One read only: a stray introducer falls back
+    /// to parking so it can't swallow the next key.
+    held_csi: bool,
 }
 
 const PASTE_START: &[u8] = b"\x1b[200~";
@@ -443,6 +448,7 @@ impl KeyParser {
         if self.buf.starts_with(PASTE_START) {
             self.buf.drain(..PASTE_START.len());
             self.pasting = true;
+            self.held_csi = false;
             return self.consume_paste();
         }
         let b = self.buf[0];
@@ -452,6 +458,33 @@ impl KeyParser {
                 return Some(Ok(Key::Esc));
             }
             if self.buf[1] == b'[' {
+                // A bare introducer held from the previous read: this read's
+                // first byte decides. A recognised sequence with no parameters
+                // (`ESC[A` -> Up) reassembles; anything else means the
+                // introducer was stray, so drop the ESC and re-parse from the
+                // `[` — a following `q` still reaches the dashboard.
+                if self.held_csi {
+                    self.held_csi = false;
+                    if self.buf.len() == 2 {
+                        // No new byte yet: keep holding for one more read.
+                        self.held_csi = true;
+                        return None;
+                    }
+                    let b2 = self.buf[2];
+                    if (0x40..=0x7e).contains(&b2) {
+                        let key = map_csi(&self.buf[2..3]);
+                        if !matches!(key, Key::Unknown) {
+                            self.buf.drain(..3);
+                            return Some(Ok(key));
+                        }
+                        // Stray introducer: drop the ESC and re-parse from the
+                        // `[` now, so a following `q` is delivered this read.
+                        self.buf.remove(0);
+                        return self.next_key();
+                    }
+                    // A parameter or intermediate byte: a real sequence being
+                    // typed, fall through to the normal scan below.
+                }
                 // Parameter and intermediate bytes (0x20..=0x3f) may repeat;
                 // the first byte in 0x40..=0x7e is the final byte.
                 let mut i = 2;
@@ -473,13 +506,13 @@ impl KeyParser {
                     }
                     i += 1;
                 }
-                // No final byte yet. A bare `ESC[` with nothing after it is a
-                // stray introducer, not a sequence being typed: park it so
-                // the next read re-parses from the `[` instead of letting
-                // its first byte (a `q`, a valid final byte) terminate the
-                // sequence and freeze the dashboard with no way to quit.
+                // No final byte yet. A bare `ESC[` with nothing after it is held
+                // (not parked) for one read, so a sequence split across reads
+                // reassembles. If the next read doesn't complete a recognised
+                // sequence, the held_csi fallback above parks it — a stray
+                // introducer then can't freeze the dashboard with no way to quit.
                 if self.buf.len() == 2 {
-                    self.buf.remove(0);
+                    self.held_csi = true;
                     return None;
                 }
                 // A real sequence split across reads: wait for the rest.
@@ -686,6 +719,18 @@ mod tests {
         // terminator and the dashboard never saw the quit.
         assert!(p.push(b"\x1b[").is_empty());
         assert_eq!(p.push(b"q"), vec![Key::Char('['), Key::Char('q')]);
+    }
+
+    #[test]
+    fn a_csi_split_across_reads_reassembles() {
+        let mut p = KeyParser::default();
+        // `ESC[` in one read, `A` in the next: the held introducer pairs with
+        // the final byte instead of degrading into two characters.
+        assert!(p.push(b"\x1b[").is_empty());
+        assert_eq!(p.push(b"A"), vec![Key::Up]);
+        // A parameter byte also continues the held sequence.
+        assert!(p.push(b"\x1b[").is_empty());
+        assert_eq!(p.push(b"3~"), vec![Key::Delete]);
     }
 
     #[test]
