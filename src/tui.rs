@@ -419,12 +419,12 @@ pub fn snap_selection(app: &mut App) {
     } else {
         app.selected.min(app.workers.len().saturating_sub(1))
     };
-    select(app, next);
+    set_selected(app, next);
 }
 
 /// Point the dashboard at another worker. Every navigation path goes through
 /// here so the selection moves in one place.
-pub fn select(app: &mut App, index: usize) {
+pub fn set_selected(app: &mut App, index: usize) {
     app.selected = index;
 }
 
@@ -440,7 +440,7 @@ fn move_selection(app: &mut App, dir: i32) {
         } else {
             app.selected.saturating_sub(1)
         };
-        select(app, next);
+        set_selected(app, next);
         return;
     };
     if shown.is_empty() {
@@ -452,7 +452,7 @@ fn move_selection(app: &mut App, dir: i32) {
         .map(|p| p as i32 + dir)
         .unwrap_or(0)
         .clamp(0, shown.len() as i32 - 1) as usize;
-    select(app, shown[pos]);
+    set_selected(app, shown[pos]);
 }
 
 /// Jump to the first or last shown worker.
@@ -462,7 +462,7 @@ fn jump_selection(app: &mut App, last: bool) {
     }
     let Some(shown) = shown_indices(app) else {
         let next = if last { app.workers.len() - 1 } else { 0 };
-        select(app, next);
+        set_selected(app, next);
         return;
     };
     if shown.is_empty() {
@@ -473,7 +473,7 @@ fn jump_selection(app: &mut App, last: bool) {
     } else {
         shown[0]
     };
-    select(app, next);
+    set_selected(app, next);
 }
 
 /// Build the name→position index and the sibling `is_last` flags for a worker
