@@ -33,19 +33,42 @@ pub enum HarnessKind {
     Custom,
 }
 
-const BUILTINS: [&str; 11] = [
-    "claude",
-    "codex",
-    "prime",
-    "omp",
-    "pi",
-    "freepi",
-    "freebuff",
-    "fx",
-    "jcode",
-    "opencode",
-    "unharnessed",
+/// One built-in: its canonical name, identity, driver and any accepted aliases.
+/// The single source of truth the rest of the module derives from, so a new
+/// built-in is one row here (plus its driver impl) and nothing else.
+struct Builtin {
+    name: &'static str,
+    kind: HarnessKind,
+    driver: &'static dyn HarnessDriver,
+    /// Alternative spellings `exact` accepts beyond the canonical name.
+    aliases: &'static [&'static str],
+}
+
+const BUILTINS: &[Builtin] = &[
+    Builtin { name: "claude", kind: HarnessKind::Claude, driver: &CLAUDE, aliases: &[] },
+    Builtin { name: "codex", kind: HarnessKind::Codex, driver: &CODEX, aliases: &[] },
+    Builtin { name: "prime", kind: HarnessKind::Prime, driver: &PRIME, aliases: &[] },
+    Builtin { name: "omp", kind: HarnessKind::Omp, driver: &OMP, aliases: &[] },
+    Builtin { name: "pi", kind: HarnessKind::Pi, driver: &PI, aliases: &[] },
+    // free-pi is a Pi fork, but it parses its own argv before Pi ever sees it,
+    // so it is not Pi and must not inherit Pi's launch flags.
+    Builtin { name: "freepi", kind: HarnessKind::Freepi, driver: &FREEPI, aliases: &["free-pi", "free_pi"] },
+    Builtin { name: "freebuff", kind: HarnessKind::Freebuff, driver: &FREEBUFF, aliases: &[] },
+    Builtin { name: "fx", kind: HarnessKind::Fx, driver: &FX, aliases: &[] },
+    Builtin { name: "jcode", kind: HarnessKind::Jcode, driver: &JCODE, aliases: &["j-code", "j_code"] },
+    Builtin { name: "opencode", kind: HarnessKind::Opencode, driver: &OPENCODE, aliases: &["open-code", "open_code"] },
+    Builtin { name: "unharnessed", kind: HarnessKind::Unharnessed, driver: &UNHARNESSED, aliases: &["un-harnessed", "un_harnessed"] },
 ];
+
+/// The built-in names, canonical order, comma-separated: the list `mx install`
+/// prints when asked for an unsupported harness.
+fn builtin_names() -> String {
+    BUILTINS
+        .iter()
+        .map(|b| b.name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 impl HarnessKind {
     /// The built-in a configured name wraps.
@@ -69,7 +92,8 @@ impl HarnessKind {
         // needs case-folding for the boundary scan, so the allocation lives
         // here off the hot path rather than on every call.
         let lower = name.to_ascii_lowercase();
-        for known in BUILTINS {
+        for builtin in BUILTINS {
+            let known = builtin.name;
             let prefixed = lower
                 .strip_prefix(known)
                 .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_'));
@@ -77,63 +101,31 @@ impl HarnessKind {
                 .strip_suffix(known)
                 .is_some_and(|rest| rest.ends_with('-') || rest.ends_with('_'));
             if prefixed || suffixed {
-                let kind = Self::exact(known).expect("BUILTINS only holds known names");
-                warn_undeclared_alias(name, kind);
-                return kind;
+                warn_undeclared_alias(name, builtin.kind);
+                return builtin.kind;
             }
         }
         Self::Custom
     }
 
     fn exact(name: &str) -> Option<Self> {
-        // Allocation-free, case-insensitive exact match. The `eq` closure lets
-        // each arm read as a plain name while still folding case.
-        let eq = |candidate: &str| name.eq_ignore_ascii_case(candidate);
-        if eq("claude") {
-            Some(Self::Claude)
-        } else if eq("codex") {
-            Some(Self::Codex)
-        } else if eq("prime") {
-            Some(Self::Prime)
-        } else if eq("omp") {
-            Some(Self::Omp)
-        } else if eq("pi") {
-            Some(Self::Pi)
-        // free-pi is a Pi fork, but it parses its own argv before Pi ever
-        // sees it, so it is not Pi and must not inherit Pi's launch flags.
-        } else if eq("freepi") || eq("free-pi") || eq("free_pi") {
-            Some(Self::Freepi)
-        } else if eq("freebuff") {
-            Some(Self::Freebuff)
-        } else if eq("fx") {
-            Some(Self::Fx)
-        } else if eq("jcode") || eq("j-code") || eq("j_code") {
-            Some(Self::Jcode)
-        } else if eq("opencode") || eq("open-code") || eq("open_code") {
-            Some(Self::Opencode)
-        } else if eq("unharnessed") || eq("un-harnessed") || eq("un_harnessed") {
-            Some(Self::Unharnessed)
-        } else {
-            None
-        }
+        // Allocation-free, case-insensitive exact match against the built-in
+        // table and its declared aliases.
+        BUILTINS
+            .iter()
+            .find(|b| {
+                b.name.eq_ignore_ascii_case(name)
+                    || b.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
+            })
+            .map(|b| b.kind)
     }
 
     /// The built-in's canonical name, or `""` for a custom harness.
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Prime => "prime",
-            Self::Omp => "omp",
-            Self::Pi => "pi",
-            Self::Freepi => "freepi",
-            Self::Freebuff => "freebuff",
-            Self::Fx => "fx",
-            Self::Jcode => "jcode",
-            Self::Opencode => "opencode",
-            Self::Unharnessed => "unharnessed",
-            Self::Custom => "",
-        }
+        BUILTINS
+            .iter()
+            .find(|b| b.kind == self)
+            .map_or("", |b| b.name)
     }
 
     /// True for OMP only, alias included. Kept exact: OMP is the built-in whose
@@ -184,20 +176,10 @@ impl HarnessKind {
     }
 
     pub fn driver(self) -> &'static dyn HarnessDriver {
-        match self {
-            Self::Claude => &CLAUDE,
-            Self::Codex => &CODEX,
-            Self::Prime => &PRIME,
-            Self::Omp => &OMP,
-            Self::Pi => &PI,
-            Self::Freepi => &FREEPI,
-            Self::Freebuff => &FREEBUFF,
-            Self::Fx => &FX,
-            Self::Jcode => &JCODE,
-            Self::Opencode => &OPENCODE,
-            Self::Unharnessed => &UNHARNESSED,
-            Self::Custom => &CUSTOM,
-        }
+        BUILTINS
+            .iter()
+            .find(|b| b.kind == self)
+            .map_or(&CUSTOM, |b| b.driver)
     }
 }
 
@@ -345,7 +327,7 @@ pub trait HarnessDriver: Sync {
         Err(format!(
             "`mx install {}` is not supported yet ({} only)",
             crate::util::display_safe(&name.to_ascii_lowercase(), false),
-            BUILTINS.join(", ")
+            builtin_names()
         ))
     }
 
@@ -1046,7 +1028,8 @@ mod tests {
         // well-formed on both a fresh launch and a resume (no panic, and a
         // resume of an isolating harness carries --continue).
         let cfg = crate::config::Config::default();
-        for name in BUILTINS {
+        for builtin in BUILTINS {
+            let name = builtin.name;
             let kind = HarnessKind::from_name(name);
             assert_ne!(kind, HarnessKind::Custom, "{name} is a built-in");
             assert_eq!(kind.as_str(), name, "{name} round-trips");
