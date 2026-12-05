@@ -2047,14 +2047,13 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     let worker = workers
         .iter()
         .find(|w| &*w.name == name)
-        .cloned()
         .ok_or_else(|| format!("unknown worker '{}'", util::display_safe(&name, false)))?;
     if let Some(allowed) = &scope {
         if !allowed.contains(&*worker.name) {
             return Err(outside_channel_scope(&worker.name, allowed));
         }
     }
-    let outcome = channel.read(root, &worker, &options)?;
+    let outcome = channel.read(root, worker, &options)?;
     for warning in &outcome.warnings {
         log::warning(label, warning);
     }
