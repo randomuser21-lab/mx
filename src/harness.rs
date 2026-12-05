@@ -197,6 +197,7 @@ fn warn_undeclared_alias(name: &str, kind: HarnessKind) {
     if !seen.insert(name.to_string()) {
         return;
     }
+    drop(seen);
     crate::log::warning(
         "harness",
         &format!(
