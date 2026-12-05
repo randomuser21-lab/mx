@@ -262,14 +262,37 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
             index
         ));
         if fs::rename(&path, &claimed).is_err() {
+            // A persistent failure (a read-only directory) would otherwise
+            // strand the queue forever with no trace: warn once per path.
+            warn_once(
+                &path,
+                &format!(
+                    "could not claim `{}` for draining; it stays queued",
+                    display_safe(&path.display().to_string(), false)
+                ),
+            );
             continue;
         }
         let Ok(mut file) = fs::File::open(&claimed) else {
             let _ = fs::rename(&claimed, &path);
+            warn_once(
+                &path,
+                &format!(
+                    "could not open claimed queue `{}`; it stays queued",
+                    display_safe(&path.display().to_string(), false)
+                ),
+            );
             continue;
         };
         let Ok(claimed_meta) = file.metadata() else {
             let _ = fs::rename(&claimed, &path);
+            warn_once(
+                &path,
+                &format!(
+                    "could not stat claimed queue `{}`; it stays queued",
+                    display_safe(&path.display().to_string(), false)
+                ),
+            );
             continue;
         };
         if !claimed_meta.file_type().is_file() {
