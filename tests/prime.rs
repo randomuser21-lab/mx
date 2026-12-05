@@ -399,3 +399,63 @@ fn prime_status_falls_back_to_tmux_when_the_roster_fails() {
         "{err}"
     );
 }
+
+/// A Prime CLI that hangs past CLI_TIMEOUT while a helper it spawned keeps the
+/// stdout/stderr pipe open must not wedge the refresh thread. The whole process
+/// group is killed at the deadline, so `list` returns promptly instead of
+/// blocking on an unbounded reader join until the helper exits.
+#[test]
+fn prime_timeout_kills_the_group_and_does_not_hang() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let mut p = Project::new("prime-timeout");
+    write_prime_config(&p.dir);
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-timeout", &p.dir, &created, "idle")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, _, err) = p.run(&["spawn", "--name", "to", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    // Replace the fake CLI: on `sessions` it spawns a helper that inherits the
+    // pipe and then hangs. Killing only the direct child leaves the helper
+    // holding the pipe, so an unbounded join would block ~30s.
+    let fake = p.dir.join("prime-agent");
+    let script = format!(
+        r#"#!/bin/sh
+echo "$@" >> {log}
+case "$1" in
+  sessions)
+    if [ -n "$PRIME_HANG" ]; then
+      sleep 30 &
+      sleep 30
+    fi
+    cat {sessions} ;;
+  list) cat {catalog} ;;
+  stop) echo "stopped $2" >> {log} ;;
+  *) exit 0 ;;
+esac
+"#,
+        log = shell_quote(&p.prime_log.display().to_string()),
+        sessions = shell_quote(&p.dir.join("prime-sessions.json").display().to_string()),
+        catalog = shell_quote(&p.dir.join("prime-catalog.json").display().to_string()),
+    );
+    fs::write(&fake, script).unwrap();
+    let mut perms = fs::metadata(&fake).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake, perms).unwrap();
+
+    let start = Instant::now();
+    let (ok, _, err) = p.run_env(&["list", "--json"], &[("PRIME_HANG", "1")]);
+    let elapsed = start.elapsed();
+    assert!(ok, "{err}");
+    // CLI_TIMEOUT is 2s; the fake helper sleeps 30s. A bounded return is well
+    // under 10s; the old unbounded join would take ~30s.
+    assert!(
+        elapsed.as_secs() < 10,
+        "list hung for {elapsed:?} instead of returning after the timeout"
+    );
+}

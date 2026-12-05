@@ -12,6 +12,7 @@ use crate::registry::{Json, Worker};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,6 +24,11 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(2);
 /// busy spin (the loop sleeps only while the child is still running).
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on the best-effort stderr read after a timeout kill. The group
+/// kill closes the pipe in the common case, so this only matters for a helper
+/// that escaped the group (setsid); it must stay short so the refresh thread
+/// is never held past the deadline.
+const STDERR_JOIN_BUDGET: Duration = Duration::from_millis(200);
 const SNAPSHOT_TTL: Duration = Duration::from_secs(2);
 /// Creation-time tolerance. A session file can be written just before tmux
 /// records the worker, and discovery may observe it several seconds later.
@@ -474,6 +480,11 @@ fn output_message(output: &ChildOutput) -> String {
 fn command_for(harness: &Harness, args: &[&str]) -> Command {
     let binary = harness.command.trim().trim_matches('"').trim_matches('\'');
     let mut command = Command::new(binary);
+    // Run the CLI in its own process group so a timeout can kill helpers it
+    // spawned (a resident daemon, a helper) that inherited our stdout/stderr.
+    // A bare child.kill() leaves those holding the pipe open, so the reader
+    // threads never reach EOF and join() below hangs the refresh thread.
+    command.process_group(0);
     command
         .args(args)
         .stdin(Stdio::null())
@@ -514,12 +525,18 @@ fn run_child(mut command: Command, timeout: Duration) -> Result<ChildOutput, Str
                 std::thread::sleep(POLL_INTERVAL);
             }
             Ok(None) => {
-                let _ = child.kill();
+                // Kill the whole group, not just the direct child: a helper
+                // that inherited our stdout/stderr would otherwise keep the
+                // pipe open, so the readers never see EOF and the join below
+                // blocks forever (the refresh-thread hang). The group kill
+                // closes those write ends; the bounded stderr read below can
+                // never outlive the deadline.
+                kill_process_group(child.id());
                 let _status = child
                     .wait()
                     .map_err(|e| format!("cannot wait for Prime Agent CLI: {}", e))?;
-                let _stdout = stdout_reader.join().unwrap_or_default();
-                let stderr = stderr_reader.join().unwrap_or_default();
+                let stderr = join_within(stderr_reader, STDERR_JOIN_BUDGET);
+                drop(stdout_reader);
                 return Err(format!(
                     "Prime Agent CLI timed out after {}s{}",
                     timeout.as_secs(),
@@ -546,6 +563,37 @@ fn read_all(mut reader: impl Read) -> String {
     let mut buffer = Vec::new();
     let _ = reader.read_to_end(&mut buffer);
     String::from_utf8_lossy(&buffer).to_string()
+}
+
+/// Join a reader thread without ever blocking past `budget`. Returns whatever
+/// was read, or an empty string if the thread is still wedged (a grandchild
+/// that escaped the process group and still holds the pipe). The abandoned
+/// thread is detached; it exits on its own once the pipe finally closes.
+fn join_within(handle: std::thread::JoinHandle<String>, budget: Duration) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(handle.join().unwrap_or_default());
+    });
+    rx.recv_timeout(budget).unwrap_or_default()
+}
+
+/// SIGKILL the process group led by `pid` (the child was started with
+/// `process_group(0)`, so its pgid equals its pid). Negative pid targets the
+/// whole group. No libc dependency: the one symbol is declared here.
+#[cfg(target_os = "linux")]
+fn kill_process_group(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: core::ffi::c_int, sig: core::ffi::c_int) -> core::ffi::c_int;
+    }
+    const SIGKILL: core::ffi::c_int = 9;
+    unsafe {
+        kill(-(pid as core::ffi::c_int), SIGKILL);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_process_group(_pid: u32) {
+    // Best effort on non-Linux: the bounded join still prevents a hang.
 }
 
 fn canonical(path: &Path) -> PathBuf {
