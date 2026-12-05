@@ -358,8 +358,8 @@ pub fn capability_cli_lines() -> Vec<String> {
     vec![
         "- Start one with:".to_string(),
         "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
-        "- HARNESS is claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode or".to_string(),
-        "  opencode; NAME is a short role name.".to_string(),
+        "- HARNESS is claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode, opencode or".to_string(),
+        "  unharnessed; NAME is a short role name.".to_string(),
         "- Add `--mx-tools parent-only` to let it answer you and nothing else.".to_string(),
     ]
 }
