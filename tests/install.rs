@@ -643,3 +643,53 @@ fn mcp_install_reports_a_present_harness_ready() {
     assert!(!codex_line.contains("missing"), "a present harness was reported missing: {codex_line}");
     assert!(codex_line.contains("ready"), "a present harness was not reported ready: {codex_line}");
 }
+
+/// `mx init` repairs an invalid config by backing it up first. When the copy
+/// fails it must abort before the overwrite: swallowing the error and printing
+/// `backup: <path>` would destroy the user's broken file and name a backup that
+/// does not exist.
+#[test]
+fn init_keeps_invalid_config_when_backup_copy_fails() {
+    let p = Project::new("init-backup-fail");
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    let config = p.dir.join(".mx/config.toml");
+    let broken = "this is not valid toml [[[\n";
+    fs::write(&config, broken).unwrap();
+    // A directory at the backup path makes `fs::copy` fail (EISDIR), the
+    // cheapest portable way to force a copy error without touching permissions.
+    fs::create_dir_all(p.dir.join(".mx/config.toml.invalid")).unwrap();
+
+    let (ok, out, err) = p.run(&["init"]);
+    assert!(!ok, "a failed backup must fail init: {out}");
+    assert!(
+        out.contains("cannot back up") || err.contains("cannot back up"),
+        "the failure must be reported: {out} {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        broken,
+        "the invalid config was overwritten despite the failed backup"
+    );
+    assert!(
+        !out.contains("backup: "),
+        "a false backup path was printed: {out}"
+    );
+}
+
+/// The default repair path is unchanged: a valid copy is made and the fresh
+/// config is written, with the backup path reported.
+#[test]
+fn init_backs_up_invalid_config_on_copy_success() {
+    let p = Project::new("init-backup-ok");
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    let config = p.dir.join(".mx/config.toml");
+    let broken = "not valid toml [[[\n";
+    fs::write(&config, broken).unwrap();
+
+    let (ok, out, err) = p.run(&["init"]);
+    assert!(ok, "{err}");
+    let backup = p.dir.join(".mx/config.toml.invalid");
+    assert_eq!(fs::read_to_string(&backup).unwrap(), broken);
+    assert!(out.contains("backup: "), "{out}");
+    assert_ne!(fs::read_to_string(&config).unwrap(), broken);
+}

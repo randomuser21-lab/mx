@@ -235,7 +235,18 @@ pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
             );
         } else {
             let backup = path.with_extension("toml.invalid");
-            let _ = fs::copy(&path, &backup);
+            // A failed backup must not be swallowed: overwriting the broken
+            // file after a failed copy would destroy the user's data while
+            // printing a backup path that does not exist. Abort before the
+            // write so the invalid file is left untouched.
+            fs::copy(&path, &backup).map_err(|e| {
+                format!(
+                    "cannot back up {} to {}: {}; left the invalid config untouched",
+                    util::display_safe(&path.display().to_string(), false),
+                    util::display_safe(&backup.display().to_string(), false),
+                    util::display_safe(&e.to_string(), false)
+                )
+            })?;
             fs::write(&path, config::default_config_text()).map_err(|e| {
                 format!(
                     "cannot write {}: {}",
