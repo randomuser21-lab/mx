@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::inbox;
 use crate::messages;
@@ -30,7 +31,10 @@ const MAX_RECOUNT: u64 = 64 << 20;
 /// One worker's channels, as the refresh pass reports them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Feed {
-    pub name: String,
+    /// The worker's name, shared with the memo's key: a pass clones this
+    /// `Arc` (a refcount bump) rather than allocating a fresh `String` per
+    /// worker per pass.
+    pub name: Arc<str>,
     /// Lines in the outbox plus lines in the message log.
     pub lines: u64,
     /// Whether the channels gained at least one line this pass. An idle pass
@@ -51,13 +55,16 @@ struct Counted {
     id: Option<(u64, u64)>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Channels {
     outbox: Counted,
     messages: Counted,
     /// The pass that last saw this worker, so a pass can drop the entries of
     /// records that have gone without rebuilding the map.
     seen: u64,
+    /// The worker's name, kept so the reported `Feed` label is a refcount
+    /// clone of this allocation rather than a fresh `String` per pass.
+    name: Arc<str>,
 }
 
 /// What one pass asked of the filesystem. Every field is a plain counter, so
@@ -76,7 +83,7 @@ pub struct Cost {
 /// Remembers the last count per worker so a pass reads only what is new.
 #[derive(Default)]
 pub struct Counter {
-    counted: HashMap<String, Channels>,
+    counted: HashMap<Arc<str>, Channels>,
     /// Bumped once per `scan`, so `counted` can be updated in place and the
     /// entries of vanished workers found without a second map.
     generation: u64,
@@ -112,39 +119,42 @@ impl Counter {
         let mut cost = Cost::default();
         for worker in workers {
             // The memo is updated in place: a record that is already counted
-            // keeps its name allocation, and the entry is looked up once, so an
+            // keeps its key allocation, and the entry is looked up once, so an
             // idle pass allocates nothing per worker beyond the `Feed` it
-            // reports. One `&str` serves both the memo key and the reported
-            // row's label.
+            // reports. The memo key is an `Arc<str>`; the reported row's label
+            // clones that same allocation (a refcount bump) instead of a fresh
+            // `String` per worker per pass.
             let name = &*worker.name;
-            let (channels, grew) = match self.counted.get_mut(name) {
-                Some(slot) => {
-                    let before = slot.outbox.lines + slot.messages.lines;
-                    let (channels, channel_cost) = scan_one(root, worker, *slot);
-                    add(&mut cost, channel_cost);
-                    *slot = Channels {
+            let (lines, grew, label);
+            if let Some(slot) = self.counted.get_mut(name) {
+                let before = slot.outbox.lines + slot.messages.lines;
+                let (channels, channel_cost) = scan_one(root, worker, slot.clone());
+                add(&mut cost, channel_cost);
+                label = Arc::clone(&channels.name);
+                lines = channels.outbox.lines + channels.messages.lines;
+                grew = lines > before;
+                *slot = Channels {
+                    seen: generation,
+                    ..channels
+                };
+            } else {
+                let (channels, channel_cost) = scan_one(root, worker, Channels::default());
+                add(&mut cost, channel_cost);
+                lines = channels.outbox.lines + channels.messages.lines;
+                grew = lines > 0;
+                label = Arc::from(name);
+                self.counted.insert(
+                    Arc::clone(&label),
+                    Channels {
                         seen: generation,
+                        name: Arc::clone(&label),
                         ..channels
-                    };
-                    (channels, channels.outbox.lines + channels.messages.lines > before)
-                }
-                None => {
-                    let (channels, channel_cost) = scan_one(root, worker, Channels::default());
-                    add(&mut cost, channel_cost);
-                    let grew = channels.outbox.lines + channels.messages.lines > 0;
-                    self.counted.insert(
-                        name.to_string(),
-                        Channels {
-                            seen: generation,
-                            ..channels
-                        },
-                    );
-                    (channels, grew)
-                }
-            };
+                    },
+                );
+            }
             feed.push(Feed {
-                name: name.to_string(),
-                lines: channels.outbox.lines + channels.messages.lines,
+                name: label,
+                lines,
                 grew,
             });
         }
@@ -184,6 +194,7 @@ fn scan_one(root: &Path, worker: &Worker, previous: Channels) -> (Channels, Cost
             outbox,
             messages,
             seen: previous.seen,
+            name: previous.name,
         },
         cost,
     )
