@@ -87,7 +87,9 @@ pub fn record(level: &str, scope: &str, message: &str) {
     line.push(' ');
     line.push_str(level);
     line.push(' ');
-    line.push_str(scope);
+    // `scope` is display data too: `mcp {name}` puts an arbitrary tool name
+    // here, so it goes through `display_safe` at write time, not just at read.
+    line.push_str(&crate::util::display_safe(scope, false));
     line.push(' ');
     // One event per line: `display_safe` drops escapes and folds newlines, so
     // a multi-line usage error cannot look like several events.
