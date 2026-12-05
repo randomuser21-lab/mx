@@ -187,3 +187,15 @@ fn master_on_empty_store_is_empty_json() {
     assert_eq!(json.trim(), "[]");
     let _ = fs::remove_dir_all(&state);
 }
+
+/// An unknown flag is a usage error, not a fallthrough to the interactive TUI:
+/// `mx master --jsn` must fail instead of opening a screen.
+#[test]
+fn master_rejects_unknown_flags() {
+    let state = state_home();
+    let p = Project::new("master-flags");
+    let (ok, _, err) = p.run_global(&["master", "--jsn"], &state, &[]);
+    assert!(!ok, "an unknown flag opened the TUI instead of failing");
+    assert!(err.contains("unknown option `--jsn`"), "{err}");
+    let _ = fs::remove_dir_all(&state);
+}

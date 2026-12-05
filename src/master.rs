@@ -170,6 +170,16 @@ fn print_json(groups: &[Group]) {
 }
 
 pub fn run(args: &[String]) -> Result<i32, String> {
+    // A flag mx does not know is a usage mistake, not a reason to fall through
+    // to the interactive TUI: `mx master --jsn` must fail, not open a screen.
+    for arg in args {
+        if arg.starts_with('-') && arg != "--json" && arg != "--list" && arg != "-l" {
+            return Err(format!(
+                "unknown option `{}`\n\n  usage: mx master [--list] [--json]\n  run `mx master --help` for the options mx accepts",
+                arg
+            ));
+        }
+    }
     if args.iter().any(|a| a == "--json") {
         print_json(&scan());
         return Ok(0);
