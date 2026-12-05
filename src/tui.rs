@@ -1215,10 +1215,38 @@ mod tests {
             turn_retry_at: None,
             idle: false,
         });
+        // A task carrying only C1 controls (no ESC) takes the ASCII fast-path
+        // on its own: the 8-bit CSI U+009B and NEL U+0085 must still be
+        // stripped, proving the fast-path is ASCII-only.
+        app.workers.push(crate::registry::Worker {
+            name: "c1".into(),
+            harness: "omp".into(),
+            task: "\u{9b}2J\u{85}".into(),
+            dir: std::path::PathBuf::from("/tmp").into(),
+            session: "mx-c1".into(),
+            created: 0,
+            updated: 0,
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
+            depth: 0,
+            socket: "".into(),
+            prime_session_file: None,
+            prime_session_id: None,
+            mx_tools: None,
+            model: "".into(),
+            objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
+            idle: false,
+        });
         let frame = frame_text(&app, 100, 30, false);
         // Our own styling uses ESC, so look for the injected payloads only.
         assert!(!frame.contains("\x1b[2J"), "CSI injection survived");
         assert!(!frame.contains("\u{9b}"), "C1 CSI injection survived");
+        assert!(!frame.contains("\u{85}"), "C1 NEL injection survived");
         assert!(!frame.contains("http://x"), "OSC payload survived");
         assert!(!frame.contains("\x07"), "BEL survived");
     }
