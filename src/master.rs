@@ -15,7 +15,7 @@
 //! right config and socket rather than being rebuilt in place.
 
 use crate::registry::{self, Worker};
-use crate::term::Terminal;
+use crate::term::{Key, KeyParser, Terminal};
 use crate::util::{display_safe, project_state_dir, push_display, state_home};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -291,6 +291,10 @@ fn interactive() -> Result<i32, String> {
     rebuild(&groups, &mut rows);
 
     let mut term = Terminal::new()?;
+    // Input is parsed incrementally: a key sequence split across two reads
+    // (ESC then `[A`) is buffered and reassembled instead of the lone ESC
+    // being taken for a bare-ESC quit.
+    let mut parser = KeyParser::default();
     // Selection is tracked by identity, not index, so a rescan that reorders
     // rows keeps the cursor on the same project or worker.
     let mut key = String::new();
@@ -346,46 +350,35 @@ fn interactive() -> Result<i32, String> {
             if bytes.is_empty() {
                 continue;
             }
-            match bytes[0] {
-                b'q' => return Ok(0),
-                b'r' => {
-                    groups = scan();
-                    rebuild(&groups, &mut rows);
-                }
-                b'k' => {
-                    if selected > 0 {
-                        key = row_key(&groups, &rows[selected - 1]);
+            for k in parser.push(&bytes) {
+                match k {
+                    Key::Char('q') => return Ok(0),
+                    Key::Char('r') => {
+                        groups = scan();
+                        rebuild(&groups, &mut rows);
                     }
-                }
-                b'j' => {
-                    if selected + 1 < rows.len() {
-                        key = row_key(&groups, &rows[selected + 1]);
-                    }
-                }
-                b'\r' | b'\n' => {
-                    if let Some(action) = rows.get(selected).and_then(|r| action_for(&groups, r)) {
-                        term.suspend();
-                        return exec_action(&action);
-                    }
-                }
-                0x1b => {
-                    // Arrow keys arrive as ESC [ A/B; a bare ESC quits.
-                    if bytes.len() == 1 {
-                        return Ok(0);
-                    }
-                    if bytes.len() >= 3 && bytes[1] == b'[' {
-                        match bytes[2] {
-                            b'A' if selected > 0 => {
-                                key = row_key(&groups, &rows[selected - 1]);
-                            }
-                            b'B' if selected + 1 < rows.len() => {
-                                key = row_key(&groups, &rows[selected + 1]);
-                            }
-                            _ => {}
+                    Key::Up | Key::Char('k') => {
+                        if selected > 0 {
+                            key = row_key(&groups, &rows[selected - 1]);
                         }
                     }
+                    Key::Down | Key::Char('j') => {
+                        if selected + 1 < rows.len() {
+                            key = row_key(&groups, &rows[selected + 1]);
+                        }
+                    }
+                    Key::Enter => {
+                        if let Some(action) =
+                            rows.get(selected).and_then(|r| action_for(&groups, r))
+                        {
+                            term.suspend();
+                            return exec_action(&action);
+                        }
+                    }
+                    // A bare ESC quits; arrow keys arrive as their own Key.
+                    Key::Esc => return Ok(0),
+                    _ => {}
                 }
-                _ => {}
             }
         }
     })();
