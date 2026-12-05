@@ -2,7 +2,7 @@
 //! requiring writes to the user's global config directories.
 use crate::config::Config;
 use crate::registry::{self, Json};
-use crate::util::{atomic_write, display_safe};
+use crate::util::{atomic_write, atomic_write_durable, display_safe};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -235,7 +235,11 @@ fn write_codex_profile_in(
             display_safe(&e.to_string(), false)
         )
     })?;
-    atomic_write(&file, &body).map_err(|e| {
+    // Per-worker profile layer, rewritten on every spawn from `spawn_plan` after
+    // the project flock is held. Durability (temp + parent fsync) is not worth
+    // holding that lock across two sync_all calls, so this write is atomic but
+    // not durable: a crash just means the next spawn rewrites it.
+    atomic_write_durable(&file, &body, false).map_err(|e| {
         format!(
             "cannot write {}: {}",
             display_safe(&file.display().to_string(), false),
