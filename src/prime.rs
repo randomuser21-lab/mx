@@ -360,16 +360,41 @@ fn field<'a>(fields: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
 
 fn merge_rows(resident: Vec<SessionRow>, catalog: Vec<SessionRow>) -> Vec<SessionRow> {
     let mut rows = catalog;
+    // Index the catalog by both identity keys so each resident row merges in
+    // O(1) instead of scanning every catalog row. `or_insert` keeps the first
+    // occurrence, matching the lowest-index semantics of the old linear scan.
+    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+    let mut by_canon: HashMap<PathBuf, usize> = HashMap::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        by_id.entry(r.session_id.clone()).or_insert(i);
+        by_canon.entry(r.session_file_canon.clone()).or_insert(i);
+    }
     for row in resident {
-        if let Some(existing) = rows.iter_mut().find(|r| {
-            r.session_id == row.session_id || r.session_file_canon == row.session_file_canon
-        }) {
+        let id_idx = by_id.get(&row.session_id).copied();
+        let canon_idx = by_canon.get(&row.session_file_canon).copied();
+        // The old scan returned the first row matching either key: the lowest
+        // index among the two lookups.
+        let found = match (id_idx, canon_idx) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(idx) = found {
             // The resident row is fresher for routing and activity. Keep
             // catalog-only metadata when the resident row omitted it.
-            let created = existing.created.clone().or_else(|| row.created.clone());
-            *existing = row;
-            existing.created = created;
+            let created = rows[idx].created.clone().or_else(|| row.created.clone());
+            // Drop the replaced row's stale keys before re-keying.
+            by_id.remove(&rows[idx].session_id);
+            by_canon.remove(&rows[idx].session_file_canon);
+            rows[idx] = row;
+            rows[idx].created = created;
+            by_id.insert(rows[idx].session_id.clone(), idx);
+            by_canon.insert(rows[idx].session_file_canon.clone(), idx);
         } else {
+            let idx = rows.len();
+            by_id.insert(row.session_id.clone(), idx);
+            by_canon.insert(row.session_file_canon.clone(), idx);
             rows.push(row);
         }
     }
