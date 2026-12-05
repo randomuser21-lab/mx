@@ -3194,11 +3194,11 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     // listing, the per-worker kill and the descendant walk inside it, so a
     // large prune does not re-parse the registry once per removed worker.
     let all = registry::list(root)?;
-    let selected: Vec<Worker> = all
+    let selected: Vec<&str> = all
         .iter()
         .filter(|w| parent.as_ref().is_none_or(|p| &*w.parent == p.as_str()))
         .filter(|w| (want_done && &*w.status == "done") || (failed && &*w.status == "error"))
-        .cloned()
+        .map(|w| &*w.name)
         .collect();
     if selected.is_empty() {
         println!("no matching workers to prune");
@@ -3206,16 +3206,16 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     }
     if dry_run {
         println!("would prune {} worker(s):", selected.len());
-        for w in &selected {
-            println!("  {}", util::display_safe(&w.name, false));
+        for name in &selected {
+            println!("  {}", util::display_safe(name, false));
         }
         return Ok(0);
     }
     let mut removed = 0;
-    for w in &selected {
-        worker::kill_with_list(&all, root, tmux, &w.name, true, false)?;
+    for name in &selected {
+        worker::kill_with_list(&all, root, tmux, name, true, false)?;
         removed += 1;
-        println!("{} pruned", util::display_safe(&w.name, false));
+        println!("{} pruned", util::display_safe(name, false));
     }
     println!("pruned {removed} worker(s)");
     Ok(0)
