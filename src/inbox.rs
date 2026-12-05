@@ -563,32 +563,38 @@ pub(crate) fn read_channel(
             warnings: Vec::new(),
         });
     }
-    // A consuming read is a read-modify-write of the cursor file, so it runs
-    // under the same project lock as the rest of the registry. Without it,
-    // two concurrent readers would start from the same offset and return
-    // the same lines twice, and a `kill --forget` finishing mid-read could
-    // have the cursor it deleted written back afterwards.
+    // A consuming read is a read-modify-write of the cursor file, so the lock
+    // is taken only around the cursor load and the cursor save, never across
+    // the (up to 4 MiB) file scan: holding it for the whole read blocked every
+    // concurrent spawn/save/status-merge for up to 10 s. The scan itself is
+    // lock-free; only the cursor RMW stays serialized against the registry.
     let mut warnings = Vec::new();
     let mut persist = options.persist;
-    let _lock = if persist {
-        match registry::lock(root) {
-            Ok(lock) => Some(lock),
-            Err(e) => {
-                // A read-only caller cannot write the state directory. Read
-                // without moving the cursor instead of failing the read: the
-                // worker still gets the lines, it just replays them next time.
-                persist = false;
-                warnings.push(format!("cursor not saved: {}", display_safe(&e, false)));
-                None
-            }
-        }
-    } else {
-        None
-    };
     let (mut start, warning) = match options.since {
         Some(since) => (since, None),
         None if options.reset => (Cursor::zero(), None),
-        None => load_cursor(cursor_file, label),
+        None => {
+            let _lock = if persist {
+                match registry::lock(root) {
+                    Ok(lock) => Some(lock),
+                    Err(e) => {
+                        // A read-only caller cannot write the state directory.
+                        // Read without moving the cursor instead of failing the
+                        // read: the worker still gets the lines, it just replays
+                        // them next time.
+                        persist = false;
+                        warnings.push(format!(
+                            "cursor not saved: {}",
+                            display_safe(&e, false)
+                        ));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            load_cursor(cursor_file, label)
+        }
     };
     warnings.extend(warning);
     // A worker writes its own channel, so a symlink there could point the
@@ -767,7 +773,13 @@ pub(crate) fn read_channel(
         last_line: number - 1,
     };
     if persist {
-        if let Err(e) = save_cursor(root, cursor_file, end) {
+        // Re-take the lock just for the cursor write, mirroring the load above:
+        // the scan ran lock-free, so the save is the second half of the RMW.
+        let saved = match registry::lock(root) {
+            Ok(_lock) => save_cursor(root, cursor_file, end),
+            Err(e) => Err(display_safe(&e, false)),
+        };
+        if let Err(e) = saved {
             // A read that succeeded must not become a hard error because the
             // cursor could not be written (disk full, read-only FS). Degrade
             // soft, exactly as the lock-failure path above: keep the lines,
