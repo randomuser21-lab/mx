@@ -102,8 +102,8 @@ const SAFE_COMMANDS: &[&str] = &[
     "init",
     "install",
     "mcp",
-    "spawn",
-    "new",
+    // spawn/new take free text via --task, so their tail may legitimately
+    // contain --root/--socket/-C; the post-command strip must not touch them.
     "tui",
     "dashboard",
 ];
@@ -111,8 +111,10 @@ const SAFE_COMMANDS: &[&str] = &[
 /// The `mx worker <sub>` verbs that take no free text, for the same reason as
 /// [`SAFE_COMMANDS`]. Pinned to the worker dispatch by the test below.
 const SAFE_WORKER_SUBCOMMANDS: &[&str] = &[
+    // spawn/new/start take free text via --task; keep them out so the strip
+    // leaves their tail untouched.
     "list", "ls", "open", "capture", "read", "tail", "children", "inbox", "status", "wait",
-    "restart", "kill", "rm", "delete", "prune", "spawn", "new", "start",
+    "restart", "kill", "rm", "delete", "prune",
 ];
 
 fn run(args: Vec<String>) -> Result<i32, String> {
