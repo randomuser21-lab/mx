@@ -1405,6 +1405,42 @@ fn scan_string(b: &[u8], pos: &mut usize) -> Result<String, String> {
     Ok(out)
 }
 
+/// Scan and validate a JSON number at the cursor, returning its raw text;
+/// shared by the kept and skipped paths of both scanners. Floats matter:
+/// `settings.json` stores them (compaction thresholds, timeouts), so the
+/// fraction and exponent must survive. JSON has no leading zeros: `0` and
+/// `0.5` are valid, `01` is not.
+fn scan_number<'a>(b: &'a [u8], pos: &mut usize) -> Result<&'a str, String> {
+    let start = *pos;
+    while matches!(
+        b.get(*pos).copied(),
+        Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+    ) {
+        *pos += 1;
+    }
+    let raw = scan_slice(b, start, *pos)?;
+    let body = raw.strip_prefix('-').unwrap_or(raw);
+    let (mantissa, exponent) = match body.find(['e', 'E']) {
+        Some(i) => (&body[..i], Some(&body[i + 1..])),
+        None => (body, None),
+    };
+    let (int_part, frac) = match mantissa.find('.') {
+        Some(i) => (&mantissa[..i], Some(&mantissa[i + 1..])),
+        None => (mantissa, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let int_ok = digits(int_part) && (int_part == "0" || !int_part.starts_with('0'));
+    let exp_ok = match exponent {
+        None => true,
+        Some(e) => digits(e.strip_prefix(['+', '-']).unwrap_or(e)),
+    };
+    if int_ok && frac.map(digits).unwrap_or(true) && exp_ok {
+        Ok(raw)
+    } else {
+        Err(format!("invalid number `{}`", raw))
+    }
+}
+
 /// Byte cursor over one record. See `read_worker_text`.
 struct Scan<'a> {
     b: &'a [u8],
@@ -1589,34 +1625,7 @@ impl<'a> Scan<'a> {
             Some(b'f') => self.literal(b"false"),
             Some(b'n') => self.literal(b"null"),
             Some(byte) if byte == b'-' || byte.is_ascii_digit() => {
-                let start = self.pos;
-                while matches!(
-                    self.peek(),
-                    Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
-                ) {
-                    self.pos += 1;
-                }
-                let raw = self.slice(start, self.pos)?;
-                let body = raw.strip_prefix('-').unwrap_or(raw);
-                let (mantissa, exponent) = match body.find(['e', 'E']) {
-                    Some(i) => (&body[..i], Some(&body[i + 1..])),
-                    None => (body, None),
-                };
-                let (int_part, frac) = match mantissa.find('.') {
-                    Some(i) => (&mantissa[..i], Some(&mantissa[i + 1..])),
-                    None => (mantissa, None),
-                };
-                let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-                let int_ok = digits(int_part) && (int_part == "0" || !int_part.starts_with('0'));
-                let exp_ok = match exponent {
-                    None => true,
-                    Some(e) => digits(e.strip_prefix(['+', '-']).unwrap_or(e)),
-                };
-                if int_ok && frac.map(digits).unwrap_or(true) && exp_ok {
-                    Ok(())
-                } else {
-                    Err(format!("invalid number `{}`", raw))
-                }
+                scan_number(self.b, &mut self.pos).map(|_| ())
             }
             Some(byte) => Err(format!(
                 "unexpected `{}` at char {}",
@@ -2134,47 +2143,10 @@ impl<'a> JsonParser<'a> {
     }
 
     fn number(&mut self) -> Result<Json, String> {
-        let start = self.pos;
-        // JSON numbers: optional sign, digits, optional fraction, optional
-        // exponent. Floats matter: `settings.json` stores them (compaction
-        // thresholds, timeouts), and dropping the fraction would corrupt it.
-        while matches!(
-            self.peek(),
-            Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
-        ) {
-            self.pos += 1;
-        }
-        // The scanned window is ASCII by construction, so this cannot fail on
-        // valid UTF-8 input.
-        let raw = std::str::from_utf8(&self.text[start..self.pos])
-            .map_err(|_| "invalid number".to_string())?
-            .to_string();
-        let valid = {
-            let body = raw.strip_prefix('-').unwrap_or(&raw);
-            let (mantissa, exponent) = match body.find(['e', 'E']) {
-                Some(i) => (&body[..i], Some(&body[i + 1..])),
-                None => (body, None),
-            };
-            let (int_part, frac) = match mantissa.find('.') {
-                Some(i) => (&mantissa[..i], Some(&mantissa[i + 1..])),
-                None => (mantissa, None),
-            };
-            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-            // JSON has no leading zeros: `0` and `0.5` are valid, `01` is not.
-            let int_ok = digits(int_part) && (int_part == "0" || !int_part.starts_with('0'));
-            let exp_ok = match exponent {
-                None => true,
-                Some(e) => {
-                    let e = e.strip_prefix(['+', '-']).unwrap_or(e);
-                    digits(e)
-                }
-            };
-            int_ok && frac.map(digits).unwrap_or(true) && exp_ok
-        };
-        if !valid {
-            return Err(format!("invalid number `{}`", raw));
-        }
-        Ok(Json::Number(raw))
+        // The scanned window is ASCII by construction, so `scan_number`'s
+        // UTF-8 step cannot fail on valid input.
+        let raw = scan_number(self.text, &mut self.pos)?;
+        Ok(Json::Number(raw.to_string()))
     }
 
     fn string(&mut self) -> Result<String, String> {
