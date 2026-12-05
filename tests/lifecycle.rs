@@ -622,6 +622,22 @@ fn task_text_containing_the_root_flag_stays_payload() {
     assert!(json.contains(p.dir.to_str().unwrap()), "{json}");
 }
 
+/// `mx spawn --task --socket --approve` used to strip `--socket --approve` from
+/// the tail (spawn was a "safe" command), eating the task value and failing with
+/// "--task needs a value". A space-separated global-looking flag inside the tail
+/// is payload, not a global option.
+#[test]
+fn spawn_task_value_that_looks_like_a_global_flag_stays_payload() {
+    let p = Project::new("task-socket");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "t1", "--task", "--socket", "--approve"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"--socket\""), "{json}");
+    // The record stayed in this project, not moved to a `--socket` target.
+    assert!(json.contains(p.dir.to_str().unwrap()), "{json}");
+}
+
 /// The grace period must expire: a typo fails after ~2s, not after the
 /// whole timeout, and a name that appears while waiting succeeds.
 #[test]
