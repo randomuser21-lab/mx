@@ -1289,6 +1289,35 @@ const HOOK_MAX_LINE: u64 = 64 << 10;
 /// How long a hook may take before it is killed.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Poll `child` until it exits, the deadline passes, or the wait fails.
+///
+/// `on_exit` turns the collected exit status into the caller's result. The
+/// timeout (kill + reap) and wait-error paths are shared so the two hook
+/// runners cannot drift apart.
+fn wait_hook<T>(
+    child: &mut std::process::Child,
+    shown: &str,
+    deadline: std::time::Instant,
+    on_exit: impl FnOnce(std::process::ExitStatus) -> Result<T, String>,
+) -> Result<T, String> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return on_exit(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "hook `{}` did not answer within {}s",
+                    shown,
+                    HOOK_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("cannot wait for hook `{}`: {}", shown, e)),
+        }
+    }
+}
+
 /// Run a hook argv: one JSON request line on stdin, one JSON line on stdout.
 ///
 /// stdin is closed after the request so a hook that reads to EOF is not left
@@ -1337,28 +1366,13 @@ pub(crate) fn run_hook_line(
         let _ = tx.send(line);
     });
     let deadline = std::time::Instant::now() + HOOK_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // The child is gone; give the reader the rest of the budget to
-                // hand over what it read, then move on.
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                let line = rx.recv_timeout(remaining).unwrap_or_default();
-                return Ok((status.code(), line));
-            }
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "hook `{}` did not answer within {}s",
-                    shown,
-                    HOOK_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(format!("cannot wait for hook `{}`: {}", shown, e)),
-        }
-    }
+    wait_hook(&mut child, &shown, deadline, |status| {
+        // The child is gone; give the reader the rest of the budget to hand
+        // over what it read, then move on.
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let line = rx.recv_timeout(remaining).unwrap_or_default();
+        Ok((status.code(), line))
+    })
 }
 
 /// Run a hook argv with inherited stdio, bounded by [`HOOK_TIMEOUT`].
@@ -1375,34 +1389,20 @@ pub(crate) fn run_hook_inherit(argv: &[String], cwd: &Path) -> Result<(), String
         .spawn()
         .map_err(|e| format!("cannot run hook `{}`: {}", shown, e))?;
     let deadline = std::time::Instant::now() + HOOK_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
-                }
-                return Err(format!(
-                    "hook `{}` exited with {}",
-                    shown,
-                    status
-                        .code()
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "no code".into())
-                ));
-            }
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "hook `{}` did not answer within {}s",
-                    shown,
-                    HOOK_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(format!("cannot wait for hook `{}`: {}", shown, e)),
+    wait_hook(&mut child, &shown, deadline, |status| {
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "hook `{}` exited with {}",
+                shown,
+                status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "no code".into())
+            ))
         }
-    }
+    })
 }
 
 /// Parse one hook reply line: `{"ok":true,"args":[…]}` yields the args,
