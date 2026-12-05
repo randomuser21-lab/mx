@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::registry::Worker;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 pub(super) use crate::util::{display_width, human_age, shorten_path};
 
@@ -506,7 +505,7 @@ fn draw_workers_inner(
     let end = start.saturating_add(list_height).min(shown_len);
     let tree = match shown {
         Some(s) => tree_rows_filtered(&app.workers, s, start, end),
-        None => tree_rows(app, start, end),
+        None => cached_tree_rows(app, start, end),
     };
     let tree = &tree;
     // Map a row offset in the pane to its worker index.
@@ -768,51 +767,16 @@ fn draw_workers_row(
 /// dashboard spend 128 ms per frame. The name→position index and sibling flags
 /// are memoized per list generation (see [`super::rebuild_tree_cache`]); this
 /// only walks the visible window, so a frame reuses them instead of rebuilding.
-fn tree_rows(app: &App, start: usize, end: usize) -> Vec<TreeRow> {
+fn cached_tree_rows(app: &App, start: usize, end: usize) -> Vec<TreeRow> {
     let workers = &app.workers;
     if app.tree_last_child.len() == workers.len() {
-        tree_rows_with(workers, &app.tree_index, &app.tree_last_child, start, end)
+        tree_rows(workers, &app.tree_index, &app.tree_last_child, start..end)
     } else {
         // A list set without a refresh (a fresh app, a test): build the index
         // once for this compose rather than trusting a stale cache.
         let (index, last_child) = build_tree_index(workers);
-        tree_rows_with(workers, &index, &last_child, start, end)
+        tree_rows(workers, &index, &last_child, start..end)
     }
-}
-
-/// Build a `TreeRow` only for the visible window `[start, end)` from a
-/// precomputed index and sibling flags; the per-row allocation is bounded by the
-/// window, and the O(n) passes live in `build_tree_index`.
-fn tree_rows_with(
-    workers: &[Worker],
-    index: &HashMap<String, usize>,
-    last_child: &[bool],
-    start: usize,
-    end: usize,
-) -> Vec<TreeRow> {
-    (start..end)
-        .map(|i| {
-            let worker = &workers[i];
-            let mut chain: Vec<usize> = Vec::new();
-            let mut current = worker;
-            let mut guard = 0;
-            while !current.parent.is_empty() && guard < 32 {
-                let Some(&parent) = index.get(&*current.parent) else {
-                    break;
-                };
-                chain.push(parent);
-                current = &workers[parent];
-                guard += 1;
-            }
-            chain.reverse();
-            let guides = chain.iter().map(|&idx| !last_child[idx]).collect();
-            TreeRow {
-                depth: chain.len(),
-                guides,
-                is_last: last_child[i],
-            }
-        })
-        .collect()
 }
 
 fn draw_new_form(frame: &mut Frame, app: &App, form: &NewAgentForm, width: usize, height: usize) {
