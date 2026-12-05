@@ -295,7 +295,7 @@ fn bootstrap(
     let mut workers = registry::list(root)?;
     let (warning, activity) = refresh_statuses(root, Some(&cfg), &mut workers, true);
     let orchestrator = worker::orchestrator_session_for_tui(tmux, root);
-    let app = App {
+    let mut app = App {
         root: root.to_path_buf(),
         cfg,
         workers,
@@ -315,7 +315,12 @@ fn bootstrap(
         results: std::collections::HashMap::new(),
         panels: Vec::new(),
         input: false,
+        tree_index: std::collections::HashMap::new(),
+        tree_last_child: Vec::new(),
+        objective_count: 0,
     };
+    // Seed the tree cache so the first frame does not rebuild it per compose.
+    tui::rebuild_tree_cache(&mut app);
     Ok((app, restore_note, warning))
 }
 
@@ -502,6 +507,10 @@ impl RefreshThread {
                             // done at paint time, so nothing here touches the
                             // filesystem.
                             tui::absorb_feed(app, &refresh.feed);
+                            // The list changed generation: rebuild the memoized
+                            // tree index and objective count once here, so every
+                            // compose until the next pass reuses them.
+                            tui::rebuild_tree_cache(app);
                             // The selected row's result line: one lookup per
                             // frame, no filesystem access on the draw path.
                             app.results = refresh.results.into_iter().collect();
