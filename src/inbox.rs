@@ -240,7 +240,13 @@ pub(crate) fn outbox_path_into(name: &str, dir: &Path) -> PathBuf {
 /// True when the worker has an outbox file, even an empty one. Reported as
 /// `has_outbox` by `mx worker list --json` and the MCP `list_workers` tool.
 pub fn has_outbox(worker: &Worker) -> bool {
-    outbox_path(worker).is_file()
+    // `symlink_metadata` (not `is_file`, which follows symlinks) for parity with
+    // `read_channel` and `append_line_path`: a worker that planted a dangling
+    // symlink must not report `has_outbox:true` while read/append refuse it.
+    match fs::symlink_metadata(outbox_path(worker)) {
+        Ok(meta) => meta.file_type().is_file(),
+        Err(_) => false,
+    }
 }
 
 /// One structured result, as `mx worker submit-result` writes it.
@@ -689,12 +695,22 @@ pub(crate) fn read_channel(
             skipped += n as u64;
         }
         if !found {
-            // EOF inside the oversized line: there is nothing after it yet.
-            warnings.push(format!(
-                "{}: the next line is longer than {} bytes and has no end; nothing read",
-                display_safe(&read.display().to_string(), false),
-                CHANNEL_READ_CAP
-            ));
+            // EOF inside an unterminated line: nothing after it yet. Below the
+            // cap it is just an incomplete line still being written; only call
+            // it oversized when it actually reached the cap.
+            let msg = if (buffer.len() as u64) < CHANNEL_READ_CAP {
+                format!(
+                    "{}: incomplete line, waiting for newline; nothing read",
+                    display_safe(&read.display().to_string(), false)
+                )
+            } else {
+                format!(
+                    "{}: the next line is longer than {} bytes and has no end; nothing read",
+                    display_safe(&read.display().to_string(), false),
+                    CHANNEL_READ_CAP
+                )
+            };
+            warnings.push(msg);
             break;
         }
         start.byte_offset += buffer.len() as u64 + skipped;
@@ -1131,6 +1147,40 @@ mod tests {
         );
         // The cursor moved past the oversized line: a second read has nothing.
         assert!(read_now(&root, &w).lines.is_empty());
+    }
+
+    #[test]
+    fn an_incomplete_line_below_the_cap_waits_for_a_newline() {
+        let root = project("incomplete");
+        let w = worker(&root, "w");
+        // Longer than half the cap (so the read does not break early) but below
+        // the cap and with no newline: a write in progress, not an oversized
+        // line. The warning must say so.
+        let partial = "x".repeat(CHANNEL_READ_CAP as usize / 2 + 1);
+        append(&w, &partial);
+        let outcome = read_now(&root, &w);
+        assert!(outcome.lines.is_empty(), "{:?}", outcome.warnings);
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("incomplete line, waiting for newline")),
+            "{:?}",
+            outcome.warnings
+        );
+    }
+
+    #[test]
+    fn has_outbox_ignores_a_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = project("symlink");
+        let w = worker(&root, "w");
+        let path = outbox_path(&w);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A worker that planted a dangling symlink: `is_file` would follow it
+        // and report true, but read/append refuse it. has_outbox must agree.
+        symlink("/nonexistent/target", &path).unwrap();
+        assert!(!has_outbox(&w));
     }
 
     #[test]
