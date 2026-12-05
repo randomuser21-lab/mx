@@ -954,64 +954,7 @@ fn pi_mcp_entry(mx: &str, root: &Path) -> Json {
 /// other server and top-level key. The file is user-owned, so invalid JSON is
 /// reported instead of replaced.
 pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, String> {
-    let path = root.join(PI_MCP_FILE);
-    if let Some(dir) = path.parent() {
-        crate::util::ensure_dir(dir).map_err(|e| {
-            format!(
-                "cannot create {}: {}",
-                display_safe(&dir.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    }
-    // Project file: sidecar lock guards the read-merge-write.
-    let _lock = lock_config(&path, false)?;
-    let existing = read_or_empty(&path)?;
-    let mut parsed = if existing.trim().is_empty() {
-        Json::Object(Vec::new())
-    } else {
-        Json::parse(&existing).map_err(|e| {
-            format!(
-                "{}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e, false)
-            )
-        })?
-    };
-    let top = parsed.as_object_mut().ok_or_else(|| {
-        format!(
-            "{}: expected a JSON object",
-            display_safe(&path.display().to_string(), false)
-        )
-    })?;
-    let servers = match object_get_mut(top, "mcpServers") {
-        Some(value) => value.as_object_mut().ok_or_else(|| {
-            format!(
-                "{}: expected \"mcpServers\" to be an object",
-                display_safe(&path.display().to_string(), false)
-            )
-        })?,
-        None => {
-            top.push(("mcpServers".into(), Json::Object(Vec::new())));
-            object_get_mut(top, "mcpServers")
-                .and_then(Json::as_object_mut)
-                .expect("mcpServers was just inserted as an object")
-        }
-    };
-    let entry = pi_mcp_entry(mx, root);
-    match object_get_mut(servers, "mx") {
-        Some(slot) => *slot = entry,
-        None => servers.push(("mx".into(), entry)),
-    }
-    let body = format!("{}\n", json_pretty(&parsed, 0));
-    atomic_write(&path, &body).map_err(|e| {
-        format!(
-            "cannot write {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
-    Ok(path)
+    merge_mcp_server(&root.join(PI_MCP_FILE), false, pi_mcp_entry(mx, root))
 }
 
 fn object_get_mut<'a>(items: &'a mut [(String, Json)], key: &str) -> Option<&'a mut Json> {
@@ -1132,64 +1075,11 @@ pub(crate) fn freepi_setup(ctx: &crate::harness::HarnessCtx) -> Result<McpSetup,
 /// reads project servers from. `--trust-agents` (see the shipped harness
 /// config) is what skips its trust prompt.
 pub(crate) fn write_freebuff_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, String> {
-    let path = root.join(FREEBUFF_MCP_FILE);
-    if let Some(dir) = path.parent() {
-        crate::util::ensure_dir(dir).map_err(|e| {
-            format!(
-                "cannot create {}: {}",
-                display_safe(&dir.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    }
-    // Project file: sidecar lock guards the read-merge-write.
-    let _lock = lock_config(&path, false)?;
-    let existing = read_or_empty(&path)?;
-    let mut parsed = if existing.trim().is_empty() {
-        Json::Object(Vec::new())
-    } else {
-        Json::parse(&existing).map_err(|e| {
-            format!(
-                "{}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e, false)
-            )
-        })?
-    };
-    let top = parsed.as_object_mut().ok_or_else(|| {
-        format!(
-            "{}: expected a JSON object",
-            display_safe(&path.display().to_string(), false)
-        )
-    })?;
-    let servers = match object_get_mut(top, "mcpServers") {
-        Some(value) => value.as_object_mut().ok_or_else(|| {
-            format!(
-                "{}: expected \"mcpServers\" to be an object",
-                display_safe(&path.display().to_string(), false)
-            )
-        })?,
-        None => {
-            top.push(("mcpServers".into(), Json::Object(Vec::new())));
-            object_get_mut(top, "mcpServers")
-                .and_then(Json::as_object_mut)
-                .expect("mcpServers was just inserted as an object")
-        }
-    };
-    let entry = freebuff_mcp_entry(mx, root);
-    match object_get_mut(servers, "mx") {
-        Some(slot) => *slot = entry,
-        None => servers.push(("mx".into(), entry)),
-    }
-    let body = format!("{}\n", json_pretty(&parsed, 0));
-    atomic_write(&path, &body).map_err(|e| {
-        format!(
-            "cannot write {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
-    Ok(path)
+    merge_mcp_server(
+        &root.join(FREEBUFF_MCP_FILE),
+        false,
+        freebuff_mcp_entry(mx, root),
+    )
 }
 
 /// freebuff's stdio entry. Its schema is strict: `type`, `command`, `args` and
