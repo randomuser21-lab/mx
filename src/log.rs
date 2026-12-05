@@ -63,7 +63,7 @@ pub fn candidate(root: &Path) -> Option<PathBuf> {
 
 /// Append one event. Never fails and never panics: the log is a diagnostic
 /// aid, and a broken log must not turn a working command into a failing one.
-pub fn record(level: &str, scope: &str, message: &str) {
+fn record(level: &str, scope: &str, message: &str) {
     // Every error is mirrored to the global history, even when this root has no
     // state directory: the history is the cross-project audit trail, and an
     // error must never be lost just because the project log has nowhere to go.
@@ -104,7 +104,7 @@ pub fn error(scope: &str, message: &str) {
     record("error", scope, message);
 }
 
-pub fn warn(scope: &str, message: &str) {
+fn warn(scope: &str, message: &str) {
     record("warn", scope, message);
 }
 
