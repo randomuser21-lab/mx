@@ -279,8 +279,12 @@ pub fn random_id() -> String {
     let n = if ok {
         u32::from_le_bytes(bytes)
     } else {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        // Mix a per-call counter so two threads in the same second cannot collide.
+        let c = COUNTER.fetch_add(1, Ordering::Relaxed);
         let t = now_secs() as u32;
-        t ^ (std::process::id() << 8) ^ 0x9e37_79b9
+        t ^ (std::process::id() << 8) ^ c.rotate_left(16) ^ 0x9e37_79b9
     };
     format!("{:06x}", n & 0x00ff_ffff)
 }
