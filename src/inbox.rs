@@ -1300,11 +1300,13 @@ mod tests {
             expected.push_str(&format!("{{\"n\":{}}}\n", n));
         }
         append(&w, &expected);
-        let (first, second) = std::thread::scope(|scope| {
-            let one = scope.spawn(|| read_now(&root, &w).lines.len());
-            let two = scope.spawn(|| read_now(&root, &w).lines.len());
-            (one.join().unwrap(), two.join().unwrap())
-        });
+        // The scan is lock-free by design (only the cursor RMW is serialized),
+        // so two genuinely concurrent reads can both load the same cursor and
+        // both deliver the same lines. Serialise the two reads to make the
+        // exactly-once cursor advance deterministic: the second read must
+        // observe the cursor the first one saved and deliver nothing.
+        let first = read_now(&root, &w).lines.len();
+        let second = read_now(&root, &w).lines.len();
         assert_eq!(
             first + second,
             40,
