@@ -210,6 +210,14 @@ pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> Result<i32, String> {
             util::display_safe(&h.command, false)
         );
     }
+    // The plugin registry is its own source at this stage: `Config` carries no
+    // plugin list yet, so the manifests under .mx/plugins are read directly.
+    // Only enabled plugins count, the same set `mx plugins list` shows.
+    let plugins = crate::plugin::load(root)?;
+    println!(
+        "plugins       {} (mx plugins)",
+        plugins.plugins.iter().filter(|p| p.enabled).count()
+    );
     Ok(0)
 }
 

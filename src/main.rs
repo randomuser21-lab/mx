@@ -15,6 +15,7 @@ mod mcpconfig;
 mod messages;
 mod objective;
 mod policy;
+mod plugin;
 mod prime;
 mod registry;
 mod skill;
@@ -255,6 +256,10 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             cmd_restore(&root, &cfg)
         }
         "config" => cmd_config(&root, &cfg),
+        "plugins" | "plugin" => {
+            enforce_worker_policy(&root, "plugins", tail)?;
+            plugin_cli(&root, tail)
+        }
         "models" => cmd_models(&cfg, tail),
         // The objective document is shared state: rewriting it mid-flight
         // would move the goal under a team that already read it. It belongs
@@ -455,6 +460,44 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             util::display_safe(other, false),
             HELP
         )),
+    }
+}
+
+/// The usage of `mx plugins`, printed for an empty or unrecognised tail.
+const PLUGINS_USAGE: &str = "usage: mx plugins list [--json] | validate <fichier> | show <nom>";
+
+/// `mx plugins list|validate|show`: the plugin registry surface.
+///
+/// The first `--json` is consumed here instead of being passed on, so the
+/// module keeps positional signatures while the CLI keeps the flag shape the
+/// other read commands use. Everything else is positional: `list` takes no
+/// argument, `validate` one manifest path, `show` one plugin name.
+fn plugin_cli(root: &Path, tail: &[String]) -> Result<i32, String> {
+    let mut json = false;
+    let mut args: Vec<&str> = Vec::with_capacity(tail.len());
+    for arg in tail {
+        if arg == "--json" && !json {
+            json = true;
+        } else {
+            args.push(arg.as_str());
+        }
+    }
+    match args.as_slice() {
+        [] => Err(PLUGINS_USAGE.to_string()),
+        ["list", ..] => plugin::list(root, json),
+        ["validate", path] => {
+            let p = plugin::validate(Path::new(path))?;
+            // Both fields come from a manifest file, so they are terminal text
+            // like any other config value.
+            println!(
+                "ok: {} ({})",
+                util::display_safe(&p.name, false),
+                util::display_safe(p.kind.as_str(), false)
+            );
+            Ok(0)
+        }
+        ["show", name] => plugin::show(root, name),
+        _ => Err(PLUGINS_USAGE.to_string()),
     }
 }
 

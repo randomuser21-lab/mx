@@ -1,0 +1,656 @@
+//! The plugin contract.
+//!
+//! A plugin is a directory holding a `plugin.toml`: a name, a kind, the argv
+//! that runs it, and the capabilities it needs. This module owns the manifest
+//! model ([`Plugin`], [`Kind`], [`Hooks`]), the rules a manifest must satisfy
+//! ([`validate`]), and the on-disk lookup order ([`load`]): the global
+//! `~/.mx/plugins` first, then the project's `.mx/plugins`, a project plugin
+//! overriding a global one of the same name.
+//!
+//! Loading never blocks the boot: a broken manifest becomes a warning in
+//! [`Registry::warnings`] and the rest of the plugins still load. Only a
+//! duplicate name inside one directory is an error, because the caller cannot
+//! tell which of the two it would run.
+//!
+//! The module depends on [`crate::config`] for the TOML subset, [`crate::util`]
+//! for paths, versions and display sanitizing, and [`crate::log`] to report
+//! warnings; nothing else.
+
+use crate::config;
+use crate::log;
+use crate::util;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Version of the manifest schema this build reads.
+///
+/// A manifest may pin `schema_version`; one written for a newer schema is
+/// refused by [`validate`], because the file is the plugin's whole contract and
+/// reading it with this build's defaults would silently change its meaning.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Capabilities a plugin may list in `requires`.
+///
+/// A capability is a promise the plugin makes about the surface it touches:
+/// `STATUS` to read or report worker status, `ARGV` to build a harness command
+/// line. Anything else is a typo or a plugin written for a newer mx.
+pub const CAPS: &[&str] = &["STATUS", "ARGV"];
+
+/// Verbs a plugin may never replace.
+///
+/// These commands move, kill or rewire sessions, or define the plugin surface
+/// itself; a plugin that shadows one of them would make the transaction
+/// impossible to reason about, so `replaces` naming one is refused.
+pub const PROTECTED_VERBS: &[&str] = &[
+    "spawn",
+    "new",
+    "restart",
+    "kill",
+    "rm",
+    "delete",
+    "restore",
+    "worker",
+    "workers",
+    "tui",
+    "dashboard",
+    "plugins",
+    "plugin",
+    "help",
+];
+
+/// What a plugin is mounted as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// A new `mx <verb>` subcommand.
+    Cli,
+    /// A dashboard panel.
+    Panel,
+    /// A tool exposed to the harnesses.
+    Tool,
+    /// A harness driver.
+    Harness,
+    /// A callback at a lifecycle point.
+    Hook,
+}
+
+impl Kind {
+    /// The manifest spelling, and the word `mx plugins list` prints.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Cli => "cli",
+            Kind::Panel => "panel",
+            Kind::Tool => "tool",
+            Kind::Harness => "harness",
+            Kind::Hook => "hook",
+        }
+    }
+
+    /// Parse the manifest spelling. Exact and lowercase: `CLI` is a typo, not
+    /// a kind, and is reported as an unknown kind rather than silently
+    /// upper-cased.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "cli" => Some(Kind::Cli),
+            "panel" => Some(Kind::Panel),
+            "tool" => Some(Kind::Tool),
+            "harness" => Some(Kind::Harness),
+            "hook" => Some(Kind::Hook),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle callbacks a plugin may attach to.
+///
+/// Each field is an argv, absent when the manifest does not declare it. A hook
+/// is data, not a shell string: the argv is run as given, so nothing is
+/// interpreted twice.
+#[derive(Clone, Debug, Default)]
+pub struct Hooks {
+    /// Run when a worker's status is read.
+    pub status: Option<Vec<String>>,
+    /// Run when the plugin is installed or upgraded.
+    pub install: Option<Vec<String>>,
+    /// Run by `mx doctor`.
+    pub doctor: Option<Vec<String>>,
+    /// Run after a worker is spawned.
+    pub spawn: Option<Vec<String>>,
+    /// Run when the MCP server starts.
+    pub mcp: Option<Vec<String>>,
+}
+
+/// Where a plugin was found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    /// Compiled into the binary; not read from disk.
+    Embedded,
+    /// `~/.mx/plugins`, shared by every project.
+    Global,
+    /// `<root>/.mx/plugins`, this project only.
+    Project,
+}
+
+impl Origin {
+    /// The word `mx plugins list` prints.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Origin::Embedded => "embedded",
+            Origin::Global => "global",
+            Origin::Project => "project",
+        }
+    }
+}
+
+/// One plugin as declared by its manifest.
+#[derive(Clone, Debug)]
+pub struct Plugin {
+    /// Directory name, and the name the plugin is addressed by.
+    pub name: String,
+    /// What the plugin is mounted as.
+    pub kind: Kind,
+    /// One line of help text.
+    pub description: String,
+    /// The argv that runs the plugin. Non-empty.
+    pub command: Vec<String>,
+    /// Capabilities the plugin needs, each one of [`CAPS`].
+    pub requires: Vec<String>,
+    /// Whether the plugin is active. A disabled plugin is still listed and
+    /// shown, it just does not run.
+    pub enabled: bool,
+    /// The single verb this plugin takes over, if any.
+    pub replaces: Option<String>,
+    /// Manifest schema version the plugin was written against.
+    pub schema_version: u32,
+    /// Required mx version, `MAJOR.MINOR`, when the manifest pins one.
+    pub engines: Option<String>,
+    /// Panel refresh interval in seconds. 0 for every other kind.
+    pub interval: u64,
+    /// Lifecycle callbacks.
+    pub hooks: Hooks,
+    /// Directory holding the manifest.
+    pub path: PathBuf,
+    /// Where the plugin was found.
+    pub origin: Origin,
+}
+
+/// Every plugin that loaded, in load order, plus the problems met on the way.
+#[derive(Clone, Debug, Default)]
+pub struct Registry {
+    /// Loaded plugins, global first then project.
+    pub plugins: Vec<Plugin>,
+    /// One line per manifest that was skipped or overridden.
+    pub warnings: Vec<String>,
+}
+
+impl Registry {
+    /// The plugin called `name`, enabled or not, from any origin.
+    pub fn get(&self, name: &str) -> Option<&Plugin> {
+        self.plugins.iter().find(|p| p.name == name)
+    }
+
+    /// The enabled plugins of one kind, in load order.
+    pub fn of_kind(&self, kind: Kind) -> impl Iterator<Item = &Plugin> {
+        self.plugins
+            .iter()
+            .filter(move |p| p.kind == kind && p.enabled)
+    }
+
+    /// The enabled plugins that add a verb, in load order.
+    pub fn verbs(&self) -> impl Iterator<Item = &Plugin> {
+        self.plugins
+            .iter()
+            .filter(|p| p.kind == Kind::Cli && p.enabled)
+    }
+}
+
+/// `~/.mx/plugins`, or `None` when the home directory is unknown.
+///
+/// A missing home is not an error: the global tier is simply skipped and the
+/// project tier still loads.
+pub fn global_plugins_dir() -> Option<PathBuf> {
+    util::home_dir().map(|h| h.join(".mx").join("plugins"))
+}
+
+/// Read one manifest.
+///
+/// The returned plugin carries `path` and `origin`; every other field comes
+/// from [`config::parse_plugin`], which parses the TOML subset and leaves
+/// `path` empty and `origin` [`Origin::Embedded`].
+pub fn parse_file(path: &Path, origin: Origin) -> Result<Plugin, String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("{}: {}", display_path(path), e))?;
+    let mut plugin = config::parse_plugin(&content)?;
+    plugin.path = path.to_path_buf();
+    plugin.origin = origin;
+    Ok(plugin)
+}
+
+/// Parse `path` and check every rule a manifest must satisfy.
+///
+/// The directory holding `plugin.toml` is the plugin's name: a manifest that
+/// declares a different `name` is refused, and one that declares none takes the
+/// directory name. A manifest that breaks a rule is an error here; [`load`]
+/// turns that error into a warning so one bad plugin cannot block the boot.
+pub fn validate(path: &Path) -> Result<Plugin, String> {
+    let mut plugin = parse_file(path, Origin::Project)?;
+    let dir = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("plugin manifest `{}` has no directory name", display_path(path)))?;
+    let shown = util::display_safe(dir, false);
+    if !plugin.name.is_empty() && plugin.name != dir {
+        return Err(format!(
+            "plugin `{}` declares name `{}`, expected `{}`",
+            shown,
+            util::display_safe(&plugin.name, false),
+            shown
+        ));
+    }
+    plugin.name = dir.to_string();
+    // A manifest written for a newer schema is refused rather than read with
+    // defaults that may mean something else: the file is the plugin's whole
+    // contract, so guessing is worse than a clear error.
+    if plugin.schema_version > SCHEMA_VERSION {
+        return Err(format!(
+            "plugin `{}` uses schema_version {}, this mx reads {}",
+            shown, plugin.schema_version, SCHEMA_VERSION
+        ));
+    }
+    if !is_slug(dir) {
+        return Err(format!(
+            "plugin `{}` is not a valid name: use 1-32 lowercase letters, digits or dashes",
+            shown
+        ));
+    }
+    // A plugin named after a core verb would shadow it in the catch-all, so the
+    // name itself is refused here rather than at the call site.
+    if PROTECTED_VERBS.contains(&plugin.name.as_str()) {
+        return Err(format!(
+            "plugin `{}` is named after a core verb that cannot be replaced",
+            shown
+        ));
+    }
+    if plugin.command.is_empty() {
+        return Err(format!("plugin `{}` has no command", shown));
+    }
+    if plugin.command[0].trim().is_empty() {
+        return Err(format!("plugin `{}` has an empty command[0]", shown));
+    }
+    for cap in &plugin.requires {
+        if !CAPS.contains(&cap.as_str()) {
+            return Err(format!(
+                "plugin `{}` requires unknown capability `{}` (known: {})",
+                shown,
+                util::display_safe(cap, false),
+                CAPS.join(", ")
+            ));
+        }
+    }
+    if let Some(replaces) = &plugin.replaces {
+        if replaces.chars().any(|c| matches!(c, '*' | '?' | '[')) {
+            return Err(format!(
+                "plugin `{}` replaces `{}` with a glob character",
+                shown,
+                util::display_safe(replaces, false)
+            ));
+        }
+        if PROTECTED_VERBS.contains(&replaces.as_str()) {
+            return Err(format!(
+                "plugin `{}` replaces `{}`, a transactional verb that cannot be replaced",
+                shown,
+                util::display_safe(replaces, false)
+            ));
+        }
+    }
+    if plugin.kind == Kind::Panel && !(1..=3600).contains(&plugin.interval) {
+        return Err(format!(
+            "plugin `{}` is a panel but declares interval {} (expected 1..=3600)",
+            shown, plugin.interval
+        ));
+    }
+    Ok(plugin)
+}
+
+/// Load every plugin of `root`.
+///
+/// The global tier (`~/.mx/plugins`) is read first, then the project tier
+/// (`<root>/.mx/plugins`); within a tier, directories are visited in
+/// alphabetical order so the result does not depend on the file system. A
+/// missing tier, a missing `plugin.toml`, or a manifest that fails
+/// [`validate`] is skipped with a warning; a duplicate name inside one tier is
+/// an error; a project plugin replaces a global one of the same name.
+pub fn load(root: &Path) -> Result<Registry, String> {
+    let mut registry = Registry::default();
+    for origin in [Origin::Global, Origin::Project] {
+        let dir = match origin {
+            Origin::Global => match global_plugins_dir() {
+                Some(dir) => dir,
+                None => continue,
+            },
+            _ => root.join(".mx").join("plugins"),
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| e.path())
+            .collect();
+        dirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        for plugin_dir in dirs {
+            let manifest = plugin_dir.join("plugin.toml");
+            if !manifest.exists() {
+                continue;
+            }
+            let mut plugin = match validate(&manifest) {
+                Ok(plugin) => plugin,
+                Err(e) => {
+                    registry.warnings.push(e);
+                    continue;
+                }
+            };
+            plugin.origin = origin;
+            if registry
+                .plugins
+                .iter()
+                .any(|p| p.name == plugin.name && p.origin == origin)
+            {
+                return Err(format!(
+                    "duplicate plugin `{}` in {}",
+                    plugin.name,
+                    plugin_dir.display()
+                ));
+            }
+            if let Some(slot) = registry
+                .plugins
+                .iter()
+                .position(|p| p.name == plugin.name)
+            {
+                let from = registry.plugins[slot].origin.as_str();
+                registry.warnings.push(format!(
+                    "plugin `{}` from {} overrides {}",
+                    plugin.name,
+                    origin.as_str(),
+                    from
+                ));
+                if !engines_ok(&mut registry.warnings, &plugin) {
+                    continue;
+                }
+                registry.plugins[slot] = plugin;
+                continue;
+            }
+            if !engines_ok(&mut registry.warnings, &plugin) {
+                continue;
+            }
+            registry.plugins.push(plugin);
+        }
+    }
+    Ok(registry)
+}
+
+/// Whether `have` satisfies an `engines` requirement.
+///
+/// `engines` is `MAJOR.MINOR`; `have` may carry a build suffix
+/// (`0.1.0+218.742a5076`), so only the leading number of each dot-separated
+/// component is read. Comparison is lexicographic on `(major, minor, patch)`,
+/// a missing component counting as 0. A version with no leading number on
+/// either side answers `true`: refusing to boot over an unreadable string is
+/// worse than running a plugin that might not fit.
+pub fn version_at_least(engines: &str, have: &str) -> bool {
+    match (parse_version(engines), parse_version(have)) {
+        (Some(want), Some(have)) => have >= want,
+        _ => true,
+    }
+}
+
+/// `mx plugins list`: one line per enabled plugin, or a JSON document.
+///
+/// Warnings are reported through [`log::warning`] first, so a skipped plugin
+/// is visible before the table that omits it. The JSON shape is a contract:
+/// keys in this order, one object per enabled plugin.
+pub fn list(root: &Path, json: bool) -> Result<i32, String> {
+    let registry = load(root)?;
+    for warning in &registry.warnings {
+        log::warning("plugin", warning);
+    }
+    let enabled: Vec<&Plugin> = registry.plugins.iter().filter(|p| p.enabled).collect();
+    if json {
+        let mut out = String::from("{\"plugins\":[");
+        for (i, plugin) in enabled.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            json_string_into(&mut out, &plugin.name);
+            out.push_str(",\"kind\":");
+            json_string_into(&mut out, plugin.kind.as_str());
+            out.push_str(",\"origin\":");
+            json_string_into(&mut out, plugin.origin.as_str());
+            out.push_str(",\"enabled\":true,\"requires\":[");
+            for (j, cap) in plugin.requires.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                json_string_into(&mut out, cap);
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+        println!("{}", out);
+        return Ok(0);
+    }
+    if enabled.is_empty() {
+        println!("no plugin is configured (add .mx/plugins/<name>/plugin.toml)");
+        return Ok(0);
+    }
+    let header = ["name", "kind", "origin", "status"];
+    let rows: Vec<[String; 4]> = enabled
+        .iter()
+        .map(|p| {
+            [
+                util::display_safe(&p.name, false),
+                p.kind.as_str().to_string(),
+                p.origin.as_str().to_string(),
+                "enabled".to_string(),
+            ]
+        })
+        .collect();
+    let mut widths = [
+        util::display_width(header[0]),
+        util::display_width(header[1]),
+        util::display_width(header[2]),
+    ];
+    for row in &rows {
+        for (i, width) in widths.iter_mut().enumerate() {
+            *width = (*width).max(util::display_width(&row[i]));
+        }
+    }
+    println!(
+        "{:<w0$}  {:<w1$}  {:<w2$}  {}",
+        header[0],
+        header[1],
+        header[2],
+        header[3],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2]
+    );
+    for row in &rows {
+        println!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2]
+        );
+    }
+    Ok(0)
+}
+
+/// `mx plugins show NAME`: every field of one plugin, enabled or not.
+///
+/// A disabled plugin is shown with `status: disabled`, because the point of
+/// `show` is to explain why a plugin is not running. An unknown name is an
+/// error naming the plugins that do exist.
+pub fn show(root: &Path, name: &str) -> Result<i32, String> {
+    let registry = load(root)?;
+    for warning in &registry.warnings {
+        log::warning("plugin", warning);
+    }
+    let plugin = match registry.get(name) {
+        Some(plugin) => plugin,
+        None => {
+            let mut known: Vec<&str> = registry.plugins.iter().map(|p| p.name.as_str()).collect();
+            known.sort_unstable();
+            let listed = if known.is_empty() {
+                "none".to_string()
+            } else {
+                known.join(", ")
+            };
+            return Err(format!(
+                "no plugin named `{}`; known plugins: {}",
+                util::display_safe(name, false),
+                listed
+            ));
+        }
+    };
+    println!("name:        {}", util::display_safe(&plugin.name, false));
+    println!("kind:        {}", plugin.kind.as_str());
+    println!("origin:      {}", plugin.origin.as_str());
+    println!("schema:      {}", plugin.schema_version);
+    println!(
+        "path:        {}",
+        util::display_safe(&plugin.path.display().to_string(), false)
+    );
+    println!(
+        "status:      {}",
+        if plugin.enabled { "enabled" } else { "disabled" }
+    );
+    println!(
+        "description: {}",
+        util::display_safe(&plugin.description, false)
+    );
+    println!("argv:        {}", join_args(&plugin.command));
+    println!(
+        "requires:    {}",
+        if plugin.requires.is_empty() {
+            "none".to_string()
+        } else {
+            plugin.requires.join(", ")
+        }
+    );
+    if let Some(engines) = &plugin.engines {
+        println!("engines:     {}", util::display_safe(engines, false));
+    }
+    println!("interval:    {}", plugin.interval);
+    let hooks = [
+        ("status", &plugin.hooks.status),
+        ("install", &plugin.hooks.install),
+        ("doctor", &plugin.hooks.doctor),
+        ("spawn", &plugin.hooks.spawn),
+        ("mcp", &plugin.hooks.mcp),
+    ];
+    if hooks.iter().any(|(_, argv)| argv.is_some()) {
+        println!("hooks:");
+        for (label, argv) in hooks {
+            if let Some(argv) = argv {
+                println!("  {:<8}{}", label, join_args(argv));
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// The path as display-safe text: paths come from the file system, so they are
+/// untrusted display data like any other external string.
+fn display_path(path: &Path) -> String {
+    util::display_safe(&path.display().to_string(), false)
+}
+
+/// Whether `plugin`'s `engines` requirement is satisfied by this build.
+///
+/// A plugin that asks for a newer mx is skipped with a warning rather than
+/// loaded and left to fail at the first call.
+fn engines_ok(warnings: &mut Vec<String>, plugin: &Plugin) -> bool {
+    match &plugin.engines {
+        Some(engines) if !version_at_least(engines, util::version()) => {
+            warnings.push(format!(
+                "plugin `{}` requires mx {}, ignoring",
+                plugin.name, engines
+            ));
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Join an argv for display, one space between elements.
+fn join_args(args: &[String]) -> String {
+    let mut out = String::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        util::display_safe_into(&mut out, arg, false);
+    }
+    out
+}
+
+/// Append `s` as a JSON string, quotes included.
+///
+/// Local on purpose: the plugin surface is the only place that prints plugin
+/// JSON, and it must not depend on the registry's state-file encoder.
+fn json_string_into(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// `^[a-z0-9][a-z0-9-]{0,31}$`.
+fn is_slug(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
+        _ => return false,
+    }
+    s.len() <= 32 && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// The leading number of `s`, or `None` when it does not start with one.
+fn head_number(s: &str) -> Option<u32> {
+    let end = s
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(s.len());
+    if end == 0 {
+        return None;
+    }
+    s[..end].parse().ok()
+}
+
+/// `(major, minor, patch)` from a version string, missing components as 0.
+fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = s.split('.');
+    let major = head_number(parts.next()?)?;
+    let minor = parts.next().and_then(head_number).unwrap_or(0);
+    let patch = parts.next().and_then(head_number).unwrap_or(0);
+    Some((major, minor, patch))
+}

@@ -1,6 +1,6 @@
 use crate::util::{display_safe, global_config_path, project_config_path, shell_quote};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Harness {
@@ -86,6 +86,9 @@ pub struct General {
 pub struct Config {
     pub general: General,
     pub harnesses: Vec<Harness>,
+    /// Every plugin that loaded, in load order. A plugin of kind `harness` is
+    /// also merged into `harnesses`, so it spawns like a built-in.
+    pub plugins: crate::plugin::Registry,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -126,9 +129,34 @@ struct HarnessLayer {
 }
 
 #[derive(Clone, Debug, Default)]
+struct PluginLayer {
+    name: Option<String>,
+    kind: Option<String>,
+    description: Option<String>,
+    command: Option<Vec<String>>,
+    requires: Option<Vec<String>>,
+    enabled: Option<bool>,
+    replaces: Option<String>,
+    schema_version: Option<u32>,
+    engines: Option<String>,
+    interval: Option<u64>,
+    hooks: PluginHookLayer,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PluginHookLayer {
+    status: Option<Vec<String>>,
+    install: Option<Vec<String>>,
+    doctor: Option<Vec<String>>,
+    spawn: Option<Vec<String>>,
+    mcp: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default)]
 struct Layer {
     general: GeneralLayer,
     harnesses: Vec<HarnessLayer>,
+    plugin: PluginLayer,
 }
 
 
@@ -472,6 +500,7 @@ impl Default for Config {
                 approve_timeout_secs: 0,
             },
             harnesses: builtin_harnesses(),
+            plugins: Default::default(),
         }
     }
 }
@@ -498,6 +527,39 @@ impl Config {
             let layer = parse_file(&project)?;
             cfg.apply(layer);
         }
+        let plugins = crate::plugin::load(project_root)?;
+        for p in plugins.of_kind(crate::plugin::Kind::Harness) {
+            let harness = Harness {
+                label: p.description.clone(),
+                name: p.name.clone(),
+                command: p.command[0].clone(),
+                args: p.command[1..].to_vec(),
+                prompt: "{task}".into(),
+                brief_args: vec![],
+                resume_args: vec![],
+                model_args: vec![],
+                models: vec![],
+                models_command: vec![],
+                models_json_key: String::new(),
+                models_column: 0,
+                models_skip_lines: 0,
+                enabled: p.enabled,
+            };
+            if let Some(existing) = cfg.harnesses.iter_mut().find(|h| h.name == p.name) {
+                crate::log::warning(
+                    "plugin",
+                    &format!("harness `{}` from plugin overrides the built-in", p.name),
+                );
+                *existing = harness;
+            } else {
+                cfg.harnesses.push(harness);
+            }
+        }
+        cfg.plugins = plugins;
+        // The merge happens before `normalize` so a plugin harness can be the
+        // default harness: it is a harness like any other, and a default that
+        // only names built-ins would make half the point of the plugin surface
+        // moot.
         cfg.normalize()?;
         Ok(cfg)
     }
@@ -869,6 +931,20 @@ fn parse(content: &str) -> Result<Layer, String> {
                     });
                 }
                 section = Section::Harness(name);
+            } else if let Some(kind) = inner.strip_prefix("hooks.") {
+                let kind = unquote(kind.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
+                if matches!(
+                    kind.as_str(),
+                    "status" | "install" | "doctor" | "spawn" | "mcp"
+                ) {
+                    section = Section::Hook(kind);
+                } else {
+                    return Err(format!(
+                        "line {}: unknown hook `{}` (known: status, install, doctor, spawn, mcp)",
+                        line_no,
+                        display_safe(&kind, false)
+                    ));
+                }
             } else {
                 section = Section::Ignored;
             }
@@ -1018,11 +1094,62 @@ fn apply_value(
             }
         }
         Section::Root => {
-            return Err(format!(
-                "line {}: key `{}` is outside any section; add [general] or [harnesses.NAME]",
-                line_no,
-                display_safe(&key, false)
-            ))
+            let p = &mut layer.plugin;
+            match key.as_str() {
+                "name" => p.name = Some(string(value)?),
+                "kind" => p.kind = Some(string(value)?),
+                "description" => p.description = Some(string(value)?),
+                "command" => p.command = Some(array(value)?),
+                "requires" => p.requires = Some(array(value)?),
+                "enabled" => p.enabled = Some(boolean(value)?),
+                "replaces" => p.replaces = Some(string(value)?),
+                "engines" => p.engines = Some(string(value)?),
+                "schema_version" => {
+                    p.schema_version = Some(
+                        value.trim().parse().map_err(|_| {
+                            format!(
+                                "line {}: schema_version must be a non-negative whole number",
+                                line_no
+                            )
+                        })?,
+                    )
+                }
+                "interval" => {
+                    p.interval = Some(
+                        value.trim().parse().map_err(|_| {
+                            format!(
+                                "line {}: interval must be a non-negative whole number",
+                                line_no
+                            )
+                        })?,
+                    )
+                }
+                other => {
+                    return Err(format!(
+                        "line {}: unknown key `{}` in plugin (known: schema_version, name, kind, description, command, requires, enabled, replaces, engines, interval)",
+                        line_no,
+                        display_safe(other, false)
+                    ))
+                }
+            }
+        }
+        Section::Hook(hook) => {
+            let p = &mut layer.plugin;
+            match key.as_str() {
+                "status" => p.hooks.status = Some(array(value)?),
+                "install" => p.hooks.install = Some(array(value)?),
+                "doctor" => p.hooks.doctor = Some(array(value)?),
+                "spawn" => p.hooks.spawn = Some(array(value)?),
+                "mcp" => p.hooks.mcp = Some(array(value)?),
+                other => {
+                    return Err(format!(
+                        "line {}: unknown key `{}` in [hooks.{}] (known: status, install, doctor, spawn, mcp)",
+                        line_no,
+                        display_safe(other, false),
+                        display_safe(hook, false)
+                    ))
+                }
+            }
         }
         Section::Ignored => {
             return Err(format!(
@@ -1032,6 +1159,43 @@ fn apply_value(
         }
     }
     Ok(())
+}
+
+/// Parse a plugin manifest: a flat TOML document whose root keys describe the
+/// plugin, `kind` required. Everything else is left to `plugin::validate`.
+pub(crate) fn parse_plugin(content: &str) -> Result<crate::plugin::Plugin, String> {
+    let layer = parse(content)?.plugin;
+    let kind = match layer.kind {
+        Some(k) => crate::plugin::Kind::parse(&k).ok_or_else(|| {
+            format!("unknown kind `{}` (known: cli, panel, tool, harness, hook)", k)
+        })?,
+        None => {
+            return Err("plugin has no kind (known: cli, panel, tool, harness, hook)".to_string())
+        }
+    };
+    Ok(crate::plugin::Plugin {
+        name: layer.name.unwrap_or_default(),
+        kind,
+        description: layer.description.unwrap_or_default(),
+        command: layer.command.unwrap_or_default(),
+        requires: layer.requires.unwrap_or_default(),
+        enabled: layer.enabled.unwrap_or(true),
+        replaces: layer.replaces,
+        schema_version: layer
+            .schema_version
+            .unwrap_or(crate::plugin::SCHEMA_VERSION),
+        engines: layer.engines,
+        interval: layer.interval.unwrap_or(1),
+        hooks: crate::plugin::Hooks {
+            status: layer.hooks.status,
+            install: layer.hooks.install,
+            doctor: layer.hooks.doctor,
+            spawn: layer.hooks.spawn,
+            mcp: layer.hooks.mcp,
+        },
+        path: PathBuf::new(),
+        origin: crate::plugin::Origin::Embedded,
+    })
 }
 
 fn bracket_depth(value: &str) -> i32 {
@@ -1067,6 +1231,7 @@ enum Section {
     Root,
     General,
     Harness(String),
+    Hook(String),
     Ignored,
 }
 

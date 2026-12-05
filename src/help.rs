@@ -52,6 +52,7 @@ Usage:
   mx log [--lines N]         read the project diagnostics log
   mx history [--lines N]     global audit trail of every mx call and error
   mx config                  show the project root, config files and harnesses
+  mx plugins list|validate|show   inspect the configured plugins
   mx mcp                     run the MCP server on stdio (used by harnesses)
   mx mcp install             prepare native MCP wiring for each harness
   mx models [HARNESS] [--json]  list the models a harness offers
@@ -869,6 +870,50 @@ OpenCode also advertises the same text as the `orchestrator-supervision`
 skill, which loads it into the conversation automatically.
 "#;
 
+/// Page for `mx plugins`. The manifest is the contract, so the page carries a
+/// full example: an agent that cannot see a field cannot use it.
+pub(crate) const PLUGINS_HELP: &str = r#"mx plugins — inspect the configured plugins
+
+Usage:
+  mx plugins list [--json]
+  mx plugins validate <fichier>
+  mx plugins show <nom>
+
+A plugin is a manifest at .mx/plugins/<name>/plugin.toml in the project, or
+~/.mx/plugins/<name>/plugin.toml for the whole machine; the project scope wins
+when both declare the same name. `validate` reads one file without installing
+it, `list` prints what is configured and `show` prints one plugin's manifest
+values, including a disabled one.
+
+  schema_version = 1
+  name = "status-panel"
+  kind = "panel"
+  description = "one line, shown by mx plugins list"
+  command = ["status-panel", "--watch"]
+  requires = ["tmux"]
+  enabled = true
+  replaces = "legacy-status"
+  engines = "mx>=1.0"
+  interval = 30
+
+  [hooks.status]
+  command = ["status-panel", "--line"]
+  interval = 5
+
+Kinds:
+  cli      a command mx runs; `command` is its argv
+  panel    a read-only surface rendered inside the dashboard
+  tool     an MCP tool contributed to the harnesses mx wires
+  harness  a coding harness driver: launch args, wiring, status source
+  hook     a command mx runs at a lifecycle point, such as [hooks.status]
+
+`requires` names what must be on PATH before the plugin is usable, `replaces`
+retires the older plugin of that name, `engines` bounds the mx versions it
+supports and `interval` is the default refresh in seconds. `enabled = false`
+hides a plugin from `mx plugins list` without deleting it, and `show` still
+prints it.
+"#;
+
 /// Map a command path to its help page. "None" means the path is not a
 /// command mx knows, and the caller falls back to the generic overview.
 pub(crate) fn command_help(path: &[&str]) -> Option<String> {
@@ -918,6 +963,7 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("install", _) => INSTALL_HELP,
         ("doctor", _) => DOCTOR_HELP,
         ("config", _) => CONFIG_HELP,
+        ("plugins" | "plugin", _) => PLUGINS_HELP,
         ("restore", _) => RESTORE_HELP,
         ("models", _) => MODELS_HELP,
         ("mcp", _) => MCP_HELP,
@@ -1011,6 +1057,7 @@ mod tests {
             "mx doctor",
             "mx log",
             "mx config",
+            "mx plugins",
             "mx mcp",
             "mx install",
             "mx restore",
