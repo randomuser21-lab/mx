@@ -159,6 +159,31 @@ pub struct Hooks {
     pub mcp: Option<Vec<String>>,
 }
 
+impl Hooks {
+    /// Every hook label, in the order validation and `show` present them.
+    ///
+    /// The single source for the label list: messages that name the known
+    /// hooks build their text from this, so adding a hook is one edit in
+    /// [`Hooks::iter`] plus this array.
+    pub const ALL: [&str; 5] = ["status", "install", "doctor", "spawn", "mcp"];
+
+    /// Each hook's label and declared argv, in [`Hooks::ALL`] order.
+    ///
+    /// The one place the five fields are enumerated: validation and `show`
+    /// walk this instead of repeating the list, so a new hook cannot be added
+    /// to the struct and forgotten at a call site.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, Option<&Vec<String>>)> + '_ {
+        [
+            ("status", self.status.as_ref()),
+            ("install", self.install.as_ref()),
+            ("doctor", self.doctor.as_ref()),
+            ("spawn", self.spawn.as_ref()),
+            ("mcp", self.mcp.as_ref()),
+        ]
+        .into_iter()
+    }
+}
+
 /// Where a plugin was found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Origin {
@@ -321,11 +346,7 @@ pub fn validate(path: &Path) -> Result<Plugin, String> {
     // kind is run as a command and must carry one.
     if plugin.kind != Kind::Hook
         && !(plugin.kind == Kind::Tool
-            && (plugin.hooks.status.is_some()
-                || plugin.hooks.install.is_some()
-                || plugin.hooks.doctor.is_some()
-                || plugin.hooks.spawn.is_some()
-                || plugin.hooks.mcp.is_some()))
+            && plugin.hooks.iter().any(|(_, argv)| argv.is_some()))
     {
         if plugin.command.is_empty() {
             return Err(format!("plugin `{}` has no command", shown));
@@ -339,14 +360,7 @@ pub fn validate(path: &Path) -> Result<Plugin, String> {
     }
     // A hook with an empty argv parses to `Some(vec![])` and would panic at
     // `argv[0]` when it runs; reject it here, the same way `command` is checked.
-    let hooks = [
-        ("status", &plugin.hooks.status),
-        ("install", &plugin.hooks.install),
-        ("doctor", &plugin.hooks.doctor),
-        ("spawn", &plugin.hooks.spawn),
-        ("mcp", &plugin.hooks.mcp),
-    ];
-    for (label, argv) in hooks {
+    for (label, argv) in plugin.hooks.iter() {
         if let Some(argv) = argv {
             if argv.is_empty() || argv[0].trim().is_empty() {
                 return Err(format!(
@@ -370,11 +384,7 @@ pub fn validate(path: &Path) -> Result<Plugin, String> {
     // command needs at least one hook to be useful.
     if plugin.kind == Kind::Hook
         && plugin.command.is_empty()
-        && plugin.hooks.status.is_none()
-        && plugin.hooks.install.is_none()
-        && plugin.hooks.doctor.is_none()
-        && plugin.hooks.spawn.is_none()
-        && plugin.hooks.mcp.is_none()
+        && plugin.hooks.iter().all(|(_, argv)| argv.is_none())
     {
         return Err(format!("plugin `{}` is a hook but declares no hook", shown));
     }
@@ -629,16 +639,9 @@ pub fn show(root: &Path, name: &str) -> Result<i32, String> {
         println!("engines:     {}", util::display_safe(engines, false));
     }
     println!("interval:    {}", plugin.interval);
-    let hooks = [
-        ("status", &plugin.hooks.status),
-        ("install", &plugin.hooks.install),
-        ("doctor", &plugin.hooks.doctor),
-        ("spawn", &plugin.hooks.spawn),
-        ("mcp", &plugin.hooks.mcp),
-    ];
-    if hooks.iter().any(|(_, argv)| argv.is_some()) {
+    if plugin.hooks.iter().any(|(_, argv)| argv.is_some()) {
         println!("hooks:");
-        for (label, argv) in hooks {
+        for (label, argv) in plugin.hooks.iter() {
             if let Some(argv) = argv {
                 println!("  {:<8}{}", label, join_args(argv));
             }
