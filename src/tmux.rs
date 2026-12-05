@@ -485,7 +485,15 @@ impl Tmux {
             // `send-keys -l` turns each newline into an Enter, which would run
             // a multiline prompt fragment by fragment. Buffer and paste it as
             // one bracketed block instead, then submit once.
-            let buffer = format!("mx-{}", std::process::id());
+            // The buffer name must be unique per call: a single process fans a
+            // broadcast out to several threads, and two concurrent multiline
+            // sends sharing one name would overwrite each other's buffer and
+            // then delete it out from under the other (`paste-buffer -d`),
+            // losing or corrupting a message. A per-call counter keeps every
+            // paste its own buffer while the `-d` still cleans it up after use.
+            static NEXT_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let buffer = format!("mx-{}-{}", std::process::id(), seq);
             let mut load = self.base();
             load.args(["load-buffer", "-b", &buffer, "-"]);
             let mut child = load
