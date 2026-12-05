@@ -120,7 +120,9 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   queue with a rename, parses at most 4 MiB per pass, skips an unterminated
   line longer than that, drops lines that can never be delivered (bad JSON,
   no such worker) with one warning, and leaves a batch it cannot requeue on
-  disk under its claimed name; a queue past 64 MiB is ignored. `mx worker
+  disk under its claimed name; a queue past 64 MiB is ignored. A partial
+  slice (a subtree listing) requeues a line whose recipient is outside it
+  instead of dropping it, the same rule the status-channel merge applies. `mx worker
   send` from a read-only caller also skips the record write (`updated`), because
   the registry lock is a host-side write. An unwritable registry takes the
   same lock-free path on the host, which loses only that timestamp write.
