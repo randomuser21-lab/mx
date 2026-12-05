@@ -104,6 +104,43 @@ fn install_claude_keeps_an_unreadable_config() {
     assert_eq!(fs::read(&file).unwrap(), before, "the file was overwritten");
 }
 
+/// The UTF-8-but-corrupt counterpart: valid bytes that are not valid JSON must
+/// be refused the same way. A regression that turned a parse error into an empty
+/// document (the old `unwrap_or_default()` shape, or a `?`-swallowing rewrite)
+/// would overwrite the file with a minimal doc and silently drop every other
+/// server the user had — and the non-UTF8 test above would not catch it, because
+/// that path fails at read time, before any parse. One case per JSON-backed
+/// harness file: Claude `.mcp.json`, Pi `.pi/mcp.json`, Freebuff
+/// `.agents/mcp.json`, OpenCode `opencode.json`.
+#[test]
+fn install_keeps_a_corrupt_but_utf8_config() {
+    let cases = [
+        ("claude", ".mcp.json"),
+        ("pi", ".pi/mcp.json"),
+        ("freebuff", ".agents/mcp.json"),
+        ("opencode", "opencode.json"),
+    ];
+    for (harness, rel) in cases {
+        let p = Project::new(&format!("inst-corrupt-{}", harness));
+        write_config(&p.dir);
+        let file = p.dir.join(rel);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // Valid UTF-8, truncated JSON: a parse error, not a read error.
+        fs::write(&file, b"{\"mcpServers\":\n").unwrap();
+        let before = fs::read(&file).unwrap();
+        let (ok, _out, err) = p.run(&["install", harness]);
+        assert!(
+            !ok,
+            "`mx install {harness}` accepted a corrupt {rel}: {err}"
+        );
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            before,
+            "`mx install {harness}` overwrote a corrupt {rel}"
+        );
+    }
+}
+
 #[test]
 fn omp_extension_carries_the_brief_and_headless_approvals() {
     let source =
