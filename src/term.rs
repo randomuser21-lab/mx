@@ -522,6 +522,9 @@ impl KeyParser {
         if b < 0x20 {
             self.buf.remove(0);
             let key = match b {
+                // Named variants for the control bytes the dashboard matches on
+                // directly; they shadow the generic range fallback below (which
+                // would otherwise yield Ctrl('c'), Ctrl('s'), ... instead).
                 0x13 => Key::CtrlS,
                 0x03 => Key::CtrlC,
                 0x01 => Key::CtrlA,
@@ -529,6 +532,7 @@ impl KeyParser {
                 0x15 => Key::CtrlU,
                 0x17 => Key::CtrlW,
                 0x00 => Key::Ctrl(' '),
+                // Fallback for every other control byte in 0x02..=0x1a.
                 0x02..=0x1a => Key::Ctrl((b - 1 + b'a') as char),
                 0x1c..=0x1f => Key::Ctrl((b + 0x40) as char),
                 _ => Key::Unknown,
