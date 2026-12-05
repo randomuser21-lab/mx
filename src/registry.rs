@@ -45,8 +45,8 @@ pub struct Worker {
     /// Durable Prime Agent session id (the transcript identity), never the
     /// ephemeral routing id used by the daemon.
     pub prime_session_id: Option<Box<str>>,
-    /// mx tools this worker may use. `None` (key absent) means every tool, so
-    /// records written before the policy existed keep working.
+    /// mx tools this worker may use. `None` (key absent or null) means every
+    /// tool, so records written before the policy existed keep working.
     pub mx_tools: Option<Vec<String>>,
     /// Slug of the shared objective this worker was spawned for. Empty means
     /// it answers to nobody but its parent. A slug, not a path: the text lives
