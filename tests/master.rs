@@ -102,6 +102,50 @@ fn master_groups_a_directory_worker_under_its_project_root() {
     let _ = fs::remove_dir_all(&state);
 }
 
+/// A hostile global store can plant a symlink or an oversized file where a
+/// record is expected. `scan()` reads every record through `read_record`, whose
+/// symlink and 1 MiB guards must reject both: a symlink to /dev/zero or a
+/// multi-megabyte file would otherwise hang the interactive master. The good
+/// record still lists, and the run finishes (a hang would never return).
+#[test]
+fn master_skips_symlink_and_oversized_records() {
+    let state = state_home();
+    let a = Project::new("master-guard");
+    let tmux = [("TMUX", "/tmp/tmux-1000/default,1,0")];
+
+    let (ok, _, err) = a.run_global(
+        &["worker", "spawn", "--name", "alpha", "--task", "x"],
+        &state,
+        &tmux,
+    );
+    assert!(ok, "{err}");
+
+    // The store is keyed by project path; find the one workers dir the spawn
+    // created and plant the two hostile entries beside the real record.
+    let projects = state.join("projects");
+    let workers = fs::read_dir(&projects)
+        .unwrap()
+        .flatten()
+        .map(|p| p.path().join("workers"))
+        .find(|w| w.is_dir())
+        .expect("no workers dir in the global store");
+
+    // A symlink is not a regular file: read_record refuses it before any read.
+    std::os::unix::fs::symlink("/dev/zero", workers.join("evil.json")).unwrap();
+    // An oversized regular file is refused on its metadata length.
+    fs::write(workers.join("big.json"), vec![b'x'; (1 << 20) + 1]).unwrap();
+
+    let (ok, json, err) = a.run_global(&["master", "--json"], &state, &[]);
+    assert!(ok, "{err}");
+    assert!(json.contains("alpha"), "the good record vanished: {json}");
+    assert!(
+        json.matches("\"name\":").count() == 1,
+        "a hostile record was read: {json}"
+    );
+
+    let _ = fs::remove_dir_all(&state);
+}
+
 /// An empty store is not an error: master prints an empty array and succeeds.
 #[test]
 fn master_on_empty_store_is_empty_json() {
