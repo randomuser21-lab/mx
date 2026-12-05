@@ -3514,14 +3514,8 @@ fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {
     ))
 }
 
-/// Use the socket the worker was created on. After the move to one server per
-/// project, older workers still live on the shared default server.
-pub(crate) fn worker_tmux(agent: &Worker, _current: &Tmux) -> Tmux {
-    worker::tmux_for(agent)
-}
-
-fn enter_agent(agent: &Worker, _cfg: &Config, tmux: &Tmux) -> Result<i32, String> {
-    let target = worker_tmux(agent, tmux);
+fn enter_agent(agent: &Worker, _cfg: &Config, _tmux: &Tmux) -> Result<i32, String> {
+    let target = worker::tmux_for(agent);
     if !target.session_live(&agent.session) {
         return Err(format!(
             "session `{}` is gone (start it again with `mx worker restart {}`)",

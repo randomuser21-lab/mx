@@ -2,7 +2,6 @@
 //! action handler. Kept apart from `main::run` and from the `tui` painter
 //! so each file stays under one concern.
 
-use crate::commands::worker_tmux;
 use crate::config::Config;
 use crate::log;
 use crate::registry::{self, Worker};
@@ -759,7 +758,7 @@ fn handle_action(
                 .cloned();
             let target = worker
                 .as_ref()
-                .map(|w| worker_tmux(w, tmux))
+                .map(|w| crate::worker::tmux_for(w))
                 .unwrap_or_else(|| tmux.clone());
             // The preview is gone: attaching is now the moment a worker counts
             // as read, so its unread badge clears here (keyed by record name,
@@ -922,7 +921,7 @@ fn handle_action(
                 app.input = false;
                 return Ok(ActionFlow::Continue);
             };
-            let target = worker_tmux(&worker, tmux);
+            let target = crate::worker::tmux_for(&worker);
             match target.send_key(&worker.session, key) {
                 Ok(()) => {}
                 Err(e) => {
