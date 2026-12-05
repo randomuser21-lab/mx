@@ -88,6 +88,75 @@ fn list_merges_a_status_channel_without_prime_workers() {
     assert!(!channel.exists(), "the merged channel must be consumed");
 }
 
+/// A worker controls `.mx/status/`: a symlink to /dev/zero or an oversized
+/// file planted there must not stall the 2 s refresh. `merge_status_channels_into`
+/// refuses both (a symlink via O_NOFOLLOW, an oversized file via the 4 KiB cap)
+/// instead of reopening the path and reading forever.
+#[test]
+fn status_channel_symlink_and_huge_file_do_not_hang() {
+    let p = Project::new("status-toctou");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "quiet", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "loud", "--task", "y"]);
+    assert!(ok, "{err}");
+    let stems: Vec<String> = fs::read_dir(p.dir.join(".mx/workers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .map(|path| path.file_stem().unwrap().to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(stems.len(), 2, "two records expected");
+    let status_dir = p.dir.join(".mx/status");
+    fs::create_dir_all(&status_dir).unwrap();
+    // A symlink to /dev/zero: a plain `read_to_string` by path never reaches EOF.
+    std::os::unix::fs::symlink("/dev/zero", status_dir.join(format!("{}.status", stems[0]))).unwrap();
+    // An oversized regular file: past the 4 KiB cap, so it is skipped.
+    fs::write(
+        status_dir.join(format!("{}.status", stems[1])),
+        "done\n".to_string() + &"x".repeat(8192),
+    )
+    .unwrap();
+
+    // Build the command by hand so a regression that hangs fails this test
+    // instead of blocking the whole suite forever.
+    let path = format!(
+        "{}:{}",
+        p.dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut command = Command::new(mx());
+    command
+        .args(["--root", p.dir.to_str().unwrap(), "worker", "list", "--json"])
+        .current_dir(&p.dir)
+        .env("PATH", path)
+        .env("MX_STATE_MODE", "local")
+        .env("MX_STATE_HOME", p.dir.join("state-home"));
+    scrub_worker_env(&mut command);
+    let mut child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(_) => break,
+            None if std::time::Instant::now() > deadline => {
+                let _ = child.kill();
+                panic!("mx worker list hung on a planted status channel");
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    // Both channels are refused and cleaned up.
+    assert!(
+        !status_dir.join(format!("{}.status", stems[0])).exists(),
+        "the symlink channel must be consumed"
+    );
+    assert!(
+        !status_dir.join(format!("{}.status", stems[1])).exists(),
+        "the oversized channel must be consumed"
+    );
+}
+
 #[test]
 fn unknown_tool_name_is_rejected() {
     let p = Project::new("limits-bad");
