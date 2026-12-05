@@ -1294,7 +1294,9 @@ fn split_line(raw: &str) -> (&str, Option<(&str, &str)>) {
             continue;
         }
         if let Some(q) = quote {
-            if c == b'\\' {
+            // TOML literal (single-quoted) strings have no escapes; only
+            // basic (double-quoted) strings honor a backslash.
+            if q == b'"' && c == b'\\' {
                 escaped = true;
             } else if c == q {
                 quote = None;
@@ -2304,5 +2306,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(layer.harnesses[0].prompt.as_deref(), Some(r"a\nb"));
+    }
+
+    #[test]
+    fn backslash_is_literal_inside_single_quoted_strings() {
+        // A single-quoted (literal) TOML string has no escapes: a backslash
+        // before the closing quote does not escape it, so the value is `a\`.
+        let layer = parse(
+            r#"
+            [harnesses.claude]
+            prompt = 'a\' # c
+            "#,
+        )
+        .unwrap();
+        assert_eq!(layer.harnesses[0].prompt.as_deref(), Some(r"a\"));
     }
 }
