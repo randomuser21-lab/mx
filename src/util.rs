@@ -117,12 +117,7 @@ fn project_key(root: &Path) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    // FNV-1a, inline to keep the zero-dependency rule.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in abs.to_string_lossy().as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = fnv1a(&abs.to_string_lossy());
     let slug = slugify(&name);
     if slug == "worker" {
         format!("{:016x}", hash)
