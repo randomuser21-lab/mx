@@ -227,14 +227,28 @@ pub fn outbox_path(worker: &Worker) -> PathBuf {
 /// not allocate one `String` per worker per pass. Only a name that has to be
 /// replaced by the registry's derived file stem allocates.
 pub(crate) fn outbox_path_into(name: &str, dir: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    outbox_path_into_buf(name, dir, &mut out);
+    out
+}
+
+/// [`outbox_path_into`] into a caller-owned buffer, reusing its allocation.
+///
+/// The buffer form of the same path: a caller that builds one path per worker
+/// per pass (the dashboard's feed scan, the maildrop drain) clears and refills
+/// one scratch `PathBuf` instead of allocating a fresh one per worker. The
+/// bytes are exactly [`outbox_path_into`]'s.
+pub(crate) fn outbox_path_into_buf(name: &str, dir: &Path, out: &mut PathBuf) {
     let component = if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         std::borrow::Cow::Owned(crate::registry::file_stem(name))
     } else {
         std::borrow::Cow::Borrowed(name)
     };
-    dir.join("sandbox")
-        .join(component.as_ref())
-        .join("OUTBOX.jsonl")
+    out.clear();
+    out.push(dir);
+    out.push("sandbox");
+    out.push(component.as_ref());
+    out.push("OUTBOX.jsonl");
 }
 
 /// True when the worker has an outbox file, even an empty one. Reported as
