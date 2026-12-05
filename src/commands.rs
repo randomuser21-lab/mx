@@ -1788,7 +1788,12 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
         }
     }
     let name = name.ok_or("mx capture needs a worker name")?;
-    let agent = find_agent(root, name)?;
+    let mut agent = find_agent(root, name)?;
+    // `--json` reports `status`, so refresh this single record the way
+    // `list --json` and `status` do; the stored status can be stale and the
+    // two surfaces must not disagree.
+    let cfg = Config::load(root).ok();
+    let _ = refresh_statuses(root, cfg.as_ref(), std::slice::from_mut(&mut agent), false);
     let target = worker::tmux_for(&agent);
     // remain-on-exit keeps the pane after the harness exits, and that final
     // output is exactly what an orchestrator wants to read. Refusing here
