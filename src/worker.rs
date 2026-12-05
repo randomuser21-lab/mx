@@ -2987,13 +2987,18 @@ mod tests {
         // The exact phrase wait_workers already prints for an empty scope,
         // so one mistake has one message everywhere.
         assert_eq!(
-            scope_label(&BroadcastScope::Objective("Ship It!".to_string())),
+            scope_label(Some("Ship It!"), None),
             format!("objective `{}`", crate::objective::slug("Ship It!"))
         );
+        assert_eq!(scope_label(None, Some("lead")), "parent `lead`");
         assert_eq!(
-            scope_label(&BroadcastScope::Parent("lead".to_string())),
-            "parent `lead`"
+            scope_label(Some("Ship It!"), Some("lead")),
+            format!(
+                "objective `{}` and parent `lead`",
+                crate::objective::slug("Ship It!")
+            )
         );
+        assert_eq!(scope_label(None, None), "the selector");
     }
 
     #[test]
@@ -3234,6 +3239,18 @@ pub enum BroadcastScope {
     Parent(String),
 }
 
+impl BroadcastScope {
+    /// The scope as the (objective, parent) pair `scope_label` renders, so
+    /// broadcast and wait name the same scope the same way.
+    fn parts(&self) -> (Option<&str>, Option<&str>) {
+        match self {
+            BroadcastScope::All => (None, None),
+            BroadcastScope::Objective(o) => (Some(o), None),
+            BroadcastScope::Parent(p) => (None, Some(p)),
+        }
+    }
+}
+
 /// The outcome of one broadcast. `delivered` and `failed` carry one entry
 /// per live target; the caller reports them, the registry carries nothing.
 pub struct BroadcastResult {
@@ -3279,12 +3296,19 @@ pub fn in_scope(scope: &BroadcastScope, w: &Worker) -> bool {
 }
 
 /// The scope rendered the way `wait_workers` names one, so the two share
-/// a phrase for the same mistake.
-fn scope_label(scope: &BroadcastScope) -> String {
-    match scope {
-        BroadcastScope::Objective(o) => format!("objective `{}`", crate::objective::slug(o)),
-        BroadcastScope::Parent(p) => format!("parent `{}`", display_safe(p, false)),
-        BroadcastScope::All => "the selector".to_string(),
+/// a phrase for the same mistake. The scope is the (objective, parent) pair
+/// both `broadcast` and `wait` resolve a selection from, so the combined
+/// objective+parent case reads the same in both.
+fn scope_label(objective: Option<&str>, parent: Option<&str>) -> String {
+    match (objective, parent) {
+        (Some(o), Some(p)) => format!(
+            "objective `{}` and parent `{}`",
+            crate::objective::slug(o),
+            display_safe(p, false)
+        ),
+        (Some(o), None) => format!("objective `{}`", crate::objective::slug(o)),
+        (None, Some(p)) => format!("parent `{}`", display_safe(p, false)),
+        (None, None) => "the selector".to_string(),
     }
 }
 
@@ -3316,6 +3340,7 @@ pub fn broadcast(
     let all = crate::registry::list(root)?;
     let excluded = exclusion_set(&all, caller);
     let scoped = !matches!(scope, BroadcastScope::All);
+    let (scope_objective, scope_parent) = scope.parts();
     let mut delivered: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     // One pass over the registry replaces the old targets -> live -> sendable
@@ -3367,14 +3392,20 @@ pub fn broadcast(
     }
 
     if scoped && !had_live {
-        return Err(format!("no worker matches {}", scope_label(scope)));
+        return Err(format!(
+            "no worker matches {}",
+            scope_label(scope_objective, scope_parent)
+        ));
     }
     if sendable.is_empty() {
         if scoped {
             // Every match was the caller chain or dead: for the caller the
             // scope is a self-addressed loop, and an entirely-dead scope
             // reads like a clean join the same way an empty one does.
-            return Err(format!("no worker matches {}", scope_label(scope)));
+            return Err(format!(
+                "no worker matches {}",
+                scope_label(scope_objective, scope_parent)
+            ));
         }
         return Ok(BroadcastResult { delivered, failed });
     }
@@ -4721,18 +4752,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 // like a clean join; say so instead.
                 return Err(format!(
                     "no worker matches {}",
-                    match (request.objective.trim().is_empty(), parent.as_ref()) {
-                        (false, Some(parent)) => format!(
-                            "objective `{}` and parent `{}`",
-                            crate::objective::slug(&request.objective),
-                            display_safe(parent, false)
-                        ),
-                        (false, None) =>
-                            format!("objective `{}`", crate::objective::slug(&request.objective)),
-                        (true, Some(parent)) => format!("parent `{}`", display_safe(parent, false)),
-                        (true, None) => "the selector".to_string(),
-                    }
-                    .as_str()
+                    scope_label(objective.as_deref(), parent.as_deref())
                 ));
             }
             return Ok(format!(
