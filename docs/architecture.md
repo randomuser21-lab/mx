@@ -206,7 +206,7 @@ repaint what did not change.
   polling with `stty`. `stty` is still used to save/restore termios (`-g`,
   `raw -echo`), exactly twice per session.
 - **Refresh is off the critical path.** The registry scan plus tmux sweep
-  (`list_reusing` → `refresh_statuses` → panes/status channels) runs on one
+  (`list_snapshot` → `refresh_statuses` → panes/status channels) runs on one
   helper thread fed by a channel; the loop drains results when they arrive and
   keeps drawing the list it already has until then, so a slow tmux server never
   blocks a keystroke. The loop also hands the outgoing worker list back through
@@ -216,8 +216,8 @@ repaint what did not change.
   parses zero files; only touched or unknown files cost a parse. The price is
   retained memory: the stat memo keys on directory plus file name and costs 96
   bytes per record (192 kB at 2000 workers), and two record lists are resident
-  between refreshes. Both are kept small on purpose — a `Worker` is 256 bytes
-  of struct with every text field boxed, and the memo is a key-sorted `Vec`
+  between refreshes. Both are kept small on purpose — a `Worker` is 336 bytes
+  of struct with its text fields boxed, and the memo is a key-sorted `Vec`
   rather than a `HashMap`.
 - **Low-cardinality record text is shared.** `harness`, `status`, `socket`
   and `model` are `Arc<str>` interned through `registry::intern`, so
