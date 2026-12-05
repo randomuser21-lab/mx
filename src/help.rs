@@ -915,49 +915,58 @@ false` hides a plugin from `mx plugins list` without deleting it, and `show`
 still prints it.
 "#;
 
+/// Which aliases a worker subcommand also accepts as a bare `mx <alias>`.
+enum TopAliases {
+    /// Worker-only: `mx <alias>` is unknown.
+    No,
+    /// The bare command accepts the same aliases as `mx worker <alias>`.
+    Same,
+    /// The bare command accepts a narrower set (e.g. `start` is worker-only).
+    Only(&'static [&'static str]),
+}
+
+/// One worker subcommand and the page it prints. Both `command_help` paths read
+/// this single table, so adding a subcommand is one edit and the `mx worker`
+/// form and the top-level alias cannot silently diverge.
+struct WorkerSub {
+    worker: &'static [&'static str],
+    top: TopAliases,
+    page: &'static str,
+}
+
+const WORKER_SUBS: &[WorkerSub] = &[
+    WorkerSub { worker: &["spawn", "new", "start"], top: TopAliases::Only(&["spawn", "new"]), page: WORKER_SPAWN_HELP },
+    WorkerSub { worker: &["spawn-team", "spawn_team", "team"], top: TopAliases::No, page: WORKER_SPAWN_TEAM_HELP },
+    WorkerSub { worker: &["list", "ls"], top: TopAliases::Same, page: WORKER_LIST_HELP },
+    WorkerSub { worker: &["children"], top: TopAliases::No, page: WORKER_CHILDREN_HELP },
+    WorkerSub { worker: &["open", "attach", "go"], top: TopAliases::Same, page: WORKER_OPEN_HELP },
+    WorkerSub { worker: &["send", "message"], top: TopAliases::Same, page: WORKER_SEND_HELP },
+    WorkerSub { worker: &["capture", "tail", "read"], top: TopAliases::Same, page: WORKER_CAPTURE_HELP },
+    WorkerSub { worker: &["inbox"], top: TopAliases::No, page: WORKER_INBOX_HELP },
+    WorkerSub { worker: &["messages"], top: TopAliases::No, page: WORKER_MESSAGES_HELP },
+    WorkerSub { worker: &["broadcast"], top: TopAliases::No, page: WORKER_BROADCAST_HELP },
+    WorkerSub { worker: &["status"], top: TopAliases::Same, page: WORKER_STATUS_HELP },
+    WorkerSub { worker: &["submit-result", "submit_result", "submit"], top: TopAliases::No, page: WORKER_SUBMIT_HELP },
+    WorkerSub { worker: &["wait"], top: TopAliases::Same, page: WORKER_WAIT_HELP },
+    WorkerSub { worker: &["restart"], top: TopAliases::Same, page: WORKER_RESTART_HELP },
+    WorkerSub { worker: &["kill", "rm", "delete"], top: TopAliases::Same, page: WORKER_KILL_HELP },
+    WorkerSub { worker: &["prune"], top: TopAliases::No, page: WORKER_PRUNE_HELP },
+    WorkerSub { worker: &["approve"], top: TopAliases::No, page: WORKER_APPROVE_HELP },
+    WorkerSub { worker: &["deny"], top: TopAliases::No, page: WORKER_APPROVE_HELP },
+];
+
 /// Map a command path to its help page. "None" means the path is not a
 /// command mx knows, and the caller falls back to the generic overview.
 pub(crate) fn command_help(path: &[&str]) -> Option<String> {
     let first = path.first().copied()?;
     let second = path.get(1).copied();
     let page = match (first, second) {
-        ("worker" | "workers", Some("spawn" | "new" | "start")) => WORKER_SPAWN_HELP,
-        ("worker" | "workers", Some("spawn-team" | "spawn_team" | "team")) => {
-            WORKER_SPAWN_TEAM_HELP
-        }
-        ("worker" | "workers", Some("list" | "ls")) => WORKER_LIST_HELP,
-        ("worker" | "workers", Some("children")) => WORKER_CHILDREN_HELP,
-        ("worker" | "workers", Some("open" | "attach" | "go")) => WORKER_OPEN_HELP,
-        ("worker" | "workers", Some("send" | "message")) => WORKER_SEND_HELP,
-        ("worker" | "workers", Some("capture" | "tail" | "read")) => WORKER_CAPTURE_HELP,
-        ("worker" | "workers", Some("inbox")) => WORKER_INBOX_HELP,
-        ("worker" | "workers", Some("messages")) => WORKER_MESSAGES_HELP,
-        ("worker" | "workers", Some("broadcast")) => WORKER_BROADCAST_HELP,
-        ("worker" | "workers", Some("status")) => WORKER_STATUS_HELP,
-        ("worker" | "workers", Some("submit-result" | "submit_result" | "submit")) => {
-            WORKER_SUBMIT_HELP
-        }
-        ("worker" | "workers", Some("wait")) => WORKER_WAIT_HELP,
-        ("worker" | "workers", Some("restart")) => WORKER_RESTART_HELP,
-        ("worker" | "workers", Some("kill" | "rm" | "delete")) => WORKER_KILL_HELP,
-        ("worker" | "workers", Some("prune")) => WORKER_PRUNE_HELP,
-        ("worker" | "workers", Some("approve")) => WORKER_APPROVE_HELP,
-        ("worker" | "workers", Some("deny")) => WORKER_APPROVE_HELP,
-        ("worker" | "workers", _) => WORKER_HELP,
+        ("worker" | "workers", sub) => sub
+            .and_then(|s| WORKER_SUBS.iter().find(|w| w.worker.contains(&s)))
+            .map_or(WORKER_HELP, |w| w.page),
         ("objective" | "objectives", _) => OBJECTIVE_HELP,
         ("feedback" | "feedbacks", _) => FEEDBACK_HELP,
         ("lock", _) => LOCK_HELP,
-        ("spawn" | "new", _) => WORKER_SPAWN_HELP,
-        ("list" | "ls", _) => WORKER_LIST_HELP,
-        ("open" | "attach" | "go", _) => WORKER_OPEN_HELP,
-        ("send", _) => WORKER_SEND_HELP,
-        ("capture" | "tail", _) => WORKER_CAPTURE_HELP,
-        ("read", _) => WORKER_CAPTURE_HELP,
-        ("message", _) => WORKER_SEND_HELP,
-        ("status", _) => WORKER_STATUS_HELP,
-        ("wait", _) => WORKER_WAIT_HELP,
-        ("restart", _) => WORKER_RESTART_HELP,
-        ("kill" | "rm" | "delete", _) => WORKER_KILL_HELP,
         ("init", _) => INIT_HELP,
         ("log" | "logs", _) => LOG_HELP,
         ("history", _) => HISTORY_HELP,
@@ -973,7 +982,15 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("back" | "home", _) => BACK_HELP,
         ("orchestrator-prompt" | "prompt", _) => ORCHESTRATOR_PROMPT_HELP,
         ("orchestrator-skill" | "supervision", _) => ORCHESTRATOR_SKILL_HELP,
-        _ => return None,
+        // Top-level alias for a worker subcommand: `mx <alias>`.
+        _ => WORKER_SUBS
+            .iter()
+            .find(|w| match &w.top {
+                TopAliases::No => false,
+                TopAliases::Same => w.worker.contains(&first),
+                TopAliases::Only(aliases) => aliases.contains(&first),
+            })?
+            .page,
     };
     Some(page.to_string())
 }
