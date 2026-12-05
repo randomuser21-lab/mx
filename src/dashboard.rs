@@ -878,7 +878,7 @@ fn handle_action(
         }
         Action::Kill(name) => {
             match worker::kill(root, tmux, &name, false, false) {
-                Ok(()) => app.toast = Some((format!("{} closed", name), now_secs())),
+                Ok(()) => app.toast = Some((format!("{} killed", name), now_secs())),
                 Err(e) => {
                     log::error("dashboard kill", &e);
                     app.toast = Some((e, now_secs()));
