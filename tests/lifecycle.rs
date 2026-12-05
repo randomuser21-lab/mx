@@ -1195,6 +1195,70 @@ fn models_reads_a_table_by_column() {
     );
 }
 
+/// A `models_command` that exits non-zero is a hard error: its stderr is
+/// surfaced, not swallowed into an empty list.
+#[test]
+fn models_command_failure_is_an_error_with_stderr() {
+    let p = Project::new("models-fail");
+    write_config(&p.dir);
+    let config = p.dir.join(".mx/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "\n[harnesses.boom]\ncommand = \"echo\"\nprompt = \"\"\n\
+         models = [\"fallback\"]\n\
+         models_command = [\"sh\", \"-c\", \"echo kaboom >&2; exit 3\"]\n",
+    );
+    fs::write(&config, text).unwrap();
+    let (ok, _, err) = p.run(&["models", "boom"]);
+    assert!(!ok, "a failing models_command must fail the command");
+    assert!(err.contains("kaboom"), "stderr must be surfaced: {err}");
+}
+
+/// A `models_command` that prints nothing falls back to the static `models`
+/// list rather than reporting an empty catalog.
+#[test]
+fn models_command_with_no_output_falls_back_to_static_list() {
+    let p = Project::new("models-quiet");
+    write_config(&p.dir);
+    let config = p.dir.join(".mx/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "\n[harnesses.quiet]\ncommand = \"echo\"\nprompt = \"\"\n\
+         models = [\"static1\", \"static2\"]\n\
+         models_command = [\"true\"]\n",
+    );
+    fs::write(&config, text).unwrap();
+    let (ok, out, err) = p.run(&["models", "quiet", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        out.trim(),
+        r#"{"harness":"quiet","models":["static1","static2"]}"#
+    );
+}
+
+/// A `models_json_key` whose command prints unparsable JSON collects nothing,
+/// so the static `models` list answers instead of an empty catalog.
+#[test]
+fn models_json_key_on_unparsable_output_falls_back_to_static_list() {
+    let p = Project::new("models-badjson");
+    write_config(&p.dir);
+    let config = p.dir.join(".mx/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "\n[harnesses.badjson]\ncommand = \"echo\"\nprompt = \"\"\n\
+         models = [\"fb1\", \"fb2\"]\n\
+         models_command = [\"printf\", \"not json {{{\"]\n\
+         models_json_key = \"selector\"\n",
+    );
+    fs::write(&config, text).unwrap();
+    let (ok, out, err) = p.run(&["models", "badjson", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        out.trim(),
+        r#"{"harness":"badjson","models":["fb1","fb2"]}"#
+    );
+}
+
 /// `killed` is a closed session, not a label: a status write that only renamed
 /// the record left a live harness the dashboard still showed as a session.
 #[test]
