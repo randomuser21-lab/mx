@@ -20,8 +20,9 @@ use crate::messages;
 use crate::registry::Worker;
 
 /// Cap on the bytes one pass will read to extend a count. A worker that wrote
-/// more than this between two refreshes costs one full recount instead of a
-/// longer read, so a runaway file cannot stall the refresh thread.
+/// more than this between two refreshes is read up to this cap now and the rest
+/// on the next pass, so a sustained writer never forces a full recount (nor
+/// stalls the refresh thread) — the badge catches up over ticks.
 const MAX_DELTA: u64 = 1 << 20;
 /// A recount walks the whole file; beyond this it is not a feed.
 const MAX_RECOUNT: u64 = 64 << 20;
@@ -231,7 +232,7 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     if len > MAX_RECOUNT {
         return (previous, cost);
     }
-    if len < previous.bytes || (len - previous.bytes) > MAX_DELTA {
+    if len < previous.bytes {
         return recount(path, previous, id, cost);
     }
     let Ok(mut file) = fs::File::open(path) else {
@@ -243,8 +244,10 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     }
     // Stream the delta through a stack buffer: counting newlines needs no
     // heap allocation of `delta` bytes (up to `MAX_DELTA`), and no BufReader
-    // memcpy on top of the read.
-    let delta = len - previous.bytes;
+    // memcpy on top of the read. A delta larger than the cap is read up to the
+    // cap and the rest is picked up next pass, so a sustained writer never
+    // forces a full recount; `bytes` advances by what was actually read.
+    let delta = (len - previous.bytes).min(MAX_DELTA);
     let mut file = file.take(delta);
     let mut buf = [0u8; 64 * 1024];
     let mut read = 0u64;
@@ -265,7 +268,7 @@ fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     cost.bytes_read = read;
     (
         Counted {
-            bytes: len,
+            bytes: previous.bytes + read,
             lines: previous.lines + added,
             id,
         },
@@ -548,6 +551,40 @@ mod tests {
         let w = worker(&tmp, "alpha");
         let feed = Counter::new().scan(&tmp, &[w]);
         assert_eq!(feed[0].lines, 0);
+    }
+
+    /// A worker appending more than `MAX_DELTA` between two passes must not
+    /// trigger a full recount: the pass reads at most the cap and the rest is
+    /// picked up next tick, so a sustained writer stays bounded and the badge
+    /// still catches up.
+    #[test]
+    fn a_delta_over_the_cap_is_bounded_and_catches_up() {
+        let tmp = crate::util::TempRoot::new("flood");
+        let w = worker(&tmp, "alpha");
+        let outbox = outbox_of(&tmp, "alpha");
+        fs::write(&outbox, "one\n").unwrap();
+        let mut counter = Counter::new();
+        counter.scan(&tmp, std::slice::from_ref(&w));
+
+        // Append more than MAX_DELTA in one go: two lines of ~0.6 MiB each.
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
+        let big = "x".repeat((MAX_DELTA as usize * 3) / 5);
+        file.write_all(big.as_bytes()).unwrap();
+        file.write_all(b"\n").unwrap();
+        file.write_all(big.as_bytes()).unwrap();
+        file.write_all(b"\n").unwrap();
+
+        let after = counter.scan(&tmp, std::slice::from_ref(&w));
+        assert_eq!(
+            counter.cost().bytes_read,
+            MAX_DELTA,
+            "a pass reads at most the cap, never a full recount"
+        );
+        assert_eq!(after[0].lines, 2, "only the first appended line is counted");
+
+        let caught = counter.scan(&tmp, std::slice::from_ref(&w));
+        assert_eq!(caught[0].lines, 3, "the rest is picked up on the next pass");
     }
 
     /// A registry of constant size with name churn (kill one, spawn one) keeps
