@@ -473,8 +473,51 @@ fn reclaim_stale_draining(dir: &Path) {
         if pid_alive(pid) {
             continue;
         }
-        let _ = fs::rename(&claimed, dir.join(base));
+        let target = dir.join(base);
+        if fs::symlink_metadata(&target).is_err() {
+            // No live queue: the claim becomes the queue, as before.
+            let _ = fs::rename(&claimed, &target);
+        } else {
+            // A queue appeared after the crash. A rename would overwrite the
+            // messages queued since, so fold the stale claim's lines in
+            // instead; on failure the claim stays on disk for a later pass.
+            merge_claim(&claimed, &target);
+        }
     }
+}
+
+/// Append a stale claim's bytes to an existing live queue, then drop the
+/// claim. A line boundary is kept: a queue whose last line is still partial
+/// gets the newline its writer had not yet put down, so the first reclaimed
+/// line is not glued onto it. False when the append failed, leaving the claim
+/// in place.
+fn merge_claim(claimed: &Path, target: &Path) -> bool {
+    let Ok(mut src) = fs::File::open(claimed) else {
+        return false;
+    };
+    let Ok(mut dst) = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(target)
+    else {
+        return false;
+    };
+    let mut needs_newline = false;
+    if dst.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        if dst.seek(std::io::SeekFrom::End(-1)).is_ok() {
+            let mut last = [0u8; 1];
+            if dst.read(&mut last).is_ok() && last[0] != b'\n' {
+                needs_newline = true;
+            }
+        }
+    }
+    let ok = (!needs_newline || dst.write_all(b"\n").is_ok())
+        && std::io::copy(&mut src, &mut dst).is_ok();
+    if ok {
+        let _ = fs::remove_file(&claimed);
+    }
+    ok
 }
 
 /// Bytes one queue may hold before a drain refuses to touch it.
@@ -1006,6 +1049,37 @@ mod tests {
             !path.exists(),
             "a line for a worker that does not exist can never be delivered"
         );
+    }
+
+    #[test]
+    fn a_stale_claim_folds_into_a_queue_written_after_the_crash() {
+        let root = temp_root("maildrop-stale-claim");
+        let child = worker_in(&root, "child");
+        let lead = worker_in(&root, "lead");
+        let path = maildrop_path(&child);
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir).unwrap();
+        // A drain crashed and left its claimed batch behind (owner pid gone).
+        let dead_pid = 999_999_999u32;
+        let claimed = dir.join(format!(
+            ".{}.draining-{}-0",
+            path.file_name().unwrap().to_string_lossy(),
+            dead_pid
+        ));
+        fs::write(&claimed, format!("{}\n", line("child", "lead", "from the crash"))).unwrap();
+        // A message queued *after* the crash: the live queue the old code
+        // would have overwritten with the stale claim.
+        fs::write(&path, format!("{}\n", line("child", "lead", "after the crash"))).unwrap();
+
+        // The reclaim folds the stale lines into the live queue, then the
+        // pass delivers both: nothing is lost.
+        assert_eq!(drain_maildrops(&root, &[child, lead], true), 2);
+        assert!(!path.exists(), "a fully delivered queue is removed");
+        assert!(!claimed.exists(), "the stale claim is folded in and dropped");
+        let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+        assert!(log.contains("\"after the crash\""), "{log}");
+        assert!(log.contains("\"from the crash\""), "{log}");
+        assert_eq!(log.lines().count(), 2, "no line lost or duplicated: {log}");
     }
 
     #[test]
