@@ -2720,21 +2720,41 @@ fn launch_streaming(
 /// is a partial team.
 pub const MAX_TEAM: usize = 12;
 
+/// name → parent for the whole registry, built once per subtree query.
+///
+/// The walk below needs the parent of any name it lands on; a `find` per hop
+/// made that O(n) each, so a subtree query was O(n²·depth). One pass into a map
+/// makes each hop O(1). `or_insert` keeps the first record on a duplicate name,
+/// matching the `find`-first behaviour the walk had.
+fn parent_map(all: &[Worker]) -> std::collections::HashMap<&str, &str> {
+    let mut map = std::collections::HashMap::with_capacity(all.len());
+    for w in all {
+        map.entry(&*w.name).or_insert(&*w.parent);
+    }
+    map
+}
+
 /// True when `name` sits in the subtree of `ancestor` at most `depth` parent
-/// hops below it. Walks upward so a cycle can only cost `depth` steps.
-fn within(all: &[Worker], ancestor: &str, name: &str, depth: u64) -> bool {
-    let mut current = name.to_string();
+/// hops below it, over a prebuilt [`parent_map`]. Walks upward so a cycle can
+/// only cost `depth` steps.
+fn within_mapped(
+    map: &std::collections::HashMap<&str, &str>,
+    ancestor: &str,
+    name: &str,
+    depth: u64,
+) -> bool {
+    let mut current = name;
     for _ in 0..depth {
-        let Some(worker) = all.iter().find(|w| *w.name == current) else {
+        let Some(&parent) = map.get(current) else {
             return false;
         };
-        if &*worker.parent == ancestor {
+        if parent == ancestor {
             return true;
         }
-        if worker.parent.is_empty() {
+        if parent.is_empty() {
             return false;
         }
-        current = worker.parent.to_string();
+        current = parent;
     }
     false
 }
@@ -3170,9 +3190,10 @@ pub fn subtree_from(all: &[Worker], ancestor: &str, depth: u64) -> Result<Vec<Wo
             .cloned()
             .collect());
     }
+    let map = parent_map(all);
     Ok(all
         .iter()
-        .filter(|w| within(all, ancestor, &w.name, depth))
+        .filter(|w| within_mapped(&map, ancestor, &w.name, depth))
         .cloned()
         .collect())
 }
@@ -3196,9 +3217,10 @@ pub fn subtree_names_from(
             .map(|w| w.name.to_string())
             .collect());
     }
+    let map = parent_map(all);
     Ok(all
         .iter()
-        .filter(|w| within(all, ancestor, &w.name, depth))
+        .filter(|w| within_mapped(&map, ancestor, &w.name, depth))
         .map(|w| w.name.to_string())
         .collect())
 }
