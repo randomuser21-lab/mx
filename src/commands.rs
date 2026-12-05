@@ -2187,6 +2187,8 @@ pub(crate) fn cmd_broadcast(root: &Path, args: &[String]) -> Result<i32, String>
 /// slot.
 const STATUS_USAGE: &str = "usage: mx worker status NAME (read) | mx worker status NAME STATE (write) | inside a worker: mx worker status [STATE]";
 
+const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]";
+
 /// Print one worker's state, its harness, and — when something is wrong — the
 /// liveness the record already carries. Refreshing that one record first is
 /// what makes the line true in a fresh process instead of `unknown`.
@@ -2287,7 +2289,6 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
 /// A bad value is refused by name. Falling through to "unknown option" would
 /// blame the flag for a value the caller got wrong.
 fn submit_ok_value(arg: &str, flag: &str) -> Result<bool, String> {
-    const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]";
     let value = &arg[flag.len() + 1..];
     let value = if value.eq_ignore_ascii_case("true") {
         true
@@ -2328,7 +2329,6 @@ fn check_artifact(value: &str) -> Result<String, String> {
 /// status without a line would make `wait_workers` return a worker whose
 /// result a parent can never read.
 pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
-    const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]";
     let mut name: Option<String> = None;
     let mut ok = true;
     let mut summary: Option<String> = None;
