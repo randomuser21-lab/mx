@@ -968,6 +968,10 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
         .map(|(i, &(start, end))| (&stems[start..end], i))
         .collect();
     let mut persisted = 0;
+    // A fallback listing, built at most once per pass and outside the lock, so
+    // locating a renamed record never parses the whole registry while the
+    // exclusive lock is held (which would block a concurrent save/spawn).
+    let mut scan: Option<Vec<Worker>> = None;
     for path in channels {
         // The channel is worker-writable: refuse a symlink and cap the read so
         // a planted link to /dev/zero cannot stall the 2 s refresh.
@@ -1033,27 +1037,54 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             continue;
         }
         if status != &*w.status || updated > w.updated {
+            // Locate the live record without scanning the whole registry under
+            // the lock. The worker's own file name is the common case; a
+            // renamed or legacy record falls back to a listing built outside
+            // the lock and reused across the pass. The record itself is always
+            // re-read fresh under the lock before it is written, so a
+            // concurrent save/spawn/kill is never clobbered.
+            let direct = workers_dir(root).join(format!("{}.json", file_stem(&w.name)));
+            let record_path = match read_worker(&direct) {
+                Ok(live) if &*live.name == &*w.name => direct,
+                _ => {
+                    if scan.is_none() {
+                        scan = list(root).ok();
+                    }
+                    let target = scan
+                        .as_ref()
+                        .and_then(|workers| workers.iter().find(|a| &*a.name == &*w.name));
+                    match target {
+                        Some(target) => {
+                            workers_dir(root).join(format!("{}.json", file_stem(&target.name)))
+                        }
+                        None => {
+                            // A missing listing is a read error, not proof the
+                            // record is gone: keep the channel for the next
+                            // pass. Otherwise the record is gone (a concurrent
+                            // forget removed it) — drop the channel and never
+                            // recreate it from this stale snapshot.
+                            if scan.is_none() {
+                                continue;
+                            }
+                            let _ = fs::remove_file(&path);
+                            continue;
+                        }
+                    }
+                }
+            };
             let Ok(_lock) = lock(root) else {
                 continue;
             };
-            // Re-read the live record under the lock before writing. The
-            // snapshot `w` was loaded before the lock was held, so a concurrent
-            // `kill --forget` or respawn may have removed or replaced it in the
-            // meantime. Re-find by name and match identity (created + session)
-            // against the snapshot: writing `w` back blindly would resurrect a
-            // forgotten worker or clobber a concurrent set_status/send_as.
-            // Same pattern as `restart_with` and `adopt_prime_identities`.
-            let live = match find(root, &w.name) {
-                Ok(Some(live)) => live,
-                // The record is gone: a concurrent forget removed it. Drop the
-                // channel and never recreate it from this stale snapshot.
-                Ok(None) => {
-                    let _ = fs::remove_file(&path);
-                    continue;
-                }
-                // Could not read the record: keep the channel for the next pass
-                // rather than risk a wrong write.
-                Err(_) => continue,
+            // Re-read the live record under the lock: the location above ran
+            // before the lock was held, so a concurrent write may have changed
+            // or removed it. Match identity (created + session) against the
+            // snapshot, as `restart_with` and `adopt_prime_identities` do.
+            let live = match read_worker(&record_path) {
+                Ok(live) if &*live.name == &*w.name => live,
+                // Gone or replaced since location: keep the channel for the
+                // pass that holds the fresh record rather than risk a wrong
+                // write.
+                _ => continue,
             };
             if live.created != w.created || live.session != w.session {
                 // A different worker now holds this name (killed and respawned).
@@ -1076,8 +1107,6 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             // A status merge is not crash-critical: skip the two fsyncs
             // `save` pays (the record is rebuilt from the channel on the next
             // pass if a crash loses it) and write atomically without them.
-            let record_path =
-                workers_dir(root).join(format!("{}.json", file_stem(&fresh.name)));
             let text = to_json(&fresh);
             if atomic_write_durable(&record_path, &text, false).is_ok() {
                 // Keep the caller's snapshot truthful about what was persisted.
