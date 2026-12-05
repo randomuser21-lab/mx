@@ -345,8 +345,16 @@ pub fn acquire(
                     continue;
                 }
                 HELD.with(|h| h.borrow_mut().entry(key.clone()).or_default().push(slot));
-                // Presentation only; `status` reads the kernel, not this.
-                let _ = fs::write(held_path(&dir, slot), format!("{} {}\n", owner.trim(), pid));
+                // Presentation only; `status` reads the kernel, not this. An
+                // empty owner must not leave a leading space, or `status` would
+                // read the pid as the owner and report pid 0.
+                let owner = owner.trim();
+                let text = if owner.is_empty() {
+                    format!("{pid}\n")
+                } else {
+                    format!("{owner} {pid}\n")
+                };
+                let _ = fs::write(held_path(&dir, slot), text);
                 taken = Some(Token {
                     slot,
                     pid,
@@ -440,11 +448,16 @@ pub fn status(root: &Path, name: &str) -> Result<Status, String> {
             continue;
         }
         let text = fs::read_to_string(held_path(&dir, slot)).unwrap_or_default();
+        // The pid is always the last field; the owner is whatever precedes it.
+        // Reading from the end keeps an empty owner empty instead of letting the
+        // pid be mistaken for the owner (which `split_whitespace` would do).
         let mut parts = text.split_whitespace();
+        let pid = parts.next_back().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let owner = parts.next_back().unwrap_or("").to_string();
         held.push(Holder {
             slot,
-            owner: parts.next().unwrap_or("").to_string(),
-            pid: parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
+            owner,
+            pid,
             age_secs: age_secs(&path),
         });
     }
@@ -555,6 +568,18 @@ mod tests {
         assert_eq!(status(&root, "solo").unwrap().held.len(), 1);
         drop(outer);
         assert_eq!(status(&root, "solo").unwrap().held.len(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_owner_still_reports_the_pid() {
+        let root = root("empty-owner");
+        let token = acquire(&root, "anon", 1, None, "").unwrap();
+        let status = status(&root, "anon").unwrap();
+        assert_eq!(status.held.len(), 1);
+        assert_eq!(status.held[0].owner, "");
+        assert_eq!(status.held[0].pid, std::process::id());
+        drop(token);
         let _ = fs::remove_dir_all(&root);
     }
 
