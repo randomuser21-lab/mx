@@ -968,16 +968,14 @@ fn parse(content: &str) -> Result<Layer, String> {
                 section = Section::Harness(name);
             } else if let Some(kind) = inner.strip_prefix("hooks.") {
                 let kind = unquote(kind.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
-                if matches!(
-                    kind.as_str(),
-                    "status" | "install" | "doctor" | "spawn" | "mcp"
-                ) {
+                if crate::plugin::Hooks::ALL.contains(&kind.as_str()) {
                     section = Section::Hook(kind);
                 } else {
                     return Err(format!(
-                        "line {}: unknown hook `{}` (known: status, install, doctor, spawn, mcp)",
+                        "line {}: unknown hook `{}` (known: {})",
                         line_no,
-                        display_safe(&kind, false)
+                        display_safe(&kind, false),
+                        crate::plugin::Hooks::ALL.join(", ")
                     ));
                 }
             } else {
@@ -1182,10 +1180,11 @@ fn apply_value(
                 "mcp" => p.hooks.mcp = Some(array(value)?),
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in [hooks.{}] (known: status, install, doctor, spawn, mcp)",
+                        "line {}: unknown key `{}` in [hooks.{}] (known: {})",
                         line_no,
                         display_safe(other, false),
-                        display_safe(hook, false)
+                        display_safe(hook, false),
+                        crate::plugin::Hooks::ALL.join(", ")
                     ))
                 }
             }
