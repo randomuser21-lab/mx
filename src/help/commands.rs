@@ -211,12 +211,12 @@ Usage:
   mx mcp install  prepare the MCP wiring for every configured harness
 
 The tools are spawn_worker, spawn_team, wait_workers, list_workers,
-read_worker, message_worker, message_parent, message_children,
+list_models, read_worker, message_worker, message_parent, message_children,
 message_objective and set_worker_status. report_feedback is always available,
 even under a restricted tool policy.
 spawn_worker accepts name, task, harness, model, directory, mx_tools
-and objective; list_workers with kind=models returns the model names a harness
-offers, so a worker can pick one before spawning. spawn_team accepts the same spec-level
+and objective; list_models returns the model names a harness offers, so an
+worker can pick one before spawning. spawn_team accepts the same spec-level
 arguments plus a workers array and starts the whole team in one call;
 max_in_flight and memory_budget_mb stream it instead of starting everyone at
 once, and a member may declare its own memory_mb.
