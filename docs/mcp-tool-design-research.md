@@ -135,6 +135,16 @@ statelessness (explicit handle), deterministic tool order (prompt cache),
 - **Annotations** added to all 12 tools (`readOnlyHint`, `destructiveHint`,
   `idempotentHint`, `openWorldHint`), pinned by
   `mcp::tests::every_tool_carries_behaviour_annotations`.
-- **`additionalProperties:false`** added to every input schema.
-- Deferred (invasive, changes the result envelope): `outputSchema` +
- `structuredContent` on `list_workers`/`list_models`/`spawn_team`.
+- **`additionalProperties:false`** on every input schema (including
+  `spawn_team.workers[]` items).
+- **Per-property `description`, `enum`, `default`, `examples`, and bounds**
+  (`maxLength`/`minLength`) on the high-friction params.
+- **`outputSchema` + `structuredContent`** on the JSON data tools
+  (`list_workers`, `list_models`, `spawn_team`) and on `read_worker`
+  (`{name, harness, status, task, truncated, lines}`); the text block stays for
+  old clients.
+- **`response_format: concise|detailed`** on `read_worker` (20 vs 80 lines).
+- **Bounded responses**: `list_workers` caps at `limit` (default 200) and
+  reports `count`/`truncated`; `read_worker` signals the 80/20-line cap.
+- **Actionable errors**: an unknown worker points at `list_workers`.
+- Deferred (speculative for 12 tools): `tools/list` cursor pagination.

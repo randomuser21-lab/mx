@@ -414,6 +414,28 @@ fn list_workers_returns_parseable_json() {
 }
 
 #[test]
+fn data_tools_return_structured_content() {
+    // C1: the JSON data tools attach their JSON as structuredContent (raw,
+    // not a quoted string) while keeping the text block for old clients.
+    let root = crate::util::TempRoot::new("mcpstruct");
+    std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
+    let mut server = Server::new(root.clone(), Config::default(), Tmux::default());
+    server.policy = crate::policy::ToolPolicy::all();
+    let response = server
+        .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",).ok())
+        .unwrap();
+    assert!(response.contains("\"structuredContent\":"), "{response}");
+    assert!(response.contains("\"count\":0"), "{response}");
+    let v = Value::parse(&response).unwrap();
+    let result = obj_get(v.as_object().unwrap(), "result").unwrap();
+    let sc = obj_get(result.as_object().unwrap(), "structuredContent").unwrap();
+    assert!(
+        sc.as_object().is_some(),
+        "structuredContent must be raw JSON: {response}"
+    );
+}
+
+#[test]
 fn restricted_policy_filters_tools_and_explains_the_policy() {
     let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
     server.policy = crate::policy::ToolPolicy::parse("message_parent").unwrap();

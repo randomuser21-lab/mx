@@ -125,6 +125,11 @@ impl Server {
     pub(super) fn list_workers(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let objective = optional_string_arg(args, "objective")?;
         let parent = optional_string_arg(args, "parent")?;
+        // Bound the response: a 300-worker team must not blow an agent's context.
+        // `count` is the total after filtering; `workers` is capped at `limit`.
+        let limit = optional_u64_arg(args, "limit")?
+            .unwrap_or(200)
+            .min(1000) as usize;
         let mut workers = registry::list(&self.root)?;
         // Filtering happens before the status refresh: a team of
         // thirty workers must not pay thirty tmux probes to answer a
@@ -143,6 +148,9 @@ impl Server {
         // tmux-only copy reported a Prime worker as exited when its
         // daemon session was still working.
         let _ = worker::refresh_statuses(&self.root, Some(&self.cfg), &mut workers, false);
+        let total = workers.len();
+        let truncated = total > limit;
+        workers.truncate(limit);
         // Same serializer as the CLI list: a second, hand-written
         // subset silently drifted from the registry and hid
         // depth/socket from every MCP consumer.
@@ -157,6 +165,10 @@ impl Server {
         }));
         out.push_str(",\"parent\":");
         out.push_str(&registry::json_string(&self.parent));
+        out.push_str(",\"count\":");
+        out.push_str(&total.to_string());
+        out.push_str(",\"truncated\":");
+        out.push_str(if truncated { "true" } else { "false" });
         out.push_str(",\"workers\":[");
         for (i, worker) in workers.iter().enumerate() {
             if i > 0 {
@@ -185,7 +197,7 @@ impl Server {
         ))
     }
 
-    pub(super) fn read_worker(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+    pub(super) fn read_worker(&self, args: Option<&[(String, Value)]>) -> Result<(String, Option<String>), String> {
         let name = string_arg(args, "name")?;
         let mut a = find(&self.root, &name)?;
         // `inbox: true` reads the structured reports a worker
@@ -199,7 +211,7 @@ impl Server {
         // A channel read reports the record's own status line and never
         // touches the pane, so the tmux probe is pure cost there.
         if inbox_flag || messages_flag {
-            return self.read_channel(args, &a, inbox_flag);
+            return self.read_channel(args, &a, inbox_flag).map(|t| (t, None));
         }
         // Refresh before reporting: the registry record alone said
         // "running" for a dead or vanished session, so a client
@@ -213,8 +225,19 @@ impl Server {
         // has_session is true for a dead pane too (remain-on-exit),
         // and capturing that pane returns the harness final output.
         let target = crate::worker::tmux_for(&a);
+        let format = optional_string_arg(args, "response_format")?.unwrap_or_default();
+        let cap = match format.as_str() {
+            "" | "detailed" => 80,
+            "concise" => 20,
+            other => {
+                return Err(format!(
+                    "argument `response_format` must be concise or detailed (got `{}`)",
+                    crate::util::display_safe(other, false)
+                ))
+            }
+        };
         let output = if target.has_session(&a.session) {
-            crate::util::sanitize_terminal_text(&target.capture(&a.session, 80)?)
+            crate::util::sanitize_terminal_text(&target.capture(&a.session, cap)?)
         } else {
             return Err(format!(
                 "worker `{}` has no session (status: {})",
@@ -222,13 +245,29 @@ impl Server {
                 a.status_label()
             ));
         };
-        Ok(worker_text(
-            &a.name,
-            &a.harness,
-            a.status_label(),
-            &a.task,
-            &output,
-        ))
+        let truncated = output.lines().count() >= cap;
+        let mut text = worker_text(&a.name, &a.harness, a.status_label(), &a.task, &output);
+        if truncated {
+            text.push_str(&format!(
+                "\n… (truncated to last {} lines; older output was dropped)",
+                cap
+            ));
+        }
+        let lines = output
+            .lines()
+            .map(registry::json_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let structured = format!(
+            "{{\"name\":{},\"harness\":{},\"status\":{},\"task\":{},\"truncated\":{},\"lines\":[{}]}}",
+            registry::json_string(&a.name),
+            registry::json_string(&a.harness),
+            registry::json_string(a.status_label()),
+            registry::json_string(&a.task),
+            truncated,
+            lines
+        );
+        Ok((text, Some(structured)))
     }
 
     /// The `inbox: true` / `messages: true` branch of `read_worker`: read

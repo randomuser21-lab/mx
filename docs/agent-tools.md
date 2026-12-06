@@ -26,7 +26,10 @@ is the one tool outside `TOOL_NAMES` on purpose: it is served by every policy.
 
 ## The twelve tools
 
-Every tool returns text (MCP wraps it in one `text` content block). Business
+Every tool returns text (MCP wraps it in one `text` content block). The JSON data
+tools (`list_workers`, `list_models`, `spawn_team`) and `read_worker` also attach
+the same JSON as `structuredContent` (raw, validated against their
+`outputSchema`), so a client can parse it without re-reading the text. Business
 errors come back as `isError: true` results, not JSON-RPC errors; a malformed
 request is a JSON-RPC `-32602` instead.
 
@@ -35,9 +38,9 @@ request is a JSON-RPC `-32602` instead.
 | `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `model`, `mx_tools`, `objective` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
 | `spawn_team` | `workers` (required array of `{name, task, harness?, model?, memory_mb?, mx_tools?}`); `objective`, `directory`, `mx_tools`, `harness`, `max_in_flight`, `memory_budget_mb`, `stream_timeout_secs` (all optional) | Start a whole team in one call: every member shares the parent, the directory, the objective and the default tool policy. Returns `{"created": [...], "failed": [...]}`; see below for the partial-failure contract. |
 | `wait_workers` | `names` (string array, optional), `objective`, `parent`, `idle_settle` (optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
-| `list_workers` | `objective`, `parent` (optional) | Every worker in the project as JSON, with refreshed statuses. Either filter narrows the list before the status probe, so a big team does not pay for the members you did not ask about. |
+| `list_workers` | `objective`, `parent`, `limit` (optional) | Every worker in the project as JSON, with refreshed statuses. Either filter narrows the list before the status probe, so a big team does not pay for the members you did not ask about. `limit` caps the returned workers (default 200); `count` is the total and `truncated` is true when more exist. |
 | `list_models` | `harness` (optional) | The model names a harness offers, from its `models_command` or static list. Omit `harness` for `general.default_harness`. |
-| `read_worker` | `name` (required); `inbox`, `messages`, `since` (optional) | The last 80 lines of a worker's terminal, sanitized. With `inbox: true`, the result lines it appended to its outbox since the stored cursor - each returned once. With `messages: true`, the messages delivered to it since that cursor, from the log `send` appends to. |
+| `read_worker` | `name` (required); `inbox`, `messages`, `since`, `response_format` (optional) | The last 80 lines of a worker's terminal, sanitized (`response_format: concise` returns the last 20). With `inbox: true`, the result lines it appended to its outbox since the stored cursor - each returned once. With `messages: true`, the messages delivered to it since that cursor, from the log `send` appends to. |
 | `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. A settled worker (`done`, `error`, `paused`, `killed`) stays settled: the text is delivered, the record is not revived, so a broadcast to a finished team does not hang every wait. |
 | `message_parent` | `message` | Message the worker that spawned this session, without knowing its name. |
 | `message_children` | `message`, `depth` (optional, default 1) | One message to the children of this session: its direct children, or with `depth` N every worker N parent hops below it. The log line names the caller (`from`), so a parent can tell its children apart. |

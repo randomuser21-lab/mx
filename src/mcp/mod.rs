@@ -28,7 +28,7 @@ use crate::tmux::Tmux;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use jsonrpc::{error_response, obj_get, success, tool_success, Value};
+use jsonrpc::{error_response, obj_get, success, tool_success, tool_success_structured, Value};
 use schema::tools_json;
 
 /// MCP revisions this server can speak. The list is oldest to newest.
@@ -285,7 +285,10 @@ impl Server {
                 };
                 let result = self.call_tool(name, args);
                 Some(match result {
-                    Ok(text) => tool_success(&id, &text, false),
+                    Ok((text, structured)) => match structured {
+                        Some(s) => tool_success_structured(&id, &text, &s, false),
+                        None => tool_success(&id, &text, false),
+                    },
                     Err(text) => {
                         // A tool error reaches the harness as text, where it is
                         // easy for a model to swallow. The log is where the
@@ -304,12 +307,12 @@ impl Server {
         &mut self,
         name: &str,
         args: Option<&[(String, Value)]>,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<String>), String> {
         // The feedback box is a safety valve: even a `none` worker must be able
         // to say that something is broken. It is served before the allowlist,
         // and `tools/list` advertises it for every policy for the same reason.
         if name == crate::mcpconfig::FEEDBACK_TOOL {
-            return self.report_feedback(args);
+            return self.report_feedback(args).map(|t| (t, None));
         }
         // The allowlist is enforced here, not only in `tools/list`: a harness
         // or script that calls a hidden tool by name must be refused.
@@ -327,21 +330,29 @@ impl Server {
         }
         // One thin arm per tool: each handler is the verbatim body of the old
         // match arm, so the JSON, error codes and side effects are unchanged.
+        // The three data tools already return JSON text; serve it as
+        // structuredContent too (the text block stays for old clients).
         match name {
-            "spawn_worker" => self.spawn_worker(args),
-            "spawn_team" => self.spawn_team(args),
-            "list_workers" => self.list_workers(args),
-            "list_models" => self.list_models(args),
+            "spawn_worker" => self.spawn_worker(args).map(|t| (t, None)),
+            "spawn_team" => self.spawn_team(args).map(json_structured),
+            "list_workers" => self.list_workers(args).map(json_structured),
+            "list_models" => self.list_models(args).map(json_structured),
             "read_worker" => self.read_worker(args),
-            "message_worker" => self.message_worker(args),
-            "message_parent" => self.message_parent(args),
-            "message_children" => self.message_children(args),
-            "message_objective" => self.message_objective(args),
-            "set_worker_status" => self.set_worker_status(args),
-            "wait_workers" => self.wait_workers(args),
+            "message_worker" => self.message_worker(args).map(|t| (t, None)),
+            "message_parent" => self.message_parent(args).map(|t| (t, None)),
+            "message_children" => self.message_children(args).map(|t| (t, None)),
+            "message_objective" => self.message_objective(args).map(|t| (t, None)),
+            "set_worker_status" => self.set_worker_status(args).map(|t| (t, None)),
+            "wait_workers" => self.wait_workers(args).map(|t| (t, None)),
             other => Err(format!("unknown tool `{}`", other)),
         }
     }
+}
+
+/// Pair a JSON text with itself as structured content.
+fn json_structured(text: String) -> (String, Option<String>) {
+    let structured = text.clone();
+    (text, Some(structured))
 }
 
 // Only the test build calls this (via `crate::mcp::spawn_worker_description`);

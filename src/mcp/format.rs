@@ -5,7 +5,7 @@ use std::path::Path;
 pub(super) fn find(root: &Path, name: &str) -> Result<registry::Worker, String> {
     registry::find(root, name)?.ok_or_else(|| {
         format!(
-            "unknown worker `{}`",
+            "unknown worker `{}`; run list_workers to see the available workers",
             crate::util::display_safe(name, false)
         )
     })

@@ -44,6 +44,29 @@ fn id_json(id: &Value) -> String {
 /// `tool_result` body, the `success` envelope). The escaper still runs over
 /// every byte; what disappears is the two full-size copies and the two
 /// `format!` invocations.
+/// Like [`tool_success`], but also embeds `structured` (raw JSON) as
+/// `structuredContent`, keeping the text block for backward compatibility.
+/// `structured` MUST be valid JSON; the callers pass the same JSON they return
+/// as text.
+pub(super) fn tool_success_structured(
+    id: &Value,
+    text: &str,
+    structured: &str,
+    is_error: bool,
+) -> String {
+    let mut out = String::with_capacity(text.len() + structured.len() + 90);
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    out.push_str(&id_json(id));
+    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+    out.push_str(&registry::json_string(text));
+    out.push_str("}],\"structuredContent\":");
+    out.push_str(structured);
+    out.push_str(",\"isError\":");
+    out.push_str(if is_error { "true" } else { "false" });
+    out.push_str("}}");
+    out
+}
+
 pub(super) fn tool_success(id: &Value, text: &str, is_error: bool) -> String {
     // ~text.len() + 70: the fixed envelope plus the escaped body. A body that
     // escapes longer than itself (control chars) grows the String once.
