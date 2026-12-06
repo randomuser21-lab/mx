@@ -227,18 +227,17 @@ fn draw_workers_row(
     let mut line = Line::new(width);
     line.push(&[bg], " ");
     if is_sel {
-        line.push(&[&format!("{}{}", bg, ACCENT)], "▌");
+        line.push(&[bg, ACCENT], "▌");
     }
     // One guide column per ancestor level, then a single elbow for this
     // row. U+2502/U+2514 render cleanly even in narrow panes.
     let depth = info.map(|r| r.depth).unwrap_or(0);
     if depth > 0 {
-        let faint_bg = format!("{}{}", bg, FAINT);
         for continues in info.map(|r| r.guides.iter()).unwrap_or_default() {
-            line.push(&[&faint_bg], if *continues { "│  " } else { "   " });
+            line.push(&[bg, FAINT], if *continues { "│  " } else { "   " });
         }
         let is_last = info.map(|r| r.is_last).unwrap_or(true);
-        line.push(&[&faint_bg], if is_last { "└─ " } else { "├─ " });
+        line.push(&[bg, FAINT], if is_last { "└─ " } else { "├─ " });
     }
     line.push(&[color], dot);
     line.push(&[bg], " ");
@@ -266,23 +265,21 @@ fn draw_workers_row(
     let status_w = display_width(&status) + 1;
     let room = width.saturating_sub(line.used + right_w + 3 + badge_w + status_w);
     let mut name = Line::new(room);
-    name.push_data(&[
-        &format!("{}{}", bg, if is_sel { BOLD } else { "" })],
-        &worker.name);
+    name.push_data(&[bg, if is_sel { BOLD } else { "" }], &worker.name);
     line.append(name);
     // Show the status word, not just the dot, so a stuck or failed worker
     // is legible even without colour; error and exited rows use the
     // existing attribute constants — no new palette. It gets its own
     // budget: the name shrinks to nothing before this word is cut.
     let mut state = Line::new(status_w);
-    state.push_data(&[&format!("{}{}", bg, color)], &format!(" {}", status));
+    state.push_data(&[bg, color], &format!(" {}", status));
     line.append(state);
     if !badge.is_empty() {
         line.push(&[bg], " ");
-        line.push_data(&[&format!("{}{}", bg, ACCENT)], &badge);
+        line.push_data(&[bg, ACCENT], &badge);
     }
     line.spaces(width.saturating_sub(line.used + right_w + 2));
-    line.push_data(&[&format!("{}{}", bg, FAINT)], &right);
+    line.push_data(&[bg, FAINT], &right);
     line.push(&[bg], " ");
     put_row(rows, row, line);
     let mut next = row + 1;

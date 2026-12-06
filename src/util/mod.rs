@@ -28,8 +28,10 @@ pub use shell::{first_token, shell_quote};
 pub use slug::{fnv1a, slugify, truncate_slug};
 pub use time::{human_age, now_secs, parse_rfc3339_secs};
 pub use version::{parse_version, version};
+#[cfg(test)]
+pub use width::boundary_at;
 pub use width::{
-    boundary_at, char_width, clip, cluster_len, display_width, push_display,
+    boundary_at_with_width, char_width, clip, cluster_len, display_width, push_display,
 };
 
 /// A temp directory that removes itself when it is dropped.

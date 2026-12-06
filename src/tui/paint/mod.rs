@@ -103,7 +103,7 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
 
 fn draw_header(frame: &mut Frame, app: &App, width: usize) {
     let mut left = Line::new(width);
-    left.push_data(&[&format!("{}{}", BOLD, ACCENT)], "multiplexeur");
+    left.push_data(&[BOLD, ACCENT], "multiplexeur");
     left.push(&[MUTED], "  ");
     left.push_data(&[
         MUTED],
@@ -126,7 +126,9 @@ fn draw_header(frame: &mut Frame, app: &App, width: usize) {
     } else {
         String::new()
     };
-    let right_w = display_width(&right);
+    // Clearing the label is the only case that changes its width; reuse the
+    // walk above instead of measuring the same text a second time.
+    let right_w = if right.is_empty() { 0 } else { right_w };
     // The left half is finished at exactly the columns the label does not use,
     // so the bar is one row wide. Padding it to `width` and appending would
     // wrap the label onto the row below.
@@ -196,7 +198,7 @@ fn draw_footer(frame: &mut Frame, app: &App, width: usize, height: usize) {
         let rest = width.saturating_sub(line.used);
         if rest >= 6 {
             let mut toast = Line::new(rest);
-            toast.push_data(&[&format!("{}{}", BG_TOAST, FG)], &format!(" {} ", msg));
+            toast.push_data(&[BG_TOAST, FG], &format!(" {} ", msg));
             toast.pad(BG_TOAST);
             line.append(toast);
         }
@@ -394,11 +396,11 @@ pub(super) fn set_box_row(
     let mut interior = interior;
     interior.pad(bg);
     let mut line = Line::new(w);
-    line.push(&[&format!("{}{}", bg, ACCENT)], "│");
+    line.push(&[bg, ACCENT], "│");
     line.push(&[bg], " ");
     line.append(interior);
     line.push(&[bg], " ");
-    line.push(&[&format!("{}{}", bg, ACCENT)], "│");
+    line.push(&[bg, ACCENT], "│");
     set_overlay_row(rows, row, frame_width, x, w, line, bg);
 }
 
@@ -410,13 +412,13 @@ pub(super) fn draw_box(rows: &mut [String], width: usize, x: usize, y: usize, w:
     for offset in 0..h {
         let mut line = Line::new(w);
         if offset == 0 {
-            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], "┌");
-            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], &"─".repeat(w - 2));
-            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], "┐");
+            line.push(&[BG_BOX, ACCENT], "┌");
+            line.push(&[BG_BOX, ACCENT], &"─".repeat(w - 2));
+            line.push(&[BG_BOX, ACCENT], "┐");
         } else if offset == h - 1 {
-            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], "└");
-            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], &"─".repeat(w - 2));
-            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], "┘");
+            line.push(&[BG_BOX, ACCENT], "└");
+            line.push(&[BG_BOX, ACCENT], &"─".repeat(w - 2));
+            line.push(&[BG_BOX, ACCENT], "┘");
         } else {
             set_box_row(
                 rows,

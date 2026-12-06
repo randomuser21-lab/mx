@@ -10,7 +10,13 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
         return out;
     }
     for raw in text.lines() {
-        let expanded = raw.replace('\t', "    ");
+        // `replace` allocates a fresh String even when there is no tab to
+        // expand, which is the common case for task lines.
+        let expanded = if raw.contains('\t') {
+            std::borrow::Cow::Owned(raw.replace('\t', "    "))
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
         if expanded.trim_end().is_empty() {
             out.push(String::new());
             continue;
@@ -48,7 +54,8 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
                 let mut rest = word;
                 while !rest.is_empty() {
                     let budget = width.saturating_sub(used).max(1);
-                    let mut cut = crate::util::boundary_at(rest, budget);
+                    let (mut cut, mut cut_w) =
+                        crate::util::boundary_at_with_width(rest, budget);
                     if cut == 0 {
                         if used > indent_w {
                             out.push(std::mem::take(&mut line));
@@ -59,9 +66,10 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
                         // A single cluster wider than the whole row: keep it
                         // intact and let the row clip it.
                         cut = crate::util::cluster_len(rest);
+                        cut_w = display_width(&rest[..cut]);
                     }
                     line.push_str(&rest[..cut]);
-                    used += display_width(&rest[..cut]);
+                    used += cut_w;
                     rest = &rest[cut..];
                     if !rest.is_empty() {
                         out.push(std::mem::take(&mut line));
