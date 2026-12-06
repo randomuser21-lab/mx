@@ -19,6 +19,7 @@ mod policy;
 mod plugin;
 mod prime;
 mod registry;
+mod robustness;
 mod skill;
 mod term;
 mod tmux;
