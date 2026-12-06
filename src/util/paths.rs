@@ -18,7 +18,7 @@ pub fn config_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|h| h.join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"))
-        .join("multiplexeur")
+        .join("mx")
 }
 
 pub fn global_config_path() -> PathBuf {

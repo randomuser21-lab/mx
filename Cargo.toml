@@ -1,5 +1,5 @@
 [package]
-name = "multiplexeur"
+name = "mx"
 version = "0.1.0"
 edition = "2021"
 description = "A tiny tmux-native home for coding harnesses"

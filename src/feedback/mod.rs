@@ -11,8 +11,8 @@
 //! harness). Text is JSON-escaped, so a multi-line report is still one line and
 //! the file stays parseable without a cursor.
 //!
-//! The location is `$XDG_DATA_HOME/multiplexeur/feedback.jsonl`, or
-//! `~/.local/share/multiplexeur/feedback.jsonl`. `MX_FEEDBACK_FILE` overrides it
+//! The location is `$XDG_DATA_HOME/mx/feedback.jsonl`, or
+//! `~/.local/share/mx/feedback.jsonl`. `MX_FEEDBACK_FILE` overrides it
 //! for tests and for anyone who wants the box somewhere else.
 
 mod display;
@@ -58,7 +58,7 @@ pub fn path() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|home| home.join(".local").join("share")))
         .unwrap_or_else(|| PathBuf::from(".local/share"));
-    data.join("multiplexeur").join("feedback.jsonl")
+    data.join("mx").join("feedback.jsonl")
 }
 
 /// Fill the identity fields from mx's environment and the worker record.

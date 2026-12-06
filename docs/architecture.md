@@ -341,7 +341,7 @@ the previous dashboard produced no frame at all within 6 s.
 - `mx worker list --json` and MCP `list_workers` share one record shape. Change
   both surfaces together.
 - Config layering is per key: compiled defaults < global
-  `$XDG_CONFIG_HOME/multiplexeur/config.toml` < project
+  `$XDG_CONFIG_HOME/mx/config.toml` < project
   `<root>/.mx/config.toml`. `args = []` in a project file overrides
   non-empty built-in args.
 - Root resolution: `--root` > `MX_PROJECT` > walk up to the nearest

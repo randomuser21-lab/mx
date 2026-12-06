@@ -48,7 +48,7 @@ every team; `mx orchestrator-skill --checklist` prints the full reference. The
 playbook is compiled into mx, so it is available in every harness. OpenCode also
 loads the same text as the `orchestrator-supervision` skill.
 
-# multiplexeur
+# mx
 
 mx is a tmux-native dashboard and CLI for coding harnesses. One Rust crate, one
 binary named `mx`, zero third-party dependencies. This file is the short agent
@@ -73,8 +73,8 @@ module map beats reading files end to end.
 ```sh
 cargo check --offline                          # iterate here: no codegen, 3-5x faster than build
 cargo build --offline                          # only when the binary itself is needed
-cargo test -p multiplexeur --lib --offline     # targeted unit tests
-cargo test -p multiplexeur --test <name>       # one integration suite
+cargo test -p mx --lib --offline     # targeted unit tests
+cargo test -p mx --test <name>       # one integration suite
 cargo build --profile dist --offline           # shipped binary: thin LTO, cgu=1, stripped
 ```
 
@@ -95,7 +95,7 @@ the bottleneck. The full rules live in `~/.cargo/build-rules.md`; they apply to
 - **One cargo command at a time** in a task, never two in parallel; batch edits
   and run one check per batch. Prefer `nice -n 10 ionice -c 2 -n 7 cargo check`
   over blocking, and keep output short (`| tail -40`).
-- **Target everything**: `cargo test -p multiplexeur`, `cargo clippy -p multiplexeur
+- **Target everything**: `cargo test -p mx`, `cargo clippy -p mx
   --all-targets`, never `--workspace`; `cargo doc` is off-limits.
 - **No `cargo clean`**, no `--release`/`--profile dist` build without an explicit
   request. Installing `mx` means `--profile dist`, then copying to `~/.local/bin`.
@@ -112,8 +112,8 @@ digits, dashes). Full commands and cleanup checklist are in
 `docs/dev-workflow.md`.
 
 ```sh
-git worktree add -b feat/<name> ../multiplexeur-<name> main
-cd ../multiplexeur-<name>
+git worktree add -b feat/<name> ../mx-<name> main
+cd ../mx-<name>
 cargo build --offline
 ./target/debug/mx doctor
 cargo test --offline

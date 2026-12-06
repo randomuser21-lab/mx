@@ -134,7 +134,7 @@ export default function mxExtension(pi: ExtensionAPI) {
         .string()
         .optional()
         .describe(
-          "Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, " +
+          "Run inside this [sandboxes.NAME] profile from .mx/config.toml, " +
             "or none to disable the default",
         ),
       mx_tools: z

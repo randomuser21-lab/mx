@@ -62,8 +62,8 @@ rewrite is atomic (the file keeps its mode) and the rotation file
 feedback.jsonl.1 is never touched. Only the orchestrator prunes: a worker may
 report, never erase what other projects filed.
 
-The file is $XDG_DATA_HOME/multiplexeur/feedback.jsonl, or
-~/.local/share/multiplexeur/feedback.jsonl. `mx feedback path` prints the exact
+The file is $XDG_DATA_HOME/mx/feedback.jsonl, or
+~/.local/share/mx/feedback.jsonl. `mx feedback path` prints the exact
 path and MX_FEEDBACK_FILE overrides it. This channel is always available, even
 to workers with `--mx-tools none`.
 "#;

@@ -36,8 +36,8 @@ stash is shared by every worktree.
 From the main checkout:
 
 ```sh
-git worktree add -b feat/<name> ../multiplexeur-<name> main
-cd ../multiplexeur-<name>
+git worktree add -b feat/<name> ../mx-<name> main
+cd ../mx-<name>
 ```
 
 - `<name>` is a slug (lowercase letters, digits, dashes); it becomes both the
@@ -58,7 +58,7 @@ cd ../multiplexeur-<name>
 If the task is a review, use a detached worktree so it cannot move:
 
 ```sh
-git worktree add --detach ../multiplexeur-review-<name> <commit>
+git worktree add --detach ../mx-review-<name> <commit>
 ```
 
 ### 3. Build and probe the environment
@@ -131,7 +131,7 @@ After the branch is merged (or the experiment is abandoned), from the main
 checkout:
 
 ```sh
-git worktree remove ../multiplexeur-<name>   # refuses if the worktree is dirty
+git worktree remove ../mx-<name>   # refuses if the worktree is dirty
 git branch -d feat/<name>                    # -D only if the work was abandoned
 git worktree prune                           # forget folders deleted by hand
 git worktree list                            # should show only the main checkout
@@ -206,7 +206,7 @@ Know what is normal before deleting anything:
 | `.mx/agents/`, `mcp/`, `omp/`, `ORCHESTRATOR.md` | ignored | Generated at runtime; safe to leave |
 | `.mcp.json`, `CLAUDE.md`, `.pi/` | generated, untracked | Written by `mx install` or `mx mcp install`; do not commit from a worktree |
 | `.omp/extensions/mx-omp.ts` | tracked | `mx install omp` rewrites it with an absolute path; don't run that from a worktree |
-| `../multiplexeur-<name>` | outside the repo | Remove with `git worktree remove` |
+| `../mx-<name>` | outside the repo | Remove with `git worktree remove` |
 
 A worker that was killed keeps its record on purpose. `mx worker list` shows
 `killed`; `--forget` deletes the record. Do not delete JSON records by hand: the

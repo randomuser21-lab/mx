@@ -95,7 +95,7 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
 
 fn draw_header(frame: &mut Frame, app: &App, width: usize) {
     let mut left = Line::new(width);
-    left.push_data(&[BOLD, ACCENT], "multiplexeur");
+    left.push_data(&[BOLD, ACCENT], "mx");
     left.push(&[MUTED], "  ");
     left.push_data(
         &[MUTED],

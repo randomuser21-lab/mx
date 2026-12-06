@@ -1,4 +1,4 @@
-// mx-extension-schema: f1083a1449e0be47
+// mx-extension-schema: 7e598d6bd6c70d12
 /**
  * Native OMP extension: exposes mx workers as first-class tools.
  *
@@ -135,7 +135,7 @@ export default function mxExtension(pi: ExtensionAPI) {
         .string()
         .optional()
         .describe(
-          "Run inside this [sandboxes.NAME] profile from .multiplexeur/config.toml, " +
+          "Run inside this [sandboxes.NAME] profile from .mx/config.toml, " +
             "or none to disable the default",
         ),
       mx_tools: z

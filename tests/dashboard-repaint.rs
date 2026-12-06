@@ -77,7 +77,7 @@ fn returning_from_a_worker_repaints_every_row() {
     );
     let after = clears.last().unwrap();
     assert!(
-        after.contains("multiplexeur") && after.contains("WORKERS"),
+        after.contains("mx") && after.contains("WORKERS"),
         "header missing after resume: {after:?}"
     );
     for name in names {

@@ -228,7 +228,7 @@ files, exact error, attempts). mx adds the worker name, parent, project root,
 tmux session and harness, then appends one JSON line to a single file on the
 machine:
 
-  $XDG_DATA_HOME/multiplexeur/feedback.jsonl   (else ~/.local/share/…)
+  $XDG_DATA_HOME/mx/feedback.jsonl   (else ~/.local/share/…)
 
 The box is machine-wide rather than per project: a worktree can be deleted
 while its feedback survives. It is outside the tool policy on purpose — a
