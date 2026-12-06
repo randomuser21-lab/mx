@@ -9,10 +9,30 @@
 //! move the attached tmux client (`mx back`, `mx worker open`), and
 //! `set_worker_status:self` is the same tool narrowed to the caller's own
 //! record.
+//!
+//! The implementation is split across submodules: [`parse`] turns a spec into
+//! a policy, [`subset`] keeps children from widening a parent, and
+//! [`tool_for_command`] maps a CLI verb to the tool it performs.
+mod parse;
+mod subset;
+mod tool_for_command;
+
+pub use tool_for_command::tool_for_command;
+
 use std::collections::BTreeSet;
 
 use crate::mcpconfig::TOOL_NAMES;
-use crate::util::display_safe;
+
+/// Names accepted by `--mx-tools` in canonical order. `TOOL_NAMES` stays the
+/// ten MCP tools so `tools/list` and per-harness wiring do not advertise a
+/// tool the server cannot serve.
+pub fn known_tools() -> Vec<&'static str> {
+    TOOL_NAMES
+        .iter()
+        .copied()
+        .chain(std::iter::once(NAVIGATE))
+        .collect()
+}
 
 /// The preset the CLI calls `parent-only`: report to the parent and nothing
 /// else.
@@ -29,21 +49,6 @@ const STATUS_TOOL: &str = "set_worker_status";
 /// caller's own record.
 pub const STATUS_SELF: &str = "set_worker_status:self";
 
-/// Names accepted by `--mx-tools` in canonical order. `TOOL_NAMES` stays the
-/// ten MCP tools so `tools/list` and per-harness wiring do not advertise a
-/// tool the server cannot serve.
-pub fn known_tools() -> Vec<&'static str> {
-    TOOL_NAMES
-        .iter()
-        .copied()
-        .chain(std::iter::once(NAVIGATE))
-        .collect()
-}
-
-fn is_known_tool(name: &str) -> bool {
-    TOOL_NAMES.contains(&name) || name == NAVIGATE
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolPolicy {
     /// `None` means every mx tool is allowed.
@@ -58,111 +63,6 @@ impl ToolPolicy {
         ToolPolicy {
             allowed: None,
             status_self_only: false,
-        }
-    }
-
-    /// Parse the value of `--mx-tools`: `all`, `parent-only`, `none`, or a
-    /// comma-separated list. A blank value is rejected so an accidental empty
-    /// flag can never mean "no tools"; `none` is the explicit empty allowlist.
-    pub fn parse(spec: &str) -> Result<ToolPolicy, String> {
-        let spec = spec.trim();
-        if spec.is_empty() {
-            return Err("a tool policy cannot be empty; use `all`, `parent-only`, `none` or a comma-separated list".to_string());
-        }
-        match spec {
-            "all" => return Ok(ToolPolicy::all()),
-            "parent-only" => return Ok(ToolPolicy::from_names(PARENT_ONLY.iter().copied())),
-            // An explicit empty allowlist. Records can also reach this state
-            // when every name they carried has been retired from TOOL_NAMES.
-            "none" => return Ok(ToolPolicy::from_names(Vec::<String>::new())),
-            _ => {}
-        }
-        let mut names = BTreeSet::new();
-        let mut status_self_only = false;
-        let mut plain_status = false;
-        for raw in spec.split(',') {
-            let name = raw.trim();
-            if name.is_empty() {
-                return Err(format!(
-                    "empty tool name in `{}`",
-                    display_safe(spec, false)
-                ));
-            }
-            if name == STATUS_SELF {
-                if plain_status {
-                    return Err(
-                        "`set_worker_status` and `set_worker_status:self` cannot be combined; the :self form is already narrower"
-                            .to_string(),
-                    );
-                }
-                names.insert(STATUS_TOOL.to_string());
-                status_self_only = true;
-                continue;
-            }
-            if name == STATUS_TOOL {
-                if status_self_only {
-                    return Err(
-                        "`set_worker_status` and `set_worker_status:self` cannot be combined; the :self form is already narrower"
-                            .to_string(),
-                    );
-                }
-                plain_status = true;
-                names.insert(name.to_string());
-                continue;
-            }
-            if !is_known_tool(name) {
-                return Err(format!(
-                    "unknown mx tool `{}` (known: {})",
-                    display_safe(name, false),
-                    known_tools().join(", ")
-                ));
-            }
-            names.insert(name.to_string());
-        }
-        if names.is_empty() {
-            return Err("a tool policy must allow at least one tool".to_string());
-        }
-        Ok(ToolPolicy {
-            allowed: Some(names),
-            status_self_only,
-        })
-    }
-
-    /// Parse the environment/registry form. `all` and the empty string both
-    /// mean unrestricted, matching the historical behaviour for records that
-    /// predate the field. `none` is the explicit empty allowlist, so a policy
-    /// that names only retired tools round-trips as "no tools" instead of
-    /// collapsing into the unrestricted default.
-    #[cfg(test)]
-    pub fn parse_optional(spec: &str) -> Result<ToolPolicy, String> {
-        if spec.trim().is_empty() || spec.trim() == "all" {
-            return Ok(ToolPolicy::all());
-        }
-        ToolPolicy::parse(spec)
-    }
-
-    pub fn from_names<I, S>(names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        // Records are hand-editable and can carry a tool from an older mx.
-        // Keeping an unknown name made `allows()` true for a tool that no
-        // longer exists, so filter against the declared set here.
-        let mut allowed = BTreeSet::new();
-        let mut status_self_only = false;
-        for raw in names {
-            let name = raw.into();
-            if name == STATUS_SELF {
-                allowed.insert(STATUS_TOOL.to_string());
-                status_self_only = true;
-            } else if is_known_tool(&name) {
-                allowed.insert(name);
-            }
-        }
-        ToolPolicy {
-            allowed: Some(allowed),
-            status_self_only,
         }
     }
 
@@ -209,27 +109,6 @@ impl ToolPolicy {
             // every env consumer reads "" as "all".
             Some(names) if names.is_empty() => "none".to_string(),
             Some(_) => self.names().join(","),
-        }
-    }
-
-    /// `True` when every tool this policy allows is also allowed by `parent`.
-    pub fn is_subset_of(&self, parent: &ToolPolicy) -> bool {
-        match &self.allowed {
-            None => parent.is_unrestricted(),
-            Some(names) => {
-                // `:self` is narrower than the plain tool, never wider.
-                if self.status_self_only && !parent.status_self_only && !parent.is_unrestricted() {
-                    // The parent must at least allow the plain tool.
-                    return names.iter().all(|name| parent.allows(name));
-                }
-                // A plain `set_worker_status` is wider than the parent's
-                // `:self` form, even though both name the same tool.
-                if !self.status_self_only && parent.status_self_only && names.contains(STATUS_TOOL)
-                {
-                    return false;
-                }
-                names.iter().all(|name| parent.allows(name))
-            }
         }
     }
 
@@ -293,55 +172,6 @@ impl ToolPolicy {
             Some(names) if names.is_empty() => "none".to_string(),
             Some(_) => self.names().join(", "),
         }
-    }
-}
-
-/// Map an `mx worker` invocation (or a top-level navigation verb) to the mx
-/// tool it performs. `None` means the command is not part of the gated tool
-/// surface and a restricted worker may not run it.
-pub fn tool_for_command<'a>(
-    subcommand: &str,
-    target: Option<&'a str>,
-    parent: Option<&'a str>,
-) -> Option<&'static str> {
-    match subcommand {
-        "list" | "ls" => Some("list_workers"),
-        // The native extensions read only their own children; this verb is
-        // gated as the tool it serves, not as list_workers.
-        "children" => Some("message_children"),
-        "capture" | "tail" | "read" => Some("read_worker"),
-        // The inbox is a second way to read a worker's report, so it needs
-        // the same capability as `capture`; the outbound message log is a
-        // third way to read one.
-        "inbox" | "messages" => Some("read_worker"),
-        "status" => Some("set_worker_status"),
-        // A worker's own result report is a message to its parent, and the
-        // parent reads it back with `read_worker`. Mapping it to
-        // message_parent is what lets a `parent-only` worker finish: it holds
-        // exactly message_parent, and without this arm it could only ever
-        // settle on the idle timeout.
-        "submit-result" | "submit_result" | "submit" => Some("message_parent"),
-        "wait" => Some("wait_workers"),
-        "spawn" | "new" | "start" => Some("spawn_worker"),
-        "spawn-team" | "spawn_team" | "team" => Some("spawn_team"),
-        // `mx back` and `mx worker open` move the attached tmux client. A
-        // worker allowed to run them can take over the orchestrator's
-        // terminal, so they are one navigation capability.
-        "back" | "home" | "open" | "attach" | "go" => Some(NAVIGATE),
-        // One message to every live worker of a scope, so it is gated as
-        // the tool it serves.
-        "broadcast" => Some("message_objective"),
-        "send" | "message" => match (target, parent) {
-            (Some(target), Some(parent)) if target == parent => Some("message_parent"),
-            _ => Some("message_worker"),
-        },
-        // `restore` recreates dead harnesses: it is a spawn under another name.
-        "restore" => Some("spawn_worker"),
-        // restart and kill have no MCP tool (the MCP surface deliberately has
-        // neither a restart nor a fresh flag), so there is nothing to gate
-        // them as: a restricted worker must not stop or relaunch its parent's
-        // sessions. They fall through to `None` like the unmapped verbs.
-        _ => None,
     }
 }
 
