@@ -1,6 +1,6 @@
 use std::process::Stdio;
 
-use super::run::stderr_of;
+use super::run::{drive, stderr_of};
 use super::Tmux;
 
 /// The tmux `send-keys` name for a non-character key, `None` for a key a
@@ -96,12 +96,10 @@ impl Tmux {
                     ));
                 }
             }
-            let loaded = child.wait_with_output().map_err(|e| {
-                format!(
-                    "cannot load tmux buffer: {}",
-                    crate::util::display_safe(&e.to_string(), false)
-                )
-            })?;
+            // The stdin write end was taken and dropped above, so the child
+            // sees EOF and drive() can wait under the same deadline as every
+            // other tmux call instead of blocking a send forever.
+            let loaded = drive(child).map_err(|e| format!("cannot load tmux buffer: {e}"))?;
             if !loaded.status.success() {
                 return Err(stderr_of(&loaded));
             }
