@@ -348,27 +348,27 @@ struct TreeRow {
 
 /// Case-insensitive substring test with no allocation: a windowed search that
 /// ASCII-case-folds each candidate slice with `eq_ignore_ascii_case`. `needle`
-/// must be non-empty.
+/// must be non-empty and already case-folded. Only valid for ASCII fields
+/// (name, harness, status); the free-text `task` needs Unicode folding.
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
     h.len() >= n.len() && (0..=h.len() - n.len()).any(|i| h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
 /// Case-insensitive substring test over the fields a user would search by:
-/// name, harness, status and task text. Allocation-free: the unfiltered
-/// 1000-worker path never pays for it, and neither does the filtered one.
+/// name, harness, status and task text. `needle` is already case-folded once by
+/// the caller. The identifier fields are ASCII, so they use the allocation-free
+/// windowed search; `task` is free text and needs full Unicode folding, so it
+/// pays one `to_lowercase()` per worker — only on the filtered path, never on
+/// the unfiltered 1000-worker one.
 fn matches_filter(worker: &Worker, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    [
-        &*worker.name,
-        &*worker.harness,
-        &*worker.status,
-        &*worker.task,
-    ]
-    .iter()
-    .any(|field| contains_ignore_ascii_case(field, needle))
+    [&*worker.name, &*worker.harness, &*worker.status]
+        .iter()
+        .any(|field| contains_ignore_ascii_case(field, needle))
+        || worker.task.to_lowercase().contains(needle)
 }
 
 /// Indices of the workers passing the filter, in list order. `None` when no
@@ -377,13 +377,14 @@ fn shown_indices(app: &App) -> Option<Vec<usize>> {
     if app.filter.text.is_empty() {
         return None;
     }
-    // Pass the raw needle: `matches_filter` case-folds both sides without
-    // allocating, so there is nothing to pre-lowercase here.
+    // Case-fold the needle once here; `matches_filter` then only folds the
+    // free-text `task` field per worker (Unicode-aware) on this filtered path.
+    let needle = app.filter.text.to_lowercase();
     Some(
         app.workers
             .iter()
             .enumerate()
-            .filter(|(_, w)| matches_filter(w, &app.filter.text))
+            .filter(|(_, w)| matches_filter(w, &needle))
             .map(|(i, _)| i)
             .collect(),
     )
@@ -1879,6 +1880,25 @@ mod tests {
         assert!(shown_indices(&app).unwrap().is_empty());
         let frame = frame_text(&app, 100, 30, false);
         assert!(frame.contains("no workers match"));
+    }
+
+    #[test]
+    fn filter_folds_unicode_in_free_text_task() {
+        // `task` is free text: an accented or uppercase non-ASCII needle must
+        // still match, which ASCII-only folding would miss.
+        let mut app = filter_app(vec![
+            crate::registry::Worker {
+                task: "Corriger le bug ÉNORME".into(),
+                ..worker_named("delta", "done")
+            },
+            worker_named("epsilon", "done"),
+        ]);
+        for needle in ["énorme", "ÉNORME", "bug énorme"] {
+            app.filter = Field::new(needle);
+            let shown = shown_indices(&app).expect("filter active");
+            assert_eq!(shown.len(), 1, "needle {:?} should match the task", needle);
+            assert_eq!(shown[0], 0);
+        }
     }
 
     #[test]
