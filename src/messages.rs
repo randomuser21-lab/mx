@@ -309,13 +309,37 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
         let cap = MAILDROP_READ_CAP as u64;
         let mut offset = 0u64;
         let mut buffer = Vec::new();
-        // Undelivered lines are buffered in memory and only written back to
-        // the queue path once the whole batch is confirmed good. Streaming them
-        // straight to `path` could leave partial requeued bytes behind on a
-        // write failure, which a later reclaim would fold back in and
-        // duplicate. A fully delivered batch leaves the buffer empty, so no
-        // empty `MESSAGES.jsonl` is created.
-        let mut requeue_buf: Vec<u8> = Vec::new();
+        // Undelivered lines are streamed to a temp file beside the claim and
+        // renamed to `path` once the whole batch is confirmed good. Streaming
+        // (instead of buffering in memory) keeps memory bounded even when a
+        // whole MAILDROP_MAX (64 MiB) queue is undeliverable; the rename keeps
+        // the write atomic, so a partial file never appears at `path` for a
+        // later reclaim to fold back in and duplicate. A fully delivered batch
+        // leaves the temp file empty, so no empty `MESSAGES.jsonl` is created.
+        let requeue_tmp = claimed.with_file_name(format!(
+            ".{}.requeue",
+            claimed
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        let mut requeue_file = match fs::File::create(&requeue_tmp) {
+            Ok(file) => file,
+            Err(_) => {
+                // Without a temp file the batch cannot be requeued safely: put
+                // the untouched claim back and leave it for the next pass.
+                let _ = fs::rename(&claimed, &path);
+                warn_once(
+                    &path,
+                    &format!(
+                        "could not create a requeue file for `{}`; it stays queued",
+                        display_safe(&worker.name, false)
+                    ),
+                );
+                continue;
+            }
+        };
+        let mut requeued = true;
         let mut dropped = 0usize;
         let mut oversized = 0usize;
         let mut read_tail = true;
@@ -338,7 +362,7 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
             if complete == 0 {
                 if (buffer.len() as u64) < cap {
                     // EOF on an unterminated line: the sender is mid-write.
-                    requeue_bytes(&mut requeue_buf, &buffer);
+                    requeue_bytes(&mut requeue_file, &mut requeued, &buffer);
                     offset += buffer.len() as u64;
                     read_tail = false;
                     break;
@@ -358,6 +382,9 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
                 }
             }
             for raw in buffer[..complete].split_inclusive(|b| *b == b'\n') {
+                if !requeued {
+                    break;
+                }
                 let body = &raw[..raw.len() - 1];
                 let Some(routed) = std::str::from_utf8(body).ok().and_then(route) else {
                     dropped += 1;
@@ -370,7 +397,7 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
                 } else if !is_known {
                     // The recipient may live outside this partial slice: keep
                     // the line queued for the pass that holds it.
-                    requeue_bytes(&mut requeue_buf, raw);
+                    requeue_bytes(&mut requeue_file, &mut requeued, raw);
                 } else if delivered_bytes
                     .get(to.as_str())
                     .is_some_and(|seen| *seen + raw.len() as u64 > MESSAGE_LOG_MAX)
@@ -378,20 +405,23 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
                     // This recipient's log would rotate a second time in this
                     // pass, overwriting `.1` and losing lines delivered earlier
                     // in the same pass: requeue the line for the next pass.
-                    requeue_bytes(&mut requeue_buf, raw);
+                    requeue_bytes(&mut requeue_file, &mut requeued, raw);
                 } else if append_to(root, &to, &worker.name, &text).is_ok() {
                     *delivered_bytes.entry(to).or_insert(0) += raw.len() as u64;
                     delivered += 1;
                     delivered_here += 1;
                 } else {
-                    requeue_bytes(&mut requeue_buf, raw);
+                    requeue_bytes(&mut requeue_file, &mut requeued, raw);
                 }
+            }
+            if !requeued {
+                break;
             }
             offset += complete as u64;
             if complete < buffer.len() {
                 // A partial line at the end of this window: buffer it and let
                 // the unread tail follow it.
-                requeue_bytes(&mut requeue_buf, &buffer[complete..]);
+                requeue_bytes(&mut requeue_file, &mut requeued, &buffer[complete..]);
                 offset += (buffer.len() - complete) as u64;
                 break;
             }
@@ -408,64 +438,82 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
             );
         }
         // Append whatever the parse loop never reached (the unread tail) to the
-        // buffer. `read_tail` is false when the loop already consumed that tail
-        // into a partial line buffered above, so there is nothing left to copy.
+        // requeue file. `read_tail` is false when the loop already consumed that
+        // tail into a partial line streamed above, so there is nothing left to
+        // copy. `io::copy` streams in fixed chunks, so the tail never lands in
+        // memory whole either.
         let unread = size > offset;
-        let mut requeued = true;
-        if unread && read_tail
-            && (file.seek(std::io::SeekFrom::Start(offset)).is_err()
-                || std::io::copy(&mut file, &mut requeue_buf).is_err())
-        {
-            requeued = false;
+        if requeued && unread && read_tail {
+            if file.seek(std::io::SeekFrom::Start(offset)).is_err()
+                || std::io::copy(&mut file, &mut requeue_file).is_err()
+            {
+                requeued = false;
+            }
         }
-        // Flush the buffered requeue to the queue path only once the whole
-        // batch is confirmed good. `path` was renamed away at claim time and
-        // nothing has recreated it, so this write creates it fresh with exactly
-        // the undelivered lines: a failure here cannot leave a partial subset
-        // behind for a later reclaim to duplicate.
-        if requeued && !requeue_buf.is_empty() && fs::write(&path, &requeue_buf).is_err() {
-            requeued = false;
-        }
+        // Publish the requeue only once the whole batch is confirmed good. An
+        // empty temp file means every line was delivered: drop it and the claim
+        // without creating an empty `MESSAGES.jsonl`. Otherwise the rename is
+        // atomic, so `path` appears with exactly the undelivered lines and a
+        // failure cannot leave a partial subset behind for a later reclaim to
+        // duplicate.
         if requeued {
-            let _ = fs::remove_file(&claimed);
-        } else if delivered_here == 0 {
-            // Nothing was delivered in this pass, so the claimed file still
-            // holds only undelivered lines: putting the whole batch back is
-            // safe.
-            if !keep_undelivered(&claimed, &path) {
+            let empty = requeue_file.metadata().map(|m| m.len() == 0).unwrap_or(true);
+            drop(requeue_file);
+            if empty {
+                let _ = fs::remove_file(&requeue_tmp);
+                let _ = fs::remove_file(&claimed);
+            } else if fs::rename(&requeue_tmp, &path).is_ok() {
+                let _ = fs::remove_file(&claimed);
+            } else {
+                requeued = false;
+            }
+        }
+        if !requeued {
+            // The requeue could not be published: drop the temp file (the claim
+            // still holds every original line) and fall back.
+            let _ = fs::remove_file(&requeue_tmp);
+            if delivered_here == 0 {
+                // Nothing was delivered in this pass, so the claimed file still
+                // holds only undelivered lines: putting the whole batch back is
+                // safe.
+                if !keep_undelivered(&claimed, &path) {
+                    warn_once(
+                        &claimed,
+                        &format!(
+                            "could not requeue `{}`; it was kept as {}",
+                            display_safe(&worker.name, false),
+                            display_safe(&claimed.display().to_string(), false)
+                        ),
+                    );
+                }
+            } else {
+                // Some lines were already delivered in this pass. Restoring the
+                // full claimed file would re-deliver them on the next drain, so
+                // leave it in place (it still holds the undelivered lines) and
+                // warn once instead of duplicating.
                 warn_once(
                     &claimed,
                     &format!(
-                        "could not requeue `{}`; it was kept as {}",
+                        "could not requeue `{}`; it was kept as {} to avoid re-delivering lines already sent",
                         display_safe(&worker.name, false),
                         display_safe(&claimed.display().to_string(), false)
                     ),
                 );
             }
-        } else {
-            // Some lines were already delivered in this pass. Restoring the
-            // full claimed file would re-deliver them on the next drain, so
-            // leave it in place (it still holds the undelivered lines) and warn
-            // once instead of duplicating.
-            warn_once(
-                &claimed,
-                &format!(
-                    "could not requeue `{}`; it was kept as {} to avoid re-delivering lines already sent",
-                    display_safe(&worker.name, false),
-                    display_safe(&claimed.display().to_string(), false)
-                ),
-            );
         }
     }
     delivered
 }
 
-/// Append `bytes` to the in-memory requeue buffer. Buffering (instead of
-/// streaming to the queue path) keeps a partial write from ever reaching
-/// `path`, so a batch that fails partway cannot be duplicated by a later
-/// reclaim.
-fn requeue_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
-    buf.extend_from_slice(bytes);
+/// Stream `bytes` to the requeue temp file. Streaming (instead of buffering in
+/// memory) keeps memory bounded on a large undeliverable batch; the temp file
+/// is renamed to the queue path only once the whole batch is confirmed good, so
+/// a partial write never reaches `path` to be duplicated by a later reclaim.
+/// Clears `ok` on a write error so the caller stops and falls back.
+fn requeue_bytes(file: &mut fs::File, ok: &mut bool, bytes: &[u8]) {
+    if *ok && file.write_all(bytes).is_err() {
+        *ok = false;
+    }
 }
 
 /// Move a claimed batch back to the queue path. `false` when even that fails,
