@@ -1,0 +1,215 @@
+//! Claude Code reads MCP servers from `--mcp-config`, and `--strict-mcp-config`
+//! keeps a worker's toolset deterministic: no project `.mcp.json` approval
+//! prompt can stall a fresh session. Identity travels in argv because an MCP
+//! child's environment is not part of Claude's documented contract.
+use std::path::Path;
+
+use crate::harness::HarnessCtx;
+use crate::registry::Json;
+use crate::util::{atomic_write, display_safe};
+
+use super::capabilities::TOOL_TIMEOUT_SEC;
+use super::common::{identity_args, session_key};
+use super::setup::McpSetup;
+
+pub(crate) fn claude_setup(ctx: &HarnessCtx) -> Result<McpSetup, String> {
+    let mx_s = ctx.mx();
+    let file = crate::util::project_state_dir(ctx.root)
+        .join("mcp")
+        .join(format!(
+            "claude-{}.json",
+            crate::util::slugify(&session_key(ctx.worker, ctx.root))
+        ));
+    if let Some(parent_dir) = file.parent() {
+        crate::util::ensure_dir(parent_dir).map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&parent_dir.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    }
+    atomic_write(
+        &file,
+        &claude_mcp_json(&mx_s, ctx.root, ctx.worker, ctx.parent, ctx.socket),
+    )
+    .map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(McpSetup {
+        args: vec![
+            // `=` form: both flags are variadic, so a separate value makes
+            // Claude swallow the task prompt as another entry.
+            format!("--mcp-config={}", file.display()),
+            "--strict-mcp-config".into(),
+            "--allowedTools=mcp__mx__*".into(),
+        ],
+        files: vec![file],
+    })
+}
+
+/// The per-worker Claude Code MCP file. `--strict-mcp-config` limits the
+/// session to this server, so each worker gets its own identity instead of
+/// inheriting whichever project `.mcp.json` happens to be checked in.
+pub(crate) fn claude_mcp_json(
+    mx: &str,
+    root: &Path,
+    worker: &str,
+    parent: &str,
+    socket: &str,
+) -> String {
+    let args = identity_args(root, worker, parent, socket);
+    merge_mcp_servers_json("", mx, &args, root, Some(TOOL_TIMEOUT_SEC * 1000))
+        .expect("an empty document is always valid")
+}
+
+/// Merge the mx entry into a Claude Code style `mcpServers` document.
+///
+/// Existing servers are preserved: a project may already declare others, and
+/// `--strict-mcp-config` only limits which files are read, not their contents.
+pub(crate) fn merge_mcp_servers_json(
+    existing: &str,
+    mx: &str,
+    args: &[String],
+    root: &Path,
+    timeout_ms: Option<u64>,
+) -> Result<String, String> {
+    let mut value = if existing.trim().is_empty() {
+        Json::Object(Vec::new())
+    } else {
+        // The parser names the offending character, and the file is the
+        // user's: sanitize before the message reaches the terminal.
+        Json::parse(existing).map_err(|e| display_safe(&e, false))?
+    };
+    let Json::Object(ref mut top) = value else {
+        return Err(".mcp.json must contain a JSON object".to_string());
+    };
+    let servers = match top.iter().position(|(k, _)| k == "mcpServers") {
+        Some(i) => match &mut top[i].1 {
+            Json::Object(items) => items,
+            _ => return Err("the mcpServers setting must be a JSON object".to_string()),
+        },
+        None => {
+            top.push(("mcpServers".to_string(), Json::Object(Vec::new())));
+            match &mut top.last_mut().unwrap().1 {
+                Json::Object(items) => items,
+                _ => unreachable!(),
+            }
+        }
+    };
+    let mut fields = vec![
+        ("type".to_string(), Json::String("stdio".into())),
+        ("command".to_string(), Json::String(mx.to_string())),
+        (
+            "args".to_string(),
+            Json::Array(args.iter().map(|a| Json::String(a.clone())).collect()),
+        ),
+        ("cwd".to_string(), Json::String(root.display().to_string())),
+    ];
+    if let Some(ms) = timeout_ms {
+        fields.push(("timeout".to_string(), Json::Number(ms.to_string())));
+    }
+    let entry = Json::Object(fields);
+    match servers.iter().position(|(k, _)| k == "mx") {
+        Some(i) => servers[i].1 = entry,
+        None => servers.push(("mx".to_string(), entry)),
+    }
+    let mut body = value.to_json_pretty();
+    body.push('\n');
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::setup::setup_in;
+
+    #[test]
+    fn claude_gets_a_per_worker_config_and_strict_tools() {
+        let root = crate::util::TempRoot::new("mcpc");
+        let setup = setup_in(
+            &root,
+            "claude",
+            "reviewer",
+            "parent",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
+        let joined = setup.args.join(" ");
+        // Without --strict-mcp-config a project .mcp.json approval prompt can
+        // stall a fresh worker before its first turn.
+        assert!(joined.contains("--strict-mcp-config"), "{joined}");
+        assert!(joined.contains("--mcp-config="), "{joined}");
+        assert!(joined.contains("mcp__mx__*"), "{joined}");
+        let file = &setup.files[0];
+        let text = std::fs::read_to_string(file).unwrap();
+        let parsed = Json::parse(&text).unwrap();
+        let servers = parsed
+            .as_object()
+            .and_then(|o| o.iter().find(|(k, _)| k == "mcpServers"))
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        let mx = servers
+            .iter()
+            .find(|(k, _)| k == "mx")
+            .map(|(_, v)| v)
+            .expect("mx server missing");
+        let mx = mx.as_object().unwrap();
+        assert_eq!(mx[0].0, "type");
+        assert_eq!(mx[0].1.as_str(), Some("stdio"));
+        let args = mx
+            .iter()
+            .find(|(k, _)| k == "args")
+            .and_then(|(_, v)| v.as_array_strings())
+            .unwrap();
+        assert!(args.contains(&"--self".to_string()), "{args:?}");
+        assert!(args.contains(&"reviewer".to_string()), "{args:?}");
+        assert!(args.contains(&"parent".to_string()), "{args:?}");
+        assert!(
+            mx.iter()
+                .any(|(k, v)| k == "timeout" && v.as_u64() == Some(TOOL_TIMEOUT_SEC * 1000)),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn install_claude_writes_a_project_mcp_json() {
+        let root = crate::util::TempRoot::new("mcpci");
+        std::fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"keep":{"type":"http","url":"https://example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        crate::mcpconfig::install::install_into_harness(&root, "claude").unwrap();
+        let text = std::fs::read_to_string(root.join(".mcp.json")).unwrap();
+        assert!(text.contains("\"keep\""), "{text}");
+        assert!(text.contains("\"mx\""), "{text}");
+        assert!(root.join("CLAUDE.md").exists());
+    }
+
+    #[test]
+    fn claude_pins_the_worker_tmux_socket() {
+        let root = crate::util::TempRoot::new("mcpsock");
+        let setup = setup_in(
+            &root,
+            "claude",
+            "child",
+            "parent",
+            &root,
+            "mx-socket",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
+        // Claude's argv carries the config file, not the server args: the
+        // socket must be inside the generated mcpServers entry.
+        let text = std::fs::read_to_string(&setup.files[0]).unwrap();
+        assert!(text.contains("\"--socket\""), "{text}");
+        assert!(text.contains("mx-socket"), "{text}");
+    }
+}
