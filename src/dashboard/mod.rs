@@ -74,10 +74,11 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
             wait_for_input(&terminal, &app, &tick);
             let bytes = terminal.read_input();
             if !bytes.is_empty() {
-                if bytes == b"\x03" {
-                    app.quit = true;
-                    continue;
-                }
+                // Ctrl-C is a normal key: the parser yields Key::CtrlC and
+                // dispatch_key routes it per screen (quit in Browse, interrupt
+                // in a session, close an overlay). Intercepting it here would
+                // quit from inside a session or an overlay, which the key
+                // handlers document against.
                 for key in parser.push(&bytes) {
                     let replaced = dispatch_key(&mut app, &root, &tmux, &mut terminal, key)?;
                     if replaced {
