@@ -1,5 +1,7 @@
 use super::*;
-use crate::mcpconfig::omp::{extension_fingerprint, omp_extension_body, omp_extension_rule_body};
+use crate::harness::builtins::omp::{
+    extension_fingerprint, omp_extension_body, omp_extension_rule_body,
+};
 
 fn brief_for(policy: &crate::policy::ToolPolicy) -> String {
     let vars = crate::config::Vars {

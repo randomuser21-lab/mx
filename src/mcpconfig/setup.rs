@@ -27,8 +27,8 @@ pub fn setup_in(
 ) -> Result<McpSetup, String> {
     // One dispatch point. A harness mx does not know gets the empty default
     // rather than a guessed integration.
-    crate::harness::HarnessKind::from_name(harness)
-        .driver()
+    crate::harness::from_name(harness)
+        .driver
         .setup_mcp(&crate::harness::HarnessCtx::new(
             root, worker, parent, dir, socket, policy,
         ))

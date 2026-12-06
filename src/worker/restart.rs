@@ -151,7 +151,7 @@ pub(crate) fn respawn_record(
             display_safe(&old.harness, false)
         )
     })?;
-    let kind = crate::harness::HarnessKind::from_name(&harness.name);
+    let kind = crate::harness::from_name(&harness.name);
     // spawn refuses duplicate records, so free the slot first.
     crate::registry::remove(root, &old.name)?;
     drop(lock);

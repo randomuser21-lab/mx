@@ -107,7 +107,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         // A harness that is installed but signed out starts a worker that can
         // only ask the user to log in. Report the missing credential file, and
         // never fail doctor for it: the binary is what the launch needs.
-        if let Some(check) = crate::harness::HarnessKind::from_name(&h.name).login_check() {
+        if let Some(check) = crate::harness::from_name(&h.name).login_check() {
             if check.path.is_file() {
                 println!("login       {:<8} ok", util::display_safe(&h.name, false));
             } else {
@@ -130,8 +130,8 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
                 util::display_safe(&h.name, false)
             );
         } else {
-            let kind = crate::harness::HarnessKind::from_name(&h.name);
-            match crate::mcpconfig::mcp_wiring_path(root, kind) {
+            let kind = crate::harness::from_name(&h.name);
+            match kind.wiring_path(root) {
                 Some((scope, path)) => {
                     let status = if path.is_file() { "ok" } else { "unwired" };
                     println!(
@@ -153,7 +153,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         // `--no-alt-screen` keeps the scrollback that `capture` and `read`
         // inspect. Warn instead of failing: a user may have a deliberate setup.
         // Aliases such as `codex-fast` are the same UI, so match the kind.
-        if !crate::harness::HarnessKind::from_name(&h.name).is_codex() {
+        if !crate::harness::from_name(&h.name).is_codex() {
             continue;
         }
         // Only `never` runs unattended. `on-request` is exactly the setting

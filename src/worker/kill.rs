@@ -148,7 +148,7 @@ pub(crate) fn kill_impl(
             // a later worker reusing the name must start from a clean slate.
             crate::inbox::remove_cursor(root, &worker.name)?;
             crate::messages::forget(root, &worker.name)?;
-            if crate::harness::HarnessKind::from_name(&worker.harness).is_omp() {
+            if crate::harness::from_name(&worker.harness).is_omp() {
                 // Keep the transcript on plain kill so restart can resume it,
                 // but a forgotten worker must not leak a conversation into a
                 // future worker that reuses the session name.

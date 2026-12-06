@@ -36,26 +36,12 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
                     util::display_safe(&file.display().to_string(), false)
                 );
             }
-            match crate::harness::HarnessKind::from_name(harness).as_str() {
+            match crate::harness::from_name(harness).as_str() {
                 "codex" => println!("  restart codex, then check with `codex mcp list`"),
                 "claude" => println!("  restart claude in this project, then check with `/mcp`"),
-                "prime" => {
-                    println!(
-                        "  restart prime-agent, then run `await mcp.list_tools(\"mx\")` (user-level settings)"
-                    )
-                }
                 "pi" => println!("  restart pi in this project, then check with `pi mcp list`"),
                 "freepi" => println!(
                     "  restart free-pi in this project, then check with `/mcp` (the project is trusted)"
-                ),
-                "freebuff" => println!(
-                    "  restart freebuff in this project, then check its server list (`.agents/mcp.json`)"
-                ),
-                "fx" => println!(
-                    "  restart fx in this project, then check with `fx mcp list`"
-                ),
-                "jcode" => println!(
-                    "  restart jcode in this project, then check with `jcode mcp list`"
                 ),
                 "opencode" => println!(
                     "  restart opencode in this project, then check with `opencode mcp list`"

@@ -3,15 +3,109 @@
 //! trust prompt: the pane would sit on it forever. free-pi also rejects `-e`,
 //! so the project MCP file is the whole wiring and the trust entry is written
 //! on every launch.
+//!
+//! Everything free-pi-specific lives here: the launch spec, the driver (MCP
+//! wiring, task delivery, `mx install`, login check) and the doctor wiring path.
 use std::path::{Path, PathBuf};
 
-use crate::harness::HarnessCtx;
+use crate::harness::builtins::pi::write_pi_mcp_config;
+use crate::harness::ctx::{HarnessCtx, HarnessDriver, LoginCheck, TaskDelivery};
+use crate::mcpconfig::common::{json_pretty, lock_config, object_get_mut, read_or_empty};
+use crate::mcpconfig::install::install_result;
+use crate::mcpconfig::setup::McpSetup;
 use crate::registry::Json;
 use crate::util::{atomic_write, display_safe};
 
-use super::common::{json_pretty, lock_config, object_get_mut, read_or_empty};
-use super::pi::write_pi_mcp_config;
-use super::setup::McpSetup;
+use super::{Builtin, HarnessSpec};
+
+const SPEC: HarnessSpec = HarnessSpec {
+    name: "freepi",
+    label: "free-pi",
+    // npx keeps the harness on the published CLI, which is what the user asked
+    // for; the pinned `--continue` resume flag is the one free-pi itself
+    // documents.
+    command: "npx",
+    args: &["-y", "free-pi-cli@latest"],
+    // free-pi's own parser refuses a positional prompt, so mx types the task
+    // into its TUI after the pane paints.
+    prompt: "",
+    brief_args: &[],
+    resume_args: &["--continue"],
+    model_args: &[],
+    models: &[],
+    models_command: &[],
+    models_json_key: "",
+    models_column: 0,
+    models_skip_lines: 0,
+};
+
+pub(crate) static BUILTIN: Builtin = Builtin {
+    spec: &SPEC,
+    aliases: &["free-pi", "free_pi"],
+    driver: &Driver,
+    wiring_path,
+};
+
+/// free-pi's persistent wiring is the project `.pi/mcp.json`.
+fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
+    Some(("project", root.join(super::pi::PI_MCP_FILE)))
+}
+
+struct Driver;
+
+impl HarnessDriver for Driver {
+    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+        let file = write_pi_mcp_config(ctx.root, &ctx.mx())?;
+        // Written on every launch: a user who declines once, or a fresh checkout
+        // that never answered, must not leave every worker stuck at the prompt.
+        let trust = trust_freepi_project(ctx.root)?;
+        Ok(McpSetup {
+            args: vec![],
+            files: vec![file, trust],
+        })
+    }
+
+    fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
+        // free-pi refuses `-e`, so there is no extension to install. The
+        // project MCP file is the whole wiring, plus the trust entry
+        // without which free-pi ignores that file after asking.
+        let mx = crate::mcpconfig::mx_binary().display().to_string();
+        let mcp_file = write_pi_mcp_config(root, &mx)?;
+        let trust = trust_freepi_project(root)?;
+        install_result(root, vec![mcp_file, trust], "AGENTS.md")
+    }
+
+    fn task_delivery(&self) -> TaskDelivery {
+        // free-pi's own argv parser treats anything but its documented flags as
+        // an unknown argument and exits, so Pi's positional prompt (and
+        // `--append-system-prompt`, and `-e`) never reach Pi.
+        TaskDelivery::Keys
+    }
+
+    fn multiline_keys(&self) -> bool {
+        // free-pi's editor buffers every key after a bracketed-paste start until
+        // it sees the end marker, and the paste tmux sends here never delivers
+        // one: the editor then swallows the Enter and the task stays in the
+        // composer. A single-line payload skips the paste path entirely.
+        false
+    }
+
+    fn submit_presses(&self) -> u8 {
+        // Measured on free-pi 0.6.25: the first Enter that lands after the TUI
+        // paints is dropped (free-pi relaunches itself, and input reaching the
+        // previous process goes nowhere), and submission arrived around seven
+        // seconds after the spawn. Ten presses at 1.1 s cover that window with
+        // margin; every one after the successful submit is a no-op.
+        10
+    }
+
+    fn login_check(&self) -> Option<LoginCheck> {
+        Some(LoginCheck {
+            path: freepi_agent_dir().join("credentials.json"),
+            hint: "run `npx free-pi-cli@latest` once and sign in with GitHub",
+        })
+    }
+}
 
 /// Where free-pi keeps its agent state. The CLI hardcodes the path next to its
 /// own home, so mx must not invent one: `$HOME/.free-pi/agent` holds the MCP
@@ -45,8 +139,6 @@ fn trust_freepi_project_in(agent_dir: &Path, root: &Path) -> Result<PathBuf, Str
     let mut parsed = if existing.trim().is_empty() {
         Json::Object(Vec::new())
     } else {
-        // The store is `{path: true|false|null}`. Anything else is a file mx
-        // does not understand; leave it alone rather than replace it.
         Json::parse(&existing).map_err(|e| {
             format!(
                 "{}: {}",
@@ -71,8 +163,6 @@ fn trust_freepi_project_in(agent_dir: &Path, root: &Path) -> Result<PathBuf, Str
         Some(slot) => *slot = Json::Bool(true),
         None => entries.push((key, Json::Bool(true))),
     }
-    // free-pi writes this file sorted; match it so a later edit is a one-line
-    // diff instead of a reshuffle.
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     if let Some(dir) = path.parent() {
         crate::util::ensure_dir(dir).map_err(|e| {
@@ -94,28 +184,12 @@ fn trust_freepi_project_in(agent_dir: &Path, root: &Path) -> Result<PathBuf, Str
     Ok(path)
 }
 
-/// free-pi's wiring. MCP is the whole integration: free-pi rejects `-e` and
-/// `--append-system-prompt` before Pi's parser runs, so the extension Pi loads
-/// is unavailable here, and the project MCP file is what carries the tools.
-pub(crate) fn freepi_setup(ctx: &HarnessCtx) -> Result<McpSetup, String> {
-    let file = write_pi_mcp_config(ctx.root, &ctx.mx())?;
-    // Written on every launch: a user who declines once, or a fresh checkout
-    // that never answered, must not leave every worker stuck at the prompt.
-    let trust = trust_freepi_project(ctx.root)?;
-    Ok(McpSetup {
-        args: vec![],
-        files: vec![file, trust],
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn freepi_setup_uses_the_pi_project_file_without_an_extension() {
-        // free-pi's own parser exits on `-e`, so the launch must add no
-        // arguments at all; the project MCP file is the whole wiring.
         let root = crate::util::TempRoot::new("mcppfreepi");
         std::fs::create_dir_all(&root).unwrap();
         let agent_dir = root.join("agent");
@@ -127,7 +201,6 @@ mod tests {
         let key = std::fs::canonicalize(&root).unwrap().display().to_string();
         assert!(stored.contains(&format!("\"{}\": true", key)), "{stored}");
 
-        // A second spawn returns the same path and leaves the entry alone.
         let trust_again = trust_freepi_project_in(&agent_dir, &root).unwrap();
         assert_eq!(trust_again, trust);
         let stored_again = std::fs::read_to_string(&trust).unwrap();

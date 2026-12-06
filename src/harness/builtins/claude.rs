@@ -1,67 +1,129 @@
-//! Claude Code reads MCP servers from `--mcp-config`, and `--strict-mcp-config`
-//! keeps a worker's toolset deterministic: no project `.mcp.json` approval
-//! prompt can stall a fresh session. Identity travels in argv because an MCP
+//! Claude Code: MCP servers come from `--mcp-config`, and `--strict-mcp-config`
+//! keeps a worker's toolset deterministic (no project `.mcp.json` approval
+//! prompt can stall a fresh session). Identity travels in argv because an MCP
 //! child's environment is not part of Claude's documented contract.
-use std::path::Path;
+//!
+//! Everything Claude-specific lives here: the launch spec, the driver (spawn
+//! wiring + `mx install`), and the doctor wiring path.
+use std::path::{Path, PathBuf};
 
-use crate::harness::HarnessCtx;
+use crate::harness::ctx::{HarnessCtx, HarnessDriver};
+use crate::mcpconfig::capabilities::TOOL_TIMEOUT_SEC;
+use crate::mcpconfig::common::{identity_args, lock_config, mx_binary, read_or_empty};
+use crate::mcpconfig::install::install_result;
+use crate::mcpconfig::setup::McpSetup;
 use crate::registry::Json;
 use crate::util::{atomic_write, display_safe};
 
-use super::capabilities::TOOL_TIMEOUT_SEC;
-use super::common::{identity_args, session_key};
-use super::setup::McpSetup;
+use super::{no_wiring, Builtin, HarnessSpec};
 
-pub(crate) fn claude_setup(ctx: &HarnessCtx) -> Result<McpSetup, String> {
-    let mx_s = ctx.mx();
-    let file = crate::util::project_state_dir(ctx.root)
-        .join("mcp")
-        .join(format!(
-            "claude-{}.json",
-            crate::util::slugify(&session_key(ctx.worker, ctx.root))
-        ));
-    if let Some(parent_dir) = file.parent() {
-        crate::util::ensure_dir(parent_dir).map_err(|e| {
+const SPEC: HarnessSpec = HarnessSpec {
+    name: "claude",
+    label: "Claude Code",
+    command: "claude",
+    args: &[],
+    prompt: "{task}",
+    // Claude's documented aliases, newest first.
+    brief_args: &["--append-system-prompt", "{brief}"],
+    resume_args: &[],
+    model_args: &["--model", "{model}"],
+    models: &["sonnet", "opus", "haiku"],
+    models_command: &[],
+    models_json_key: "",
+    models_column: 0,
+    models_skip_lines: 0,
+};
+
+pub(crate) static BUILTIN: Builtin = Builtin {
+    spec: &SPEC,
+    aliases: &[],
+    driver: &Driver,
+    wiring_path: no_wiring,
+};
+
+struct Driver;
+
+impl HarnessDriver for Driver {
+    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+        let mx_s = ctx.mx();
+        let file = crate::util::project_state_dir(ctx.root)
+            .join("mcp")
+            .join(format!(
+                "claude-{}.json",
+                crate::util::slugify(&crate::mcpconfig::session_key(ctx.worker, ctx.root))
+            ));
+        if let Some(parent_dir) = file.parent() {
+            crate::util::ensure_dir(parent_dir).map_err(|e| {
+                format!(
+                    "cannot create {}: {}",
+                    display_safe(&parent_dir.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )
+            })?;
+        }
+        atomic_write(
+            &file,
+            &claude_mcp_json(&mx_s, ctx.root, ctx.worker, ctx.parent, ctx.socket),
+        )
+        .map_err(|e| {
             format!(
-                "cannot create {}: {}",
-                display_safe(&parent_dir.display().to_string(), false),
+                "cannot write {}: {}",
+                display_safe(&file.display().to_string(), false),
                 display_safe(&e.to_string(), false)
             )
         })?;
+        Ok(McpSetup {
+            args: vec![
+                // `=` form: both flags are variadic, so a separate value makes
+                // Claude swallow the task prompt as another entry.
+                format!("--mcp-config={}", file.display()),
+                "--strict-mcp-config".into(),
+                "--allowedTools=mcp__mx__*".into(),
+            ],
+            files: vec![file],
+        })
     }
-    atomic_write(
-        &file,
-        &claude_mcp_json(&mx_s, ctx.root, ctx.worker, ctx.parent, ctx.socket),
-    )
-    .map_err(|e| {
-        format!(
-            "cannot write {}: {}",
-            display_safe(&file.display().to_string(), false),
-            display_safe(&e.to_string(), false)
+
+    fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
+        let file = root.join(".mcp.json");
+        let mx = mx_binary().display().to_string();
+        // Project file: sidecar lock guards the read-merge-write.
+        let _lock = lock_config(&file, false)?;
+        let existing = read_or_empty(&file)?;
+        let body = merge_mcp_servers_json(
+            &existing,
+            &mx,
+            &[
+                "mcp".to_string(),
+                "--root".to_string(),
+                root.display().to_string(),
+            ],
+            root,
+            None,
         )
-    })?;
-    Ok(McpSetup {
-        args: vec![
-            // `=` form: both flags are variadic, so a separate value makes
-            // Claude swallow the task prompt as another entry.
-            format!("--mcp-config={}", file.display()),
-            "--strict-mcp-config".into(),
-            "--allowedTools=mcp__mx__*".into(),
-        ],
-        files: vec![file],
-    })
+        .map_err(|e| {
+            format!(
+                "cannot update {}: {}",
+                display_safe(&file.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+        atomic_write(&file, &body).map_err(|e| {
+            format!(
+                "cannot write {}: {}",
+                display_safe(&file.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+        // Claude Code reads CLAUDE.md as its project memory file.
+        install_result(root, vec![file], "CLAUDE.md")
+    }
 }
 
 /// The per-worker Claude Code MCP file. `--strict-mcp-config` limits the
 /// session to this server, so each worker gets its own identity instead of
 /// inheriting whichever project `.mcp.json` happens to be checked in.
-pub(crate) fn claude_mcp_json(
-    mx: &str,
-    root: &Path,
-    worker: &str,
-    parent: &str,
-    socket: &str,
-) -> String {
+fn claude_mcp_json(mx: &str, root: &Path, worker: &str, parent: &str, socket: &str) -> String {
     let args = identity_args(root, worker, parent, socket);
     merge_mcp_servers_json("", mx, &args, root, Some(TOOL_TIMEOUT_SEC * 1000))
         .expect("an empty document is always valid")
@@ -125,8 +187,9 @@ pub(crate) fn merge_mcp_servers_json(
 
 #[cfg(test)]
 mod tests {
-    use super::super::setup::setup_in;
-    use super::*;
+    use crate::mcpconfig::capabilities::TOOL_TIMEOUT_SEC;
+    use crate::mcpconfig::setup::setup_in;
+    use crate::registry::Json;
 
     #[test]
     fn claude_gets_a_per_worker_config_and_strict_tools() {
@@ -142,8 +205,6 @@ mod tests {
         )
         .unwrap();
         let joined = setup.args.join(" ");
-        // Without --strict-mcp-config a project .mcp.json approval prompt can
-        // stall a fresh worker before its first turn.
         assert!(joined.contains("--strict-mcp-config"), "{joined}");
         assert!(joined.contains("--mcp-config="), "{joined}");
         assert!(joined.contains("mcp__mx__*"), "{joined}");
@@ -206,8 +267,6 @@ mod tests {
             &crate::policy::ToolPolicy::all(),
         )
         .unwrap();
-        // Claude's argv carries the config file, not the server args: the
-        // socket must be inside the generated mcpServers entry.
         let text = std::fs::read_to_string(&setup.files[0]).unwrap();
         assert!(text.contains("\"--socket\""), "{text}");
         assert!(text.contains("mx-socket"), "{text}");

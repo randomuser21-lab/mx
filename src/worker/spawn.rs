@@ -94,7 +94,7 @@ pub(crate) fn spawn_with_existing(
     // Configured aliases such as `prime-fast` resolve through the same
     // classifier as the built-in name; an exact match skipped identity
     // tracking and resume for every alias.
-    let kind = crate::harness::HarnessKind::from_name(&harness.name);
+    let kind = crate::harness::from_name(&harness.name);
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, &request, name, existing)?;
     let mx_tools = resolve_tools(root, request.mx_tools.as_deref(), &parent)?;
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
@@ -171,7 +171,7 @@ pub(crate) fn spawn_with_existing(
     let lock = crate::registry::lock(root)?;
     let existing = crate::registry::list(root)?;
     check_spawn_collisions(&existing, name, &session)?;
-    let plan = kind.driver().spawn_plan(&crate::harness::HarnessCtx {
+    let plan = kind.driver.spawn_plan(&crate::harness::HarnessCtx {
         worker: name,
         parent: &parent,
         root,

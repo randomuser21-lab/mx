@@ -1,7 +1,7 @@
 //! The types a driver reads and returns: the spawn context, the plan, and the
 //! capability enums, plus the [`HarnessDriver`] trait itself.
 
-use super::kind::builtin_names;
+use super::builtins::builtin_names;
 use crate::mcpconfig::McpSetup;
 use crate::policy::ToolPolicy;
 use std::path::{Path, PathBuf};

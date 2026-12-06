@@ -4,15 +4,98 @@
 //! gets its own server entry without touching the project's shared
 //! `opencode.json` — and the entry is identical for every worker anyway, since
 //! identity travels through the environment (`{env:...}`).
+//!
+//! Everything OpenCode-specific lives here: the launch spec, the driver (MCP
+//! wiring, `mx install`, login check) and the doctor wiring path.
 use std::path::{Path, PathBuf};
 
-use crate::harness::HarnessCtx;
+use crate::harness::ctx::{HarnessCtx, HarnessDriver, LoginCheck};
+use crate::mcpconfig::capabilities::TOOL_TIMEOUT_SEC;
+use crate::mcpconfig::common::{lock_config, read_or_empty};
+use crate::mcpconfig::install::install_result;
+use crate::mcpconfig::setup::McpSetup;
 use crate::registry::Json;
 use crate::util::{atomic_write, display_safe};
 
-use super::capabilities::TOOL_TIMEOUT_SEC;
-use super::common::{lock_config, read_or_empty};
-use super::setup::McpSetup;
+use super::{Builtin, HarnessSpec};
+
+const SPEC: HarnessSpec = HarnessSpec {
+    name: "opencode",
+    label: "OpenCode",
+    command: "opencode",
+    // OpenCode 2.4.2's TUI takes the first free argument as the directory
+    // to start in, so the task rides in `--prompt` instead of being typed
+    // into the composer. `--session ses_<name>` creates the session on the
+    // first launch and continues it on a restart: the id is stable per
+    // worker, so a restart resumes the same conversation and re-sends the
+    // task from these args (resume_args stays empty).
+    args: &["--prompt", "{task}", "--session", "ses_{session}"],
+    prompt: "",
+    // The TUI has no system-prompt flag, so the brief reaches the model
+    // through the project AGENTS.md that the spawn writes.
+    brief_args: &[],
+    resume_args: &[],
+    // The bare `opencode` TUI has no --model flag; only `opencode run`
+    // accepts it, and that subcommand exits after one answer. Empty
+    // model_args makes `--model` a clean refusal instead of a pane that
+    // dies at launch.
+    model_args: &[],
+    models: &[],
+    models_command: &["opencode", "models"],
+    models_json_key: "",
+    models_column: 0,
+    models_skip_lines: 0,
+};
+
+pub(crate) static BUILTIN: Builtin = Builtin {
+    spec: &SPEC,
+    aliases: &["open-code", "open_code"],
+    driver: &Driver,
+    wiring_path,
+};
+
+/// OpenCode's persistent wiring is the project `opencode.json`.
+fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
+    Some(("project", root.join("opencode.json")))
+}
+
+struct Driver;
+
+impl HarnessDriver for Driver {
+    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+        // OpenCode reads the configuration of the directory it starts in and does
+        // not walk up, so the file belongs beside the worker's own working
+        // directory: `-d DIR` may point anywhere.
+        let file = ctx.dir.join(OPENCODE_PROJECT_CONFIG);
+        write_opencode_config(&file, &ctx.mx(), ctx.root, ctx.dir)?;
+        Ok(McpSetup {
+            args: vec![],
+            files: vec![file],
+        })
+    }
+
+    fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
+        // OpenCode has no CLI flag that injects an MCP server for one launch:
+        // the server list is read from `opencode.json`. Same document the
+        // per-worker wiring writes, minus the worker.
+        let file = root.join("opencode.json");
+        let mx = crate::mcpconfig::mx_binary().display().to_string();
+        write_opencode_config(&file, &mx, root, root)?;
+        install_result(root, vec![file], "AGENTS.md")
+    }
+
+    fn submit_presses(&self) -> u8 {
+        // Unused: the task is delivered in argv, so no Enter is pressed.
+        0
+    }
+
+    fn login_check(&self) -> Option<LoginCheck> {
+        Some(LoginCheck {
+            path: opencode_config_home().join("auth.json"),
+            hint: "run `opencode auth login` and pick a provider",
+        })
+    }
+}
 
 /// `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`.
 ///
@@ -27,15 +110,9 @@ pub(crate) fn opencode_config_home() -> PathBuf {
     base.join("opencode")
 }
 
-/// OpenCode's entry.
-///
-/// Two things differ from every other harness here. The server list lives
-/// under `mcp.servers`, not `mcpServers`, and the entry is shared by every
-/// worker of a project: OpenCode replaces a same-named server wholesale, so a
-/// per-worker `--self NAME` baked into `command` would send every later worker
-/// to the first one's identity. Identity therefore rides in `environment`,
-/// which each worker's own process fills in, and `command` carries only
-/// `--root`.
+/// OpenCode's entry. The server list lives under `mcp.servers`, not
+/// `mcpServers`, and the entry is shared by every worker: identity rides in
+/// `environment`, which each worker's own process fills in.
 fn opencode_mcp_entry(mx: &str, root: &Path, dir: &Path) -> Json {
     let env_var = |name: &str| (name.to_string(), Json::String(format!("{{env:{name}}}")));
     Json::Object(vec![
@@ -49,17 +126,10 @@ fn opencode_mcp_entry(mx: &str, root: &Path, dir: &Path) -> Json {
                 Json::String(root.display().to_string()),
             ]),
         ),
-        // The directory the worker works in, which is where OpenCode looks for
-        // configuration: a worker started with `-d DIR` in another tree must
-        // still resolve this entry.
         ("cwd".into(), Json::String(dir.display().to_string())),
         (
             "environment".into(),
             Json::Object(vec![
-                // `{env:NAME}` is substituted by OpenCode from its own
-                // environment, which is the worker's: a spawn exports all of
-                // these, and a plain `opencode` session has none of them, so
-                // the reference resolves empty instead of failing the server.
                 env_var("MX_PROJECT"),
                 env_var("MX_AGENT"),
                 env_var("MX_PARENT"),
@@ -67,23 +137,15 @@ fn opencode_mcp_entry(mx: &str, root: &Path, dir: &Path) -> Json {
                 env_var("MX_TOOLS"),
             ]),
         ),
-        // `wait_workers` blocks server-side for up to 120 s, so a shorter
-        // per-server timeout would abort a call the tool would have answered.
         (
             "timeout".into(),
             Json::Number((TOOL_TIMEOUT_SEC * 1000).to_string()),
         ),
-        // OpenCode routes MCP calls through Code Mode by default, which costs
-        // an extra model round trip and hides the tools from `tools/list`.
         ("codemode".into(), Json::Bool(false)),
     ])
 }
 
 /// Merge the `mx` server into OpenCode's `mcp.servers` table.
-///
-/// Every other top-level key and every other server is preserved: this is the
-/// user's config, and OpenCode replaces a same-named server wholesale rather
-/// than merging it, so the entry is written complete on every launch.
 fn merge_opencode_config(existing: &str, entry: Json) -> Result<String, String> {
     let mut value = if existing.trim().is_empty() {
         Json::Object(Vec::new())
@@ -128,29 +190,10 @@ fn merge_opencode_config(existing: &str, entry: Json) -> Result<String, String> 
     Ok(body)
 }
 
-/// The project config OpenCode loads with the highest precedence. A worker's
-/// own server entry goes here, never in the shared `opencode.json` beside it.
+/// The project config OpenCode loads with the highest precedence.
 const OPENCODE_PROJECT_CONFIG: &str = ".opencode/opencode.json";
 
-pub(crate) fn opencode_setup(ctx: &HarnessCtx) -> Result<McpSetup, String> {
-    // OpenCode reads the configuration of the directory it starts in and does
-    // not walk up (measured on 2.3.2: a worker in `sub/dir` sees no
-    // `opencode.json` at the project root), so the file belongs beside the
-    // worker's own working directory: `-d DIR` may point anywhere.
-    let file = ctx.dir.join(OPENCODE_PROJECT_CONFIG);
-    write_opencode_config(&file, &ctx.mx(), ctx.root, ctx.dir)?;
-    Ok(McpSetup {
-        args: vec![],
-        files: vec![file],
-    })
-}
-
 /// Write one OpenCode configuration file, keeping every other key and server.
-///
-/// Shared by the per-worker wiring and `mx install opencode`: both produce the
-/// same document. No identity is baked in, because OpenCode replaces a
-/// same-named server wholesale and the entry is shared: it points at
-/// `{env:...}`, which each worker's own environment fills in.
 pub(crate) fn write_opencode_config(
     file: &Path,
     mx: &str,
@@ -164,7 +207,6 @@ pub(crate) fn write_opencode_config(
             display_safe(&e.to_string(), false)
         )
     })?;
-    // Project file: sidecar lock guards the read-merge-write.
     let _lock = lock_config(file, false)?;
     let existing = read_or_empty(file)?;
     let body = merge_opencode_config(&existing, opencode_mcp_entry(mx, root, dir))?;
@@ -179,8 +221,8 @@ pub(crate) fn write_opencode_config(
 
 #[cfg(test)]
 mod tests {
-    use super::super::setup::setup_in;
     use super::*;
+    use crate::mcpconfig::setup::setup_in;
 
     #[test]
     fn opencode_setup_writes_mcp_servers_with_environment_identity() {
@@ -195,8 +237,6 @@ mod tests {
             &crate::policy::ToolPolicy::all(),
         )
         .unwrap();
-        // No argv flag can add a server, and the file is the one OpenCode
-        // loads with the highest precedence inside the project.
         assert!(setup.args.is_empty(), "{:?}", setup.args);
         assert_eq!(setup.files.len(), 1, "{:?}", setup.files);
         assert_eq!(setup.files[0], root.join(".opencode").join("opencode.json"));
@@ -212,12 +252,10 @@ mod tests {
             .and_then(|(_, v)| v.as_object())
             .unwrap();
         let field = |name: &str| mx.iter().find(|(k, _)| k == name).map(|(_, v)| v).unwrap();
-        // OpenCode 2 requires the type and an argv array, not a command string.
         assert_eq!(field("type").as_str(), Some("local"));
         let command = field("command").as_array_strings().unwrap();
         assert_eq!(command[1], "mcp");
         assert!(command.contains(&"--root".to_string()), "{command:?}");
-        // Identity must not be baked into the shared command line.
         assert!(!command.iter().any(|a| a == "--self"), "{command:?}");
         let env = field("environment").as_object().unwrap();
         let value = |name: &str| {
@@ -230,12 +268,9 @@ mod tests {
         assert_eq!(value("MX_PARENT"), "{env:MX_PARENT}");
         assert_eq!(value("MX_PROJECT"), "{env:MX_PROJECT}");
         assert_eq!(value("MX_TMUX_SOCKET"), "{env:MX_TMUX_SOCKET}");
-        // `wait_workers` blocks for up to 120 s server-side.
         assert_eq!(field("timeout").as_u64(), Some(TOOL_TIMEOUT_SEC * 1000));
         assert_eq!(field("codemode").as_bool(), Some(false));
 
-        // A second worker rewrites the same file with the same entry: identity
-        // is in the environment, so nothing per-worker can go stale here.
         let other = setup_in(
             &root,
             "opencode",

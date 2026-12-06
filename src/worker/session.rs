@@ -65,7 +65,7 @@ pub(crate) fn post_session_warnings(
     tmux: &Tmux,
     session: &str,
     orchestrator: &str,
-    kind: crate::harness::HarnessKind,
+    kind: &'static crate::harness::Builtin,
     task: &str,
     resume: bool,
     fresh: bool,
@@ -94,7 +94,7 @@ pub(crate) fn post_session_warnings(
     };
     let return_key = (!orchestrator.is_empty() && !cfg.general.return_key.trim().is_empty())
         .then(|| (cfg.general.return_key.trim(), orchestrator));
-    let extended_keys = kind == crate::harness::HarnessKind::Freepi;
+    let extended_keys = kind.spec.name == "freepi";
     if let Err(e) = tmux.configure_session(session, hint.as_deref(), return_key, extended_keys) {
         warnings.push(format!(
             "could not bind tmux return key: {}",
@@ -141,7 +141,7 @@ pub(crate) fn deliver_task_by_keys(
     tmux: &Tmux,
     session: &str,
     text: &str,
-    kind: crate::harness::HarnessKind,
+    kind: &'static crate::harness::Builtin,
 ) -> Result<Vec<String>, String> {
     wait_for_pane_ready(tmux, session);
     // free-pi's `extended-keys` is set by `configure_session` at launch (it is
@@ -173,7 +173,7 @@ pub(crate) fn deliver_task_by_keys(
     // reports a successful spawn and `wait_workers` never resolves. Recover
     // the way an operator would - retype and submit once - but only when the
     // text is still visible on the input line.
-    if kind == crate::harness::HarnessKind::Freepi && composer_holds(tmux, session, &payload) {
+    if kind.spec.name == "freepi" && composer_holds(tmux, session, &payload) {
         let note = format!(
             "task still parked in `{}` after {} submit presses; retrying once",
             crate::util::display_safe(session, false),

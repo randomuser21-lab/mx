@@ -1,33 +1,22 @@
-//! The harness layer: one identity enum plus one driver per built-in
-//! integration.
+//! The harness layer: one identity type plus one file per built-in.
 //!
-//! Before this module every harness concern was a `match` on the harness name
-//! repeated across `mcpconfig.rs`, `worker.rs` and `main.rs`: adding a harness
-//! meant finding all of them. Here a built-in is one [`HarnessKind`] arm plus
-//! one [`HarnessDriver`], and the shared machinery asks the trait instead of
-//! comparing names.
+//! A built-in is a single [`Builtin`] value (in `builtins/<name>.rs`) that
+//! bundles everything mx needs to launch, wire and install it: its
+//! [`HarnessSpec`] (the launch command line), its [`HarnessDriver`] (spawn
+//! plan, MCP wiring, install, login check) and its doctor wiring path. Adding a
+//! harness is one new file plus one `mod` line and one entry in
+//! [`BUILTINS`]; removing one is the reverse. There is no separate enum to keep
+//! in sync: a `&'static Builtin` is the identity.
 //!
-//! The layer is split by concern so no file grows past a screenful:
-//!
-//! - [`kind`] — the [`HarnessKind`] enum and configured-name resolution.
-//! - [`builtin`] — the built-in table, the single source of truth.
+//! - [`builtins`] — the per-harness files and the [`BUILTINS`] registry.
 //! - [`ctx`] — the spawn context, the plan, the capability enums and the
 //!   [`HarnessDriver`] trait.
-//! - [`drivers`] — one driver per built-in and their trait impls.
-//! - [`helpers`] — per-worker filesystem paths a spawn plan relies on.
 
-mod builtin;
+pub(crate) mod builtins;
 mod ctx;
-mod drivers;
-mod helpers;
-mod kind;
 #[cfg(test)]
 mod tests;
 
-// The shared harness types the sibling modules name by path
-// (`crate::harness::HarnessCtx`, `TaskDelivery`). The driver trait and its
-// `LoginCheck`/`SpawnPlan` return types stay reachable only inside this
-// module, through `super::ctx::`.
+pub(crate) use builtins::omp::omp_session_dir;
+pub(crate) use builtins::{from_name, Builtin, BUILTINS};
 pub use ctx::{HarnessCtx, TaskDelivery};
-pub use helpers::omp_session_dir;
-pub use kind::HarnessKind;

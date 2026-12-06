@@ -1,14 +1,145 @@
 //! Codex wiring: a per-worker `--profile` layer carrying the project trust
 //! entry, the `-c` overrides that register the mx MCP server, and the
 //! `config.toml` rewrite that keeps `developer_instructions` at the root.
+//!
+//! Everything Codex-specific lives here: the launch spec, the driver (spawn
+//! plan, MCP wiring, `mx install`) and the doctor wiring path.
 use std::path::{Path, PathBuf};
 
-use crate::harness::HarnessCtx;
+use crate::harness::ctx::{HarnessCtx, HarnessDriver, SpawnPlan};
+use crate::mcpconfig::capabilities::{enabled_tools_toml, prompt_note, TOOL_TIMEOUT_SEC};
+use crate::mcpconfig::common::{session_key, toml_string};
+use crate::mcpconfig::install::install_result;
+use crate::mcpconfig::setup::McpSetup;
 use crate::util::{atomic_write_durable, display_safe};
 
-use super::capabilities::{enabled_tools_toml, TOOL_TIMEOUT_SEC};
-use super::common::{session_key, toml_string};
-use super::setup::McpSetup;
+use super::{no_wiring, Builtin, HarnessSpec};
+
+const SPEC: HarnessSpec = HarnessSpec {
+    name: "codex",
+    label: "Codex",
+    command: "codex",
+    // A worker must run unattended, and it must keep its scrollback: Codex's
+    // alternate screen leaves the tmux history empty, which blinds `mx worker
+    // capture`, `read_worker` and the wait heuristic.
+    args: &["-a", "never", "-s", "workspace-write", "--no-alt-screen"],
+    prompt: "{task}",
+    // A worker launched by mx needs the brief in its own argv: the installed
+    // config is shared, while the brief names the worker and the project.
+    // --no-daemon makes the -c explicit so Codex does not warn about embedded
+    // mode.
+    brief_args: &["-c", "developer_instructions={brief}"],
+    resume_args: &[],
+    // Codex takes -m/--model on the command line; it lists no models itself, so
+    // none are shipped here.
+    model_args: &["--model", "{model}"],
+    models: &[],
+    models_command: &[],
+    models_json_key: "",
+    models_column: 0,
+    models_skip_lines: 0,
+};
+
+pub(crate) static BUILTIN: Builtin = Builtin {
+    spec: &SPEC,
+    aliases: &[],
+    driver: &Driver,
+    wiring_path: no_wiring,
+};
+
+struct Driver;
+
+impl HarnessDriver for Driver {
+    fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
+        // Codex asks "Trust this folder?" on a directory it has not seen and
+        // stops there. The prompt only disappears when the trust entry is in an
+        // effective config layer, so the launch owns writing it.
+        write_codex_profile(ctx.root, ctx.worker, ctx.dir)?;
+        Ok(SpawnPlan::default())
+    }
+
+    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+        let mx_s = ctx.mx();
+        let profile = codex_profile_name(ctx.worker, ctx.root);
+        let profile_args = match profile {
+            Some(name) => vec!["--profile".into(), name],
+            None => vec![],
+        };
+        let socket_arg = if ctx.socket.trim().is_empty() {
+            String::new()
+        } else {
+            format!(",\"--socket\",{}", toml_string(ctx.socket))
+        };
+        let args = format!(
+            // No `env` table: MCP servers must inherit the worker's environment so
+            // MX_AGENT (the parent) survives. Declaring env replaces it, which
+            // silently flattened the tree.
+            // `default_tools_approval_mode = "approve"` only matters when the worker
+            // runs with an approval policy that can prompt. A worker launched with
+            // `-a never` (mx's default) never asks.
+            "mcp_servers.mx={{command={},args=[\"mcp\"{},\"--self\",{}{}],startup_timeout_sec=10,tool_timeout_sec={},enabled_tools={},default_tools_approval_mode=\"approve\"}}",
+            toml_string(&mx_s),
+            socket_arg,
+            toml_string(ctx.worker),
+            if ctx.parent.trim().is_empty() {
+                String::new()
+            } else {
+                format!(",\"--parent\",{}", toml_string(ctx.parent))
+            },
+            TOOL_TIMEOUT_SEC,
+            enabled_tools_toml(ctx.policy),
+        );
+        Ok(McpSetup {
+            args: [
+                vec!["--no-daemon".into()],
+                profile_args,
+                vec![
+                    "-c".into(),
+                    args,
+                    "-c".into(),
+                    "approval_policy=\"never\"".into(),
+                ],
+            ]
+            .concat(),
+            files: vec![],
+        })
+    }
+
+    fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
+        let home = codex_home()?;
+        let config = home.join("config.toml");
+        let mx = crate::mcpconfig::mx_binary().display().to_string();
+        let block = format!(
+            // `approve` is inert under an `approval_policy = "never"` worker; it
+            // still guards a globally installed server running with an interactive
+            // policy.
+            // No `--root`: this file is the *global* Codex config, so a pinned
+            // root sent every Codex session on the machine to the registry of the
+            // directory where mx install first ran. Codex gives the stdio child its
+            // own working directory, and `mx mcp` then walks up to the nearest
+            // project.
+            "\n[mcp_servers.mx]\ncommand = {}\nargs = [\"mcp\"]\nstartup_timeout_sec = 10\ntool_timeout_sec = {}\nenabled_tools = {}\ndefault_tools_approval_mode = \"approve\"\n",
+            toml_string(&mx),
+            TOOL_TIMEOUT_SEC,
+            enabled_tools_toml(&crate::policy::ToolPolicy::all()),
+        );
+        // Global Codex config shared by every session: global lock.
+        let _lock = crate::mcpconfig::common::lock_config(&config, true)?;
+        let existing = crate::mcpconfig::common::read_or_empty(&config)?;
+        // `developer_instructions` is a ROOT key: it must appear before the
+        // first [table], otherwise TOML binds it to that table and Codex
+        // ignores it as mcp_servers.mx.developer_instructions.
+        let body = rewrite_codex_config(&existing, &block, &prompt_note());
+        crate::util::atomic_write(&config, &body).map_err(|e| {
+            format!(
+                "cannot write {}: {}",
+                display_safe(&config.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+        install_result(root, vec![config], "AGENTS.md")
+    }
+}
 
 /// `$CODEX_HOME`, or `~/.codex` when it is unset.
 pub(crate) fn codex_home() -> Result<PathBuf, String> {
@@ -73,10 +204,6 @@ fn write_codex_profile_in(
             display_safe(&e.to_string(), false)
         )
     })?;
-    // Per-worker profile layer, rewritten on every spawn from `spawn_plan` after
-    // the project flock is held. Durability (temp + parent fsync) is not worth
-    // holding that lock across two sync_all calls, so this write is atomic but
-    // not durable: a crash just means the next spawn rewrites it.
     atomic_write_durable(&file, &body, false).map_err(|e| {
         format!(
             "cannot write {}: {}",
@@ -85,61 +212,6 @@ fn write_codex_profile_in(
         )
     })?;
     Ok(Some(file))
-}
-
-/// The mx server must run as a child of this worker's session so it inherits
-/// MX_AGENT and records the right parent. That requires a per-invocation
-/// config, which makes Codex run embedded: say so explicitly with `--no-daemon`
-/// to avoid the shared-server warning. A worker also gets a private profile
-/// layer carrying the project trust entry that suppresses Codex's "Trust this
-/// folder?" prompt: no launch flag disables that prompt, and a `-c` override was
-/// not enough. The file is written by the launch path (worker::spawn), so
-/// install and inspection never touch the user's CODEX_HOME.
-pub(crate) fn codex_setup(ctx: &HarnessCtx) -> Result<McpSetup, String> {
-    let mx_s = ctx.mx();
-    let profile = codex_profile_name(ctx.worker, ctx.root);
-    let profile_args = match profile {
-        Some(name) => vec!["--profile".into(), name],
-        None => vec![],
-    };
-    let socket_arg = if ctx.socket.trim().is_empty() {
-        String::new()
-    } else {
-        format!(",\"--socket\",{}", toml_string(ctx.socket))
-    };
-    let args = format!(
-        // No `env` table: MCP servers must inherit the worker's environment so
-        // MX_AGENT (the parent) survives. Declaring env replaces it, which
-        // silently flattened the tree.
-        // `default_tools_approval_mode = "approve"` only matters when the worker
-        // runs with an approval policy that can prompt. A worker launched with
-        // `-a never` (mx's default) never asks.
-        "mcp_servers.mx={{command={},args=[\"mcp\"{},\"--self\",{}{}],startup_timeout_sec=10,tool_timeout_sec={},enabled_tools={},default_tools_approval_mode=\"approve\"}}",
-        toml_string(&mx_s),
-        socket_arg,
-        toml_string(ctx.worker),
-        if ctx.parent.trim().is_empty() {
-            String::new()
-        } else {
-            format!(",\"--parent\",{}", toml_string(ctx.parent))
-        },
-        TOOL_TIMEOUT_SEC,
-        enabled_tools_toml(ctx.policy),
-    );
-    Ok(McpSetup {
-        args: [
-            vec!["--no-daemon".into()],
-            profile_args,
-            vec![
-                "-c".into(),
-                args,
-                "-c".into(),
-                "approval_policy=\"never\"".into(),
-            ],
-        ]
-        .concat(),
-        files: vec![],
-    })
 }
 
 /// True when a TOML table header names the mx server exactly, so a different
@@ -259,9 +331,9 @@ pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) 
 
 #[cfg(test)]
 mod tests {
-    use super::super::capabilities::prompt_note;
-    use super::super::setup::setup_in;
     use super::*;
+    use crate::mcpconfig::capabilities::prompt_note;
+    use crate::mcpconfig::setup::setup_in;
 
     #[test]
     fn codex_setup_inherits_worker_env() {
@@ -276,8 +348,6 @@ mod tests {
             &crate::policy::ToolPolicy::all(),
         )
         .unwrap();
-        // Declaring `env` replaces the inherited environment, which drops
-        // MX_AGENT and flattens the worker tree. Keep the table env-free.
         let joined = setup.args.join(" ");
         assert!(joined.contains("--no-daemon"), "{joined}");
         assert!(
@@ -351,7 +421,6 @@ mod tests {
                 toml_string(&project)
             )
         );
-        // An install/preview call has no worker identity and writes nothing.
         assert!(write_codex_profile_in(&home, &root, "", &root)
             .unwrap()
             .is_none());
@@ -395,10 +464,6 @@ mod tests {
         assert!(joined.contains("\"--socket\",\"mx-socket\""), "{joined}");
     }
 
-    /// The exact note mx ships, through the exact serializer, back through the
-    /// exact string parser the config loader uses. `codex_note_stays_on_one_line`
-    /// only proves the note has no newline; this proves a Codex session actually
-    /// reads back the rule rather than a truncated or mis-escaped string.
     #[test]
     fn the_shipped_note_survives_the_codex_round_trip() {
         let note = prompt_note();
@@ -430,7 +495,6 @@ mod tests {
         assert!(out.contains("[features]"));
         assert!(out.contains("[history]"));
         assert!(out.contains("[mcp_servers.mx]"));
-        // The note must not appear inside any table.
         let in_tables = out.split("\n[").skip(1).collect::<Vec<_>>().join("\n[");
         assert!(!in_tables.contains("developer_instructions"), "{out}");
     }
@@ -456,8 +520,6 @@ mod tests {
         assert!(root.contains("developer_instructions"));
     }
 
-    /// `[mcp_servers.mx-backup]` is another server: only the exact `mx` table
-    /// is mx's to replace.
     #[test]
     fn a_similarly_named_server_is_kept() {
         let existing = "[mcp_servers.mx-backup]\ncommand = \"backup\"\n\n[mcp_servers.mx]\ncommand = \"old\"\n";
@@ -468,10 +530,6 @@ mod tests {
         assert!(!out.contains("command = \"old\""), "{out}");
     }
 
-    /// A `[mcp_servers.mx]` line living inside a multi-line TOML string is data,
-    /// not a table header. Treating it as a header flipped skipping_mx and
-    /// dropped everything to the next header, corrupting the file. A key whose
-    /// name merely starts with `developer_instructions` must also survive.
     #[test]
     fn multiline_value_and_prefixed_key_survive() {
         let existing = "model = \"x\"\n\
@@ -491,7 +549,6 @@ hooks = true\n";
             "{out}"
         );
         assert!(out.contains("not a real table"), "{out}");
-        // Only the freshly written note remains as developer_instructions.
         assert_eq!(out.matches("developer_instructions =").count(), 1, "{out}");
         assert_eq!(out.matches("[mcp_servers.mx]").count(), 2, "{out}");
     }
