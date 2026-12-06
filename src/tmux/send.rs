@@ -1,0 +1,177 @@
+use std::process::Stdio;
+
+use super::run::stderr_of;
+use super::Tmux;
+
+/// The tmux `send-keys` name for a non-character key, `None` for a key a
+/// terminal cannot express.
+fn key_name(key: crate::term::Key) -> Option<String> {
+    use crate::term::Key;
+    let name = match key {
+        Key::Enter => "Enter",
+        Key::Esc => "Escape",
+        Key::Tab => "Tab",
+        Key::BackTab => "BTab",
+        Key::Up => "Up",
+        Key::Down => "Down",
+        Key::Left => "Left",
+        Key::Right => "Right",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PPage",
+        Key::PageDown => "NPage",
+        Key::Backspace => "BSpace",
+        Key::Delete => "DC",
+        Key::CtrlA => "C-a",
+        Key::CtrlC => "C-c",
+        Key::CtrlE => "C-e",
+        Key::CtrlS => "C-s",
+        Key::CtrlU => "C-u",
+        Key::CtrlW => "C-w",
+        Key::Ctrl(ch) => return Some(format!("C-{}", ch)),
+        Key::Char(_) | Key::Unknown => return None,
+    };
+    Some(name.to_string())
+}
+
+impl Tmux {
+    pub fn send_text(&self, session: &str, text: &str) -> Result<(), String> {
+        self.type_text(session, text)?;
+        // A harness TUI that reads the text and the Enter in the same batch
+        // can drop the Enter: the message stays parked in the composer while
+        // mx reports success. Measured on codex 0.169: back-to-back text and
+        // Enter lost 1 send in 6, and 5 of 13 sends parked over one session;
+        // a gap of 50 ms or more never failed. Keep the two in separate
+        // reads instead of letting the harness coalesce them.
+        if !text.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        self.press_enter(session)
+    }
+
+    /// Type text into the session's pane without submitting it. A newline in
+    /// the payload is pasted as one bracketed block, so a multiline prompt is
+    /// not run fragment by fragment.
+    pub fn type_text(&self, session: &str, text: &str) -> Result<(), String> {
+        // send-keys addresses a pane, so target the session's active pane.
+        let target = format!("={}:", session);
+        if text.contains('\n') {
+            // `send-keys -l` turns each newline into an Enter, which would run
+            // a multiline prompt fragment by fragment. Buffer and paste it as
+            // one bracketed block instead, then submit once.
+            // The buffer name must be unique per call: a single process fans a
+            // broadcast out to several threads, and two concurrent multiline
+            // sends sharing one name would overwrite each other's buffer and
+            // then delete it out from under the other (`paste-buffer -d`),
+            // losing or corrupting a message. A per-call counter keeps every
+            // paste its own buffer while the `-d` still cleans it up after use.
+            static NEXT_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let buffer = format!("mx-{}-{}", std::process::id(), seq);
+            let mut load = self.base();
+            load.args(["load-buffer", "-b", &buffer, "-"]);
+            let mut child = load
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| {
+                    format!(
+                        "cannot run tmux: {}",
+                        crate::util::display_safe(&e.to_string(), false)
+                    )
+                })?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin.write_all(text.as_bytes()).map_err(|e| {
+                    format!(
+                        "cannot write tmux buffer: {}",
+                        crate::util::display_safe(&e.to_string(), false)
+                    )
+                })?;
+            }
+            let loaded = child.wait_with_output().map_err(|e| {
+                format!(
+                    "cannot load tmux buffer: {}",
+                    crate::util::display_safe(&e.to_string(), false)
+                )
+            })?;
+            if !loaded.status.success() {
+                return Err(stderr_of(&loaded));
+            }
+            let out = self.run(["paste-buffer", "-d", "-p", "-b", &buffer, "-t", &target])?;
+            if !out.status.success() {
+                let _ = self.run(["delete-buffer", "-b", &buffer]);
+                return Err(stderr_of(&out));
+            }
+        } else if !text.is_empty() {
+            let out = self.run(["send-keys", "-t", &target, "-l", "--", text])?;
+            if !out.status.success() {
+                return Err(stderr_of(&out));
+            }
+        }
+        Ok(())
+    }
+
+    /// Submit whatever is in the session's composer. An empty composer ignores
+    /// it, so this is safe as a retry.
+    pub fn press_enter(&self, session: &str) -> Result<(), String> {
+        let target = format!("={}:", session);
+        let out = self.run(["send-keys", "-t", &target, "Enter"])?;
+        if !out.status.success() {
+            return Err(stderr_of(&out));
+        }
+        Ok(())
+    }
+
+    /// Forward one decoded key to the session's pane, the way a terminal
+    /// would. A printable character goes in as literal text (so a layout with
+    /// dead keys still sends what the user typed); every other key uses its
+    /// tmux name.
+    pub fn send_key(&self, session: &str, key: crate::term::Key) -> Result<(), String> {
+        use crate::term::Key;
+        let target = format!("={}:", session);
+        match key {
+            Key::Char(ch) => {
+                let mut buf = [0u8; 4];
+                let text = ch.encode_utf8(&mut buf);
+                let out = self.run(["send-keys", "-t", &target, "-l", "--", text])?;
+                if !out.status.success() {
+                    return Err(stderr_of(&out));
+                }
+                Ok(())
+            }
+            Key::Unknown => Ok(()),
+            other => {
+                let Some(name) = key_name(other) else {
+                    return Ok(());
+                };
+                let out = self.run(["send-keys", "-t", &target, &name])?;
+                if !out.status.success() {
+                    return Err(stderr_of(&out));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_name;
+    use crate::term::Key;
+
+    #[test]
+    fn keys_map_to_the_tmux_names_a_terminal_sends() {
+        assert_eq!(key_name(Key::Enter).as_deref(), Some("Enter"));
+        assert_eq!(key_name(Key::PageUp).as_deref(), Some("PPage"));
+        assert_eq!(key_name(Key::PageDown).as_deref(), Some("NPage"));
+        assert_eq!(key_name(Key::Backspace).as_deref(), Some("BSpace"));
+        assert_eq!(key_name(Key::BackTab).as_deref(), Some("BTab"));
+        assert_eq!(key_name(Key::CtrlC).as_deref(), Some("C-c"));
+        assert_eq!(key_name(Key::Ctrl('x')).as_deref(), Some("C-x"));
+        // Printable characters travel as literal text, not as a key name.
+        assert_eq!(key_name(Key::Char('a')), None);
+        assert_eq!(key_name(Key::Unknown), None);
+    }
+}
