@@ -438,4 +438,6 @@ map. Do not open a 2000-line file whole to find one function.
 - `docs/prime-sessions.md` - Prime session identity, discovery, resume.
 - `docs/library-review.md` - the crates that could replace mx's hand-rolled
   helpers, and why the zero-dependency rule holds.
+- `docs/hardening-log.md` - the correctness, security, perf and test work done in
+  the hardening pass, with the deferred items.
 - `docs/architecture.md` - this map.
