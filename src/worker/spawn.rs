@@ -171,6 +171,14 @@ pub(crate) fn spawn_with_existing(
     let lock = crate::registry::lock(root)?;
     let existing = crate::registry::list(root)?;
     check_spawn_collisions(&existing, name, &session)?;
+    // Re-check the tmux gap: a session created while the lock was dropped for
+    // the MCP wiring must not surface as a confusing new-session failure.
+    if tmux.has_session(&session) {
+        return Err(format!(
+            "tmux session `{}` already exists but is not tracked; close it or choose another name",
+            display_safe(&session, false)
+        ));
+    }
     let plan = kind.driver.spawn_plan(&crate::harness::HarnessCtx {
         worker: name,
         parent: &parent,

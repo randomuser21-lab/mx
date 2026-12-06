@@ -224,7 +224,7 @@ pub(crate) fn respawn_record(
             // Restore the old record only if the slot is still free. A
             // concurrent spawn in the gap owns the name now.
             if crate::registry::find(root, &old.name)?.is_none() {
-                let _ = crate::registry::save(root, old);
+                let _ = crate::registry::save(root, expected.unwrap_or(old));
             }
             Err(e)
         }

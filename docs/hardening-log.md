@@ -79,7 +79,7 @@ and the clippy/doc refresh are noted at the end.
 
 ## Structure and hygiene
 
-- Every source file is ≤ 500 lines: large modules became `module/mod.rs` +
+- Every non-test source file is ~≤ 500 lines (a few builtins exceed it): large modules became `module/mod.rs` +
   submodules with `pub use` re-exports, so `crate::module::X` paths are unchanged.
 - `forge clippy -p mx --all-targets` is clean (0 warnings).
 - `docs/architecture.md` and `AGENTS.md` module maps refreshed to the final

@@ -277,7 +277,7 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
                 // Still here this pass: it must not be dropped as stale.
                 entry.seen = pass;
                 canonical = entry.canonical;
-                if entry.stamp == stamp && previous_pass >= entry.parsed {
+                if entry.stamp == stamp && stamp.modified != 0 && previous_pass >= entry.parsed {
                     found = reuse.get(&*entry.name).copied();
                 }
             });

@@ -43,6 +43,7 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
         pending: false,
         approve_timeout_secs: 0,
     };
+    let deadline = approval_deadline(root, name);
     crate::registry::remove(root, name)?;
     set_approval_deadline(root, name, None);
     // The launch is slow and takes the lock itself; it must not run under ours.
@@ -51,6 +52,7 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
         Ok(spawned) => Ok(spawned),
         Err(e) => {
             let _ = crate::registry::save(root, &pending);
+            set_approval_deadline(root, name, deadline);
             Err(e)
         }
     }

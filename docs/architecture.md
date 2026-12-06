@@ -1,6 +1,6 @@
 # Architecture
 
-mx is a dependency-free Rust binary (~36.7k lines across `src/`, plus an ~8.4k-line
+mx is a dependency-free Rust binary (~36.8k lines across `src/`, plus an ~8.4k-line
 integration suite) that starts and supervises coding harnesses in tmux and
 renders a dashboard above them. This page is the map: read the flow, then only
 the module your task names. You should not need to read a source file end to
@@ -55,14 +55,15 @@ around the function, not the file.
 
 A module that grew past ~500 lines is a directory: `module/mod.rs` declares the
 submodules and re-exports the public surface (`pub use`), so `crate::module::X`
-paths are unchanged. Each submodule stays under 500 lines. The map below names
+paths are unchanged. Each non-test submodule stays under ~500 lines (a few builtins
+grow past it). The map below names
 the directory; read `mod.rs` first, then the submodule the task names.
 
 | Module | ~Lines | Owns | Read when |
 |---|---:|---|---|
 | `src/main.rs` | 68 | crate root: `mod` declarations + `main`; all CLI logic lives in `cli/` | adding a module, or the top-level entry |
 | `src/cli/` | 607 | argv, global options, dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
-| `src/commands/` | 3774 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install | changing what a CLI command does after dispatch |
+| `src/commands/` | 3792 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
 | `src/help/` | 1143 | the static help pages and `command_help` path map; they answer before config loads | adding a command's `--help`, or fixing what an option list promises |
 | `src/skill.rs` | 53 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
 | `src/dashboard/` | 1054 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw | changing what a tick does or how the list is refreshed |
@@ -74,7 +75,7 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/tmux/` | 1171 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint; `impl Backend for Tmux` | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/config/` | 1933 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, built-in harnesses | adding an arg, placeholder, or config key |
 | `src/harness/` | 2671 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, MCP wiring, `mx install`, login marker) + the `BUILTINS` registry; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
-| `src/mcp/` | 2036 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
+| `src/mcp/` | 2084 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
 | `src/feedback/` | 467 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
 | `src/mcpconfig/` | 961 | the per-harness wiring bodies (`*_setup`, `install_for_kind`) the drivers call, the `capabilities/` submodule (tool inventory, brief, the instructions block in `AGENTS.md`/`CLAUDE.md`), extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy/` | 545 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
@@ -331,9 +332,9 @@ the previous dashboard produced no frame at all within 6 s.
   `.mx/workers.lock`. The filename is derived but not authoritative:
   listing also matches by content, and legacy records under
   `.mx/agents/` are still read.
-- Worker records are local runtime state, not source. `.gitignore` covers the
-  generated `agents/`, `mcp/`, `omp/` and `ORCHESTRATOR.md`; `workers/` and
-  `workers.lock` are not ignored, so keep them out of commits explicitly. This
+- Worker records are local runtime state, not source. `.gitignore` ignores the
+  whole `/.mx/` tree (records, `workers.lock`, generated `agents/`, `mcp/`,
+  `omp/`, `ORCHESTRATOR.md`), so worker state never appears in `git status`. This
   repository ships without a `.mx/` directory, and `mx init` creates
   the optional project config when needed.
 - `mx worker list --json` and MCP `list_workers` share one record shape. Change
@@ -406,7 +407,7 @@ real harness.
 Run a focused test first, then the full suite:
 
 ```sh
-forge test --fast --test integration <filter>
+forge test --fast --test lifecycle <filter>
 forge test --fast
 ```
 

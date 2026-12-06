@@ -25,6 +25,8 @@ impl Tmux {
         if err.contains("can't find session")
             || err.contains("session not found")
             || err.contains("no server running")
+            || err.contains("no sessions")
+            || err.contains("connection refused")
             // A reboot clears /tmp, so the socket file is gone and tmux
             // answers `error connecting to <path> (No such file or
             // directory)`. Nothing is listening, so the session is absent and

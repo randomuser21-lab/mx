@@ -16,7 +16,10 @@ impl Tmux {
         let plain_text = String::from_utf8_lossy(&plain.stdout).to_string();
         let alternate = self.run(["capture-pane", "-p", "-J", "-t", &target, "-a"])?;
         let alternate_text = String::from_utf8_lossy(&alternate.stdout).to_string();
-        if alternate_text.trim().len() > plain_text.trim().len() {
+        // Prefer the primary visible screen (the final output read_worker/capture
+        // exist to surface); only fall back to the alternate screen when the
+        // primary is empty.
+        if plain_text.trim().is_empty() {
             Ok(alternate_text)
         } else {
             Ok(plain_text)

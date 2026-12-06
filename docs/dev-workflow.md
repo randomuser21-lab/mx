@@ -106,7 +106,7 @@ re-running `mx install`.
 
 ```sh
 forge test --fast                              # full suite, parallel, ~45s
-forge test --fast --test integration <filter>  # one integration test
+forge test --fast --test lifecycle <filter>  # one integration test
 forge test --fast <filter>                     # one unit test
 ```
 
@@ -205,8 +205,8 @@ Know what is normal before deleting anything:
 |---|---|---|
 | `target/` | ignored | Build output; never commit, never copy between worktrees |
 | `.mx/config.toml` | local, created by `mx init` | Project config; don't commit it unless the team explicitly wants it |
-| `.mx/workers/*.json` | local, not ignored | Worker records; remove a probe with `mx worker kill NAME --forget`; never commit |
-| `.mx/workers.lock` | local, not ignored | Registry flock; leave it, never commit |
+| `.mx/workers/*.json` | local, ignored | Worker records; remove a probe with `mx worker kill NAME --forget`; never commit |
+| `.mx/workers.lock` | local, ignored | Registry flock; leave it, never commit |
 | `.mx/agents/`, `mcp/`, `omp/`, `ORCHESTRATOR.md` | ignored | Generated at runtime; safe to leave |
 | `.mcp.json`, `CLAUDE.md`, `.pi/` | generated, untracked | Written by `mx install` or `mx mcp install`; do not commit from a worktree |
 | `.omp/extensions/mx-omp.ts` | tracked | `mx install omp` rewrites it with an absolute path; don't run that from a worktree |

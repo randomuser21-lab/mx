@@ -314,7 +314,7 @@ pub(crate) fn launch_streaming(
             }
             next = index + 1;
         }
-        if running.is_empty() {
+        if running.is_empty() && next >= slots.len() {
             // Nothing in flight and nothing startable: the team is either
             // done or the plan is stuck. A lone member over the budget is
             // allowed through, so the stuck case needs a zero cap, which the

@@ -302,6 +302,9 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
         "doctor" => unreachable!("doctor is dispatched before config loading"),
         "mcp" => {
             if tail.first().is_some_and(|c| c == "install") {
+                if tail.len() != 1 {
+                    return Err("mx mcp install takes no arguments".to_string());
+                }
                 enforce_worker_policy(&root, "install", &[])?;
                 // A harness whose binary is not on PATH is reported `missing` and
                 // never wired (that would write a user-level file for a harness
