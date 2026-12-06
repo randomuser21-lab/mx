@@ -3,7 +3,7 @@
 This note explains how Prime Agent models, persists, and resumes a session, then
 maps that model onto `mx`. It records what the installed build and the upstream
 sources actually do, the gaps that existed, and how `mx` now handles them. The
-implementation described below is in `src/prime.rs`, `src/worker.rs`,
+implementation described below is in `src/prime/`, `src/worker/`,
 `src/registry.rs`, `src/config.rs` and `src/main.rs`.
 
 Research base: the installed `prime-agent` build (0.10.3-beta.17), the upstream repository

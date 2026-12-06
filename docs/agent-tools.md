@@ -20,8 +20,8 @@ Three layers stack in every harness started by `mx worker spawn`:
    worker is gated there too, so it cannot route around the tool policy, except
    for the feedback box (`mx feedback report`), which is deliberately ungated.
 
-The declaration of record is `TOOL_NAMES` in `src/mcpconfig.rs`; the tool
-schemas are in `src/mcp.rs`; the policy is in `src/policy.rs`. `report_feedback`
+The declaration of record is `TOOL_NAMES` in `src/mcpconfig/`; the tool
+schemas are in `src/mcp/`; the policy is in `src/policy/`. `report_feedback`
 is the one tool outside `TOOL_NAMES` on purpose: it is served by every policy.
 
 ## The eleven tools
@@ -297,7 +297,7 @@ sentence instead.
 The canonical capability text - when a worker beats a built-in subagent, how to
 start one, and one entry per tool written the way a harness describes its own
 tools (call shape, what it is for, when to reach for it) - lives once, in
-`src/mcpconfig.rs` (`capability_rule_lines` / `capability_cli_lines` /
+`src/mcpconfig/` (`capability_rule_lines` / `capability_cli_lines` /
 `capability_tool_lines_for`, the `TOOL_DOCS` table and the flattened
 `capability_rule_paragraph`). Each surface renders the parts it can carry, so
 none of them can drift:
@@ -555,7 +555,7 @@ result instead.
   and `mx worker spawn --brief` are documented as not implemented;
   `mx worker capture` and `mx doctor` are the supported checks.
 - Custom harnesses configured in `[harnesses.*]` receive no native tools until
-  `src/harness.rs` learns them; they keep the CLI.
+  `src/harness/` learns them; they keep the CLI.
 
 ## Quick reference
 
@@ -581,12 +581,12 @@ result instead.
 
 | Concern | File |
 |---|---|
-| Harness identity, per-harness drivers, status source | `src/harness.rs` |
-| Tool names, instructions text, per-harness wiring bodies | `src/mcpconfig.rs` |
-| Tool schemas, dispatch, result text | `src/mcp.rs` |
-| Policy parsing, inheritance subset check, CLI mapping | `src/policy.rs`, `src/worker.rs`, `src/main.rs` |
+| Harness identity, per-harness drivers, status source | `src/harness/` |
+| Tool names, instructions text, per-harness wiring bodies | `src/mcpconfig/` |
+| Tool schemas, dispatch, result text | `src/mcp/` |
+| Policy parsing, inheritance subset check, CLI mapping | `src/policy/`, `src/worker/`, `src/main.rs` |
 | Shared objective document and slug | `src/objective.rs`, `src/main.rs` `cmd_objective` |
-| Launch environment, depth limit, parent inference | `src/worker.rs` |
+| Launch environment, depth limit, parent inference | `src/worker/` |
 | Native OMP/Pi tools | `tools/mx-omp.ts`, `tools/mx-pi.ts` |
-| Inbox/outbox | `src/inbox.rs` |
-| Contract tests | `src/mcp.rs` (`#[cfg(test)]`), `tests/` |
+| Inbox/outbox | `src/inbox/` |
+| Contract tests | `src/mcp/` (`#[cfg(test)]`), `tests/` |

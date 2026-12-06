@@ -41,9 +41,9 @@ status = ["sh", "-c", "exit 2"]
 the name must match `^[a-z0-9][a-z0-9-]{0,31}$`. A plugin named after a core
 verb is refused at load, so the name can never shadow the dispatch.
 
-`src/plugin.rs` owns the model (`Kind`, `Plugin`, `Hooks`, `Origin`,
+`src/plugin/` owns the model (`Kind`, `Plugin`, `Hooks`, `Origin`,
 `Registry`), the rules (`validate`) and the lookup order (`load`);
-`src/config.rs` owns the TOML subset and `parse_plugin`.
+`src/config/` owns the TOML subset and `parse_plugin`.
 
 ## Kinds
 
