@@ -197,6 +197,27 @@ fn an_idle_pass_over_a_thousand_workers_opens_nothing() {
     );
 }
 
+/// The scan resolves the workers directory once per pass, not once per worker.
+/// `messages::log_path` resolves it per worker, and that resolution canonicalizes
+/// the project root (a syscall) and hashes it into fresh strings — 2000 times a
+/// pass at 1000 workers, all for the same directory. Pinned with a thread-local
+/// call counter so a regression that re-resolves per worker fails here.
+#[test]
+fn a_scan_resolves_the_workers_directory_once_per_pass() {
+    let tmp = crate::util::TempRoot::new("dironce");
+    let workers: Vec<Worker> = (0..1000)
+        .map(|i| worker(&tmp, &format!("worker-{}", i)))
+        .collect();
+    let mut counter = Counter::default();
+    crate::registry::reset_workers_dir_calls();
+    counter.scan(&tmp, &workers);
+    assert_eq!(
+        crate::registry::workers_dir_calls(),
+        1,
+        "one pass over 1000 workers must resolve the workers dir once, not per worker"
+    );
+}
+
 /// The growth path opens exactly the file that grew and reads exactly the
 /// appended bytes, so the counters measure the delta and not a coincidence
 /// of the idle case.

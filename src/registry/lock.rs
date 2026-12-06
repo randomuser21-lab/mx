@@ -5,7 +5,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(test)]
+thread_local! {
+    /// How many times `workers_dir` has been called on this thread. A perf test
+    /// resets it, runs one `feed::Counter::scan`, and asserts the pass resolved
+    /// the workers directory once for the whole batch rather than once per
+    /// worker — the per-worker form canonicalizes the project root (a syscall)
+    /// and hashes it into fresh strings N times for one directory.
+    static WORKERS_DIR_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub fn workers_dir_calls() -> u64 {
+    WORKERS_DIR_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub fn reset_workers_dir_calls() {
+    WORKERS_DIR_CALLS.with(|c| c.set(0));
+}
+
 pub fn workers_dir(root: &Path) -> PathBuf {
+    #[cfg(test)]
+    WORKERS_DIR_CALLS.with(|c| c.set(c.get() + 1));
     project_state_dir(root).join("workers")
 }
 
