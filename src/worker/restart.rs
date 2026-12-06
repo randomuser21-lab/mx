@@ -81,20 +81,6 @@ pub fn restart_with(
         ));
     }
     let target = tmux_for(&candidate);
-    // Run the spawn hook before the kill: a refusal or timeout must leave the
-    // live harness running, not a dead session with a restored record. Build
-    // the request the hook expects from the record being restarted.
-    let hook_request = SpawnRequest {
-        name: candidate.name.to_string(),
-        harness: candidate.harness.to_string(),
-        dir: Some(candidate.dir.to_path_buf()),
-        resume: true,
-        fresh,
-        parent: Some(candidate.parent.to_string()),
-        model: candidate.model.to_string(),
-        ..SpawnRequest::default()
-    };
-    let hook_args = spawn_hook_args_for(cfg, root, &target.socket, &hook_request)?;
     match target.session_state(&candidate.session) {
         Ok(true) => target.kill_session(&candidate.session)?,
         Ok(false) => {}
@@ -109,7 +95,7 @@ pub fn restart_with(
     // Do not hold the flock through respawn's Prime discovery. The expected
     // record comparison makes the gap safe against a concurrent spawn.
     drop(lock);
-    let result = respawn_record(root, cfg, &target, &candidate, true, fresh, Some(&original), hook_args);
+    let result = respawn_record(root, cfg, &target, &candidate, true, fresh, Some(&original));
     if result.is_err() {
         // Never persist a policy change from a restart that failed,
         // and never overwrite a record another process created in the gap.
@@ -131,7 +117,6 @@ pub(crate) fn respawn_record(
     resume: bool,
     fresh: bool,
     expected: Option<&Worker>,
-    hook_args: Option<Vec<String>>,
 ) -> Result<Worker, String> {
     // Hold the lock for the expected-record check and the removal. `spawn`
     // re-checks duplicates itself, so the lock can be released before its
@@ -233,7 +218,6 @@ pub(crate) fn respawn_record(
             memory_mb: None,
             pending: false,
             approve_timeout_secs: 0,
-            hook_args,
         },
     );
     match result {
@@ -317,7 +301,7 @@ pub fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
             continue;
         }
         let result =
-            respawn_record(root, cfg, &handle, &current, true, false, Some(&current), None).map(|w| {
+            respawn_record(root, cfg, &handle, &current, true, false, Some(&current)).map(|w| {
                 format!(
                     "{} ({})",
                     display_safe(&w.name, false),

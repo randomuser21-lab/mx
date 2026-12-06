@@ -71,16 +71,7 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         let mut rows = vec![String::new(); body_height];
         let shown = shown_indices(app);
         let shown = shown.as_deref();
-        // The panel column takes the right of the body; the list keeps the
-        // rest, so each is composed at its own width and concatenated.
-        let panel_w = overlays::panel_column_width(app, width);
-        rows::draw_workers(&mut rows, app, width - panel_w, body_height, shown);
-        if panel_w > 0 {
-            for (offset, row) in rows.iter_mut().enumerate() {
-                let cell = overlays::panel_cell(app, offset, panel_w);
-                row.push_str(&cell.finish(BG_BOX));
-            }
-        }
+        rows::draw_workers(&mut rows, app, width, body_height, shown);
         for (offset, line) in rows.into_iter().enumerate() {
             frame.put(body_top + offset, line);
         }
@@ -93,7 +84,6 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         Screen::ConfirmDelete(name) => forms::draw_delete_confirm(&mut frame, name, width, height),
         Screen::Help => overlays::draw_help(&mut frame, width, height),
         Screen::Log => overlays::draw_log(&mut frame, app, width, height),
-        Screen::Panels => overlays::draw_panels(&mut frame, app, width, height),
     }
     // Footer last: an overlay is drawn over the body, so the key bar and the
     // toast must be composed after it.
@@ -148,7 +138,7 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
     let full = match &app.screen {
         Screen::Browse if app.filtering => "enter apply  esc clear cancel",
         Screen::Browse => {
-            "j/k move  enter jump  / filter  ? help  n new  r restart  d done  p panels  P pause  x kill  X delete  q quit"
+            "j/k move  enter jump  / filter  ? help  n new  r restart  d done  P pause  x kill  X delete  q quit"
         }
         Screen::New(_) => "tab field  h/l harness  enter create  esc cancel",
         Screen::ConfirmRestart(_) => "y restart  esc cancel",
@@ -159,7 +149,6 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
             "pgup/pgdn scroll  home/end oldest/newest  L / esc close"
         }
         Screen::Log => "L / esc close",
-        Screen::Panels => "p / esc close",
     };
     if display_width(full) + 2 <= width {
         return full;
@@ -174,7 +163,6 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::Help => "?  esc",
         Screen::Log if log_scrollable(app) && width >= 40 => "pgup/pgdn  L / esc  close",
         Screen::Log => "esc close",
-        Screen::Panels => "p / esc close",
     }
 }
 

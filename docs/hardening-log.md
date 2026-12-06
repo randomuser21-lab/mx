@@ -56,12 +56,9 @@ and the clippy/doc refresh are noted at the end.
   `list`/`status`/`wait`. Joins are bounded and bytes already read survive.
   (`src/prime/run_child.rs`)
 - **`mx worker children` showed a stale status.** `cmd_children` passed `None` to
-  `refresh_statuses`, skipping approval sweeping, Prime roster adoption and plugin
-  status hooks. It threads the loaded config like `cmd_list`.
+  `refresh_statuses`, skipping approval sweeping and Prime roster adoption.
+  It threads the loaded config like `cmd_list`.
   (`src/commands/list.rs`)
-- **Invalid plugin manifests were invisible.** A manifest that failed validation
-  was only a boot warning; `mx plugins list` now shows it as an `invalid` row with
-  the reason (JSON shape unchanged). (`src/plugin/`)
 
 ## Performance
 
@@ -90,9 +87,6 @@ and the clippy/doc refresh are noted at the end.
 
 ## Deferred (need a design decision)
 
-- Plugin envelope v2 (`schema_version = 2`, PLG-21/23): a new per-hook response
-  format and migration, deliberately out of scope for a minimal patch.
-- The `replaces` manifest key (schema §6.1): semantics underspecified in the spec.
 - Drain data loss on a double failure (requeue publish fails and the undelivered
   subset cannot be published): accepted, loss over duplication.
 - A unit test mutates process-global env (guarded, restored before the assert); a

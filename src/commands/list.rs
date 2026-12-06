@@ -160,9 +160,8 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
     }
     let mut children = worker::subtree_from(&all, &parent, depth)?;
     // The same config `list` refreshes against: a Prime child's real state
-    // lives in the daemon roster and a plugin may own the harness's status, so
-    // passing `None` here left `mx worker children` showing a stale status the
-    // other surfaces already corrected.
+    // lives in the daemon roster, so passing `None` here left `mx worker
+    // children` showing a stale status the other surfaces already corrected.
     let (warning, _) = refresh_statuses(root, Some(cfg), &mut children, false);
     if let Some(warning) = warning {
         log::warning("status", &warning);

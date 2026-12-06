@@ -163,7 +163,6 @@ pub(crate) fn cmd_spawn(
             memory_mb: None,
             pending: approve.unwrap_or(cfg.general.default_approve),
             approve_timeout_secs: approve_timeout.unwrap_or(0),
-            hook_args: None,
         },
     )?;
     for warning in &spawned.warnings {

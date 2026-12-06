@@ -43,13 +43,12 @@ fn unknown_section_is_reported_at_the_header_line() {
     assert!(err.contains("[bogus]"), "got: {err}");
     assert!(err.contains("[general]"), "got: {err}");
     assert!(err.contains("[harnesses.NAME]"), "got: {err}");
-    assert!(err.contains("[hooks.NAME]"), "got: {err}");
 }
 
 #[test]
-fn plugin_root_keys_in_a_config_are_rejected() {
-    // A config.toml has no root keys: a plugin key at the root used to be
-    // swallowed into `layer.plugin` and silently ignored by `apply`.
+fn root_keys_in_a_config_are_rejected() {
+    // A config.toml has no root keys: every key lives in a section, so a key
+    // at the root is refused rather than silently ignored.
     for key in ["name", "kind", "description", "command", "enabled", "mcp", "interval"] {
         let text = format!("{key} = \"x\"\n[general]\ndefault_harness = \"claude\"\n");
         let err = parse(&text).unwrap_err();

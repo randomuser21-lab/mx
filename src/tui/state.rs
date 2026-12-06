@@ -27,9 +27,6 @@ pub fn screen_id(app: &App) -> u8 {
         // The log overlay owns the screen like the help box, so the loop has
         // to clear on open and on close instead of diffing across both.
         Screen::Log => 8,
-        // The panels overlay owns the screen like the log box, so the loop
-        // clears on open and on close instead of diffing across both.
-        Screen::Panels => 9,
     }
 }
 

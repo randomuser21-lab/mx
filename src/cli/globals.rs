@@ -26,8 +26,6 @@ pub(super) const SAFE_COMMANDS: &[&str] = &[
     "delete",
     "doctor",
     "config",
-    "plugins",
-    "plugin",
     "restore",
     "init",
     "install",

@@ -1,6 +1,4 @@
-use super::parse::parse_manifest;
 use crate::util::display_safe;
-use std::path::PathBuf;
 
 pub(super) fn parse_string(value: &str) -> Result<String, String> {
     let v = value.trim();
@@ -141,43 +139,4 @@ pub(super) fn parse_array(value: &str) -> Result<Vec<String>, String> {
         items.push(parse_string(item)?);
     }
     Ok(items)
-}
-
-/// Parse a plugin manifest: a flat TOML document whose root keys describe the
-/// plugin, `kind` required. Everything else is left to `plugin::validate`.
-pub(crate) fn parse_plugin(content: &str) -> Result<crate::plugin::Plugin, String> {
-    let layer = parse_manifest(content)?.plugin;
-    let kind = match layer.kind {
-        Some(k) => crate::plugin::Kind::parse(&k).ok_or_else(|| {
-            format!("unknown kind `{}` (known: cli, panel, tool, harness, hook)", k)
-        })?,
-        None => {
-            return Err("plugin has no kind (known: cli, panel, tool, harness, hook)".to_string())
-        }
-    };
-    Ok(crate::plugin::Plugin {
-        name: layer.name.unwrap_or_default(),
-        kind,
-        description: layer.description.unwrap_or_default(),
-        command: layer.command.unwrap_or_default(),
-        requires: layer.requires.unwrap_or_default(),
-        enabled: layer.enabled.unwrap_or(true),
-        mcp: layer.mcp,
-        schema_version: layer
-            .schema_version
-            .unwrap_or(crate::plugin::SCHEMA_VERSION),
-        engines: layer.engines,
-        interval: layer.interval.unwrap_or(1),
-        hooks: crate::plugin::Hooks {
-            status: layer.hooks.status,
-            install: layer.hooks.install,
-            doctor: layer.hooks.doctor,
-            spawn: layer.hooks.spawn,
-            mcp: layer.hooks.mcp,
-        },
-        path: PathBuf::new(),
-        // Placeholder: `plugin::parse_file` overwrites both `path` and `origin`
-        // with the real values before the plugin is validated or loaded.
-        origin: crate::plugin::Origin::Project,
-    })
 }

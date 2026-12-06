@@ -44,7 +44,6 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
         memory_mb: None,
         pending: false,
         approve_timeout_secs: 0,
-        hook_args: None,
     };
     crate::registry::remove(root, name)?;
     set_approval_deadline(root, name, None);

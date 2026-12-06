@@ -35,7 +35,6 @@ fn app_with(screen: Screen) -> App {
         feed: HashMap::new(),
         seen: HashMap::new(),
         results: HashMap::new(),
-        panels: Vec::new(),
         input: false,
         tree_index: HashMap::new(),
         tree_last_child: Vec::new(),

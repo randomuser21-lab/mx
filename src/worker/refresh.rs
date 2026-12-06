@@ -126,38 +126,6 @@ pub(crate) fn refresh_statuses_full(
     for worker in workers.iter_mut() {
         let socket = socket_ref(worker);
         let pane = panes.get(socket).and_then(|by| by.get(&*worker.session));
-        // A plugin named after the harness owns this worker's status: its hook
-        // answers with the status and the pane pass below is skipped. It runs
-        // before the tmux check, because a plugin that owns status must still
-        // answer when the server is unreachable. A hook that cannot answer
-        // warns once and leaves the usual source in place.
-        if &*worker.status != "pending" && !is_terminal_status(&worker.status) {
-            let hook = cfg.and_then(|cfg| {
-                harness_hook(cfg, &worker.harness, |h| h.status.is_some())
-            });
-            if let Some(plugin) = hook {
-                let policy = crate::policy::ToolPolicy::all();
-                let ctx = crate::harness::HarnessCtx {
-                    worker: &worker.name,
-                    parent: &worker.parent,
-                    root,
-                    dir: &worker.dir,
-                    socket,
-                    policy: &policy,
-                    session: &worker.session,
-                    resume: false,
-                    fresh: false,
-                };
-                match status_hook_status(plugin, &ctx) {
-                    Ok(status) => {
-                        worker.status = status.into();
-                        set_health(worker, pane, now);
-                        continue;
-                    }
-                    Err(e) => warn_status_hook_once(&plugin.name, &e),
-                }
-            }
-        }
         if unavailable.contains(socket) {
             // An unreachable tmux server is unknown, not exited.
             worker.health = Health::Unknown;

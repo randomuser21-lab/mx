@@ -29,41 +29,8 @@ pub fn spawn(
     root: &Path,
     cfg: &Config,
     tmux: &Tmux,
-    mut request: SpawnRequest,
+    request: SpawnRequest,
 ) -> Result<Spawned, String> {
-    // A spawn hook is an external process with side effects of its own, so a
-    // spawn that validation will refuse must not trigger it. When a hook is
-    // declared, the cheap validation runs first against a lock-free snapshot:
-    // an invalid name, harness or collision is rejected before the plugin
-    // sees the request. The authoritative check-then-create sequence under the
-    // flock below is unchanged; this pre-check only decides whether to call
-    // the hook at all.
-    if !request.pending && request.hook_args.is_none() && spawn_hook_declared(cfg, &request) {
-        let name = request.name.trim();
-        check_name(name)?;
-        resolve_harness(cfg, &request.harness, &request.model)?;
-        let session = session_name(cfg, &session_slug(name, 36));
-        check_spawn_collisions(&crate::registry::list(root)?, name, &session)?;
-        if tmux.has_session(&session) {
-            return Err(format!(
-                "tmux session `{}` already exists but is not tracked; close it or choose another name",
-                display_safe(&session, false)
-            ));
-        }
-    }
-    // The spawn hook is an external process: it runs before the flock, so a
-    // slow plugin can never queue the registry behind it. A caller that ran it
-    // earlier (restart before the kill) hands the answer over so it is not
-    // run twice. A pending worker is only a record: the hook belongs to the
-    // real launch, so `approve` runs it once instead of here and again there.
-    let hook_args = if request.pending {
-        None
-    } else {
-        match request.hook_args.take() {
-            Some(args) => Some(args),
-            None => spawn_hook_args_for(cfg, root, tmux.socket(), &request)?,
-        }
-    };
     // Serialise the check-then-create sequence: two concurrent spawns of the
     // same name would otherwise both pass the duplicate check.
     let lock = crate::registry::lock(root)?;
@@ -72,13 +39,13 @@ pub fn spawn(
     // registry three times, which was 170 ms of a 360 ms spawn at 1000
     // workers.
     let existing = crate::registry::list(root)?;
-    spawn_with_existing(root, cfg, tmux, request, &existing, lock, hook_args)
+    spawn_with_existing(root, cfg, tmux, request, &existing, lock)
 }
 
 /// The body of `spawn`, over a registry snapshot the caller already holds.
 ///
 /// The caller passes the lock it took before the listing; the body drops it at
-/// the same three points `spawn` always did, so neither the mcp hook nor the
+/// the same three points `spawn` always did, so neither the MCP wiring nor the
 /// launch ever runs under the flock. `spawn_team` lists again under each
 /// member's lock before calling this, so the snapshot is fresh at the moment
 /// the collision check runs.
@@ -89,7 +56,6 @@ pub(crate) fn spawn_with_existing(
     request: SpawnRequest,
     existing: &[Worker],
     lock: crate::registry::RegistryLock,
-    hook_args: Option<Vec<String>>,
 ) -> Result<Spawned, String> {
     let name = request.name.trim();
     check_name(name)?;
@@ -187,15 +153,14 @@ pub(crate) fn spawn_with_existing(
         });
     }
 
-    // `hooks.mcp` is an external process: it must not run under the flock, or
-    // a slow plugin queues every registry writer behind it. The lock goes for
+    // The MCP wiring is an external process: it must not run under the flock,
+    // or a slow setup queues every registry writer behind it. The lock goes for
     // the wiring and comes back for the record, and the collisions are
     // re-checked under it so the check-then-create sequence stays one
     // transaction.
     drop(lock);
-    let mcp = crate::mcpconfig::setup_for(
+    let mcp = crate::mcpconfig::setup_in(
         root,
-        cfg,
         &harness.name,
         name,
         &parent,
@@ -206,7 +171,7 @@ pub(crate) fn spawn_with_existing(
     let lock = crate::registry::lock(root)?;
     let existing = crate::registry::list(root)?;
     check_spawn_collisions(&existing, name, &session)?;
-    let mut plan = kind.driver().spawn_plan(&crate::harness::HarnessCtx {
+    let plan = kind.driver().spawn_plan(&crate::harness::HarnessCtx {
         worker: name,
         parent: &parent,
         root,
@@ -217,12 +182,6 @@ pub(crate) fn spawn_with_existing(
         resume: request.resume,
         fresh: request.fresh,
     })?;
-    // A plugin named after the harness adds arguments to the launch argv: the
-    // driver's own flags (`--session-dir`, `--socket`) must survive, or a
-    // resumed worker would not find its session.
-    if let Some(args) = hook_args {
-        plan.args.extend(args);
-    }
     let command_args = [mcp.args.clone(), plan.args].concat();
     let prime_file_text = prime_session_file
         .as_ref()

@@ -63,11 +63,11 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | Module | ~Lines | Owns | Read when |
 |---|---:|---|---|
 | `src/main.rs` | 65 | crate root: `mod` declarations + `main`; all CLI logic lives in `cli/` | adding a module, or the top-level entry |
-| `src/cli/` | 711 | argv, global options, dispatch, socket resolution, `plugin_cli`, `resolve_root` | adding or changing a command, flag, or top-level flow |
+| `src/cli/` | 711 | argv, global options, dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
 | `src/commands/` | 3841 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install | changing what a CLI command does after dispatch |
 | `src/help/` | 1141 | the static help pages and `command_help` path map; they answer before config loads | adding a command's `--help`, or fixing what an option list promises |
 | `src/skill.rs` | 53 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
-| `src/dashboard/` | 1156 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw, panels | changing what a tick does or how the list is refreshed |
+| `src/dashboard/` | 1156 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw | changing what a tick does or how the list is refreshed |
 | `src/tui/` | 3914 | dashboard `App` state, `handle_key` (`keys`), filter/tree/state, and `tui/paint/` (compose/paint, rows, overlays) | changing keys, state, screen flow, layout or styling |
 | `src/term/` | 875 | raw `/dev/tty`: ioctl size, `poll` wait, key parser, ANSI/width handling | changing terminal input and output |
 | `src/worker/` | 5334 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; lock-free send for a read-only caller; caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
@@ -78,9 +78,8 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/harness/` | 1175 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source, task delivery, login marker | adding a built-in harness or changing what one of them needs at launch |
 | `src/mcp/` | 1737 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
 | `src/feedback/` | 462 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
-| `src/mcpconfig/` | 3544 | the per-harness wiring bodies (`*_setup`, `install_for`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
+| `src/mcpconfig/` | 3544 | the per-harness wiring bodies (`*_setup`, `install_for_kind`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy/` | 541 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
-| `src/plugin/` | 1150 | the plugin contract: manifest model (`Plugin`, `Kind`, `Hooks`), validation, and the global-then-project on-disk load order | adding or changing a plugin, hook, or manifest field |
 | `src/lock/` | 691 | `mx lock`: a named, N-token advisory lock with a FIFO wait queue over `flock`ed slots under `.mx/locks/` | changing lock acquisition, release, or the `mx lock` surface |
 | `src/inbox/` | 1532 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor, path-safe channel names | changing worker reporting or cursor semantics |
 | `src/messages/` | 1381 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a read-only sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
@@ -128,7 +127,6 @@ module should import `main`. A few intentional cross-edges exist (`config`
 | Change Prime | `src/prime/` | `docs/prime-sessions.md` | prime tests |
 | Add a logged failure or warning | `src/log.rs` `error`/`warning` | the failing call site in `src/commands/`, `src/mcp/`, `src/worker/` | the log integration test |
 | Change install/wiring | `src/mcpconfig/` | help text; never test against real global config (`mx install`, `mx mcp install`) | mcpconfig tests |
-| Add or change a plugin, hook, or manifest field | `src/plugin/` | the dashboard plugin panels in `src/tui/`/`src/tui/paint/` | plugin tests |
 | Change `mx lock` or advisory locking | `src/lock/` | the call site that needs the lock | lock tests |
 
 ## The dashboard

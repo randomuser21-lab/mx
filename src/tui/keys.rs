@@ -52,7 +52,6 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         Screen::New(_) => handle_new_form_key(app, key, form_visible),
         Screen::Log => handle_log_key(app, key),
         Screen::Help => handle_help_key(app, key),
-        Screen::Panels => handle_panels_key(app, key),
     }
 }
 
@@ -144,10 +143,6 @@ fn handle_browse_key(app: &mut App, key: Key) -> Option<Action> {
             .workers
             .get(app.selected)
             .map(|a| Action::Status(a.name.to_string(), "done".to_string())),
-        Key::Char('p') => {
-            app.screen = Screen::Panels;
-            None
-        }
         Key::Char('P') => app
             .workers
             .get(app.selected)
@@ -383,12 +378,4 @@ fn handle_help_key(app: &mut App, key: Key) -> Option<Action> {
         }
         _ => None,
     }
-}
-
-/// Keys on the panels overlay: any dismiss key closes it, none may quit.
-fn handle_panels_key(app: &mut App, key: Key) -> Option<Action> {
-    if matches!(key, Key::Esc | Key::Char('p') | Key::Char('q') | Key::CtrlC) {
-        app.screen = Screen::Browse;
-    }
-    None
 }

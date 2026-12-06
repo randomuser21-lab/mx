@@ -23,7 +23,7 @@ pub use paths::{
     config_dir, global_config_path, home_dir, project_config_path, project_state_dir,
     project_store_dir, runtime_dir, shorten_path, socket_dir, state_home, uid, which,
 };
-pub use sanitize::{display_safe, display_safe_into, sanitize_terminal_text};
+pub use sanitize::{display_safe, sanitize_terminal_text};
 pub use shell::{first_token, shell_quote};
 pub use slug::{fnv1a, slugify, truncate_slug};
 pub use time::{human_age, now_secs, parse_rfc3339_secs};

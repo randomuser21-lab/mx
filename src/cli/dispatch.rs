@@ -2,7 +2,6 @@
 //! that must survive a broken config, and the main dispatch after config load.
 
 use super::globals::{extract_globals, Globals, SAFE_COMMANDS, SAFE_WORKER_SUBCOMMANDS};
-use super::plugin_cli::plugin_cli;
 use super::resolve_root::resolve_root;
 use super::socket::socket_for;
 use crate::commands::{
@@ -19,7 +18,7 @@ use crate::help::{
     MCP_HELP, ORCHESTRATOR_SKILL_HELP,
 };
 use crate::tmux::Tmux;
-use crate::{log, master, mcp, plugin, skill, util};
+use crate::{log, master, mcp, skill, util};
 
 pub fn run(args: Vec<String>) -> Result<i32, String> {
     if args.is_empty() {
@@ -58,7 +57,7 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
         return Ok(0);
     }
     // `mx --root DIR help [COMMAND]` is the help page, not a verb: the
-    // catch-all below would read `help` as a plugin or an external command.
+    // catch-all below would read `help` as an external command.
     if rest.first().is_some_and(|a| a == "help") {
         let page = command_help(&command_path(&rest[1..])).unwrap_or_else(|| HELP.to_string());
         print!("{}", page);
@@ -138,15 +137,6 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
                 enforce_worker_policy(&root, "install", &[])?;
                 return cmd_install(&root, &rest[1..]);
             }
-            // `plugins validate` and the bare usage form read no config: answer
-            // before Config::load, or the manifest that breaks the load is the
-            // one it cannot validate.
-            "plugins" | "plugin"
-                if !matches!(rest.get(1).map(String::as_str), Some("list" | "show")) =>
-            {
-                enforce_worker_policy(&root, "plugins", &rest[1..])?;
-                return plugin_cli(&root, &rest[1..]);
-            }
             // The playbook is baked into the binary, not read from the project:
             // a broken config must not hide the guidance, and every harness
             // reaches the same text through the same command.
@@ -186,10 +176,6 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
             cmd_restore(&root, &cfg)
         }
         "config" => cmd_config(&root, &cfg),
-        "plugins" | "plugin" => {
-            enforce_worker_policy(&root, "plugins", tail)?;
-            plugin_cli(&root, tail)
-        }
         "models" => cmd_models(&cfg, tail),
         // The objective document is shared state: rewriting it mid-flight
         // would move the goal under a team that already read it. It belongs
@@ -310,9 +296,8 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
             if tail.first().is_some_and(|c| c == "install") {
                 enforce_worker_policy(&root, "install", &[])?;
                 // A harness whose binary is not on PATH is reported `missing` and
-                // never wired: the plugin-aware setup already refused to run its
-                // hooks (that would write a user-level file for a harness that
-                // cannot run), so `ready` below means real wiring.
+                // never wired (that would write a user-level file for a harness
+                // that cannot run), so `ready` below means real wiring.
                 cmd_mcp_install(&root, &cfg)?;
                 Ok(0)
             } else if let Some(other) = unknown_mcp_arg(tail) {
@@ -351,40 +336,6 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
             Ok(0)
         }
         other => {
-            // A configured plugin that adds a verb runs here, with the tail
-            // passed through untouched: the plugin owns its own argv. A
-            // disabled plugin is inert, so it must not answer either.
-            if let Some(found) = cfg
-                .plugins
-                .plugins
-                .iter()
-                .find(|p| p.enabled && p.name == other)
-            {
-                let runs = found.kind == plugin::Kind::Cli
-                    || (found.kind == plugin::Kind::Hook && !found.command.is_empty());
-                if runs {
-                    let mut command = std::process::Command::new(&found.command[0]);
-                    command.args(found.command[1..].iter()).args(tail);
-                    return command
-                        .status()
-                        .map(|status| status.code().unwrap_or(1))
-                        .map_err(|e| {
-                            format!(
-                                "could not run plugin `{}`: {}",
-                                util::display_safe(other, false),
-                                util::display_safe(&e.to_string(), false)
-                            )
-                        });
-                }
-            }
-            // Second barrier: loading already refuses a plugin named after a
-            // core verb, so this only fires for a registry built another way.
-            if plugin::PROTECTED_VERBS.contains(&other) {
-                return Err(format!(
-                    "verb `{}` is part of the core",
-                    util::display_safe(other, false)
-                ));
-            }
             // An external `mx-<verb>` on PATH is the last extension point.
             if let Some(bin) = util::which(&format!("mx-{}", other)) {
                 let status = std::process::Command::new(bin).args(tail).status().map_err(|e| {
@@ -396,28 +347,11 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
                 })?;
                 return Ok(status.code().unwrap_or(1));
             }
-            let mut message = format!(
+            Err(format!(
                 "unknown command `{}`\n\n{}",
                 util::display_safe(other, false),
                 HELP
-            );
-            // Only plugins dispatch can actually run: a panel/tool/harness or
-            // a command-less hook is not a verb, so naming it is a dead end.
-            let configured: Vec<&str> = cfg
-                .plugins
-                .plugins
-                .iter()
-                .filter(|p| {
-                    p.enabled
-                        && (p.kind == plugin::Kind::Cli
-                            || (p.kind == plugin::Kind::Hook && !p.command.is_empty()))
-                })
-                .map(|p| p.name.as_str())
-                .collect();
-            if !configured.is_empty() {
-                message.push_str(&format!("\n(configured plugins: {})", configured.join(", ")));
-            }
-            Err(message)
+            ))
         }
     }
 }

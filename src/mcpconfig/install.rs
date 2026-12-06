@@ -1,10 +1,8 @@
 //! `mx install <harness>`: write the integration into the harness's own
 //! configuration so `mx` is available without launching through mx. Each arm
-//! is idempotent and appends the project instructions file; the plugin-aware
-//! [`install_for`] lets an `install` hook take over.
+//! is idempotent and appends the project instructions file.
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
 use crate::util::{atomic_write, display_safe};
 
 use super::capabilities::{enabled_tools_toml, prompt_note, write_instructions, TOOL_TIMEOUT_SEC};
@@ -247,33 +245,4 @@ pub(crate) fn install_for_kind(
             crate::util::display_safe(&name.to_ascii_lowercase(), false)
         )),
     }
-}
-
-/// The plugin-aware entry `mx install` uses: a `tool` or `harness` plugin
-/// named after the harness with an `install` hook runs it instead of the
-/// built-in wiring. Any other kind is ignored, the way [`setup_for`](super::setup_for)
-/// ignores it: a panel or a `cli` plugin has no business rewiring a harness.
-pub fn install_for(root: &Path, cfg: &Config, harness: &str) -> Result<Vec<PathBuf>, String> {
-    let plugin = cfg.plugins.get(harness).filter(|p| {
-        p.enabled
-            && matches!(
-                p.kind,
-                crate::plugin::Kind::Tool | crate::plugin::Kind::Harness
-            )
-            && p.hooks.install.is_some()
-    });
-    if let Some(plugin) = plugin {
-        let argv = plugin.hooks.install.as_ref().expect("filtered above");
-        // Inherit stdio so the user sees the hook's output, bounded by the 5 s
-        // timeout so a wedged install hook cannot hang `mx install`.
-        crate::worker::run_hook_inherit(argv, root).map_err(|e| {
-            format!(
-                "install hook `{}`: {}",
-                display_safe(&argv[0], false),
-                e
-            )
-        })?;
-        return Ok(vec![]);
-    }
-    install_into_harness(root, harness)
 }

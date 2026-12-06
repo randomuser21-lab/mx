@@ -1,4 +1,3 @@
-use crate::backend::Backend;
 use crate::config::Config;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -260,21 +259,13 @@ pub fn spawn_team(
     } else {
         for request in requests {
             let name = request.name.trim().to_string();
-            // The hook runs before the per-member lock, exactly as in `spawn`.
-            let hook_args = match spawn_hook_args_for(cfg, root, tmux.socket(), &request) {
-                Ok(args) => args,
-                Err(e) => {
-                    launch.failed.push((name, e));
-                    continue;
-                }
-            };
             // Re-list under each member's lock: the pre-flight listing is
             // seconds old by the time a batch reaches the last member, and a
             // concurrent spawn in that gap must not slip through the
-            // collision check. The hook already ran above, outside the lock.
+            // collision check.
             let result = crate::registry::lock(root).and_then(|lock| {
                 let existing = crate::registry::list(root)?;
-                spawn_with_existing(root, cfg, tmux, request, &existing, lock, hook_args)
+                spawn_with_existing(root, cfg, tmux, request, &existing, lock)
             });
             match result {
                 Ok(spawned) => launch.created.push(spawned),
