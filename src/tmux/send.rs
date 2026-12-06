@@ -83,12 +83,18 @@ impl Tmux {
                 })?;
             if let Some(mut stdin) = child.stdin.take() {
                 use std::io::Write;
-                stdin.write_all(text.as_bytes()).map_err(|e| {
-                    format!(
+                if let Err(e) = stdin.write_all(text.as_bytes()) {
+                    // The child (tmux load-buffer) is still running; reap it so
+                    // a failed write does not leave a zombie in this long-lived
+                    // process. Drop stdin first so the child sees a closed pipe.
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
                         "cannot write tmux buffer: {}",
                         crate::util::display_safe(&e.to_string(), false)
-                    )
-                })?;
+                    ));
+                }
             }
             let loaded = child.wait_with_output().map_err(|e| {
                 format!(
