@@ -1,0 +1,140 @@
+use std::process::Output;
+use std::time::Duration;
+
+use super::Tmux;
+
+/// Upper bound on a single tmux subcommand. A wedged or absent server must
+/// surface as an error, not block the dashboard's refresh thread forever.
+const TMUX_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sanitized stderr of a failed tmux call. Every fallible method reports
+/// through this one pipe so untrusted server text stays sanitized.
+pub(super) fn stderr_of(out: &Output) -> String {
+    crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
+}
+
+/// Read one child pipe to EOF on its own thread, so a command that writes more
+/// than the ~64 KiB pipe buffer cannot wedge itself on a full pipe. The bytes
+/// arrive on the returned channel.
+fn spawn_reader<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// Collect a reader thread's bytes, waiting at most 200 ms. On timeout the
+/// thread is left to finish on its own (the child is already gone, so its pipe
+/// is closed and the read returns); we just stop waiting for it.
+fn collect(rx: std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    rx.recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default()
+}
+
+/// Drive an already-spawned child to completion under [`TMUX_TIMEOUT`],
+/// draining stdout and stderr concurrently while polling. A wedged server is
+/// killed at the deadline; a child emitting more than a pipe buffer is read
+/// without being killed.
+pub(super) fn drive(mut child: std::process::Child) -> Result<Output, String> {
+    let stdout_rx = spawn_reader(child.stdout.take());
+    let stderr_rx = spawn_reader(child.stderr.take());
+    // Bound every round-trip: a wedged server must not hang the caller
+    // forever. Poll instead of a blocking `wait_with_output` so the child
+    // can be killed at the deadline while the reader threads drain the pipes.
+    let deadline = std::time::Instant::now() + TMUX_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                return Err(format!(
+                    "tmux timed out after {}s",
+                    TMUX_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                return Err(format!(
+                    "cannot wait for tmux: {}",
+                    crate::util::display_safe(&e.to_string(), false)
+                ));
+            }
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: collect(stdout_rx),
+        stderr: collect(stderr_rx),
+    })
+}
+
+/// Parse the `major.minor` out of a `tmux -V` line such as `tmux 3.8`.
+/// `None` when the line does not carry a parseable version.
+fn parse_version(raw: &str) -> Option<(u32, u32)> {
+    let (major, minor, _) = crate::util::parse_version(raw)?;
+    Some((major, minor))
+}
+
+impl Tmux {
+    pub fn available(&self) -> bool {
+        self.version_string().is_some()
+    }
+
+    /// The raw `-V` output, probed once per handle and cached. `None` when the
+    /// binary could not be run or answered a non-zero status, which is exactly
+    /// what `available()` reports as "no tmux".
+    fn version_string(&self) -> Option<&str> {
+        self.version
+            .get_or_init(|| {
+                self.run(["-V"])
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            })
+            .as_deref()
+    }
+
+    /// `(major, minor)` of the server, parsed once from `-V`. `None` when the
+    /// version could not be read or parsed.
+    fn version(&self) -> Option<(u32, u32)> {
+        parse_version(self.version_string()?)
+    }
+
+    /// Whether `capture-pane -a` (the alternate screen) is worth a fallback
+    /// probe on this server. tmux 3.8 returns an empty grid for `-a` on
+    /// several full-screen harnesses, so the second fork buys nothing there;
+    /// an unknown version keeps the fallback rather than risk a blank read.
+    pub(super) fn alternate_capture_reliable(&self) -> bool {
+        self.version().map_or(true, |(major, minor)| !matches!((major, minor), (3, 8)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drive;
+
+    #[test]
+    fn large_output_is_drained_without_killing_the_child() {
+        // 200 KiB is well past the ~64 KiB pipe buffer: a post-exit drain would
+        // block the child on a full pipe and the deadline would kill it.
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("head -c 204800 /dev/zero; echo done 1>&2")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = drive(child).expect("large output must not time out");
+        assert!(out.status.success(), "child was killed: {out:?}");
+        assert_eq!(out.stdout.len(), 204800, "stdout was truncated");
+        assert_eq!(out.stderr, &b"done\n"[..], "stderr was truncated");
+    }
+}
