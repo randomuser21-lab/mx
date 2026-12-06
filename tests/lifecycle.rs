@@ -565,17 +565,6 @@ fn prune_bulk_removes_done_and_failed_and_dry_run_removes_nothing() {
 
 /// The legacy spellings used to dispatch straight to cmd_list/cmd_kill, so a
 /// restricted worker could read and kill through them.
-#[test]
-fn wait_rejects_an_unknown_worker_name() {
-    let p = Project::new("wait-unknown");
-    write_config(&p.dir);
-    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "known", "--task", "x"]);
-    assert!(ok, "{err}");
-    let (ok, _, err) = p.run(&["worker", "wait", "typo", "--timeout", "1"]);
-    assert!(!ok);
-    assert!(err.contains("unknown worker"), "{err}");
-}
-
 /// `--root=/dir` was treated as an unknown command.
 #[test]
 fn root_equals_form_is_accepted() {

@@ -548,13 +548,20 @@ fn opencode_worker_in_another_directory_gets_its_own_config() {
     assert!(!p.dir.join("opencode.json").exists());
 }
 
+/// The static `install --help` page names every harness and the file it writes,
+/// so an agent can discover the wiring without loading config.
 #[test]
-fn install_help_names_opencode() {
-    let p = Project::new("opencode-help");
+fn install_help_names_every_harness() {
+    let p = Project::new("install-help");
     let (ok, out, err) = p.run(&["install", "--help"]);
     assert!(ok, "{err}");
-    assert!(out.contains("opencode"), "{out}");
-    assert!(out.contains("opencode.json"), "{out}");
+    for (harness, file) in [
+        ("opencode", "opencode.json"),
+        ("unharnessed", ".unharnessed/settings.json"),
+    ] {
+        assert!(out.contains(harness), "{harness} missing from:\n{out}");
+        assert!(out.contains(file), "{file} missing from:\n{out}");
+    }
 }
 
 /// Unharnessed reads project MCP servers from `.unharnessed/settings.json`,
@@ -637,14 +644,7 @@ fn unharnessed_spawn_bakes_identity_and_resumes_its_session() {
     );
 }
 
-#[test]
-fn install_help_names_unharnessed() {
-    let p = Project::new("unharnessed-help");
-    let (ok, out, err) = p.run(&["install", "--help"]);
-    assert!(ok, "{err}");
-    assert!(out.contains("unharnessed"), "{out}");
-    assert!(out.contains(".unharnessed/settings.json"), "{out}");
-}
+
 
 
 /// The positive counterpart to the missing-harness test: a harness whose binary
