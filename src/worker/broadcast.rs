@@ -137,8 +137,8 @@ pub fn broadcast(
             continue;
         }
         let socket = tmux_for(w).socket;
-        if !live_panes.contains_key(&socket) {
-            let listed = Tmux::new(&socket)
+        if let std::collections::hash_map::Entry::Vacant(e) = live_panes.entry(socket) {
+            let listed = Tmux::new(e.key())
                 .panes_state()
                 .map(|rows| {
                     rows.into_iter()
@@ -146,7 +146,7 @@ pub fn broadcast(
                         .collect()
                 })
                 .unwrap_or_default();
-            live_panes.insert(socket, listed);
+            e.insert(listed);
         }
     }
     for w in all {
@@ -157,7 +157,7 @@ pub fn broadcast(
         let socket = tmux_for(&w).socket;
         let live = live_panes
             .get(&socket)
-            .is_some_and(|rows| rows.iter().any(|(session, up)| *up && &**session == &*w.session));
+            .is_some_and(|rows| rows.iter().any(|(session, up)| *up && **session == *w.session));
         if !live {
             failed.push(format!("{}: not running", w.name));
         } else {

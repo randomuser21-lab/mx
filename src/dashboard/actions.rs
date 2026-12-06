@@ -67,7 +67,7 @@ fn handle_action(
                 .cloned();
             let target = worker
                 .as_ref()
-                .map(|w| crate::worker::tmux_for(w))
+                .map(crate::worker::tmux_for)
                 .unwrap_or_else(|| tmux.clone());
             // The preview is gone: attaching is now the moment a worker counts
             // as read, so its unread badge clears here (keyed by record name,

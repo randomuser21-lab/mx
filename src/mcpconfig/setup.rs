@@ -50,6 +50,7 @@ pub fn setup_in(
 /// `codex`, or the built-in `setup_in` for `none`/absent), then the hook argv
 /// runs with the worker context on stdin. Without such a plugin this is
 /// `setup_in` unchanged.
+#[allow(clippy::too_many_arguments)] // distinct worker-context params; grouping would be artificial
 pub fn setup_for(
     root: &Path,
     cfg: &Config,

@@ -294,7 +294,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     // re-parse the registry it already holds.
     let worker = workers
         .iter()
-        .find(|w| &*w.name == name)
+        .find(|w| *w.name == name)
         .ok_or_else(|| format!("unknown worker '{}'", util::display_safe(&name, false)))?;
     if let Some(allowed) = &scope {
         if !allowed.contains(&*worker.name) {

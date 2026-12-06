@@ -152,7 +152,7 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
     // questions: `subtree_from` walks the records this call already parsed
     // instead of re-reading the store, so `children` parses the registry once.
     let all = registry::list(root)?;
-    if !all.iter().any(|w| &*w.name == parent) {
+    if !all.iter().any(|w| *w.name == parent) {
         return Err(format!(
             "unknown worker `{}`",
             util::display_safe(&parent, false)

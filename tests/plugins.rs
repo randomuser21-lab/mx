@@ -293,7 +293,7 @@ fn a_plugin_named_after_a_core_verb_is_refused_at_load() {
         "spawn",
         &format!(
             "name = \"spawn\"\nkind = \"cli\"\ndescription = \"refuse\"\ncommand = [\"touch\", \"{}\"]\n",
-            marker.display().to_string()
+            marker.display()
         ),
     );
 

@@ -185,14 +185,14 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             // concurrent save/spawn/kill is never clobbered.
             let direct = workers_dir(root).join(format!("{}.json", file_stem(&w.name)));
             let record_path = match read_worker(&direct) {
-                Ok(live) if &*live.name == &*w.name => direct,
+                Ok(live) if *live.name == *w.name => direct,
                 _ => {
                     if scan.is_none() {
                         scan = super::list(root).ok();
                     }
                     let target = scan
                         .as_ref()
-                        .and_then(|workers| workers.iter().find(|a| &*a.name == &*w.name));
+                        .and_then(|workers| workers.iter().find(|a| *a.name == *w.name));
                     match target {
                         Some(target) => {
                             workers_dir(root).join(format!("{}.json", file_stem(&target.name)))
@@ -220,7 +220,7 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             // or removed it. Match identity (created + session) against the
             // snapshot, as `restart_with` and `adopt_prime_identities` do.
             let live = match read_worker(&record_path) {
-                Ok(live) if &*live.name == &*w.name => live,
+                Ok(live) if *live.name == *w.name => live,
                 // Gone or replaced since location: keep the channel for the
                 // pass that holds the fresh record rather than risk a wrong
                 // write.

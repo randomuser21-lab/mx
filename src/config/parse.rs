@@ -46,7 +46,7 @@ fn parse_inner(content: &str, allow_root_keys: bool) -> Result<Layer, String> {
         }
         if let Some((start_line, mut joined)) = pending.take() {
             joined.push(' ');
-            joined.push_str(&line);
+            joined.push_str(line);
             if bracket_depth(&joined) > 0 {
                 pending = Some((start_line, joined));
             } else {
@@ -60,7 +60,7 @@ fn parse_inner(content: &str, allow_root_keys: bool) -> Result<Layer, String> {
         if line.starts_with('[') {
             // The header ends at the first `]` outside a quoted name; text after
             // it is ignored, so `[general] junk` is a valid section header.
-            let end = section_end(&line)
+            let end = section_end(line)
                 .ok_or_else(|| format!("line {}: unterminated section", line_no))?;
             let inner = line[1..end].trim();
             if inner == "general" {

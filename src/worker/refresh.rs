@@ -5,6 +5,15 @@ use crate::util::display_safe;
 use std::path::Path;
 use super::*;
 
+/// Per-socket pane liveness snapshot: socket -> session -> is-alive.
+type PaneSnapshot = std::collections::HashMap<String, std::collections::HashMap<Box<str>, Pane>>;
+/// Full refresh result: warning, per-worker activity, and the pane snapshot.
+type RefreshFull = (
+    Option<String>,
+    std::collections::HashMap<String, u64>,
+    PaneSnapshot,
+);
+
 /// Recompute statuses from tmux snapshots and, when a config is given, the
 /// Prime daemon roster. The CLI, the dashboard and the MCP server all call
 /// this, so the same record does not read "running" on one surface and
@@ -27,11 +36,7 @@ pub(crate) fn refresh_statuses_full(
     cfg: Option<&Config>,
     workers: &mut [Worker],
     complete: bool,
-) -> (
-    Option<String>,
-    std::collections::HashMap<String, u64>,
-    std::collections::HashMap<String, std::collections::HashMap<Box<str>, Pane>>,
-) {
+) -> RefreshFull {
     use std::collections::{HashMap, HashSet};
     // A worker may report through a writable status channel when its record
     // is read-only to it. Merge those reports before computing anything.
@@ -64,7 +69,7 @@ pub(crate) fn refresh_statuses_full(
                 if tmux_warning.is_none() {
                     tmux_warning = Some(format!(
                         "tmux sessions on `{}` unavailable: {}",
-                        display_safe(&socket, false),
+                        display_safe(socket, false),
                         display_safe(&e, false)
                     ));
                 }

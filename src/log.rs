@@ -175,6 +175,7 @@ fn append_limited(path: &Path, line: &str, limit: u64) {
     // every process serialises on the same inode regardless of the rotation.
     let lock = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(lock_path(path));
     if let Ok(ref file) = lock {
