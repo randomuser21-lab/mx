@@ -36,7 +36,7 @@ pub use width::{
 
 /// A temp directory that removes itself when it is dropped.
 ///
-/// Unit tests run on every `cargo test`, so a test that leaks a directory per
+/// Unit tests run on every `forge test`, so a test that leaks a directory per
 /// run fills `/tmp` with megabytes within a week. The drop guard removes the
 /// directory on every exit path, a panicking assertion included — a cleanup
 /// call at the end of the test body does not.

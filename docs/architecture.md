@@ -74,7 +74,7 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/tmux/` | 1171 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint; `impl Backend for Tmux` | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/config/` | 1933 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, built-in harnesses | adding an arg, placeholder, or config key |
 | `src/harness/` | 2671 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, MCP wiring, `mx install`, login marker) + the `BUILTINS` registry; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
-| `src/mcp/` | 1893 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
+| `src/mcp/` | 1988 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
 | `src/feedback/` | 467 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
 | `src/mcpconfig/` | 961 | the per-harness wiring bodies (`*_setup`, `install_for_kind`) the drivers call, the `capabilities/` submodule (tool inventory, brief, the instructions block in `AGENTS.md`/`CLAUDE.md`), extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy/` | 545 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
@@ -428,7 +428,8 @@ map. Do not open a 2000-line file whole to find one function.
 - `docs/dev-workflow.md` - worktree loop, local binary, no global install,
   exploration budget, cleanup.
 - `docs/agent-tools.md` - every tool and capability a worker and its children
-  have: the eleven mx tools, per-harness wiring, identity env, tool policy.
+  have: the twelve mx tools (eleven gated plus `report_feedback`), per-harness wiring,
+  identity env, tool policy.
 - `docs/mcp-tool-design-research.md` - the 2026 MCP tool-design recommendations
   (annotations, schemas, results, errors) and how mx applies them.
 - `docs/sharp-edges.md` - verified gotchas: CLI parsing, tmux matching, slugs,

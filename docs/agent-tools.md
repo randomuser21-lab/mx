@@ -13,7 +13,7 @@ Three layers stack in every harness started by `mx worker spawn`:
 2. **The twelve mx tools** (eleven gated plus the always-on `report_feedback`): `spawn_worker`, `spawn_team`, `wait_workers`,
    `list_workers`, `list_models`, `read_worker`, `message_worker`,
    `message_parent`, `message_children`, `message_objective`,
-   `set_worker_status`), delivered
+   `set_worker_status`, delivered
    per harness as MCP tools or, for OMP, as in-process tools — plus the
    always-available `report_feedback` tool described below.
 3. **The `mx` CLI**, which the harness can also run from a shell. A restricted

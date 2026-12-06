@@ -6,7 +6,7 @@ name: CI
 # logged argv), so it needs no real tmux or harness.
 #
 # Compilation is the bottleneck on the dev box, so the local loop iterates
-# with `cargo check`; CI is where the expensive `clippy --all-targets` and
+# with `forge check`; CI is where the expensive `clippy --all-targets` and
 # full `test` pass belong.
 on:
   push:

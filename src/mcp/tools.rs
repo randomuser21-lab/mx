@@ -211,7 +211,7 @@ impl Server {
         // A channel read reports the record's own status line and never
         // touches the pane, so the tmux probe is pure cost there.
         if inbox_flag || messages_flag {
-            return self.read_channel(args, &a, inbox_flag).map(|t| (t, None));
+            return self.read_channel(args, &a, inbox_flag);
         }
         // Refresh before reporting: the registry record alone said
         // "running" for a dead or vanished session, so a client
@@ -236,7 +236,7 @@ impl Server {
                 ))
             }
         };
-        let output = if target.has_session(&a.session) {
+        let captured = if target.has_session(&a.session) {
             crate::util::sanitize_terminal_text(&target.capture(&a.session, cap)?)
         } else {
             return Err(format!(
@@ -245,7 +245,13 @@ impl Server {
                 a.status_label()
             ));
         };
-        let truncated = output.lines().count() >= cap;
+        // `capture` returns up to `cap` history lines plus the visible pane, so
+        // trim to the last `cap` lines and report truncation honestly: true iff
+        // lines were actually dropped.
+        let captured_lines: Vec<&str> = captured.lines().collect();
+        let truncated = captured_lines.len() > cap;
+        let start = captured_lines.len().saturating_sub(cap);
+        let output = captured_lines[start..].join("\n");
         let mut text = worker_text(&a.name, &a.harness, a.status_label(), &a.task, &output);
         if truncated {
             text.push_str(&format!(
@@ -279,7 +285,7 @@ impl Server {
         args: Option<&[(String, Value)]>,
         a: &registry::Worker,
         inbox: bool,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<String>), String> {
         // A channel is scoped to the caller's own subtree, the same set the
         // CLI's `mx worker inbox` and `mx worker messages` use: the outbox is
         // where a worker files its reports and the message log is how its
@@ -319,13 +325,30 @@ impl Server {
         for warning in &outcome.warnings {
             crate::log::warning(tag, warning);
         }
-        Ok(format!(
+        let cursor_json = outcome
+            .cursor
+            .clone()
+            .map(|c| registry::json_string(&c))
+            .unwrap_or_else(|| "null".to_string());
+        let channel = if inbox { "inbox" } else { "messages" };
+        let structured = format!(
+            "{{\"name\":{},\"harness\":{},\"status\":{},\"task\":{},\"channel\":{},\"cursor\":{},\"lines\":{}}}",
+            registry::json_string(&a.name),
+            registry::json_string(&a.harness),
+            registry::json_string(a.status_label()),
+            registry::json_string(&a.task),
+            registry::json_string(channel),
+            cursor_json,
+            outcome.lines_json()
+        );
+        let text = format!(
             "{}\n{}: {}\nCursor: {}\n\n{}",
             worker_header(&a.name, &a.harness, a.status_label(), &a.task),
             label,
             crate::util::display_safe(&outcome.path.display().to_string(), false),
             outcome.cursor.clone().unwrap_or_else(|| "null".to_string()),
             outcome.lines_json()
-        ))
+        );
+        Ok((text, Some(structured)))
     }
 }

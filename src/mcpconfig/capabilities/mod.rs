@@ -50,7 +50,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "list_workers",
-        "`list_workers(objective?, parent?)` — list the workers with their status, harness, session and parent, as JSON.",
+        "`list_workers(objective?, parent?, limit?)` — list the workers with their status, harness, session and parent, as JSON.",
     ),
     (
         "list_models",
@@ -58,7 +58,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "read_worker",
-        "`read_worker(name, inbox?, since?, messages?)` — a worker's current terminal output, or with `inbox:true` the result lines it reported (each line returned once), or with `messages:true` what you sent it.",
+        "`read_worker(name, inbox?, since?, messages?, response_format?)` — a worker's current terminal output, or with `inbox:true` the result lines it reported (each line returned once), or with `messages:true` what you sent it.",
     ),
     (
         "message_worker",

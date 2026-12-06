@@ -10,7 +10,7 @@ fn spawn_records_the_objective_and_passes_it_in_the_brief() {
         "write",
         "De-risk mx",
         "Goal: simplify worker communication.",
-        "Acceptance: cargo test green.",
+        "Acceptance: forge test green.",
     ]);
     assert!(ok, "{err}");
     assert!(p.dir.join(".mx/objectives/de-risk-mx.md").is_file());

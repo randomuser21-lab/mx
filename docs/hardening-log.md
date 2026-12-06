@@ -56,7 +56,7 @@ and the clippy/doc refresh are noted at the end.
   reader threads without a bound; a lingering helper holding the pipe open hung
   `list`/`status`/`wait`. Joins are bounded and bytes already read survive.
 - **`mx worker children` showed a stale status.** `cmd_children` passed `None` to
-  `refresh_statuses`, skipping approval sweeping and Prime roster adoption.
+  `refresh_statuses`, skipping approval sweeping and roster adoption.
   It threads the loaded config like `cmd_list`.
   (`src/commands/list.rs`)
 

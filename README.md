@@ -5,6 +5,8 @@ A tiny tmux-native home for coding harnesses. `mx` runs isolated worker sessions
 coding agents as a small MCP server, so an agent can spawn, steer and collect
 workers that outlive its own turn.
 
+Built-in harnesses: claude, codex, pi, omp, freepi, opencode, unharnessed.
+
 The binary is dependency-free Rust and builds with [Forge](https://github.com/0xtlt/forge),
 a Cargo wrapper that swaps LLVM for a Rust codegen backend and shares compiled
 crates through a content-addressed store.

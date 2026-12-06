@@ -398,6 +398,25 @@ fn tool_success_envelope_matches_the_three_step_bytes() {
 }
 
 #[test]
+fn tool_success_structured_envelope_matches_the_bytes() {
+    // The structured envelope is assembled in one buffer too, so pin its bytes:
+    // a key-order or spacing slip must fail here. `structured` is raw JSON.
+    assert_eq!(
+        tool_success_structured(
+            &Value::Number("1".to_string()),
+            "hello",
+            "{\"a\":1}",
+            false
+        ),
+        r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello"}],"structuredContent":{"a":1},"isError":false}}"#
+    );
+    assert_eq!(
+        tool_success_structured(&Value::Null, "", "[1,2]", true),
+        r#"{"jsonrpc":"2.0","id":null,"result":{"content":[{"type":"text","text":""}],"structuredContent":[1,2],"isError":true}}"#
+    );
+}
+
+#[test]
 fn list_workers_returns_parseable_json() {
     let root = crate::util::TempRoot::new("mcplist");
     std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
@@ -432,6 +451,12 @@ fn data_tools_return_structured_content() {
     assert!(
         sc.as_object().is_some(),
         "structuredContent must be raw JSON: {response}"
+    );
+    // The text block is still present for old clients.
+    let content = obj_get(result.as_object().unwrap(), "content").unwrap();
+    assert!(
+        matches!(content, Value::Array(a) if !a.is_empty()),
+        "text content block missing: {response}"
     );
 }
 
