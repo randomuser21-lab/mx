@@ -33,6 +33,10 @@ impl Clone for Tmux {
     }
 }
 
+/// Upper bound on a single tmux subcommand. A wedged or absent server must
+/// surface as an error, not block the dashboard's refresh thread forever.
+const TMUX_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Sanitized stderr of a failed tmux call. Every fallible method reports
 /// through this one pipe so untrusted server text stays sanitized.
 fn stderr_of(out: &Output) -> String {
@@ -108,18 +112,59 @@ impl Tmux {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        let output = self
+        use std::io::Read;
+        let mut child = self
             .base()
             .args(args)
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| {
                 format!(
                     "cannot run tmux: {}",
                     crate::util::display_safe(&e.to_string(), false)
                 )
             })?;
-        Ok(output)
+        // Bound every round-trip: a wedged server must not hang the caller
+        // forever. Poll instead of a blocking `wait_with_output` so the child
+        // can be killed at the deadline.
+        // ponytail: pipes are drained only after exit, so a command emitting
+        // more than the ~64 KiB pipe buffer before exiting is killed at the
+        // deadline rather than read; no tmux subcommand we call comes close.
+        let deadline = std::time::Instant::now() + TMUX_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    return Err(format!(
+                        "tmux timed out after {}s",
+                        TMUX_TIMEOUT.as_secs()
+                    ));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => {
+                    return Err(format!(
+                        "cannot wait for tmux: {}",
+                        crate::util::display_safe(&e.to_string(), false)
+                    ));
+                }
+            }
+        };
+        let mut stdout = Vec::new();
+        if let Some(mut s) = child.stdout.take() {
+            let _ = s.read_to_end(&mut stdout);
+        }
+        let mut stderr = Vec::new();
+        if let Some(mut s) = child.stderr.take() {
+            let _ = s.read_to_end(&mut stderr);
+        }
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     pub fn available(&self) -> bool {
