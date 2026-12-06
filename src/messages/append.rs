@@ -1,0 +1,151 @@
+//! Appending a delivered message to a worker's log, and forgetting it.
+
+use crate::inbox;
+use crate::messages::line;
+use crate::messages::maildrop_path;
+use crate::messages::paths::{cursor_path, log_path};
+use crate::registry;
+use crate::util::display_safe;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Drop the cursor (and the log) a forgotten worker leaves behind, so a
+/// later worker reusing the name starts from a clean slate instead of
+/// inheriting a foreign conversation. Called by `mx worker kill --forget`.
+pub fn forget(root: &Path, name: &str) -> Result<(), String> {
+    let ignore_missing = |path: &Path, what: &str| -> Result<(), String> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!(
+                "cannot remove {}: {}",
+                what,
+                display_safe(&e.to_string(), false)
+            )),
+        }
+    };
+    ignore_missing(&cursor_path(root, name), "messages cursor")?;
+    ignore_missing(&log_path(root, name), "messages log")?;
+    Ok(())
+}
+
+/// True when the worker has a message log, even an empty one.
+pub fn has_log(root: &Path, name: &str) -> bool {
+    log_path(root, name).is_file()
+}
+
+/// Append one delivered message to the worker's log.
+///
+/// Append-only, same reasoning as the outbox: a cursor points into this
+/// file by byte offset and a rewrite would shift it. Called only after a
+/// send succeeded, so the log records what landed, not what was aimed.
+pub fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf, String> {
+    let first = match append_to(root, name, from, text) {
+        Ok(path) => return Ok(path),
+        Err(first) => first,
+    };
+    // A worker that cannot write the shared workers directory queues the
+    // message beside its own OUTBOX instead; the host drains the queue on
+    // refresh, so a queued line is a pending delivery, not a failure.
+    let worker = if from.trim().is_empty() {
+        // The bare CLI names no sender; the caller's own identity decides
+        // which queue is writable.
+        crate::worker::caller_identity(root)
+            .and_then(|who| registry::find(root, &who).ok().flatten())
+    } else {
+        registry::find(root, from).ok().flatten()
+    };
+    let Some(worker) = worker else {
+        return Err(first);
+    };
+    inbox::append_line_path(&maildrop_path(&worker), &line(name, from, text))
+        .map_err(|queue| format!("{first}; queueing it failed too: {queue}"))
+}
+
+/// Rotate the message log to `.1` before it grows past this, the same
+/// rotate-to-`.1` mechanism `crate::log` uses for the diagnostics log. A
+/// long-lived worker would otherwise accumulate its log without bound.
+///
+/// The cap sits above [`crate::inbox`]'s 4 MiB channel read cap so a single
+/// large maildrop batch (delivered line by line through `append_to`) never
+/// rotates mid-drain: one `.1` slot cannot hold two batches, so rotating
+/// inside one would drop the earlier lines.
+pub(crate) const MESSAGE_LOG_MAX: u64 = 8 << 20;
+
+pub(crate) fn append_to(root: &Path, to: &str, from: &str, text: &str) -> Result<PathBuf, String> {
+    let path = log_path(root, to);
+    // Bound the append-only log by rotation: a reader whose cursor the rename
+    // left past the fresh file resets to the start, the same path
+    // `read_channel` already takes for a truncated log.
+    inbox::rotate_past(&path, MESSAGE_LOG_MAX);
+    inbox::append_line_path(&path, &line(to, from, text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::test_support::{
+        append_two, fields, read_now, rotated_log_path, sample, temp_root,
+    };
+
+    #[test]
+    fn a_multiline_message_records_as_one_line() {
+        let root = temp_root("multiline");
+        let w = sample("kid");
+        append(&root, "kid", "lead", "line one\nline two").unwrap();
+        let outcome = read_now(&root, &w);
+        assert_eq!(outcome.lines.len(), 1, "{:?}", outcome.lines);
+        assert_eq!(outcome.skipped, 0);
+        // The embedded newline stays escaped inside the JSON string, so
+        // the physical line the cursor counts is still just the one.
+        let raw = outcome.lines[0].parsed.as_ref().unwrap().to_json();
+        assert!(
+            raw.contains("\\n"),
+            "embedded newline must stay escaped in the JSON: {raw}"
+        );
+    }
+
+    #[test]
+    fn the_message_log_rotates_past_the_cap() {
+        let root = temp_root("rotate");
+        let w = sample("kid");
+        // One message large enough to push the log to the cap.
+        let filler = "x".repeat(MESSAGE_LOG_MAX as usize - 40);
+        append(&root, "kid", "lead", &filler).unwrap();
+        assert!(
+            fs::metadata(log_path(&root, "kid")).unwrap().len() >= MESSAGE_LOG_MAX,
+            "the log must reach the cap before it can rotate"
+        );
+        assert!(!rotated_log_path(&root, "kid").exists());
+
+        // The next append rotates the full log to `.1` and starts a fresh one.
+        append(&root, "kid", "lead", "after rotate").unwrap();
+        assert!(
+            rotated_log_path(&root, "kid").is_file(),
+            "the previous log must survive as `.1`"
+        );
+        let fresh = fs::read_to_string(log_path(&root, "kid")).unwrap();
+        assert_eq!(fresh.lines().count(), 1, "{fresh}");
+        assert!(fresh.contains("\"after rotate\""), "{fresh}");
+
+        // A reader reads the fresh file from the start; nothing is lost that
+        // arrived after the rotation.
+        let outcome = read_now(&root, &w);
+        assert_eq!(outcome.lines.len(), 1, "{:?}", outcome.lines);
+        assert_eq!(fields(&outcome.lines[0])["text"], "\"after rotate\"");
+    }
+
+    #[test]
+    fn forget_removes_log_and_cursor_and_tolerates_absence() {
+        let root = temp_root("forget");
+        append_two(&root, "kid");
+        let w = sample("kid");
+        // Leave a cursor behind too.
+        let _ = read_now(&root, &w).lines;
+        forget(&root, "kid").unwrap();
+        assert!(!log_path(&root, "kid").exists());
+        assert!(!cursor_path(&root, "kid").exists());
+        // Absent files are fine: kill --forget must always clean up.
+        forget(&root, "kid").unwrap();
+    }
+}

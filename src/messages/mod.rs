@@ -1,0 +1,233 @@
+//! Outbound message log: the durable mirror of the outbox.
+//!
+//! `worker::send_as` types text into a worker's pane and, until now, forgot
+//! it: an orchestrator steering six children had no record of what it sent,
+//! to whom or when. Every successful send now appends one JSON line to
+//! `<root>/.mx/workers/<stem>.messages.jsonl`, and the same
+//! cursor discipline as the inbox reads it back: `--json` hands out an
+//! encoded cursor and `--since` replays from it without moving the stored
+//! position. Like OUTBOX.jsonl the file is append-only, because a stored
+//! cursor points into it by byte offset; a rewrite would shift every byte
+//! the cursor refers to.
+//!
+//! A failed send writes nothing: the log records deliveries, not intents.
+//!
+//! The module is split by concern:
+//! - [`paths`] locates the log, cursor and outbound queue on disk.
+//! - [`line`] renders the JSON line one delivered message records as.
+//! - [`append`] writes a delivered message (or queues it) and forgets a worker.
+//! - [`drain`] moves worker-queued lines into the recipients' logs.
+//! - [`reclaim`] folds back claims a crashed drain left behind.
+//! - [`route`] parses one queued line and rate-limits warnings.
+
+mod append;
+mod drain;
+mod line;
+mod paths;
+mod reclaim;
+mod route;
+
+#[cfg(test)]
+mod test_support;
+
+pub use append::{append, forget, has_log};
+pub use drain::drain_maildrops;
+pub use line::line;
+pub use paths::{cursor_path, log_path, maildrop_path};
+
+use crate::inbox::{Options, Outcome};
+use crate::registry::Worker;
+use std::path::Path;
+
+/// Read the messages delivered to this worker since the cursor. The same
+/// contract as [`crate::inbox::read`] over the message log: complete lines
+/// only, a malformed line survives as `"json":null`, an absent file is an
+/// empty read rather than an error, and `persist` moves the stored cursor
+/// under the project lock.
+pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
+    crate::inbox::read_channel(
+        root,
+        &log_path(root, &worker.name),
+        &cursor_path(root, &worker.name),
+        "messages",
+        options,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox::Cursor;
+    use crate::messages::test_support::{append_two, fields, read_now, sample, temp_root};
+    use std::fs;
+    use std::io::Write;
+
+    #[test]
+    fn append_then_read_walks_all_lines_and_advances_the_cursor() {
+        let root = temp_root("roundtrip");
+        append_two(&root, "kid");
+        let w = sample("kid");
+        let outcome = read_now(&root, &w);
+        assert!(outcome.present);
+        assert_eq!(outcome.lines.len(), 2);
+        assert_eq!(outcome.skipped, 0);
+
+        let first = fields(&outcome.lines[0]);
+        assert_eq!(first["kind"], "\"message\"");
+        assert_eq!(first["from"], "\"lead\"");
+        assert_eq!(first["to"], "\"kid\"");
+        assert_eq!(first["text"], "\"first\"");
+        // ts is stamped at append time, so it is a plausible wall clock
+        // rather than a placeholder zero.
+        let ts: u64 = first["ts"].parse().unwrap();
+        assert!(ts > 1_500_000_000, "ts {ts}");
+        let second = fields(&outcome.lines[1]);
+        assert_eq!(second["text"], "\"second\"");
+
+        // The cursor advanced: a second read sees nothing new.
+        let cursor = outcome.cursor.clone().expect("cursor");
+        let next = read_now(&root, &w);
+        assert!(next.lines.is_empty(), "cursor did not advance");
+
+        // A replay from that cursor returns the *next* messages, and it
+        // does not move the stored position: nothing new arrived, so the
+        // replay is empty but still yields a cursor.
+        let since = Cursor::decode(&cursor).expect("valid cursor");
+        let replay = read(
+            &root,
+            &w,
+            &Options {
+                since: Some(since),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(replay.lines.is_empty());
+        assert_eq!(replay.cursor.as_deref(), Some(cursor.as_str()));
+
+        // A message lands. The replay still sees it, and the stored
+        // position still does not: the consuming read owns it.
+        append(&root, "kid", "lead", "third").unwrap();
+        let replay = read(
+            &root,
+            &w,
+            &Options {
+                since: Some(since),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(replay.lines.len(), 1);
+        assert_eq!(fields(&replay.lines[0])["text"], "\"third\"");
+        // The replay cursor advanced past the new line, but only in its
+        // own reply: the stored position stayed at the old cursor.
+        assert_ne!(replay.cursor.as_deref(), Some(cursor.as_str()));
+        let after = read_now(&root, &w);
+        assert_eq!(after.lines.len(), 1, "replay disturbed the stored cursor");
+        assert_eq!(fields(&after.lines[0])["text"], "\"third\"");
+
+        // A replay from zero rereads the whole log without consuming it.
+        let all = read(
+            &root,
+            &w,
+            &Options {
+                since: Some(Cursor::default()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all.lines.len(), 3);
+        // Still nothing new for a consuming read: the log did not grow.
+        assert!(read_now(&root, &w).lines.is_empty());
+    }
+
+    #[test]
+    fn an_empty_log_is_present_and_reads_nothing() {
+        let root = temp_root("empty");
+        let w = sample("quiet");
+        fs::write(log_path(&root, "quiet"), b"").unwrap();
+        let outcome = read_now(&root, &w);
+        assert!(outcome.present);
+        assert!(outcome.lines.is_empty());
+        // An empty file still yields a cursor: everything in it is read,
+        // and the next read must start where this one ended.
+        assert!(outcome.cursor.is_some());
+    }
+
+    #[test]
+    fn no_log_at_all_is_an_empty_read_not_an_error() {
+        let root = temp_root("absent");
+        let w = sample("ghost");
+        let outcome = read(&root, &w, &Options::default()).unwrap();
+        assert!(!outcome.present);
+        assert!(outcome.lines.is_empty());
+        assert!(outcome.cursor.is_none());
+    }
+
+    #[test]
+    fn a_malformed_line_comes_back_null_and_keeps_its_neighbours() {
+        let root = temp_root("malformed");
+        let w = sample("kid");
+        append(&root, "kid", "lead", "good one").unwrap();
+        let path = log_path(&root, "kid");
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "not json at all").unwrap();
+        drop(file);
+        append(&root, "kid", "lead", "good two").unwrap();
+        let outcome = read_now(&root, &w);
+        assert_eq!(outcome.lines.len(), 3);
+        assert_eq!(outcome.skipped, 1);
+        // The malformed line is exactly the middle one, and it is consumed
+        // like any other: its neighbours are not returned twice.
+        assert!(outcome.lines[0].parsed.is_some());
+        assert!(outcome.lines[1].parsed.is_none());
+        assert!(outcome.lines[2].parsed.is_some());
+        let next = read_now(&root, &w);
+        assert!(next.lines.is_empty());
+    }
+
+    #[test]
+    fn a_non_persisting_read_leaves_no_cursor_file() {
+        let root = temp_root("noreplay");
+        let w = sample("kid");
+        append_two(&root, "kid");
+        let replay = read(
+            &root,
+            &w,
+            &Options {
+                persist: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(replay.lines.len(), 2);
+        assert!(!cursor_path(&root, "kid").exists());
+        // The lines are still unread by any later consuming pass.
+        let plain = read_now(&root, &w);
+        assert_eq!(plain.lines.len(), 2);
+    }
+
+    #[test]
+    fn a_truncated_log_resets_the_cursor_with_a_warning() {
+        let root = temp_root("truncated");
+        let w = sample("kid");
+        append_two(&root, "kid");
+        // Consume both lines so the stored cursor sits at the end.
+        let first = read_now(&root, &w);
+        assert_eq!(first.lines.len(), 2);
+        // An operator prunes the log by hand.
+        fs::write(log_path(&root, "kid"), b"").unwrap();
+        append(&root, "kid", "lead", "after prune").unwrap();
+        let outcome = read_now(&root, &w);
+        assert_eq!(outcome.lines.len(), 1, "{:?}", outcome.lines);
+        assert_eq!(fields(&outcome.lines[0])["text"], "\"after prune\"");
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("truncated, cursor reset")),
+            "{:?}",
+            outcome.warnings
+        );
+    }
+}
