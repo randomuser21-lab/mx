@@ -215,9 +215,11 @@ mod tests {
         assert_eq!(outer.slot, 0);
 
         // A second acquire on the same thread must not deadlock on our own
-        // descriptor; it shares the outer token instead.
-        let inner =
-            acquire(&root, "solo", 1, Some(Duration::from_secs(2)), "one").unwrap();
+        // descriptor; it shares the outer token instead. `wait` is `None` on
+        // purpose: the reentrant path returns before it ever consults the
+        // timeout, so a regression here hangs (a clear failure) instead of
+        // silently passing after a wall-clock wait. No timing to flake on.
+        let inner = acquire(&root, "solo", 1, None, "one").unwrap();
         assert_eq!(inner.slot, 0);
 
         // Dropping the inner guard must not free the slot the outer still holds.
