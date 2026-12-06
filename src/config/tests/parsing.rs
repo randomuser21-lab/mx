@@ -338,6 +338,40 @@ fn backslash_is_literal_inside_single_quoted_strings() {
 }
 
 #[test]
+fn a_bracket_inside_a_quoted_array_element_does_not_close_the_array() {
+    // bracket_depth must ignore a `[`/`]` inside a quoted element, or the array
+    // would look balanced (or unbalanced) at the wrong place. A `]` inside a
+    // single-line array parses as one element.
+    let layer = parse("[harnesses.claude]\nargs = [\"a]b\", \"c\"]\n").unwrap();
+    assert_eq!(
+        layer.harnesses[0].args.as_deref(),
+        Some(&["a]b".to_string(), "c".to_string()][..])
+    );
+
+    // The same rule across a multi-line array: the quoted `]` on its own line
+    // must not balance the opening `[`, so the array keeps spanning lines.
+    let layer = parse(
+        "[harnesses.claude]\nargs = [\n  \"a]b\",\n  \"c\",\n]\nprompt = \"hi\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        layer.harnesses[0].args.as_deref(),
+        Some(&["a]b".to_string(), "c".to_string()][..])
+    );
+    assert_eq!(layer.harnesses[0].prompt.as_deref(), Some("hi"));
+}
+
+#[test]
+fn an_array_with_an_unterminated_string_is_rejected() {
+    // A quoted element that never closes is rejected rather than silently
+    // dropped. Called directly: through `parse` the bracket scanner holds such a
+    // value pending as a multi-line array first, so the array parser's own guard
+    // is only reachable on the joined value.
+    let err = crate::config::value::parse_array("[\"abc]").unwrap_err();
+    assert!(err.contains("unterminated string in array"), "{err}");
+}
+
+#[test]
 fn single_quoted_array_element_keeps_a_trailing_backslash() {
     // The no-escape rule for single-quoted strings must hold in the array
     // scanners too (bracket_depth and parse_array), not only in split_line and

@@ -326,6 +326,81 @@ mod tests {
         assert_ne!(session_slug("café", 36), session_slug("日本", 36));
     }
 
+    /// The slow path (no `MX_TMUX_SOCKET`) walks every socket in the user's
+    /// socket dir and matches the caller by its controlling tty. This is the
+    /// durable link a restricted worker cannot forge. It only runs when the
+    /// process has a controlling pty, so a tty-less runner skips rather than
+    /// fails.
+    #[test]
+    fn the_slow_path_matches_the_callers_tty_across_socket_dirs() {
+        static ENV: Mutex<()> = Mutex::new(());
+        let _guard = ENV.lock().unwrap();
+
+        let Some(tty) = controlling_tty() else {
+            return;
+        };
+
+        let root = std::env::temp_dir().join(format!("mx-ident-slow-{}", random_id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
+        std::fs::write(
+            root.join(".mx/workers/lead.json"),
+            r#"{"name":"lead","harness":"omp","task":"x","dir":"/tmp","session":"mx-lead","created":1,"updated":1,"status":"running","orchestrator":"","parent":"","depth":0,"socket":"","mx_tools":null}"#,
+        )
+        .unwrap();
+
+        // Drop a socket file into the real socket dir so the slow path has an
+        // entry to probe. The fake tmux answers for every socket, so the first
+        // entry resolves.
+        let sock_dir = crate::util::socket_dir().unwrap();
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let sock = sock_dir.join(format!("mx-slow-{}", random_id()));
+        std::fs::write(&sock, "").unwrap();
+
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("tmux");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\ncase \"$1\" in\n  list-panes) printf '%s %s\\n' '{tty}' 'mx-lead'; exit 0 ;;\n  *) exit 0 ;;\nesac\n",
+            tty = tty
+        );
+        std::fs::write(&fake, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake, perms).unwrap();
+
+        let saved_path = env::var_os("PATH");
+        env::set_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                saved_path
+                    .clone()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+        );
+        env::remove_var("MX_TMUX_SOCKET");
+
+        let got = caller_from_pane_or_tty(&root);
+
+        env::remove_var("MX_TMUX_SOCKET");
+        match saved_path {
+            Some(p) => env::set_var("PATH", p),
+            None => env::remove_var("PATH"),
+        }
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            got.as_deref(),
+            Some("lead"),
+            "the slow path resolves the caller by its controlling tty"
+        );
+    }
+
     /// A restricted worker must not borrow a sibling's identity (and so its
     /// policy) by exporting the sibling's pane: `MX_TMUX_SOCKET` + `TMUX_PANE`
     /// pointing at a pane whose tty is not the caller's own must not resolve.

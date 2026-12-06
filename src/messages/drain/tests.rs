@@ -117,6 +117,59 @@ fn a_failed_requeue_after_delivery_does_not_leave_the_full_claim() {
     assert!(!requeue.exists(), "the undelivered temp is dropped too");
 }
 
+/// `recover_after_failed_publish` with nothing delivered puts the whole claim
+/// back: the claim then holds exactly the undelivered lines, so no line is lost
+/// and none is duplicated. The requeue temp (which may be partial) is dropped.
+#[test]
+fn a_failed_publish_with_nothing_delivered_restores_the_claim() {
+    let root = temp_root("maildrop-recover-zero");
+    let dir = root.join("sandbox/child");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("MESSAGES.jsonl");
+    let claimed = dir.join(".draining");
+    let requeue = dir.join(".draining.requeue");
+    fs::write(&claimed, "line one\nline two\n").unwrap();
+    fs::write(&requeue, "partial").unwrap();
+
+    recover_after_failed_publish(&claimed, &requeue, &path, "child", 0);
+
+    assert!(!requeue.exists(), "the partial requeue temp is dropped");
+    assert!(!claimed.exists(), "the claim is moved, not copied");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "line one\nline two\n",
+        "the whole claim is back at the queue path"
+    );
+}
+
+/// With nothing delivered but the restore rename itself failing (the queue path
+/// is an unwritable directory), the claim is kept on disk and the partial
+/// requeue temp is still dropped: a later reclaim must find the lines.
+#[test]
+fn a_failed_publish_with_nothing_delivered_keeps_the_claim_when_restore_fails() {
+    let root = temp_root("maildrop-recover-zero-fail");
+    let dir = root.join("sandbox/child");
+    fs::create_dir_all(&dir).unwrap();
+    // The publish target is a non-empty directory, so the rename onto it fails
+    // while the directory stays writable (so the temp can still be unlinked).
+    let path = dir.join("MESSAGES.jsonl");
+    fs::create_dir_all(path.join("blocker")).unwrap();
+    let claimed = dir.join(".draining");
+    let requeue = dir.join(".draining.requeue");
+    fs::write(&claimed, "pending line\n").unwrap();
+    fs::write(&requeue, "partial").unwrap();
+
+    recover_after_failed_publish(&claimed, &requeue, &path, "child", 0);
+
+    assert!(!requeue.exists(), "the partial requeue temp is dropped");
+    assert_eq!(
+        fs::read_to_string(&claimed).unwrap(),
+        "pending line\n",
+        "the claim is kept for a later reclaim"
+    );
+    assert!(path.is_dir(), "the blocking directory is untouched");
+}
+
 #[test]
 fn a_batch_that_cannot_be_requeued_is_kept_on_disk() {
     use std::os::unix::fs::PermissionsExt;
