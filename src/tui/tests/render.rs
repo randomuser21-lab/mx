@@ -60,6 +60,9 @@ fn every_frame_row_covers_its_width() {
     app.workers = vec![
         worker_named("alpha", "running"),
         worker_named("beta", "waiting"),
+        worker_named("gamma", "done"),
+        worker_named("delta", "error"),
+        worker_named("epsilon", "running"),
     ];
     app.workers[1].parent = "alpha".into();
     for (width, height) in [(48, 12), (80, 20), (100, 30), (150, 40)] {

@@ -50,11 +50,20 @@ pub(super) fn draw(
 ) -> Result<(), String> {
     let size = tick.size;
     let screen = tui::screen_id(app);
-    if screen != tick.last_screen {
+    // `tmux attach` leaves through `suspend` and comes back through `resume`,
+    // which re-enters the alternate screen and wipes it. The cached frame
+    // still describes the wiped pixels, so diffing against it would repaint
+    // only the few rows that changed while we were away. Drop it: a cleared
+    // screen needs a complete frame.
+    let screen_reset = terminal.take_screen_reset();
+    let screen_changed = screen != tick.last_screen;
+    if screen_changed || screen_reset {
         tick.last_screen = screen;
-        terminal
-            .clear_screen()
-            .map_err(|e| format!("cannot clear: {}", e))?;
+        if screen_changed {
+            terminal
+                .clear_screen()
+                .map_err(|e| format!("cannot clear: {}", e))?;
+        }
         tick.painted = None;
     }
     let frame = tui::compose(app, size.0, size.1);

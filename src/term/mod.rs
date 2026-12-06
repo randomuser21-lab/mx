@@ -20,6 +20,10 @@ pub struct Terminal {
     alt: bool,
     input: File,
     output: File,
+    /// `enter_screen` wipes the display. The dashboard's cached frame then
+    /// describes pixels that are no longer on screen, so the next paint must
+    /// be complete instead of a diff against that frame.
+    screen_reset: bool,
 }
 
 /// Bracketed paste, so the terminal marks pasted text (ESC[200~ … ESC[201~)
@@ -45,6 +49,7 @@ impl Terminal {
             alt: false,
             input,
             output,
+            screen_reset: false,
         };
         term.enter_screen();
         term.enter_raw();
@@ -57,6 +62,14 @@ impl Terminal {
         let _ = out.write_all(BRACKETED_PASTE_ON);
         let _ = out.flush();
         self.alt = true;
+        self.screen_reset = true;
+    }
+
+    /// True once the screen was wiped behind the paint cache's back, e.g. by
+    /// [`Terminal::resume`] after `tmux attach`. Consumed by the draw loop,
+    /// which drops the cached frame so the next paint covers every row.
+    pub fn take_screen_reset(&mut self) -> bool {
+        std::mem::take(&mut self.screen_reset)
     }
 
     fn leave_screen(&mut self) {
