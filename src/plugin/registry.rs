@@ -47,7 +47,19 @@ pub fn load(root: &Path) -> Result<Registry, String> {
             let mut plugin = match validate(&manifest) {
                 Ok(plugin) => plugin,
                 Err(e) => {
-                    registry.warnings.push(e);
+                    // Keep the reason both as a boot warning and as an invalid
+                    // row, so `mx plugins list` can surface it (PLG-12).
+                    let name = plugin_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    registry.warnings.push(e.clone());
+                    registry.invalid.push(super::InvalidPlugin {
+                        name,
+                        origin,
+                        reason: e,
+                    });
                     continue;
                 }
             };
@@ -134,12 +146,12 @@ pub fn list(root: &Path, json: bool) -> Result<i32, String> {
         println!("{}", out);
         return Ok(0);
     }
-    if enabled.is_empty() {
+    if enabled.is_empty() && registry.invalid.is_empty() {
         println!("no plugin is configured (add .mx/plugins/<name>/plugin.toml)");
         return Ok(0);
     }
     let header = ["name", "kind", "origin", "status"];
-    let rows: Vec<[String; 4]> = enabled
+    let mut rows: Vec<[String; 4]> = enabled
         .iter()
         .map(|p| {
             [
@@ -150,6 +162,26 @@ pub fn list(root: &Path, json: bool) -> Result<i32, String> {
             ]
         })
         .collect();
+    // A manifest that failed to load is shown as an `invalid` row with its
+    // reason, never dropped silently (PLG-12). The reason trails the row.
+    let invalid_rows: Vec<([String; 4], &str)> = registry
+        .invalid
+        .iter()
+        .map(|p| {
+            (
+                [
+                    util::display_safe(&p.name, false),
+                    "-".to_string(),
+                    p.origin.as_str().to_string(),
+                    "invalid".to_string(),
+                ],
+                p.reason.as_str(),
+            )
+        })
+        .collect();
+    for row in &invalid_rows {
+        rows.push(row.0.clone());
+    }
     let mut widths = [
         util::display_width(header[0]),
         util::display_width(header[1]),
@@ -170,13 +202,26 @@ pub fn list(root: &Path, json: bool) -> Result<i32, String> {
         w1 = widths[1],
         w2 = widths[2]
     );
-    for row in &rows {
+    for row in rows.iter().take(enabled.len()) {
         println!(
             "{:<w0$}  {:<w1$}  {:<w2$}  {}",
             row[0],
             row[1],
             row[2],
             row[3],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2]
+        );
+    }
+    for (row, reason) in &invalid_rows {
+        println!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {}  {}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            reason,
             w0 = widths[0],
             w1 = widths[1],
             w2 = widths[2]
