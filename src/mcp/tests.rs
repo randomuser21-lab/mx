@@ -1,0 +1,457 @@
+//! Tests for the MCP server: wire format, tool schemas and handlers.
+use super::*;
+use super::format::worker_text;
+use super::io::read_line;
+
+
+    #[test]
+    fn tools_list_is_valid_json() {
+        let v = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
+        assert!(v.as_object().is_some());
+        // The stdio framing is line-delimited: an embedded newline breaks
+        // every real MCP client, even though the payload itself is valid.
+        assert!(!tools_json(&crate::policy::ToolPolicy::all()).contains('\n'));
+    }
+
+    fn tool<'a>(list: &'a Value, name: &str) -> &'a Value {
+        let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
+            Value::Array(items) => items,
+            other => panic!("tools is not an array: {:?}", other),
+        };
+        tools
+            .iter()
+            .find(|tool| {
+                obj_get(tool.as_object().unwrap(), "name").and_then(Value::as_str) == Some(name)
+            })
+            .unwrap_or_else(|| panic!("missing tool {}", name))
+    }
+
+    fn schema<'a>(list: &'a Value, name: &str) -> &'a Value {
+        obj_get(tool(list, name).as_object().unwrap(), "inputSchema").unwrap()
+    }
+
+    #[test]
+    fn tools_list_matches_the_shared_tool_names() {
+        let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
+        let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
+            Value::Array(items) => items,
+            other => panic!("tools is not an array: {:?}", other),
+        };
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| {
+                obj_get(tool.as_object().unwrap(), "name")
+                    .and_then(Value::as_str)
+                    .unwrap()
+            })
+            .collect();
+        let mut expected = crate::mcpconfig::TOOL_NAMES.to_vec();
+        expected.push(crate::mcpconfig::FEEDBACK_TOOL);
+        assert_eq!(names, expected);
+        assert!(!names.contains(&"back_to_orchestrator"));
+    }
+
+    #[test]
+    fn feedback_tool_is_advertised_under_every_policy() {
+        for spec in ["all", "parent-only", "none"] {
+            let list = Value::parse(&tools_json(
+                &crate::policy::ToolPolicy::parse(spec).unwrap(),
+            ))
+            .unwrap();
+            // `tool()` panics when the name is missing: that is the assertion.
+            let _ = tool(&list, crate::mcpconfig::FEEDBACK_TOOL);
+            let props = obj_get(
+                schema(&list, crate::mcpconfig::FEEDBACK_TOOL)
+                    .as_object()
+                    .unwrap(),
+                "properties",
+            )
+            .unwrap();
+            for key in ["feedback", "context"] {
+                assert!(
+                    obj_get(props.as_object().unwrap(), key).is_some(),
+                    "report_feedback schema lacks `{key}` under {spec}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_schemas_match_the_arguments_they_accept() {
+        let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
+        // Every argument the dispatcher reads must be declared: a schema that
+        // hid mx_tools told agents the feature did not exist.
+        let spawn = schema(&list, "spawn_worker").as_object().unwrap();
+        let props = obj_get(spawn, "properties").unwrap();
+        for key in [
+            "name",
+            "task",
+            "harness",
+            "directory",
+            "mx_tools",
+            "objective",
+        ] {
+            assert!(
+                obj_get(props.as_object().unwrap(), key).is_some(),
+                "spawn_worker schema lacks `{}`",
+                key
+            );
+        }
+        let status = obj_get(
+            schema(&list, "set_worker_status").as_object().unwrap(),
+            "properties",
+        )
+        .and_then(Value::as_object)
+        .and_then(|p| obj_get(p, "status"))
+        .and_then(Value::as_object)
+        .unwrap();
+        let values = match obj_get(status, "enum").unwrap() {
+            Value::Array(items) => items,
+            other => panic!("enum is not an array: {:?}", other),
+        }
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>();
+        assert_eq!(values, WORKER_STATUSES);
+        // `killed` is the record of a closed session, not a writable label.
+        assert!(!values.contains(&"killed"));
+
+        let timeout = obj_get(
+            schema(&list, "wait_workers").as_object().unwrap(),
+            "properties",
+        )
+        .and_then(Value::as_object)
+        .and_then(|p| obj_get(p, "timeout_seconds"))
+        .and_then(Value::as_object)
+        .unwrap();
+        assert_eq!(
+            obj_get(timeout, "type").and_then(Value::as_str),
+            Some("integer")
+        );
+        assert_eq!(
+            obj_get(timeout, "maximum").and_then(Value::as_u64),
+            Some(crate::mcpconfig::WAIT_WORKERS_MAX_SEC)
+        );
+        for key in ["objective", "parent", "idle_settle"] {
+            assert!(
+                obj_get(
+                    obj_get(
+                        schema(&list, "wait_workers").as_object().unwrap(),
+                        "properties"
+                    )
+                    .and_then(Value::as_object)
+                    .unwrap(),
+                    key
+                )
+                .is_some(),
+                "wait_workers schema lacks `{}`",
+                key
+            );
+        }
+        let team_props = obj_get(
+            schema(&list, "spawn_team").as_object().unwrap(),
+            "properties",
+        )
+        .and_then(Value::as_object)
+        .unwrap();
+        for key in [
+            "objective",
+            "directory",
+            "mx_tools",
+            "harness",
+            "max_in_flight",
+            "memory_budget_mb",
+            "stream_timeout_secs",
+            "workers",
+        ] {
+            assert!(
+                obj_get(team_props, key).is_some(),
+                "spawn_team schema lacks `{}`",
+                key
+            );
+        }
+        let read_props = obj_get(
+            schema(&list, "read_worker").as_object().unwrap(),
+            "properties",
+        )
+        .and_then(Value::as_object)
+        .unwrap();
+        for key in ["name", "inbox", "since", "messages"] {
+            assert!(
+                obj_get(read_props, key).is_some(),
+                "read_worker schema lacks `{}`",
+                key
+            );
+        }
+    }
+
+    #[test]
+    fn initializes_and_lists_tools() {
+        let cfg = Config::default();
+        let mut server = Server::new(PathBuf::from("/tmp"), cfg, Tmux::default());
+        // Server::new reads MX_AGENT/MX_TOOLS from the process environment,
+        // so a test run from inside an mx worker would inherit a restricted
+        // policy. Pin it here instead of relying on a scrubbed shell.
+        server.policy = crate::policy::ToolPolicy::all();
+        let init = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}").ok())
+            .unwrap();
+        assert!(init.contains("serverInfo"));
+        let list = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}").ok())
+            .unwrap();
+        assert!(list.contains("spawn_worker"));
+        assert!(server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").ok())
+            .is_none());
+    }
+
+    #[test]
+    fn initialize_negotiates_the_protocol_and_adds_instructions() {
+        let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+        server.policy = crate::policy::ToolPolicy::all();
+        for version in PROTOCOL_VERSIONS {
+            let request = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{}\"}}}}",
+                version
+            );
+            let response = server.handle_line(Value::parse(&request).ok()).unwrap();
+            assert!(response.contains(&format!("\"protocolVersion\":\"{}\"", version)));
+            assert!(response.contains("\"instructions\":"));
+            assert!(response.contains("spawn_worker"));
+            assert!(response.contains("wait_workers"));
+            assert!(!response.contains("<!-- mx:"));
+            // Line-delimited framing: one response, one line, whatever the
+            // instructions say.
+            assert!(!response.contains('\n'), "{}", response);
+            let parsed = Value::parse(&response).unwrap();
+            let result = obj_get(parsed.as_object().unwrap(), "result").unwrap();
+            let instructions = obj_get(result.as_object().unwrap(), "instructions")
+                .and_then(Value::as_str)
+                .unwrap();
+            assert!(instructions.contains("spawn_worker"), "{}", instructions);
+        }
+        let unknown = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}",).ok())
+            .unwrap();
+        assert!(unknown.contains(&format!(
+            "\"protocolVersion\":\"{}\"",
+            LATEST_PROTOCOL_VERSION
+        )));
+    }
+
+    #[test]
+    fn instructions_name_exactly_the_tools_the_policy_allows() {
+        // The tool a model cannot see must not be named: `tools/list` serves
+        // the allowed subset, and every call to a hidden tool is refused.
+        for (spec, expected) in [
+            ("parent-only", "This worker may call only these mx tools: message_parent, report_feedback."),
+            ("none", "This worker may call only these mx tools: report_feedback."),
+            (
+                // Canonical `TOOL_NAMES` order, not the order the flag listed.
+                "message_parent,read_worker",
+                "This worker may call only these mx tools: read_worker, message_parent, report_feedback.",
+            ),
+            (
+                // The narrowed form is what the record and `MX_TOOLS` carry,
+                // so it is what the model must be told.
+                "set_worker_status:self",
+                "This worker may call only these mx tools: set_worker_status:self, report_feedback.",
+            ),
+            (
+                // `navigate` is a CLI policy name, not an MCP tool; the
+                // feedback box is advertised even for an empty allowlist.
+                "navigate",
+                "This worker may call only these mx tools: report_feedback.",
+            ),
+        ] {
+            let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+            server.policy = crate::policy::ToolPolicy::parse(spec).unwrap();
+            let response = server
+                .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}").ok())
+                .unwrap();
+            let parsed = Value::parse(&response).unwrap();
+            let result = obj_get(parsed.as_object().unwrap(), "result").unwrap();
+            let instructions = obj_get(result.as_object().unwrap(), "instructions")
+                .and_then(Value::as_str)
+                .unwrap();
+            assert_eq!(instructions, expected, "policy {}", spec);
+            assert!(!instructions.contains("spawn_worker"), "policy {}", spec);
+        }
+    }
+
+    #[test]
+    fn structurally_invalid_tools_call_is_invalid_params() {
+        let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+        for params in [
+            r#""params":{}"#,
+            r#""params":{"name":7}"#,
+            r#""params":{"name":""}"#,
+            r#""params":{"name":"list_workers","arguments":[]}"#,
+        ] {
+            let request = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",{}}}",
+                params
+            );
+            let response = server.handle_line(Value::parse(&request).ok()).unwrap();
+            assert!(
+                response.contains("\"error\":{\"code\":-32602"),
+                "{} -> {}",
+                request,
+                response
+            );
+        }
+    }
+
+    #[test]
+    fn tool_business_errors_stay_is_error_results() {
+        let root = crate::util::TempRoot::new("mcpbad");
+        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
+        let mut server = Server::new(root.clone(), Config::default(), Tmux::default());
+        let response = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"nobody\",\"status\":\"running\"}}}",).ok())
+            .unwrap();
+        assert!(response.contains("\"isError\":true"), "{}", response);
+        assert!(!response.contains("\"error\":"));
+    }
+
+    #[test]
+    fn tool_success_envelope_matches_the_three_step_bytes() {
+        // The envelope is now assembled in one buffer instead of three, so the
+        // bytes are the only contract left. Pin them literally: a key-order or
+        // spacing slip must fail here, not in a client. The expected strings
+        // are `success(id, &tool_result(text, is_error))` for the same inputs.
+        assert_eq!(
+            tool_success(&Value::Number("1".to_string()), "hello", false),
+            r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello"}],"isError":false}}"#
+        );
+        assert_eq!(
+            tool_success(
+                &Value::Number("1".to_string()),
+                "line1\nline2\t\"q\"\\",
+                true
+            ),
+            r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"line1\nline2\t\"q\"\\"}],"isError":true}}"#
+        );
+        assert_eq!(
+            tool_success(&Value::Null, "", false),
+            r#"{"jsonrpc":"2.0","id":null,"result":{"content":[{"type":"text","text":""}],"isError":false}}"#
+        );
+        assert_eq!(
+            tool_success(&Value::String("abc".to_string()), "é\u{9b} x", true),
+            r#"{"jsonrpc":"2.0","id":"abc","result":{"content":[{"type":"text","text":"é\u009b x"}],"isError":true}}"#
+        );
+    }
+
+    #[test]
+    fn list_workers_returns_parseable_json() {
+        let root = crate::util::TempRoot::new("mcplist");
+        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
+        let cfg = Config::default();
+        let mut server = Server::new(root.clone(), cfg, Tmux::default());
+        // Same reason as `initializes_and_lists_tools`: the ambient MX_TOOLS
+        // of a worker running the test suite must not hide the tool.
+        server.policy = crate::policy::ToolPolicy::all();
+        let response = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",).ok())
+            .unwrap();
+        assert!(Value::parse(&response).is_ok());
+        assert!(response.contains("calling_agent"));
+    }
+
+    #[test]
+    fn restricted_policy_filters_tools_and_explains_the_policy() {
+        let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+        server.policy = crate::policy::ToolPolicy::parse("message_parent").unwrap();
+        let list = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").ok())
+            .unwrap();
+        assert!(list.contains("message_parent"), "{list}");
+        assert!(!list.contains("spawn_worker"), "{list}");
+        let init = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}").ok())
+            .unwrap();
+        assert!(
+            init.contains("may call only these mx tools: message_parent"),
+            "{init}"
+        );
+    }
+
+    #[test]
+    fn denied_status_write_redirects_to_submit_result() {
+        let mut server = Server::new(PathBuf::from("/tmp"), Config::default(), Tmux::default());
+        server.policy = crate::policy::ToolPolicy::parse("parent-only").unwrap();
+        let refused = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"child\",\"status\":\"done\"}}}",).ok())
+            .unwrap();
+        assert!(
+            refused.contains("not available to this worker"),
+            "{refused}"
+        );
+        assert!(refused.contains("mx worker submit-result"), "{refused}");
+        // A policy that holds the tool gets no redirect: `mx worker status
+        // done` works for it, and the plain denial stays unchanged.
+        server.policy = crate::policy::ToolPolicy::parse("set_worker_status:self").unwrap();
+        let allowed = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"other\",\"status\":\"done\"}}}",).ok())
+            .unwrap();
+        assert!(!allowed.contains("submit-result"), "{allowed}");
+        // Another denied tool gets the allowlist instead of the status
+        // redirect: `list_workers` is not a way to end, so the hint names what
+        // the policy does allow.
+        server.policy = crate::policy::ToolPolicy::parse("parent-only").unwrap();
+        let listed = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}",).ok())
+            .unwrap();
+        assert!(listed.contains("allowed: message_parent"), "{listed}");
+        assert!(!listed.contains("mx worker status done"), "{listed}");
+    }
+
+    #[test]
+    fn read_line_caps_length_and_strips_newline() {
+        // A normal line comes back without its terminator, like `lines()`.
+        let mut input = std::io::BufReader::new(&b"one\ntwo\r\n"[..]);
+        assert_eq!(read_line(&mut input, 1024).unwrap(), Some("one".to_string()));
+        assert_eq!(read_line(&mut input, 1024).unwrap(), Some("two".to_string()));
+        assert_eq!(read_line(&mut input, 1024).unwrap(), None);
+
+        // A final line with no trailing newline is still a line.
+        let mut input = std::io::BufReader::new(&b"tail"[..]);
+        assert_eq!(read_line(&mut input, 1024).unwrap(), Some("tail".to_string()));
+        assert_eq!(read_line(&mut input, 1024).unwrap(), None);
+
+        // A line longer than the cap is refused instead of growing without end.
+        let mut input = std::io::BufReader::new(&b"0123456789\n"[..]);
+        assert!(read_line(&mut input, 4).is_err());
+    }
+
+    #[test]
+    fn worker_text_sanitizes_record_fields() {
+        let text = worker_text("w", "claude", "done", "task \u{1b}[31mred", "pane");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains("Task: task red"), "{text}");
+    }
+
+    #[test]
+    fn message_children_counts_dead_children_as_failures() {
+        let root = crate::util::TempRoot::new("mcpchildren");
+        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
+        std::fs::write(
+            root.join(".mx/workers/child.json"),
+            "{\"name\":\"child\",\"session\":\"mx-no-such-child-session\",\"parent\":\"lead\",\"task\":\"t\",\"status\":\"running\"}",
+        )
+        .unwrap();
+        let mut server = Server {
+            root: root.clone(),
+            cfg: Config::default(),
+            tmux: Tmux::new(&format!("mx-test-none-{}", std::process::id())),
+            agent: "lead".to_string(),
+            parent: String::new(),
+            policy: crate::policy::ToolPolicy::all(),
+        };
+        let response = server
+            .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"message_children\",\"arguments\":{\"message\":\"hi\"}}}",).ok())
+            .unwrap();
+        assert!(response.contains("\"isError\":true"), "{response}");
+        assert!(response.contains("child: not running"), "{response}");
+    }

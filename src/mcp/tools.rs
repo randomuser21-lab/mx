@@ -1,0 +1,296 @@
+//! Tool handlers for spawning, listing and reading workers.
+//!
+//! Each method is one arm of [`Server::call_tool`](super::Server::call_tool);
+//! the bodies are the verbatim handlers from the old single-file server, so the
+//! JSON, error codes and side effects are unchanged.
+use super::args::{
+    array_arg, optional_bool_arg, optional_string_arg, optional_u64_arg, push_opt, string_arg,
+};
+use super::format::{find, worker_header, worker_text};
+use super::jsonrpc::{obj_get, Value};
+use super::Server;
+use crate::registry;
+use crate::worker::{self, SpawnRequest};
+use std::path::PathBuf;
+
+impl Server {
+    pub(super) fn spawn_worker(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let agent_name = string_arg(args, "name")?;
+        // `task` is required by the schema: an empty task would create
+        // a waiting worker instead of reporting the client mistake.
+        let task = string_arg(args, "task")?;
+        if task.trim().is_empty() {
+            return Err("argument `task` must not be empty".to_string());
+        }
+        let harness = optional_string_arg(args, "harness")?
+            .unwrap_or_else(|| self.cfg.general.default_harness.clone());
+        let dir = optional_string_arg(args, "directory")?.map(PathBuf::from);
+        let mx_tools = optional_string_arg(args, "mx_tools")?;
+        let objective = optional_string_arg(args, "objective")?.unwrap_or_default();
+        let model = optional_string_arg(args, "model")?.unwrap_or_default();
+        let spawned = worker::spawn(
+            &self.root,
+            &self.cfg,
+            &self.tmux,
+            SpawnRequest {
+                name: agent_name.clone(),
+                harness,
+                task,
+                dir,
+                resume: false,
+                fresh: false,
+                created: None,
+                orchestrator: None,
+                // The caller is the parent, not the caller's own
+                // parent. Using `self.parent` made every grandchild
+                // appear under its grandparent and flattened the
+                // tree by one level. `self.agent` is authoritative
+                // here: it comes from --self or MX_AGENT, not from
+                // the MCP child environment.
+                parent: if self.agent.is_empty() {
+                    None
+                } else {
+                    Some(self.agent.clone())
+                },
+                prime_session_file: None,
+                prime_session_id: None,
+                mx_tools,
+                objective,
+                model,
+                memory_mb: None,
+                pending: false,
+                approve_timeout_secs: 0,
+                hook_args: None,
+            },
+        )?;
+        let parent_label = if self.agent.is_empty() {
+            "the orchestrator".to_string()
+        } else {
+            crate::util::display_safe(&self.agent, false)
+        };
+        Ok(format!(
+            "Started `{}` in session {} using {}. It appears under {} in the dashboard.",
+            crate::util::display_safe(&spawned.agent.name, false),
+            spawned.agent.session,
+            spawned.agent.harness,
+            parent_label
+        ))
+    }
+
+    pub(super) fn spawn_team(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let workers = array_arg(args, "workers")?;
+        let mut object = Vec::new();
+        for key in ["objective", "directory", "mx_tools", "harness"] {
+            push_opt(&mut object, args, key);
+        }
+        object.push(("workers".to_string(), Value::Array(workers.to_vec())));
+        // Streaming budget. Absent means "start everyone at once", which is
+        // what the tool did before; a member may also declare its own
+        // `memory_mb` inside the workers array.
+        for (key, label) in [
+            ("max_in_flight", "max_in_flight"),
+            ("memory_budget_mb", "memory_budget_mb"),
+        ] {
+            if let Some(value) = args.and_then(|a| obj_get(a, key)) {
+                if !matches!(value, Value::Null) {
+                    if value.as_u64().is_none_or(|n| n == 0) {
+                        return Err(format!("argument `{}` must be a positive integer", label));
+                    }
+                    object.push((key.to_string(), value.clone()));
+                }
+            }
+        }
+        // An MCP call is bounded by the tool timeout, so the stream's settle
+        // wait defaults to something that fits inside it instead of the CLI's
+        // generous hour.
+        let settle_secs = optional_u64_arg(args, "stream_timeout_secs")?
+            .unwrap_or(60)
+            .clamp(1, crate::mcpconfig::WAIT_WORKERS_MAX_SEC);
+        object.push((
+            "stream_timeout_secs".to_string(),
+            Value::Number(settle_secs.to_string()),
+        ));
+        // One parser for both surfaces: the CLI reads the same shape
+        // from a file, so a spec that works here works there.
+        let spec =
+            worker::team_spec_from_json(&Value::Object(object))?;
+        let parent = if self.agent.is_empty() {
+            None
+        } else {
+            Some(self.agent.clone())
+        };
+        // Copy the budget out before `requests` consumes the spec.
+        let budget = spec.budget;
+        let requests = spec.requests(parent, &self.cfg.general.default_harness);
+        let team = worker::spawn_team(&self.root, &self.cfg, &self.tmux, requests, budget)?;
+        Ok(team.to_json())
+    }
+
+    pub(super) fn list_workers(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let objective = optional_string_arg(args, "objective")?;
+        let parent = optional_string_arg(args, "parent")?;
+        let mut workers = registry::list(&self.root)?;
+        // Filtering happens before the status refresh: a team of
+        // thirty workers must not pay thirty tmux probes to answer a
+        // question about four of them.
+        if let Some(name) = objective.as_deref() {
+            let slug = crate::objective::slug(name);
+            workers.retain(|w| &*w.objective == slug.as_str());
+        }
+        if let Some(name) = parent.as_deref() {
+            // An empty string selects the root workers, whose parent
+            // field is empty. No sentinel name, so a worker really
+            // called "root" stays addressable.
+            workers.retain(|w| &*w.parent == name);
+        }
+        // Same status calculation as `mx worker list --json`. A
+        // tmux-only copy reported a Prime worker as exited when its
+        // daemon session was still working.
+        let _ = worker::refresh_statuses(&self.root, Some(&self.cfg), &mut workers, false);
+        // Same serializer as the CLI list: a second, hand-written
+        // subset silently drifted from the registry and hid
+        // depth/socket from every MCP consumer.
+        // Stream the worker objects straight into the response buffer: the
+        // registry serializer already emits one line per worker, so an
+        // intermediate Vec plus a join only copied every record twice.
+        let mut out = String::from("{\"calling_agent\":");
+        out.push_str(&registry::json_string(if self.agent.is_empty() {
+            "orchestrator"
+        } else {
+            &self.agent
+        }));
+        out.push_str(",\"parent\":");
+        out.push_str(&registry::json_string(&self.parent));
+        out.push_str(",\"workers\":[");
+        for (i, worker) in workers.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&registry::to_json_line(worker));
+        }
+        out.push_str("]}");
+        Ok(out)
+    }
+
+    pub(super) fn list_models(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let name = optional_string_arg(args, "harness")?
+            .unwrap_or_else(|| self.cfg.general.default_harness.clone());
+        let harness = crate::commands::resolve_harness(&self.cfg, &name)?;
+        let models = crate::commands::harness_models(harness)?;
+        let list = models
+            .iter()
+            .map(|m| registry::json_string(m))
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(format!(
+            "{{\"harness\":{},\"models\":[{}]}}",
+            registry::json_string(&harness.name),
+            list
+        ))
+    }
+
+    pub(super) fn read_worker(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let name = string_arg(args, "name")?;
+        let mut a = find(&self.root, &name)?;
+        // `inbox: true` reads the structured reports a worker
+        // appended to its OUTBOX.jsonl instead of its terminal. Only
+        // complete new lines come back, and the cursor advances, so a
+        // parent that calls this twice cannot see the same report
+        // twice. A worker with no outbox is an empty read, not an
+        // error: it simply never reported.
+        let inbox_flag = optional_bool_arg(args, "inbox")?.unwrap_or(false);
+        let messages_flag = optional_bool_arg(args, "messages")?.unwrap_or(false);
+        // A channel read reports the record's own status line and never
+        // touches the pane, so the tmux probe is pure cost there.
+        if inbox_flag || messages_flag {
+            return self.read_channel(args, &a, inbox_flag);
+        }
+        // Refresh before reporting: the registry record alone said
+        // "running" for a dead or vanished session, so a client
+        // checking isError saw success on a worker that was gone.
+        let _ = worker::refresh_statuses(
+            &self.root,
+            Some(&self.cfg),
+            std::slice::from_mut(&mut a),
+            false,
+        );
+        // has_session is true for a dead pane too (remain-on-exit),
+        // and capturing that pane returns the harness final output.
+        let target = crate::worker::tmux_for(&a);
+        let output = if target.has_session(&a.session) {
+            crate::util::sanitize_terminal_text(&target.capture(&a.session, 80)?)
+        } else {
+            return Err(format!(
+                "worker `{}` has no session (status: {})",
+                crate::util::display_safe(&a.name, false),
+                a.status_label()
+            ));
+        };
+        Ok(worker_text(
+            &a.name,
+            &a.harness,
+            a.status_label(),
+            &a.task,
+            &output,
+        ))
+    }
+
+    /// The `inbox: true` / `messages: true` branch of `read_worker`: read
+    /// one cursor-disciplined channel of the worker and format the report.
+    /// The two channels differ only in reader, log tag and path label;
+    /// the output strings must stay byte-identical to the old branches.
+    pub(super) fn read_channel(
+        &self,
+        args: Option<&[(String, Value)]>,
+        a: &registry::Worker,
+        inbox: bool,
+    ) -> Result<String, String> {
+        // A channel is scoped to the caller's own subtree, the same set the
+        // CLI's `mx worker inbox` and `mx worker messages` use: the outbox is
+        // where a worker files its reports and the message log is how its
+        // parent talks to it, so a child reading a sibling's was reading
+        // another team's conversation. The caller is `self.agent` - the
+        // `--self` the server was started with - not the environment. The
+        // terminal branch is the `capture` capability and stays unscoped.
+        let scope = crate::commands::readable_workers(&self.root, &self.agent)?;
+        if let Some(allowed) = &scope {
+            if !allowed.contains(&*a.name) {
+                return Err(crate::commands::outside_channel_scope(&a.name, allowed));
+            }
+        }
+        let since = optional_string_arg(args, "since")?
+            .map(|text| crate::inbox::Cursor::decode(&text))
+            .transpose()?;
+        let options = crate::inbox::Options {
+            since,
+            reset: false,
+            // An explicit cursor is a replay: it must not move the stored
+            // position, or the parent would skip reports.
+            persist: since.is_none(),
+        };
+        let (outcome, tag, label) = if inbox {
+            (
+                crate::inbox::read(&self.root, a, &options)?,
+                "mcp inbox",
+                "Outbox",
+            )
+        } else {
+            (
+                crate::messages::read(&self.root, a, &options)?,
+                "mcp messages",
+                "Messages",
+            )
+        };
+        for warning in &outcome.warnings {
+            crate::log::warning(tag, warning);
+        }
+        Ok(format!(
+            "{}\n{}: {}\nCursor: {}\n\n{}",
+            worker_header(&a.name, &a.harness, &a.status_label(), &a.task),
+            label,
+            crate::util::display_safe(&outcome.path.display().to_string(), false),
+            outcome.cursor.clone().unwrap_or_else(|| "null".to_string()),
+            outcome.lines_json()
+        ))
+    }
+}
