@@ -1525,9 +1525,17 @@ fn idle_timeout_surfaces_a_stuck_worker_as_waiting() {
     let (ok, _, err) = p.run(&["spawn", "--name", "stuck", "--task", "x"]);
     assert!(ok, "{err}");
 
-    // A worker whose pane just wrote is not idle, even with the check on.
-    let (_, fresh, err) = p.run(&["worker", "list", "--json"]);
-    assert!(fresh.contains("\"idle\":false"), "{fresh} {err}");
+    // A worker whose pane just wrote is not idle, even with the check on. Pin
+    // the activity stamp to "now" explicitly rather than relying on the
+    // spawn->list gap staying under the 1 s threshold, so a slow/loaded
+    // machine cannot flip this to idle and flake the test.
+    let fresh = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs())
+        .to_string();
+    let (_, out, err) = p.run_env(&["worker", "list", "--json"], &[("MX_FAKE_ACTIVITY", &fresh)]);
+    assert!(out.contains("\"idle\":false"), "{out} {err}");
 
     // Re-run with the pane reporting activity from the distant past, so the
     // activity clock is well past the 1 s threshold.
