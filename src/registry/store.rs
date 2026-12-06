@@ -86,15 +86,11 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
     // write that recreates the record we just deleted.
     let _lock = lock(root)?;
     let stem = file_stem(name);
-    // The canonical record lives at workers_dir/<stem>.json. While it exists it
-    // is the record, so a file under any other name is a shadowed copy we need
-    // not parse to find: skip the content scan. The check is redone after every
-    // removal, because the canonical file may be the one just deleted and a
-    // copy of the same record under another name must not survive the forget.
-    let direct = workers_dir(root).join(format!("{}.json", stem));
-    let mut direct_exists = direct.exists();
     // Match by content, not only by the derived filename. Renamed state files
-    // and records written by older versions must still be removable.
+    // and records written by older versions must still be removable. Every
+    // non-canonical file is content-checked, never skipped: a copy of the same
+    // record under another name must not survive the forget, whatever order the
+    // directory returns its entries in.
     for dir in [workers_dir(root), legacy_agents_dir(root)] {
         if !dir.exists() {
             continue;
@@ -126,14 +122,6 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
                         display_safe(&e.to_string(), false)
                     )
                 })?;
-                // The canonical record may be the file just removed.
-                direct_exists = direct.exists();
-                continue;
-            }
-            // A non-matching name is only worth a content parse when no
-            // canonical record already shadows it; otherwise the file is not
-            // the record we are removing.
-            if direct_exists {
                 continue;
             }
             if read_worker(&path)

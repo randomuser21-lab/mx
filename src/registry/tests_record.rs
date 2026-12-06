@@ -41,6 +41,48 @@ use std::path::PathBuf;
         drop(again);
     }
 
+    /// A forgotten record must not survive under a second, non-canonical file
+    /// name. The content scan that removes such a copy used to be skipped for
+    /// any file visited before the canonical one (direct_exists was still
+    /// true), so a renamed copy could outlive `kill --forget` and the record
+    /// would reappear on the next listing.
+    #[test]
+    fn forget_removes_a_renamed_copy_alongside_the_canonical_record() {
+        let root = TempRoot::new("regcopy");
+        ensure_state(&root).unwrap();
+        let worker = sample("copy target", 1);
+        save(&root, &worker).unwrap();
+        // A second file holding the same record under a non-canonical name.
+        // Created after the canonical so a directory that returns entries in
+        // creation order visits the copy first, the shape the bug needed.
+        std::fs::write(
+            workers_dir(&root).join("renamed-copy.json"),
+            to_json(&worker),
+        )
+        .unwrap();
+
+        remove(&root, "copy target").unwrap();
+
+        assert!(
+            find(&root, "copy target").unwrap().is_none(),
+            "the record must be gone, not resurrected from a renamed copy"
+        );
+        assert!(list(&root).unwrap().is_empty());
+        for entry in std::fs::read_dir(workers_dir(&root)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            assert!(
+                read_worker(&path)
+                    .map(|w| &*w.name != "copy target")
+                    .unwrap_or(true),
+                "a copy of the forgotten record survived at {}",
+                path.display()
+            );
+        }
+    }
+
     #[test]
     fn a_status_channel_is_merged_without_touching_the_policy() {
         let root = TempRoot::new("status");
