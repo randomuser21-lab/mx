@@ -19,6 +19,8 @@ mod tools;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_robustness;
 
 use crate::config::Config;
 use crate::registry;
