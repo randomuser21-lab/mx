@@ -436,4 +436,6 @@ map. Do not open a 2000-line file whole to find one function.
 - `docs/sharp-edges.md` - verified gotchas: CLI parsing, tmux matching, slugs,
   placeholders, OMP, Prime.
 - `docs/prime-sessions.md` - Prime session identity, discovery, resume.
+- `docs/library-review.md` - the crates that could replace mx's hand-rolled
+  helpers, and why the zero-dependency rule holds.
 - `docs/architecture.md` - this map.
