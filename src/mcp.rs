@@ -421,7 +421,7 @@ impl Server {
         // One parser for both surfaces: the CLI reads the same shape
         // from a file, so a spec that works here works there.
         let spec =
-            worker::team_spec_from_json(&Value::Object(object), &self.cfg.general.default_harness)?;
+            worker::team_spec_from_json(&Value::Object(object))?;
         let parent = if self.agent.is_empty() {
             None
         } else {

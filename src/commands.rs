@@ -1386,7 +1386,7 @@ pub(crate) fn cmd_spawn_team(
             util::display_safe(&e, false)
         )
     })?;
-    let spec = worker::team_spec_from_json(&spec, &cfg.general.default_harness).map_err(|e| {
+    let spec = worker::team_spec_from_json(&spec).map_err(|e| {
         format!(
             "{}: {}",
             util::display_safe(&path, false),
