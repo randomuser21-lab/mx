@@ -30,6 +30,8 @@ pub use lock::{ensure_state, lock, workers_dir, RegistryLock};
 pub use lock::{reset_workers_dir_calls, workers_dir_calls};
 pub use record::Worker;
 pub use record_io::{file_stem, file_stem_into, read_record};
+#[cfg(test)]
+pub use record_io::{file_stem_derivations, reset_file_stem_derivations};
 pub use snapshot::{list, list_snapshot, Listing};
 pub use status::{merge_status_channels_into, status_channel, write_status_channel};
 pub use store::{find, find_with_listing, remove, save, update};

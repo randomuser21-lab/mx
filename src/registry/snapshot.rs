@@ -355,12 +355,14 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
     // Steady state: every slot is still on disk (`ranked.len() == total`) and
     // nothing was parsed this pass (`total == frozen`, since `parsed_new` was
     // just extended in). The previous list is already deduplicated, so its
-    // unique-name slots are the output order as-is: skip the rank_of/best/
-    // emitted scaffolding and its three O(registry) allocations on every 2 s
-    // refresh. A vanished file or a parsed record falls through to the general
-    // path, which is also what a duplicate name needs.
-    let order: Vec<usize> = if total == frozen && ranked.len() == total {
-        (0..total).collect()
+    // unique-name slots are the output order as-is: move the records straight
+    // out instead of materialising a `0..total` index vec and walking it a
+    // second time on every 2 s refresh. A vanished file or a parsed record
+    // falls through to the general path, which is also what a duplicate name
+    // needs.
+    let steady = total == frozen && ranked.len() == total;
+    let mut workers: Vec<Worker> = if steady {
+        slots.into_iter().map(|slot| slot.expect("a filled slot")).collect()
     } else {
         // Rank of each slot in that index space, or `None` for a previous slot
         // whose file is gone this pass (it must not be emitted). Every file the
@@ -397,11 +399,10 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
             }
         }
         order
+            .into_iter()
+            .map(|at| slots[at].take().expect("a filled slot"))
+            .collect()
     };
-    let mut workers: Vec<Worker> = order
-        .into_iter()
-        .map(|at| slots[at].take().expect("a filled slot"))
-        .collect();
     // `list` consumes this order; tree order keeps children
     // next to their parent in the dashboard.
     let order = tree_order(&workers);
