@@ -1,0 +1,124 @@
+//! Append-only writes to a worker channel, plus bounded rotation.
+//!
+//! The outbox and the message log are append-only because a stored cursor points
+//! into the file by byte offset: a rewrite would shift every byte the cursor
+//! records. `rotate_past` bounds a channel by renaming the whole file once it
+//! grows past a limit, the same treatment `crate::log` gives the diagnostics log.
+
+use crate::registry::Worker;
+use crate::util::{display_safe, ensure_dir};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use super::path::outbox_path;
+
+/// Append one line to a worker's outbox, creating the directory the worker
+/// writes so a fresh worker can report without a harness running.
+///
+/// The outbox is append-only. A rewrite would invisible-shift every byte the
+/// stored cursor points at, so nothing here opens the file for anything but
+/// `append`.
+pub fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String> {
+    if line.trim().is_empty() {
+        return Err("refusing to append an empty outbox line".to_string());
+    }
+    // The reader splits on '\n' and trims a trailing '\r': an embedded one
+    // would silently split one report into two.
+    if line.contains('\n') || line.contains('\r') {
+        return Err("an outbox line cannot contain a newline".to_string());
+    }
+    append_line_path(&outbox_path(worker), line)
+}
+
+/// Append one line to a channel file, creating its parent directory so a
+/// fresh file can appear without a harness running. Shared by the outbox
+/// and the message log: both are append-only because a stored cursor
+/// points into the file by byte offset.
+pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, String> {
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent).map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&parent.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    }
+    // A worker controls its own `sandbox/<component>` directory and could
+    // point it at another worker's channel with a directory symlink: the
+    // final path would then be a regular file and every other guard would
+    // pass. Refuse that shape only: `<root>/.mx/workers` is
+    // host-owned, and an operator who relocated the state directory with a
+    // symlink must keep a working message log.
+    if let Some(parent) = path.parent() {
+        let in_worker_sandbox = parent
+            .parent()
+            .and_then(|grand| grand.file_name())
+            .map(|name| name == "sandbox")
+            .unwrap_or(false);
+        if in_worker_sandbox {
+            for dir in [Some(parent), parent.parent()].into_iter().flatten() {
+                if let Ok(meta) = fs::symlink_metadata(dir) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing to append through the symlinked directory {}",
+                            display_safe(&dir.display().to_string(), false)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // A worker controls its outbox directory. Refuse a symlink or any other
+    // non-regular entry instead of appending through it.
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to append to {}: not a regular file",
+                display_safe(&path.display().to_string(), false)
+            ));
+        }
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| {
+            format!(
+                "cannot open {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    writeln!(file, "{}", line).map_err(|e| {
+        format!(
+            "cannot append to {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(path.to_path_buf())
+}
+
+/// Rotate `path` to `path.1` once it has grown to `limit` bytes, the same
+/// bounded treatment `crate::log` gives the diagnostics log.
+///
+/// The message log is append-only for the same reason the outbox is: a stored
+/// cursor points into it by byte offset, so it cannot be truncated in place.
+/// Rotation bounds it without rewriting the live file - the previous file is
+/// one rename away. A reader whose cursor now sits past the fresh file resets
+/// to the start, exactly as `read_channel` already does for a truncated log,
+/// so no reader code changes and no new line is lost. A non-regular path (a
+/// symlink a worker planted) is left untouched rather than renamed.
+pub(crate) fn rotate_past(path: &Path, limit: u64) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_file() && meta.len() >= limit {
+            // Append to the whole name rather than replacing the extension:
+            // "kid.messages.jsonl" -> "kid.messages.jsonl.1".
+            let mut rotated = path.as_os_str().to_owned();
+            rotated.push(".1");
+            let _ = fs::rename(path, PathBuf::from(rotated));
+        }
+    }
+}
