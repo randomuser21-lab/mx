@@ -51,10 +51,10 @@ and the clippy/doc refresh are noted at the end.
 - **Single-quoted array element with a trailing backslash was rejected.**
   `bracket_depth` and `parse_array` treated `\` as an escape inside any quote;
   only double-quoted strings have escapes. (`src/config/parse.rs`, `src/config/value.rs`)
-- **The Prime refresh thread could hang.** `run_child`'s success path joined the
+- **The Prime refresh thread could hang.** *(Historical: the `prime` built-in was
+  later removed; kept for the lesson.)* `run_child`'s success path joined the
   reader threads without a bound; a lingering helper holding the pipe open hung
   `list`/`status`/`wait`. Joins are bounded and bytes already read survive.
-  (`src/prime/run_child.rs`)
 - **`mx worker children` showed a stale status.** `cmd_children` passed `None` to
   `refresh_statuses`, skipping approval sweeping and Prime roster adoption.
   It threads the loaded config like `cmd_list`.
@@ -81,7 +81,7 @@ and the clippy/doc refresh are noted at the end.
 
 - Every source file is ≤ 500 lines: large modules became `module/mod.rs` +
   submodules with `pub use` re-exports, so `crate::module::X` paths are unchanged.
-- `cargo clippy --all-targets` is clean (0 warnings).
+- `forge clippy -p mx --all-targets` is clean (0 warnings).
 - `docs/architecture.md` and `AGENTS.md` module maps refreshed to the final
   structure; `docs/library-review.md` records why the zero-dependency rule holds.
 

@@ -2,8 +2,8 @@
 
 > Research, December 2026. Sources: MCP specification **2026-07-28** (current) +
 > **2025-06-18** (introduced structured output / annotations) + Anthropic's
-> "Writing effective tools for agents" (11 Sep 2025). Target: mx's 11 native
-> tools (snake_case, text + `isError`).
+> "Writing effective tools for agents" (11 Sep 2025). Target: mx's 12 served
+> tools (11 gated + `report_feedback`; snake_case, text + `isError`).
 
 ## Verdict
 
@@ -40,7 +40,7 @@ behaviour annotations, **(2)** a `description` on every parameter + `enum` /
 - **Do** a tool with no params → `{"type":"object","additionalProperties":false}`.
   [spec](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
 - **Do** keep `required` minimal.
-- **mx**: `enum` on `set_worker_status.status` and `spawn_worker.harness`.
+- **mx**: `enum` on `set_worker_status.status` (`spawn_worker.harness` stays open: custom `[harnesses.*]` are valid).
 
 ## 4. Result
 
@@ -60,7 +60,7 @@ behaviour annotations, **(2)** a `description` on every parameter + `enum` /
   (`get_customer_context`).
   [Anthropic](https://www.anthropic.com/engineering/writing-tools-for-agents)
 - **Don't** `list_*` that returns everything → targeted `search_*`.
-- **mx**: 11 tools is sober; do not merge the `message_*` (distinct scopes).
+- **mx**: 12 served tools is sober; do not merge the `message_*` (distinct scopes).
 
 ## 6. Annotations (hints, **defaults**)
 

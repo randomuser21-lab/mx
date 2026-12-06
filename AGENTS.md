@@ -94,7 +94,7 @@ crates through a content-addressed store in `~/.forge/store`. `Cargo.toml`,
 `Cargo.lock` and `build.rs` are unchanged. These rules apply to **every** forge
 command and are the ones that matter here:
 
-- **Iterate with `forge check`.** A `forge build` per edit burns the SD card.
+- **Iterate with `forge check`.** A `forge build` per edit burns the shared build cache.
 - **Toolchain is 1.100.1** (`rust-toolchain.toml`), the version Forge ships a
   backend for. Do not pin another version: `forge` has no backend for it and
   falls back to LLVM per crate.
@@ -137,7 +137,7 @@ The local debug binary is the preview. Use `./target/debug/mx ...` (or
 
 **Never install globally during feature work.** Do not run
 `install -m 755 target/.../mx ~/.local/bin/mx`, and do not run `mx install
-claude|codex|pi|omp` or `mx mcp install` from a worktree. Those commands
+claude|codex|pi|omp|freepi|opencode|unharnessed` or `mx mcp install` from a worktree. Those commands
 pin a development binary into `~/.local/bin/mx`, a machine-wide harness config
 (`~/.codex/config.toml`), or project wiring (`.mcp.json`,
 `CLAUDE.md`, `.pi/`, and the tracked `.omp/extensions/mx-omp.ts`); later sessions

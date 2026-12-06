@@ -10,7 +10,7 @@ Three layers stack in every harness started by `mx worker spawn`:
 1. **The harness's own tools.** Untouched. Claude's subagents, Codex's shell,
    Pi's and OMP's built-in tools all still work. mx workers are an *extra*
    capability, not a replacement.
-2. **The eleven native mx tools** (`spawn_worker`, `spawn_team`, `wait_workers`,
+2. **The twelve mx tools** (eleven gated plus the always-on `report_feedback`): `spawn_worker`, `spawn_team`, `wait_workers`,
    `list_workers`, `list_models`, `read_worker`, `message_worker`,
    `message_parent`, `message_children`, `message_objective`,
    `set_worker_status`), delivered
@@ -24,7 +24,7 @@ The declaration of record is `TOOL_NAMES` in `src/mcpconfig/`; the tool
 schemas are in `src/mcp/`; the policy is in `src/policy/`. `report_feedback`
 is the one tool outside `TOOL_NAMES` on purpose: it is served by every policy.
 
-## The eleven tools
+## The twelve tools
 
 Every tool returns text (MCP wraps it in one `text` content block). Business
 errors come back as `isError: true` results, not JSON-RPC errors; a malformed
@@ -33,7 +33,7 @@ request is a JSON-RPC `-32602` instead.
 | Tool | Arguments | What it does |
 |---|---|---|
 | `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `model`, `mx_tools`, `objective` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
-| `spawn_team` | `workers` (required array of `{name, task, harness?, mx_tools?, model?}`); `objective`, `directory`, `mx_tools` (optional) | Start a whole team in one call: every member shares the parent, the directory, the objective and the default tool policy. Returns `{"created": [...], "failed": [...]}`; see below for the partial-failure contract. |
+| `spawn_team` | `workers` (required array of `{name, task, harness?, model?, memory_mb?, mx_tools?}`); `objective`, `directory`, `mx_tools`, `harness`, `max_in_flight`, `memory_budget_mb`, `stream_timeout_secs` (all optional) | Start a whole team in one call: every member shares the parent, the directory, the objective and the default tool policy. Returns `{"created": [...], "failed": [...]}`; see below for the partial-failure contract. |
 | `wait_workers` | `names` (string array, optional), `objective`, `parent`, `idle_settle` (optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
 | `list_workers` | `objective`, `parent` (optional) | Every worker in the project as JSON, with refreshed statuses. Either filter narrows the list before the status probe, so a big team does not pay for the members you did not ask about. |
 | `list_models` | `harness` (optional) | The model names a harness offers, from its `models_command` or static list. Omit `harness` for `general.default_harness`. |
@@ -280,6 +280,8 @@ configuration is not required and worker identity is exact.
 | `pi` | Project entry in `.pi/mcp.json` plus `-e <state>/pi/mx-pi.ts`, which registers the server with `exposure: "direct"` and a 130 s timeout. | `--self NAME [--parent P]` from `MX_AGENT`/`MX_PARENT` in the loaded extension |
 | `omp` | In-process TypeScript extension passed with `-e` - the tracked `.omp/extensions/mx-omp.ts` when present and current, otherwise a private copy under `.mx/omp/`. Tools are native (no JSON-RPC), registered only if `MX_TOOLS` permits them. | `MX_AGENT`/`MX_WORKER`/`MX_PARENT` in `process.env` |
 | `freepi` | Project entry in `.pi/mcp.json`, the same file Pi reads. No `-e`: free-pi parses its own argv and exits on `-e`, `--append-system-prompt` or a positional prompt before Pi ever runs. `.pi/` only counts after the project is trusted, so the driver also records the project in `~/.free-pi/agent/trust.json` (the prompt it replaces is one a worker cannot answer). | `--self`/`--parent` absent; identity comes from `MX_AGENT`/`MX_PARENT`, which the stdio child inherits |
+| `opencode` | Project entry in `opencode.json` (read from the start directory and `.opencode/opencode.json`); there is no per-launch flag, so the entry is identical for every worker. | `--self NAME [--parent P]` in the server args, plus the inherited worker environment |
+| `unharnessed` | Project entry in `.unharnessed/settings.json`, read by a standalone session walking up from its start directory. No baked identity: a standalone session has no worker. | none; `mx mcp` walks up to the nearest project root |
 
 ### Harnesses with no prompt argument
 

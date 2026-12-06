@@ -68,7 +68,7 @@ sections, multi-line arrays, comments, basic/literal strings.
 Keep in-house. Worst gain/cost: the crate pulls at least 5-6 transitive crates
 (including `winnow`, a parser framework). For a deliberately limited subset (mx
 rejects unknown keys with precise messages, `parse.rs:209-214`), in-house is
-smaller, compiles faster, and gives better errors. Critical on RK3588/SD.
+smaller, compiles faster, and gives better errors. Critical on the shared x86_64 build host.
 
 ## 5. base64
 
@@ -152,7 +152,7 @@ RNG) for a worker id; in-house reads `/dev/urandom` directly.
 **Keep the rule.** Of ten domains, seven are keep-in-house without hesitation
 (base64, shell, id, lock, key parser, sanitizer, TOML); three are serious
 candidates that only pay off if the constraint fell. The dominant hidden cost is
-not the binary but the **build graph** (RK3588/SD): `toml` (6 deps), `crossterm`
+not the binary but the **build graph** (shared x86_64 host / Forge crate store): `toml` (6 deps), `crossterm`
 (mio+signal-hook), `rand` (chacha20) would blow up the graph for marginal gain.
 
 If the rule fell, top 3 gain/cost:
