@@ -80,6 +80,29 @@ fn paint_only_rewrites_changed_rows() {
 }
 
 #[test]
+fn orchestrator_name_cannot_break_the_header_row() {
+    // The right-hand header label is appended after `Line::finish`, so it
+    // bypasses `push_display`. Sanitizing it with the line-preserving helper
+    // left a `\n` inside the row, which `paint` emitted as a raw newline:
+    // the rest of the label drew on the next row and left debris behind.
+    let mut app = app_with(Screen::Browse);
+    app.orchestrator = "lead\nagent".into();
+    let frame = compose(&app, 80, 24);
+    assert!(
+        !frame.row(0).contains('\n'),
+        "header row holds a raw newline: {:?}",
+        frame.row(0)
+    );
+    assert!(
+        strip_escapes(frame.row(0)).contains("lead agent"),
+        "the flattened name is missing from the header"
+    );
+    let mut out = String::new();
+    paint(&frame, None, &mut out);
+    assert!(!out.contains('\n'), "paint emitted a raw newline: {out:?}");
+}
+
+#[test]
 fn external_strings_cannot_inject_escape_sequences() {
     let mut app = app_with(Screen::Browse);
     app.workers.push(crate::registry::Worker {

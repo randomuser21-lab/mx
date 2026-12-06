@@ -98,15 +98,15 @@ fn draw_header(frame: &mut Frame, app: &App, width: usize) {
     left.push_data(&[
         MUTED],
         &shorten_path(&app.root.display().to_string(), width / 3));
-    // The orchestrator name comes from config, the environment or a tmux
-    // session name; it is appended below `Line::finish`, after the width
-    // accounting, so an embedded escape would reach the terminal verbatim.
+    // Appended below `Line::finish`, after the width accounting: an embedded
+    // escape or newline would reach the terminal verbatim. `display_safe`
+    // flattens newlines the way `push_display` does, keeping this row one row.
     let right = if app.orchestrator.is_empty() {
         format!("workers {}", app.workers.len())
     } else {
         format!(
             "orchestrator {}",
-            crate::util::sanitize_terminal_text(&app.orchestrator)
+            crate::util::display_safe(&app.orchestrator, false)
         )
     };
     let right_w = display_width(&right);
