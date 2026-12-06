@@ -336,3 +336,17 @@ fn backslash_is_literal_inside_single_quoted_strings() {
     .unwrap();
     assert_eq!(layer.harnesses[0].prompt.as_deref(), Some(r"a\"));
 }
+
+#[test]
+fn single_quoted_array_element_keeps_a_trailing_backslash() {
+    // The no-escape rule for single-quoted strings must hold in the array
+    // scanners too (bracket_depth and parse_array), not only in split_line and
+    // unquote. A literal path such as `'a\'` is valid TOML; treating the
+    // backslash as an escape left the quote open, so the value was rejected as
+    // an unterminated array (and a following element never parsed).
+    let layer = parse("[harnesses.claude]\nargs = ['a\\', 'b']\n").unwrap();
+    assert_eq!(
+        layer.harnesses[0].args.as_deref(),
+        Some(&["a\\".to_string(), "b".to_string()][..])
+    );
+}

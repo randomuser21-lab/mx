@@ -328,7 +328,9 @@ fn bracket_depth(value: &str) -> i32 {
             escaped = false;
             continue;
         }
-        if ch == '\\' && quote.is_some() {
+        // Only basic (double-quoted) strings honor a backslash; a literal
+        // single-quoted string has no escapes, matching split_line and unquote.
+        if ch == '\\' && quote == Some('"') {
             escaped = true;
             continue;
         }

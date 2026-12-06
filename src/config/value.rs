@@ -104,7 +104,9 @@ pub(super) fn parse_array(value: &str) -> Result<Vec<String>, String> {
             escaped = false;
             continue;
         }
-        if ch == '\\' && quote.is_some() {
+        // Only double-quoted strings honor a backslash escape; single-quoted
+        // (literal) strings do not, matching split_line and unquote.
+        if ch == '\\' && quote == Some('"') {
             current.push(ch);
             escaped = true;
             continue;
