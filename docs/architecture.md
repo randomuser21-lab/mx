@@ -73,7 +73,7 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/backend.rs` | 134 | the session-backend contract: `Backend` (24 methods) plus `PaneInfo`, object-safe and `Send + Sync` | adding a backend, or changing what the lifecycle may ask of one |
 | `src/tmux/` | 1106 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint; `impl Backend for Tmux` | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/config/` | 2409 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, built-in harnesses | adding an arg, placeholder, or config key |
-| `src/harness/` | 1175 | harness identity (`HarnessKind`) and one driver per built-in: launch arguments, MCP wiring, `mx install`, status source, task delivery, login marker | adding a built-in harness or changing what one of them needs at launch |
+| `src/harness/` | 1175 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, MCP wiring, `mx install`, login marker) + the `BUILTINS` registry; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
 | `src/mcp/` | 1737 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
 | `src/feedback/` | 462 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
 | `src/mcpconfig/` | 3544 | the per-harness wiring bodies (`*_setup`, `install_for_kind`) the drivers call, shared `TOOL_NAMES`, the instructions block in `AGENTS.md`/`CLAUDE.md`, extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
@@ -115,7 +115,7 @@ module should import `main`. A few intentional cross-edges exist (`config`
 | Change a worker record or `list --json` | `src/registry/` | `src/commands/` JSON output, `src/mcp/` tool result | `tests/` JSON shape |
 | Change tmux behavior | `src/tmux/` | - | command tests |
 | Add a second session backend | `src/backend.rs` (the contract) + `impl Backend for …` | retype the `&Tmux` at the edges (`cli/`, `mcp/`, `dashboard/`) to the new handle | command tests, `tests/common/mod.rs` argv log |
-| Add a harness or built-in args | `src/config/` for the launch command, `src/harness/` for the driver (args, wiring, install, status source) | `mx doctor`, `docs/agent-tools.md` | config + harness tests |
+| Add a harness or built-in args | a new `src/harness/builtins/<name>.rs` (spec + driver + wiring + install) + one `mod`/array line in `builtins/mod.rs` | `mx doctor`, `docs/agent-tools.md` | config + harness tests |
 | Add/modify an MCP tool | `src/mcp/` | `src/policy/`, `src/mcpconfig/`, both `tools/*.ts` if native | policy + MCP tests |
 | Change the feedback box | `src/feedback/` | `src/mcp/` (tool), `src/commands/` (`mx feedback`), docs | feedback unit + integration tests |
 | Change the dashboard | `src/tui/paint/` (compose/paint), `src/tui/` (keys/state) | `src/dashboard/` loop and refresh thread, `src/term/` | tui injection + `paint_only_rewrites_changed_rows` |
@@ -309,12 +309,14 @@ the previous dashboard produced no frame at all within 6 s.
   {uid} {runtime} {objective}`, plus `{model}` which is expanded only inside
   `model_args` and stays literal everywhere else. Unknown placeholders stay
   literal.
-- **A built-in harness is one `HarnessKind` arm plus one `HarnessDriver`**
-  (`src/harness/`). Lifecycle code asks the driver (`spawn_plan`,
-  `setup_mcp`, `install`, `status_source`, `task_delivery`) instead of comparing
-  names; the name match lives only in `HarnessKind::from_name`, and matching
-  happens at a word boundary so a custom harness named `company` never inherits
-  OMP behaviour.
+- **A built-in harness is one file** (`src/harness/builtins/<name>.rs`) holding
+  a `Builtin`: its `HarnessSpec` (launch command line), its `HarnessDriver`
+  (`spawn_plan`, `setup_mcp`, `install`, `task_delivery`, login check) and its
+  doctor `wiring_path`. Lifecycle code asks the driver instead of comparing
+  names; a configured name resolves through `from_name`, and matching happens at
+  a word boundary so a custom harness named `company` never inherits OMP
+  behaviour. Identity is the `&'static Builtin` itself — there is no enum to keep
+  in sync, so adding/removing a harness is one file plus one `BUILTINS` line.
   The argv order is fixed: harness command and args, MCP args, spawn-plan args,
   brief args, prompt (or `resume_args`, which replace the prompt).
 - **No machine-specific absolute paths in tracked files.** Use `MX_BIN`,

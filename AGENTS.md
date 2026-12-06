@@ -170,7 +170,7 @@ from the main checkout, after merge, on purpose.
 | worker record, JSON store, flock, tree order | `src/registry/` |
 | every tmux call, exact targets, capture, send, panes | `src/tmux/` |
 | config layering, TOML subset, placeholders, harness commands | `src/config/` |
-| harness identity and per-harness drivers (launch args, wiring, install, status source) | `src/harness/` |
+| one `Builtin` per harness (spec, driver, MCP wiring, install) + registry | `src/harness/builtins/` |
 | dashboard rendering and keys | `src/tui/`, `src/term/` |
 | MCP server and per-harness wiring | `src/mcp/`, `src/mcpconfig/`, `src/policy/` |
 | worker outbox reader and cursor | `src/inbox/` |
