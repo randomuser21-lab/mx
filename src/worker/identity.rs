@@ -161,13 +161,21 @@ pub(crate) fn env_nonempty(key: &str) -> Option<String> {
 }
 
 pub(crate) fn caller_from_pane_or_tty(root: &Path) -> Option<String> {
-    // Fast path: the session the caller already names, verified against a
-    // record so a spoofed pane or socket cannot invent an identity.
-    if let (Some(socket), Some(pane)) = (env_nonempty("MX_TMUX_SOCKET"), env_nonempty("TMUX_PANE"))
-    {
-        if let Some(session) = Tmux::new(&socket).display_message(&pane, "#{session_name}") {
-            if let Some(name) = worker_for_session(root, &session) {
-                return Some(name);
+    // Fast path: `MX_TMUX_SOCKET` only picks which server to ask; the caller is
+    // matched by its controlling tty, never by the `TMUX_PANE` it exports. A
+    // restricted worker could otherwise read `list-panes -a`, point `TMUX_PANE`
+    // at a sibling's pane and borrow that sibling's identity - and so its
+    // policy. The controlling tty is the durable link a process cannot fake, so
+    // a pane is trusted only when its tty is the caller's own. No match falls
+    // through to the slow path below.
+    if let Some(socket) = env_nonempty("MX_TMUX_SOCKET") {
+        if let Some(tty) = controlling_tty() {
+            for (pane_tty, session) in Tmux::new(&socket).pane_ttys().unwrap_or_default() {
+                if pane_tty == tty {
+                    if let Some(name) = worker_for_session(root, &session) {
+                        return Some(name);
+                    }
+                }
             }
         }
     }
@@ -301,6 +309,8 @@ pub(crate) fn unmanaged_session(cfg: &Config, tmux: &dyn crate::backend::Backend
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
     #[test]
     fn session_slug_folds_accents_without_hashing() {
         // An accent that folds cleanly keeps the plain session it has always
@@ -314,5 +324,74 @@ mod tests {
         // name), and it stays distinct from the degenerate `worker` fallback.
         assert_eq!(session_slug("café", 36), session_slug("café", 36));
         assert_ne!(session_slug("café", 36), session_slug("日本", 36));
+    }
+
+    /// A restricted worker must not borrow a sibling's identity (and so its
+    /// policy) by exporting the sibling's pane: `MX_TMUX_SOCKET` + `TMUX_PANE`
+    /// pointing at a pane whose tty is not the caller's own must not resolve.
+    ///
+    /// The fake `list-panes` reports a pane tty that differs from this test's
+    /// controlling tty, so the fast path finds no match and the slow path (no
+    /// matching socket) yields `None`. Before the fix the fast path trusted the
+    /// env pane and returned the sibling.
+    #[test]
+    fn a_spoofed_env_pane_does_not_borrow_a_siblings_identity() {
+        // Serialise the process-global env mutation against any other test.
+        static ENV: Mutex<()> = Mutex::new(());
+        let _guard = ENV.lock().unwrap();
+
+        let root = std::env::temp_dir().join(format!("mx-ident-{}", random_id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
+        std::fs::write(
+            root.join(".mx/workers/sibling.json"),
+            r#"{"name":"sibling","harness":"omp","task":"x","dir":"/tmp","session":"mx-sibling","created":1,"updated":1,"status":"running","orchestrator":"","parent":"","depth":0,"socket":"","mx_tools":null}"#,
+        )
+        .unwrap();
+
+        // A pane tty that cannot be this process's controlling tty.
+        let own = controlling_tty();
+        let sibling_tty = if own.as_deref() == Some("/dev/pts/424242") {
+            "/dev/pts/424243"
+        } else {
+            "/dev/pts/424242"
+        };
+
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("tmux");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-L" ]; then shift 2; fi
+case "$1" in
+  list-panes) printf '%s %s\n' '{tty}' 'mx-sibling'; exit 0 ;;
+  display-message) echo 'mx-sibling'; exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+            tty = sibling_tty
+        );
+        std::fs::write(&fake, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake, perms).unwrap();
+
+        let saved_path = env::var("PATH").ok();
+        env::set_var("PATH", format!("{}:{}", bin.display(), saved_path.clone().unwrap_or_default()));
+        env::set_var("MX_TMUX_SOCKET", "shared");
+        env::set_var("TMUX_PANE", "%7");
+
+        let got = caller_from_pane_or_tty(&root);
+
+        env::remove_var("MX_TMUX_SOCKET");
+        env::remove_var("TMUX_PANE");
+        match saved_path {
+            Some(p) => env::set_var("PATH", p),
+            None => env::remove_var("PATH"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_ne!(got.as_deref(), Some("sibling"), "a spoofed env pane must not resolve to the sibling: {got:?}");
     }
 }
