@@ -1,0 +1,349 @@
+use super::width::clip_into;
+use super::*;
+use std::fs;
+
+#[test]
+fn a_temp_root_removes_itself() {
+    let path = {
+        let root = TempRoot::new("guard");
+        fs::write(root.path().join("file"), "x").unwrap();
+        assert!(root.path().is_dir());
+        root.path().to_path_buf()
+    };
+    // Dropped: nothing may be left behind, or every test run grows /tmp.
+    assert!(!path.exists(), "{} survived its guard", path.display());
+}
+
+#[test]
+fn version_is_never_empty() {
+    // The composition contract: build.rs can only ever append a suffix
+    // to the Cargo version ("0.1.0+13.e9d2e458.dirty"), so the base must
+    // always be the prefix, git checkout or not.
+    let v = version();
+    assert!(
+        v.starts_with(env!("CARGO_PKG_VERSION")),
+        "{v} does not start with the Cargo version"
+    );
+    if let Some(suffix) = v.strip_prefix(&format!("{}+", env!("CARGO_PKG_VERSION"))) {
+        let mut parts = suffix.split('.');
+        let count = parts.next().unwrap_or_default();
+        let hash = parts.next().unwrap_or_default();
+        let tail = parts.next();
+        assert!(
+            !count.is_empty() && count.chars().all(|c| c.is_ascii_digit()),
+            "{v}"
+        );
+        assert!(
+            hash.len() >= 6 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+            "{v}"
+        );
+        assert!(tail.is_none() || tail == Some("dirty"), "{v}");
+        assert!(parts.next().is_none(), "{v}");
+    }
+}
+
+#[test]
+fn slugify_folds_accents_and_falls_back() {
+    assert_eq!(slugify("Réviewer Nord"), "reviewer-nord");
+    // Non-Latin input has no ASCII form; the fallback is what makes
+    // session_slug append its hash suffix.
+    assert_eq!(slugify("日本語"), "worker");
+}
+
+#[test]
+fn ensure_dir_rejects_a_regular_file() {
+    let dir = TempRoot::new("ensure");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("file");
+    fs::write(&file, "x").unwrap();
+    assert!(ensure_dir(&file).is_err());
+    assert!(ensure_dir(&dir.join("sub/dir")).is_ok());
+}
+
+#[test]
+fn clip_keeps_clusters_whole() {
+    let clipped = clip("👨‍👩", 2);
+    assert!(display_width(&clipped) <= 2, "{clipped:?}");
+    assert!(!clipped.ends_with('\u{200d}'), "{clipped:?}");
+    assert_eq!(clip("abcdef", 3), "abc");
+    // Too wide for the budget: nothing is emitted rather than half a glyph.
+    assert_eq!(clip("🇫🇷", 1), "");
+}
+
+/// Worker terminal output is untrusted: a tab would be expanded by the
+/// terminal to the next 8-column stop, a bare `\r` returns the cursor to
+/// column 0 mid-row, `\x0b`/`\x0c` move it a line, and a surviving escape
+/// sequence can do anything. After sanitizing, nothing may move the cursor
+/// off the row it is drawn on.
+#[test]
+fn sanitize_leaves_nothing_that_moves_the_cursor() {
+    let hostile = "a\tb\rc\x0bd\x0ce\x1b[2Jf\x1b]0;title\x07g\x1b(Bh";
+    let sanitized = sanitize_terminal_text(hostile);
+    // `\x1b[2J` is a CSI and vanishes; `\x1b(B` is a two-byte escape
+    // whose final byte is consumed, so only the trailing `B` survives.
+    assert_eq!(sanitized, "a    bcdefgBh", "unexpected sanitized text");
+    for ch in sanitized.chars() {
+        assert_ne!(ch, '\t');
+        assert_ne!(ch, '\r');
+        assert!(
+            !ch.is_control(),
+            "control {:#x} survived: {sanitized:?}",
+            ch as u32
+        );
+    }
+    // A tab is four columns on screen, and the sanitizer expanded it to
+    // four spaces, so the measured width is what the terminal renders.
+    assert_eq!(display_width(&sanitized), 13);
+    // The line-structured form keeps newlines (the preview joins captured
+    // lines before drawing) but is otherwise just as inert.
+    let multiline = display_safe("a\tb\r\nc", true);
+    assert_eq!(multiline, "a    b\nc");
+    assert!(multiline.chars().filter(|c| *c == '\n').count() == 1);
+    // `push_display` streams the same sanitized form, so the two agree on
+    // every hostile input the width tests use.
+    for input in TRICKY.iter().chain(std::iter::once(&hostile)) {
+        let mut out = String::new();
+        push_display(&mut out, input, usize::MAX / 2);
+        assert_eq!(out, display_safe(input, false), "push_display({input:?})");
+    }
+}
+
+#[test]
+fn shell_quote_escapes_single_quotes() {
+    assert_eq!(shell_quote("it's"), "'it'\\''s'");
+}
+
+/// Trickier inputs than production sees: emoji ZWJ families, flag pairs,
+/// CJK, combining marks, variation selectors, skin tones and mixtures.
+const TRICKY: &[&str] = &[
+    "",
+    "hello",
+    "abcdef",
+    "日本語",
+    "aあbい",
+    "e\u{0301}clair",
+    "👨\u{200d}👩\u{200d}👧\u{200d}👦",
+    "👨\u{200d}👩",
+    "👨\u{200d}",
+    "👨\u{200d} ",
+    "🇫🇷",
+    "🇫🇷🇩🇪🇪🇸",
+    "🇫",
+    "🇫\u{200d}🇷",
+    "a🇫🇷b",
+    "✈\u{fe0f}",
+    "✈\u{fe0e}",
+    "✈",
+    "☺\u{fe0f}x",
+    "👍\u{1f3fb}",
+    "👍🏽!",
+    "👩\u{1f3fb}\u{200d}🚀",
+    "❤\u{fe0f}\u{200d}🔥",
+    "\u{200b}zero\u{200c}width",
+    "mixed 日本 👨\u{200d}👩 abc",
+    "a\u{0301}\u{fe0f}b",
+    "tab\there",
+    "line\nbreak",
+    "\x1b[31mred\x1b[0m",
+    "\x1b]0;title\x07hello",
+    "界",
+    "🏳\u{fe0f}\u{200d}🌈",
+    "👁\u{200d}🗨",
+];
+
+/// Slow reference: the original `Vec<char>` cluster walk, kept here so the
+/// incremental streaming walk is checked against the semantics it
+/// replaced. Returns the cluster width and chars consumed at `chars[i]`.
+fn reference_cluster(chars: &[char], i: usize) -> (usize, usize) {
+    let cp = chars[i] as u32;
+    if (0x1f1e6..=0x1f1ff).contains(&cp) {
+        let paired =
+            chars.len() > i + 1 && (0x1f1e6..=0x1f1ff).contains(&(chars[i + 1] as u32));
+        return (2, if paired { 2 } else { 1 });
+    }
+    let mut w = char_width(chars[i]);
+    let mut j = i + 1;
+    let mut joined = false;
+    while j < chars.len() {
+        let next = chars[j] as u32;
+        if next == 0xfe0f {
+            if w == 1 {
+                w = 2;
+            }
+            j += 1;
+        } else if next == 0xfe0e || (0x1f3fb..=0x1f3ff).contains(&next) {
+            j += 1;
+        } else if next == 0x200d && j + 1 < chars.len() {
+            let after = chars[j + 1];
+            if after.is_whitespace() || after.is_control() {
+                break;
+            }
+            j += 2;
+            joined = true;
+        } else {
+            break;
+        }
+    }
+    if joined {
+        w = w.max(2);
+    }
+    (w, j - i)
+}
+
+fn reference_display_width(s: &str) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let mut width = 0;
+    while i < chars.len() {
+        let (w, n) = reference_cluster(&chars, i);
+        width += w;
+        i += n;
+    }
+    width
+}
+
+fn reference_clip(s: &str, max_width: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut used = 0;
+    while i < chars.len() {
+        let (w, n) = reference_cluster(&chars, i);
+        if used + w > max_width {
+            break;
+        }
+        out.extend(&chars[i..i + n]);
+        used += w;
+        i += n;
+    }
+    out
+}
+
+#[test]
+fn incremental_walk_matches_the_reference() {
+    for s in TRICKY {
+        assert_eq!(
+            display_width(s),
+            reference_display_width(s),
+            "display_width mismatch for {s:?}"
+        );
+        for budget in 0..=(reference_display_width(s) + 2) {
+            let got = clip(s, budget);
+            let want = reference_clip(s, budget);
+            assert_eq!(got, want, "clip({s:?}, {budget})");
+            assert!(
+                display_width(&got) <= budget,
+                "clip({s:?}, {budget}) produced {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn clip_into_respects_the_budget_and_reports_columns() {
+    for s in TRICKY {
+        for budget in 0..=(display_width(s) + 2) {
+            let mut out = String::from("KEEP");
+            let used = clip_into(&mut out, s, budget);
+            let appended = &out[4..];
+            assert_eq!(
+                used,
+                display_width(appended),
+                "clip_into({s:?}, {budget}) column count"
+            );
+            assert!(
+                used <= budget,
+                "clip_into({s:?}, {budget}) exceeded the budget"
+            );
+            assert_eq!(
+                appended,
+                reference_clip(s, budget),
+                "clip_into({s:?}, {budget})"
+            );
+            assert!(
+                out.starts_with("KEEP"),
+                "clip_into clobbered existing output"
+            );
+        }
+    }
+}
+
+#[test]
+fn push_display_matches_display_safe_then_clip() {
+    assert_eq!(push_display(&mut String::new(), "", 10), 0);
+    // The documented escape case.
+    let mut s = String::new();
+    assert_eq!(push_display(&mut s, "\x1b]0;t\x07hi", 10), 2);
+    assert_eq!(s, "hi");
+    // Zero budget appends nothing.
+    let mut s = String::new();
+    assert_eq!(push_display(&mut s, "hello", 0), 0);
+    assert!(s.is_empty());
+
+    for input in TRICKY {
+        let safe = display_safe(input, false);
+        let full = display_width(&safe);
+        for budget in 0..=(full + 2) {
+            let mut out = String::new();
+            let used = push_display(&mut out, input, budget);
+            assert_eq!(
+                out,
+                clip(&safe, budget),
+                "push_display({input:?}, {budget})"
+            );
+            assert_eq!(
+                used,
+                display_width(&out),
+                "push_display({input:?}, {budget}) columns"
+            );
+            assert!(
+                used <= budget,
+                "push_display({input:?}, {budget}) over budget"
+            );
+        }
+    }
+}
+
+#[test]
+fn push_display_reuses_one_buffer_within_budget() {
+    // A dashboard renders many cells into a single reused line buffer; the
+    // appended slice must never exceed the per-cell budget and must match
+    // the display_safe + clip pair.
+    let mut line = String::new();
+    for (idx, input) in TRICKY.iter().cycle().take(TRICKY.len() * 3).enumerate() {
+        let budget = 6;
+        let before = line.len();
+        let start_col = idx % 3;
+        // Pad so cells start at different column offsets, as a layout does.
+        line.push_str(&" ".repeat(start_col));
+        let used = push_display(&mut line, input, budget);
+        let cell = &line[before + start_col..];
+        assert!(used <= budget, "cell {idx} exceeded budget: {cell:?}");
+        assert_eq!(used, display_width(cell), "cell {idx} column count");
+        assert_eq!(
+            cell,
+            clip(&display_safe(input, false), budget),
+            "cell {idx}"
+        );
+        line.push('|');
+        if line.len() > 200 {
+            line.clear();
+        }
+    }
+}
+
+mod security_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn atomic_write_keeps_an_existing_files_mode() {
+        let dir = TempRoot::new("mode");
+        let path = dir.join("settings.json");
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write(&path, "{\"x\":1}").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a private file was widened on rewrite");
+    }
+}
