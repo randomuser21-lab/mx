@@ -19,9 +19,9 @@ pub fn outbox_path(worker: &Worker) -> PathBuf {
 ///
 /// The common case (a name that is already a single safe path component)
 /// borrows the worker's `Box<str>` name instead of allocating a `String` for
-/// the component, so a per-stat caller such as the dashboard's feed scan does
-/// not allocate one `String` per worker per pass. Only a name that has to be
-/// replaced by the registry's derived file stem allocates.
+/// the component. A caller building one path per worker per pass should use
+/// [`outbox_path_into_buf`] to reuse the `PathBuf` allocation as well; only a
+/// name that has to be replaced by the registry's derived file stem allocates.
 pub(crate) fn outbox_path_into(name: &str, dir: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     outbox_path_into_buf(name, dir, &mut out);

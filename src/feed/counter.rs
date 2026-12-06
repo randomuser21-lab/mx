@@ -4,7 +4,7 @@
 //! is new; entries for vanished workers are evicted in the same pass.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::inbox;
@@ -74,6 +74,16 @@ impl Counter {
         let generation = self.generation;
         let mut feed = Vec::with_capacity(workers.len());
         let mut cost = Cost::default();
+        // Resolve the workers directory once per pass. `messages::log_path`
+        // resolves it per worker, and that resolution canonicalizes the project
+        // root (a syscall) and hashes it into fresh strings — 2000 times a pass
+        // at 2000 workers, all for the same directory. The scratch buffers are
+        // refilled per worker instead of allocated, so an idle pass allocates
+        // nothing per worker beyond the `Feed` it reports.
+        let workers_dir = crate::registry::workers_dir(root);
+        let mut outbox_buf = PathBuf::new();
+        let mut log_buf = PathBuf::new();
+        let mut stem = String::new();
         for worker in workers {
             // The memo is updated in place: a record that is already counted
             // keeps its key allocation, and the entry is looked up once, so an
@@ -85,7 +95,14 @@ impl Counter {
             let (lines, grew, label);
             if let Some(slot) = self.counted.get_mut(name) {
                 let before = slot.outbox.lines + slot.messages.lines;
-                let (channels, channel_cost) = scan_one(root, worker, slot.clone());
+                let (channels, channel_cost) = scan_one(
+                    worker,
+                    slot.clone(),
+                    &workers_dir,
+                    &mut outbox_buf,
+                    &mut log_buf,
+                    &mut stem,
+                );
                 add(&mut cost, channel_cost);
                 label = Arc::clone(&channels.name);
                 lines = channels.outbox.lines + channels.messages.lines;
@@ -95,7 +112,14 @@ impl Counter {
                     ..channels
                 };
             } else {
-                let (channels, channel_cost) = scan_one(root, worker, Channels::default());
+                let (channels, channel_cost) = scan_one(
+                    worker,
+                    Channels::default(),
+                    &workers_dir,
+                    &mut outbox_buf,
+                    &mut log_buf,
+                    &mut stem,
+                );
                 add(&mut cost, channel_cost);
                 lines = channels.outbox.lines + channels.messages.lines;
                 grew = lines > 0;
@@ -136,13 +160,24 @@ fn add(total: &mut Cost, one: Cost) {
 }
 
 /// Count one worker's two channels, starting from what the previous pass knew.
-fn scan_one(root: &Path, worker: &Worker, previous: Channels) -> (Channels, Cost) {
+///
+/// `workers_dir` is resolved once per pass by the caller, and the three scratch
+/// buffers are refilled per worker rather than allocated, so the per-worker path
+/// builds no `PathBuf` and no `String`.
+fn scan_one(
+    worker: &Worker,
+    previous: Channels,
+    workers_dir: &Path,
+    outbox_buf: &mut PathBuf,
+    log_buf: &mut PathBuf,
+    stem: &mut String,
+) -> (Channels, Cost) {
     // Borrow the worker's name for the outbox path instead of allocating a
-    // component `String` per worker per pass (see `inbox::outbox_path_into`).
-    let (outbox, outbox_cost) =
-        count(&inbox::outbox_path_into(&worker.name, &worker.dir), previous.outbox);
-    let (messages, messages_cost) =
-        count(&messages::log_path(root, &worker.name), previous.messages);
+    // component `String` per worker per pass (see `inbox::outbox_path_into_buf`).
+    inbox::outbox_path_into_buf(&worker.name, &worker.dir, outbox_buf);
+    let (outbox, outbox_cost) = count(outbox_buf, previous.outbox);
+    messages::log_path_into_dir(workers_dir, &worker.name, stem, log_buf);
+    let (messages, messages_cost) = count(log_buf, previous.messages);
     let mut cost = Cost::default();
     add(&mut cost, outbox_cost);
     add(&mut cost, messages_cost);

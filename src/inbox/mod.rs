@@ -39,5 +39,5 @@ pub use read::read;
 
 pub(crate) use append::{append_line_path, rotate_past};
 pub(crate) use line::MAX_ARTIFACT;
-pub(crate) use path::{outbox_path_into, outbox_path_into_buf};
+pub(crate) use path::outbox_path_into_buf;
 pub(crate) use read::read_channel;

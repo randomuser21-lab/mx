@@ -308,6 +308,32 @@ fn name_churn_at_constant_size_does_not_grow_the_memo() {
     assert_eq!(counter.counted.len(), 2, "the memo tracks the registry, not history");
 }
 
+/// The scan reuses one scratch `PathBuf` per channel across every worker in a
+/// pass. This pins that each worker's path is rebuilt from scratch: two workers
+/// in different dirs, with different channel contents, must each get their own
+/// count and never inherit the previous worker's path or bytes.
+#[test]
+fn reused_path_buffers_do_not_bleed_between_workers() {
+    let tmp = crate::util::TempRoot::new("buffers");
+    let dir_a = tmp.join("a");
+    let dir_b = tmp.join("b");
+    let wa = worker(&dir_a, "alpha");
+    let wb = worker(&dir_b, "beta");
+    let out_a = inbox::outbox_path(&wa);
+    let out_b = inbox::outbox_path(&wb);
+    fs::create_dir_all(out_a.parent().unwrap()).unwrap();
+    fs::create_dir_all(out_b.parent().unwrap()).unwrap();
+    fs::write(&out_a, "one\ntwo\n").unwrap();
+    fs::write(&out_b, "x\n").unwrap();
+    // A message log for beta only, so the two workers exercise different
+    // channel combinations through the same reused buffers.
+    messages::append(&tmp, "beta", "boss", "hi").unwrap();
+
+    let feed = Counter::default().scan(&tmp, &[wa, wb]);
+    assert_eq!(feed[0].lines, 2, "alpha: two outbox lines, no message log");
+    assert_eq!(feed[1].lines, 2, "beta: one outbox line plus one message");
+}
+
 #[test]
 fn a_symlinked_channel_is_not_followed() {
     let tmp = crate::util::TempRoot::new("symlink");
