@@ -273,6 +273,14 @@ impl Config {
                     display_safe(&h.name, false)
                 ));
             }
+            if !h.model_args.is_empty()
+                && !h.model_args.iter().any(|a| a.contains("{model}"))
+            {
+                return Err(format!(
+                    "harness `{}` has model_args without a {{model}} placeholder; the model would be silently dropped",
+                    display_safe(&h.name, false)
+                ));
+            }
             // Older mx versions passed the brief to OMP through
             // --append-system-prompt, which masked .omp/APPEND_SYSTEM.md.
             // Migrate only that exact historical value; a custom vector stays.

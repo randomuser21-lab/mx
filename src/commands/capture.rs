@@ -25,11 +25,11 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--json" => {
+            "--json" if !named_in(&mut listed, root, &args[i]) => {
                 json = true;
                 i += 1;
             }
-            "--lines" | "-n" => {
+            "--lines" | "-n" if !named_in(&mut listed, root, &args[i]) => {
                 lines = args
                     .get(i + 1)
                     .and_then(|v| v.parse().ok())

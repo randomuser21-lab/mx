@@ -91,6 +91,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut objective = String::new();
     let mut parent = None;
     let mut idle_settle = None;
+    let mut listed: Option<Vec<crate::registry::Worker>> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -124,7 +125,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
                 idle_settle = Some(false);
                 i += 1;
             }
-            other if other.starts_with('-') => {
+            other if other.starts_with('-') && !named_in(&mut listed, root, &args[i]) => {
                 return Err(format!(
                     "unknown wait option `{}`\n\n  usage: mx worker wait [NAME...] [--objective NAME] [--parent NAME]\n     [--idle|--no-idle] [--timeout SEC]",
                     util::display_safe(other, false)

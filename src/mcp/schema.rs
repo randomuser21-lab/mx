@@ -25,6 +25,11 @@ pub(crate) fn spawn_worker_description() -> String {
 /// the policy, so a server that answers `tools/list` on every turn was
 /// rebuilding the same string each time. The cache is keyed by the policy
 /// itself, which is `Eq`, and lives for the process.
+#[cfg(test)]
+pub(crate) fn all_tools_json_for_tests() -> String {
+    tools_json_uncached(&ToolPolicy::all())
+}
+
 pub(super) fn tools_json(policy: &ToolPolicy) -> std::sync::Arc<str> {
     use std::sync::{Arc, Mutex, OnceLock};
     type Cache = Vec<(ToolPolicy, Arc<str>)>;

@@ -30,6 +30,8 @@ use std::sync::mpsc;
 
 use jsonrpc::{error_response, obj_get, success, tool_success, tool_success_structured, Value};
 use schema::tools_json;
+#[cfg(test)]
+pub(crate) use schema::all_tools_json_for_tests;
 
 /// MCP revisions this server can speak. The list is oldest to newest.
 const PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];

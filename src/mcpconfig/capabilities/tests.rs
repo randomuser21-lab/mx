@@ -108,6 +108,51 @@ fn every_tool_has_a_prompt_entry_in_order() {
     );
 }
 
+/// The `TOOL_DOCS` call signature must list exactly the served inputSchema
+/// properties: a param added to a schema (or a doc) without the other is the
+/// drift that hid `model`/`list_models` from a surface before.
+#[test]
+fn tool_docs_signatures_match_the_served_schema() {
+    use crate::registry::Json;
+    fn get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+        obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    let list = Json::parse(&crate::mcp::all_tools_json_for_tests()).unwrap();
+    let tools = match get(list.as_object().unwrap(), "tools") {
+        Some(Json::Array(items)) => items,
+        other => panic!("tools is not an array: {other:?}"),
+    };
+    for (name, doc) in TOOL_DOCS {
+        let open = doc.find('(').unwrap();
+        let close = open + 1 + doc[open + 1..].find(')').unwrap();
+        let doc_params: Vec<String> = doc[open + 1..close]
+            .split(',')
+            .map(|p| p.split('?').next().unwrap().trim().trim_end_matches("[]").trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let t = tools
+            .iter()
+            .find(|t| get(t.as_object().unwrap(), "name").and_then(Json::as_str) == Some(name))
+            .unwrap();
+        let schema = get(t.as_object().unwrap(), "inputSchema").unwrap().as_object().unwrap();
+        let schema_params: Vec<String> = match get(schema, "properties") {
+            Some(Json::Object(props)) => props.iter().map(|(k, _)| k.clone()).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            doc_params.len(),
+            schema_params.len(),
+            "{name}: doc {doc_params:?} vs schema {schema_params:?}"
+        );
+        for p in &doc_params {
+            assert!(
+                schema_params.contains(p),
+                "{name}: doc param `{p}` not in schema {schema_params:?}"
+            );
+        }
+    }
+}
+
 /// Codex takes the note as a one-line `developer_instructions = "..."` TOML
 /// value and `toml_string` does not escape newlines, so a line break would
 /// write a config Codex refuses to parse.

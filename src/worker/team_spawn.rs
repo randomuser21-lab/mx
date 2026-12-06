@@ -195,22 +195,24 @@ pub fn spawn_team(
             ));
         }
     }
-    // The policy is inherited once: every member has the same parent, so the
-    // same ceiling applies, and a member may only narrow it.
-    let parent = requests[0].parent.clone().unwrap_or_default();
-    let inherited = inherited_tools(root, &parent)?;
-    let depth = if parent.is_empty() {
-        0
-    } else {
-        depth_in(&existing, &parent) + 1
-    };
-    if depth > cfg.general.max_depth {
-        return Err(format!(
-            "worker nesting limit reached (max_depth = {}); ask the orchestrator to spawn this team",
-            cfg.general.max_depth
-        ));
-    }
+    // Each member is checked against its OWN parent: a direct caller of the
+    // pub `spawn_team` may pass heterogeneous parents, and the pre-flight must
+    // match what each member's spawn will enforce.
     for request in &requests {
+        let parent = request.parent.clone().unwrap_or_default();
+        let inherited = inherited_tools(root, &parent)?;
+        let depth = if parent.is_empty() {
+            0
+        } else {
+            depth_in(&existing, &parent) + 1
+        };
+        if depth > cfg.general.max_depth {
+            return Err(format!(
+                "worker `{}`: nesting limit reached (max_depth = {}); ask the orchestrator to spawn this team",
+                display_safe(request.name.trim(), false),
+                cfg.general.max_depth
+            ));
+        }
         if let Some(spec) = request.mx_tools.as_deref() {
             let requested = crate::policy::ToolPolicy::parse(spec).map_err(|e| {
                 format!(
