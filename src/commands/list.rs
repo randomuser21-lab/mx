@@ -92,7 +92,7 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
 ///
 /// The walk is `worker::subtree`, the same one the MCP `message_children` tool
 /// uses, so both surfaces answer identically at every depth.
-pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> {
+pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
     let mut json = false;
     let mut depth: u64 = 1;
     let mut name: Option<String> = None;
@@ -159,7 +159,11 @@ pub(crate) fn cmd_children(root: &Path, args: &[String]) -> Result<i32, String> 
         ));
     }
     let mut children = worker::subtree_from(&all, &parent, depth)?;
-    let (warning, _) = refresh_statuses(root, None, &mut children, false);
+    // The same config `list` refreshes against: a Prime child's real state
+    // lives in the daemon roster and a plugin may own the harness's status, so
+    // passing `None` here left `mx worker children` showing a stale status the
+    // other surfaces already corrected.
+    let (warning, _) = refresh_statuses(root, Some(cfg), &mut children, false);
     if let Some(warning) = warning {
         log::warning("status", &warning);
     }

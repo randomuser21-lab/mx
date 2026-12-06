@@ -218,7 +218,7 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
             enforce_worker_policy(&root, sub, sub_args)?;
             match sub.as_str() {
                 "list" | "ls" => cmd_list(&root, &cfg, sub_args),
-                "children" => cmd_children(&root, sub_args),
+                "children" => cmd_children(&root, &cfg, sub_args),
                 "spawn" | "new" | "start" => cmd_spawn(&root, &cfg, &tmux, sub_args),
                 "spawn-team" | "spawn_team" | "team" => {
                     cmd_spawn_team(&root, &cfg, &tmux, sub_args)

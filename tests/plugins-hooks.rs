@@ -71,6 +71,45 @@ fn a_status_hook_exit_code_2_marks_the_worker_done() {
     );
 }
 
+/// `mx worker children` refreshes against the loaded config the same way
+/// `mx worker list` does: a `status` hook that owns the harness must answer
+/// here too, or a child's status reads stale while every other surface is
+/// already correct.
+#[test]
+fn a_status_hook_is_applied_by_children_too() {
+    let p = Project::new("hooks-status-children");
+    write_config(&p.dir);
+    let hook = hook_script(&p, "status-hook.sh", "#!/bin/sh\ncat >/dev/null\nexit 2\n");
+    write_plugin(
+        &p.dir,
+        "claude",
+        &format!(
+            "name = \"claude\"\nkind = \"tool\"\ndescription = \"status hook\"\ncommand = [\"true\"]\n\n[hooks.status]\nstatus = [{}]\n",
+            toml_str(&hook)
+        ),
+    );
+    write_record(
+        &p.dir, "boss.json", "boss", "mx-boss", "claude", "running", "boss-task", "",
+    );
+    write_record(
+        &p.dir, "w1.json", "w1", "mx-w1", "claude", "running", "hook-task", "boss",
+    );
+    // Keep both sessions present so the pane pass sees them as live; the hook,
+    // not the pane, is what must decide w1's status.
+    fs::write(p.dir.join("sessions"), "mx-boss\nmx-w1\n").unwrap();
+
+    let (ok, out, err) = p.run(&["worker", "children", "boss"]);
+    assert!(ok, "{err}");
+    let row = out
+        .lines()
+        .find(|line| line.split_whitespace().any(|field| field == "w1"))
+        .unwrap_or_else(|| panic!("no row for w1 in:\n{out}"));
+    assert!(
+        row.contains("done"),
+        "children must apply the status hook (exit 2 -> done): {row}"
+    );
+}
+
 /// A `spawn` hook answers with the argv the harness is launched with; the fake
 /// tmux log pins it next to the task prompt.
 #[test]
