@@ -41,7 +41,6 @@ fn every_tool_carries_behaviour_annotations() {
         ("spawn_team", false, true, false, true),
         ("wait_workers", true, false, true, false),
         ("list_workers", true, false, true, false),
-        ("list_models", true, false, true, true),
         ("read_worker", true, false, true, false),
         ("message_worker", false, true, false, true),
         ("message_parent", false, true, false, true),

@@ -331,7 +331,6 @@ impl Server {
             "spawn_worker" => self.spawn_worker(args),
             "spawn_team" => self.spawn_team(args),
             "list_workers" => self.list_workers(args),
-            "list_models" => self.list_models(args),
             "read_worker" => self.read_worker(args),
             "message_worker" => self.message_worker(args),
             "message_parent" => self.message_parent(args),

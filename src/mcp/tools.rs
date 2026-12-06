@@ -122,7 +122,21 @@ impl Server {
         Ok(team.to_json())
     }
 
+    /// `list_workers` with `kind`: `workers` (default) lists workers,
+    /// `models` lists a harness's model names. One tool, two shapes.
     pub(super) fn list_workers(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let kind = optional_string_arg(args, "kind")?.unwrap_or_default();
+        match kind.as_str() {
+            "" | "workers" => self.list_workers_impl(args),
+            "models" => self.list_models_impl(args),
+            other => Err(format!(
+                "invalid kind `{}` (use workers or models)",
+                crate::util::display_safe(other, false)
+            )),
+        }
+    }
+
+    fn list_workers_impl(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let objective = optional_string_arg(args, "objective")?;
         let parent = optional_string_arg(args, "parent")?;
         let mut workers = registry::list(&self.root)?;
@@ -168,7 +182,7 @@ impl Server {
         Ok(out)
     }
 
-    pub(super) fn list_models(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+    fn list_models_impl(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
         let name = optional_string_arg(args, "harness")?
             .unwrap_or_else(|| self.cfg.general.default_harness.clone());
         let harness = crate::commands::resolve_harness(&self.cfg, &name)?;

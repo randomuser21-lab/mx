@@ -19,7 +19,6 @@ pub const TOOL_NAMES: &[&str] = &[
     "spawn_team",
     "wait_workers",
     "list_workers",
-    "list_models",
     "read_worker",
     "message_worker",
     "message_parent",
@@ -53,8 +52,6 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
         "`list_workers(objective?, parent?)` — list the workers with their status, harness, session and parent, as JSON.",
     ),
     (
-        "list_models",
-        "`list_models(harness?)` — the model names a harness offers, so a model pinned at spawn is one the harness actually has.",
     ),
     (
         "read_worker",
