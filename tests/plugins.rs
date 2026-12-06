@@ -49,6 +49,25 @@ fn list_shows_a_cli_plugin_with_the_project_origin() {
 }
 
 #[test]
+fn list_shows_an_invalid_manifest_as_a_row_with_the_reason() {
+    let p = Project::new("plugins-invalid-row");
+    // A manifest that fails validation: bad kind.
+    write_plugin(
+        &p.dir.join(".mx"),
+        "broken",
+        "name = \"broken\"\nkind = \"widget\"\ndescription = \"x\"\ncommand = [\"echo\"]\n",
+    );
+    let (ok, out, err) = p.run(&["plugins", "list"]);
+    assert!(ok, "list must succeed with an invalid manifest: {err}");
+    let line = plugin_line(&out, "broken");
+    assert!(line.contains("invalid"), "no invalid status on: {line}");
+    assert!(
+        line.contains("kind") || line.contains("widget"),
+        "the reason is missing from: {line}"
+    );
+}
+
+#[test]
 fn list_json_has_the_documented_shape() {
     let p = Project::new("plugins-json");
     write_plugin(
@@ -300,10 +319,10 @@ fn a_plugin_named_after_a_core_verb_is_refused_at_load() {
     let (ok, out, err) = p.run(&["plugins", "list"]);
     assert!(ok, "list must survive a broken manifest: {err}");
     assert!(err.contains("core verb"), "load warning missing: {err}");
-    assert!(
-        !out.contains("spawn"),
-        "a refused plugin must not be listed:\n{out}"
-    );
+    // PLG-12: a refused plugin is surfaced as an `invalid` row, never dropped
+    // silently, but it is not an active verb.
+    let line = plugin_line(&out, "spawn");
+    assert!(line.contains("invalid"), "refused plugin not marked invalid: {line}");
 
     let (ok, _out, err) = p.run(&["list"]);
     assert!(ok, "mx list must stay a core command: {err}");

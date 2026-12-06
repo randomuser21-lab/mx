@@ -249,6 +249,21 @@ pub struct Plugin {
     pub origin: Origin,
 }
 
+/// One manifest that failed to load, kept so `mx plugins list` can show it.
+///
+/// A plugin the user wrote must never disappear silently (PLG-12): the reason
+/// is a warning in [`Registry::warnings`] for the boot log, and a row here for
+/// the listing.
+#[derive(Clone, Debug)]
+pub struct InvalidPlugin {
+    /// Directory name the manifest was found under.
+    pub name: String,
+    /// Tier it was found in.
+    pub origin: Origin,
+    /// Why [`validate`] refused it.
+    pub reason: String,
+}
+
 /// Every plugin that loaded, in load order, plus the problems met on the way.
 #[derive(Clone, Debug, Default)]
 pub struct Registry {
@@ -256,6 +271,8 @@ pub struct Registry {
     pub plugins: Vec<Plugin>,
     /// One line per manifest that was skipped or overridden.
     pub warnings: Vec<String>,
+    /// Manifests that failed validation, with the reason, in load order.
+    pub invalid: Vec<InvalidPlugin>,
 }
 
 impl Registry {

@@ -353,6 +353,7 @@ mod tests {
         Registry {
             plugins,
             warnings: Vec::new(),
+            invalid: Vec::new(),
         }
     }
 
