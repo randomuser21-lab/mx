@@ -57,38 +57,6 @@ fn spawn_refreshes_a_stale_omp_extension() {
 }
 
 /// `mx mcp install` must not claim success for a harness it did not wire. A
-/// harness whose binary is absent from PATH is reported `missing` and skipped:
-/// running its *_setup would create a user-level file (fx's `~/.fx/mcp.json`)
-/// for a harness that cannot run, and printing `ready` would be a lie.
-#[test]
-fn mcp_install_reports_missing_harnesses_without_wiring_them() {
-    let p = Project::new("mcp-install-missing");
-    // No config.toml: the default config enables every built-in, including fx,
-    // whose real binary is not on PATH here. FX_HOME/HOME stay in the temp tree.
-    let fxhome = p.dir.join("fxhome");
-    fs::create_dir_all(&fxhome).unwrap();
-    let fxhome_s = fxhome.to_str().unwrap().to_string();
-    let (ok, out, err) = p.run_env(
-        &["mcp", "install"],
-        &[("FX_HOME", &fxhome_s), ("HOME", &fxhome_s)],
-    );
-    assert!(ok, "{err}");
-    // fx's binary is absent, so it must be reported missing and never wired.
-    assert!(out.contains("fx"), "{out}");
-    assert!(
-        out.contains("missing"),
-        "a missing harness must be reported missing: {out}"
-    );
-    assert!(
-        !out.contains("fx        ready"),
-        "a missing harness was reported ready: {out}"
-    );
-    assert!(
-        !fxhome.join("mcp.json").exists(),
-        "mx mcp install wrote a user-level file for a missing fx"
-    );
-}
-
 /// A config mx cannot read is never replaced by a minimal document: the old
 /// `unwrap_or_default()` turned an I/O or UTF-8 error into an empty file, and
 /// the write that followed dropped every other server the user had.
@@ -117,7 +85,6 @@ fn install_keeps_a_corrupt_but_utf8_config() {
     let cases = [
         ("claude", ".mcp.json"),
         ("pi", ".pi/mcp.json"),
-        ("freebuff", ".agents/mcp.json"),
         ("opencode", "opencode.json"),
     ];
     for (harness, rel) in cases {
@@ -225,40 +192,6 @@ fn install_codex_writes_config_once() {
 }
 
 #[test]
-fn install_prime_writes_the_agent_dir_not_the_project() {
-    let p = Project::new("inst-prime");
-    write_config(&p.dir);
-    // Prime ignores project-scoped `mcpServers`: the entry must land in the
-    // user-level agent directory it actually reads.
-    let agent = p.dir.join("prime-agent");
-    fs::create_dir_all(&agent).unwrap();
-    fs::write(
-        agent.join("settings.json"),
-        r#"{"defaultProvider":"groq","mcpServers":{"other":{"type":"stdio","command":"/bin/true","args":[]}}}"#,
-    )
-    .unwrap();
-    let (ok, _, err) = p.run_extra(
-        &["install", "prime"],
-        &[("PRIME_AGENT_CODING_AGENT_DIR", agent.to_str().unwrap())],
-    );
-    assert!(ok, "{err}");
-    let settings = fs::read_to_string(agent.join("settings.json")).unwrap();
-    assert!(settings.contains("\"mx\""), "{settings}");
-    assert!(
-        settings.contains("\"defaultProvider\": \"groq\""),
-        "{settings}"
-    );
-    assert!(settings.contains("\"other\""), "{settings}");
-    assert_eq!(settings.matches("\"mx\"").count(), 1, "{settings}");
-    // Prime's file is user-level and shared by every project, so its entry must
-    // not pin a root either; MX_PROJECT carries the project instead.
-    assert!(!settings.contains("--root"), "{settings}");
-    assert!(!settings.contains("\"cwd\""), "{settings}");
-    // The project must stay clean: a project-scoped entry would be ignored.
-    assert!(!p.dir.join(".prime/agent/settings.json").exists());
-}
-
-#[test]
 fn freepi_spawn_wires_pi_files_trusts_the_project_and_types_the_task() {
     let p = Project::new("freepi-spawn");
     // The default config, so the shipped command and resume flag are pinned.
@@ -339,61 +272,7 @@ fn freepi_spawn_wires_pi_files_trusts_the_project_and_types_the_task() {
 }
 
 #[test]
-fn freebuff_spawn_trusts_agents_writes_its_mcp_file_and_types_the_task() {
-    let p = Project::new("freebuff-spawn");
-    let task = "port the vendored crate";
-    let (ok, _, err) = p.run_env(
-        &[
-            "worker",
-            "spawn",
-            "--name",
-            "beta",
-            "--harness",
-            "freebuff",
-            "--task",
-            task,
-        ],
-        &[],
-    );
-    assert!(ok, "{err}");
-
-    let command = respawn_commands(&p.logged()).pop().unwrap();
-    assert!(command.contains("freebuff"), "{command}");
-    // Without this freebuff stops on a trust prompt the worker cannot answer.
-    assert!(command.contains("--trust-agents"), "{command}");
-    assert!(!command.contains(task), "{command}");
-
-    // freebuff only reads project servers from `.agents/mcp.json`, and its
-    // schema is strict: no cwd, no timeout.
-    let mcp = fs::read_to_string(p.dir.join(".agents/mcp.json")).unwrap();
-    assert!(mcp.contains("\"mcpServers\""), "{mcp}");
-    assert!(mcp.contains("\"type\": \"stdio\""), "{mcp}");
-    assert!(!mcp.contains("cwd"), "{mcp}");
-    assert!(sent_texts(&p).contains(task), "{}", sent_texts(&p));
-    // freebuff takes the prompt as one bracketed paste and needs no burst.
-    let enters = p
-        .logged()
-        .lines()
-        .filter(|line| line.ends_with("Enter"))
-        .count();
-    assert_eq!(enters, 2, "freebuff gets two Enters, saw {enters}");
-
-    let (ok, _, err) = p.run(&["worker", "restart", "beta"]);
-    assert!(ok, "{err}");
-    let command = respawn_commands(&p.logged()).pop().unwrap();
-    assert!(command.contains("--continue"), "{command}");
-    // freebuff accepted `--continue` and still opened an empty chat, so the
-    // restart types the task again instead of leaving the worker idle.
-    assert_eq!(
-        sent_texts(&p).matches(task).count(),
-        2,
-        "{}",
-        sent_texts(&p)
-    );
-}
-
-#[test]
-fn install_wires_freepi_and_freebuff() {
+fn install_wires_freepi() {
     let p = Project::new("free-install");
     let home = p.dir.join("home");
     fs::create_dir_all(&home).unwrap();
@@ -405,49 +284,9 @@ fn install_wires_freepi_and_freebuff() {
     assert!(home.join(".free-pi/agent/trust.json").is_file(), "{out}");
     assert!(p.dir.join("AGENTS.md").is_file());
 
-    let (ok, out, err) = p.run(&["install", "freebuff"]);
-    assert!(ok, "{err}");
-    assert!(out.contains(".agents/mcp.json"), "{out}");
-    let mcp = fs::read_to_string(p.dir.join(".agents/mcp.json")).unwrap();
-    assert!(mcp.contains("\"mx\""), "{mcp}");
-
-    // The generated instruction block names both harnesses.
+    // The generated instruction block names the harness.
     let instructions = fs::read_to_string(p.dir.join("AGENTS.md")).unwrap();
     assert!(instructions.contains("freepi"), "{instructions}");
-    assert!(instructions.contains("freebuff"), "{instructions}");
-}
-
-#[test]
-fn install_wires_fx_and_jcode() {
-    let p = Project::new("fx-jcode-install");
-    let fxhome = p.dir.join("fxhome");
-    fs::create_dir_all(&fxhome).unwrap();
-    let fxhome_s = fxhome.to_str().unwrap().to_string();
-
-    // FX_HOME is where fx looks for mcp.json; HOME is kept in the same temp
-    // tree so the test never touches the real ~/.fx.
-    let (ok, out, err) = p.run_env(
-        &["install", "fx"],
-        &[("FX_HOME", &fxhome_s), ("HOME", &fxhome_s)],
-    );
-    assert!(ok, "{err}");
-    let mcp = fs::read_to_string(fxhome.join("mcp.json")).unwrap();
-    assert!(mcp.contains("\"mx\""), "{mcp}");
-    // fx strips an MCP child's environment, so identity has to travel as
-    // ${VAR:-} references it expands from its own environment.
-    assert!(mcp.contains("${MX_AGENT:-}"), "{mcp}");
-    assert!(p.dir.join("AGENTS.md").is_file(), "{out}");
-
-    let (ok, out, err) = p.run(&["install", "jcode"]);
-    assert!(ok, "{err}");
-    let mcp = fs::read_to_string(p.dir.join(".jcode/mcp.json")).unwrap();
-    assert!(mcp.contains("\"mx\""), "{mcp}");
-    assert!(out.contains(".jcode/mcp.json"), "{out}");
-
-    // The generated instruction block names both harnesses.
-    let instructions = fs::read_to_string(p.dir.join("AGENTS.md")).unwrap();
-    assert!(instructions.contains("fx"), "{instructions}");
-    assert!(instructions.contains("jcode"), "{instructions}");
 }
 
 /// OpenCode has no per-launch MCP flag: the server list is `mcp.servers` in

@@ -72,15 +72,6 @@ pub struct SpawnPlan {
     pub args: Vec<String>,
 }
 
-/// Where a harness reports its real state. tmux knows whether the pane is
-/// alive; a daemon-backed harness also has a session roster that knows it is
-/// still thinking.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StatusSource {
-    Tmux,
-    PrimeRoster,
-}
-
 /// How a freshly spawned worker receives its task.
 ///
 /// `Keys` exists because two harnesses reject a positional prompt on their
@@ -128,11 +119,6 @@ pub trait HarnessDriver: Sync {
             crate::util::display_safe(&name.to_ascii_lowercase(), false),
             builtin_names()
         ))
-    }
-
-    /// Which source decides whether a worker of this harness is finished.
-    fn status_source(&self) -> StatusSource {
-        StatusSource::Tmux
     }
 
     /// How the spawn hands the task over. The default is the task as an

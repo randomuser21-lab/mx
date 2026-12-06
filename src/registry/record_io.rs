@@ -172,13 +172,6 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
         parent: parent.unwrap_or_default().into(),
         depth: depth.unwrap_or(0) as usize,
         socket: intern(&socket.unwrap_or_default()),
-        prime_session_file: prime_session_file
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .map(Box::from),
-        prime_session_id: prime_session_id
-            .filter(|s| !s.trim().is_empty())
-            .map(Box::from),
         mx_tools,
         objective: objective.unwrap_or_default().into(),
         model: intern(&model.unwrap_or_default()),

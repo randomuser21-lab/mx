@@ -499,42 +499,6 @@ fn argv_and_root_paths_cannot_forge_or_leak() {
         assert!(err.contains("`a"), "the tool is still named: {err:?}");
     }
 
-    // (e) Prime's settings file is parsed straight into an error message, and
-    // the JSON parser names the offending character. `mx install prime` reads
-    // `$PRIME_AGENT_CODING_AGENT_DIR/settings.json`, which `run_env` points
-    // inside the project. The body below makes the parser fail mid-`\u`
-    // escape, so the raw message carried three real newlines.
-    let agent_dir = p.dir.join("prime-agent-dir");
-    fs::create_dir_all(&agent_dir).unwrap();
-    fs::write(
-        agent_dir.join("settings.json"),
-        "{\"mcpServers\": \"\\u0\n\n\nx\"}",
-    )
-    .unwrap();
-    let (ok, out, err) = p.run(&["install", "prime"]);
-    assert!(!ok, "the poisoned settings must fail the install: {err:?}");
-    assert!(
-        err.contains("invalid unicode escape"),
-        "the settings parse error must be reported: {err:?}"
-    );
-    assert_no_escapes(&out, "settings stdout");
-    assert_no_escapes(&err, "settings stderr");
-    assert_eq!(
-        err.lines().count(),
-        1,
-        "a settings parse error must be one line: {err:?}"
-    );
-    assert_eq!(
-        err.lines().filter(|l| l.starts_with("mx: ")).count(),
-        1,
-        "a settings parse error must be one line: {err:?}"
-    );
-    assert!(
-        !err.lines().any(|l| l.starts_with(forged)),
-        "a settings parse error forged an mx line: {err:?}"
-    );
-    let _ = fs::remove_file(agent_dir.join("settings.json"));
-
     // (b) A project directory whose NAME carries an escape or a newline. The
     // path is display data wherever it is printed; mx's own resolution keeps
     // the raw value for filesystem work.

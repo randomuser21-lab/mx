@@ -126,68 +126,7 @@ pub(crate) fn kill_impl(
     let mut subtree = descendants_from(all, name);
     subtree.push(target);
     check_self_kill(root, &subtree, name, force)?;
-    // Resolve the Prime roster once for the whole subtree. A shared daemon is
-    // queried freshly: kill must not act on an active id cached two seconds
-    // ago, especially after a resume changed that id.
-    let needs_prime = subtree.iter().any(needs_prime_roster);
-    // One fresh snapshot per distinct harness: alias `prime-fast` may point
-    // at a different daemon than the built-in `prime`, so selecting the
-    // first Prime-like record stopped the wrong installation.
-    let mut prime: std::collections::HashMap<
-        String,
-        (crate::config::Harness, crate::prime::Snapshot),
-    > = std::collections::HashMap::new();
-    if needs_prime {
-        let cfg = Config::load(root)?;
-        for worker in subtree.iter().filter(|w| needs_prime_roster(w)) {
-            if prime.contains_key(&*worker.harness) {
-                continue;
-            }
-            let harness = cfg.harness(&worker.harness).ok_or_else(|| {
-                format!(
-                    "Prime harness `{}` is no longer configured",
-                    display_safe(&worker.harness, false)
-                )
-            })?;
-            let snapshot = crate::prime::load(harness);
-            prime.insert(worker.harness.to_string(), (harness.clone(), snapshot));
-        }
-    }
     for worker in subtree {
-        if needs_prime_roster(&worker) {
-            let (harness, snapshot) = prime
-                .get(&*worker.harness)
-                .expect("Prime roster loaded for this worker harness");
-            if !snapshot.resident_ready {
-                // The daemon's socket is gone (or its roster is unreadable), so
-                // there is no session left to stop. That must not strand the
-                // pane and the record: the reap below is the only handle the
-                // user has on a worker whose Prime side is already gone.
-                let error = snapshot
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "sessions --json failed".to_string());
-                crate::log::warning(
-                    "worker kill",
-                    &format!(
-                        "cannot resolve {}'s Prime session before stop: {}; closing the pane and record anyway",
-                        display_safe(&worker.name, false),
-                        display_safe(&error, false)
-                    ),
-                );
-            } else if let Some(active_id) = snapshot.active_session_id(&worker) {
-                // If stop fails, leave both the pane and the record intact so
-                // the user can retry instead of losing the only handle on a
-                // still-running Prime agent.
-                crate::prime::stop(harness, active_id).map_err(|e| {
-                    format!(
-                        "cannot stop {}'s Prime session: {} (pane and record kept)",
-                        display_safe(&worker.name, false),
-                        display_safe(&e, false)
-                    )
-                })?;
-            }
-        }
         let handle = tmux_for(&worker);
         match handle.session_state(&worker.session) {
             Ok(true) => handle.kill_session(&worker.session)?,

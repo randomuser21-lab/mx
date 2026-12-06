@@ -30,8 +30,6 @@ fn every_box_row_keeps_its_sides() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: None,
         model: "".into(),
         objective: "".into(),

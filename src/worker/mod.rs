@@ -20,9 +20,6 @@ pub struct SpawnRequest {
     pub orchestrator: Option<String>,
     /// Preserve the original parent when restarting.
     pub parent: Option<String>,
-    /// Durable Prime identity propagated by restart/restore.
-    pub prime_session_file: Option<PathBuf>,
-    pub prime_session_id: Option<String>,
     /// Requested mx tool policy. `None` means "inherit from the parent"; for
     /// an orchestrator that resolves to every tool.
     pub mx_tools: Option<String>,
@@ -51,21 +48,6 @@ pub struct Spawned {
     pub warnings: Vec<String>,
 }
 
-/// True for a harness (built-in or alias) whose real state lives in the
-/// Prime daemon roster rather than its tmux pane.
-fn is_prime_harness(name: &str) -> bool {
-    crate::harness::HarnessKind::from_name(name)
-        .driver()
-        .status_source()
-        == crate::harness::StatusSource::PrimeRoster
-}
-
-/// A harness whose real state lives in a daemon roster needs the Prime
-/// snapshot machinery; every other harness is judged by its tmux pane.
-fn needs_prime_roster(w: &Worker) -> bool {
-    is_prime_harness(&w.harness) && crate::prime::has_identity(w)
-}
-
 fn inherited_tools(root: &Path, parent: &str) -> Result<crate::policy::ToolPolicy, String> {
     if parent.is_empty() {
         return Ok(crate::policy::ToolPolicy::all());
@@ -90,7 +72,6 @@ mod diagnose;
 mod health;
 mod identity;
 mod kill;
-mod prime_identity;
 mod refresh;
 mod restart;
 mod session;
@@ -108,7 +89,6 @@ pub(crate) use diagnose::*;
 pub use health::*;
 pub use identity::*;
 pub use kill::*;
-pub use prime_identity::*;
 pub use refresh::*;
 pub use restart::*;
 pub(crate) use session::*;

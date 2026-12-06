@@ -42,8 +42,7 @@ Usage:
 Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
-prime_session_file, prime_session_id, mx_tools, has_outbox, objective,
-model, health, idle and last_output_secs. --objective keeps only the workers of that
+mx_tools, has_outbox, objective, model, health, idle and last_output_secs. --objective keeps only the workers of that
 team.
 
 health is "ok", "stalled" (the pane is alive but its harness has not written

@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// What a restart may replace. `None`/`false` keeps the recorded value.
 pub struct RestartOptions {
@@ -152,12 +152,6 @@ pub(crate) fn respawn_record(
         )
     })?;
     let kind = crate::harness::HarnessKind::from_name(&harness.name);
-    let prime_resume = !fresh
-        && is_prime_harness(&harness.name)
-        && old
-            .prime_session_file
-            .as_ref()
-            .is_some_and(|file| file.is_file());
     // spawn refuses duplicate records, so free the slot first.
     crate::registry::remove(root, &old.name)?;
     drop(lock);
@@ -169,20 +163,15 @@ pub(crate) fn respawn_record(
             name: old.name.to_string(),
             harness: harness.name.clone(),
             // A resumed conversation already contains the original task;
-            // sending it again would duplicate the prompt. That covers OMP,
-            // Prime, and any harness whose configured `resume_args` replace the
-            // prompt. The typed harnesses are handled after the session starts:
-            // they keep the task in the record for the dashboard but nothing is
+            // sending it again would duplicate the prompt. That covers OMP and
+            // any harness whose configured `resume_args` replace the prompt.
+            // The typed harnesses are handled after the session starts: they
+            // keep the task in the record for the dashboard but nothing is
             // typed again.
             task: if resume
                 && !fresh
                 && !kind.retypes_task_on_resume()
-                && (kind.is_omp()
-                    || prime_resume
-                    // Prime is excluded: its fallback to a fresh launch must
-                    // keep the task.
-                    || (kind.status_source() != crate::harness::StatusSource::PrimeRoster
-                        && !harness.resume_args.is_empty()))
+                && (kind.is_omp() || !harness.resume_args.is_empty())
             {
                 String::new()
             } else {
@@ -194,16 +183,6 @@ pub(crate) fn respawn_record(
             created: Some(old.created),
             orchestrator: Some(old.orchestrator.to_string()),
             parent: Some(old.parent.to_string()),
-            prime_session_file: if prime_resume {
-                old.prime_session_file.clone().map(PathBuf::from)
-            } else {
-                None
-            },
-            prime_session_id: if prime_resume {
-                old.prime_session_id.clone().map(|id| id.to_string())
-            } else {
-                None
-            },
             // Restart and restore keep the recorded restrictions. Go through
             // `spec()` so an empty allowlist becomes `none` instead of the
             // empty string, which every consumer reads as unrestricted.

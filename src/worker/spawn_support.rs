@@ -80,35 +80,6 @@ pub(crate) fn resolve_harness<'a>(
     Ok(harness)
 }
 
-/// Resolve the durable Prime identity carried by the request.
-///
-/// A record can outlive its transcript (user cleanup, a different agent dir,
-/// or a daemon-only fixture). Probe the path, but keep the identity: the file
-/// may be materialized between this check and the daemon open. `restore` is
-/// the one path that erases identity after a reboot.
-pub(crate) fn prime_state(
-    request: &SpawnRequest,
-    is_prime: bool,
-) -> (Option<PathBuf>, Option<String>, bool) {
-    let prime_missing = is_prime
-        && request
-            .prime_session_file
-            .as_ref()
-            .is_some_and(|file| !file.is_file());
-    let prime_session_file = if is_prime && !prime_missing {
-        request.prime_session_file.clone()
-    } else {
-        None
-    };
-    let prime_session_id = if is_prime && !prime_missing {
-        request.prime_session_id.clone()
-    } else {
-        None
-    };
-    let prime_resume = is_prime && prime_session_file.is_some() && !request.fresh && !prime_missing;
-    (prime_session_file, prime_session_id, prime_resume)
-}
-
 /// Resolve the orchestrator, parent and depth for this spawn, enforcing the
 /// nesting limit. Returns `(orchestrator, parent, depth)`.
 pub(crate) fn resolve_lineage(
@@ -216,8 +187,6 @@ pub(crate) fn build_brief(
             brief: "",
             model: "",
             mcp_args: &[],
-            prime_session_file: "",
-            prime_session_id: "",
             home: "",
             uid: "",
             runtime: "",
@@ -291,8 +260,6 @@ pub(crate) fn build_record(
     parent: &str,
     depth: usize,
     socket: &str,
-    prime_session_file: Option<PathBuf>,
-    prime_session_id: Option<String>,
     mx_tools: &crate::policy::ToolPolicy,
     objective_slug: &str,
     now: u64,
@@ -317,8 +284,6 @@ pub(crate) fn build_record(
         parent: parent.into(),
         depth,
         socket: socket.into(),
-        prime_session_file: prime_session_file.map(Box::from),
-        prime_session_id: prime_session_id.map(Box::from),
         mx_tools: if mx_tools.is_unrestricted() {
             None
         } else {

@@ -17,8 +17,6 @@ fn json_round_trip() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: None,
         model: "".into(),
         objective: "".into(),
@@ -35,11 +33,8 @@ fn json_round_trip() {
     assert_eq!(field("name").and_then(Json::as_str), Some(&*worker.name));
     assert_eq!(field("task").and_then(Json::as_str), Some(&*worker.task));
     assert_eq!(field("updated").and_then(Json::as_u64), Some(2));
-    assert!(matches!(field("prime_session_file"), Some(Json::Null)));
-    assert!(matches!(field("prime_session_id"), Some(Json::Null)));
     let line = to_json_line(&worker);
-    assert!(line.contains("\"prime_session_file\":null"), "{}", line);
-    assert!(line.contains("\"prime_session_id\":null"), "{}", line);
+    assert!(line.contains("\"socket\":\"\""), "{}", line);
 }
 
 /// The record is what `respawn_record` compares to detect a concurrent
@@ -93,53 +88,12 @@ fn old_records_without_prime_fields_still_load() {
         .unwrap();
     let worker = read_worker(&path).unwrap();
     assert_eq!(worker.name, "legacy".into());
-    assert!(worker.prime_session_file.is_none());
-    assert!(worker.prime_session_id.is_none());
-    // Saving an old record writes explicit nulls so a later read has the
-    // same shape as a new record.
+    // Saving an old record keeps the same shape as a new record.
     save(&root, &worker).unwrap();
     let saved = find(&root, "legacy").unwrap().unwrap();
     let saved_path = workers_dir(&root).join(format!("{}.json", file_stem(&saved.name)));
     let text = std::fs::read_to_string(&saved_path).unwrap();
-    assert!(text.contains("\"prime_session_file\": null"), "{text}");
-    assert!(text.contains("\"prime_session_id\": null"), "{text}");
-}
-
-#[test]
-fn prime_identity_survives_a_json_round_trip() {
-    let root = TempRoot::new("regprime-id");
-    ensure_state(&root).unwrap();
-    let worker = Worker {
-        name: "prime".into(),
-        harness: "prime".into(),
-        task: "keep it".into(),
-        dir: PathBuf::from("/tmp").into(),
-        session: "mx-prime".into(),
-        created: 3,
-        updated: 4,
-        status: "waiting".into(),
-        orchestrator: "".into(),
-        parent: "".into(),
-        depth: 0,
-        socket: "".into(),
-        prime_session_file: Some(PathBuf::from("/tmp/sessions/a b.jsonl").into()),
-        prime_session_id: Some("01a1d1a4-bf7b-76ac-beb0-05463bc29971".into()),
-        mx_tools: None,
-        model: "".into(),
-        objective: "".into(),
-        health: crate::worker::Health::Unknown,
-        last_output_secs: None,
-        turn_failures: 0,
-        turn_retry_at: None,
-        idle: false,
-    };
-    save(&root, &worker).unwrap();
-    let loaded = find(&root, "prime").unwrap().unwrap();
-    assert_eq!(loaded.prime_session_file, worker.prime_session_file);
-    assert_eq!(loaded.prime_session_id, worker.prime_session_id);
-    let line = to_json_line(&loaded);
-    assert!(line.contains("\"prime_session_id\":\"01a1d1a4-bf7b-76ac-beb0-05463bc29971\""));
-    assert!(line.contains("/tmp/sessions/a b.jsonl"));
+    assert!(text.contains("\"socket\": \"\""), "{text}");
 }
 
 #[test]
@@ -245,8 +199,6 @@ pub(crate) fn sample(name: &str, updated: u64) -> Worker {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: None,
         model: "".into(),
         objective: "".into(),

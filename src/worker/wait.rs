@@ -1,5 +1,4 @@
 use super::*;
-use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -95,26 +94,6 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         }
     }
     let started = std::time::Instant::now();
-    // Only a Prime worker needs the config: a project with a broken config
-    // must still be able to wait on its plain tmux workers.
-    let wants_prime = |w: &Worker| needs_prime_roster(w) && selected(w);
-    let prime_cfg = if known.iter().any(&wants_prime) {
-        Some(Config::load(root)?)
-    } else {
-        None
-    };
-    // Snapshots are keyed by the worker harness: an alias may point at a
-    // different daemon than the built-in `prime`.
-    let mut prime_snapshots: HashMap<String, Option<std::sync::Arc<crate::prime::Snapshot>>> =
-        HashMap::new();
-    if let Some(cfg) = prime_cfg.as_ref() {
-        for w in known.iter().filter(|w| wants_prime(w)) {
-            prime_snapshots
-                .entry(w.harness.to_string())
-                .or_insert_with(|| prime_snapshot(cfg, &w.harness));
-        }
-    }
-    let mut last_prime_state: HashMap<String, (String, std::time::Instant)> = HashMap::new();
     // The listing the previous pass produced. Handing it back lets the next
     // pass move unchanged records across instead of re-reading and re-parsing
     // every file; a record touched since is read again.
@@ -126,19 +105,11 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         // dashboard and `list` show; a dead pane must not read "running". The
         // pane snapshot comes back too, so the liveness pass below does not
         // fork a second `list-panes -a` per socket.
-        let (_, _, panes) = refresh_statuses_full(root, prime_cfg.as_ref(), &mut workers, true);
+        let (_, _, panes) = refresh_statuses_full(root, None, &mut workers, true);
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &*w.name == name));
             if !unknown.is_empty() && started.elapsed() >= UNKNOWN_NAME_GRACE {
                 return Err(unknown_wait_error(&unknown));
-            }
-        }
-        let has_prime = workers.iter().any(&wants_prime);
-        if has_prime {
-            if let Some(cfg) = prime_cfg.as_ref() {
-                for w in workers.iter().filter(|w| wants_prime(w)) {
-                    prime_snapshots.insert(w.harness.to_string(), prime_snapshot(cfg, &w.harness));
-                }
             }
         }
         // One pane snapshot per recorded socket. A transport failure is an
@@ -185,16 +156,6 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                     return false;
                 }
                 let key = (tmux_for(w).socket, w.session.to_string());
-                if needs_prime_roster(w) {
-                    // A Prime session outlives its client pane. Follow the
-                    // daemon row; a saved/archived session is not pending. If
-                    // the roster failed, fall back to the pane instead of
-                    // declaring the worker finished.
-                    return match prime_snapshots.get(&*w.harness).and_then(|s| s.as_ref()) {
-                        Some(snapshot) if snapshot.error.is_none() => snapshot.row_for(w).is_some(),
-                        _ => alive.contains(&key),
-                    };
-                }
                 alive.contains(&key)
             })
             .map(|w| w.name.to_string())
@@ -207,36 +168,6 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         for w in workers.iter().filter(|w| pending_set.contains(&*w.name)) {
             let key = (tmux_for(w).socket, w.session.to_string());
             let handle = handles.get(&key.0).cloned().unwrap_or_else(|| tmux_for(w));
-            if needs_prime_roster(w) {
-                let Some(row) = prime_snapshots
-                    .get(&*w.harness)
-                    .and_then(|snapshot| snapshot.as_ref())
-                    .and_then(|snapshot| snapshot.row_for(w))
-                else {
-                    continue;
-                };
-                let state = format!(
-                    "{}:{}:{}",
-                    row.activity, row.is_streaming, row.attached_clients
-                );
-                let idle = matches!(
-                    crate::prime::status_for_row(row, alive.contains(&key)),
-                    crate::prime::PrimeStatus::Waiting | crate::prime::PrimeStatus::Paused
-                );
-                match last_prime_state.get(&*w.name) {
-                    Some((previous, since)) if *previous == state && idle => {
-                        if idle_settle
-                            && now.duration_since(*since) >= Duration::from_secs(IDLE_SETTLE_SECS)
-                        {
-                            settled.push(w.name.clone());
-                        }
-                    }
-                    _ => {
-                        last_prime_state.insert(w.name.to_string(), (state, now));
-                    }
-                }
-                continue;
-            }
             // A scoped wait (`idle_settle` false) never settles on a quiet
             // pane, so the idle rule is pure cost there: skip it.
             if idle_settle {

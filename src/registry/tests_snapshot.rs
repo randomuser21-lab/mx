@@ -150,8 +150,6 @@ fn workers_directory_wins_over_a_legacy_duplicate() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: None,
         model: "".into(),
         objective: "".into(),

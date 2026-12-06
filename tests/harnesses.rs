@@ -32,15 +32,11 @@ struct Expect {
     resume_continue: bool,
     /// A resume restart delivers the task again. For Argv this means the task
     /// is re-sent (empty resume_args); for Keys it means the task is re-typed
-    /// (retypes_task_on_resume, true only for freebuff). Harnesses that restore
-    /// their own conversation set this false.
+    /// (retypes_task_on_resume). Harnesses that restore their own conversation
+    /// set this false.
     retypes: bool,
 }
 
-// Prime is excluded from the spawn/restart loop: its status comes from a
-// resident daemon that the fake tmux does not emulate, and tests/prime.rs
-// already drives it with a fake daemon. It is still installed and checked
-// statically below.
 const SPAWNABLE: &[Expect] = &[
     Expect {
         name: "claude",
@@ -73,24 +69,6 @@ const SPAWNABLE: &[Expect] = &[
         retypes: false,
     },
     Expect {
-        name: "freebuff",
-        delivery: Delivery::Keys,
-        resume_continue: true,
-        retypes: true,
-    },
-    Expect {
-        name: "fx",
-        delivery: Delivery::Argv,
-        resume_continue: false,
-        retypes: true,
-    },
-    Expect {
-        name: "jcode",
-        delivery: Delivery::Keys,
-        resume_continue: false,
-        retypes: true,
-    },
-    Expect {
         name: "opencode",
         delivery: Delivery::Argv,
         resume_continue: false,
@@ -107,13 +85,9 @@ const SPAWNABLE: &[Expect] = &[
 const ALL: &[&str] = &[
     "claude",
     "codex",
-    "prime",
     "omp",
     "pi",
     "freepi",
-    "freebuff",
-    "fx",
-    "jcode",
     "opencode",
     "unharnessed",
 ];
@@ -327,21 +301,6 @@ fn freepi_spawns_resumes_and_reinstalls() {
 }
 
 #[test]
-fn freebuff_spawns_resumes_and_reinstalls() {
-    check_spawnable(expect("freebuff"));
-}
-
-#[test]
-fn fx_spawns_resumes_and_reinstalls() {
-    check_spawnable(expect("fx"));
-}
-
-#[test]
-fn jcode_spawns_resumes_and_reinstalls() {
-    check_spawnable(expect("jcode"));
-}
-
-#[test]
 fn opencode_spawns_resumes_and_reinstalls() {
     check_spawnable(expect("opencode"));
 }
@@ -352,7 +311,7 @@ fn unharnessed_spawns_resumes_and_reinstalls() {
 }
 
 #[test]
-fn every_builtin_installs_including_prime() {
+fn every_builtin_installs() {
     for name in ALL {
         let p = Project::new(&format!("harness-install-{name}"));
         let (ok, out, err) = run_iso(&p, &["install", name]);
@@ -363,48 +322,4 @@ fn every_builtin_installs_including_prime() {
             name = name
         );
     }
-}
-
-// `from_name` runs for every worker of every list, so a name that only
-// resolves to a built-in by convention (`omp-local`) must warn once per
-// process, not once per call, and must never panic on the poisoned-lock path.
-// Two records with that harness make one `worker list` call `from_name` several
-// times in a single process; the fake tmux and fake binary keep it hermetic.
-#[test]
-fn undeclared_alias_warns_once_per_process() {
-    let p = Project::new("harness-alias-warn");
-    install_fake_bin(&p);
-    write_config(&p, "omp-local");
-    write_record(
-        &p.dir,
-        "w1.json",
-        "w1",
-        "sess-1",
-        "omp-local",
-        "running",
-        "t",
-        "",
-    );
-    write_record(
-        &p.dir,
-        "w2.json",
-        "w2",
-        "sess-2",
-        "omp-local",
-        "running",
-        "t",
-        "",
-    );
-
-    let (ok, _out, err) = run_iso(&p, &["worker", "list"]);
-    assert!(ok, "worker list panicked or failed: {err}");
-    assert!(
-        err.contains("omp-local") && err.contains("is not a built-in name"),
-        "expected an undeclared-alias warning: {err}"
-    );
-    assert_eq!(
-        err.matches("is not a built-in name").count(),
-        1,
-        "warn-once per process: {err}"
-    );
 }

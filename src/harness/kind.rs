@@ -2,7 +2,7 @@
 //! configured name onto a built-in.
 
 use super::builtin::BUILTINS;
-use super::ctx::{HarnessDriver, LoginCheck, StatusSource, TaskDelivery};
+use super::ctx::{HarnessDriver, LoginCheck, TaskDelivery};
 use super::drivers::CUSTOM;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -15,13 +15,9 @@ use std::sync::{LazyLock, Mutex};
 pub enum HarnessKind {
     Claude,
     Codex,
-    Prime,
     Omp,
     Pi,
     Freepi,
-    Freebuff,
-    Fx,
-    Jcode,
     Opencode,
     Unharnessed,
     Custom,
@@ -107,13 +103,6 @@ impl HarnessKind {
     /// never for status decisions: those ask [`HarnessKind::status_source`].
     pub fn is_codex(self) -> bool {
         matches!(self, Self::Codex)
-    }
-
-    /// Where this harness reports its real state. Every path that needs the
-    /// Prime daemon (spawn discovery, refresh, wait, restore) asks this rather
-    /// than comparing names, so a configured alias such as `prime-fast` counts.
-    pub fn status_source(self) -> StatusSource {
-        self.driver().status_source()
     }
 
     /// How a worker of this harness receives its task.

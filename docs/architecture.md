@@ -10,7 +10,7 @@ end to find where a change belongs.
 
 - A **worker** is a detached tmux session plus one JSON record.
 - **tmux is the supervisor.** `mx` is a short-lived client; quitting the
-  dashboard leaves sessions running. There is no mx daemon (Prime has its own).
+  dashboard leaves sessions running. There is no mx daemon.
 - **By default, one project root = one registry = one tmux socket.** A linked
   git worktree is its own root and therefore its own dashboard world.
 - **CLI text is the interface.** The static help pages in `src/help/` are
@@ -42,13 +42,11 @@ depth from that one list; three separate listings used to cost 170 ms of a
 of one per environment variable, and a successful `list-panes` probe stands in
 for the closing `has-session`. The record is written first, so a crash leaves a
 restorable record; if the session cannot be created the record is removed. A
-harness whose CLI rejects a positional prompt (`freepi`, `freebuff`, `jcode`)
+harness whose CLI rejects a positional prompt (`freepi`)
 gets its brief and task typed into the pane after it paints, since argv cannot
 carry them.
-A later Prime identity save is best-effort and reported as a warning. A status change is computed only in `worker.rs`; the dashboard and MCP read the same
-records. Which source decides a worker is finished comes from
-`HarnessDriver::status_source`: tmux for every harness, the Prime daemon roster
-for Prime.
+A status change is computed only in `worker.rs`; the dashboard and MCP read the same
+records. Which source decides a worker is finished is tmux for every harness.
 
 ## Module map
 
@@ -85,11 +83,10 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/messages/` | 1381 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a read-only sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
 | `src/feed/` | 658 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |
 | `src/objective.rs` | 220 | shared objective document: slug, `.mx/objectives/<slug>.md`, bounded brief text | changing how a team shares one goal |
-| `src/prime/` | 965 | Prime Agent daemon bridge, session identity, restart/resume | changing Prime behavior; also read `docs/prime-sessions.md` |
 | `src/util/` | 1492 | slug, fnv1a, atomic write (mode-preserving), shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
 | `src/master.rs` | 443 | `mx master`: cross-project browser over the global store (`state_home()/projects`), grouped by the store key of each record's project root (resolved from its `dir`, so a `--directory` worker lands under its own project); `--list`/`--json` and a re-exec selector | adding or changing the master view |
 | `src/log.rs` | 342 | the project diagnostics log: `.mx/mx.log`, one line per event, 1 MiB rotation, `mx log` reader | adding a failure path that must survive the session, or changing the log format |
-| `tests/` | 9862 | fake tmux `PATH` shim (`common/mod.rs`), argv/JSON contract, end-to-end command tests (`lifecycle`, `team`, `prime`, `policy`, `inbox`, `sanitize`, `install`, `mcp`, ...) | changing any argv, env var, launch flag, or JSON shape |
+| `tests/` | 9862 | fake tmux `PATH` shim (`common/mod.rs`), argv/JSON contract, end-to-end command tests (`lifecycle`, `team`, `policy`, `inbox`, `sanitize`, `install`, `mcp`, ...) | changing any argv, env var, launch flag, or JSON shape |
 | `tools/mx-omp.ts`, `tools/mx-pi.ts` | - | extension templates embedded with `include_str!` | changing native OMP/Pi tools; keep `__MX_BIN__` semantics |
 
 Dependency shape: `util` and `term` are leaves; `help` and `skill` are leaves
@@ -100,7 +97,7 @@ lifecycle hub — is typed against `&dyn Backend` rather than the concrete
 `registry` each depend on `util` plus one peer (`mcpconfig` and `inbox`).
 `harness` sits between `config` and the lifecycle: it depends on `mcpconfig`,
 `policy` and `util`, and is the only place a built-in harness name is compared.
-`worker` pulls in config, registry, backend, prime, inbox, mcpconfig,
+`worker` pulls in config, registry, backend, inbox, mcpconfig,
 harness and policy. `commands` is the CLI hub (it may read every module a
 command drives), `dashboard` is the TUI hub (registry, tmux, feed, worker,
 tui), and `main`/`cli` is the composition root: it may import every module, no
@@ -124,7 +121,6 @@ module should import `main`. A few intentional cross-edges exist (`config`
 | Change the dashboard | `src/tui/paint/` (compose/paint), `src/tui/` (keys/state) | `src/dashboard/` loop and refresh thread, `src/term/` | tui injection + `paint_only_rewrites_changed_rows` |
 | Change worker inbox or a result report | `src/inbox/` | `src/commands/` `submit-result`, `src/registry/` `has_outbox` field | inbox and submit-result tests |
 | Change the shared objective | `src/objective.rs` | `src/worker/` spawn/restart, `src/config/` `brief`/`Vars`, `src/commands/` `cmd_objective` | objective tests |
-| Change Prime | `src/prime/` | `docs/prime-sessions.md` | prime tests |
 | Add a logged failure or warning | `src/log.rs` `error`/`warning` | the failing call site in `src/commands/`, `src/mcp/`, `src/worker/` | the log integration test |
 | Change install/wiring | `src/mcpconfig/` | help text; never test against real global config (`mx install`, `mx mcp install`) | mcpconfig tests |
 | Change `mx lock` or advisory locking | `src/lock/` | the call site that needs the lock | lock tests |
@@ -309,7 +305,7 @@ the previous dashboard produced no frame at all within 6 s.
 - **Sanitize before display.** Text from a worker record or config passes through
   `util::sanitize_terminal_text` / `display_safe`.
 - **Placeholders are single-pass**: `{name} {task} {dir} {root} {session}
-  {orchestrator} {parent} {brief} {prime_session_file} {prime_session_id} {home}
+  {orchestrator} {parent} {brief} {home}
   {uid} {runtime} {objective}`, plus `{model}` which is expanded only inside
   `model_args` and stays literal everywhere else. Unknown placeholders stay
   literal.
@@ -386,8 +382,7 @@ after the move to per-project servers.
 Tool policies (`--mx-tools all|parent-only|none|LIST`) are documented by the
 CLI: `mx worker spawn --help`. A worker can narrow a child's policy but never
 widen it. A worker that cannot write its own record reports through a status
-channel, which the host merges into the record. Prime's session model is in
-`docs/prime-sessions.md`.
+channel, which the host merges into the record.
 
 ## Testing
 
@@ -433,8 +428,7 @@ map. Do not open a 2000-line file whole to find one function.
 - `docs/agent-tools.md` - every tool and capability a worker and its children
   have: the eleven mx tools, per-harness wiring, identity env, tool policy.
 - `docs/sharp-edges.md` - verified gotchas: CLI parsing, tmux matching, slugs,
-  placeholders, OMP, Prime.
-- `docs/prime-sessions.md` - Prime session identity, discovery, resume.
+  placeholders, OMP.
 - `docs/library-review.md` - the crates that could replace mx's hand-rolled
   helpers, and why the zero-dependency rule holds.
 - `docs/hardening-log.md` - the correctness, security, perf and test work done in

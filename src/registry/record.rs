@@ -30,12 +30,6 @@ pub struct Worker {
     pub depth: usize,
     /// tmux socket the session lives on. Empty means the legacy shared server.
     pub socket: Arc<str>,
-    /// Durable Prime Agent transcript. Together with `prime_session_id` this
-    /// is the worker's Prime identity; both are absent for other harnesses.
-    pub prime_session_file: Option<Box<std::path::Path>>,
-    /// Durable Prime Agent session id (the transcript identity), never the
-    /// ephemeral routing id used by the daemon.
-    pub prime_session_id: Option<Box<str>>,
     /// mx tools this worker may use. `None` (key absent or null) means every
     /// tool, so records written before the policy existed keep working.
     pub mx_tools: Option<Vec<String>>,

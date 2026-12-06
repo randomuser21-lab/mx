@@ -151,11 +151,11 @@ banned while a feature is in progress:
 
 1. `install -m 755 target/debug/mx ~/.local/bin/mx` replaces the user's `mx`.
    The next session in any project runs a half-finished build.
-2. `mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode` and `mx mcp install`
-   write the current binary's path into harness wiring. Codex and Prime entries
-   are machine-wide (`~/.codex/config.toml`, the Prime settings file), and
+2. `mx install claude|codex|pi|omp|freepi|opencode|unharnessed` and `mx mcp install`
+   write the current binary's path into harness wiring. Codex entries
+   are machine-wide (`~/.codex/config.toml`), and
    `mx install freepi` adds a row to free-pi's own trust store
-   (`~/.free-pi/agent/trust.json`); Claude, Pi, free-pi, Freebuff and OMP write
+   (`~/.free-pi/agent/trust.json`); Claude, Pi, free-pi and OMP write
    project files that pin the path and root, and `mx install omp` rewrites the
    tracked `.omp/extensions/mx-omp.ts`. Doing this from a worktree points every
    later session at a path that will be deleted and can dirty a tracked file.
@@ -168,7 +168,7 @@ install -m 755 target/release/mx ~/.local/bin/mx
 ```
 
 If a global config was already polluted by a worktree install, inspect the
-`command` entries in `~/.codex/config.toml` and the Prime settings file and point
+`command` entries in `~/.codex/config.toml` and point
 them back at the installed binary. Do not delete the files
 blindly: `mx install` merges, and they may contain other servers.
 
@@ -223,7 +223,7 @@ registry expects the naming and the flock.
 | A change has no effect | You are running the installed `mx` | `command -v mx` vs `./target/debug/mx --version` |
 | A worker is missing from the dashboard | Dashboard and worker are in different worktrees | Compare `pwd`, `MX_PROJECT`, `mx worker list --json` |
 | A spawn uses the wrong build | Global harness config pins another binary | `command =` in `~/.codex/config.toml`; `MX_BIN` in the worker env |
-| A `freepi`/`freebuff` worker sits idle | The typed task landed in a login, trust or resume prompt | `mx worker capture NAME`; the `login` rows of `mx doctor` |
+| A `freepi` worker sits idle | The typed task landed in a login, trust or resume prompt | `mx worker capture NAME`; the `login` rows of `mx doctor` |
 | Tests pin an old argv | The matching `tests/` expectation was not updated | Read the fake tmux log assertion for that test |
 | A worktree cannot be removed | Dirty or untracked files inside it | `git status` in the worktree; commit or discard useful work first |
 | `git branch -d` refuses | The branch is not merged, or still checked out | `git worktree list`; `-D` only for abandoned work |

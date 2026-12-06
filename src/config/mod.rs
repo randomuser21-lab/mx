@@ -357,8 +357,6 @@ pub struct Vars<'a> {
     /// task text can never leak the model name.
     pub model: &'a str,
     pub mcp_args: &'a [String],
-    pub prime_session_file: &'a str,
-    pub prime_session_id: &'a str,
     /// User home directory, for the `{home}` placeholder.
     pub home: &'a str,
     /// Effective uid, for the `{uid}` placeholder.

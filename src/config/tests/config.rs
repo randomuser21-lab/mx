@@ -39,8 +39,6 @@ fn brief_and_instructions_name_every_tool() {
         root: "/tmp",
         brief: "",
         mcp_args: &[],
-        prime_session_file: "",
-        prime_session_id: "",
         home: "",
         uid: "",
         runtime: "",

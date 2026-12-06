@@ -121,8 +121,7 @@ pub fn capability_cli_lines() -> Vec<String> {
     vec![
         "- Start one with:".to_string(),
         "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
-        "- HARNESS is claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode, opencode or"
-            .to_string(),
+        "- HARNESS is claude, codex, pi, omp, freepi, opencode or".to_string(),
         "  unharnessed; NAME is a short role name.".to_string(),
         "- Add `--mx-tools parent-only` to let it answer you and nothing else.".to_string(),
     ]
@@ -153,12 +152,6 @@ pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<Stri
         "  - `report_feedback(feedback, context?)` — report a problem, a missing capability or confusing behaviour to the human running mx; always available, even under a restricted tool policy."
             .to_string(),
     );
-    if policy.is_unrestricted() {
-        lines.push(
-            "- Prime Agent reaches them through `await mcp.call_tool(\"mx\", name, args)`."
-                .to_string(),
-        );
-    }
     lines.push("- mx documents itself: `mx worker spawn --help` and".to_string());
     lines.push("  `mx worker --help` print the exact options, so read them before".to_string());
     lines.push("  working around a missing feature.".to_string());

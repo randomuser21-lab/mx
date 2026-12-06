@@ -1,25 +1,19 @@
 use super::builtin::BUILTINS;
 use super::helpers::unharnessed_session_dir;
 use super::*;
-use std::path::{Path, PathBuf};
 
 #[test]
 fn a_configured_alias_resolves_to_its_builtin() {
     for (name, kind) in [
         ("claude", HarnessKind::Claude),
         ("codex", HarnessKind::Codex),
-        ("prime", HarnessKind::Prime),
         ("omp", HarnessKind::Omp),
         ("pi", HarnessKind::Pi),
-        ("prime-agent", HarnessKind::Prime),
         ("freepi", HarnessKind::Freepi),
         ("free-pi", HarnessKind::Freepi),
         ("free_pi", HarnessKind::Freepi),
         ("Free-Pi", HarnessKind::Freepi),
         ("freepi-fast", HarnessKind::Freepi),
-        ("freebuff", HarnessKind::Freebuff),
-        ("freebuff_ci", HarnessKind::Freebuff),
-        ("prime-fast", HarnessKind::Prime),
         ("codex-fast", HarnessKind::Codex),
         ("fast-codex", HarnessKind::Codex),
         ("omp_fast", HarnessKind::Omp),
@@ -28,11 +22,6 @@ fn a_configured_alias_resolves_to_its_builtin() {
         // what the pre-refactor classifier did: `pi-an` was Pi, not custom.
         // Such a name is an alias by convention only, so it now warns.
         ("pi-an", HarnessKind::Pi),
-        ("fx", HarnessKind::Fx),
-        ("fx-ci", HarnessKind::Fx),
-        ("jcode", HarnessKind::Jcode),
-        ("j-code", HarnessKind::Jcode),
-        ("jcode_fast", HarnessKind::Jcode),
         ("opencode", HarnessKind::Opencode),
         ("open-code", HarnessKind::Opencode),
         ("opencode_fast", HarnessKind::Opencode),
@@ -55,13 +44,6 @@ fn a_custom_harness_stays_custom() {
     for name in ["company", "pilot", "pix", "code", "primes"] {
         assert_eq!(HarnessKind::from_name(name), HarnessKind::Custom, "{name}");
     }
-    // The wrong classification also carried the wrong status source: a
-    // custom harness must never wait on the Prime daemon roster.
-    assert_eq!(HarnessKind::Custom.status_source(), StatusSource::Tmux);
-    assert_eq!(
-        HarnessKind::Prime.status_source(),
-        StatusSource::PrimeRoster
-    );
     assert!(!HarnessKind::Custom.is_omp());
     assert!(HarnessKind::Omp.is_omp());
     assert_eq!(HarnessKind::Custom.as_str(), "");
@@ -69,19 +51,15 @@ fn a_custom_harness_stays_custom() {
 
 #[test]
 fn a_harness_without_a_prompt_argument_receives_keys() {
-    // The two free harnesses, jcode and freebuff, reject a positional
-    // prompt, so the spawn has to type the task; every other built-in
-    // keeps it in argv (OpenCode takes it through `--prompt`).
+    // free-pi rejects a positional prompt, so the spawn has to type the task;
+    // every other built-in keeps it in argv (OpenCode takes it through
+    // `--prompt`).
     assert_eq!(HarnessKind::Freepi.task_delivery(), TaskDelivery::Keys);
-    assert_eq!(HarnessKind::Freebuff.task_delivery(), TaskDelivery::Keys);
-    assert_eq!(HarnessKind::Jcode.task_delivery(), TaskDelivery::Keys);
     for kind in [
         HarnessKind::Claude,
         HarnessKind::Codex,
-        HarnessKind::Prime,
         HarnessKind::Omp,
         HarnessKind::Pi,
-        HarnessKind::Fx,
         HarnessKind::Opencode,
         HarnessKind::Unharnessed,
         HarnessKind::Custom,
@@ -91,25 +69,18 @@ fn a_harness_without_a_prompt_argument_receives_keys() {
 }
 
 #[test]
-fn freepi_keeps_its_conversation_across_a_restart_but_freebuff_does_not() {
+fn freepi_keeps_its_conversation_across_a_restart() {
     // free-pi keeps sessions on disk (`--continue` reloads the newest one
     // for the directory), so re-typing the task there would duplicate it.
     assert!(!HarnessKind::Freepi.retypes_task_on_resume());
-    // freebuff accepted `--continue` and still opened an empty chat, so its
-    // restart must hand the task over again.
-    assert!(HarnessKind::Freebuff.retypes_task_on_resume());
-    // jcode has no usable resume flag: a restart starts a fresh client, so
-    // the task has to be typed again or the worker idles. OpenCode resumes
-    // its own session through `--session` and re-sends the task from argv.
-    assert!(HarnessKind::Jcode.retypes_task_on_resume());
+    // OpenCode resumes its own session through `--session` and re-sends the
+    // task from argv.
     assert!(!HarnessKind::Opencode.retypes_task_on_resume());
     for kind in [
         HarnessKind::Claude,
         HarnessKind::Codex,
-        HarnessKind::Prime,
         HarnessKind::Omp,
         HarnessKind::Pi,
-        HarnessKind::Fx,
         HarnessKind::Opencode,
         HarnessKind::Unharnessed,
         HarnessKind::Custom,
@@ -125,7 +96,6 @@ fn freepi_gets_a_single_line_and_a_burst_of_enters() {
     assert!(!HarnessKind::Freepi.multiline_keys());
     assert!(HarnessKind::Freepi.submit_presses() >= 3);
     for kind in [
-        HarnessKind::Freebuff,
         HarnessKind::Claude,
         HarnessKind::Pi,
         HarnessKind::Unharnessed,
@@ -145,10 +115,8 @@ fn opencode_delivers_its_task_in_argv_without_typing() {
 }
 
 #[test]
-fn only_the_free_harnesses_jcode_and_opencode_report_a_login_file() {
+fn the_free_harnesses_and_opencode_report_a_login_file() {
     assert!(HarnessKind::Freepi.login_check().is_some());
-    assert!(HarnessKind::Freebuff.login_check().is_some());
-    assert!(HarnessKind::Jcode.login_check().is_some());
     // Unharnessed keeps provider credentials in its agent dir.
     let uh = HarnessKind::Unharnessed.login_check().unwrap();
     assert!(uh.path.ends_with(".unharnessed/auth.json"), "{:?}", uh.path);
@@ -161,43 +129,8 @@ fn only_the_free_harnesses_jcode_and_opencode_report_a_login_file() {
         check.path
     );
     assert!(HarnessKind::Claude.login_check().is_none());
-    assert!(HarnessKind::Fx.login_check().is_none());
     assert!(HarnessKind::Pi.login_check().is_none());
     assert!(HarnessKind::Custom.login_check().is_none());
-}
-
-#[test]
-fn jcode_gets_a_private_daemon_socket() {
-    let root = crate::util::TempRoot::new("hjcode");
-    let policy = crate::policy::ToolPolicy::all();
-    let ctx = HarnessCtx {
-        worker: "w",
-        parent: "p",
-        root: root.path(),
-        dir: root.path(),
-        socket: "mx",
-        policy: &policy,
-        session: "mx-w",
-        resume: false,
-        fresh: false,
-    };
-    let plan = HarnessKind::Jcode.driver().spawn_plan(&ctx).unwrap();
-    assert_eq!(plan.args[0], "--socket");
-    assert!(
-        plan.args[1].starts_with(
-            &crate::util::project_state_dir(root.path())
-                .join("jcode")
-                .display()
-                .to_string()
-        ),
-        "{:?}",
-        plan.args
-    );
-    assert!(plan.args[1].ends_with("mx-w.sock"), "{:?}", plan.args);
-    // A second spawn for the same worker reuses the socket path, so a
-    // restart reattaches to the daemon that inherited its environment.
-    let again = HarnessKind::Jcode.driver().spawn_plan(&ctx).unwrap();
-    assert_eq!(plan.args, again.args);
 }
 
 #[test]
@@ -298,67 +231,4 @@ fn every_builtin_is_fully_wired() {
             assert!(!fresh.args.contains(&"--continue".to_string()), "{name}");
         }
     }
-}
-
-#[test]
-fn jcode_falls_back_to_a_per_worker_directory_when_sun_path_overflows() {
-    let base = crate::util::TempRoot::new("hjcode-long");
-    let deep = base.join(concat!(
-        "a-deep-project-root-",
-        "0123456789-0123456789-0123456789-0123456789-0123456789-",
-        "0123456789-0123456789-0123456789-0123456789-0123456789-",
-        "0123456789-0123456789"
-    ));
-    std::fs::create_dir_all(&deep).unwrap();
-    let policy = crate::policy::ToolPolicy::all();
-    // A plain fn rather than a closure: the context borrows the policy,
-    // and a closure cannot express that lifetime in its return type.
-    fn ctx<'a>(
-        root: &'a Path,
-        policy: &'a crate::policy::ToolPolicy,
-        session: &'a str,
-    ) -> HarnessCtx<'a> {
-        HarnessCtx {
-            worker: "w",
-            parent: "p",
-            root,
-            dir: root,
-            socket: "mx",
-            policy,
-            session,
-            resume: false,
-            fresh: false,
-        }
-    }
-    let first = HarnessKind::Jcode
-        .driver()
-        .spawn_plan(&ctx(deep.as_path(), &policy, "mx-w"))
-        .unwrap();
-    let socket = PathBuf::from(&first.args[1]);
-    // A socket path must fit sun_path (108 bytes including the NUL), and
-    // the fallback directory must be outside the project: the project is
-    // what overflowed.
-    assert!(socket.as_os_str().len() < 108, "{}", socket.display());
-    assert!(
-        !socket.starts_with(&deep),
-        "{} stayed under the deep root",
-        socket.display()
-    );
-    assert!(
-        socket.starts_with(std::env::temp_dir()) || socket.starts_with(crate::util::runtime_dir()),
-        "{} is not under a runtime directory",
-        socket.display()
-    );
-    // Two jcode workers must never share a directory, or they
-    // would share one daemon and one identity.
-    let second = HarnessKind::Jcode
-        .driver()
-        .spawn_plan(&ctx(deep.as_path(), &policy, "mx-other"))
-        .unwrap();
-    assert_ne!(first.args, second.args, "{:?}", second.args);
-    assert_ne!(
-        socket.parent(),
-        PathBuf::from(&second.args[1]).parent(),
-        "two workers share a socket directory"
-    );
 }

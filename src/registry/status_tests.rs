@@ -17,8 +17,6 @@ fn record(name: &str) -> Worker {
         parent: String::new().into(),
         depth: 0,
         socket: String::new().into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: None,
         model: String::new().into(),
         objective: String::new().into(),

@@ -17,8 +17,7 @@ Options:
   --name, -n NAME      worker name, unique in this project (max 48 characters)
   --harness, -H NAME   configured harness name; defaults to
                        general.default_harness. Built-ins are claude, codex,
-                       prime, pi, omp, freepi, freebuff, fx, jcode, opencode and
-                       unharnessed;
+                       pi, omp, freepi, opencode and unharnessed;
                        "mx config" lists what is configured.
   --task, -t TEXT      the work to do; also accepted as the first free
                        argument. Empty opens the harness interactively.

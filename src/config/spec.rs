@@ -95,23 +95,6 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         models_skip_lines: 1,
     },
     HarnessSpec {
-        name: "prime",
-        label: "Prime Agent",
-        command: "prime-agent",
-        // NOT installed on this machine as `prime` (doctor probes the
-        // `prime-agent` daemon): it is reported missing.
-        args: &[],
-        prompt: "{task}",
-        brief_args: &["--append-system-prompt", "{brief}"],
-        resume_args: &["--resume", "{prime_session_file}"],
-        model_args: &[],
-        models: &[],
-        models_command: &[],
-        models_json_key: "",
-        models_column: 0,
-        models_skip_lines: 0,
-    },
-    HarnessSpec {
         name: "omp",
         label: "OMP",
         command: "omp",
@@ -146,76 +129,6 @@ static BUILTIN_HARNESSES: &[HarnessSpec] = &[
         model_args: &[],
         models: &[],
         models_command: &[],
-        models_json_key: "",
-        models_column: 0,
-        models_skip_lines: 0,
-    },
-    HarnessSpec {
-        name: "freebuff",
-        label: "Freebuff",
-        command: "freebuff",
-        // Without this freebuff stops on a trust prompt for the project's
-        // `.agents` files and its MCP server list.
-        args: &["--trust-agents"],
-        // Same as free-pi: the positional argument only accepts `login` or
-        // `doctor`.
-        prompt: "",
-        brief_args: &[],
-        resume_args: &["--continue"],
-        model_args: &[],
-        models: &[],
-        models_command: &[],
-        models_json_key: "",
-        models_column: 0,
-        models_skip_lines: 0,
-    },
-    HarnessSpec {
-        name: "fx",
-        label: "fx",
-        command: "fx",
-        // NOT installed on this machine (no `fx` on PATH): `mx doctor`
-        // reports it missing.
-        args: &[],
-        // `fx "<prompt>"` starts an interactive session with a first prompt;
-        // `fx ask` is the one-shot command a worker must not use, since it exits
-        // after one message.
-        prompt: "{task}",
-        // fx has no system-prompt flag: its project context comes from AGENTS.md
-        // like the other file-reading harnesses.
-        brief_args: &[],
-        // `-c/--continue` resumes the remembered *workspace* session, which
-        // several workers in one project would share. A restart therefore
-        // launches a fresh session and hands the task over again.
-        resume_args: &[],
-        model_args: &["--model", "{model}"],
-        models: &[],
-        // `fx models` prints a header plus ` - name` lines; the JSON form
-        // carries the catalog as one `ids` array, which `models_json_key`
-        // collects in order.
-        models_command: &["fx", "models", "--json"],
-        models_json_key: "ids",
-        models_column: 0,
-        models_skip_lines: 0,
-    },
-    HarnessSpec {
-        name: "jcode",
-        label: "Jcode",
-        command: "jcode",
-        // NOT installed on this machine (no `jcode` on PATH): `mx doctor`
-        // reports it missing.
-        args: &[],
-        // jcode has no positional prompt: `jcode run` exits after one message,
-        // which ends the worker. mx types the task into the TUI instead.
-        prompt: "",
-        brief_args: &[],
-        // `--resume [ID]` lists sessions when the id is omitted, so it cannot be
-        // a restart flag. A restart starts a fresh client and re-types the task;
-        // the per-worker daemon socket in the spawn plan keeps that client's
-        // identity.
-        resume_args: &[],
-        model_args: &["--model", "{model}"],
-        models: &[],
-        models_command: &["jcode", "model", "list"],
         models_json_key: "",
         models_column: 0,
         models_skip_lines: 0,

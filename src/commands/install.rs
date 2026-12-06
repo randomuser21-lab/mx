@@ -149,8 +149,6 @@ fn harness_binary(h: &crate::config::Harness) -> Option<String> {
         brief: "",
         model: "",
         mcp_args: &[],
-        prime_session_file: "",
-        prime_session_id: "",
         home: "",
         uid: "",
         runtime: "",

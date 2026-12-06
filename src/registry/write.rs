@@ -9,8 +9,6 @@ use super::record::Worker;
 /// `mx worker list --json` and the MCP `list_workers` tool share this array.
 /// `pretty` switches between the indented on-disk layout and the single line.
 fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
-    let optional_string =
-        |value: Option<&str>| value.map(json_string).unwrap_or_else(|| "null".to_string());
     let mx_tools = w
         .mx_tools
         .as_ref()
@@ -62,19 +60,6 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
     field!("parent", json_string(&w.parent));
     field!("depth", w.depth.to_string());
     field!("socket", json_string(&w.socket));
-    field!(
-        "prime_session_file",
-        optional_string(
-            w.prime_session_file
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        )
-    );
-    field!(
-        "prime_session_id",
-        optional_string(w.prime_session_id.as_deref())
-    );
     field!("mx_tools", mx_tools);
     if presentation {
         // Lets `mx worker inbox --all` and its consumers see which workers

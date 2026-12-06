@@ -132,33 +132,16 @@ fn generated_config_round_trips_through_the_parser() {
         cfg.harness("codex").unwrap().args,
         vec!["-a", "never", "-s", "workspace-write", "--no-alt-screen"]
     );
-    // The generated file must keep the two free harnesses launchable: their
-    // prompt stays empty (their CLI rejects a positional task), and their
+    // The generated file must keep the free harness launchable: its
+    // prompt stays empty (its CLI rejects a positional task), and its
     // resume flag survives the round trip.
-    for name in ["freepi", "freebuff"] {
-        let harness = cfg.harness(name).unwrap();
-        assert_eq!(harness.prompt, "", "{name}");
-        assert_eq!(harness.resume_args, vec!["--continue"], "{name}");
-    }
+    let freepi = cfg.harness("freepi").unwrap();
+    assert_eq!(freepi.prompt, "");
+    assert_eq!(freepi.resume_args, vec!["--continue"]);
     assert_eq!(
         cfg.harness("freepi").unwrap().args,
         vec!["-y", "free-pi-cli@latest"]
     );
-    assert_eq!(
-        cfg.harness("freebuff").unwrap().args,
-        vec!["--trust-agents"]
-    );
-    // fx keeps the task in argv, so the generated file must not blank it.
-    assert_eq!(cfg.harness("fx").unwrap().prompt, "{task}");
-    assert_eq!(
-        cfg.harness("fx").unwrap().model_args,
-        vec!["--model", "{model}"]
-    );
-    assert_eq!(
-        cfg.harness("fx").unwrap().models_command,
-        vec!["fx", "models", "--json"]
-    );
-    assert_eq!(cfg.harness("fx").unwrap().models_json_key, "ids");
     // unharnessed prints a table: the model is the second column, after
     // the header row.
     let unharnessed = cfg.harness("unharnessed").unwrap();
@@ -169,13 +152,6 @@ fn generated_config_round_trips_through_the_parser() {
         vec!["unharnessed", "model", "list"]
     );
     assert!(unharnessed.models.is_empty());
-    // jcode has no positional prompt and no usable resume flag.
-    assert_eq!(cfg.harness("jcode").unwrap().prompt, "");
-    assert!(cfg.harness("jcode").unwrap().resume_args.is_empty());
-    assert_eq!(
-        cfg.harness("jcode").unwrap().models_command,
-        vec!["jcode", "model", "list"]
-    );
     // OpenCode takes its task through `--prompt` and pins a stable
     // `--session` (the first free argument is the directory to start in, so
     // there is no positional prompt and no resume flag). It has no --model

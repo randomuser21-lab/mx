@@ -73,7 +73,7 @@ Usage:
   mx mcp                     run the MCP server on stdio (used by harnesses)
   mx mcp install             prepare native MCP wiring for each harness
   mx models [HARNESS] [--json]  list the models a harness offers
-  mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed
+  mx install claude|codex|pi|omp|freepi|opencode|unharnessed
                                         install mx into the harness's own config
   mx restore                 recreate workers lost to a reboot
   mx orchestrator-prompt     print notes meant for the orchestrator

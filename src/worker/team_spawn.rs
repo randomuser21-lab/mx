@@ -134,17 +134,6 @@ pub fn spawn_team(
                     .join(", ")
             ));
         }
-        // Prime spawns drop the registry lock while they poll the daemon, so
-        // they cannot be part of a batch that promises one coordinated
-        // creation. One at a time is slower but honest.
-        if is_prime_harness(&request.harness) {
-            return Err(format!(
-                "worker {} (`{}`) uses the Prime harness, which cannot be part of a \
-                 team: spawn it on its own with spawn_worker",
-                i + 1,
-                name
-            ));
-        }
     }
     let dir = resolve_working_dir(
         requests[0]

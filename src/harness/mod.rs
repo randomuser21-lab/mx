@@ -25,9 +25,9 @@ mod kind;
 mod tests;
 
 // The shared harness types the sibling modules name by path
-// (`crate::harness::HarnessCtx`, `StatusSource`, `TaskDelivery`). The driver
-// trait and its `LoginCheck`/`SpawnPlan` return types stay reachable only
-// inside this module, through `super::ctx::`.
-pub use ctx::{HarnessCtx, StatusSource, TaskDelivery};
+// (`crate::harness::HarnessCtx`, `TaskDelivery`). The driver trait and its
+// `LoginCheck`/`SpawnPlan` return types stay reachable only inside this
+// module, through `super::ctx::`.
+pub use ctx::{HarnessCtx, TaskDelivery};
 pub use helpers::omp_session_dir;
 pub use kind::HarnessKind;

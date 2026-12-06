@@ -113,15 +113,13 @@ An existing valid config is kept. If the file no longer parses, mx saves a
 config.toml.invalid backup and writes a fresh one.
 "#;
 
-pub(crate) const INSTALL_HELP: &str = r#"mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed
+pub(crate) const INSTALL_HELP: &str = r#"mx install claude|codex|pi|omp|freepi|opencode|unharnessed
 
 Writes mx's wiring into that harness's own configuration, so mx works outside
 a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
-for Codex, the user-level settings.json for Prime, .pi/ for Pi, .pi/mcp.json
-plus a free-pi trust entry for free-pi, .agents/mcp.json for Freebuff,
-.omp/extensions/ for OMP, the user-level mcp.json for fx, .jcode/mcp.json
-for Jcode, opencode.json for OpenCode and .unharnessed/settings.json for
-Unharnessed.
+for Codex, .pi/ for Pi, .pi/mcp.json plus a free-pi trust entry for free-pi,
+.omp/extensions/ for OMP, opencode.json for OpenCode and
+.unharnessed/settings.json for Unharnessed.
 "#;
 
 pub(crate) const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, login state, host memory and worker state

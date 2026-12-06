@@ -1,21 +1,17 @@
 //! One driver struct per built-in integration, the statics the built-in table
 //! points at, and the trait impls that give each harness its behaviour.
 
-use super::ctx::{HarnessCtx, HarnessDriver, LoginCheck, SpawnPlan, StatusSource, TaskDelivery};
-use super::helpers::{jcode_socket, omp_session_dir, unharnessed_session_dir};
+use super::ctx::{HarnessCtx, HarnessDriver, LoginCheck, SpawnPlan, TaskDelivery};
+use super::helpers::{omp_session_dir, unharnessed_session_dir};
 use super::kind::HarnessKind;
 use crate::mcpconfig::McpSetup;
 use std::path::{Path, PathBuf};
 
 pub(super) struct ClaudeDriver;
 pub(super) struct CodexDriver;
-pub(super) struct PrimeDriver;
 pub(super) struct OmpDriver;
 pub(super) struct PiDriver;
 pub(super) struct FreepiDriver;
-pub(super) struct FreebuffDriver;
-pub(super) struct FxDriver;
-pub(super) struct JcodeDriver;
 pub(super) struct OpencodeDriver;
 pub(super) struct UnharnessedDriver;
 /// A harness mx knows nothing about: no MCP entry, no extra arguments, tmux is
@@ -24,13 +20,9 @@ pub(super) struct CustomDriver;
 
 pub(super) static CLAUDE: ClaudeDriver = ClaudeDriver;
 pub(super) static CODEX: CodexDriver = CodexDriver;
-pub(super) static PRIME: PrimeDriver = PrimeDriver;
 pub(super) static OMP: OmpDriver = OmpDriver;
 pub(super) static PI: PiDriver = PiDriver;
 pub(super) static FREEPI: FreepiDriver = FreepiDriver;
-pub(super) static FREEBUFF: FreebuffDriver = FreebuffDriver;
-pub(super) static FX: FxDriver = FxDriver;
-pub(super) static JCODE: JcodeDriver = JcodeDriver;
 pub(super) static OPENCODE: OpencodeDriver = OpencodeDriver;
 pub(super) static UNHARNESSED: UnharnessedDriver = UnharnessedDriver;
 pub(super) static CUSTOM: CustomDriver = CustomDriver;
@@ -83,20 +75,6 @@ impl HarnessDriver for CodexDriver {
     }
 }
 
-impl HarnessDriver for PrimeDriver {
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
-        crate::mcpconfig::prime_setup(ctx)
-    }
-
-    fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Prime)
-    }
-
-    fn status_source(&self) -> StatusSource {
-        StatusSource::PrimeRoster
-    }
-}
-
 /// Claude and Pi need no extra launch arguments: their wiring lives entirely in
 /// [`HarnessDriver::setup_mcp`] and [`HarnessDriver::install`]. Custom harnesses
 /// get the defaults by construction, which is the point: mx knows nothing about
@@ -118,35 +96,6 @@ impl HarnessDriver for PiDriver {
 
     fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
         crate::mcpconfig::install_for_kind(root, name, HarnessKind::Pi)
-    }
-}
-
-impl HarnessDriver for FreebuffDriver {
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
-        crate::mcpconfig::freebuff_setup(ctx)
-    }
-
-    fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Freebuff)
-    }
-
-    fn task_delivery(&self) -> TaskDelivery {
-        // `freebuff <prompt>` is refused: the positional argument only accepts
-        // `login` or `doctor`. The task has to be typed into its TUI.
-        TaskDelivery::Keys
-    }
-
-    fn retypes_task_on_resume(&self) -> bool {
-        // `--continue` is accepted but freebuff restored no history in testing:
-        // it opened an empty chat, so the restarted worker would sit idle.
-        true
-    }
-
-    fn login_check(&self) -> Option<LoginCheck> {
-        Some(LoginCheck {
-            path: crate::mcpconfig::freebuff_credentials_path(),
-            hint: "run `freebuff login`, or start `freebuff` once and press enter",
-        })
     }
 }
 
@@ -190,67 +139,6 @@ impl HarnessDriver for FreepiDriver {
         })
     }
 }
-impl HarnessDriver for FxDriver {
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
-        crate::mcpconfig::fx_setup(ctx)
-    }
-
-    fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Fx)
-    }
-}
-
-impl HarnessDriver for JcodeDriver {
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
-        crate::mcpconfig::jcode_setup(ctx)
-    }
-
-    fn install(&self, name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        crate::mcpconfig::install_for_kind(root, name, HarnessKind::Jcode)
-    }
-
-    fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
-        // The path comes from `jcode_socket`: the socket's directory must
-        // exist before jcode binds it, or the daemon never starts.
-        let socket = jcode_socket(ctx.root, ctx.session);
-        let dir = socket.parent().expect("a .sock path has a parent");
-        crate::util::ensure_dir(dir).map_err(|e| {
-            format!(
-                "cannot create Jcode socket directory {}: {}",
-                crate::util::display_safe(&dir.display().to_string(), false),
-                crate::util::display_safe(&e.to_string(), false)
-            )
-        })?;
-        Ok(SpawnPlan {
-            args: vec!["--socket".into(), socket.display().to_string()],
-        })
-    }
-
-    fn task_delivery(&self) -> TaskDelivery {
-        // jcode takes no positional message; `jcode run` streams one answer
-        // and exits. The task has to be typed into its TUI.
-        TaskDelivery::Keys
-    }
-
-    fn retypes_task_on_resume(&self) -> bool {
-        // A restart starts a fresh client (jcode has no usable resume flag),
-        // so the saved conversation is not reloaded: the task must be typed
-        // again or the restarted worker would sit idle.
-        true
-    }
-
-    fn login_check(&self) -> Option<LoginCheck> {
-        // `jcode auth status` reads the same store it writes on login.
-        Some(LoginCheck {
-            path: crate::util::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".jcode")
-                .join("auth.json"),
-            hint: "run `jcode login` and pick a provider, or set an API key",
-        })
-    }
-}
-
 impl HarnessDriver for OpencodeDriver {
     fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
         crate::mcpconfig::opencode_setup(ctx)

@@ -156,7 +156,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `util::sanitize_terminal_text` / `display_safe`; `clip` and `display_width` share one
   cluster walk (emoji, ZWJ, flags).
 - Placeholders: `{name} {task} {dir} {root} {session} {orchestrator} {parent} {brief}
-  {prime_session_file} {prime_session_id} {home} {uid} {runtime} {objective} {model}`.
+  {home} {uid} {runtime} {objective} {model}`.
   `{model}` is expanded only in `model_args`; elsewhere it stays literal so a task
   text cannot leak it. `{uid}` is the effective uid and `{runtime}` is
   `XDG_RUNTIME_DIR`. `{objective}` is the shared objective slug, empty for a worker
@@ -177,14 +177,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   tmux cannot answer that prompt, so the driver writes the entry at spawn. That
   file is machine state: never commit it, and do not expect `mx install freepi`
   to leave the project self-contained.
-- freebuff's positional argument accepts only `login` and `doctor`, so the task
-  is typed into its TUI. `--trust-agents` is what skips its `.agents`/`mcp.json`
-  trust question; without it a worker sits on the prompt.
-- freebuff reads project servers from `.agents/mcp.json` and its schema is a
-  strict object: `type`, `command`, `args`, `env`. An extra `cwd` or `timeout`
-  makes the file invalid, and the whole file is then skipped with only a debug
-  line.
-- Both harnesses get the task through `send_text` after the pane paints. The
+- The harness gets the task through `send_text` after the pane paints. The
   wait is bounded (15 s) and not a readiness signal: if the harness opens a
   consent, login or "resume?" prompt, the typed text lands there instead. Check
   `mx worker capture NAME` and the `login` rows of `mx doctor` first.
@@ -198,7 +191,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   with a 1.1 s gap, which covers the ~7 s observed before a turn starts; every
   press after a successful submit is a no-op because the editor discards an
   unbound control character and an empty composer ignores Enter. This is why a
-  `freepi` spawn takes ~12 s and a `freebuff` one ~5 s. mx also turns tmux's
+  `freepi` spawn takes ~12 s. mx also turns tmux's
   `extended-keys` on for the pane (best effort: older tmux rejects it) because
   free-pi warns that modified Enter keys are lost otherwise. If the task is
   still on the input line after the whole burst, mx logs a warning and retypes
@@ -209,48 +202,3 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   signal fires while the prompt is still parked.
 - `npx -y free-pi-cli@latest` resolves and may self-update on every spawn: the
   worker's launch is network-dependent, unlike the other built-ins.
-
-## fx and Jcode
-
-- fx reads MCP servers from `~/.fx/mcp.json` (`$FX_HOME/mcp.json` when set) and
-  from a project `.mcp.json` only after an interactive approval recorded in
-  `~/.fx/settings.json`; the global file wins a name collision. The driver
-  therefore writes the `mx` entry to the user-level file, and `mx install fx`
-  does the same, so a plain `fx` session needs no prompt.
-- fx gives a stdio MCP child a **minimal** environment: HOME, LOGNAME, PATH,
-  PWD, TERM, USER. `MX_AGENT` and friends do not arrive that way. fx's loader
-  expands `${VAR}` and `${VAR:-default}` in an `env` value from the fx process's
-  own environment (the worker's), so the entry references `${MX_AGENT:-}`,
-  `${MX_PARENT:-}`, `${MX_PROJECT:-}` and `${MX_TMUX_SOCKET:-}`. A bare
-  `${VAR}` with no default makes fx reject the whole server when the variable
-  is unset. `${VAR}` in `args` is passed literally.
-- `fx "<prompt>"` starts the TUI with a first prompt, so fx keeps the task in
-  argv. `fx -c/--resume` continues the remembered **workspace** session, which
-  every worker in one project shares; `resume_args` stays empty and a restart
-  launches a fresh session and re-sends the task.
-- `fx models` prints a header plus ` - name` lines, which the line reader
-  cannot use; `mx models fx` runs `fx models --json` and collects the `ids`
-  array through `models_json_key`.
-- jcode has no positional prompt: the slot is a subcommand, and `jcode run`
-  exits after one answer. Its task is typed into the TUI like free-pi's.
-- jcode's default daemon (`jcode serve`) owns MCP servers, so its children
-  inherit the environment of whichever client started the daemon. The spawn
-  passes `--socket .mx/jcode/<session>.sock`, giving each worker a
-  daemon started with that worker's MX_AGENT. The daemon outlives the pane, so a
-  restart dials the same socket.
-- `jcode --resume` without an id lists sessions instead of resuming, and session
-  ids are not stable across spawns. `resume_args` stays empty; a restart starts
-  a fresh client and types the task again.
-- jcode reads project instructions from `AGENTS.md` and servers from
-  `.jcode/mcp.json` (global: `~/.jcode/mcp.json`). `jcode doctor` is the fastest
-  environment probe; `mx doctor` checks `~/.jcode/auth.json` for the login row.
-
-## Prime Agent
-
-- mx persists `prime_session_file` / `prime_session_id`, resolves `activeSessionId` from the
-  daemon on demand, and never writes it to disk. It never calls `prime-agent shutdown`
-  and never deletes a transcript.
-- For Prime, `list`, `status` refreshes and `wait` follow the daemon rather than the pane:
-  an idle `wait` finishes after six seconds of stable daemon state.
-- If the session file is gone, restart or restore starts a fresh Prime session and
-  clears the stale identity.

@@ -95,8 +95,6 @@ pub(crate) fn spawn_with_existing(
     // classifier as the built-in name; an exact match skipped identity
     // tracking and resume for every alias.
     let kind = crate::harness::HarnessKind::from_name(&harness.name);
-    let is_prime = is_prime_harness(&harness.name);
-    let (prime_session_file, prime_session_id, prime_resume) = prime_state(&request, is_prime);
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, &request, name, existing)?;
     let mx_tools = resolve_tools(root, request.mx_tools.as_deref(), &parent)?;
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
@@ -129,8 +127,6 @@ pub(crate) fn spawn_with_existing(
             &parent,
             depth,
             tmux.socket(),
-            prime_session_file,
-            prime_session_id,
             &mx_tools,
             &objective_slug,
             crate::util::now_secs(),
@@ -187,11 +183,6 @@ pub(crate) fn spawn_with_existing(
         fresh: request.fresh,
     })?;
     let command_args = [mcp.args.clone(), plan.args].concat();
-    let prime_file_text = prime_session_file
-        .as_ref()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let prime_id_text = prime_session_id.clone().unwrap_or_default();
     let vars = Vars {
         name,
         task: &task,
@@ -205,8 +196,6 @@ pub(crate) fn spawn_with_existing(
         // Session options belong before the prompt: OMP stops parsing its
         // flags after the positional message.
         mcp_args: &command_args,
-        prime_session_file: &prime_file_text,
-        prime_session_id: &prime_id_text,
         home: &crate::util::home_dir()
             .map(|h| h.display().to_string())
             .unwrap_or_default(),
@@ -215,16 +204,8 @@ pub(crate) fn spawn_with_existing(
         objective: &objective_slug,
         objective_text: &objective_doc,
     };
-    // `resume_args` is the configured resume mode, except for Prime: it resumes
-    // only once a session file was discovered, and a missing one must fall back
-    // to a fresh launch instead of `--resume ''`.
-    let resume_command = request.resume
-        && !request.fresh
-        && if kind.status_source() == crate::harness::StatusSource::PrimeRoster {
-            prime_resume
-        } else {
-            !harness.resume_args.is_empty()
-        };
+    // `resume_args` is the configured resume mode.
+    let resume_command = request.resume && !request.fresh && !harness.resume_args.is_empty();
     let command = if resume_command {
         harness.build_resume_command(&vars)
     } else {
@@ -254,8 +235,6 @@ pub(crate) fn spawn_with_existing(
         &parent,
         depth,
         tmux.socket(),
-        prime_session_file,
-        prime_session_id,
         &mx_tools,
         &objective_slug,
         now,
@@ -276,7 +255,7 @@ pub(crate) fn spawn_with_existing(
     start_session(
         root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent,
     )?;
-    let mut warnings = post_session_warnings(
+    let warnings = post_session_warnings(
         cfg,
         tmux,
         &session,
@@ -288,8 +267,5 @@ pub(crate) fn spawn_with_existing(
         &brief_text,
         &harness.name,
     );
-    if let Some(spawned) = record_prime_identity(root, harness, &agent, is_prime, &mut warnings)? {
-        return Ok(spawned);
-    }
     Ok(Spawned { agent, warnings })
 }

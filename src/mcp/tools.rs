@@ -52,8 +52,6 @@ impl Server {
                 } else {
                     Some(self.agent.clone())
                 },
-                prime_session_file: None,
-                prime_session_id: None,
                 mx_tools,
                 objective,
                 model,

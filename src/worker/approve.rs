@@ -36,8 +36,6 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
         // `Some("")` is an explicit root: the environment the approver runs
         // in must not reparent the worker to whoever typed the command.
         parent: Some(pending.parent.to_string()),
-        prime_session_file: pending.prime_session_file.as_ref().map(|p| p.to_path_buf()),
-        prime_session_id: pending.prime_session_id.as_ref().map(|s| s.to_string()),
         mx_tools: pending.mx_tools.as_ref().map(|names| names.join(",")),
         objective: pending.objective.to_string(),
         model: pending.model.to_string(),

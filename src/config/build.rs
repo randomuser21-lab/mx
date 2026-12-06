@@ -32,8 +32,6 @@ fn expand_inner(template: &str, vars: &Vars, with_model: bool) -> String {
             "parent" => Some(vars.parent),
             "brief" => Some(vars.brief),
             "model" if with_model => Some(vars.model),
-            "prime_session_file" => Some(vars.prime_session_file),
-            "prime_session_id" => Some(vars.prime_session_id),
             "home" => Some(vars.home),
             "uid" => Some(vars.uid),
             "runtime" => Some(vars.runtime),

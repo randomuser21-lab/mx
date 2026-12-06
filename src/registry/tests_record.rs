@@ -22,8 +22,6 @@ fn nested_locks_are_reentrant_on_one_thread() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: None,
         model: "".into(),
         objective: "".into(),
@@ -100,8 +98,6 @@ fn a_status_channel_is_merged_without_touching_the_policy() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: Some(vec!["message_parent".into()]),
         model: "".into(),
         objective: "".into(),
@@ -140,8 +136,6 @@ fn merge_status_channels_into_applies_a_channel_once() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: None,
         model: "".into(),
         objective: "".into(),
@@ -185,8 +179,6 @@ fn saves_from_two_threads_do_not_lose_records() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: None,
         model: "".into(),
         objective: "".into(),
@@ -226,8 +218,6 @@ fn update_rereads_under_lock_and_never_resurrects() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: None,
         model: "".into(),
         objective: "".into(),
@@ -303,8 +293,6 @@ fn tree_order_puts_children_under_their_parent() {
         parent: parent.into(),
         depth: 0,
         socket: "".into(),
-        prime_session_file: None,
-        prime_session_id: None,
         mx_tools: None,
         model: "".into(),
         objective: "".into(),
@@ -338,16 +326,6 @@ fn record_text(worker: &Worker) -> usize {
         + field(&worker.socket)
         + field(&worker.objective)
         + worker.dir.as_os_str().len()
-        + worker
-            .prime_session_file
-            .as_ref()
-            .map(|path| path.as_os_str().len())
-            .unwrap_or(0)
-        + worker
-            .prime_session_id
-            .as_ref()
-            .map(|id| id.len())
-            .unwrap_or(0)
 }
 
 /// The dashboard holds two worker lists between refreshes, so the size of

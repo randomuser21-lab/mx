@@ -9,14 +9,10 @@ use super::capabilities::{enabled_tools_toml, prompt_note, write_instructions, T
 use super::claude::merge_mcp_servers_json;
 use super::codex::{codex_home, rewrite_codex_config};
 use super::common::{lock_config, merge_mcp_server, mx_binary, read_or_empty, toml_string};
-use super::freebuff::write_freebuff_mcp_config;
 use super::freepi::trust_freepi_project;
-use super::fx::{fx_mcp_entry, fx_mcp_path};
-use super::jcode::jcode_mcp_entry;
 use super::omp::omp_extension_tracked_body;
 use super::opencode::write_opencode_config;
 use super::pi::{write_pi_extension, write_pi_mcp_config};
-use super::prime::{merge_prime_settings, prime_settings_path};
 use super::unharnessed::unharnessed_mcp_entry;
 
 /// Write the integration into the harness's own configuration, so `mx` is
@@ -84,31 +80,6 @@ pub(crate) fn install_for_kind(
         ))?;
             // Claude Code reads CLAUDE.md as its project memory file.
             install_result(root, vec![file], "CLAUDE.md")
-        }
-        "prime" => {
-            // Prime ignores project-scoped `mcpServers`, so the persistent
-            // install has to land in the same user-level file the per-worker
-            // launch uses.
-            let file = prime_settings_path()?;
-            crate::util::ensure_dir(file.parent().unwrap()).map_err(|e| {
-                format!(
-                    "cannot create {}: {}",
-                    display_safe(&file.parent().unwrap().display().to_string(), false),
-                    display_safe(&e.to_string(), false)
-                )
-            })?;
-            // User-level file shared across projects: global lock.
-            let _lock = lock_config(&file, true)?;
-            let existing = read_or_empty(&file)?;
-            let mx = mx_binary().display().to_string();
-            let body = merge_prime_settings(&existing, &mx)?;
-            atomic_write(&file, &body)
-                .map_err(|e| format!(
-            "cannot write {}: {}",
-            display_safe(&file.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        ))?;
-            install_result(root, vec![file], "AGENTS.md")
         }
         "codex" => {
             let home = codex_home()?;
@@ -194,28 +165,6 @@ pub(crate) fn install_for_kind(
             let trust = trust_freepi_project(root)?;
             install_result(root, vec![mcp_file, trust], "AGENTS.md")
         }
-        "freebuff" => {
-            // Freebuff warns about untrusted `.agents` files; users run
-            // `mx install freebuff` on purpose, so trust the checkout and write
-            // the server list it loads from `.agents/mcp.json`.
-            let mcp_file = write_freebuff_mcp_config(root, &mx_binary().display().to_string())?;
-            install_result(root, vec![mcp_file], "AGENTS.md")
-        }
-        "fx" => {
-            // fx has no approved project server file; the user-level
-            // `~/.fx/mcp.json` is what a plain `fx` session loads without a
-            // prompt.
-            let mx = mx_binary().display().to_string();
-            let entry = fx_mcp_entry(&mx);
-            let mcp_file = merge_mcp_server(&fx_mcp_path()?, true, entry)?;
-            install_result(root, vec![mcp_file], "AGENTS.md")
-        }
-        "jcode" => {
-            let mx = mx_binary().display().to_string();
-            let entry = jcode_mcp_entry(&mx);
-            let mcp_file = merge_mcp_server(&root.join(".jcode").join("mcp.json"), false, entry)?;
-            install_result(root, vec![mcp_file], "AGENTS.md")
-        }
         "opencode" => {
             // OpenCode has no CLI flag that injects an MCP server for one
             // launch: the server list is read from `opencode.json`, so the
@@ -241,7 +190,7 @@ pub(crate) fn install_for_kind(
             install_result(root, vec![path], "AGENTS.md")
         }
         _ => Err(format!(
-            "`mx install {}` is not supported yet (claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode, opencode and unharnessed only)",
+            "`mx install {}` is not supported yet (claude, codex, pi, omp, freepi, opencode and unharnessed only)",
             crate::util::display_safe(&name.to_ascii_lowercase(), false)
         )),
     }

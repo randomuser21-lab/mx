@@ -155,8 +155,6 @@ pub(crate) fn cmd_spawn(
             created: None,
             orchestrator: None,
             parent: None,
-            prime_session_file: None,
-            prime_session_id: None,
             mx_tools,
             objective,
             model,

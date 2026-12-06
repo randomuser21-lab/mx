@@ -14,7 +14,7 @@ harness.
   watch or steer it, or when it needs its own context window.
 - Start one with:
     mx worker spawn --name NAME --harness HARNESS --task "..."
-- HARNESS is claude, codex, prime, pi, omp, freepi, freebuff, fx, jcode, opencode or
+- HARNESS is claude, codex, pi, omp, freepi, opencode or
   unharnessed; NAME is a short role name.
 - Add `--mx-tools parent-only` to let it answer you and nothing else.
 - Tools available in this session, like the harness's own tools:
@@ -30,7 +30,6 @@ harness.
   - `message_objective(objective?, parent?, message)` — one message to every live worker of a scope; the caller and its ancestors are never targets.
   - `set_worker_status(name, status)` — set a worker to running, waiting, done, error or paused.
   - `report_feedback(feedback, context?)` — report a problem, a missing capability or confusing behaviour to the human running mx; always available, even under a restricted tool policy.
-- Prime Agent reaches them through `await mcp.call_tool("mx", name, args)`.
 - mx documents itself: `mx worker spawn --help` and
   `mx worker --help` print the exact options, so read them before
   working around a missing feature.
@@ -61,7 +60,7 @@ contract. Detail lives in `docs/`; read only the page your task names.
 2. `docs/dev-workflow.md` - the feature loop: worktree, local binary, tests,
    cleanup.
 3. `docs/sharp-edges.md` - before touching tmux, statuses, slugs, placeholders,
-   OMP or Prime.
+   OMP.
 
 Do not explore `target/`, `.git/`, `~/.codex`, `~/.claude`, the home directory or
 sibling checkouts unless the task is explicitly about global wiring. Source plus
@@ -125,9 +124,9 @@ The local debug binary is the preview. Use `./target/debug/mx ...` (or
 
 **Never install globally during feature work.** Do not run
 `install -m 755 target/.../mx ~/.local/bin/mx`, and do not run `mx install
-claude|codex|prime|pi|omp` or `mx mcp install` from a worktree. Those commands
+claude|codex|pi|omp` or `mx mcp install` from a worktree. Those commands
 pin a development binary into `~/.local/bin/mx`, a machine-wide harness config
-(`~/.codex/config.toml`, Prime settings), or project wiring (`.mcp.json`,
+(`~/.codex/config.toml`), or project wiring (`.mcp.json`,
 `CLAUDE.md`, `.pi/`, and the tracked `.omp/extensions/mx-omp.ts`); later sessions
 then run the wrong build or the commit carries a worktree path. Install only
 from the main checkout, after merge, on purpose.
@@ -175,7 +174,6 @@ from the main checkout, after merge, on purpose.
 | dashboard rendering and keys | `src/tui/`, `src/term/` |
 | MCP server and per-harness wiring | `src/mcp/`, `src/mcpconfig/`, `src/policy/` |
 | worker outbox reader and cursor | `src/inbox/` |
-| Prime Agent daemon bridge | `src/prime/` |
 | slugs, hashing, atomic writes, shell quoting, sanitizing, widths | `src/util/` |
 | project diagnostics log (`.mx/mx.log`) and `mx log` | `src/log.rs` |
 | extension templates embedded with `include_str!` | `tools/mx-omp.ts`, `tools/mx-pi.ts` |

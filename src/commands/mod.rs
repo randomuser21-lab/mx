@@ -151,7 +151,7 @@ mod cli_tests {
         // is what made agents read mx's source to find out which flags exist.
         let cases: &[(&[&str], &str)] = &[
             (&["worker", "spawn", "--help"], "--mx-tools SPEC"),
-            (&["worker", "list", "--help"], "prime_session_file"),
+            (&["worker", "list", "--help"], "has_outbox"),
             (&["worker", "inbox", "--help"], "--since CURSOR"),
             (&["worker", "--help"], "mx worker capture NAME"),
             (&["help", "worker", "spawn"], "--harness, -H NAME"),

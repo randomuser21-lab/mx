@@ -2,10 +2,7 @@
 //! without creating or writing anything.
 use std::path::{Path, PathBuf};
 
-use super::freebuff::FREEBUFF_MCP_FILE;
-use super::fx::fx_mcp_path;
 use super::pi::PI_MCP_FILE;
-use super::prime::prime_settings_path;
 
 /// Where a harness's mx MCP wiring lives, for `mx doctor`. Read-only: returns
 /// the path the matching `*_setup` would touch, without creating or writing
@@ -23,15 +20,8 @@ pub(crate) fn mcp_wiring_path(
         // is the path doctor probes (not the per-worker `.opencode` file).
         Opencode => ("project", root.join("opencode.json")),
         Unharnessed => ("project", root.join(".unharnessed").join("settings.json")),
-        // User-level settings file, env: PRIME_AGENT_CODING_AGENT_DIR,
-        // PI_CODING_AGENT_DIR, else ~/.prime/agent/settings.json.
-        Prime => ("user", prime_settings_path().ok()?),
-        // User-level mcp.json, env: FX_HOME, else ~/.fx/mcp.json.
-        Fx => ("user", fx_mcp_path().ok()?),
         // Project files, relative to the project root.
         Pi | Freepi => ("project", root.join(PI_MCP_FILE)),
-        Freebuff => ("project", root.join(FREEBUFF_MCP_FILE)),
-        Jcode => ("project", root.join(".jcode").join("mcp.json")),
         // Primary copy only; the private fallback in the state dir
         // (<state>/omp/mx-omp.ts) is deliberately not probed.
         Omp => (

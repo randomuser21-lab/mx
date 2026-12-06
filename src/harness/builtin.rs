@@ -1,9 +1,7 @@
 //! The built-in table: the single source of truth a new built-in is added to.
 
 use super::ctx::HarnessDriver;
-use super::drivers::{
-    CLAUDE, CODEX, FREEBUFF, FREEPI, FX, JCODE, OMP, OPENCODE, PI, PRIME, UNHARNESSED,
-};
+use super::drivers::{CLAUDE, CODEX, FREEPI, OMP, OPENCODE, PI, UNHARNESSED};
 use super::kind::HarnessKind;
 
 /// One built-in: its canonical name, identity, driver and any accepted aliases.
@@ -31,12 +29,6 @@ pub(super) const BUILTINS: &[Builtin] = &[
         aliases: &[],
     },
     Builtin {
-        name: "prime",
-        kind: HarnessKind::Prime,
-        driver: &PRIME,
-        aliases: &[],
-    },
-    Builtin {
         name: "omp",
         kind: HarnessKind::Omp,
         driver: &OMP,
@@ -55,24 +47,6 @@ pub(super) const BUILTINS: &[Builtin] = &[
         kind: HarnessKind::Freepi,
         driver: &FREEPI,
         aliases: &["free-pi", "free_pi"],
-    },
-    Builtin {
-        name: "freebuff",
-        kind: HarnessKind::Freebuff,
-        driver: &FREEBUFF,
-        aliases: &[],
-    },
-    Builtin {
-        name: "fx",
-        kind: HarnessKind::Fx,
-        driver: &FX,
-        aliases: &[],
-    },
-    Builtin {
-        name: "jcode",
-        kind: HarnessKind::Jcode,
-        driver: &JCODE,
-        aliases: &["j-code", "j_code"],
     },
     Builtin {
         name: "opencode",

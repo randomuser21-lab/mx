@@ -52,7 +52,7 @@ request is a JSON-RPC `-32602` instead.
 - `task` must be non-empty. An empty task is rejected rather than spawning a
   harness that sits waiting for input.
 - `harness` defaults to `general.default_harness` (built-ins: `claude`,
-  `codex`, `prime`, `pi`, `omp`, `freepi`, `freebuff`, `fx`, `jcode`;
+  `codex`, `pi`, `omp`, `freepi`, `opencode`, `unharnessed`;
   `mx config` lists configured ones).
 - `directory` defaults to the project root.
 - `model` pins a model on the harness command line. The flag lands where the
@@ -124,10 +124,9 @@ than a quiet success.
 Returns `{"calling_agent": ..., "parent": ..., "workers": [...]}` where each
 worker carries the same fields as `mx worker list --json`: `name`, `harness`,
 `task`, `dir`, `session`, `created`, `updated`, `status`, `orchestrator`,
-`parent`, `depth`, `socket`, `prime_session_file`, `prime_session_id`,
-`mx_tools`, `has_outbox`, `objective` and `model`. Statuses are
-refreshed before the listing, using the same code as the CLI, so a Prime worker
-reports the state of its daemon session rather than a stale record.
+`parent`, `depth`, `socket`, `mx_tools`, `has_outbox`, `objective` and
+`model`. Statuses are refreshed before the listing, using the same code as the
+CLI.
 
 `mx_tools` is `null` when the worker inherits its parent's policy and an array
 when it carries its own - an
@@ -260,30 +259,22 @@ configuration is not required and worker identity is exact.
 |---|---|---|
 | `claude` | Per-worker JSON at `.mx/mcp/claude-<slug>.json`, launched with `--mcp-config=<file> --strict-mcp-config --allowedTools=mcp__mx__*`. Tools are called `mcp__mx__spawn_worker`, etc. | `mx mcp --root R --self NAME [--parent P]` in the entry's args |
 | `codex` | `-c mcp_servers.mx={...}` on the invocation, with `startup_timeout_sec=10`, `tool_timeout_sec=130`, `enabled_tools=[...]` filtered by the policy and `default_tools_approval_mode="approve"`. Runs embedded (`--no-daemon`) with `approval_policy="never"` and a private `mx-<slug>` profile carrying the project trust entry. | `--self NAME [--parent P]` in the server args, plus the inherited worker environment |
-| `prime` | Entry in Prime's user-level `settings.json` (`$PRIME_AGENT_CODING_AGENT_DIR`, else `$PI_CODING_AGENT_DIR`, else `~/.prime/agent/settings.json`). No pinned `--root` or `cwd`: the entry is global. | `env` references (`{"MX_AGENT": {"env": "MX_AGENT"}}`, including `MX_TMUX_SOCKET`) resolved by Prime in the worker's environment |
 | `pi` | Project entry in `.pi/mcp.json` plus `-e <state>/pi/mx-pi.ts`, which registers the server with `exposure: "direct"` and a 130 s timeout. | `--self NAME [--parent P]` from `MX_AGENT`/`MX_PARENT` in the loaded extension |
 | `omp` | In-process TypeScript extension passed with `-e` - the tracked `.omp/extensions/mx-omp.ts` when present and current, otherwise a private copy under `.mx/omp/`. Tools are native (no JSON-RPC), registered only if `MX_TOOLS` permits them. | `MX_AGENT`/`MX_WORKER`/`MX_PARENT` in `process.env` |
 | `freepi` | Project entry in `.pi/mcp.json`, the same file Pi reads. No `-e`: free-pi parses its own argv and exits on `-e`, `--append-system-prompt` or a positional prompt before Pi ever runs. `.pi/` only counts after the project is trusted, so the driver also records the project in `~/.free-pi/agent/trust.json` (the prompt it replaces is one a worker cannot answer). | `--self`/`--parent` absent; identity comes from `MX_AGENT`/`MX_PARENT`, which the stdio child inherits |
-| `freebuff` | Project entry in `.agents/mcp.json`, its only project-level server file. The schema is strict (`type`, `command`, `args`, `env`; no `cwd`, no `timeout`). Workers launch with `--trust-agents` so the `.agents` trust prompt never blocks them. | inherited `MX_AGENT`/`MX_PARENT` in the server environment |
-| `fx` | Entry in the user-level `~/.fx/mcp.json` (or `$FX_HOME/mcp.json`). fx's project `.mcp.json` servers need an interactive approval and the global file wins a name collision, so a worker never uses the project file. | `env` references expanded by fx from its own environment: `MX_AGENT`, `MX_PARENT`, `MX_PROJECT`, `MX_TMUX_SOCKET` as `${NAME:-}`, because fx strips an MCP child's environment to HOME/PATH/PWD/TERM/USER |
-| `jcode` | Project entry in `.jcode/mcp.json`. | inherited `MX_AGENT`/`MX_PARENT`; the spawn gives each worker its own daemon socket (`.mx/jcode/<session>.sock`), because the default daemon's MCP children carry the identity of whichever client started it |
 
 ### Harnesses with no prompt argument
 
-`freepi`, `freebuff` and `jcode` refuse a positional prompt on their command
-line (free-pi exits on anything it does not document; freebuff's argument only
-accepts `login` or `doctor`; jcode's positional slot is a subcommand, and
-`jcode run` exits after one answer). Their harness entries therefore ship
-`prompt = ""`, and `worker::spawn` types the brief and the task into the pane
-once it has painted (bounded wait, never longer than 15 s), which is the same
-path `mx worker send` uses. free-pi is typed one line and pressed Enter ten
-times over ~10 s, because it wedges on a bracketed paste and drops the first
-Enter after painting; a `freepi` spawn therefore takes ~12 s, a `freebuff` one
-~5 s. See `docs/sharp-edges.md`. A `freepi`/`freebuff` restart resumes the
-saved conversation with `resume_args = ["--continue"]` and sends nothing: the
-record keeps the original task for the dashboard, and the worker restarts
-`waiting`. `jcode` has no usable resume flag (`--resume` without an id opens a
-picker), so its restart launches a new client and types the task again.
+`freepi` refuses a positional prompt on its command line (free-pi exits on
+anything it does not document). Its harness entry therefore ships `prompt = ""`,
+and `worker::spawn` types the brief and the task into the pane once it has
+painted (bounded wait, never longer than 15 s), which is the same path
+`mx worker send` uses. free-pi is typed one line and pressed Enter ten times
+over ~10 s, because it wedges on a bracketed paste and drops the first Enter
+after painting; a `freepi` spawn therefore takes ~12 s. See
+`docs/sharp-edges.md`. A `freepi` restart resumes the saved conversation with
+`resume_args = ["--continue"]` and sends nothing: the record keeps the original
+task for the dashboard, and the worker restarts `waiting`.
 
 Any other configured harness gets no mx wiring (`harness.rs` returns no args and
 no files through the driver defaults); its agent can still use the CLI.
@@ -312,7 +303,7 @@ none of them can drift:
 | OMP `before_agent_start` | the brief alone when mx started the session; otherwise the tool names this process registered plus the rule |
 
 Which harnesses put the brief in the system prompt is a per-harness `brief_args`
-question, not a wording one: claude, pi, prime and unharnessed take
+question, not a wording one: claude, pi and unharnessed take
 `--append-system-prompt`, codex takes `developer_instructions`, and OMP reads
 `MX_BRIEF`. freepi, freebuff, fx, jcode and opencode expose no system-prompt flag
 (free-pi's parser refuses every flag but its own), so for those five the `mx`

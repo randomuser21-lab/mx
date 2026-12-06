@@ -94,34 +94,7 @@ pub(crate) fn refresh_statuses_full(
         }
         panes.insert(socket, by_session);
     }
-    // One snapshot per harness: an alias may point at a different daemon
-    // than the built-in Prime one, so a single roster reads the wrong one.
-    let mut prime_snapshots: HashMap<String, std::sync::Arc<crate::prime::Snapshot>> =
-        HashMap::new();
-    let mut warning = tmux_warning;
-    if let Some(cfg) = cfg {
-        let mut harnesses: Vec<String> = workers
-            .iter()
-            .filter(|w| is_prime_harness(&w.harness))
-            .map(|w| w.harness.to_string())
-            .collect();
-        harnesses.sort();
-        harnesses.dedup();
-        for name in harnesses {
-            let Some(snapshot) = prime_snapshot(cfg, &name) else {
-                continue;
-            };
-            if warning.is_none() {
-                warning = crate::prime::warning_once(&snapshot);
-            }
-            prime_snapshots.insert(name, snapshot);
-        }
-        // Nothing to adopt without a roster, and that call re-lists the whole
-        // registry: skip it for projects with no Prime worker at all.
-        if !prime_snapshots.is_empty() {
-            adopt_prime_identities(root, cfg, workers, &prime_snapshots);
-        }
-    }
+    let warning = tmux_warning;
     let now = crate::util::now_secs();
     for worker in workers.iter_mut() {
         let socket = socket_ref(worker);
@@ -134,22 +107,6 @@ pub(crate) fn refresh_statuses_full(
         }
         let pane_live = pane.is_some_and(|pane| pane.alive);
         let session_present = pane.is_some();
-        if needs_prime_roster(worker) && !is_terminal_status(&worker.status) {
-            if let Some(snapshot) = prime_snapshots
-                .get(&*worker.harness)
-                .filter(|snapshot| snapshot.error.is_none())
-            {
-                if crate::prime::has_identity(worker) {
-                    if let Some(status) = snapshot.status_for(worker, pane_live) {
-                        // The daemon owns a Prime session's status; the pane
-                        // only decides liveness.
-                        worker.status = status.as_str().into();
-                        set_health(worker, pane, now);
-                        continue;
-                    }
-                }
-            }
-        }
         // A pending worker has no session yet, and must not be turned into
         // `exited` by the pass that judges panes: only approve or deny moves
         // it, and deny is the deadline's job.
@@ -204,15 +161,4 @@ pub(crate) fn pane_activity(
         activity.insert(worker.session.to_string(), stamp);
     }
     activity
-}
-
-/// Load the Prime roster for a worker's own harness. Two aliases can point
-/// at two different daemons, so a single snapshot for the whole project
-/// would read (and later stop) the wrong installation.
-pub fn prime_snapshot(
-    cfg: &Config,
-    harness_name: &str,
-) -> Option<std::sync::Arc<crate::prime::Snapshot>> {
-    let harness = cfg.harness(harness_name)?;
-    Some(crate::prime::snapshot(harness))
 }

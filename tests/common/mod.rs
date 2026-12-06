@@ -39,7 +39,6 @@ pub fn scrub_worker_env(command: &mut Command) {
 pub struct Project {
     pub dir: PathBuf,
     pub logs: PathBuf,
-    pub prime_log: PathBuf,
 }
 
 impl Project {
@@ -121,11 +120,7 @@ esac
         let mut perms = fs::metadata(&fake).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&fake, perms).unwrap();
-        Project {
-            dir,
-            logs,
-            prime_log: PathBuf::new(),
-        }
+        Project { dir, logs }
     }
 
     pub fn run(&self, args: &[&str]) -> (bool, String, String) {
@@ -312,45 +307,6 @@ esac
         )
     }
 
-    /// Install a fake `prime-agent` that records every invocation and serves
-    /// the given `sessions --json` / `list --all --json` fixtures. Tests never
-    /// reach the user's real daemon.
-    pub fn with_prime(&mut self, sessions: &str, catalog: &str) {
-        let sessions_file = self.dir.join("prime-sessions.json");
-        let catalog_file = self.dir.join("prime-catalog.json");
-        fs::write(&sessions_file, sessions).unwrap();
-        fs::write(&catalog_file, catalog).unwrap();
-        self.prime_log = self.dir.join("prime.log");
-        let timeline = self.dir.join("timeline.log");
-        let fake = self.dir.join("prime-agent");
-        let script = format!(
-            r#"#!/bin/sh
-echo "$@" >> {log}
-echo "prime $*" >> {timeline}
-case "$1" in
-  sessions) cat {sessions} ;;
-  list) cat {catalog} ;;
-  stop)
-    if [ -n "$PRIME_STOP_FAIL" ]; then echo "stop refused" >&2; exit 9; fi
-    echo "stopped $2" >> {log} ;;
-  *) exit 0 ;;
-esac
-"#,
-            log = shell_quote(&self.prime_log.display().to_string()),
-            timeline = shell_quote(&timeline.display().to_string()),
-            sessions = shell_quote(&sessions_file.display().to_string()),
-            catalog = shell_quote(&catalog_file.display().to_string()),
-        );
-        fs::write(&fake, script).unwrap();
-        let mut perms = fs::metadata(&fake).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake, perms).unwrap();
-    }
-
-    pub fn prime_logged(&self) -> String {
-        fs::read_to_string(&self.prime_log).unwrap_or_default()
-    }
-
     pub fn timeline(&self) -> String {
         fs::read_to_string(self.dir.join("timeline.log")).unwrap_or_default()
     }
@@ -435,64 +391,6 @@ prompt = "{task}"
     .unwrap();
 }
 
-pub fn write_prime_config(dir: &Path) {
-    fs::create_dir_all(dir.join(".mx")).unwrap();
-    fs::write(
-        dir.join(".mx/config.toml"),
-        r#"
-[general]
-default_harness = "prime"
-session_prefix = "mx-"
-status_hint = false
-brief = false
-
-[harnesses.prime]
-label = "Prime Agent"
-command = "prime-agent"
-args = []
-prompt = "{task}"
-brief_args = []
-resume_args = ["--resume", "{prime_session_file}"]
-"#,
-    )
-    .unwrap();
-}
-
-/// One resident Prime row. `created` is an RFC3339 UTC timestamp.
-pub fn prime_session(id: &str, cwd: &Path, created: &str, activity: &str) -> String {
-    format!(
-        r#"{{"sessionId":"{id}","sessionFile":"{file}","activeSessionId":"active-{id}","cwd":"{cwd}","lifecycle":"live","activity":"{activity}","isStreaming":false,"attachedClients":0,"created":"{created}","workerPid":123,"firstMessage":"task"}}"#,
-        id = id,
-        file = cwd.join(format!("{id}.jsonl")).display(),
-        cwd = cwd.display(),
-        activity = activity,
-        created = created,
-    )
-}
-
-pub fn now_rfc3339() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    // Convert Unix seconds to a UTC civil date, mirroring the parser in mx.
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
-        year, month, day, hour, minute, second
-    )
-}
 pub fn respawn_commands(log: &str) -> Vec<String> {
     log.lines()
         .filter(|line| line.starts_with("respawn-pane "))

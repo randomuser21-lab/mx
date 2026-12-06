@@ -232,8 +232,6 @@ mod tests {
             parent: parent.into(),
             depth: if parent.is_empty() { 0 } else { 1 },
             socket: "".into(),
-            prime_session_file: None,
-            prime_session_id: None,
             mx_tools: None,
             model: "".into(),
             objective: crate::objective::slug(objective).into(),
