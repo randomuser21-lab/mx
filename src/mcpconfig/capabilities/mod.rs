@@ -42,11 +42,11 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "spawn_team",
-        "`spawn_team(workers[], objective?, directory?, mx_tools?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.",
+        "`spawn_team(workers[], objective?, directory?, mx_tools?, harness?, max_in_flight?, memory_budget_mb?, stream_timeout_secs?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.",
     ),
     (
         "wait_workers",
-        "`wait_workers(names?, objective?, parent?, timeout_seconds?)` — block, server-side, until the workers finish. Use it instead of polling `list_workers` in a loop.",
+        "`wait_workers(names?, objective?, parent?, idle_settle?, timeout_seconds?)` — block, server-side, until the workers finish. Use it instead of polling `list_workers` in a loop.",
     ),
     (
         "list_workers",

@@ -19,8 +19,8 @@ harness.
 - Add `--mx-tools parent-only` to let it answer you and nothing else.
 - Tools available in this session, like the harness's own tools:
   - `spawn_worker(name, task, harness?, model?, mx_tools?, directory?, objective?)` — start one worker in its own tmux session. It keeps running after your turn, so use it for work that must outlive the turn, for a different harness (`--harness`), or for a context window of its own.
-  - `spawn_team(workers[], objective?, directory?, mx_tools?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.
-  - `wait_workers(names?, objective?, parent?, timeout_seconds?)` — block, server-side, until the workers finish. Use it instead of polling `list_workers` in a loop.
+  - `spawn_team(workers[], objective?, directory?, mx_tools?, harness?, max_in_flight?, memory_budget_mb?, stream_timeout_secs?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.
+  - `wait_workers(names?, objective?, parent?, idle_settle?, timeout_seconds?)` — block, server-side, until the workers finish. Use it instead of polling `list_workers` in a loop.
   - `list_workers(objective?, parent?)` — list the workers with their status, harness, session and parent, as JSON.
   - `list_models(harness?)` — the model names a harness offers, so a model pinned at spawn is one the harness actually has.
   - `read_worker(name, inbox?, since?, messages?)` — a worker's current terminal output, or with `inbox:true` the result lines it reported (each line returned once), or with `messages:true` what you sent it.
