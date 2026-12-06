@@ -43,6 +43,68 @@ fn stderr_of(out: &Output) -> String {
     crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
 }
 
+/// Read one child pipe to EOF on its own thread, so a command that writes more
+/// than the ~64 KiB pipe buffer cannot wedge itself on a full pipe. The bytes
+/// arrive on the returned channel.
+fn spawn_reader<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// Collect a reader thread's bytes, waiting at most 200 ms. On timeout the
+/// thread is left to finish on its own (the child is already gone, so its pipe
+/// is closed and the read returns); we just stop waiting for it.
+fn collect(rx: std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    rx.recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default()
+}
+
+/// Drive an already-spawned child to completion under [`TMUX_TIMEOUT`],
+/// draining stdout and stderr concurrently while polling. A wedged server is
+/// killed at the deadline; a child emitting more than a pipe buffer is read
+/// without being killed.
+fn drive(mut child: std::process::Child) -> Result<Output, String> {
+    let stdout_rx = spawn_reader(child.stdout.take());
+    let stderr_rx = spawn_reader(child.stderr.take());
+    // Bound every round-trip: a wedged server must not hang the caller
+    // forever. Poll instead of a blocking `wait_with_output` so the child
+    // can be killed at the deadline while the reader threads drain the pipes.
+    let deadline = std::time::Instant::now() + TMUX_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                return Err(format!(
+                    "tmux timed out after {}s",
+                    TMUX_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                return Err(format!(
+                    "cannot wait for tmux: {}",
+                    crate::util::display_safe(&e.to_string(), false)
+                ));
+            }
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: collect(stdout_rx),
+        stderr: collect(stderr_rx),
+    })
+}
+
 /// Parse the `major.minor` out of a `tmux -V` line such as `tmux 3.8`.
 /// `None` when the line does not carry a parseable version.
 fn parse_version(raw: &str) -> Option<(u32, u32)> {
@@ -112,8 +174,7 @@ impl Tmux {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        use std::io::Read;
-        let mut child = self
+        let child = self
             .base()
             .args(args)
             .stdin(Stdio::null())
@@ -126,45 +187,7 @@ impl Tmux {
                     crate::util::display_safe(&e.to_string(), false)
                 )
             })?;
-        // Bound every round-trip: a wedged server must not hang the caller
-        // forever. Poll instead of a blocking `wait_with_output` so the child
-        // can be killed at the deadline.
-        // ponytail: pipes are drained only after exit, so a command emitting
-        // more than the ~64 KiB pipe buffer before exiting is killed at the
-        // deadline rather than read; no tmux subcommand we call comes close.
-        let deadline = std::time::Instant::now() + TMUX_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if std::time::Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    return Err(format!(
-                        "tmux timed out after {}s",
-                        TMUX_TIMEOUT.as_secs()
-                    ));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(e) => {
-                    return Err(format!(
-                        "cannot wait for tmux: {}",
-                        crate::util::display_safe(&e.to_string(), false)
-                    ));
-                }
-            }
-        };
-        let mut stdout = Vec::new();
-        if let Some(mut s) = child.stdout.take() {
-            let _ = s.read_to_end(&mut stdout);
-        }
-        let mut stderr = Vec::new();
-        if let Some(mut s) = child.stderr.take() {
-            let _ = s.read_to_end(&mut stderr);
-        }
-        Ok(Output {
-            status,
-            stdout,
-            stderr,
-        })
+        drive(child)
     }
 
     pub fn available(&self) -> bool {
@@ -1005,8 +1028,26 @@ pub fn inside_tmux() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_status_text, key_name};
+    use super::{drive, escape_status_text, key_name};
     use crate::term::Key;
+
+    #[test]
+    fn large_output_is_drained_without_killing_the_child() {
+        // 200 KiB is well past the ~64 KiB pipe buffer: a post-exit drain would
+        // block the child on a full pipe and the deadline would kill it.
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("head -c 204800 /dev/zero; echo done 1>&2")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = drive(child).expect("large output must not time out");
+        assert!(out.status.success(), "child was killed: {out:?}");
+        assert_eq!(out.stdout.len(), 204800, "stdout was truncated");
+        assert_eq!(out.stderr, &b"done\n"[..], "stderr was truncated");
+    }
 
     #[test]
     fn status_text_cannot_expand_tmux_format() {
