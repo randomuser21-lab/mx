@@ -50,8 +50,8 @@ impl Server {
         if message.trim().is_empty() {
             return Err("argument `message` must not be empty".to_string());
         }
-        if self.parent.is_empty() {
-            return Err("this worker has no parent".to_string());
+        if self.parent.is_empty() || self.parent == self.agent {
+            return Err("this worker has no distinct parent".to_string());
         }
         let parent = self.parent.clone();
         let a = find(&self.root, &parent)?;
@@ -92,6 +92,9 @@ impl Server {
         };
         if depth == 0 {
             return Err("argument `depth` must be at least 1".to_string());
+        }
+        if depth > 32 {
+            return Err("argument `depth` must be at most 32".to_string());
         }
         // One implementation for both surfaces: `mx worker children
         // --depth N` and this tool must agree on who is below the

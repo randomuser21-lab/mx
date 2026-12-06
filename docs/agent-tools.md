@@ -595,8 +595,8 @@ result instead.
 | Harness identity, per-harness drivers, status source | `src/harness/` |
 | Tool names, instructions text, per-harness wiring bodies | `src/mcpconfig/` |
 | Tool schemas, dispatch, result text | `src/mcp/` |
-| Policy parsing, inheritance subset check, CLI mapping | `src/policy/`, `src/worker/`, `src/main.rs` |
-| Shared objective document and slug | `src/objective.rs`, `src/main.rs` `cmd_objective` |
+| Policy parsing, inheritance subset check, CLI mapping | `src/policy/`, `src/worker/`, `src/policy/tool_for_command.rs`, `src/cli/dispatch.rs` |
+| Shared objective document and slug | `src/objective.rs`, `src/commands/objective.rs` `cmd_objective` |
 | Launch environment, depth limit, parent inference | `src/worker/` |
 | Native OMP/Pi tools | `tools/mx-omp.ts`, `tools/mx-pi.ts` |
 | Inbox/outbox | `src/inbox/` |

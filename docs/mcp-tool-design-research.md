@@ -141,7 +141,7 @@ statelessness (explicit handle), deterministic tool order (prompt cache),
   (`maxLength`/`minLength`) on the high-friction params.
 - **`outputSchema` + `structuredContent`** on the JSON data tools
   (`list_workers`, `list_models`, `spawn_team`) and on `read_worker`
-  (`{name, harness, status, task, truncated, lines}`); the text block stays for
+  (`{name, harness, status, task, truncated, lines, channel, cursor}`); the text block stays for
   old clients.
 - **`response_format: concise|detailed`** on `read_worker` (20 vs 80 lines).
 - **Bounded responses**: `list_workers` caps at `limit` (default 200) and

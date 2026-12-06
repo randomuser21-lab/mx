@@ -74,7 +74,7 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/tmux/` | 1171 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint; `impl Backend for Tmux` | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/config/` | 1933 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, built-in harnesses | adding an arg, placeholder, or config key |
 | `src/harness/` | 2671 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, MCP wiring, `mx install`, login marker) + the `BUILTINS` registry; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
-| `src/mcp/` | 1988 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
+| `src/mcp/` | 2036 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
 | `src/feedback/` | 467 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
 | `src/mcpconfig/` | 961 | the per-harness wiring bodies (`*_setup`, `install_for_kind`) the drivers call, the `capabilities/` submodule (tool inventory, brief, the instructions block in `AGENTS.md`/`CLAUDE.md`), extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
 | `src/policy/` | 545 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |

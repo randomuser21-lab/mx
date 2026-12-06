@@ -170,7 +170,12 @@ pub(crate) fn unknown_mcp_arg(tail: &[String]) -> Option<String> {
     let mut i = 0;
     while i < tail.len() {
         match tail[i].as_str() {
-            "--self" | "--parent" => i += 2,
+            "--self" | "--parent" => {
+                if i + 1 >= tail.len() {
+                    return Some(tail[i].clone());
+                }
+                i += 2;
+            }
             _ => return Some(tail[i].clone()),
         }
     }

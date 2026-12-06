@@ -281,7 +281,7 @@ same text to .mx/ORCHESTRATOR.md.
 "#;
 
 /// Page for `mx orchestrator-skill`. Unlike a harness skill, this text ships
-/// inside the binary: Claude, Codex, Prime, Pi, OMP, free-pi and Freebuff agents
+/// inside the binary: Claude, Codex, Pi, OMP, free-pi, OpenCode and Unharnessed agents
 /// all read the same playbook from the same command.
 pub(crate) const ORCHESTRATOR_SKILL_HELP: &str = r#"mx orchestrator-skill — print the orchestrator supervision playbook
 

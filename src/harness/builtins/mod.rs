@@ -132,16 +132,17 @@ pub(crate) fn from_name(name: &str) -> &'static Builtin {
     // hot path rather than on every call.
     let lower = name.to_ascii_lowercase();
     for builtin in BUILTINS {
-        let known = builtin.spec.name;
-        let prefixed = lower
-            .strip_prefix(known)
-            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_'));
-        let suffixed = lower
-            .strip_suffix(known)
-            .is_some_and(|rest| rest.ends_with('-') || rest.ends_with('_'));
-        if prefixed || suffixed {
-            warn_undeclared_alias(name, builtin);
-            return builtin;
+        for known in std::iter::once(builtin.spec.name).chain(builtin.aliases.iter().copied()) {
+            let prefixed = lower
+                .strip_prefix(known)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_'));
+            let suffixed = lower
+                .strip_suffix(known)
+                .is_some_and(|rest| rest.ends_with('-') || rest.ends_with('_'));
+            if prefixed || suffixed {
+                warn_undeclared_alias(name, builtin);
+                return builtin;
+            }
         }
     }
     &CUSTOM
