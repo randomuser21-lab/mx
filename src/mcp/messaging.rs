@@ -1,0 +1,266 @@
+//! Tool handlers for messaging workers, setting status, waiting and feedback.
+//!
+//! Each method is one arm of [`Server::call_tool`](super::Server::call_tool);
+//! the bodies are the verbatim handlers from the old single-file server.
+use super::args::{optional_bool_arg, optional_string_arg, optional_u64_arg, string_arg};
+use super::format::find;
+use super::jsonrpc::{obj_get, Value};
+use super::{Server, WORKER_STATUSES};
+use crate::worker;
+
+impl Server {
+    pub(super) fn message_worker(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let name = string_arg(args, "name")?;
+        let message = string_arg(args, "message")?;
+        // An empty string would just press Enter in the target
+        // pane; the CLI refuses an empty message, so match it.
+        if message.trim().is_empty() {
+            return Err("argument `message` must not be empty".to_string());
+        }
+        let a = find(&self.root, &name)?;
+        // has_session stays true for a dead pane (remain-on-exit),
+        // which sent keys into a harness that was already gone.
+        if !crate::worker::tmux_for(&a).session_live(&a.session) {
+            return Err(format!(
+                "worker `{}` is not running",
+                crate::util::display_safe(&name, false)
+            ));
+        }
+        // Same locked send the CLI uses: send_text + status write
+        // must not interleave with a concurrent kill, which would
+        // otherwise resurrect the record it just removed.
+        // Name the sender: a parent reading its message log must be
+        // able to tell its children apart, and an empty `from` made
+        // every child anonymous.
+        worker::send_as(&self.root, &name, &self.agent, &message)?;
+        Ok(format!(
+            "Message sent to `{}`.",
+            crate::util::display_safe(&name, false)
+        ))
+    }
+
+    pub(super) fn message_parent(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let message = string_arg(args, "message")?;
+        if message.trim().is_empty() {
+            return Err("argument `message` must not be empty".to_string());
+        }
+        if self.parent.is_empty() {
+            return Err("this worker has no parent".to_string());
+        }
+        let parent = self.parent.clone();
+        let a = find(&self.root, &parent)?;
+        if !crate::worker::tmux_for(&a).session_live(&a.session) {
+            return Err(format!(
+                "parent `{}` is not running",
+                crate::util::display_safe(&parent, false)
+            ));
+        }
+        worker::send_as(&self.root, &parent, &self.agent, &message)?;
+        Ok(format!(
+            "Message sent to parent `{}`.",
+            crate::util::display_safe(&parent, false)
+        ))
+    }
+
+    pub(super) fn message_children(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let message = string_arg(args, "message")?;
+        if message.trim().is_empty() {
+            return Err("argument `message` must not be empty".to_string());
+        }
+        if self.agent.is_empty() {
+            return Err("this session is not a worker".to_string());
+        }
+        let me = self.agent.clone();
+        // depth 1 is the direct children, which is what a broadcast
+        // meant before there was a knob; a deeper value reaches a
+        // subtree, which is how a team leader addresses its squad
+        // without messaging each descendant by name.
+        let depth = match args.and_then(|a| obj_get(a, "depth")) {
+            None | Some(Value::Null) => 1,
+            Some(value) => value
+                .as_u64()
+                .ok_or("argument `depth` must be an integer")?,
+        };
+        if depth == 0 {
+            return Err("argument `depth` must be at least 1".to_string());
+        }
+        // One implementation for both surfaces: `mx worker children
+        // --depth N` and this tool must agree on who is below the
+        // caller, or a leader addresses a different squad than the
+        // one it listed.
+        let children = crate::worker::subtree(&self.root, &me, depth)?;
+        if children.is_empty() {
+            return Ok("No children to message.".to_string());
+        }
+        let mut sent = Vec::new();
+        let mut failed = Vec::new();
+        for child in children {
+            if !crate::worker::tmux_for(&child).session_live(&child.session) {
+                // A dead child is a delivery failure, not something to
+                // skip silently: a broadcast to nobody must not look
+                // like a success.
+                failed.push(format!(
+                    "{}: not running",
+                    crate::util::display_safe(&child.name, false)
+                ));
+                continue;
+            }
+            match worker::send_as(&self.root, &child.name, &self.agent, &message) {
+                Ok(_) => sent.push(crate::util::display_safe(&child.name, false)),
+                Err(e) => failed.push(format!(
+                    "{}: {}",
+                    crate::util::display_safe(&child.name, false),
+                    e
+                )),
+            }
+        }
+        let report = format!(
+            "Sent to: {}. Failed: {}.",
+            if sent.is_empty() {
+                "none".to_string()
+            } else {
+                sent.join(", ")
+            },
+            if failed.is_empty() {
+                "none".to_string()
+            } else {
+                failed.join("; ")
+            }
+        );
+        if sent.is_empty() {
+            return Err(report);
+        }
+        Ok(report)
+    }
+
+    pub(super) fn message_objective(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let message = string_arg(args, "message")?;
+        if message.trim().is_empty() {
+            return Err("argument `message` must not be empty".to_string());
+        }
+        let objective = optional_string_arg(args, "objective")?.unwrap_or_default();
+        let parent = optional_string_arg(args, "parent")?;
+        // Both selectors at once used to prefer `objective` in silence, so the
+        // caller got a broadcast it did not ask for. Refuse the ambiguity.
+        if !objective.trim().is_empty() && parent.is_some() {
+            return Err("arguments `objective` and `parent` are mutually exclusive".to_string());
+        }
+        let scope = match (objective.trim().is_empty(), parent) {
+            (false, _) => crate::worker::BroadcastScope::Objective(objective),
+            (true, Some(parent)) => crate::worker::BroadcastScope::Parent(parent),
+            (true, None) => {
+                return Err("one of `objective` or `parent` is required".to_string());
+            }
+        };
+        let result = crate::worker::broadcast(&self.root, &self.agent, &scope, &message)?;
+        let report = format!(
+            "Delivered to: {}. Failed: {}.",
+            if result.delivered.is_empty() {
+                "none".to_string()
+            } else {
+                result
+                    .delivered
+                    .iter()
+                    .map(|n| crate::util::display_safe(n, false))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            if result.failed.is_empty() {
+                "none".to_string()
+            } else {
+                result
+                    .failed
+                    .iter()
+                    .map(|n| crate::util::display_safe(n, false))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            }
+        );
+        if result.delivered.is_empty() {
+            return Err(report);
+        }
+        Ok(report)
+    }
+
+    pub(super) fn set_worker_status(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let name = string_arg(args, "name")?;
+        // `:self` is enforced against the identity the server was
+        // started with, not against a value the worker can send.
+        if self.policy.status_self_only() && name != self.agent {
+            return Err(
+                "tool set_worker_status:self does not allow setting another worker's status"
+                    .to_string(),
+            );
+        }
+        let status = string_arg(args, "status")?;
+        if !WORKER_STATUSES.contains(&status.as_str()) {
+            return Err(format!(
+                "invalid status '{}' (use {})",
+                status,
+                WORKER_STATUSES.join(", ")
+            ));
+        }
+        worker::set_status(&self.root, &name, &status)?;
+        Ok(format!(
+            "{} is now {}.",
+            crate::util::display_safe(&name, false),
+            status
+        ))
+    }
+
+    pub(super) fn wait_workers(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let timeout = optional_u64_arg(args, "timeout_seconds")?
+            .unwrap_or(45)
+            .clamp(1, crate::mcpconfig::WAIT_WORKERS_MAX_SEC);
+        let names: Option<Vec<String>> = match args.and_then(|a| obj_get(a, "names")) {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(
+                v.as_array_strings()
+                    .ok_or("argument `names` must be a string array")?,
+            ),
+        };
+        let objective = optional_string_arg(args, "objective")?.unwrap_or_default();
+        let parent = optional_string_arg(args, "parent")?;
+        // A scoped wait never settles on idle output on its own: a
+        // wave join that reads quiet as done reports a whole team
+        // finished when only the quiet half stopped talking. An
+        // explicit name list is a scope as well: a model that is
+        // loading or thinking without printing is still running.
+        let named = names.as_ref().is_some_and(|n| !n.is_empty());
+        let scoped = named || !objective.trim().is_empty() || parent.is_some();
+        let idle_settle = optional_bool_arg(args, "idle_settle")?.unwrap_or(!scoped);
+        crate::worker::wait(
+            &self.root,
+            &crate::worker::WaitRequest {
+                names,
+                objective,
+                parent,
+                idle_settle,
+                timeout_secs: timeout,
+            },
+        )
+    }
+
+    /// Append one report to the machine-wide feedback box. The context is
+    /// whatever the agent chose to include; the identity is mx's, so the human
+    /// reading the box knows which worker and project to look at.
+    pub(super) fn report_feedback(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        let feedback = string_arg(args, "feedback")?;
+        if feedback.trim().is_empty() {
+            return Err("argument `feedback` must not be empty".to_string());
+        }
+        let context = optional_string_arg(args, "context")?.unwrap_or_default();
+        // The box is machine-wide and a human reads it in a terminal: an escape
+        // sequence an agent pasted must not reach it. Newlines stay, a report
+        // is written in paragraphs.
+        let feedback = crate::util::display_safe(&feedback, true);
+        let context = crate::util::display_safe(&context, true);
+        let file = crate::feedback::path();
+        let entry = crate::feedback::new(&self.root, feedback, context);
+        crate::feedback::append(&file, &entry)?;
+        Ok(format!(
+            "Feedback saved to {}. It is kept on this machine, not in the project.",
+            file.display()
+        ))
+    }
+}
