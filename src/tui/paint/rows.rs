@@ -1,0 +1,348 @@
+//! The worker list pane: its title, the tree of worker rows, the selection
+//! sub-line and the filter prompt. `compose` calls [`draw_workers`] once per
+//! frame with the pane's own width.
+
+use super::forms::field_line;
+use super::*;
+use crate::registry::Worker;
+
+/// Columns a worker's name starts at on the first list row: the margin, the
+/// selection bar, one three-column guide per ancestor, one elbow when nested,
+/// then the status dot and the space after it.
+fn name_indent(depth: usize, selected: bool) -> usize {
+    1 + selected as usize + 3 * depth + if depth > 0 { 3 } else { 0 } + 2
+}
+
+/// The list pane. Fills exactly `height` rows so the composed frame always
+/// covers the previous one, and never leaves a stale line behind.
+pub(super) fn draw_workers(
+    rows: &mut [String],
+    app: &App,
+    width: usize,
+    height: usize,
+    shown: Option<&[usize]>,
+) {
+    draw_workers_inner(rows, app, width, height, shown);
+    blank_unwritten(rows, width);
+}
+
+fn draw_workers_inner(
+    rows: &mut [String],
+    app: &App,
+    width: usize,
+    height: usize,
+    shown: Option<&[usize]>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let total = app.workers.len();
+    let shown_len = shown.map_or(total, <[usize]>::len);
+    draw_workers_title(rows, app, width, shown, total);
+
+    // The prompt bar owns the last row of the pane while it is open.
+    let prompt_row = app.filtering.then_some(height.saturating_sub(1));
+    let list_height = if app.filtering {
+        height.saturating_sub(1)
+    } else {
+        height
+    };
+    let visible = list_height.saturating_sub(2).max(1);
+    if app.workers.is_empty() {
+        draw_workers_note(rows, width, "  press n to start a worker session");
+        return;
+    }
+    if shown_len == 0 {
+        draw_workers_note(rows, width, "  no workers match — esc clears the filter");
+        return;
+    }
+    let shown_pos = shown.map(|s| {
+        s.iter()
+            .position(|&i| i == app.selected.min(total.saturating_sub(1)))
+            .unwrap_or(0)
+    });
+    let selected_pos = shown_pos.unwrap_or(app.selected);
+    let start = selected_pos
+        .saturating_sub(visible / 2)
+        .min(shown_len.saturating_sub(visible));
+    // Only the rows the list can actually draw need a `TreeRow` (each carries
+    // a heap `Vec<bool>` of guides): building one per worker for all N was the
+    // 1000-worker cost. The O(n) ancestry pass still runs over everyone, but
+    // the per-row allocation is bounded by the visible window.
+    let end = start.saturating_add(list_height).min(shown_len);
+    let tree = match shown {
+        Some(s) => tree_rows_filtered(&app.workers, s, start, end),
+        None => cached_tree_rows(app, start, end),
+    };
+    let tree = &tree;
+    // Map a row offset in the pane to its worker index.
+    let at = |pos: usize| -> usize {
+        match shown {
+            Some(s) => s.get(pos).copied().unwrap_or(*s.last().unwrap_or(&0)),
+            None => pos,
+        }
+    };
+    let selected = app.selected.min(total.saturating_sub(1));
+    let mut row = 1;
+    let mut pos = start;
+    while pos < shown_len {
+        if row >= list_height {
+            break;
+        }
+        let counter_row = shown_len > visible && height >= 2 && !app.filtering;
+        let last_row = if counter_row {
+            list_height - 1
+        } else {
+            list_height
+        };
+        if row >= last_row {
+            break;
+        }
+        let i = at(pos);
+        row = draw_workers_row(
+            rows,
+            row,
+            last_row,
+            app,
+            WorkerRow {
+                worker: &app.workers[i],
+                info: tree.get(pos - start),
+                selected: i == selected,
+            },
+            width,
+        );
+        pos += 1;
+    }
+    if shown_len > visible && height >= 2 && !app.filtering {
+        let counter = format!("{}/{}", selected_pos + 1, shown_len);
+        let mut line = Line::new(width);
+        line.spaces(width.saturating_sub(display_width(&counter) + 1));
+        line.push(&[FAINT], &counter);
+        line.push(&[""], " ");
+        put_row(rows, list_height - 1, line);
+    }
+    if let Some(prompt_row) = prompt_row {
+        let mut line = Line::new(width);
+        line.push(&[ACCENT], "  / ");
+        line.append(field_line(&app.filter, width.saturating_sub(6), true, ""));
+        put_row(rows, prompt_row, line);
+    }
+}
+
+/// The title row: what the pane holds, how many objectives it spans, and the
+/// active filter with its match count.
+fn draw_workers_title(
+    rows: &mut [String],
+    app: &App,
+    width: usize,
+    shown: Option<&[usize]>,
+    total: usize,
+) {
+    let mut title = Line::new(width);
+    title.push(&[BOLD], "WORKERS");
+    if !app.workers.is_empty() {
+        title.push(&[FAINT], &format!("  {}", app.workers.len()));
+    }
+    let teams = objective_count(app);
+    if teams > 0 {
+        title.push(&[FAINT], &format!("  ·  {}", teams));
+        title.push(&[
+            FAINT],
+            if teams == 1 {
+                " objective"
+            } else {
+                " objectives"
+            });
+    }
+    // The active-filter cue: what is typed and how many rows still match.
+    if let Some(shown) = shown {
+        title.push(&[ACCENT], "  filter ");
+        title.push_data(&[ACCENT], &format!("\"{}\"", app.filter.text));
+        title.push(&[FAINT], &format!("  {}/{}", shown.len(), total));
+    }
+    put_row(rows, 0, title);
+}
+
+/// The single hint line that stands in for the rows when there is nothing to
+/// list: no worker at all, or none matching the filter.
+fn draw_workers_note(rows: &mut [String], width: usize, note: &str) {
+    let mut line = Line::new(width);
+    line.push(&[MUTED], note);
+    put_row(rows, 2, line);
+}
+
+/// One row's subject: the record, its place in the tree, and whether it is the
+/// selected row. Bundled so the row drawer stays within the argument limit.
+struct WorkerRow<'a> {
+    worker: &'a Worker,
+    info: Option<&'a TreeRow>,
+    selected: bool,
+}
+
+/// One worker's row, plus the task line under it while it is selected. Returns
+/// the next free row of the pane, so the caller only advances `pos`.
+fn draw_workers_row(
+    rows: &mut [String],
+    row: usize,
+    last_row: usize,
+    app: &App,
+    entry: WorkerRow<'_>,
+    width: usize,
+) -> usize {
+    let WorkerRow {
+        worker,
+        info,
+        selected: is_sel,
+    } = entry;
+    let bg = if is_sel { SEL_BG } else { "" };
+    let status = worker.status_label();
+    let (dot, color) = status_style(status);
+    // An unknown status comes straight from the record, so it can carry a
+    // tab or a newline that `push_data` will render as spaces; measure the
+    // text it will actually draw.
+    let status = crate::util::sanitize_terminal_text(status);
+    // The age is when the worker was created. `updated` moves on every status
+    // write, so using it here made the column jump back to "now" each time an
+    // worker reported anything.
+    // `push_data` sanitizes on the way to the row, but the columns are
+    // reserved from the raw text: a tab or newline in a record would
+    // reserve nothing and then render as spaces.
+    // A wedged harness keeps `status: "running"`, so the row says so: the
+    // dot is the status, this suffix is the liveness mx derived from the
+    // pane. Without it a 404 loop and a working worker look identical.
+    let health = match &worker.health {
+        crate::worker::Health::Stalled => " · stalled",
+        crate::worker::Health::Error(_) => " · error",
+        // The status word already reads `waiting` for an idle worker; this
+        // suffix says the wait is derived from inactivity, not reported.
+        _ if worker.idle && &*worker.status == "running" => " · idle",
+        _ => "",
+    };
+    let right = format!(
+        "{} · {}{}",
+        crate::util::sanitize_terminal_text(&worker.harness),
+        human_age(worker.created),
+        health
+    );
+    let mut line = Line::new(width);
+    line.push(&[bg], " ");
+    if is_sel {
+        line.push(&[&format!("{}{}", bg, ACCENT)], "▌");
+    }
+    // One guide column per ancestor level, then a single elbow for this
+    // row. U+2502/U+2514 render cleanly even in narrow panes.
+    let depth = info.map(|r| r.depth).unwrap_or(0);
+    if depth > 0 {
+        let faint_bg = format!("{}{}", bg, FAINT);
+        for continues in info.map(|r| r.guides.iter()).unwrap_or_default() {
+            line.push(&[&faint_bg], if *continues { "│  " } else { "   " });
+        }
+        let is_last = info.map(|r| r.is_last).unwrap_or(true);
+        line.push(&[&faint_bg], if is_last { "└─ " } else { "├─ " });
+    }
+    line.push(&[color], dot);
+    line.push(&[bg], " ");
+    let right_w = display_width(&right);
+    // Unread channels: one marker and the line count, drawn just before
+    // the right column. It is a subtraction between two maps the refresh
+    // thread filled, so building a row never touches the filesystem.
+    let unread = unread_for(app, &worker.name);
+    // Past four digits the exact figure stops being readable at a glance and
+    // starts eating the name's room, so cap the display; the count itself
+    // stays exact for the tests.
+    let badge = match unread {
+        0 => String::new(),
+        1..=9999 => format!("•{}", unread),
+        _ => "•9999+".to_string(),
+    };
+    let badge_w = if badge.is_empty() {
+        0
+    } else {
+        display_width(&badge) + 1
+    };
+    // Reserve the right column, the badge, their separating spaces and the
+    // status word before the name, so a long name can never push any of
+    // them off the row.
+    let status_w = display_width(&status) + 1;
+    let room = width.saturating_sub(line.used + right_w + 3 + badge_w + status_w);
+    let mut name = Line::new(room);
+    name.push_data(&[
+        &format!("{}{}", bg, if is_sel { BOLD } else { "" })],
+        &worker.name);
+    line.append(name);
+    // Show the status word, not just the dot, so a stuck or failed worker
+    // is legible even without colour; error and exited rows use the
+    // existing attribute constants — no new palette. It gets its own
+    // budget: the name shrinks to nothing before this word is cut.
+    let mut state = Line::new(status_w);
+    state.push_data(&[&format!("{}{}", bg, color)], &format!(" {}", status));
+    line.append(state);
+    if !badge.is_empty() {
+        line.push(&[bg], " ");
+        line.push_data(&[&format!("{}{}", bg, ACCENT)], &badge);
+    }
+    line.spaces(width.saturating_sub(line.used + right_w + 2));
+    line.push_data(&[&format!("{}{}", bg, FAINT)], &right);
+    line.push(&[bg], " ");
+    put_row(rows, row, line);
+    let mut next = row + 1;
+    if is_sel && next < last_row {
+        // The SELECTED row's sub-line carries the worker's latest structured
+        // result when the refresh thread read one: a glyph, a clipped summary
+        // and the first artifact pointer. Everything external goes through
+        // `push_data2`, the same sanitising path the task line uses.
+        let result = app.results.get(&*worker.name);
+        let first = worker.task.lines().next().unwrap_or("");
+        let mut line = Line::new(width);
+        // Start the task under the name, not at a fixed three spaces:
+        // margin, selection bar, one guide column per ancestor, the elbow,
+        // when nested, then the dot and its trailing space.
+        line.push(&[SEL_BG], &" ".repeat(name_indent(depth, is_sel)));
+        match result {
+            Some(head) => {
+                let (glyph, glyph_style) = if head.ok {
+                    ("\u{2713}", ACCENT)
+                } else {
+                    ("\u{2715}", "")
+                };
+                line.push(&[SEL_BG, glyph_style], glyph);
+                line.push(&[SEL_BG], " ");
+                line.push_data(&[SEL_BG, FAINT], &head.summary);
+                if !head.artifact.is_empty() {
+                    line.push(&[SEL_BG], " ");
+                    line.push(&[SEL_BG, FAINT], "\u{00b7} ");
+                    line.push_data(&[SEL_BG, FAINT], &head.artifact);
+                }
+            }
+            None => line.push_data(&[
+                SEL_BG,
+                FAINT],
+                if first.trim().is_empty() {
+                    "waiting for input"
+                } else {
+                    first
+                }),
+        }
+        put_row(rows, next, line);
+        next += 1;
+    }
+    next
+}
+
+/// Ancestry for every worker, in one pass. The previous version re-scanned the
+/// whole list for each ancestor and each sibling, which made a 1000-worker
+/// dashboard spend 128 ms per frame. The name→position index and sibling flags
+/// are memoized per list generation (see [`super::super::rebuild_tree_cache`]);
+/// this only walks the visible window, so a frame reuses them instead of
+/// rebuilding.
+fn cached_tree_rows(app: &App, start: usize, end: usize) -> Vec<TreeRow> {
+    let workers = &app.workers;
+    if app.tree_last_child.len() == workers.len() {
+        tree_rows(workers, &app.tree_index, &app.tree_last_child, start..end)
+    } else {
+        // A list set without a refresh (a fresh app, a test): build the index
+        // once for this compose rather than trusting a stale cache.
+        let (index, last_child) = build_tree_index(workers);
+        tree_rows(workers, &index, &last_child, start..end)
+    }
+}

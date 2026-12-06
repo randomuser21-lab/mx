@@ -1,0 +1,460 @@
+//! Frame composition and painting: every helper that renders a `Frame` or
+//! builds its rows. State and key handling stay in `super`.
+//!
+//! The painters are split by concern: the row builders live in [`rows`], the
+//! dialogs and the new-worker form in [`forms`], the full-screen overlays in
+//! [`overlays`], and the word-wrap helper in [`text`]. Everything the rest of
+//! the crate reaches through `paint::*` is re-exported here.
+
+use super::*;
+use std::fmt::Write as _;
+pub(super) use crate::util::{display_width, human_age, shorten_path};
+
+mod forms;
+mod overlays;
+mod rows;
+mod text;
+
+pub(super) use self::text::wrap;
+
+/// Write `frame` to `out`, skipping every row identical to `prev`. An idle
+/// dashboard therefore writes nothing at all.
+pub fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
+    let reshaped = prev
+        .map(|p| p.width != frame.width || p.height != frame.height)
+        .unwrap_or(true);
+    for row in 0..frame.height {
+        let text = frame.row(row);
+        if !reshaped && prev.map(|p| p.row(row)) == Some(text) {
+            continue;
+        }
+        place(out, row + 1, 1, text);
+    }
+}
+
+/// Build the screen one row at a time, leaving no row empty: a composed frame
+/// always overwrites the previous one, so nothing can linger from a past view.
+pub fn compose(app: &App, width: usize, height: usize) -> Frame {
+    let mut frame = Frame::new(width, height);
+    if width < 48 || height < 12 {
+        // Below the layout minimum there is no dashboard to draw, but every
+        // row must still cover the screen: an empty row paints as a bare
+        // cursor move, which erases nothing, so shrinking a running dashboard
+        // onto a too-small terminal would leave the previous, wider frame's
+        // cells visible underneath the notice.
+        for row in 0..height {
+            frame.put(row, blank_row(width, ""));
+        }
+        let mut line = Line::new(width);
+        line.push(&[BOLD], &format!("need 48x12, got {}x{}", width, height));
+        frame.put(1.min(height.saturating_sub(1)), line.finish(""));
+        return frame;
+    }
+    draw_header(&mut frame, app, width);
+    let body_top = 2;
+    let footer_row = height - 1;
+    // Rows `body_top .. footer_row` are the body, so the height is the gap
+    // between them. Short-changing it by one leaves the row above the key bar
+    // uncomposed, and an uncomposed row keeps the previous frame's pixels.
+    let body_height = footer_row - body_top;
+    if !matches!(app.screen, Screen::Browse) {
+        // An overlay owns the whole screen: rather than composing the panes
+        // and painting over them, the rows under the box are stamped as one
+        // dimmed background. Same picture, a fraction of the work.
+        for row in 0..footer_row {
+            frame.put(row, blank_row(width, BG_DIM));
+        }
+    } else {
+        // The minimum is 48x12, so a drawn frame always has body_height >= 9:
+        // the list always fits and there is no short-body path to blank. The
+        // worker list takes the full width.
+        let mut rows = vec![String::new(); body_height];
+        let shown = shown_indices(app);
+        let shown = shown.as_deref();
+        // The panel column takes the right of the body; the list keeps the
+        // rest, so each is composed at its own width and concatenated.
+        let panel_w = overlays::panel_column_width(app, width);
+        rows::draw_workers(&mut rows, app, width - panel_w, body_height, shown);
+        if panel_w > 0 {
+            for (offset, row) in rows.iter_mut().enumerate() {
+                let cell = overlays::panel_cell(app, offset, panel_w);
+                row.push_str(&cell.finish(BG_BOX));
+            }
+        }
+        for (offset, line) in rows.into_iter().enumerate() {
+            frame.put(body_top + offset, line);
+        }
+    }
+    match &app.screen {
+        Screen::Browse => {}
+        Screen::New(form) => forms::draw_new_form(&mut frame, app, form, width, height),
+        Screen::ConfirmRestart(name) => forms::draw_restart_confirm(&mut frame, name, width, height),
+        Screen::ConfirmKill(name) => forms::draw_confirm(&mut frame, name, width, height),
+        Screen::ConfirmDelete(name) => forms::draw_delete_confirm(&mut frame, name, width, height),
+        Screen::Help => overlays::draw_help(&mut frame, width, height),
+        Screen::Log => overlays::draw_log(&mut frame, app, width, height),
+        Screen::Panels => overlays::draw_panels(&mut frame, app, width, height),
+    }
+    // Footer last: an overlay is drawn over the body, so the key bar and the
+    // toast must be composed after it.
+    draw_footer(&mut frame, app, width, height);
+    frame
+}
+
+fn draw_header(frame: &mut Frame, app: &App, width: usize) {
+    let mut left = Line::new(width);
+    left.push_data(&[&format!("{}{}", BOLD, ACCENT)], "multiplexeur");
+    left.push(&[MUTED], "  ");
+    left.push_data(&[
+        MUTED],
+        &shorten_path(&app.root.display().to_string(), width / 3));
+    // The orchestrator name comes from config, the environment or a tmux
+    // session name; it is appended below `Line::finish`, after the width
+    // accounting, so an embedded escape would reach the terminal verbatim.
+    let right = if app.orchestrator.is_empty() {
+        format!("workers {}", app.workers.len())
+    } else {
+        format!(
+            "orchestrator {}",
+            crate::util::sanitize_terminal_text(&app.orchestrator)
+        )
+    };
+    let right_w = display_width(&right);
+    // Only show the right-hand label when it cannot collide with the path.
+    let right = if width > right_w + left.used + 6 {
+        right
+    } else {
+        String::new()
+    };
+    let right_w = display_width(&right);
+    // The left half is finished at exactly the columns the label does not use,
+    // so the bar is one row wide. Padding it to `width` and appending would
+    // wrap the label onto the row below.
+    let mut text = Line::new(width.saturating_sub(right_w));
+    text.append(left);
+    let mut text = text.finish(BG_BAR);
+    if !right.is_empty() {
+        text.push_str(MUTED);
+        text.push_str(&right);
+        text.push_str(RESET);
+    }
+    frame.put(0, text);
+    let mut rule = Line::new(width);
+    rule.push(&[FAINT], &"─".repeat(width));
+    frame.put(1, rule.finish(""));
+}
+
+pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
+    let full = match &app.screen {
+        Screen::Browse if app.filtering => "enter apply  esc clear cancel",
+        Screen::Browse => {
+            "j/k move  enter jump  / filter  ? help  n new  r restart  d done  p panels  P pause  x kill  X delete  q quit"
+        }
+        Screen::New(_) => "tab field  h/l harness  enter create  esc cancel",
+        Screen::ConfirmRestart(_) => "y restart  esc cancel",
+        Screen::ConfirmKill(_) => "y confirm  esc cancel",
+        Screen::ConfirmDelete(_) => "y delete permanently  esc cancel",
+        Screen::Help => "? toggle  esc close",
+        Screen::Log if log_scrollable(app) => {
+            "pgup/pgdn scroll  home/end oldest/newest  L / esc close"
+        }
+        Screen::Log => "L / esc close",
+        Screen::Panels => "p / esc close",
+    };
+    if display_width(full) + 2 <= width {
+        return full;
+    }
+    match &app.screen {
+        Screen::Browse if width >= 40 => "j/k  enter  n  x  X  q",
+        Screen::Browse if width >= 24 => "j/k  enter  n  q",
+        Screen::Browse => "j/k n q",
+        Screen::New(_) if width >= 24 => "tab  enter  esc",
+        Screen::New(_) => "enter esc",
+        Screen::ConfirmRestart(_) | Screen::ConfirmKill(_) | Screen::ConfirmDelete(_) => "y  esc",
+        Screen::Help => "?  esc",
+        Screen::Log if log_scrollable(app) && width >= 40 => "pgup/pgdn  L / esc  close",
+        Screen::Log => "esc close",
+        Screen::Panels => "p / esc close",
+    }
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, width: usize, height: usize) {
+    // A toast shares the bottom line: reserve room for it before choosing the
+    // key bar variant, otherwise a long bar hides the message.
+    let reserved = if app.toast.is_some() {
+        width.saturating_sub(width / 3).max(24)
+    } else {
+        width
+    };
+    let keys = footer_keys(app, reserved);
+    // One `Line` for the whole bar: the toast takes whatever the key run left
+    // over. Measuring the two pieces separately and concatenating their styled
+    // strings is what let this row grow past `width` and wrap the screen.
+    let mut line = Line::new(width);
+    line.push(&[BG_BAR], &format!(" {}", keys));
+    if let Some((msg, _)) = &app.toast {
+        let rest = width.saturating_sub(line.used);
+        if rest >= 6 {
+            let mut toast = Line::new(rest);
+            toast.push_data(&[&format!("{}{}", BG_TOAST, FG)], &format!(" {} ", msg));
+            toast.pad(BG_TOAST);
+            line.append(toast);
+        }
+    }
+    frame.put(height - 1, line.finish(BG_BAR));
+}
+
+/// One terminal row that tracks the visible width of styled text. Text that is
+/// already sanitised (literals, numbers, wrapped task lines) goes through
+/// `push`; anything that comes from a worker record, the config or the file
+/// system goes through `push_data`, which sanitises as it copies.
+pub(super) struct Line {
+    text: String,
+    used: usize,
+    width: usize,
+}
+
+impl Line {
+    pub(super) fn new(width: usize) -> Line {
+        Line {
+            text: String::new(),
+            used: 0,
+            width,
+        }
+    }
+
+    /// Append trusted text under one or more style prefixes. Callers keep the
+    /// text free of control characters, and `push_bounded` runs it through the
+    /// sanitizer anyway, so a name lifted from a state file into a dialog title
+    /// cannot smuggle an escape sequence or a tab into the row. The prefixes
+    /// are dropped together when nothing fitted.
+    pub(super) fn push<S: AsRef<str>>(&mut self, style: &[S], text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let before = self.text.len();
+        for style in style {
+            self.text.push_str(style.as_ref());
+        }
+        let used_before = self.used;
+        self.push_bounded(text);
+        if self.used == used_before {
+            // Nothing fitted: drop the styles we just opened.
+            self.text.truncate(before);
+        }
+    }
+
+    /// Append untrusted text under one or more style prefixes: escape sequences
+    /// are stripped and the prefix is clipped to the remaining columns in one
+    /// pass, no temporary String.
+    pub(super) fn push_data<S: AsRef<str>>(&mut self, style: &[S], text: &str) {
+        if self.used >= self.width || text.is_empty() {
+            return;
+        }
+        let before = self.text.len();
+        for style in style {
+            self.text.push_str(style.as_ref());
+        }
+        let added =
+            crate::util::push_display(&mut self.text, text, self.width.saturating_sub(self.used));
+        self.used += added;
+        let prefix: usize = style.iter().map(|s| s.as_ref().len()).sum();
+        if self.text.len() == before + prefix {
+            self.text.truncate(before);
+        }
+    }
+
+    /// Append trusted text, clipped to the remaining columns.
+    ///
+    /// The clip walks rendered *clusters*, not characters: a variation
+    /// selector inside `❤️`, a ZWJ join inside `👨‍👩` or a regional-indicator
+    /// pair inside a flag occupy fewer or more columns than the sum of their
+    /// code points. Counting per character let such a row measure shorter
+    /// than it drew, so the terminal wrapped it and the next row's cursor
+    /// placement overwrote only part of the debris. Sharing `push_display`
+    /// keeps `used` equal to `util::display_width` of what was emitted.
+    fn push_bounded(&mut self, text: &str) {
+        let added =
+            crate::util::push_display(&mut self.text, text, self.width.saturating_sub(self.used));
+        self.used += added;
+    }
+
+    pub(super) fn spaces(&mut self, n: usize) {
+        let n = n.min(self.width.saturating_sub(self.used));
+        if n == 0 {
+            return;
+        }
+        push_blanks(&mut self.text, n);
+        self.used += n;
+    }
+
+    /// Move another row's content into this one. Used where a field is built
+    /// on its own budget and then positioned inside a wider row: handing over
+    /// the text and the column count keeps the accounting exact (re-parsing
+    /// the styled text would miscount the escape bytes).
+    pub(super) fn append(&mut self, other: Line) {
+        self.text.push_str(&other.text);
+        self.used += other.used;
+    }
+
+    /// Fill the remaining columns with `bg`. A row handed to a wider one with
+    /// `append` must be full width itself, or the pieces after it land short.
+    pub(super) fn pad(&mut self, bg: &str) {
+        if self.used >= self.width {
+            return;
+        }
+        if !bg.is_empty() {
+            self.text.push_str(bg);
+        }
+        self.spaces(self.width.saturating_sub(self.used));
+    }
+
+    /// Pad to the frame width with `bg`, so a row always covers what the
+    /// previous frame left behind.
+    pub(super) fn finish(mut self, bg: &str) -> String {
+        self.pad(bg);
+        self.text.push_str(RESET);
+        self.text
+    }
+}
+/// The one blank-fill path: append `n` spaces to `text`. Every place that pads
+/// a row with blanks goes through here, so the fill cannot drift between sites.
+pub(super) fn push_blanks(text: &mut String, n: usize) {
+    text.extend(std::iter::repeat(' ').take(n));
+}
+
+/// A body row that is always exactly the frame width: optional background,
+/// then blanks, then a reset so the row cannot bleed into the next one.
+pub(super) fn blank_row(width: usize, bg: &str) -> String {
+    let mut text = String::with_capacity(bg.len() + width + RESET.len());
+    text.push_str(bg);
+    push_blanks(&mut text, width);
+    text.push_str(RESET);
+    text
+}
+
+/// Blank every row the painters never wrote, in place. The body painters used
+/// to pre-blank the whole pane and then overwrite most of it; writing only the
+/// rows that are still empty keeps the "every row is exactly `width`" invariant
+/// without allocating a blank for rows that are about to be replaced. A written
+/// row is never empty (`Line::finish` always appends a reset), so an empty slot
+/// is exactly an unwritten one.
+pub(super) fn blank_unwritten(rows: &mut [String], width: usize) {
+    for row in rows.iter_mut() {
+        if row.is_empty() {
+            *row = blank_row(width, "");
+        }
+    }
+}
+
+/// Write `line` into `row` at column `x` (1-based), leaving the margins
+/// dimmed. Overlays are composed as complete rows, never as patches, so a
+/// frame diff cannot mistake an overlay for the screen underneath it.
+pub(super) fn set_overlay_row(
+    rows: &mut [String],
+    row: usize,
+    width: usize,
+    x: usize,
+    w: usize,
+    line: Line,
+    bg: &str,
+) {
+    if x == 0 || w == 0 {
+        return;
+    }
+    let Some(slot) = rows.get_mut(row) else {
+        return;
+    };
+    let mut text = String::with_capacity(BG_DIM.len() + x + w + RESET.len());
+    text.push_str(BG_DIM);
+    push_blanks(&mut text, x - 1);
+    text.push_str(&line.finish(bg));
+    let covered = x - 1 + w;
+    if covered < width {
+        text.push_str(BG_DIM);
+        push_blanks(&mut text, width - covered);
+        text.push_str(RESET);
+    }
+    *slot = text;
+}
+
+/// Stamp one row of a box: the interior line, framed by the box sides.
+/// Composing the whole row, borders included, keeps a frame diff honest and
+/// lets two painters share a row (a label and its value, say) without the
+/// second one erasing the first.
+pub(super) fn set_box_row(
+    rows: &mut [String],
+    row: usize,
+    frame_width: usize,
+    x: usize,
+    w: usize,
+    interior: Line,
+) {
+    let bg = BG_BOX;
+    let mut interior = interior;
+    interior.pad(bg);
+    let mut line = Line::new(w);
+    line.push(&[&format!("{}{}", bg, ACCENT)], "│");
+    line.push(&[bg], " ");
+    line.append(interior);
+    line.push(&[bg], " ");
+    line.push(&[&format!("{}{}", bg, ACCENT)], "│");
+    set_overlay_row(rows, row, frame_width, x, w, line, bg);
+}
+
+/// A box occupying columns `x..x+w` and rows `y..y+h` (both 1-based).
+pub(super) fn draw_box(rows: &mut [String], width: usize, x: usize, y: usize, w: usize, h: usize) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    for offset in 0..h {
+        let mut line = Line::new(w);
+        if offset == 0 {
+            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], "┌");
+            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], &"─".repeat(w - 2));
+            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], "┐");
+        } else if offset == h - 1 {
+            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], "└");
+            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], &"─".repeat(w - 2));
+            line.push(&[&format!("{}{}", BG_BOX, ACCENT)], "┘");
+        } else {
+            set_box_row(
+                rows,
+                y - 1 + offset,
+                width,
+                x,
+                w,
+                Line::new(w.saturating_sub(4)),
+            );
+            continue;
+        }
+        set_overlay_row(rows, y - 1 + offset, width, x, w, line, BG_BOX);
+    }
+}
+
+pub(super) fn put_row(rows: &mut [String], index: usize, line: Line) {
+    if let Some(slot) = rows.get_mut(index) {
+        *slot = line.finish("");
+    }
+}
+
+pub(super) fn place(buf: &mut String, row: usize, col: usize, line: &str) {
+    buf.push_str("\x1b[");
+    write!(buf, "{}", row).unwrap();
+    buf.push(';');
+    write!(buf, "{}", col).unwrap();
+    buf.push('H');
+    buf.push_str(line);
+}
+
+pub(super) fn status_style(status: &str) -> (&'static str, &'static str) {
+    match status {
+        "running" => ("●", GREEN),
+        "waiting" => ("◐", YELLOW),
+        "done" => ("✓", BLUE),
+        "error" => ("✕", RED),
+        "paused" => ("Ⅱ", YELLOW),
+        "killed" | "exited" => ("○", FAINT),
+        _ => ("●", MUTED),
+    }
+}
