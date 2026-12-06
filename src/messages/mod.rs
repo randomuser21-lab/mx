@@ -34,7 +34,7 @@ pub use append::{append, forget, has_log};
 pub use drain::drain_maildrops;
 pub use line::line;
 pub use paths::{cursor_path, log_path, maildrop_path};
-pub(crate) use paths::log_path_into_dir;
+pub(crate) use paths::{log_component, log_path_into_component};
 
 use crate::inbox::{Options, Outcome};
 use crate::registry::Worker;

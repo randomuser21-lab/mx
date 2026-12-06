@@ -2,6 +2,7 @@
 
 use crate::registry::{self, Worker};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// `<root>/.mx/workers/<stem>.messages.jsonl`.
 pub fn log_path(root: &Path, name: &str) -> PathBuf {
@@ -23,6 +24,26 @@ pub(crate) fn log_path_into(root: &Path, name: &str, out: &mut PathBuf) {
         &mut String::new(),
         out,
     )
+}
+
+/// The `<stem>.messages.jsonl` path component, derived once per worker name.
+///
+/// A caller scanning the registry every 2 s derives this from the name (slug,
+/// dash, 64-bit FNV in hex) and can keep the result next to its count memo;
+/// re-deriving it for an unchanged worker on every pass is pure CPU work.
+pub(crate) fn log_component(name: &str) -> Arc<str> {
+    let mut component = String::new();
+    registry::file_stem_into(name, &mut component);
+    component.push_str(".messages.jsonl");
+    Arc::from(component)
+}
+
+/// [`log_path`] against an already-resolved workers directory and an already
+/// derived [`log_component`], reusing the caller's `PathBuf` allocation.
+pub(crate) fn log_path_into_component(dir: &Path, component: &str, out: &mut PathBuf) {
+    out.clear();
+    out.push(dir);
+    out.push(component);
 }
 
 /// [`log_path`] against an already-resolved workers directory.

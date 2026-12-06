@@ -35,6 +35,12 @@ pub(super) struct Channels {
     /// The worker's name, kept so the reported `Feed` label is a refcount
     /// clone of this allocation rather than a fresh `String` per pass.
     name: Arc<str>,
+    /// The `<stem>.messages.jsonl` component for `name`, derived once when the
+    /// worker first appears. Deriving it needs a slug, an FNV hash and sixteen
+    /// hex digits; doing that for every worker on every 2 s pass was a few ms
+    /// of pure CPU on a large registry. The `Arc` keeps cloning this memo entry
+    /// (and the label) to refcount bumps.
+    log_component: Arc<str>,
 }
 
 /// Remembers the last count per worker so a pass reads only what is new.
@@ -83,7 +89,6 @@ impl Counter {
         let workers_dir = crate::registry::workers_dir(root);
         let mut outbox_buf = PathBuf::new();
         let mut log_buf = PathBuf::new();
-        let mut stem = String::new();
         for worker in workers {
             // The memo is updated in place: a record that is already counted
             // keeps its key allocation, and the entry is looked up once, so an
@@ -101,7 +106,6 @@ impl Counter {
                     &workers_dir,
                     &mut outbox_buf,
                     &mut log_buf,
-                    &mut stem,
                 );
                 add(&mut cost, channel_cost);
                 label = Arc::clone(&channels.name);
@@ -112,23 +116,29 @@ impl Counter {
                     ..channels
                 };
             } else {
+                let label_new = Arc::from(name);
+                // Derived once for this memo entry, not once per pass: the
+                // name is the key, so it cannot change while the entry lives.
+                let channels = Channels {
+                    name: Arc::clone(&label_new),
+                    log_component: messages::log_component(name),
+                    ..Channels::default()
+                };
                 let (channels, channel_cost) = scan_one(
                     worker,
-                    Channels::default(),
+                    channels,
                     &workers_dir,
                     &mut outbox_buf,
                     &mut log_buf,
-                    &mut stem,
                 );
                 add(&mut cost, channel_cost);
                 lines = channels.outbox.lines + channels.messages.lines;
                 grew = lines > 0;
-                label = Arc::from(name);
+                label = label_new;
                 self.counted.insert(
                     Arc::clone(&label),
                     Channels {
                         seen: generation,
-                        name: Arc::clone(&label),
                         ..channels
                     },
                 );
@@ -161,22 +171,21 @@ fn add(total: &mut Cost, one: Cost) {
 
 /// Count one worker's two channels, starting from what the previous pass knew.
 ///
-/// `workers_dir` is resolved once per pass by the caller, and the three scratch
-/// buffers are refilled per worker rather than allocated, so the per-worker path
-/// builds no `PathBuf` and no `String`.
+/// `workers_dir` is resolved once per pass by the caller, and the two scratch
+/// `PathBuf`s are refilled per worker rather than allocated, so the per-worker
+/// path builds no `PathBuf`, `String` or file stem.
 fn scan_one(
     worker: &Worker,
     previous: Channels,
     workers_dir: &Path,
     outbox_buf: &mut PathBuf,
     log_buf: &mut PathBuf,
-    stem: &mut String,
 ) -> (Channels, Cost) {
     // Borrow the worker's name for the outbox path instead of allocating a
     // component `String` per worker per pass (see `inbox::outbox_path_into_buf`).
     inbox::outbox_path_into_buf(&worker.name, &worker.dir, outbox_buf);
     let (outbox, outbox_cost) = count(outbox_buf, previous.outbox);
-    messages::log_path_into_dir(workers_dir, &worker.name, stem, log_buf);
+    messages::log_path_into_component(workers_dir, &previous.log_component, log_buf);
     let (messages, messages_cost) = count(log_buf, previous.messages);
     let mut cost = Cost::default();
     add(&mut cost, outbox_cost);
@@ -187,6 +196,7 @@ fn scan_one(
             messages,
             seen: previous.seen,
             name: previous.name,
+            log_component: previous.log_component,
         },
         cost,
     )

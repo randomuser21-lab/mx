@@ -218,6 +218,35 @@ fn a_scan_resolves_the_workers_directory_once_per_pass() {
     );
 }
 
+/// The message-log file name (slug + 64-bit FNV in hex + suffix) is a property
+/// of the worker's name, not of the pass. A 2 s refresh over an unchanged
+/// registry must derive it once per worker on first sight and then reuse the
+/// memoised component; re-hashing and re-formatting 1000 names every pass is
+/// pure CPU on the hot path. Instrumented at `file_stem_into` itself so a
+/// regression that moves the derivation to another caller still fails here.
+#[test]
+fn an_idle_pass_does_not_rederive_the_log_stem() {
+    let tmp = crate::util::TempRoot::new("stemmemo");
+    let workers: Vec<Worker> = (0..1000)
+        .map(|i| worker(&tmp, &format!("worker-{}", i)))
+        .collect();
+    let mut counter = Counter::default();
+    crate::registry::reset_file_stem_derivations();
+    counter.scan(&tmp, &workers);
+    assert_eq!(
+        crate::registry::file_stem_derivations(),
+        1000,
+        "one derivation per worker on first sight"
+    );
+    crate::registry::reset_file_stem_derivations();
+    counter.scan(&tmp, &workers);
+    assert_eq!(
+        crate::registry::file_stem_derivations(),
+        0,
+        "an unchanged pass must not derive a single stem"
+    );
+}
+
 /// The growth path opens exactly the file that grew and reads exactly the
 /// appended bytes, so the counters measure the delta and not a coincidence
 /// of the idle case.
