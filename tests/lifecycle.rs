@@ -1779,3 +1779,41 @@ fn a_turn_failure_loop_ends_in_error_status_and_a_log_line() {
     let healthy = json.split("\"name\":\"healthy\"").nth(1).unwrap();
     assert!(healthy.contains("\"status\":\"running\""), "{healthy}");
 }
+
+/// A status channel a previous incarnation of a name left behind is stale the
+/// moment the name is free again: `spawn` must clear it, or the next refresh
+/// merges the old report into the new record. The channel's timestamp can tie
+/// with (or lead) the record it would overwrite, which is exactly the case the
+/// merge applies, and a restarted worker then reads `done` while it runs.
+#[test]
+fn restart_clears_a_leftover_status_channel() {
+    let p = Project::new("restart-stale-channel");
+    write_config(&p.dir);
+    spawn_one(&p, "stale");
+    let record = fs::read_dir(p.dir.join(".mx/workers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .unwrap();
+    let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
+    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
+    fs::create_dir_all(channel.parent().unwrap()).unwrap();
+    // The report the earlier incarnation wrote, stamped past the record.
+    fs::write(&channel, "done\n9999999999\n").unwrap();
+
+    let (ok, _, err) = p.run(&["worker", "restart", "stale"]);
+    assert!(ok, "{err}");
+    assert!(
+        !channel.exists(),
+        "restart left the stale channel for the next refresh to merge"
+    );
+
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    let stale = json.split("\"name\":\"stale\"").nth(1).unwrap();
+    assert!(
+        !stale.contains("\"status\":\"done\""),
+        "the stale report was merged into the new record: {stale}"
+    );
+}
