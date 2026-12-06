@@ -188,6 +188,62 @@ fn master_on_empty_store_is_empty_json() {
     let _ = fs::remove_dir_all(&state);
 }
 
+/// A worker records its working directory on the record, and a restricted worker
+/// can spawn a child with a `--directory` that carries terminal escape codes.
+/// `mx master --list` prints the project header from that record-derived root,
+/// so the header must be sanitized like every other record field: a raw ESC
+/// would type escape codes onto the orchestrator's terminal.
+#[test]
+fn master_list_sanitizes_a_record_derived_project_root() {
+    let state = state_home();
+    let a = Project::new("master-sanitize");
+    let tmux = [("TMUX", "/tmp/tmux-1000/default,1,0")];
+
+    let (ok, _, err) = a.run_global(
+        &["worker", "spawn", "--name", "alpha", "--task", "x"],
+        &state,
+        &tmux,
+    );
+    assert!(ok, "{err}");
+
+    // Plant an escape code in the record's `dir` as a JSON `\u001b` escape so
+    // the record still parses. No ancestor's store matches it, so master
+    // falls back to it as the project root and prints it in the header.
+    let record = fs::read_dir(state.join("projects"))
+        .unwrap()
+        .flatten()
+        .map(|p| p.path().join("workers"))
+        .find(|w| w.is_dir())
+        .map(|w| {
+            fs::read_dir(w)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
+                .expect("record missing")
+        })
+        .expect("workers dir missing");
+    let body = fs::read_to_string(&record).unwrap();
+    let key = "\"dir\": \"";
+    let start = body.find(key).unwrap() + key.len();
+    let end = start + body[start..].find('"').unwrap();
+    let mut planted = String::with_capacity(body.len() + 16);
+    planted.push_str(&body[..start]);
+    planted.push_str("/tmp/\\u001b[31mevil");
+    planted.push_str(&body[end..]);
+    fs::write(&record, planted).unwrap();
+
+    let (ok, list, err) = a.run_global(&["master", "--list"], &state, &[]);
+    assert!(ok, "{err}");
+    assert!(list.contains("alpha"), "the good worker vanished: {list}");
+    assert!(
+        !list.contains('\u{1b}'),
+        "a record-derived path leaked an escape code into --list: {list:?}"
+    );
+
+    let _ = fs::remove_dir_all(&state);
+}
+
 /// An unknown flag is a usage error, not a fallthrough to the interactive TUI:
 /// `mx master --jsn` must fail instead of opening a screen.
 #[test]

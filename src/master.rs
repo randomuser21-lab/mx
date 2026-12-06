@@ -129,9 +129,9 @@ fn print_list(groups: &[Group]) {
     for group in groups {
         println!(
             "{}  {} worker(s)  {}",
-            group.name(),
+            display_safe(&group.name(), false),
             group.workers.len(),
-            group.root.display()
+            display_safe(&group.root.display().to_string(), false)
         );
         for worker in &group.workers {
             // A record's text is a worker's to write: sanitise every field,
