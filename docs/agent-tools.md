@@ -45,6 +45,24 @@ request is a JSON-RPC `-32602` instead.
 | `set_worker_status` | `name`, `status` | Set `running`, `waiting`, `done`, `error` or `paused`. `killed` is not a label: it is the record of a closed tmux session, so only `mx worker kill` sets it. |
 | `report_feedback` | `feedback` (required), `context` (optional) | Append a problem report to the machine-wide feedback box. Always available, whatever the policy. |
 
+### Behaviour annotations
+
+Every tool carries MCP `annotations` so a client can auto-approve the safe ones
+and confirm the mutating ones. The hints are advisory (never a security
+boundary) but a missing `readOnlyHint` defaults to `false`, which is wrong for a
+read-only tool, so all four are always present.
+
+| Tool | readOnly | destructive | idempotent | openWorld |
+|---|---|---|---|---|
+| `list_workers`, `list_models`, `read_worker`, `wait_workers` | yes | no | yes | no |
+| `spawn_worker`, `spawn_team` | no | yes | no | yes |
+| `message_worker`, `message_parent`, `message_children`, `message_objective` | no | yes | no | yes |
+| `set_worker_status` | no | yes | yes | no |
+| `report_feedback` | no | no | no | no |
+
+The design rationale and the 2026 MCP recommendations behind these choices are
+in [`docs/mcp-tool-design-research.md`](mcp-tool-design-research.md).
+
 ### spawn_worker
 
 - `name` is unique per project, at most 48 characters, and becomes the tmux

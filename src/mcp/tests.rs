@@ -30,6 +30,58 @@ fn schema<'a>(list: &'a Value, name: &str) -> &'a Value {
 }
 
 #[test]
+fn every_tool_carries_behaviour_annotations() {
+    // MCP clients use these hints for auto-approval and confirmations. A tool
+    // without them is treated as mutating/destructive by default, so every
+    // read-only tool must say so explicitly.
+    let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
+    let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
+        Value::Array(items) => items,
+        other => panic!("tools is not an array: {:?}", other),
+    };
+    for t in tools {
+        let name = obj_get(t.as_object().unwrap(), "name")
+            .and_then(Value::as_str)
+            .unwrap();
+        let ann = obj_get(t.as_object().unwrap(), "annotations")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("tool {name} has no annotations"));
+        let get = |k: &str| {
+            ann.iter()
+                .find(|(key, _)| key == k)
+                .and_then(|(_, v)| v.as_bool())
+        };
+        // Every hint must be present (not defaulted): a missing readOnlyHint
+        // reads as false, which is wrong for the read-only tools.
+        assert!(get("readOnlyHint").is_some(), "{name} missing readOnlyHint");
+        assert!(
+            get("destructiveHint").is_some(),
+            "{name} missing destructiveHint"
+        );
+        assert!(
+            get("idempotentHint").is_some(),
+            "{name} missing idempotentHint"
+        );
+        assert!(
+            get("openWorldHint").is_some(),
+            "{name} missing openWorldHint"
+        );
+        // The read-only tools must be marked read-only and non-destructive.
+        let read_only = ["wait_workers", "list_workers", "list_models", "read_worker"];
+        if read_only.contains(&name) {
+            assert!(
+                get("readOnlyHint") == Some(true),
+                "{name} must be read-only"
+            );
+            assert!(
+                get("destructiveHint") == Some(false),
+                "{name} must not be destructive"
+            );
+        }
+    }
+}
+
+#[test]
 fn tools_list_matches_the_shared_tool_names() {
     let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
     let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {

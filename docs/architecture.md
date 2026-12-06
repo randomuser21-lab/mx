@@ -429,6 +429,8 @@ map. Do not open a 2000-line file whole to find one function.
   exploration budget, cleanup.
 - `docs/agent-tools.md` - every tool and capability a worker and its children
   have: the eleven mx tools, per-harness wiring, identity env, tool policy.
+- `docs/mcp-tool-design-research.md` - the 2026 MCP tool-design recommendations
+  (annotations, schemas, results, errors) and how mx applies them.
 - `docs/sharp-edges.md` - verified gotchas: CLI parsing, tmux matching, slugs,
   placeholders, OMP.
 - `docs/library-review.md` - the crates that could replace mx's hand-rolled
