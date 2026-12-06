@@ -866,6 +866,55 @@ fn restore_skips_a_paused_worker() {
     assert!(!sessions.contains("mx-pausedw"), "{sessions}");
 }
 
+/// `restore` now skips every terminal status, not just `paused`: a record that
+/// ended in `error` or `denied` must not be respawned at boot, and the
+/// already-terminal `killed`/`done` stay skipped as before. A live `running`
+/// record is the positive control that proves the pass actually ran.
+#[test]
+fn restore_skips_error_and_denied_records() {
+    let p = Project::new("restore-terminal");
+    write_config(&p.dir);
+    // One record per status, written straight to disk so they are present at
+    // boot with their session already gone (empty `sessions` file).
+    let records = [
+        ("err", "error"),
+        ("den", "denied"),
+        ("kil", "killed"),
+        ("don", "done"),
+        ("run", "running"),
+    ];
+    for (name, status) in records {
+        write_record(
+            &p.dir,
+            &format!("{name}.json"),
+            name,
+            &format!("mx-{name}"),
+            "claude",
+            status,
+            "x",
+            "",
+        );
+    }
+    fs::write(p.dir.join("sessions"), "").unwrap();
+
+    let (ok, out, err) = p.run(&["restore"]);
+    assert!(ok, "{err}\n{out}");
+
+    // error, denied, killed and done are terminal: none is recreated.
+    for name in ["err", "den", "kil", "don"] {
+        assert!(!out.contains(name), "restore recreated {name}: {out}");
+    }
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    for name in ["mx-err", "mx-den", "mx-kil", "mx-don"] {
+        assert!(!sessions.contains(name), "restore spawned {name}: {sessions}");
+    }
+
+    // The running record is the control: restore still respawns a live worker.
+    assert!(out.contains("run"), "restore skipped the running worker: {out}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(sessions.contains("mx-run"), "{sessions}");
+}
+
 /// `wait --idle` is a quiet period that starts when the wait starts, not a
 /// report on how quiet the pane already was. A pane whose activity stamp is
 /// older than the settle window (so its quiet began before the wait) must
