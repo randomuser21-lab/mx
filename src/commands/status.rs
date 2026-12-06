@@ -84,7 +84,7 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     }
     let env_agent = env_agent();
     let write = match (args.first(), args.get(1), env_agent.as_deref()) {
-        (Some(a), Some(s), _) => Some((a.clone(), s.clone())),
+        (Some(a), Some(s), _) if args.len() == 2 => Some((a.clone(), s.clone())),
         (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => {
             Some((a.to_string(), s.clone()))
         }

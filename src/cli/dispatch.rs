@@ -85,6 +85,14 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
                         socket_arg = Some(rest[i + 1].clone());
                         i += 2;
                     }
+                    s if s.starts_with("--root=") => {
+                        root_arg = Some(s["--root=".len()..].to_string());
+                        i += 1;
+                    }
+                    s if s.starts_with("--socket=") => {
+                        socket_arg = Some(s["--socket=".len()..].to_string());
+                        i += 1;
+                    }
                     _ => {
                         kept.push(rest[i].clone());
                         i += 1;

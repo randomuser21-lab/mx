@@ -37,6 +37,9 @@ pub(crate) fn cmd_restore(root: &Path, cfg: &Config) -> Result<i32, String> {
     Ok(0)
 }
 pub(crate) fn cmd_open(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    if args.len() > 1 {
+        return Err("mx open takes a single worker name".to_string());
+    }
     let name = args.first().ok_or("mx open needs a worker name")?;
     let agent = find_agent(root, name)?;
     let cfg = Config::load(root)?;

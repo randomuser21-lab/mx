@@ -42,7 +42,7 @@ pub fn default_config_text() -> String {
         // --no-alt-screen. Writing a blanket `args = []` silently dropped
         // them for every project created by `mx init`.
         out.push_str(&format!("args = {}\n", toml_string_array(&h.args)));
-        // Same for the prompt: free-pi and freebuff reject a positional task
+        // Same for the prompt: free-pi rejects a positional task
         // and must keep `prompt = ""`, or every worker spawned from a generated
         // config dies on an unknown argument.
         if h.prompt == "{task}" {

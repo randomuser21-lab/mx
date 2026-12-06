@@ -105,6 +105,7 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
     let mut depth = None;
     let mut socket = None;
     let mut mx_tools = None;
+    let mut mx_tools_seen = false;
     let mut objective = None;
     let mut model = None;
     let mut first = true;
@@ -138,7 +139,10 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
             "parent" if parent.is_none() => parent = Some(scan.string()?),
             "depth" if depth.is_none() => depth = scan.u64()?,
             "socket" if socket.is_none() => socket = Some(scan.string()?),
-            "mx_tools" if mx_tools.is_none() => mx_tools = scan.string_array()?,
+            "mx_tools" if !mx_tools_seen => {
+                mx_tools_seen = true;
+                mx_tools = scan.string_array()?
+            }
             "objective" if objective.is_none() => objective = Some(scan.string()?),
             "model" if model.is_none() => model = Some(scan.string()?),
             _ => scan.skip_value(0)?,

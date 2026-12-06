@@ -30,6 +30,15 @@ fn dump_log(path: PathBuf, args: &[String]) -> Result<i32, String> {
             .and_then(|v| v.parse().ok())
             .ok_or("--lines needs a number")?;
     }
+    for a in args {
+        match a.as_str() {
+            "--json" | "--path" | "--lines" | "-n" => {}
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option `{}`", util::display_safe(s, false)))
+            }
+            _ => {}
+        }
+    }
     let json = args.iter().any(|a| a == "--json");
     let only_path = args.iter().any(|a| a == "--path");
     if only_path {

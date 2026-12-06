@@ -35,7 +35,14 @@ pub(crate) fn read_or_empty(path: &Path) -> Result<String, String> {
 /// swaps the locked file out from under a waiter.
 pub(crate) fn lock_config(path: &Path, user_level: bool) -> Result<std::fs::File, String> {
     let lock_path = if user_level {
-        let hash = crate::util::fnv1a(&path.display().to_string());
+        let canonical = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => parent
+                .canonicalize()
+                .map(|p| p.join(name))
+                .unwrap_or_else(|_| path.to_path_buf()),
+            _ => path.to_path_buf(),
+        };
+        let hash = crate::util::fnv1a(&canonical.to_string_lossy());
         crate::util::state_home()
             .join("locks")
             .join(format!("mcpconfig-{:016x}.lock", hash))

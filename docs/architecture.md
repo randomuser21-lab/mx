@@ -1,6 +1,6 @@
 # Architecture
 
-mx is a dependency-free Rust binary (~36.6k lines across `src/`, plus an ~8.4k-line
+mx is a dependency-free Rust binary (~36.7k lines across `src/`, plus an ~8.4k-line
 integration suite) that starts and supervises coding harnesses in tmux and
 renders a dashboard above them. This page is the map: read the flow, then only
 the module your task names. You should not need to read a source file end to

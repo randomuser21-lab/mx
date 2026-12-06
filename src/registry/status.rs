@@ -221,7 +221,7 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             // Re-read the live record under the lock: the location above ran
             // before the lock was held, so a concurrent write may have changed
             // or removed it. Match identity (created + session) against the
-            // snapshot, as `restart_with` and `adopt_prime_identities` do.
+            // snapshot, as `restart_with` does.
             let live = match read_worker(&record_path) {
                 Ok(live) if *live.name == *w.name => live,
                 // Gone or replaced since location: keep the channel for the

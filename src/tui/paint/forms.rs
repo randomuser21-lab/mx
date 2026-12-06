@@ -83,8 +83,8 @@ pub(super) fn draw_new_form(
             0 => row.append(field_line(&form.name, field, focused, "reviewer")),
             1 => {
                 let mut value = Line::new(field);
-                value.push(&[FG], &harness.label);
-                value.push(&[FAINT], &format!("  ({})", harness.command));
+                value.push_data(&[FG], &harness.label);
+                value.push_data(&[FAINT], &format!("  ({})", harness.command));
                 row.append(value);
             }
             2 => {
@@ -247,10 +247,14 @@ fn draw_confirm_dialog(
     match confirm.verb_style {
         Some(style) => {
             title.push(&[style], confirm.title);
-            title.push(&[BOLD], name);
+            title.push_data(&[BOLD], name);
             title.push(&[style], "?");
         }
-        None => title.push(&[BOLD], &format!("{}{}?", confirm.title, name)),
+        None => {
+            title.push(&[BOLD], confirm.title);
+            title.push_data(&[BOLD], name);
+            title.push(&[BOLD], "?");
+        }
     }
     set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
     if confirm.wrap_body {

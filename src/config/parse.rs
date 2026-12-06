@@ -99,11 +99,21 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
 /// sits inside a quoted name. Text after the closing bracket is not part of the
 /// header.
 fn section_end(line: &str) -> Option<usize> {
-    let mut quoted = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (idx, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quote == Some('"') && c == '\\' {
+            escaped = true;
+            continue;
+        }
         match c {
-            '"' => quoted = !quoted,
-            ']' if !quoted => return Some(idx),
+            '"' | '\'' if quote.is_none() => quote = Some(c),
+            '"' | '\'' if quote == Some(c) => quote = None,
+            ']' if quote.is_none() => return Some(idx),
             _ => {}
         }
     }

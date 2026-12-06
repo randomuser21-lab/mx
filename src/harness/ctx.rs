@@ -75,8 +75,7 @@ pub struct SpawnPlan {
 /// How a freshly spawned worker receives its task.
 ///
 /// `Keys` exists because two harnesses reject a positional prompt on their
-/// command line (free-pi's own parser refuses any flag it does not know,
-/// freebuff's argument is restricted to `login`/`doctor`). mx then types the
+/// command line (free-pi's own parser refuses any flag it does not know). mx then types the
 /// task into the TUI once the pane has painted, which is the only delivery
 /// those two offer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,8 +127,8 @@ pub trait HarnessDriver: Sync {
     }
 
     /// A resume normally relies on the harness restoring its own conversation,
-    /// so the task is not sent twice. Freebuff's `--continue` opens a new chat
-    /// when its history is not local, so a restart there has to be re-tasked.
+    /// so the task is not sent twice. A harness whose `--continue` opens a new
+    /// chat when its history is not local has to be re-tasked on restart.
     fn retypes_task_on_resume(&self) -> bool {
         false
     }

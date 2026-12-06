@@ -64,7 +64,7 @@ contract. Detail lives in `docs/`; read only the page your task names.
 
 Do not explore `target/`, `.git/`, `~/.codex`, `~/.claude`, the home directory or
 sibling checkouts unless the task is explicitly about global wiring. Source plus
-tests are ~45k lines (36.6k in `src/`, 8.4k in `tests/`): a targeted `rg` plus the
+tests are ~45k lines (36.7k in `src/`, 8.4k in `tests/`): a targeted `rg` plus the
 module map beats reading files end to end.
 
 ## Commands
@@ -106,7 +106,8 @@ command and are the ones that matter here:
   and run one check per batch. Prefer `nice -n 10 ionice -c 2 -n 7 forge check`
   over blocking, and keep output short (`| tail -40`).
 - **Target everything**: `forge test -p mx`, `forge clippy -p mx
-  --all-targets`, never `--workspace`; `forge doc` is off-limits.
+  --all-targets`, never `--workspace` (forge-local; CI is cargo and
+  single-crate, where `--workspace` ≡ `-p mx`); `forge doc` is off-limits.
 - **No `forge clean`**, no `--release`/`--profile dist` build without an explicit
   request. Installing `mx` means `--profile dist`, then copying to `~/.local/bin`.
 - **Update Forge** with `forge self-update` (stable), `forge self-update

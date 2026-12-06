@@ -28,7 +28,7 @@ Update Forge itself with `forge self-update`.
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | module map, data flow, invariants, "where to change what" |
 | [docs/dev-workflow.md](docs/dev-workflow.md) | the feature loop: worktree, local binary, test, cleanup |
-| [docs/agent-tools.md](docs/agent-tools.md) | the 12 MCP tools, one section per tool |
+| [docs/agent-tools.md](docs/agent-tools.md) | the 12 MCP tools, one section per tool (the `message_*` family shares one) |
 | [docs/sharp-edges.md](docs/sharp-edges.md) | tmux, statuses, slugs, placeholders, OMP gotchas |
 | [docs/mcp-tool-design-research.md](docs/mcp-tool-design-research.md) | 2026 MCP tool-design recommendations applied to mx |
 | [docs/hardening-log.md](docs/hardening-log.md) | past bugs and the invariants they left behind |

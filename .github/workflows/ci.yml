@@ -42,6 +42,8 @@ jobs:
         run: cargo check --workspace --offline
       - name: Clippy
         run: cargo clippy --workspace --all-targets --offline -- -D warnings
+      - name: Build the shipped profile
+        run: cargo build --profile dist --offline
 
   test:
     name: test

@@ -42,6 +42,9 @@ fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
         match args[i].as_str() {
             "--" => {
                 command = args[i + 1..].to_vec();
+                if command.is_empty() && ttl.is_none() {
+                    return Err("mx lock acquire NAME -- needs a command or --ttl".to_string());
+                }
                 break;
             }
             "--slots" => {
@@ -49,6 +52,9 @@ fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
                 slots = raw
                     .parse()
                     .map_err(|_| format!("invalid --slots `{}`", util::display_safe(raw, false)))?;
+                if slots == 0 {
+                    return Err("invalid --slots `0` (must be at least 1)".to_string());
+                }
                 i += 2;
             }
             "--wait" => {

@@ -433,6 +433,42 @@ fn list_workers_returns_parseable_json() {
 }
 
 #[test]
+fn data_tools_declare_output_schema_and_required() {
+    let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
+    let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
+        Value::Array(items) => items,
+        other => panic!("tools is not an array: {:?}", other),
+    };
+    for t in tools {
+        let name = obj_get(t.as_object().unwrap(), "name")
+            .and_then(Value::as_str)
+            .unwrap();
+        let schema = obj_get(t.as_object().unwrap(), "inputSchema")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        if let Some(req) = obj_get(schema, "required") {
+            assert!(
+                matches!(req, Value::Array(a) if !a.is_empty()),
+                "{name} has an empty required array"
+            );
+        }
+    }
+    for name in ["list_workers", "list_models", "spawn_team", "read_worker"] {
+        let t = tools
+            .iter()
+            .find(|t| {
+                obj_get(t.as_object().unwrap(), "name").and_then(Value::as_str) == Some(name)
+            })
+            .unwrap();
+        assert!(
+            obj_get(t.as_object().unwrap(), "outputSchema").is_some(),
+            "{name} is missing outputSchema"
+        );
+    }
+}
+
+#[test]
 fn data_tools_return_structured_content() {
     // C1: the JSON data tools attach their JSON as structuredContent (raw,
     // not a quoted string) while keeping the text block for old clients.

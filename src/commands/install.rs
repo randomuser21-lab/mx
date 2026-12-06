@@ -71,7 +71,7 @@ pub(crate) fn cmd_mcp_install(root: &Path, cfg: &Config) -> Result<i32, String> 
     for h in cfg.enabled_harnesses() {
         let name = util::display_safe(&h.name, false);
         // A missing binary is checked before the setup runs: a setup writes
-        // real files (`fx_setup` merges into `~/.fx/mcp.json`), so deciding
+        // real files, so deciding
         // afterwards would still leave a user-level file behind for a harness
         // that cannot run.
         let result = match harness_binary(h) {

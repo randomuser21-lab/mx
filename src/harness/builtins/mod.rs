@@ -221,7 +221,7 @@ fn warn_undeclared_alias(name: &str, builtin: &Builtin) {
     let Ok(mut seen) = SEEN.lock() else {
         return;
     };
-    if !seen.insert(name.to_string()) {
+    if !seen.insert(name.to_ascii_lowercase()) {
         return;
     }
     drop(seen);
