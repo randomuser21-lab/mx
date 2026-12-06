@@ -62,3 +62,24 @@ fn a_symlinked_channel_is_not_merged() {
     assert_eq!(&*workers[0].status, "running");
     assert!(!channel.exists());
 }
+
+#[test]
+fn a_renamed_record_still_receives_its_status() {
+    let root = crate::util::TempRoot::new("status-renamed");
+    let dir = workers_dir(&root);
+    fs::create_dir_all(&dir).unwrap();
+    // A record whose file name is not the canonical `file_stem(name)`: a legacy
+    // or copied file. The merge must find it by content, not by the canonical
+    // path (which does not exist), or the status is silently never applied.
+    let w = record("alpha");
+    let legacy = dir.join("old-copy.json");
+    fs::write(&legacy, to_json(&w)).unwrap();
+    write_status_channel(&root, "alpha", "done").unwrap();
+
+    let mut workers = vec![record("alpha")];
+    assert_eq!(merge_status_channels_into(&root, &mut workers, true), 1);
+    assert_eq!(&*workers[0].status, "done");
+    // Persisted to the real file, not a canonical one that never existed.
+    assert_eq!(&*read_worker(&legacy).unwrap().status, "done");
+    assert!(!status_channel(&root, "alpha").exists());
+}

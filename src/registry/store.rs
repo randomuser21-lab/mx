@@ -5,7 +5,7 @@ use super::snapshot::list;
 use super::write::to_json;
 use crate::util::{atomic_write, display_safe};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn find(root: &Path, name: &str) -> Result<Option<Worker>, String> {
     Ok(find_with_listing(root, name)?.0)
@@ -78,6 +78,43 @@ where
     }
     save(root, &live)?;
     Ok(Some(live))
+}
+
+/// Map each record's name to its real on-disk path, content-matching non-
+/// canonical files the way [`remove`] does: a renamed or legacy record whose
+/// file name is not `file_stem(name)` still resolves. The status merge needs
+/// this because it otherwise rebuilds a canonical path that does not exist for
+/// those records and silently drops their report. `workers/` is read first and
+/// a read error there is fatal (matching [`list`](super::list)); a broken
+/// legacy directory is skipped.
+pub(crate) fn record_paths(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut out = Vec::new();
+    for (index, dir) in [workers_dir(root), legacy_agents_dir(root)].iter().enumerate() {
+        if !dir.exists() {
+            continue;
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) if index > 0 => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot read {}: {}",
+                    display_safe(&dir.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                ))
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(w) = read_worker(&path) {
+                out.push((w.name.to_string(), path));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn remove(root: &Path, name: &str) -> Result<(), String> {

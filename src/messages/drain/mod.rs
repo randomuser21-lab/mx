@@ -310,37 +310,9 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
             }
         }
         if !requeued {
-            // The requeue could not be published: drop the temp file (the claim
-            // still holds every original line) and fall back.
-            let _ = fs::remove_file(&requeue_tmp);
-            if delivered_here == 0 {
-                // Nothing was delivered in this pass, so the claimed file still
-                // holds only undelivered lines: putting the whole batch back is
-                // safe.
-                if !keep_undelivered(&claimed, &path) {
-                    warn_once(
-                        &claimed,
-                        &format!(
-                            "could not requeue `{}`; it was kept as {}",
-                            display_safe(&worker.name, false),
-                            display_safe(&claimed.display().to_string(), false)
-                        ),
-                    );
-                }
-            } else {
-                // Some lines were already delivered in this pass. Restoring the
-                // full claimed file would re-deliver them on the next drain, so
-                // leave it in place (it still holds the undelivered lines) and
-                // warn once instead of duplicating.
-                warn_once(
-                    &claimed,
-                    &format!(
-                        "could not requeue `{}`; it was kept as {} to avoid re-delivering lines already sent",
-                        display_safe(&worker.name, false),
-                        display_safe(&claimed.display().to_string(), false)
-                    ),
-                );
-            }
+            // The requeue could not be published. Recover the on-disk state so
+            // a later reclaim cannot re-deliver lines already sent this pass.
+            recover_after_failed_publish(&claimed, &requeue_tmp, &path, &worker.name, delivered_here);
         }
     }
     delivered
@@ -361,6 +333,53 @@ fn requeue_bytes(file: &mut fs::File, ok: &mut bool, bytes: &[u8]) {
 /// in which case the caller must leave the claimed file alone.
 fn keep_undelivered(claimed: &Path, path: &Path) -> bool {
     fs::rename(claimed, path).is_ok()
+}
+
+/// Recover the on-disk state after a batch's requeue could not be published.
+///
+/// `claimed` holds every original line; `requeue_tmp` holds only the lines not
+/// delivered this pass (and may be incomplete after a write error). Restoring
+/// the full claim when lines were already delivered would re-deliver them on a
+/// later reclaim, so the undelivered subset is published instead: a lost tail is
+/// preferred to a duplicate. Only when nothing was delivered is the whole claim
+/// put back, since it then holds exactly the undelivered lines.
+fn recover_after_failed_publish(
+    claimed: &Path,
+    requeue_tmp: &Path,
+    path: &Path,
+    name: &str,
+    delivered: usize,
+) {
+    if delivered == 0 {
+        let _ = fs::remove_file(requeue_tmp);
+        if !keep_undelivered(claimed, path) {
+            warn_once(
+                claimed,
+                &format!(
+                    "could not requeue `{}`; it was kept as {}",
+                    display_safe(name, false),
+                    display_safe(&claimed.display().to_string(), false)
+                ),
+            );
+        }
+        return;
+    }
+    // Lines were already delivered: publish only the undelivered subset. If even
+    // that fails, drop both files rather than leave the full claim for a later
+    // reclaim to re-deliver — loss is preferred to duplication.
+    if fs::rename(requeue_tmp, path).is_ok() {
+        let _ = fs::remove_file(claimed);
+    } else {
+        let _ = fs::remove_file(requeue_tmp);
+        let _ = fs::remove_file(claimed);
+        warn_once(
+            claimed,
+            &format!(
+                "could not requeue `{}`; undelivered lines were dropped to avoid re-delivering lines already sent",
+                display_safe(name, false)
+            ),
+        );
+    }
 }
 
 #[cfg(test)]
