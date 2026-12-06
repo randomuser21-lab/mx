@@ -94,11 +94,7 @@ mod cli_tests {
             vec!["codex".to_string(), "extra".to_string()],
         ] {
             let err = cmd_install(root, &args).unwrap_err();
-            assert!(
-                err.contains("usage: mx install claude|codex|prime|pi|omp"),
-                "{}",
-                err
-            );
+            assert!(err.contains("usage: mx install claude"), "{}", err);
         }
         assert!(cmd_install(root, &["--dry-run".to_string()])
             .unwrap_err()

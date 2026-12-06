@@ -138,10 +138,6 @@ esac
         scrub_worker_env(&mut command);
         command.env("MX_STATE_MODE", "local");
         command.env("MX_STATE_HOME", self.dir.join("state-home"));
-        command.env(
-            "PRIME_AGENT_CODING_AGENT_DIR",
-            self.dir.join("prime-agent-dir"),
-        );
         // Isolate HOME from the developer's real one, so tests never depend
         // on the machine's global state.
         command.env("HOME", self.dir.join("test-home"));
@@ -209,10 +205,6 @@ esac
         command.args(args).current_dir(&self.dir).env("PATH", path);
         scrub_worker_env(&mut command);
         command.env("MX_STATE_HOME", state_home);
-        command.env(
-            "PRIME_AGENT_CODING_AGENT_DIR",
-            self.dir.join("prime-agent-dir"),
-        );
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -279,10 +271,6 @@ esac
             .args(args)
             .current_dir(&self.dir)
             .env("PATH", path)
-            .env(
-                "PRIME_AGENT_CODING_AGENT_DIR",
-                self.dir.join("prime-agent-dir"),
-            )
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());

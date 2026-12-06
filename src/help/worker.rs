@@ -24,7 +24,7 @@ Usage:
   mx worker wait [NAME...] [--objective NAME] [--parent NAME]
                                              wait for workers to finish
   mx worker restart NAME [--fresh] [--mx-tools ...]
-                                             [--model N]  restart; OMP and Prime resume
+                                             [--model N]  restart; OMP resumes
   mx worker kill NAME [--forget] [--force]   close it; --forget drops the record
   mx worker prune [--done] [--failed] [--forget] [--dry-run]
                                              bulk-remove finished workers
@@ -268,8 +268,8 @@ Usage:
   mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
 
 Restarts the worker's harness in the same session. An OMP worker resumes its
-last conversation and a Prime worker resumes its session file; --fresh starts
-a new conversation instead. Omitted options keep the recorded tool policy, as
+last conversation; --fresh starts a new conversation instead. Omitted options
+keep the recorded tool policy, as
 does the pinned model; `--mx-tools all` restores an unrestricted policy where
 the parent allows it.
 `--model NAME` pins a new model (an empty value clears it) and needs a harness
@@ -285,8 +285,7 @@ Usage:
   mx worker kill NAME [--forget] [--force]
 
 Closes the tmux session; the record stays listed until --forget removes it.
-Children of the worker are closed with it. A Prime worker has its resident
-session stopped first.
+Children of the worker are closed with it.
 
 A caller running inside the target's own session - the worker itself, or a
 descendant of it - is refused: the kill would end that session before it can

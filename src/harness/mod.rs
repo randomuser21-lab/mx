@@ -18,5 +18,5 @@ mod ctx;
 mod tests;
 
 pub(crate) use builtins::omp::omp_session_dir;
-pub(crate) use builtins::{from_name, Builtin, BUILTINS};
+pub(crate) use builtins::{builtin_names, from_name, Builtin, BUILTINS};
 pub use ctx::{HarnessCtx, TaskDelivery};

@@ -110,8 +110,8 @@ never started are listed in "deferred" instead of blocking forever. A team that
 was never fully started exits 1.
 
 Every member is checked before the first tmux session starts, so a bad name, a
-repeated name, two names that map to the same session, an unknown harness or a
-Prime member fails the whole call and starts nothing. tmux sessions cannot be
+repeated name, two names that map to the same session, an unknown harness fails
+the whole call and starts nothing. tmux sessions cannot be
 rolled back, so a failure after that point leaves the earlier members running;
 the report names exactly which ones.
 

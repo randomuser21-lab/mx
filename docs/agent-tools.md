@@ -54,7 +54,8 @@ read-only tool, so all four are always present.
 
 | Tool | readOnly | destructive | idempotent | openWorld |
 |---|---|---|---|---|
-| `list_workers`, `list_models`, `read_worker`, `wait_workers` | yes | no | yes | no |
+| `list_workers`, `read_worker`, `wait_workers` | yes | no | yes | no |
+| `list_models` | yes | no | yes | yes |
 | `spawn_worker`, `spawn_team` | no | yes | no | yes |
 | `message_worker`, `message_parent`, `message_children`, `message_objective` | no | yes | no | yes |
 | `set_worker_status` | no | yes | yes | no |
@@ -92,8 +93,7 @@ in [`docs/mcp-tool-design-research.md`](mcp-tool-design-research.md).
 
 One call, one team. The members are validated *before* any tmux session is
 created: an invalid or duplicate name, an empty task, an unknown harness, a
-Prime harness (it cannot share the batch lock: its spawn holds the registry
-flock for up to ten seconds of daemon discovery), a member that would widen the
+member that would widen the
 caller's tool policy, two names that map to one session, or a member that
 already exists all fail the call with nothing started.
 
@@ -297,11 +297,9 @@ task for the dashboard, and the worker restarts `waiting`.
 Any other configured harness gets no mx wiring (`harness.rs` returns no args and
 no files through the driver defaults); its agent can still use the CLI.
 
-Prime reaches the tools through its own MCP call surface, which the brief spells
-out as `await mcp.call_tool("mx", name, args)`. OMP additionally appends
-`MX_BRIEF` to the system prompt in `before_agent_start`, so the tools are known
-even when the project has no `AGENTS.md`; a session mx did not start gets a short
-sentence instead.
+OMP appends `MX_BRIEF` to the system prompt in `before_agent_start`, so the
+tools are known even when the project has no `AGENTS.md`; a session mx did not
+start gets a short sentence instead.
 
 The canonical capability text - when a worker beats a built-in subagent, how to
 start one, and one entry per tool written the way a harness describes its own
@@ -323,10 +321,9 @@ none of them can drift:
 Which harnesses put the brief in the system prompt is a per-harness `brief_args`
 question, not a wording one: claude, pi and unharnessed take
 `--append-system-prompt`, codex takes `developer_instructions`, and OMP reads
-`MX_BRIEF`. freepi, freebuff, fx, jcode and opencode expose no system-prompt flag
-(free-pi's parser refuses every flag but its own), so for those five the `mx`
-block in the project instructions file is the only channel - which is why
-`mx install` writes it.
+`MX_BRIEF`. freepi and opencode expose no system-prompt flag (free-pi's parser
+refuses every flag but its own), so for those two the `mx` block in the project
+instructions file is the only channel - which is why `mx install` writes it.
 
 A copy of the extension that still carries the `__MX_CAPABILITY_RULE__` sentinel
 is treated as stale and refreshed: the header alone does not prove the rule was
@@ -584,7 +581,7 @@ result instead.
 | Report a result | `mx worker submit-result` (any policy) | `mx worker submit-result` (any policy) |
 | Report a problem to the human | `report_feedback` / `mx feedback report` | same, under any policy |
 | Return to the orchestrator | `mx back` | `mx back` |
-| Native tool wiring | Claude, Codex, Prime, Pi, OMP | same harness as requested at spawn |
+| Native tool wiring | Claude, Codex, Pi, OMP | same harness as requested at spawn |
 
 ## Source map
 

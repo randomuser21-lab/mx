@@ -15,8 +15,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - The status channel `.mx/status/<stem>.status` is how a worker that cannot write
   its own record reports a status. `spawn` clears a leftover channel first, so a
   stale report is never merged into the new record. `mx worker list` and
-  `mx worker children` merge the channels with the project root, with or without a
-  Prime worker.
+  `mx worker children` merge the channels with the project root.
 - `mx worker kill --forget NAME` and `mx worker kill NAME --forget` both work (the flag
   is no longer read as the name).
 - The legacy aliases (`mx list/open/send/capture/status/kill`) go through the same
@@ -166,7 +165,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - Editing `tools/mx-omp.ts` changes the extension fingerprint and refreshes installed
   copies on spawn; keep the `__MX_BIN__` first-occurrence replacement semantics.
 
-## Free-pi and Freebuff
+## Free-pi
 
 - free-pi parses its own argv before Pi's parser runs and exits 2 on anything it
   does not document: `-e`, `--append-system-prompt`, `--session-dir` and a

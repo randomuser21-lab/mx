@@ -104,8 +104,6 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
     let mut parent = None;
     let mut depth = None;
     let mut socket = None;
-    let mut prime_session_file = None;
-    let mut prime_session_id = None;
     let mut mx_tools = None;
     let mut objective = None;
     let mut model = None;
@@ -140,12 +138,6 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
             "parent" if parent.is_none() => parent = Some(scan.string()?),
             "depth" if depth.is_none() => depth = scan.u64()?,
             "socket" if socket.is_none() => socket = Some(scan.string()?),
-            "prime_session_file" if prime_session_file.is_none() => {
-                prime_session_file = scan.nullable_string()?
-            }
-            "prime_session_id" if prime_session_id.is_none() => {
-                prime_session_id = scan.nullable_string()?
-            }
             "mx_tools" if mx_tools.is_none() => mx_tools = scan.string_array()?,
             "objective" if objective.is_none() => objective = Some(scan.string()?),
             "model" if model.is_none() => model = Some(scan.string()?),
@@ -234,15 +226,6 @@ impl<'a> Scan<'a> {
 
     fn string(&mut self) -> Result<String, String> {
         scan_string(self.b, &mut self.pos)
-    }
-
-    /// A string value, or `None` for JSON `null`.
-    fn nullable_string(&mut self) -> Result<Option<String>, String> {
-        if self.b[self.pos..].starts_with(b"null") {
-            self.pos += 4;
-            return Ok(None);
-        }
-        self.string().map(Some)
     }
 
     /// `mx_tools`: an array of strings, or `None` for an explicit `null` (how

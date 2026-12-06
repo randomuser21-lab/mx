@@ -12,7 +12,7 @@ machine-wide harness config.
 | Build with `cargo build --offline` while iterating | Build release + LTO for every edit |
 | Install only from the main checkout after merge, deliberately | Run `install -m 755 ... ~/.local/bin/mx` from a worktree |
 | Keep the change inside its worktree | Run `mx install ...` from a worktree (it rewrites global config) |
-| `cargo test --offline` before claiming done | Leave probe workers, stray files or a worktree behind |
+| `cargo nextest run --offline` before claiming done | Leave probe workers, stray files or a worktree behind |
 
 The installed `mx` is a released artifact. A worktree build is a preview: it
 should be possible to tell them apart with `./target/debug/mx --version`

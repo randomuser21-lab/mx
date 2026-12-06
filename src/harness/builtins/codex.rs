@@ -172,7 +172,7 @@ pub(crate) fn codex_profile_name(worker: &str, root: &Path) -> Option<String> {
 /// Write the profile layer Codex loads with `--profile`. It carries the
 /// project trust entry; without it a fresh directory stops on "Trust this
 /// folder?" and never runs the task. Returns the file that was written.
-pub fn write_codex_profile(
+pub(crate) fn write_codex_profile(
     root: &Path,
     worker: &str,
     dir: &Path,

@@ -74,7 +74,8 @@ behaviour annotations, **(2)** a `description` on every parameter + `enum` /
 - **Do** always set them; **never** rely on them for security (hints are not
   trustworthy). [schema](https://modelcontextprotocol.io/specification/2026-07-28/schema)
 - **mx**: `readOnlyHint:true`+`openWorldHint:false` on
-  `list_*`/`read_worker`/`wait_workers`; `destructiveHint:true` on
+  `list_workers`/`read_worker`/`wait_workers` (`list_models` is `openWorldHint:true`,
+  it may run a network `models_command`); `destructiveHint:true` on
   `spawn_*`/`message_*`/`set_worker_status`; `idempotentHint:true` on
   `set_worker_status`.
 

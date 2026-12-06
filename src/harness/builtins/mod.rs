@@ -158,21 +158,21 @@ fn exact(name: &str) -> Option<&'static Builtin> {
 
 impl Builtin {
     /// The built-in's canonical name, or `""` for a custom harness.
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         self.spec.name
     }
 
     /// True for OMP only, alias included. Kept exact: OMP is the built-in whose
     /// conversations live in a directory of their own, so a resume must not
     /// resend the task and a forgotten worker must drop that directory.
-    pub fn is_omp(self) -> bool {
+    pub(crate) fn is_omp(self) -> bool {
         self.spec.name == "omp"
     }
 
     /// True for Codex only, alias included. Used where the Codex UI itself is
     /// the concern (doctor checks the flags that keep its pane observable),
     /// never for status decisions.
-    pub fn is_codex(self) -> bool {
+    pub(crate) fn is_codex(self) -> bool {
         self.spec.name == "codex"
     }
 

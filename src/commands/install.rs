@@ -9,18 +9,23 @@ use std::fs;
 use std::path::Path;
 pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
     let Some(harness) = args.first() else {
-        return Err("usage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed".to_string());
+        return Err(format!(
+            "usage: mx install {}",
+            crate::harness::builtin_names()
+        ));
     };
     if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
         return Err(format!(
-            "unknown option '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed",
-            util::display_safe(option, false)
+            "unknown option '{}' for mx install\n\nusage: mx install {}",
+            util::display_safe(option, false),
+            crate::harness::builtin_names()
         ));
     }
     if let Some(extra) = args.get(1) {
         return Err(format!(
-            "unexpected argument '{}' for mx install\n\nusage: mx install claude|codex|prime|pi|omp|freepi|freebuff|fx|jcode|opencode|unharnessed",
-            util::display_safe(extra, false)
+            "unexpected argument '{}' for mx install\n\nusage: mx install {}",
+            util::display_safe(extra, false),
+            crate::harness::builtin_names()
         ));
     }
     match mcpconfig::install_into_harness(root, harness.as_str()) {

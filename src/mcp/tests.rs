@@ -31,18 +31,32 @@ fn schema<'a>(list: &'a Value, name: &str) -> &'a Value {
 
 #[test]
 fn every_tool_carries_behaviour_annotations() {
-    // MCP clients use these hints for auto-approval and confirmations. A tool
-    // without them is treated as mutating/destructive by default, so every
-    // read-only tool must say so explicitly.
+    // MCP clients use these hints for auto-approval and confirmations. A missing
+    // readOnlyHint defaults to false (wrong for read-only tools) and a missing
+    // destructiveHint defaults to true, so pin the full tuple per tool: a flipped
+    // hint must fail here, not ship silently.
+    // (readOnly, destructive, idempotent, openWorld)
+    let expected: &[(&str, bool, bool, bool, bool)] = &[
+        ("spawn_worker", false, true, false, true),
+        ("spawn_team", false, true, false, true),
+        ("wait_workers", true, false, true, false),
+        ("list_workers", true, false, true, false),
+        ("list_models", true, false, true, true),
+        ("read_worker", true, false, true, false),
+        ("message_worker", false, true, false, true),
+        ("message_parent", false, true, false, true),
+        ("message_children", false, true, false, true),
+        ("message_objective", false, true, false, true),
+        ("set_worker_status", false, true, true, false),
+        ("report_feedback", false, false, false, false),
+    ];
     let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
     let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
         Value::Array(items) => items,
         other => panic!("tools is not an array: {:?}", other),
     };
-    for t in tools {
-        let name = obj_get(t.as_object().unwrap(), "name")
-            .and_then(Value::as_str)
-            .unwrap();
+    for (name, ro, de, idem, ow) in expected {
+        let t = tool(&list, name);
         let ann = obj_get(t.as_object().unwrap(), "annotations")
             .and_then(Value::as_object)
             .unwrap_or_else(|| panic!("tool {name} has no annotations"));
@@ -51,33 +65,17 @@ fn every_tool_carries_behaviour_annotations() {
                 .find(|(key, _)| key == k)
                 .and_then(|(_, v)| v.as_bool())
         };
-        // Every hint must be present (not defaulted): a missing readOnlyHint
-        // reads as false, which is wrong for the read-only tools.
-        assert!(get("readOnlyHint").is_some(), "{name} missing readOnlyHint");
+        assert_eq!(get("readOnlyHint"), Some(*ro), "{name} readOnlyHint");
+        assert_eq!(get("destructiveHint"), Some(*de), "{name} destructiveHint");
+        assert_eq!(get("idempotentHint"), Some(*idem), "{name} idempotentHint");
+        assert_eq!(get("openWorldHint"), Some(*ow), "{name} openWorldHint");
+        // Every tool advertised must be in the table (no unpinned tool).
         assert!(
-            get("destructiveHint").is_some(),
-            "{name} missing destructiveHint"
+            tools.len() == expected.len(),
+            "tool count drifted: {} vs {}",
+            tools.len(),
+            expected.len()
         );
-        assert!(
-            get("idempotentHint").is_some(),
-            "{name} missing idempotentHint"
-        );
-        assert!(
-            get("openWorldHint").is_some(),
-            "{name} missing openWorldHint"
-        );
-        // The read-only tools must be marked read-only and non-destructive.
-        let read_only = ["wait_workers", "list_workers", "list_models", "read_worker"];
-        if read_only.contains(&name) {
-            assert!(
-                get("readOnlyHint") == Some(true),
-                "{name} must be read-only"
-            );
-            assert!(
-                get("destructiveHint") == Some(false),
-                "{name} must not be destructive"
-            );
-        }
     }
 }
 
