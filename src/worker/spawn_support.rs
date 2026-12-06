@@ -1,8 +1,8 @@
+use super::*;
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
 use crate::util::display_safe;
 use std::path::{Path, PathBuf};
-use super::*;
 
 /// Turn a pane shell's "command not found" into the mx-level error a user can
 /// act on. The raw text names a shell and a line number; it does not name the
@@ -86,7 +86,10 @@ pub(crate) fn resolve_harness<'a>(
 /// or a daemon-only fixture). Probe the path, but keep the identity: the file
 /// may be materialized between this check and the daemon open. `restore` is
 /// the one path that erases identity after a reboot.
-pub(crate) fn prime_state(request: &SpawnRequest, is_prime: bool) -> (Option<PathBuf>, Option<String>, bool) {
+pub(crate) fn prime_state(
+    request: &SpawnRequest,
+    is_prime: bool,
+) -> (Option<PathBuf>, Option<String>, bool) {
     let prime_missing = is_prime
         && request
             .prime_session_file

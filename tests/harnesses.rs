@@ -321,8 +321,26 @@ fn undeclared_alias_warns_once_per_process() {
     let p = Project::new("harness-alias-warn");
     install_fake_bin(&p);
     write_config(&p, "omp-local");
-    write_record(&p.dir, "w1.json", "w1", "sess-1", "omp-local", "running", "t", "");
-    write_record(&p.dir, "w2.json", "w2", "sess-2", "omp-local", "running", "t", "");
+    write_record(
+        &p.dir,
+        "w1.json",
+        "w1",
+        "sess-1",
+        "omp-local",
+        "running",
+        "t",
+        "",
+    );
+    write_record(
+        &p.dir,
+        "w2.json",
+        "w2",
+        "sess-2",
+        "omp-local",
+        "running",
+        "t",
+        "",
+    );
 
     let (ok, _out, err) = run_iso(&p, &["worker", "list"]);
     assert!(ok, "worker list panicked or failed: {err}");

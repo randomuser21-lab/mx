@@ -159,11 +159,8 @@ pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<Stri
                 .to_string(),
         );
     }
-    lines.push(
-        "- mx documents itself: `mx worker spawn --help` and".to_string(),
-    );
-    lines
-        .push("  `mx worker --help` print the exact options, so read them before".to_string());
+    lines.push("- mx documents itself: `mx worker spawn --help` and".to_string());
+    lines.push("  `mx worker --help` print the exact options, so read them before".to_string());
     lines.push("  working around a missing feature.".to_string());
     // The playbook is compiled into mx, so this pointer reaches every harness
     // through the brief, the project context file and the Codex note. A harness
@@ -320,7 +317,6 @@ pub fn write_instructions(root: &Path, file_name: &str) -> Result<PathBuf, Strin
     })?;
     Ok(path)
 }
-
 
 #[cfg(test)]
 mod tests;

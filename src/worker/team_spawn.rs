@@ -1,9 +1,9 @@
+use super::*;
 use crate::config::Config;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
 use std::time::Duration;
-use super::*;
 
 /// Poll the registry until one of `names` reaches a finished status (or its
 /// pane is gone), or `timeout` elapses. Returns the names that settled and

@@ -43,11 +43,7 @@ pub(super) fn expire_toast(app: &mut App, tick: &mut LoopState) {
 /// Compose and paint a frame, diffing against the cached one. An overlay
 /// changes what the whole screen means, so a screen change clears and forgets
 /// the cache instead of diffing.
-pub(super) fn draw(
-    terminal: &mut Terminal,
-    app: &App,
-    tick: &mut LoopState,
-) -> Result<(), String> {
+pub(super) fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> Result<(), String> {
     let size = tick.size;
     let screen = tui::screen_id(app);
     // `tmux attach` leaves through `suspend` and comes back through `resume`,
@@ -95,8 +91,7 @@ pub(super) fn wait_for_input(terminal: &Terminal, app: &App, tick: &LoopState) {
         wait = wait.min(Duration::from_millis(25));
     }
     if let Some((_, until)) = app.toast.as_ref() {
-        let toast_in =
-            Duration::from_secs(until + 4).saturating_sub(Duration::from_secs(tick.now));
+        let toast_in = Duration::from_secs(until + 4).saturating_sub(Duration::from_secs(tick.now));
         wait = wait.min(toast_in);
     }
     if !wait.is_zero() {

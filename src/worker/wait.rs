@@ -1,10 +1,10 @@
+use super::*;
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
 use std::time::Duration;
-use super::*;
 
 /// Who `wait` is watching, and how it decides a watcher is done.
 ///
@@ -204,10 +204,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         // One membership set per tick: the filter used to rescan `pending` for
         // every worker, which is O(N^2) string compares on a wide wait.
         let pending_set: HashSet<&str> = pending.iter().map(|n| n.as_str()).collect();
-        for w in workers
-            .iter()
-            .filter(|w| pending_set.contains(&*w.name))
-        {
+        for w in workers.iter().filter(|w| pending_set.contains(&*w.name)) {
             let key = (tmux_for(w).socket, w.session.to_string());
             let handle = handles.get(&key.0).cloned().unwrap_or_else(|| tmux_for(w));
             if needs_prime_roster(w) {
@@ -229,8 +226,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 match last_prime_state.get(&*w.name) {
                     Some((previous, since)) if *previous == state && idle => {
                         if idle_settle
-                            && now.duration_since(*since)
-                                >= Duration::from_secs(IDLE_SETTLE_SECS)
+                            && now.duration_since(*since) >= Duration::from_secs(IDLE_SETTLE_SECS)
                         {
                             settled.push(w.name.clone());
                         }

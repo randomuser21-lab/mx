@@ -89,8 +89,8 @@ pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, Stri
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::setup::setup_in;
+    use super::*;
 
     #[test]
     fn pi_setup_loads_extension_and_project_mcp_file() {

@@ -78,10 +78,7 @@ pub(crate) fn read_channel(
                         // read: the worker still gets the lines, it just replays
                         // them next time.
                         persist = false;
-                        warnings.push(format!(
-                            "cursor not saved: {}",
-                            display_safe(&e, false)
-                        ));
+                        warnings.push(format!("cursor not saved: {}", display_safe(&e, false)));
                         None
                     }
                 }

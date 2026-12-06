@@ -34,6 +34,9 @@ pub(crate) fn mcp_wiring_path(
         Jcode => ("project", root.join(".jcode").join("mcp.json")),
         // Primary copy only; the private fallback in the state dir
         // (<state>/omp/mx-omp.ts) is deliberately not probed.
-        Omp => ("project", root.join(".omp").join("extensions").join("mx-omp.ts")),
+        Omp => (
+            "project",
+            root.join(".omp").join("extensions").join("mx-omp.ts"),
+        ),
     })
 }

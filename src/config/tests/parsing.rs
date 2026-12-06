@@ -49,7 +49,15 @@ fn unknown_section_is_reported_at_the_header_line() {
 fn root_keys_in_a_config_are_rejected() {
     // A config.toml has no root keys: every key lives in a section, so a key
     // at the root is refused rather than silently ignored.
-    for key in ["name", "kind", "description", "command", "enabled", "mcp", "interval"] {
+    for key in [
+        "name",
+        "kind",
+        "description",
+        "command",
+        "enabled",
+        "mcp",
+        "interval",
+    ] {
         let text = format!("{key} = \"x\"\n[general]\ndefault_harness = \"claude\"\n");
         let err = parse(&text).unwrap_err();
         assert!(err.starts_with("line 1:"), "got: {err}");
@@ -349,10 +357,8 @@ fn a_bracket_inside_a_quoted_array_element_does_not_close_the_array() {
 
     // The same rule across a multi-line array: the quoted `]` on its own line
     // must not balance the opening `[`, so the array keeps spanning lines.
-    let layer = parse(
-        "[harnesses.claude]\nargs = [\n  \"a]b\",\n  \"c\",\n]\nprompt = \"hi\"\n",
-    )
-    .unwrap();
+    let layer =
+        parse("[harnesses.claude]\nargs = [\n  \"a]b\",\n  \"c\",\n]\nprompt = \"hi\"\n").unwrap();
     assert_eq!(
         layer.harnesses[0].args.as_deref(),
         Some(&["a]b".to_string(), "c".to_string()][..])

@@ -52,7 +52,11 @@ pub(super) fn optional_bool_arg(
 }
 
 /// Copy `key` from `args` into `object` when present, preserving order.
-pub(super) fn push_opt(object: &mut Vec<(String, Value)>, args: Option<&[(String, Value)]>, key: &str) {
+pub(super) fn push_opt(
+    object: &mut Vec<(String, Value)>,
+    args: Option<&[(String, Value)]>,
+    key: &str,
+) {
     if let Some(value) = args.and_then(|a| obj_get(a, key)) {
         object.push((key.to_string(), value.clone()));
     }

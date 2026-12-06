@@ -1,7 +1,7 @@
 use super::*;
 use crate::messages::line;
-use crate::messages::{log_path, maildrop_path};
 use crate::messages::test_support::{temp_root, worker_in};
+use crate::messages::{log_path, maildrop_path};
 
 #[test]
 fn a_blocked_send_queues_beside_the_outbox_and_the_host_delivers_it() {
@@ -65,7 +65,10 @@ fn an_unfinished_queue_line_waits_for_its_newline() {
     let whole = line("lead", "child", "done");
     let (complete, partial) = whole.split_at(10);
     fs::write(&path, complete).unwrap();
-    assert_eq!(drain_maildrops(&root, &[child.clone(), lead.clone()], true), 0);
+    assert_eq!(
+        drain_maildrops(&root, &[child.clone(), lead.clone()], true),
+        0
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), complete);
     // The writer finishes the line: now it is a message.
     let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -200,7 +203,10 @@ fn an_undeliverable_line_is_dropped_so_the_queue_can_shrink() {
         "{\"kind\":\"message\",\"ts\":1,\"from\":\"child\",\"to\":\"ghost\",\"text\":\"hi\"}\n",
     )
     .unwrap();
-    assert_eq!(drain_maildrops(&root, std::slice::from_ref(&child), true), 0);
+    assert_eq!(
+        drain_maildrops(&root, std::slice::from_ref(&child), true),
+        0
+    );
     assert!(
         !path.exists(),
         "a line for a worker that does not exist can never be delivered"
@@ -230,10 +236,7 @@ fn a_single_drain_never_rotates_the_log_twice() {
     // rotates within the pass.
     assert!(delivered > 0 && delivered < 20, "delivered {delivered}");
     let rotated = crate::messages::test_support::rotated_log_path(&root, "lead");
-    assert!(
-        !rotated.exists(),
-        "a single pass must not rotate the log"
-    );
+    assert!(!rotated.exists(), "a single pass must not rotate the log");
     let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
     assert_eq!(log.lines().count(), delivered, "no delivered line lost");
     assert!(path.exists(), "the undelivered tail stays queued");
@@ -263,8 +266,14 @@ fn a_partial_slice_keeps_a_line_for_a_recipient_outside_it() {
     fs::write(&path, format!("{}\n", line("lead", "child", "status?"))).unwrap();
 
     // Partial pass (complete = false): the line is requeued, not dropped.
-    assert_eq!(drain_maildrops(&root, std::slice::from_ref(&child), false), 0);
-    assert!(path.exists(), "an out-of-subtree line must survive a partial pass");
+    assert_eq!(
+        drain_maildrops(&root, std::slice::from_ref(&child), false),
+        0
+    );
+    assert!(
+        path.exists(),
+        "an out-of-subtree line must survive a partial pass"
+    );
     assert!(
         fs::read_to_string(&path).unwrap().contains("\"status?\""),
         "the queued line is intact"

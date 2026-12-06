@@ -70,10 +70,9 @@ pub(crate) fn readable_workers_from(
     }
     // The snapshot is the caller's, so the walk below never re-lists the
     // registry: it must not sit inside the per-worker loop of `--all` either.
-    let mut allowed: HashSet<String> =
-        worker::subtree_names_from(all, caller, all.len() as u64)?
-            .into_iter()
-            .collect();
+    let mut allowed: HashSet<String> = worker::subtree_names_from(all, caller, all.len() as u64)?
+        .into_iter()
+        .collect();
     allowed.insert(caller.to_string());
     Ok(Some(allowed))
 }

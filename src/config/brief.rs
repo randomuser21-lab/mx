@@ -203,7 +203,10 @@ pub fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
             first = false;
         }};
     }
-    line!(format!("You are mx worker {} working in {}.", vars.name, vars.dir));
+    line!(format!(
+        "You are mx worker {} working in {}.",
+        vars.name, vars.dir
+    ));
     line!("");
     // The capability section is one canonical text, narrowed to this worker's
     // policy: a restricted worker must not read an inventory of tools its next
@@ -228,7 +231,10 @@ pub fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
     line!(objective_block(vars));
     line!("- When your own task is finished, set your status to done and stop.");
     line!("");
-    line!(format!("Project root: {}. mx state: {}/.mx", vars.root, vars.root));
+    line!(format!(
+        "Project root: {}. mx state: {}/.mx",
+        vars.root, vars.root
+    ));
     line!(format!("Working directory: {}.", vars.dir));
     line!(format!(
         "Parent: {}. Orchestrator session: {}.",

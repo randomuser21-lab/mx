@@ -111,7 +111,8 @@ fn status_channel_symlink_and_huge_file_do_not_hang() {
     let status_dir = p.dir.join(".mx/status");
     fs::create_dir_all(&status_dir).unwrap();
     // A symlink to /dev/zero: a plain `read_to_string` by path never reaches EOF.
-    std::os::unix::fs::symlink("/dev/zero", status_dir.join(format!("{}.status", stems[0]))).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", status_dir.join(format!("{}.status", stems[0])))
+        .unwrap();
     // An oversized regular file: past the 4 KiB cap, so it is skipped.
     fs::write(
         status_dir.join(format!("{}.status", stems[1])),
@@ -128,7 +129,13 @@ fn status_channel_symlink_and_huge_file_do_not_hang() {
     );
     let mut command = Command::new(mx());
     command
-        .args(["--root", p.dir.to_str().unwrap(), "worker", "list", "--json"])
+        .args([
+            "--root",
+            p.dir.to_str().unwrap(),
+            "worker",
+            "list",
+            "--json",
+        ])
         .current_dir(&p.dir)
         .env("PATH", path)
         .env("MX_STATE_MODE", "local")

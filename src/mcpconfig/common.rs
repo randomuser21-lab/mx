@@ -172,14 +172,21 @@ pub(crate) fn toml_string(s: &str) -> String {
     out
 }
 
-pub(crate) fn object_get_mut<'a>(items: &'a mut [(String, Json)], key: &str) -> Option<&'a mut Json> {
+pub(crate) fn object_get_mut<'a>(
+    items: &'a mut [(String, Json)],
+    key: &str,
+) -> Option<&'a mut Json> {
     items.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 /// Merge an `mx` server into an `mcpServers` document, keeping every other
 /// server and top-level key. The file is user-owned, so invalid JSON is
 /// reported instead of replaced.
-pub(crate) fn merge_mcp_server(path: &Path, user_level: bool, entry: Json) -> Result<PathBuf, String> {
+pub(crate) fn merge_mcp_server(
+    path: &Path,
+    user_level: bool,
+    entry: Json,
+) -> Result<PathBuf, String> {
     if let Some(dir) = path.parent() {
         crate::util::ensure_dir(dir).map_err(|e| {
             format!(

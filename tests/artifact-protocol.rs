@@ -169,7 +169,6 @@ fn an_artifact_line_is_visible_to_the_mcp_reader() {
     assert!(out.contains("\\n\\n[]"), "second read must be empty: {out}");
 }
 
-
 /// Backward compatibility on the READ side: a result line written by an older
 /// mx has no `artifact` key at all, and the inbox must return it byte-for-byte
 /// the same as any other line. The reader never requires the field, so an old
@@ -186,8 +185,14 @@ fn an_old_result_line_without_an_artifact_reads_back_identically() {
     assert!(ok, "{err}");
     // Exactly one line comes back, and it is the original bytes verbatim.
     assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
-    assert!(out.contains(old), "the old line was not echoed verbatim: {out}");
+    assert!(
+        out.contains(old),
+        "the old line was not echoed verbatim: {out}"
+    );
     assert!(out.contains("legacy report"), "{out}");
     // The absent field stays absent: the reader must not invent an artifact.
-    assert!(!out.contains("artifact"), "an absent artifact was fabricated: {out}");
+    assert!(
+        !out.contains("artifact"),
+        "an absent artifact was fabricated: {out}"
+    );
 }

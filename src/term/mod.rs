@@ -90,7 +90,10 @@ impl Terminal {
         if let Err(e) = stty(&["raw", "-echo", "min", "0", "time", "0"]) {
             crate::log::warning(
                 "term",
-                &format!("cannot enter raw mode (stty failed: {}); tty stays cooked", e),
+                &format!(
+                    "cannot enter raw mode (stty failed: {}); tty stays cooked",
+                    e
+                ),
             );
             return;
         }

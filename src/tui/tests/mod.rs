@@ -129,7 +129,12 @@ fn log_app(lines: usize, size: (usize, usize)) -> App {
     app
 }
 
-fn result_of(name: &str, ok: bool, summary: &str, artifact: &str) -> (String, crate::dashboard::ResultHead) {
+fn result_of(
+    name: &str,
+    ok: bool,
+    summary: &str,
+    artifact: &str,
+) -> (String, crate::dashboard::ResultHead) {
     (
         name.to_string(),
         crate::dashboard::ResultHead {

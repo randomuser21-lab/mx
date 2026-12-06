@@ -1,5 +1,5 @@
-use std::path::PathBuf;
 use super::*;
+use std::path::PathBuf;
 
 /// One team spawn: the workers created, the ones that failed, and — when a
 /// streaming budget stopped the batch early — the ones that never started.
@@ -260,9 +260,7 @@ impl TeamSpec {
 /// Read a team specification from the JSON shape both surfaces accept:
 /// `{"objective":…,"directory":…,"mx_tools":…,"workers":[…]}`
 /// where each worker is `{"name":…,"task":…,"harness":…,"mx_tools":…}`.
-pub fn team_spec_from_json(
-    spec: &crate::registry::Json,
-) -> Result<TeamSpec, String> {
+pub fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSpec, String> {
     let object = spec
         .as_object()
         .ok_or("the team spec must be a JSON object")?;

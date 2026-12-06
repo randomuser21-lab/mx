@@ -1,8 +1,8 @@
+use super::*;
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::util::display_safe;
 use std::path::Path;
-use super::*;
 
 /// Refuse a kill that would close the session this process runs in.
 ///

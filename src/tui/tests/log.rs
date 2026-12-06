@@ -74,8 +74,7 @@ fn the_log_overlay_is_exactly_the_frame_width() {
     // than any terminal. The box clips all of them.
     let mut app = app_with(Screen::Log);
     app.log = vec![
-        "2026-11-15T14:57:06Z error cli \x1b[2J\x1b[31mred\x1b[0m 中文 🚀 tab\there"
-            .to_string(),
+        "2026-11-15T14:57:06Z error cli \x1b[2J\x1b[31mred\x1b[0m 中文 🚀 tab\there".to_string(),
         format!("2026-11-15T14:57:07Z warn tmux {}", "x".repeat(4000)),
         "2026-11-15T14:57:08Z warn cli ❤️ 👨‍👩 🇫🇷".to_string(),
     ];

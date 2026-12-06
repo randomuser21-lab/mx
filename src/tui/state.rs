@@ -52,8 +52,8 @@ pub fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
     // match and every arriving name is already known, which is the case that
     // costs nothing to check; only a registry that gained or lost a record pays
     // the sweep.
-    let unchanged =
-        app.feed.len() == feed.len() && feed.iter().all(|entry| app.feed.contains_key(&*entry.name));
+    let unchanged = app.feed.len() == feed.len()
+        && feed.iter().all(|entry| app.feed.contains_key(&*entry.name));
     if !unchanged {
         let live: HashSet<&str> = feed.iter().map(|entry| &*entry.name).collect();
         app.feed.retain(|name, _| live.contains(name.as_str()));

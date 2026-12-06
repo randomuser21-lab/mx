@@ -59,9 +59,8 @@ fn parse_rows(text: &str, resident: bool) -> Result<Vec<SessionRow>, String> {
         // Canonicalize once here so the per-row comparisons in `row_for`,
         // `merge_rows` and `discover` never touch the filesystem again.
         let session_file_canon = canonical(&session_file);
-        let cwd = std::path::PathBuf::from(
-            field(fields, "cwd").and_then(Json::as_str).unwrap_or(""),
-        );
+        let cwd =
+            std::path::PathBuf::from(field(fields, "cwd").and_then(Json::as_str).unwrap_or(""));
         let cwd_canon = canonical(&cwd);
         rows.push(SessionRow {
             session_id: session_id.to_string(),

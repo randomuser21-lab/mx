@@ -1,6 +1,6 @@
+use super::*;
 use crate::registry::Worker;
 use std::time::Duration;
-use super::*;
 
 /// How long a pane may go without writing before mx calls it stalled.
 ///
@@ -106,7 +106,11 @@ pub(crate) fn set_health(worker: &mut Worker, pane: Option<&Pane>, now: u64) {
 ///
 /// The capture is the only thing that needs a live tmux; the matching itself
 /// is [`diagnose_tail`], kept pure so every branch is unit-testable.
-pub(crate) fn failing_tail(tmux: &dyn crate::backend::Backend, session: &str, command: &str) -> Option<String> {
+pub(crate) fn failing_tail(
+    tmux: &dyn crate::backend::Backend,
+    session: &str,
+    command: &str,
+) -> Option<String> {
     let text = tmux.capture(session, 40).ok()?;
     diagnose_tail(&text, command)
 }
@@ -134,9 +138,7 @@ pub(crate) fn diagnose_tail(text: &str, command: &str) -> Option<String> {
         ));
     }
     if lower.contains("couldn't connect to") || lower.contains("connection refused") {
-        return Some(
-            "the harness cannot reach its provider (connection refused)".to_string(),
-        );
+        return Some("the harness cannot reach its provider (connection refused)".to_string());
     }
     if lower.contains("erofs") || lower.contains("read-only file system") {
         return Some("the harness tried to write to a read-only file system".to_string());

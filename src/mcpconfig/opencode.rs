@@ -179,8 +179,8 @@ pub(crate) fn write_opencode_config(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::setup::setup_in;
+    use super::*;
 
     #[test]
     fn opencode_setup_writes_mcp_servers_with_environment_identity() {

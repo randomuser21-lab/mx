@@ -1,9 +1,9 @@
+use super::*;
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
-use super::*;
 
 /// Per-socket pane liveness snapshot: socket -> session -> is-alive.
 type PaneSnapshot = std::collections::HashMap<String, std::collections::HashMap<Box<str>, Pane>>;

@@ -18,10 +18,13 @@ pub(super) fn draw_new_form(
     if width < FORM_MIN_SIZE.0 || height < FORM_MIN_SIZE.1 {
         let room = width.saturating_sub(4);
         let mut line = Line::new(room);
-        line.push(&[BG_DIM, YELLOW], &format!(
-            "terminal too small for the new-worker form (need {}x{})",
-            FORM_MIN_SIZE.0, FORM_MIN_SIZE.1
-        ));
+        line.push(
+            &[BG_DIM, YELLOW],
+            &format!(
+                "terminal too small for the new-worker form (need {}x{})",
+                FORM_MIN_SIZE.0, FORM_MIN_SIZE.1
+            ),
+        );
         set_overlay_row(frame.rows_mut(), height / 2 - 1, fw, 3, room, line, BG_DIM);
         let mut hint = Line::new(room);
         hint.push(&[BG_DIM, FAINT], "esc cancel");
@@ -156,9 +159,10 @@ pub(super) fn draw_new_form(
     }
 
     let mut actions = Line::new(inner);
-    actions.push(&[
-        FAINT],
-        "tab next   shift-tab back   enter create   esc cancel");
+    actions.push(
+        &[FAINT],
+        "tab next   shift-tab back   enter create   esc cancel",
+    );
     stamp(frame, y + h - 3, actions);
 }
 

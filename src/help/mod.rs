@@ -11,12 +11,12 @@ mod commands;
 mod spawn;
 mod worker;
 
+use commands::LOG_HELP;
 pub(crate) use commands::{
     BACK_HELP, CONFIG_HELP, DASHBOARD_HELP, DOCTOR_HELP, FEEDBACK_HELP, HISTORY_HELP, INIT_HELP,
     INSTALL_HELP, LOCK_HELP, MASTER_HELP, MCP_HELP, MODELS_HELP, OBJECTIVE_HELP,
     ORCHESTRATOR_PROMPT_HELP, ORCHESTRATOR_SKILL_HELP, RESTORE_HELP,
 };
-use commands::LOG_HELP;
 use worker::{WORKER_HELP, WORKER_SUBS};
 
 pub(crate) const HELP: &str = r#"mx — workers in isolated harness sessions
@@ -145,14 +145,16 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("orchestrator-prompt" | "prompt", _) => ORCHESTRATOR_PROMPT_HELP,
         ("orchestrator-skill" | "supervision", _) => ORCHESTRATOR_SKILL_HELP,
         // Top-level alias for a worker subcommand: `mx <alias>`.
-        _ => WORKER_SUBS
-            .iter()
-            .find(|w| match &w.top {
-                TopAliases::No => false,
-                TopAliases::Same => w.worker.contains(&first),
-                TopAliases::Only(aliases) => aliases.contains(&first),
-            })?
-            .page,
+        _ => {
+            WORKER_SUBS
+                .iter()
+                .find(|w| match &w.top {
+                    TopAliases::No => false,
+                    TopAliases::Same => w.worker.contains(&first),
+                    TopAliases::Only(aliases) => aliases.contains(&first),
+                })?
+                .page
+        }
     };
     Some(page.to_string())
 }

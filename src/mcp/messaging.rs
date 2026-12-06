@@ -9,7 +9,10 @@ use super::{Server, WORKER_STATUSES};
 use crate::worker;
 
 impl Server {
-    pub(super) fn message_worker(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+    pub(super) fn message_worker(
+        &self,
+        args: Option<&[(String, Value)]>,
+    ) -> Result<String, String> {
         let name = string_arg(args, "name")?;
         let message = string_arg(args, "message")?;
         // An empty string would just press Enter in the target
@@ -39,7 +42,10 @@ impl Server {
         ))
     }
 
-    pub(super) fn message_parent(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+    pub(super) fn message_parent(
+        &self,
+        args: Option<&[(String, Value)]>,
+    ) -> Result<String, String> {
         let message = string_arg(args, "message")?;
         if message.trim().is_empty() {
             return Err("argument `message` must not be empty".to_string());
@@ -62,7 +68,10 @@ impl Server {
         ))
     }
 
-    pub(super) fn message_children(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+    pub(super) fn message_children(
+        &self,
+        args: Option<&[(String, Value)]>,
+    ) -> Result<String, String> {
         let message = string_arg(args, "message")?;
         if message.trim().is_empty() {
             return Err("argument `message` must not be empty".to_string());
@@ -133,7 +142,10 @@ impl Server {
         Ok(report)
     }
 
-    pub(super) fn message_objective(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+    pub(super) fn message_objective(
+        &self,
+        args: Option<&[(String, Value)]>,
+    ) -> Result<String, String> {
         let message = string_arg(args, "message")?;
         if message.trim().is_empty() {
             return Err("argument `message` must not be empty".to_string());
@@ -182,7 +194,10 @@ impl Server {
         Ok(report)
     }
 
-    pub(super) fn set_worker_status(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+    pub(super) fn set_worker_status(
+        &self,
+        args: Option<&[(String, Value)]>,
+    ) -> Result<String, String> {
         let name = string_arg(args, "name")?;
         // `:self` is enforced against the identity the server was
         // started with, not against a value the worker can send.
@@ -244,7 +259,10 @@ impl Server {
     /// Append one report to the machine-wide feedback box. The context is
     /// whatever the agent chose to include; the identity is mx's, so the human
     /// reading the box knows which worker and project to look at.
-    pub(super) fn report_feedback(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+    pub(super) fn report_feedback(
+        &self,
+        args: Option<&[(String, Value)]>,
+    ) -> Result<String, String> {
         let feedback = string_arg(args, "feedback")?;
         if feedback.trim().is_empty() {
             return Err("argument `feedback` must not be empty".to_string());

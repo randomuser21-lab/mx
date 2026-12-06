@@ -29,6 +29,16 @@ pub(super) fn worker_header(name: &str, harness: &str, status: &str, task: &str)
 
 /// Format a worker report with record fields treated as untrusted display
 /// data. The captured pane is sanitized by the caller.
-pub(super) fn worker_text(name: &str, harness: &str, status: &str, task: &str, output: &str) -> String {
-    format!("{}\n\n{}", worker_header(name, harness, status, task), output)
+pub(super) fn worker_text(
+    name: &str,
+    harness: &str,
+    status: &str,
+    task: &str,
+    output: &str,
+) -> String {
+    format!(
+        "{}\n\n{}",
+        worker_header(name, harness, status, task),
+        output
+    )
 }

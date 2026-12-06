@@ -1,7 +1,7 @@
+use super::*;
 use crate::config::Config;
 use crate::registry::Worker;
 use std::path::Path;
-use super::*;
 
 /// Default re-check interval for a worker whose last turn-failure check was
 /// clean: how long before its pane is captured again looking for a failure.

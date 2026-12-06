@@ -51,12 +51,24 @@ fn inbox_root(tag: &str) -> TempRoot {
 fn append_outbox(w: &Worker, bytes: &[u8]) {
     let path = inbox::outbox_path(w);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
     f.write_all(bytes).unwrap();
 }
 
 fn read_now(root: &Path, w: &Worker) -> Outcome {
-    inbox::read(root, w, &Options { persist: true, ..Default::default() }).unwrap()
+    inbox::read(
+        root,
+        w,
+        &Options {
+            persist: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
 }
 
 // ---- Record parsing -------------------------------------------------------
@@ -183,7 +195,11 @@ fn inbox_misaligned_cursor_resets_with_warning() {
     // Persist a cursor that lands mid-line (offset 1 is inside "abc").
     inbox::cursor_path(&root, &w.name);
     let cursor_file = inbox::cursor_path(&root, "kid");
-    fs::write(&cursor_file, "{\n  \"byte_offset\": 1,\n  \"last_line\": 0\n}\n").unwrap();
+    fs::write(
+        &cursor_file,
+        "{\n  \"byte_offset\": 1,\n  \"last_line\": 0\n}\n",
+    )
+    .unwrap();
     let out = read_now(&root, &w);
     assert!(
         out.warnings.iter().any(|w| w.contains("line boundary")),
@@ -209,11 +225,23 @@ fn messages_malformed_line_reads_as_null() {
     let w = worker(&root, "kid");
     let log = crate::messages::log_path(&root, "kid");
     fs::create_dir_all(log.parent().unwrap()).unwrap();
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .unwrap();
     writeln!(f, "not json at all").unwrap();
     writeln!(f, "{{\"to\":\"kid\",\"text\":\"ok\"}}").unwrap();
     drop(f);
-    let out = crate::messages::read(&root, &w, &Options { persist: true, ..Default::default() }).unwrap();
+    let out = crate::messages::read(
+        &root,
+        &w,
+        &Options {
+            persist: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(out.lines.len(), 2);
     assert_eq!(out.skipped, 1);
     assert!(out.lines[0].parsed.is_none());
@@ -245,10 +273,16 @@ fn sanitize_and_width_never_panic_on_hostile_text() {
         // Width/clip must terminate and stay within budget.
         let _ = util::display_width(case);
         let clipped = util::clip(case, 20);
-        assert!(util::display_width(&clipped) <= 20, "clip overflow: {clipped:?}");
+        assert!(
+            util::display_width(&clipped) <= 20,
+            "clip overflow: {clipped:?}"
+        );
         let mut pushed = String::new();
         util::push_display(&mut pushed, case, 20);
-        assert!(util::display_width(&pushed) <= 20, "push overflow: {pushed:?}");
+        assert!(
+            util::display_width(&pushed) <= 20,
+            "push overflow: {pushed:?}"
+        );
         let _ = util::boundary_at(case, 20);
         let _ = util::cluster_len(case);
     }

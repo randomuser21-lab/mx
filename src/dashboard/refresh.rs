@@ -64,8 +64,8 @@ fn read_result_head(path: &Path) -> Option<ResultHead> {
     let len = meta.len();
     let start = len.saturating_sub(RESULT_TAIL_CAP);
     let mut file = fs::File::open(path).ok()?;
-    use std::io::{Read as _, Seek as _, SeekFrom};
     use std::fs;
+    use std::io::{Read as _, Seek as _, SeekFrom};
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut tail = Vec::with_capacity((len - start) as usize);
     file.take(len - start).read_to_end(&mut tail).ok()?;
@@ -257,15 +257,11 @@ impl RefreshThread {
                             // the recycle channel: a pass that changed nothing
                             // is one more reason to believe the screen is idle.
                             let unchanged = app.workers.len() == old.len()
-                                && app
-                                    .workers
-                                    .iter()
-                                    .zip(old.iter())
-                                    .all(|(a, b)| {
-                                        a.name == b.name
-                                            && a.status == b.status
-                                            && a.updated == b.updated
-                                    });
+                                && app.workers.iter().zip(old.iter()).all(|(a, b)| {
+                                    a.name == b.name
+                                        && a.status == b.status
+                                        && a.updated == b.updated
+                                });
                             if !old.is_empty() {
                                 if let Some(recycle) = recycle {
                                     let _ = recycle.try_send(registry::Listing {
@@ -334,7 +330,10 @@ impl Drop for RefreshThread {
         self.recycle_tx.take();
         if let Some(handle) = self.handle.take() {
             if let Err(e) = handle.join() {
-                log::error("dashboard refresh", &format!("refresh thread panicked: {e:?}"));
+                log::error(
+                    "dashboard refresh",
+                    &format!("refresh thread panicked: {e:?}"),
+                );
             }
         }
     }

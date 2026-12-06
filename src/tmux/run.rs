@@ -73,10 +73,7 @@ fn drive_until(mut child: std::process::Child, timeout: Duration) -> Result<Outp
                 // dashboard), so an un-waited corpse would linger as a zombie
                 // on every timed-out call.
                 let _ = child.wait();
-                return Err(format!(
-                    "tmux timed out after {}s",
-                    timeout.as_secs()
-                ));
+                return Err(format!("tmux timed out after {}s", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {

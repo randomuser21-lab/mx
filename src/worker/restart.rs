@@ -1,9 +1,9 @@
+use super::*;
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::{Path, PathBuf};
-use super::*;
 
 /// What a restart may replace. `None`/`false` keeps the recorded value.
 pub struct RestartOptions {

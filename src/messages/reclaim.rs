@@ -146,8 +146,8 @@ pub(crate) fn skip_to_newline(file: &mut fs::File) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::messages::line;
-    use crate::messages::{log_path, maildrop_path};
     use crate::messages::test_support::{temp_root, worker_in};
+    use crate::messages::{log_path, maildrop_path};
 
     #[test]
     fn a_claim_is_stale_when_its_pid_is_dead_or_too_old() {
@@ -176,10 +176,18 @@ mod tests {
             path.file_name().unwrap().to_string_lossy(),
             dead_pid
         ));
-        fs::write(&claimed, format!("{}\n", line("lead", "child", "from the crash"))).unwrap();
+        fs::write(
+            &claimed,
+            format!("{}\n", line("lead", "child", "from the crash")),
+        )
+        .unwrap();
         // A message queued *after* the crash: the live queue the old code
         // would have overwritten with the stale claim.
-        fs::write(&path, format!("{}\n", line("lead", "child", "after the crash"))).unwrap();
+        fs::write(
+            &path,
+            format!("{}\n", line("lead", "child", "after the crash")),
+        )
+        .unwrap();
 
         // The reclaim folds the stale lines into the live queue, then the
         // pass delivers both: nothing is lost.
@@ -188,7 +196,10 @@ mod tests {
             2
         );
         assert!(!path.exists(), "a fully delivered queue is removed");
-        assert!(!claimed.exists(), "the stale claim is folded in and dropped");
+        assert!(
+            !claimed.exists(),
+            "the stale claim is folded in and dropped"
+        );
         let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
         assert!(log.contains("\"after the crash\""), "{log}");
         assert!(log.contains("\"from the crash\""), "{log}");

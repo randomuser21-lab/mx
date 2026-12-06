@@ -1,5 +1,5 @@
-use super::*;
 use super::count::MAX_DELTA;
+use super::*;
 use crate::inbox;
 use crate::messages;
 use crate::registry::Worker;
@@ -67,7 +67,10 @@ fn an_unchanged_file_keeps_its_count() {
     let first = counter.scan(&tmp, std::slice::from_ref(&w));
     let second = counter.scan(&tmp, &[w]);
     assert_eq!(first[0].lines, second[0].lines, "the count must not drift");
-    assert!(first[0].grew, "the first pass sees the existing line as new");
+    assert!(
+        first[0].grew,
+        "the first pass sees the existing line as new"
+    );
     assert!(!second[0].grew, "an unchanged pass reports no growth");
 }
 
@@ -82,7 +85,10 @@ fn grew_is_true_only_on_the_pass_that_appended() {
     fs::write(&outbox, "one\n").unwrap();
     let mut counter = Counter::default();
     assert!(counter.scan(&tmp, std::slice::from_ref(&w))[0].grew);
-    assert!(!counter.scan(&tmp, std::slice::from_ref(&w))[0].grew, "idle pass grows nothing");
+    assert!(
+        !counter.scan(&tmp, std::slice::from_ref(&w))[0].grew,
+        "idle pass grows nothing"
+    );
 
     use std::io::Write;
     fs::OpenOptions::new()
@@ -91,8 +97,14 @@ fn grew_is_true_only_on_the_pass_that_appended() {
         .unwrap()
         .write_all(b"two\n")
         .unwrap();
-    assert!(counter.scan(&tmp, std::slice::from_ref(&w))[0].grew, "the appended line grows");
-    assert!(!counter.scan(&tmp, std::slice::from_ref(&w))[0].grew, "and only that pass");
+    assert!(
+        counter.scan(&tmp, std::slice::from_ref(&w))[0].grew,
+        "the appended line grows"
+    );
+    assert!(
+        !counter.scan(&tmp, std::slice::from_ref(&w))[0].grew,
+        "and only that pass"
+    );
 }
 
 #[test]
@@ -355,7 +367,11 @@ fn name_churn_at_constant_size_does_not_grow_the_memo() {
         counter.scan(&tmp, std::slice::from_ref(live));
         counter.scan(&tmp, &[live.clone(), fresh]);
     }
-    assert_eq!(counter.counted.len(), 2, "the memo tracks the registry, not history");
+    assert_eq!(
+        counter.counted.len(),
+        2,
+        "the memo tracks the registry, not history"
+    );
 }
 
 /// The scan reuses one scratch `PathBuf` per channel across every worker in a

@@ -34,9 +34,7 @@ pub(crate) fn unquote(v: &str) -> Result<String, String> {
             break;
         }
     }
-    let close = close.ok_or_else(|| {
-        format!("unterminated string (missing closing {})", quote)
-    })?;
+    let close = close.ok_or_else(|| format!("unterminated string (missing closing {})", quote))?;
     if !v[close + 1..].trim().is_empty() {
         return Err("unexpected text after closing quote".to_string());
     }

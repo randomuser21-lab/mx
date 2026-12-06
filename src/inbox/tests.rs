@@ -1,7 +1,7 @@
-use super::*;
 use super::base64::base64_encode;
 use super::cursor::{load_cursor, save_cursor};
 use super::read::CHANNEL_READ_CAP;
+use super::*;
 use crate::registry::Worker;
 use crate::worker::Health;
 use std::fs;

@@ -18,12 +18,7 @@ pub fn log_path(root: &Path, name: &str) -> PathBuf {
 /// (the dashboard's feed scan) allocates no `String` and no second `PathBuf`
 /// per worker. The bytes are exactly [`log_path`]'s.
 pub(crate) fn log_path_into(root: &Path, name: &str, out: &mut PathBuf) {
-    log_path_into_dir(
-        &registry::workers_dir(root),
-        name,
-        &mut String::new(),
-        out,
-    )
+    log_path_into_dir(&registry::workers_dir(root), name, &mut String::new(), out)
 }
 
 /// The `<stem>.messages.jsonl` path component, derived once per worker name.

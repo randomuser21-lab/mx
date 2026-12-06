@@ -251,7 +251,11 @@ pub fn infer_parent(requested: Option<&str>) -> String {
     }
 }
 /// The orchestrator for a spawn that has already listed the registry.
-pub fn orchestrator_session_among(cfg: &Config, tmux: &dyn crate::backend::Backend, known: &[Worker]) -> String {
+pub fn orchestrator_session_among(
+    cfg: &Config,
+    tmux: &dyn crate::backend::Backend,
+    known: &[Worker],
+) -> String {
     if !cfg.general.orchestrator_session.trim().is_empty() {
         return cfg.general.orchestrator_session.trim().to_string();
     }
@@ -265,7 +269,11 @@ pub fn orchestrator_session_for_tui(tmux: &dyn crate::backend::Backend, root: &P
 }
 
 /// The fallbacks both a spawn and the dashboard share.
-pub(crate) fn orchestrator_from_env_or_tmux(cfg: &Config, tmux: &dyn crate::backend::Backend, known: &[Worker]) -> String {
+pub(crate) fn orchestrator_from_env_or_tmux(
+    cfg: &Config,
+    tmux: &dyn crate::backend::Backend,
+    known: &[Worker],
+) -> String {
     // An agent's env carries the orchestrator it was started from. It is more
     // reliable than the current tmux client session, which is whatever the
     // user happens to be looking at (often the dashboard).
@@ -290,7 +298,11 @@ pub(crate) fn orchestrator_from_env_or_tmux(cfg: &Config, tmux: &dyn crate::back
     unmanaged_session(cfg, tmux, known)
 }
 
-pub(crate) fn unmanaged_session(cfg: &Config, tmux: &dyn crate::backend::Backend, known: &[Worker]) -> String {
+pub(crate) fn unmanaged_session(
+    cfg: &Config,
+    tmux: &dyn crate::backend::Backend,
+    known: &[Worker],
+) -> String {
     let prefix = &cfg.general.session_prefix;
     let mut candidates: Vec<String> = tmux
         .sessions()
@@ -453,7 +465,14 @@ esac
         std::fs::set_permissions(&fake, perms).unwrap();
 
         let saved_path = env::var("PATH").ok();
-        env::set_var("PATH", format!("{}:{}", bin.display(), saved_path.clone().unwrap_or_default()));
+        env::set_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                saved_path.clone().unwrap_or_default()
+            ),
+        );
         env::set_var("MX_TMUX_SOCKET", "shared");
         env::set_var("TMUX_PANE", "%7");
 
@@ -467,6 +486,10 @@ esac
         }
         let _ = std::fs::remove_dir_all(&root);
 
-        assert_ne!(got.as_deref(), Some("sibling"), "a spoofed env pane must not resolve to the sibling: {got:?}");
+        assert_ne!(
+            got.as_deref(),
+            Some("sibling"),
+            "a spoofed env pane must not resolve to the sibling: {got:?}"
+        );
     }
 }

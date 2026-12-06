@@ -13,7 +13,10 @@ fn capture_prefers_the_alternate_screen_when_it_holds_more() {
     spawn_one(&p, "main");
     let (ok, out, err) = p.run_env(
         &["capture", "main"],
-        &[("MX_FAKE_PANE", ""), ("MX_FAKE_ALT", "alternate screen content")],
+        &[
+            ("MX_FAKE_PANE", ""),
+            ("MX_FAKE_ALT", "alternate screen content"),
+        ],
     );
     assert!(ok, "{err}");
     assert!(out.contains("alternate screen content"), "{out}");

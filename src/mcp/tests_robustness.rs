@@ -1,6 +1,6 @@
 //! Robustness tests for the MCP server: hostile envelopes must error, not panic.
-use super::*;
 use super::io::read_line;
+use super::*;
 
 /// Hostile JSON-RPC envelopes must get a well-formed error, never a panic.
 #[test]
@@ -19,10 +19,9 @@ fn malformed_requests_never_panic() {
         .contains("-32600"));
     // Object id is malformed, not answered with id:null.
     assert!(server
-        .handle_line(Value::parse(
-            "{\"jsonrpc\":\"2.0\",\"id\":{\"x\":1},\"method\":\"ping\"}"
+        .handle_line(
+            Value::parse("{\"jsonrpc\":\"2.0\",\"id\":{\"x\":1},\"method\":\"ping\"}").ok()
         )
-        .ok())
         .unwrap()
         .contains("-32600"));
     // Wrongly typed tool arguments fail as tool errors, not panics.

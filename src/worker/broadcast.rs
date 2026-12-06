@@ -1,8 +1,8 @@
+use super::*;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
-use super::*;
 
 /// What one broadcast addresses: an objective, or the children of one worker.
 #[derive(Clone, Debug, Default)]
@@ -155,9 +155,10 @@ pub fn broadcast(
         }
         had_live = true;
         let socket = tmux_for(&w).socket;
-        let live = live_panes
-            .get(&socket)
-            .is_some_and(|rows| rows.iter().any(|(session, up)| *up && **session == *w.session));
+        let live = live_panes.get(&socket).is_some_and(|rows| {
+            rows.iter()
+                .any(|(session, up)| *up && **session == *w.session)
+        });
         if !live {
             failed.push(format!("{}: not running", w.name));
         } else {
@@ -202,7 +203,10 @@ pub fn broadcast(
                     };
                     let Some((w, from)) = next else { break };
                     let outcome = send_as(root, &w.name, &from, message);
-                    collected.lock().unwrap_or_else(|e| e.into_inner()).push((w.name.clone(), outcome));
+                    collected
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((w.name.clone(), outcome));
                 });
             }
         });

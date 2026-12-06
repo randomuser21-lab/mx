@@ -142,5 +142,10 @@ pub(crate) fn tree_rows_filtered(
         }
     }
     // Only the visible window `[start, end)` of the shown set needs a row.
-    tree_rows(workers, &index, &last_child, shown[start..end].iter().copied())
+    tree_rows(
+        workers,
+        &index,
+        &last_child,
+        shown[start..end].iter().copied(),
+    )
 }

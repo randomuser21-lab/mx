@@ -7,8 +7,8 @@
 //! the crate reaches through `paint::*` is re-exported here.
 
 use super::*;
-use std::fmt::Write as _;
 pub(super) use crate::util::{display_width, human_age, shorten_path};
+use std::fmt::Write as _;
 
 mod forms;
 mod overlays;
@@ -79,7 +79,9 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
     match &app.screen {
         Screen::Browse => {}
         Screen::New(form) => forms::draw_new_form(&mut frame, app, form, width, height),
-        Screen::ConfirmRestart(name) => forms::draw_restart_confirm(&mut frame, name, width, height),
+        Screen::ConfirmRestart(name) => {
+            forms::draw_restart_confirm(&mut frame, name, width, height)
+        }
         Screen::ConfirmKill(name) => forms::draw_confirm(&mut frame, name, width, height),
         Screen::ConfirmDelete(name) => forms::draw_delete_confirm(&mut frame, name, width, height),
         Screen::Help => overlays::draw_help(&mut frame, width, height),
@@ -95,9 +97,10 @@ fn draw_header(frame: &mut Frame, app: &App, width: usize) {
     let mut left = Line::new(width);
     left.push_data(&[BOLD, ACCENT], "multiplexeur");
     left.push(&[MUTED], "  ");
-    left.push_data(&[
-        MUTED],
-        &shorten_path(&app.root.display().to_string(), width / 3));
+    left.push_data(
+        &[MUTED],
+        &shorten_path(&app.root.display().to_string(), width / 3),
+    );
     // Appended below `Line::finish`, after the width accounting: an embedded
     // escape or newline would reach the terminal verbatim. `display_safe`
     // flattens newlines the way `push_display` does, keeping this row one row.

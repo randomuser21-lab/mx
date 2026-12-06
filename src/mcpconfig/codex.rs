@@ -259,9 +259,9 @@ pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::capabilities::prompt_note;
     use super::super::setup::setup_in;
+    use super::*;
 
     #[test]
     fn codex_setup_inherits_worker_env() {
@@ -486,7 +486,10 @@ hooks = true\n";
         let out = rewrite_codex_config(existing, "\n[mcp_servers.mx]\ncommand = \"mx\"\n", "NOTE");
         assert!(out.contains("[features]"), "{out}");
         assert!(out.contains("hooks = true"), "{out}");
-        assert!(out.contains("developer_instructions_extra = \"keep me\""), "{out}");
+        assert!(
+            out.contains("developer_instructions_extra = \"keep me\""),
+            "{out}"
+        );
         assert!(out.contains("not a real table"), "{out}");
         // Only the freshly written note remains as developer_instructions.
         assert_eq!(out.matches("developer_instructions =").count(), 1, "{out}");

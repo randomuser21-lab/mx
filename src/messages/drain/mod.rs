@@ -240,10 +240,9 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
                     // The recipient may live outside this partial slice: keep
                     // the line queued for the pass that holds it.
                     requeue_bytes(&mut requeue_file, &mut requeued, raw);
-                } else if delivered_bytes
-                    .get(to.as_str())
-                    .is_some_and(|seen| *seen + raw.len() as u64 > crate::messages::append::MESSAGE_LOG_MAX)
-                {
+                } else if delivered_bytes.get(to.as_str()).is_some_and(|seen| {
+                    *seen + raw.len() as u64 > crate::messages::append::MESSAGE_LOG_MAX
+                }) {
                     // This recipient's log would rotate a second time in this
                     // pass, overwriting `.1` and losing lines delivered earlier
                     // in the same pass: requeue the line for the next pass.
@@ -285,7 +284,9 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
         // copy. `io::copy` streams in fixed chunks, so the tail never lands in
         // memory whole either.
         let unread = size > offset;
-        if requeued && unread && read_tail
+        if requeued
+            && unread
+            && read_tail
             && (file.seek(std::io::SeekFrom::Start(offset)).is_err()
                 || std::io::copy(&mut file, &mut requeue_file).is_err())
         {
@@ -298,7 +299,10 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
         // failure cannot leave a partial subset behind for a later reclaim to
         // duplicate.
         if requeued {
-            let empty = requeue_file.metadata().map(|m| m.len() == 0).unwrap_or(true);
+            let empty = requeue_file
+                .metadata()
+                .map(|m| m.len() == 0)
+                .unwrap_or(true);
             drop(requeue_file);
             if empty {
                 let _ = fs::remove_file(&requeue_tmp);
@@ -312,7 +316,13 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
         if !requeued {
             // The requeue could not be published. Recover the on-disk state so
             // a later reclaim cannot re-deliver lines already sent this pass.
-            recover_after_failed_publish(&claimed, &requeue_tmp, &path, &worker.name, delivered_here);
+            recover_after_failed_publish(
+                &claimed,
+                &requeue_tmp,
+                &path,
+                &worker.name,
+                delivered_here,
+            );
         }
     }
     delivered

@@ -99,7 +99,12 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     )
 }
 
-fn recount(path: &Path, previous: Counted, id: Option<(u64, u64)>, mut cost: Cost) -> (Counted, Cost) {
+fn recount(
+    path: &Path,
+    previous: Counted,
+    id: Option<(u64, u64)>,
+    mut cost: Cost,
+) -> (Counted, Cost) {
     // A failed open or read must not be memoised: caching `len` with zero
     // lines would hide the worker's unread badge until the file grew again.
     let Ok(file) = fs::File::open(path) else {

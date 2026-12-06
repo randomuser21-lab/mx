@@ -93,7 +93,10 @@ fn doctor_reports_mcp_ok_and_missing_skipped() {
     assert!(ok, "{err}");
     assert!(out.contains("mcp         pi       ok"), "{out}");
     assert!(!out.contains("mcp         pi       unwired"), "{out}");
-    assert!(out.contains("mcp         nope     missing (skipped)"), "{out}");
+    assert!(
+        out.contains("mcp         nope     missing (skipped)"),
+        "{out}"
+    );
 }
 
 /// A pre-2.4 tmux still runs but mis-delivers bracketed paste and reports no

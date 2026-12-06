@@ -338,13 +338,16 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
         other => {
             // An external `mx-<verb>` on PATH is the last extension point.
             if let Some(bin) = util::which(&format!("mx-{}", other)) {
-                let status = std::process::Command::new(bin).args(tail).status().map_err(|e| {
-                    format!(
-                        "could not run `mx-{}`: {}",
-                        util::display_safe(other, false),
-                        util::display_safe(&e.to_string(), false)
-                    )
-                })?;
+                let status = std::process::Command::new(bin)
+                    .args(tail)
+                    .status()
+                    .map_err(|e| {
+                        format!(
+                            "could not run `mx-{}`: {}",
+                            util::display_safe(other, false),
+                            util::display_safe(&e.to_string(), false)
+                        )
+                    })?;
                 return Ok(status.code().unwrap_or(1));
             }
             Err(format!(

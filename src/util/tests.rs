@@ -157,8 +157,7 @@ const TRICKY: &[&str] = &[
 fn reference_cluster(chars: &[char], i: usize) -> (usize, usize) {
     let cp = chars[i] as u32;
     if (0x1f1e6..=0x1f1ff).contains(&cp) {
-        let paired =
-            chars.len() > i + 1 && (0x1f1e6..=0x1f1ff).contains(&(chars[i + 1] as u32));
+        let paired = chars.len() > i + 1 && (0x1f1e6..=0x1f1ff).contains(&(chars[i + 1] as u32));
         return (2, if paired { 2 } else { 1 });
     }
     let mut w = char_width(chars[i]);

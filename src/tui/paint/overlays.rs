@@ -51,9 +51,10 @@ pub(super) fn draw_log(frame: &mut Frame, app: &App, width: usize, height: usize
         // fits while the box is taller than its minimum.
         if h > 6 {
             let mut hint = Line::new(iw);
-            hint.push(&[
-                FAINT],
-                "mx writes failures and warnings here as they happen.");
+            hint.push(
+                &[FAINT],
+                "mx writes failures and warnings here as they happen.",
+            );
             set_box_row(frame.rows_mut(), y + 3, fw, x, w, hint);
         }
     } else {

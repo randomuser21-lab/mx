@@ -644,9 +644,6 @@ fn unharnessed_spawn_bakes_identity_and_resumes_its_session() {
     );
 }
 
-
-
-
 /// The positive counterpart to the missing-harness test: a harness whose binary
 /// IS on PATH is reported `ready`, not `missing`. A regression that marked every
 /// harness `missing` would still pass the missing-only test; this one fails it.
@@ -677,8 +674,14 @@ fn mcp_install_reports_a_present_harness_ready() {
         .lines()
         .find(|l| l.contains("codex"))
         .unwrap_or_else(|| panic!("no codex line in output: {out}"));
-    assert!(!codex_line.contains("missing"), "a present harness was reported missing: {codex_line}");
-    assert!(codex_line.contains("ready"), "a present harness was not reported ready: {codex_line}");
+    assert!(
+        !codex_line.contains("missing"),
+        "a present harness was reported missing: {codex_line}"
+    );
+    assert!(
+        codex_line.contains("ready"),
+        "a present harness was not reported ready: {codex_line}"
+    );
 }
 
 /// `mx init` repairs an invalid config by backing it up first. When the copy

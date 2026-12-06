@@ -84,11 +84,7 @@ fn build_index(rows: &[SessionRow]) -> HashMap<IdentityKey, usize> {
 
 impl Snapshot {
     /// Assemble a snapshot from finished rows, building the identity index.
-    pub(crate) fn new(
-        rows: Vec<SessionRow>,
-        error: Option<String>,
-        resident_ready: bool,
-    ) -> Self {
+    pub(crate) fn new(rows: Vec<SessionRow>, error: Option<String>, resident_ready: bool) -> Self {
         let index = build_index(&rows);
         Self {
             rows,

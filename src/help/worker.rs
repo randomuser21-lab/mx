@@ -356,22 +356,94 @@ pub(crate) struct WorkerSub {
 /// `top` says which of those also work as a bare `mx <alias>`; `page` is the
 /// help text.
 pub(crate) const WORKER_SUBS: &[WorkerSub] = &[
-    WorkerSub { worker: &["spawn", "new", "start"], top: super::TopAliases::Only(&["spawn", "new"]), page: super::spawn::WORKER_SPAWN_HELP },
-    WorkerSub { worker: &["spawn-team", "spawn_team", "team"], top: super::TopAliases::No, page: super::spawn::WORKER_SPAWN_TEAM_HELP },
-    WorkerSub { worker: &["list", "ls"], top: super::TopAliases::Same, page: WORKER_LIST_HELP },
-    WorkerSub { worker: &["children"], top: super::TopAliases::No, page: WORKER_CHILDREN_HELP },
-    WorkerSub { worker: &["open", "attach", "go"], top: super::TopAliases::Same, page: WORKER_OPEN_HELP },
-    WorkerSub { worker: &["send", "message"], top: super::TopAliases::Same, page: WORKER_SEND_HELP },
-    WorkerSub { worker: &["capture", "tail", "read"], top: super::TopAliases::Same, page: WORKER_CAPTURE_HELP },
-    WorkerSub { worker: &["inbox"], top: super::TopAliases::No, page: WORKER_INBOX_HELP },
-    WorkerSub { worker: &["messages"], top: super::TopAliases::No, page: WORKER_MESSAGES_HELP },
-    WorkerSub { worker: &["broadcast"], top: super::TopAliases::No, page: WORKER_BROADCAST_HELP },
-    WorkerSub { worker: &["status"], top: super::TopAliases::Same, page: WORKER_STATUS_HELP },
-    WorkerSub { worker: &["submit-result", "submit_result", "submit"], top: super::TopAliases::No, page: WORKER_SUBMIT_HELP },
-    WorkerSub { worker: &["wait"], top: super::TopAliases::Same, page: WORKER_WAIT_HELP },
-    WorkerSub { worker: &["restart"], top: super::TopAliases::Same, page: WORKER_RESTART_HELP },
-    WorkerSub { worker: &["kill", "rm", "delete"], top: super::TopAliases::Same, page: WORKER_KILL_HELP },
-    WorkerSub { worker: &["prune"], top: super::TopAliases::No, page: WORKER_PRUNE_HELP },
-    WorkerSub { worker: &["approve"], top: super::TopAliases::No, page: WORKER_APPROVE_HELP },
-    WorkerSub { worker: &["deny"], top: super::TopAliases::No, page: WORKER_APPROVE_HELP },
+    WorkerSub {
+        worker: &["spawn", "new", "start"],
+        top: super::TopAliases::Only(&["spawn", "new"]),
+        page: super::spawn::WORKER_SPAWN_HELP,
+    },
+    WorkerSub {
+        worker: &["spawn-team", "spawn_team", "team"],
+        top: super::TopAliases::No,
+        page: super::spawn::WORKER_SPAWN_TEAM_HELP,
+    },
+    WorkerSub {
+        worker: &["list", "ls"],
+        top: super::TopAliases::Same,
+        page: WORKER_LIST_HELP,
+    },
+    WorkerSub {
+        worker: &["children"],
+        top: super::TopAliases::No,
+        page: WORKER_CHILDREN_HELP,
+    },
+    WorkerSub {
+        worker: &["open", "attach", "go"],
+        top: super::TopAliases::Same,
+        page: WORKER_OPEN_HELP,
+    },
+    WorkerSub {
+        worker: &["send", "message"],
+        top: super::TopAliases::Same,
+        page: WORKER_SEND_HELP,
+    },
+    WorkerSub {
+        worker: &["capture", "tail", "read"],
+        top: super::TopAliases::Same,
+        page: WORKER_CAPTURE_HELP,
+    },
+    WorkerSub {
+        worker: &["inbox"],
+        top: super::TopAliases::No,
+        page: WORKER_INBOX_HELP,
+    },
+    WorkerSub {
+        worker: &["messages"],
+        top: super::TopAliases::No,
+        page: WORKER_MESSAGES_HELP,
+    },
+    WorkerSub {
+        worker: &["broadcast"],
+        top: super::TopAliases::No,
+        page: WORKER_BROADCAST_HELP,
+    },
+    WorkerSub {
+        worker: &["status"],
+        top: super::TopAliases::Same,
+        page: WORKER_STATUS_HELP,
+    },
+    WorkerSub {
+        worker: &["submit-result", "submit_result", "submit"],
+        top: super::TopAliases::No,
+        page: WORKER_SUBMIT_HELP,
+    },
+    WorkerSub {
+        worker: &["wait"],
+        top: super::TopAliases::Same,
+        page: WORKER_WAIT_HELP,
+    },
+    WorkerSub {
+        worker: &["restart"],
+        top: super::TopAliases::Same,
+        page: WORKER_RESTART_HELP,
+    },
+    WorkerSub {
+        worker: &["kill", "rm", "delete"],
+        top: super::TopAliases::Same,
+        page: WORKER_KILL_HELP,
+    },
+    WorkerSub {
+        worker: &["prune"],
+        top: super::TopAliases::No,
+        page: WORKER_PRUNE_HELP,
+    },
+    WorkerSub {
+        worker: &["approve"],
+        top: super::TopAliases::No,
+        page: WORKER_APPROVE_HELP,
+    },
+    WorkerSub {
+        worker: &["deny"],
+        top: super::TopAliases::No,
+        page: WORKER_APPROVE_HELP,
+    },
 ];

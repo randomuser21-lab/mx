@@ -1,8 +1,8 @@
+use super::*;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
-use super::*;
 
 pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, String> {
     const ALLOWED: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];

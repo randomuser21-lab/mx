@@ -89,7 +89,10 @@ where
 /// legacy directory is skipped.
 pub(crate) fn record_paths(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut out = Vec::new();
-    for (index, dir) in [workers_dir(root), legacy_agents_dir(root)].iter().enumerate() {
+    for (index, dir) in [workers_dir(root), legacy_agents_dir(root)]
+        .iter()
+        .enumerate()
+    {
         if !dir.exists() {
             continue;
         }

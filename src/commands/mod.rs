@@ -47,11 +47,7 @@ use std::path::Path;
 /// output, `]`. The trailing newline and the flush are the caller's job (a bare
 /// newline for a top-level array, `}`/`]}` when the array is wrapped in an
 /// object), so the byte stream stays exactly what each command wrote before.
-fn write_json_array<W, T, F>(
-    out: &mut W,
-    items: &[T],
-    mut write_item: F,
-) -> std::io::Result<()>
+fn write_json_array<W, T, F>(out: &mut W, items: &[T], mut write_item: F) -> std::io::Result<()>
 where
     W: Write,
     F: FnMut(&mut W, &T) -> std::io::Result<()>,

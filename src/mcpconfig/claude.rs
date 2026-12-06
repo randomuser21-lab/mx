@@ -125,8 +125,8 @@ pub(crate) fn merge_mcp_servers_json(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::setup::setup_in;
+    use super::*;
 
     #[test]
     fn claude_gets_a_per_worker_config_and_strict_tools() {

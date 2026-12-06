@@ -95,8 +95,7 @@ fn orchestrator_instructions_point_at_the_supervision_skill() {
 
 #[test]
 fn supervision_skill_is_discoverable_and_names_real_tools() {
-    const SKILL: &str =
-        include_str!("../../../.opencode/skills/orchestrator-supervision/SKILL.md");
+    const SKILL: &str = include_str!("../../../.opencode/skills/orchestrator-supervision/SKILL.md");
     assert!(SKILL.starts_with("---\n"), "skill needs YAML frontmatter");
     assert!(
         SKILL.contains("description:"),

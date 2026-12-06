@@ -83,7 +83,10 @@ fn returning_from_a_worker_repaints_every_row() {
     for name in names {
         assert!(after.contains(name), "row for {name} missing: {after:?}");
     }
-    assert!(after.contains("j/k"), "key bar missing after resume: {after:?}");
+    assert!(
+        after.contains("j/k"),
+        "key bar missing after resume: {after:?}"
+    );
     assert!(
         after.matches(";1H").count() >= 20,
         "a complete 24-row frame must be repainted, got {} rows: {after:?}",

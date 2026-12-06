@@ -1,10 +1,10 @@
+use super::*;
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
 use std::time::Duration;
-use super::*;
 
 /// Create the session for a record that is already saved.
 ///
@@ -265,7 +265,11 @@ pub(crate) fn deliver_task_by_keys(
 /// last non-empty line is checked: a wrapped long prompt keeps its last
 /// characters at the cursor, while free-pi rotates an ad and a credit counter
 /// elsewhere on the screen.
-pub(crate) fn composer_holds(tmux: &dyn crate::backend::Backend, session: &str, payload: &str) -> bool {
+pub(crate) fn composer_holds(
+    tmux: &dyn crate::backend::Backend,
+    session: &str,
+    payload: &str,
+) -> bool {
     let tail = task_tail(payload);
     if tail.trim().is_empty() {
         return false;
@@ -334,7 +338,11 @@ pub(crate) fn collapse_to_one_line(text: &str) -> String {
 /// Wait until the pane stops changing, so the paste is fully applied before the
 /// Enter is sent. Bounded: a harness that animates forever must not hold the
 /// spawn.
-pub(crate) fn wait_for_pane_quiet(tmux: &dyn crate::backend::Backend, session: &str, cap: std::time::Duration) {
+pub(crate) fn wait_for_pane_quiet(
+    tmux: &dyn crate::backend::Backend,
+    session: &str,
+    cap: std::time::Duration,
+) {
     let started = std::time::Instant::now();
     let mut previous = String::new();
     while started.elapsed() < cap {

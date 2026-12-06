@@ -202,7 +202,10 @@ fn restart_reuses_the_accent_folded_session() {
         log.matches("new-session -d -s mx-cafe").count() >= 2,
         "{log}"
     );
-    assert!(!log.contains("mx-cafe-"), "restart hashed the session: {log}");
+    assert!(
+        !log.contains("mx-cafe-"),
+        "restart hashed the session: {log}"
+    );
 }
 
 #[test]
@@ -896,11 +899,17 @@ fn restore_skips_error_and_denied_records() {
     }
     let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
     for name in ["mx-err", "mx-den", "mx-kil", "mx-don"] {
-        assert!(!sessions.contains(name), "restore spawned {name}: {sessions}");
+        assert!(
+            !sessions.contains(name),
+            "restore spawned {name}: {sessions}"
+        );
     }
 
     // The running record is the control: restore still respawns a live worker.
-    assert!(out.contains("run"), "restore skipped the running worker: {out}");
+    assert!(
+        out.contains("run"),
+        "restore skipped the running worker: {out}"
+    );
     let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
     assert!(sessions.contains("mx-run"), "{sessions}");
 }
@@ -1210,7 +1219,10 @@ fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
     // rejected outright by config::normalize.
     let mut text = fs::read_to_string(&config).unwrap();
     text = text.replace("[harnesses.claude]", "[harnesses.claude]\nenabled = false");
-    text = text.replace("default_harness = \"claude\"", "default_harness = \"codex\"");
+    text = text.replace(
+        "default_harness = \"claude\"",
+        "default_harness = \"codex\"",
+    );
     fs::write(&config, text).unwrap();
     let (ok, out, err) = p.run(&["doctor"]);
     assert!(ok || !err.is_empty());
@@ -1523,8 +1535,11 @@ fn idle_timeout_surfaces_a_stuck_worker_as_waiting() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs())
-        .to_string();
-    let (_, out, err) = p.run_env(&["worker", "list", "--json"], &[("MX_FAKE_ACTIVITY", &fresh)]);
+    .to_string();
+    let (_, out, err) = p.run_env(
+        &["worker", "list", "--json"],
+        &[("MX_FAKE_ACTIVITY", &fresh)],
+    );
     assert!(out.contains("\"idle\":false"), "{out} {err}");
 
     // Re-run with the pane reporting activity from the distant past, so the
@@ -1689,8 +1704,10 @@ fn kill_force_closes_the_callers_own_session() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "solo", "--task", "x"]);
     assert!(ok, "{err}");
-    let (ok, out, err) =
-        p.run_env(&["worker", "kill", "solo", "--force"], &[("MX_WORKER", "solo")]);
+    let (ok, out, err) = p.run_env(
+        &["worker", "kill", "solo", "--force"],
+        &[("MX_WORKER", "solo")],
+    );
     assert!(ok, "{err}");
     assert!(out.contains("solo closed"), "{out}");
     assert!(p.logged().contains("kill-session"), "{}", p.logged());
@@ -1979,8 +1996,14 @@ prompt = "{task}"
     assert!(out.contains("live"), "{out}");
     assert!(out.contains("sender"), "{out}");
     // Fail-soft: the killed and the done records are terminal, never respawned.
-    assert!(!out.contains("main"), "restore recreated the killed worker: {out}");
-    assert!(!out.contains("donew"), "restore recreated the done worker: {out}");
+    assert!(
+        !out.contains("main"),
+        "restore recreated the killed worker: {out}"
+    );
+    assert!(
+        !out.contains("donew"),
+        "restore recreated the done worker: {out}"
+    );
     let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
     assert!(sessions.contains("mx-live"), "{sessions}");
     assert!(sessions.contains("mx-sender"), "{sessions}");

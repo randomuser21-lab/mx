@@ -156,8 +156,7 @@ impl HarnessKind {
 /// source. Warn once per name per process, because `from_name` runs for every
 /// worker of every list.
 fn warn_undeclared_alias(name: &str, kind: HarnessKind) {
-    static SEEN: LazyLock<Mutex<HashSet<String>>> =
-        LazyLock::new(|| Mutex::new(HashSet::new()));
+    static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
     let Ok(mut seen) = SEEN.lock() else {
         return;
     };

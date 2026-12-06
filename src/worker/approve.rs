@@ -1,9 +1,9 @@
+use super::*;
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::{display_safe, project_state_dir};
 use std::path::{Path, PathBuf};
-use super::*;
 
 /// `mx worker approve NAME`: launch a worker that was spawned with `--approve`.
 ///

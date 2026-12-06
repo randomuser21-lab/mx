@@ -1,17 +1,21 @@
+use super::*;
 use crate::backend::Backend;
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
-use super::*;
 
 /// The two name collisions a spawn refuses, over one registry snapshot.
 ///
 /// The spawn body runs this twice: on the snapshot the caller listed, and
 /// again under the lock once the mcp hook has run outside it, so the
 /// check-then-create sequence stays one transaction.
-pub(crate) fn check_spawn_collisions(existing: &[Worker], name: &str, session: &str) -> Result<(), String> {
+pub(crate) fn check_spawn_collisions(
+    existing: &[Worker],
+    name: &str,
+    session: &str,
+) -> Result<(), String> {
     if existing.iter().any(|a| &*a.name == name) {
         return Err(format!("worker `{}` already exists", name));
     }
@@ -269,7 +273,9 @@ pub(crate) fn spawn_with_existing(
     // harness process and can block for seconds, which used to queue every
     // other registry writer behind the slowest spawn.
     drop(lock);
-    start_session(root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent)?;
+    start_session(
+        root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent,
+    )?;
     let mut warnings = post_session_warnings(
         cfg,
         tmux,

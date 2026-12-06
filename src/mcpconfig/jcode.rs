@@ -33,8 +33,8 @@ pub(crate) fn jcode_setup(ctx: &HarnessCtx) -> Result<McpSetup, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::setup::setup_in;
+    use super::*;
 
     #[test]
     fn jcode_setup_writes_the_project_file_and_leaves_identity_to_env() {

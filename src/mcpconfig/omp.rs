@@ -94,7 +94,10 @@ pub(crate) fn extension_fingerprint() -> String {
                 include_str!("../../tools/mx-omp.ts"),
                 capability_rule_paragraph()
             );
-            format!("// mx-extension-schema: {:016x}", crate::util::fnv1a(&seeded))
+            format!(
+                "// mx-extension-schema: {:016x}",
+                crate::util::fnv1a(&seeded)
+            )
         })
         .clone()
 }

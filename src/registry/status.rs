@@ -2,9 +2,7 @@ use super::lock::{lock, workers_dir};
 use super::record::Worker;
 use super::record_io::{file_stem, file_stem_into, read_worker};
 use super::write::to_json;
-use crate::util::{
-    atomic_write_durable, display_safe, ensure_dir, now_secs, project_state_dir,
-};
+use crate::util::{atomic_write_durable, display_safe, ensure_dir, now_secs, project_state_dir};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;

@@ -1,8 +1,8 @@
+use super::*;
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::util::display_safe;
 use std::path::{Path, PathBuf};
-use super::*;
 
 /// Poll the shared Prime daemon for the session this worker just created.
 /// Discovery is bounded to ten seconds. Ambiguity is not resolved by picking a

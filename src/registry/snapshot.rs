@@ -362,7 +362,10 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
     // needs.
     let steady = total == frozen && ranked.len() == total;
     let mut workers: Vec<Worker> = if steady {
-        slots.into_iter().map(|slot| slot.expect("a filled slot")).collect()
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("a filled slot"))
+            .collect()
     } else {
         // Rank of each slot in that index space, or `None` for a previous slot
         // whose file is gone this pass (it must not be emitted). Every file the
@@ -384,7 +387,11 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
         for at in 0..total {
             if let Some(rank) = rank_of[at] {
                 best.entry(name_of[at])
-                    .and_modify(|b| if rank > *b { *b = rank })
+                    .and_modify(|b| {
+                        if rank > *b {
+                            *b = rank
+                        }
+                    })
                     .or_insert(rank);
             }
         }

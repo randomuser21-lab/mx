@@ -79,8 +79,8 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
             }
             continue;
         }
-        let (key, value) = assignment
-            .ok_or_else(|| format!("line {}: expected key = value", line_no))?;
+        let (key, value) =
+            assignment.ok_or_else(|| format!("line {}: expected key = value", line_no))?;
         if value.trim_start().starts_with('[') && bracket_depth(value) > 0 {
             // The only allocation left on this path: a multi-line array joins
             // its lines into one buffer until the brackets balance.

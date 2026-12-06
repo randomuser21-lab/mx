@@ -51,7 +51,9 @@ pub fn atomic_write_durable(path: &Path, content: &str, durable: bool) -> std::i
             // A 0600 file (provider keys live in some of these) must not widen
             // to 0644 just because mx rewrote it. Only correct the mode when the
             // created file (after umask) actually differs from the target's.
-            let created = fs::metadata(&tmp).map(|m| m.permissions().mode()).unwrap_or(0);
+            let created = fs::metadata(&tmp)
+                .map(|m| m.permissions().mode())
+                .unwrap_or(0);
             if created & 0o7777 != mode.mode() & 0o7777 {
                 fs::set_permissions(&tmp, mode.clone())?;
             }

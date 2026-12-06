@@ -345,8 +345,7 @@ fn jcode_falls_back_to_a_per_worker_directory_when_sun_path_overflows() {
         socket.display()
     );
     assert!(
-        socket.starts_with(std::env::temp_dir())
-            || socket.starts_with(crate::util::runtime_dir()),
+        socket.starts_with(std::env::temp_dir()) || socket.starts_with(crate::util::runtime_dir()),
         "{} is not under a runtime directory",
         socket.display()
     );

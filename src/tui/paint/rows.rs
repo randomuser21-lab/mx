@@ -146,13 +146,14 @@ fn draw_workers_title(
     let teams = objective_count(app);
     if teams > 0 {
         title.push(&[FAINT], &format!("  ·  {}", teams));
-        title.push(&[
-            FAINT],
+        title.push(
+            &[FAINT],
             if teams == 1 {
                 " objective"
             } else {
                 " objectives"
-            });
+            },
+        );
     }
     // The active-filter cue: what is typed and how many rows still match.
     if let Some(shown) = shown {
@@ -311,14 +312,14 @@ fn draw_workers_row(
                     line.push_data(&[SEL_BG, FAINT], &head.artifact);
                 }
             }
-            None => line.push_data(&[
-                SEL_BG,
-                FAINT],
+            None => line.push_data(
+                &[SEL_BG, FAINT],
                 if first.trim().is_empty() {
                     "waiting for input"
                 } else {
                     first
-                }),
+                },
+            ),
         }
         put_row(rows, next, line);
         next += 1;

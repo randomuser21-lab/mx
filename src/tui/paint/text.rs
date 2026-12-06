@@ -54,8 +54,7 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
                 let mut rest = word;
                 while !rest.is_empty() {
                     let budget = width.saturating_sub(used).max(1);
-                    let (mut cut, mut cut_w) =
-                        crate::util::boundary_at_with_width(rest, budget);
+                    let (mut cut, mut cut_w) = crate::util::boundary_at_with_width(rest, budget);
                     if cut == 0 {
                         if used > indent_w {
                             out.push(std::mem::take(&mut line));

@@ -35,7 +35,8 @@ pub(crate) fn outbox_path_into(name: &str, dir: &Path) -> PathBuf {
 /// one scratch `PathBuf` instead of allocating a fresh one per worker. The
 /// bytes are exactly [`outbox_path_into`]'s.
 pub(crate) fn outbox_path_into_buf(name: &str, dir: &Path, out: &mut PathBuf) {
-    let component = if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+    let component = if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\'])
+    {
         std::borrow::Cow::Owned(crate::registry::file_stem(name))
     } else {
         std::borrow::Cow::Borrowed(name)
