@@ -41,18 +41,19 @@ pub struct PaneInfo {
 /// exercises through `dyn` today: some methods are still reached on the
 /// concrete `tmux::Tmux` at the edges (the CLI, the MCP server, the
 /// dashboard). They are part of the seam, not dead weight — a second backend
-/// has to answer all of them — so the unused-method warning is silenced here
-/// rather than by deleting contract methods or contorting call sites.
-#[allow(dead_code)]
+/// has to answer all of them — so the few unused ones carry a per-method
+/// `#[allow(dead_code)]` rather than silencing the whole trait.
 pub trait Backend: Send + Sync {
     /// The server this handle talks to. Empty means the legacy shared server.
     fn socket(&self) -> &str;
 
     /// True when the backend binary or socket can be reached at all.
+    #[allow(dead_code)]
     fn available(&self) -> bool;
 
     // --- sessions
 
+    #[allow(dead_code)]
     fn has_session(&self, name: &str) -> bool;
 
     /// Like [`Backend::has_session`], but reports transport failures instead
@@ -61,6 +62,7 @@ pub trait Backend: Send + Sync {
     fn session_state(&self, name: &str) -> Result<bool, String>;
 
     /// True while the session exists and at least one pane is alive.
+    #[allow(dead_code)]
     fn session_live(&self, name: &str) -> bool;
 
     fn new_session(
@@ -77,45 +79,57 @@ pub trait Backend: Send + Sync {
 
     /// Every pane on the server as `(session, pane)`, with the liveness
     /// columns the status pass needs. One call for the whole server.
+    #[allow(dead_code)]
     fn panes_state(&self) -> Result<Vec<(String, PaneInfo)>, String>;
 
     /// Every pane as `(tty, session)`, for caller identity.
+    #[allow(dead_code)]
     fn pane_ttys(&self) -> Option<Vec<(String, String)>>;
 
     // --- the pane
 
     fn capture(&self, session: &str, lines: usize) -> Result<String, String>;
 
+    #[allow(dead_code)]
     fn send_text(&self, session: &str, text: &str) -> Result<(), String>;
 
     /// Type without submitting. A newline is pasted as one bracketed block.
+    #[allow(dead_code)]
     fn type_text(&self, session: &str, text: &str) -> Result<(), String>;
 
     fn press_enter(&self, session: &str) -> Result<(), String>;
 
+    #[allow(dead_code)]
     fn send_key(&self, session: &str, key: Key) -> Result<(), String>;
 
     /// Best-effort: some harnesses warn that modified Enter is lost without
     /// it, and older servers reject the option.
+    #[allow(dead_code)]
     fn enable_extended_keys(&self, session: &str);
 
     // --- attaching
 
+    #[allow(dead_code)]
     fn attach(&self, session: &str) -> Result<(), String>;
 
+    #[allow(dead_code)]
     fn switch_client(&self, session: &str) -> Result<(), String>;
 
     fn current_session(&self) -> Option<String>;
 
+    #[allow(dead_code)]
     fn current_client_tty(&self) -> Option<String>;
 
     // --- presentation and identity
 
     /// Set the session's status line fragment. Assigns, never appends.
+    #[allow(dead_code)]
     fn set_status_hint(&self, session: &str, text: &str);
 
+    #[allow(dead_code)]
     fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String>;
 
     /// Expand one format string for a pane, e.g. `#{session_name}`.
+    #[allow(dead_code)]
     fn display_message(&self, pane: &str, format: &str) -> Option<String>;
 }
