@@ -5,10 +5,14 @@
 //! appended by the worker. `mx worker inbox` returns the complete
 //! lines that appeared since the last read and remembers where it stopped in
 //! a cursor file under the project state dir, so a crash or a restart never
-//! loses or duplicates a message it already returned. The outbox is
-//! append-only: `mx worker submit-result` adds one line, and nothing here ever
-//! truncates or deletes the file, because the cursor is what records how much
-//! of it has been read.
+//! loses a message it already returned. Delivery is at-least-once: the cursor
+//! read-modify-write is serialized by the project lock, but the file scan is
+//! lock-free, so two consumers reading the same worker at once can both load the
+//! same cursor and both return the same lines. The cursor itself is monotone
+//! (it never rewinds), so a slow reader finishing late cannot replay lines a
+//! faster one already consumed. The outbox is append-only: `mx worker
+//! submit-result` adds one line, and nothing here ever truncates or deletes the
+//! file, because the cursor is what records how much of it has been read.
 use crate::registry::{self, Json, Worker};
 use crate::util::{atomic_write, display_safe, ensure_dir};
 use std::fs;
@@ -21,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The persisted file stores the fields under their long names
 /// (`byte_offset`, `last_line`); `encode`/`decode` turn a cursor into the
 /// opaque base64 value that `--json` prints and `--since` accepts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cursor {
     /// Bytes consumed in OUTBOX.jsonl.
     pub byte_offset: u64,
@@ -539,6 +543,11 @@ pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, 
 /// is an empty read rather than an error, and `persist` moves the cursor
 /// file under the project lock. `label` names the channel in the
 /// unreadable-cursor warning.
+///
+/// Delivery is at-least-once: only the cursor load and save are serialized by
+/// the project lock, while the scan runs lock-free, so concurrent consumers can
+/// both read the same lines. The save is monotone (see `save_cursor`), so the
+/// persisted cursor never rewinds and a slow reader cannot cause a replay.
 pub(crate) fn read_channel(
     root: &Path,
     read: &Path,
@@ -862,6 +871,15 @@ fn parse_cursor_file(text: &str) -> Option<Cursor> {
 
 fn save_cursor(root: &Path, cursor_file: &Path, cursor: Cursor) -> Result<(), String> {
     registry::ensure_state(root)?;
+    // Monotone: the persisted cursor never moves backward. The scan in
+    // `read_channel` runs lock-free, so a slow reader can load an old (smaller)
+    // cursor, finish after a faster one, and try to write its smaller offset -
+    // which would rewind the cursor and replay lines. Re-read the current
+    // cursor here, under the registry lock the caller holds, and keep whichever
+    // is further along (`Cursor` orders by `byte_offset` then `last_line`). This
+    // makes the save the second, still-serialized half of the RMW.
+    let (existing, _warning) = load_cursor(cursor_file, "");
+    let cursor = existing.max(cursor);
     let text = format!(
         "{{\n  \"byte_offset\": {},\n  \"last_line\": {}\n}}\n",
         cursor.byte_offset, cursor.last_line
@@ -1313,6 +1331,62 @@ mod tests {
             "each line must be delivered exactly once ({first} + {second})"
         );
         assert!(read_now(&root, &w).lines.is_empty());
+    }
+
+    /// The persisted cursor is monotone: a slow reader that loaded an older,
+    /// smaller cursor and finishes after a faster one must not rewind it.
+    #[test]
+    fn save_cursor_never_moves_backward() {
+        let root = project("monotone");
+        let cursor_file = cursor_path(&root, "w");
+        // A fast reader already advanced the cursor to offset 100 / line 10.
+        save_cursor(
+            &root,
+            &cursor_file,
+            Cursor {
+                byte_offset: 100,
+                last_line: 10,
+            },
+        )
+        .unwrap();
+        // A slow reader that loaded an older position finishes late and tries to
+        // save a smaller cursor: the persisted offset must not rewind.
+        save_cursor(
+            &root,
+            &cursor_file,
+            Cursor {
+                byte_offset: 40,
+                last_line: 4,
+            },
+        )
+        .unwrap();
+        let (saved, warning) = load_cursor(&cursor_file, "inbox");
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(
+            saved,
+            Cursor {
+                byte_offset: 100,
+                last_line: 10
+            }
+        );
+        // A genuine advance still moves the cursor forward.
+        save_cursor(
+            &root,
+            &cursor_file,
+            Cursor {
+                byte_offset: 200,
+                last_line: 20,
+            },
+        )
+        .unwrap();
+        let (saved, _) = load_cursor(&cursor_file, "inbox");
+        assert_eq!(
+            saved,
+            Cursor {
+                byte_offset: 200,
+                last_line: 20
+            }
+        );
     }
 
     #[test]
