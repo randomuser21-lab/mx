@@ -152,6 +152,18 @@ fn form_blocks_spawn_when_not_renderable() {
 }
 
 #[test]
+fn a_tiny_screen_dismissal_clears_the_log_overlay_state() {
+    let mut app = app_with(Screen::Log);
+    app.size = (40, 10);
+    app.log = vec!["line one".into(), "line two".into()];
+    app.log_scroll = 1;
+    assert!(handle_key(&mut app, Key::Esc).is_none());
+    assert!(matches!(app.screen, Screen::Browse));
+    assert!(app.log.is_empty(), "the dismissed log kept its text");
+    assert_eq!(app.log_scroll, 0, "the dismissed log kept its scroll");
+}
+
+#[test]
 fn help_overlay_opens_and_dismisses_without_quitting() {
     let mut app = app_with(Screen::Browse);
     assert!(handle_key(&mut app, Key::Char('?')).is_none());

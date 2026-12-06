@@ -137,6 +137,55 @@ fn filter_states_have_distinct_screen_ids() {
 }
 
 #[test]
+fn a_list_change_never_lets_a_key_act_on_a_hidden_worker() {
+    let mut app = filter_app(vec![
+        worker_named("alpha", "done"),
+        worker_named("beta", "done"),
+        worker_named("gamma", "done"),
+    ]);
+    app.filter = Field::new("g");
+    snap_selection(&mut app);
+    assert_eq!(app.selected, 2, "gamma is the only match");
+
+    // A refresh inserts a matching worker ahead of the selection. The stored
+    // index now names beta, which the filter hides; the shown set is [0, 3].
+    app.workers.insert(0, worker_named("gamma-two", "done"));
+    assert_eq!(app.workers[app.selected].name.as_ref(), "beta");
+    assert_eq!(shown_indices(&app).unwrap(), vec![0, 3]);
+
+    // Any Browse action must snap onto a visible row first: Enter has to
+    // attach to gamma, never to the hidden worker the stale index names.
+    let action = handle_key(&mut app, Key::Enter);
+    assert!(
+        matches!(&action, Some(Action::Open(session)) if session == "mx-gamma"),
+        "Enter acted on a hidden worker: {action:?}"
+    );
+}
+
+#[test]
+fn rebuilding_the_tree_cache_keeps_the_highlight_on_a_visible_row() {
+    let mut app = filter_app(vec![
+        worker_named("alpha", "done"),
+        worker_named("beta", "done"),
+        worker_named("gamma", "done"),
+    ]);
+    app.filter = Field::new("g");
+    snap_selection(&mut app);
+    // The list changed under the applied filter, as it does on a refresh.
+    app.workers.insert(0, worker_named("gamma-two", "done"));
+    rebuild_tree_cache(&mut app);
+    assert_eq!(app.workers[app.selected].name.as_ref(), "gamma");
+
+    let frame = compose(&app, 80, 24);
+    let rows: Vec<String> = (0..24).map(|row| strip_escapes(frame.row(row))).collect();
+    let highlighted = rows.iter().find(|row| row.contains('▌')).unwrap();
+    assert!(
+        highlighted.contains("gamma"),
+        "the selection bar is on a hidden row: {highlighted:?}"
+    );
+}
+
+#[test]
 fn navigation_moves_over_the_shown_set_only() {
     let mut app = filter_app(vec![
         worker_named("able", "done"),

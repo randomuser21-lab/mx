@@ -52,6 +52,10 @@ pub fn rebuild_tree_cache(app: &mut App) {
         .len();
     app.tree_index = index;
     app.tree_last_child = last_child;
+    // The list has changed generation (refresh drain, bootstrap): with a
+    // filter applied the stored index can now name a hidden worker, leaving
+    // no highlight on screen. Keep the selection on a visible row.
+    snap_selection(app);
 }
 
 /// Distinct non-empty objective count: the cached figure when it matches the

@@ -24,7 +24,11 @@ pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         handle_filter_key(app, key);
         return None;
     }
-    app.selected = app.selected.min(app.workers.len().saturating_sub(1));
+    // The registry can change under an applied filter (a refresh, a kill, a
+    // spawn). `selected` indexes `workers`, not the shown set, so it can end
+    // up naming a row the filter hides. Snap back onto a visible worker
+    // before any key becomes an Open/Kill/Restart/Status action on it.
+    snap_selection(app);
     // Typing mode: keystrokes go to the worker's session. Esc is the only key
     // the dashboard keeps, so there is always a way out; CtrlC goes to the
     // session, where it usually interrupts the running job.
@@ -66,7 +70,11 @@ fn handle_key_tiny(app: &mut App, key: Key) -> Option<Action> {
         if matches!(app.screen, Screen::Browse) {
             return Some(Action::Quit);
         }
-        app.screen = Screen::Browse;
+        if matches!(app.screen, Screen::Log) {
+            close_log(app);
+        } else {
+            app.screen = Screen::Browse;
+        }
     }
     None
 }
@@ -344,9 +352,7 @@ fn handle_log_key(app: &mut App, key: Key) -> Option<Action> {
     match key {
         // The same dismiss keys as the help box: none of them may quit.
         Key::Char('L') | Key::Char('q') | Key::Esc | Key::CtrlC => {
-            app.screen = Screen::Browse;
-            app.log.clear();
-            app.log_scroll = 0;
+            close_log(app);
             None
         }
         Key::PageUp => {

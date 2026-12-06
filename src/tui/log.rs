@@ -51,3 +51,12 @@ pub fn scroll_log_start(app: &mut App) {
 pub fn scroll_log_end(app: &mut App) {
     app.log_scroll = 0;
 }
+
+/// Dismiss the log overlay and drop the text read on open. Every dismissal
+/// path — the normal keys and the tiny-screen escape hatch — goes through
+/// here, so a closed overlay never keeps stale lines or a stale scroll.
+pub fn close_log(app: &mut App) {
+    app.screen = Screen::Browse;
+    app.log.clear();
+    app.log_scroll = 0;
+}
