@@ -15,10 +15,11 @@ pub struct SpawnRequest {
     pub harness: String,
     pub task: String,
     pub dir: Option<PathBuf>,
-    /// OMP only: resume the previous conversation in the worker's session
-    /// directory. New workers always start fresh; restart and restore resume.
+    /// Resume the previous conversation in the worker's session directory,
+    /// for any harness that declares `resume_args`. New workers always start
+    /// fresh; restart and restore resume.
     pub resume: bool,
-    /// OMP only: start a new conversation instead of resuming. Used by
+    /// Start a new conversation instead of resuming. Used by
     /// `mx worker restart --fresh`.
     pub fresh: bool,
     /// Preserve the original creation time when restarting.
@@ -2348,7 +2349,6 @@ impl TeamSpec {
 /// where each worker is `{"name":…,"task":…,"harness":…,"mx_tools":…}`.
 pub fn team_spec_from_json(
     spec: &crate::registry::Json,
-    default_harness: &str,
 ) -> Result<TeamSpec, String> {
     let object = spec
         .as_object()
@@ -2403,10 +2403,6 @@ pub fn team_spec_from_json(
             memory_mb,
         });
     }
-    // Referenced so an unused default harness is still a compile-time part of
-    // the contract: `TeamSpec::requests` fills the gap, and every member that
-    // named none must end up with one.
-    let _ = default_harness;
     Ok(TeamSpec {
         objective: text("objective")?.unwrap_or_default(),
         directory: text("directory")?.map(PathBuf::from),
@@ -2433,15 +2429,6 @@ pub fn team_spec_from_json(
 /// and the price of that is the settle timeout — a member that has not settled
 /// by then leaves the rest of the team in `deferred` instead of blocking
 /// forever.
-///
-/// With no budget this is exactly `spawn_team`: every member starts at once.
-/// With `--max-in-flight` and/or `--memory-budget` the members start in spec
-/// order, at most `cap` at a time and only while their declared memory adds up
-/// to the budget; as a member settles the next one takes its place. The call
-/// still returns once, with one report: it is synchronous from the caller's
-/// view, and the price of that is the settle timeout — a member that has not
-/// settled by then leaves the rest of the team in `deferred` instead of
-/// blocking forever.
 pub fn spawn_team(
     root: &Path,
     cfg: &Config,
@@ -4418,11 +4405,11 @@ pub fn descendants_from(all: &[Worker], name: &str) -> Vec<Worker> {
 /// while we wait joins the watch instead of being missed. `idle_settle` keeps
 /// the output-stability heuristic: a harness that answered keeps its pane
 /// alive, so its status never clears on its own and stable terminal output is
-/// treated as finished after a short delay. An explicit scope (names,
-/// objective or parent) turns it off, because a false join there reports live
-/// workers as done. Even with the rule on, an idle worker is only an early end
-/// to the wait: it stays in `pending`, never in `finished`, while its status
-/// is still running.
+/// treated as finished after a short delay. The default is `idle_settle = true`;
+/// the callers that pass an explicit scope (names, objective or parent) turn it
+/// off, because a false join there reports live workers as done. Even with the
+/// rule on, an idle worker is only an early end to the wait: it stays in
+/// `pending`, never in `finished`, while its status is still running.
 #[derive(Debug, Clone)]
 pub struct WaitRequest {
     pub names: Option<Vec<String>>,
@@ -5089,7 +5076,7 @@ pub fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker
     confirm_submitted(&gate.0, &gate.1, text);
     if lock_free {
         if let Err(e) = crate::messages::append(root, name, from, text) {
-            eprintln!("warning: {e}");
+            crate::log::warning("send", &e);
         }
         return Ok(gate.2);
     }
@@ -5121,7 +5108,7 @@ pub fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker
     if let Err(e) = crate::messages::append(root, name, from, text) {
         // The delivery happened; the log is a convenience and must not
         // fail it after the fact.
-        eprintln!("warning: {e}");
+        crate::log::warning("send", &e);
     }
     Ok(agent)
 }

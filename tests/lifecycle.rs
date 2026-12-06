@@ -1543,6 +1543,34 @@ fn a_pending_worker_starts_only_after_approval() {
     assert!(err.contains("only a pending worker"), "{err}");
 }
 
+/// Approving a worker whose harness exits immediately must not lose the
+/// request: the pending record is put back, so the operator can fix the
+/// harness and approve again instead of re-spawning from scratch.
+#[test]
+fn approve_that_fails_to_launch_keeps_the_pending_record() {
+    let p = Project::new("approve-fail");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "migrate",
+        "--approve",
+        "--task",
+        "x",
+    ]);
+    assert!(ok, "{err}");
+    // The launch fails because the harness pane is dead on arrival.
+    let dead = [("MX_FAKE_PANE_DEAD", "1")];
+    let (ok, _, err) = p.run_env(&["worker", "approve", "migrate"], &dead);
+    assert!(!ok, "approving a harness that exits immediately must fail");
+    assert!(err.contains("harness exited immediately"), "{err}");
+    // The request survives as pending: the record was restored, not dropped.
+    let (_, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"name\":\"migrate\""), "{json} {err}");
+    assert!(json.contains("\"status\":\"pending\""), "{json} {err}");
+}
+
 /// A denied request keeps its record: the audit question is who asked and why
 /// it was refused, and `denied` is terminal so `wait` does not block on it.
 #[test]
