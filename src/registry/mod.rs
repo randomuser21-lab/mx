@@ -1,0 +1,55 @@
+//! Worker record registry: the on-disk store, the listing/memo pass, the
+//! status-channel merge and the JSON readers/writers.
+//!
+//! Split into submodules, each a single concern:
+//! - [`record`] — the [`Worker`] struct and value interning.
+//! - [`lock`] — the advisory project lock and state-directory hygiene.
+//! - [`scan`] — low-level JSON scanning primitives shared by both readers.
+//! - [`record_io`] — reading a record off disk (`Scan`, `read_worker`).
+//! - [`json`] — the materialising [`Json`] value and `json_string` helpers.
+//! - [`write`] — the record's JSON serialisation (`to_json`).
+//! - [`tree`] — depth-first [`tree_order`].
+//! - [`snapshot`] — the listing pass and its per-record memo.
+//! - [`store`] — `find`/`save`/`update`/`remove`.
+//! - [`status`] — the per-worker status channel and its merge.
+
+mod json;
+mod lock;
+mod record;
+mod record_io;
+mod scan;
+mod snapshot;
+mod status;
+mod store;
+mod tree;
+mod write;
+
+pub use json::{json_string, Json};
+pub use lock::{ensure_state, lock, workers_dir, RegistryLock};
+pub use record::Worker;
+pub use record_io::{file_stem, file_stem_into, read_record};
+pub use snapshot::{list, list_snapshot, Listing};
+pub use status::{merge_status_channels_into, status_channel, write_status_channel};
+pub use store::{find, find_with_listing, remove, save, update};
+pub use write::{to_json, to_json_line};
+
+#[cfg(test)]
+pub(crate) use lock::legacy_agents_dir;
+pub(crate) use lock::lock_file;
+#[cfg(test)]
+pub(crate) use record_io::read_worker;
+#[cfg(test)]
+pub(crate) use snapshot::{Remembered, RECORD_STAMPS};
+#[cfg(test)]
+pub use tree::tree_order;
+
+#[cfg(test)]
+mod escaping_tests;
+#[cfg(test)]
+mod status_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_record;
+#[cfg(test)]
+mod tests_snapshot;
