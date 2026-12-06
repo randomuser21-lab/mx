@@ -15,10 +15,17 @@
 //! `~/.local/share/multiplexeur/feedback.jsonl`. `MX_FEEDBACK_FILE` overrides it
 //! for tests and for anyone who wants the box somewhere else.
 
+mod display;
+mod list;
+mod prune;
+mod report;
+
+pub use list::read;
+pub use prune::prune;
+pub use report::append;
+
 use crate::registry::{json_string, Json};
-use crate::util::{display_safe, ensure_dir, home_dir, now_secs};
-use std::fs::OpenOptions;
-use std::io::Write;
+use crate::util::{home_dir, now_secs};
 use std::path::{Path, PathBuf};
 
 /// Rotate before the file grows past this. A global box must not grow without
@@ -149,130 +156,6 @@ impl Entry {
             context: get("context"),
         })
     }
-
-    /// Human-readable block. `display_safe(..., true)` keeps the line breaks of
-    /// the report but strips the escape sequences an agent may have pasted.
-    pub fn display(&self) -> String {
-        let mut out = String::new();
-        out.push_str(&format!(
-            "{}  worker={}  parent={}  project={}  session={}  harness={}\n",
-            crate::log::iso8601(self.ts),
-            display_safe(&self.worker, false),
-            display_safe(&self.parent, false),
-            display_safe(&self.root, false),
-            display_safe(&self.session, false),
-            display_safe(&self.harness, false),
-        ));
-        out.push_str("  feedback: ");
-        out.push_str(&indent(&display_safe(&self.feedback, true)));
-        out.push('\n');
-        if !self.context.is_empty() {
-            out.push_str("  context:  ");
-            out.push_str(&indent(&display_safe(&self.context, true)));
-            out.push('\n');
-        }
-        out
-    }
-}
-
-fn indent(text: &str) -> String {
-    let mut out = String::new();
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            out.push_str("\n           ");
-        }
-        out.push_str(line);
-    }
-    out
-}
-
-/// Append one report. A malformed path is reported so an agent learns that its
-/// feedback did not land instead of believing it was heard.
-pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    ensure_dir(dir).map_err(|e| {
-        format!(
-            "cannot create {}: {}",
-            display_safe(&dir.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() >= MAX_BYTES {
-            let rotated = path.with_extension("jsonl.1");
-            let _ = std::fs::remove_file(&rotated);
-            let _ = std::fs::rename(path, &rotated);
-        }
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| {
-            format!(
-                "cannot open {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    file.write_all(format!("{}\n", entry.to_json_line()).as_bytes())
-        .map_err(|e| {
-            format!(
-                "cannot write {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })
-}
-
-/// Every parseable report in the file, oldest first. A half-written or hand-
-/// edited line is skipped rather than hiding the reports around it.
-pub fn read(path: &Path) -> Vec<Entry> {
-    // Bytes, not `read_to_string`: the box is append-only, up to 4 MiB, and
-    // hand-editable, so one invalid byte must not hide every report (and make
-    // `prune` answer `(0, 0)` with nothing to clean).
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(Entry::from_json_line)
-        .collect()
-}
-
-/// Drop the reports `keep` rejects and rewrite the box in one atomic step.
-///
-/// `Ok((kept, dropped))` counts reports, not bytes. The rewrite goes through
-/// [`crate::util::atomic_write`], so a crash leaves either the old box or the
-/// new one — never a truncated file — and the file keeps its mode. Every kept
-/// report is written back with [`Entry::to_json_line`], which is exactly what
-/// `append` wrote, so a line mx produced survives byte for byte.
-///
-/// A missing or unreadable file is `(0, 0)`, not an error: pruning a box that
-/// was never written is a no-op, and there is no report to name. When nothing
-/// would be dropped the file is left alone rather than rewritten with the same
-/// bytes.
-pub fn prune<F: Fn(&Entry) -> bool>(path: &Path, keep: F) -> Result<(usize, usize), String> {
-    let entries = read(path);
-    let kept: Vec<&Entry> = entries.iter().filter(|entry| keep(entry)).collect();
-    let dropped = entries.len() - kept.len();
-    if dropped == 0 {
-        return Ok((kept.len(), 0));
-    }
-    let mut text = String::new();
-    for entry in &kept {
-        text.push_str(&entry.to_json_line());
-        text.push('\n');
-    }
-    crate::util::atomic_write(path, &text).map_err(|e| {
-        format!(
-            "cannot rewrite {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
-    Ok((kept.len(), dropped))
 }
 
 /// The `--before` value of `mx feedback prune`: `YYYY-MM-DD` as midnight UTC,
