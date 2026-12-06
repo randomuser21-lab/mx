@@ -126,7 +126,7 @@ fn run_child(mut command: Command, timeout: Duration) -> Result<ChildOutput, Str
                 let _status = child
                     .wait()
                     .map_err(|e| format!("cannot wait for Prime Agent CLI: {}", e))?;
-                let _ = join_within(stderr_reader, STDERR_JOIN_BUDGET);
+                join_within(stderr_reader, STDERR_JOIN_BUDGET);
                 drop(stdout_reader);
                 let stderr = take_buffer(&stderr_buf);
                 return Err(format!(
@@ -148,8 +148,8 @@ fn run_child(mut command: Command, timeout: Duration) -> Result<ChildOutput, Str
     // timeout path kills the group to avoid — so bound both joins and read
     // whatever reached the shared buffers. The group is left alive: the
     // resident daemon must survive the CLI that spawned it.
-    let _ = join_within(stdout_reader, STDERR_JOIN_BUDGET);
-    let _ = join_within(stderr_reader, STDERR_JOIN_BUDGET);
+    join_within(stdout_reader, STDERR_JOIN_BUDGET);
+    join_within(stderr_reader, STDERR_JOIN_BUDGET);
     Ok(ChildOutput {
         status,
         stdout: take_buffer(&stdout_buf),
