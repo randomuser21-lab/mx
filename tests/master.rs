@@ -42,25 +42,28 @@ fn master_lists_workers_from_every_project() {
     );
     assert!(ok, "{err}");
 
+    // Two projects, two workers dirs: search every one, not just the first
+    // `read_dir` happens to yield (its order is arbitrary, so picking one made
+    // this test pass or fail by luck).
     let beta_record = fs::read_dir(state.join("projects"))
         .unwrap()
         .flatten()
         .map(|p| p.path().join("workers"))
-        .find(|w| w.is_dir())
-        .map(|w| {
+        .filter(|w| w.is_dir())
+        .flat_map(|w| {
             fs::read_dir(w)
                 .unwrap()
                 .flatten()
                 .map(|e| e.path())
-                .find(|p| {
-                    p.extension().and_then(|x| x.to_str()) == Some("json")
-                        && fs::read_to_string(p)
-                            .map(|s| s.contains("\"name\": \"beta\""))
-                            .unwrap_or(false)
-                })
-                .expect("beta record missing")
+                .collect::<Vec<_>>()
         })
-        .expect("workers dir missing");
+        .find(|p| {
+            p.extension().and_then(|x| x.to_str()) == Some("json")
+                && fs::read_to_string(p)
+                    .map(|s| s.contains("\"name\": \"beta\""))
+                    .unwrap_or(false)
+        })
+        .expect("beta record missing");
     let beta_json = fs::read_to_string(&beta_record).unwrap();
     fs::write(
         &beta_record,
