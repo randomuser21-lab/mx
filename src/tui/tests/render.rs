@@ -3,6 +3,42 @@
 
 use super::*;
 
+/// Counts Rust allocations on the calling thread so the paint test can prove
+/// an unchanged frame costs nothing, not just that it writes no bytes. Each
+/// test runs on its own thread; the thread-local keeps this probe out of the
+/// other tests in the lib binary.
+mod alloc_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.with(|c| c.set(c.get() + 1));
+            System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOCS.with(|c| c.set(c.get() + 1));
+            System.realloc(ptr, layout, new_size)
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: Counting = Counting;
+
+    pub fn count() -> usize {
+        ALLOCS.with(|c| c.get())
+    }
+}
+
 #[test]
 fn place_never_erases_beyond_the_written_text() {
     let mut buf = String::new();
@@ -68,8 +104,20 @@ fn paint_only_rewrites_changed_rows() {
     let mut out = String::new();
     paint(&first, None, &mut out);
     assert_eq!(out.matches(";1H").count(), 24, "first paint writes it all");
-    let mut idle = String::new();
+    let mut idle = String::with_capacity(256);
+    let before = alloc_probe::count();
+    let _sanity = String::with_capacity(64);
+    assert!(
+        alloc_probe::count() > before,
+        "the allocation probe must be wired up"
+    );
+    let before = alloc_probe::count();
     paint(&first, Some(&first), &mut idle);
+    assert_eq!(
+        alloc_probe::count(),
+        before,
+        "an identical frame must allocate nothing"
+    );
     assert!(idle.is_empty(), "an identical frame must write nothing");
     let mut second = compose(&app, 80, 24);
     second.put(5, "changed".to_string());

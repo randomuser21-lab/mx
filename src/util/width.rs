@@ -230,6 +230,14 @@ pub fn cluster_len(s: &str) -> usize {
 /// regional-indicator pair together: splitting one across two rows renders
 /// columns the sum of the code points does not predict.
 pub fn boundary_at(s: &str, max_width: usize) -> usize {
+    boundary_at_with_width(s, max_width).0
+}
+
+/// Same walk as [`boundary_at`], but also returns the columns the accepted
+/// prefix occupies. Wrapping needs both the cut point and its width; taking
+/// them from one walk avoids re-measuring the same clusters with
+/// [`display_width`].
+pub fn boundary_at_with_width(s: &str, max_width: usize) -> (usize, usize) {
     let mut walk = ClusterWalk::new(s.chars());
     let mut used = 0;
     let mut len = 0;
@@ -239,7 +247,7 @@ pub fn boundary_at(s: &str, max_width: usize) -> usize {
         // overrunning cluster is dropped by rewinding to where it began.
         match walk_cluster(&mut walk, |c| len += c.len_utf8()) {
             Some(w) if used + w <= max_width => used += w,
-            _ => return start,
+            _ => return (start, used),
         }
     }
 }
@@ -347,5 +355,24 @@ impl Iterator for SanitizedChars<'_> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_width_matches_a_fresh_measure() {
+        // `wrap` now trusts the width returned by the single boundary walk
+        // instead of re-measuring the prefix; prove the two agree at every cut
+        // point, including variation selectors, ZWJ joins and flag pairs.
+        for case in ["abc def", "❤️👨‍👩🇫🇷中文abc", " \t x", "a\u{200d} b"] {
+            for budget in 0..=display_width(case) + 2 {
+                let (cut, w) = boundary_at_with_width(case, budget);
+                assert_eq!(cut, boundary_at(case, budget));
+                assert_eq!(w, display_width(&case[..cut]), "{case:?} budget {budget}");
+            }
+        }
     }
 }
