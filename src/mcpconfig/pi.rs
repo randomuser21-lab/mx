@@ -1,0 +1,171 @@
+//! Pi discovers `.pi/mcp.json` in a trusted project and also lets an extension
+//! register a server for the current session. The project file makes
+//! `pi mcp list` work; the explicitly loaded extension carries this worker's own
+//! --self/--parent and still works when Pi runs from a subdirectory or before
+//! the project is trusted.
+use std::path::{Path, PathBuf};
+
+use crate::harness::HarnessCtx;
+use crate::registry::Json;
+use crate::util::{atomic_write, display_safe};
+
+use super::capabilities::TOOL_TIMEOUT_SEC;
+use super::common::merge_mcp_server;
+use super::setup::McpSetup;
+
+/// Path Pi reads for project-scoped MCP servers, relative to the project root.
+pub(crate) const PI_MCP_FILE: &str = ".pi/mcp.json";
+
+pub(crate) fn pi_setup(ctx: &HarnessCtx) -> Result<McpSetup, String> {
+    let mx_s = ctx.mx();
+    let dir = crate::util::project_state_dir(ctx.root).join("pi");
+    crate::util::ensure_dir(&dir).map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    let file = dir.join("mx-pi.ts");
+    write_pi_extension(&file, &mx_s)?;
+    let mcp_file = write_pi_mcp_config(ctx.root, &mx_s)?;
+    Ok(McpSetup {
+        args: vec!["-e".into(), file.display().to_string()],
+        files: vec![file, mcp_file],
+    })
+}
+
+pub(crate) fn write_pi_extension(path: &Path, mx: &str) -> Result<(), String> {
+    // Pi loads this file with -e; the placeholder only needs JavaScript
+    // string escaping, not shell quoting.
+    let body = include_str!("../../tools/mx-pi.ts").replacen(
+        "__MX_BIN__",
+        &mx.replace('\\', "\\\\").replace('"', "\\\""),
+        1,
+    );
+    atomic_write(path, &body).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })
+}
+
+/// The shared project entry. Pi expands `${VAR}` in `env` values, not in
+/// `args`, so identity stays implicit here: the stdio transport inherits the
+/// worker's environment, and `mx mcp` falls back to MX_AGENT/MX_PARENT.
+fn pi_mcp_entry(mx: &str, root: &Path) -> Json {
+    let root_s = root.display().to_string();
+    Json::Object(vec![
+        ("command".into(), Json::String(mx.to_string())),
+        (
+            "args".into(),
+            Json::Array(vec![
+                Json::String("mcp".into()),
+                Json::String("--root".into()),
+                Json::String(root_s.clone()),
+            ]),
+        ),
+        ("cwd".into(), Json::String(root_s)),
+        ("exposure".into(), Json::String("direct".into())),
+        ("timeout".into(), Json::Number(TOOL_TIMEOUT_SEC.to_string())),
+        (
+            "description".into(),
+            Json::String(
+                "mx workers: spawn, wait for, list, read, message and update persistent tmux sessions"
+                    .into(),
+            ),
+        ),
+    ])
+}
+
+/// Add or refresh the `mx` entry in the project `.pi/mcp.json`, keeping every
+/// other server and top-level key. The file is user-owned, so invalid JSON is
+/// reported instead of replaced.
+pub(crate) fn write_pi_mcp_config(root: &Path, mx: &str) -> Result<PathBuf, String> {
+    merge_mcp_server(&root.join(PI_MCP_FILE), false, pi_mcp_entry(mx, root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::setup::setup_in;
+
+    #[test]
+    fn pi_setup_loads_extension_and_project_mcp_file() {
+        let root = crate::util::TempRoot::new("mcppworker");
+        std::fs::create_dir_all(&root).unwrap();
+        let setup = setup_in(
+            &root,
+            "pi",
+            "child",
+            "parent",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
+        assert_eq!(setup.args.first().map(String::as_str), Some("-e"));
+        assert_eq!(setup.files.len(), 2);
+        let ext = std::fs::read_to_string(&setup.files[0]).unwrap();
+        assert!(ext.contains("registerMcpServer"));
+        assert!(ext.contains("MX_AGENT"));
+        let mcp = std::fs::read_to_string(&setup.files[1]).unwrap();
+        let parsed = Json::parse(&mcp).unwrap();
+        let servers = parsed
+            .as_object()
+            .and_then(|o| o.iter().find(|(k, _)| k == "mcpServers"))
+            .map(|(_, v)| v)
+            .and_then(Json::as_object)
+            .unwrap();
+        let entry = servers
+            .iter()
+            .find(|(k, _)| k == "mx")
+            .map(|(_, v)| v)
+            .and_then(Json::as_object)
+            .unwrap();
+        let get = |key: &str| {
+            entry
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert_eq!(get("exposure").as_str(), Some("direct"));
+        assert_eq!(get("timeout").as_u64(), Some(TOOL_TIMEOUT_SEC));
+        let args = get("args").as_array_strings().unwrap();
+        assert_eq!(args[0], "mcp");
+        assert!(args.iter().any(|a| a == "--root"));
+        // Identity stays implicit: Pi expands ${VAR} in env values, not args.
+        assert!(!args.iter().any(|a| a.contains("${")), "{args:?}");
+    }
+
+    #[test]
+    fn pi_mcp_config_keeps_other_servers_and_top_level_keys() {
+        let root = crate::util::TempRoot::new("mcpk");
+        std::fs::create_dir_all(root.join(".pi")).unwrap();
+        std::fs::write(
+            root.join(PI_MCP_FILE),
+            r#"{"mcpServers":{"docs":{"url":"https://example.com/mcp"}},"autoEnableCodemode":false}"#,
+        )
+        .unwrap();
+        write_pi_mcp_config(&root, "/opt/mx").unwrap();
+        write_pi_mcp_config(&root, "/opt/mx").unwrap();
+        let text = std::fs::read_to_string(root.join(PI_MCP_FILE)).unwrap();
+        let parsed = Json::parse(&text).unwrap();
+        let top = parsed.as_object().unwrap();
+        assert!(top
+            .iter()
+            .any(|(k, v)| k == "autoEnableCodemode" && v.as_bool() == Some(false)));
+        let servers = top
+            .iter()
+            .find(|(k, _)| k == "mcpServers")
+            .and_then(|(_, v)| v.as_object())
+            .unwrap();
+        assert!(servers.iter().any(|(k, _)| k == "docs"));
+        assert_eq!(servers.iter().filter(|(k, _)| k == "mx").count(), 1);
+        // Pretty output must stay valid JSON that Pi can read back.
+        assert!(Json::parse(&text).is_ok());
+    }
+}
