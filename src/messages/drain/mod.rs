@@ -285,12 +285,11 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
         // copy. `io::copy` streams in fixed chunks, so the tail never lands in
         // memory whole either.
         let unread = size > offset;
-        if requeued && unread && read_tail {
-            if file.seek(std::io::SeekFrom::Start(offset)).is_err()
-                || std::io::copy(&mut file, &mut requeue_file).is_err()
-            {
-                requeued = false;
-            }
+        if requeued && unread && read_tail
+            && (file.seek(std::io::SeekFrom::Start(offset)).is_err()
+                || std::io::copy(&mut file, &mut requeue_file).is_err())
+        {
+            requeued = false;
         }
         // Publish the requeue only once the whole batch is confirmed good. An
         // empty temp file means every line was delivered: drop it and the claim

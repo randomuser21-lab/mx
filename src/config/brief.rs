@@ -204,7 +204,7 @@ pub fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
         }};
     }
     line!(format!("You are mx worker {} working in {}.", vars.name, vars.dir));
-    line!(String::new());
+    line!("");
     // The capability section is one canonical text, narrowed to this worker's
     // policy: a restricted worker must not read an inventory of tools its next
     // call is refused.
@@ -215,23 +215,19 @@ pub fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
     // policy that can actually reach the parent; `submit-result` is gated as
     // `message_parent`, and the reader's half names `read_worker`.
     if policy.allows("message_parent") {
-        line!("- Finish by reporting a result your parent can read back:".to_string());
-        line!("    mx worker submit-result --summary \"what you did\" [--files a,b] [--fail]"
-            .to_string());
-        line!("  It appends one structured line to your outbox and sets your status, so".to_string());
-        line!("  your parent stops waiting for you and gets your answer. `mx worker status"
-            .to_string());
-        line!("  done` sets the status alone; use it when there is no result to report.".to_string());
+        line!("- Finish by reporting a result your parent can read back:");
+        line!("    mx worker submit-result --summary \"what you did\" [--files a,b] [--fail]");
+        line!("  It appends one structured line to your outbox and sets your status, so");
+        line!("  your parent stops waiting for you and gets your answer. `mx worker status");
+        line!("  done` sets the status alone; use it when there is no result to report.");
         if policy.allows("read_worker") {
-            line!("  Your parent reads the line with `mx worker inbox NAME`, or the".to_string());
-            line!(
-                "  `read_worker` tool with inbox:true - one read, then it is consumed.".to_string()
-            );
+            line!("  Your parent reads the line with `mx worker inbox NAME`, or the");
+            line!("  `read_worker` tool with inbox:true - one read, then it is consumed.");
         }
     }
     line!(objective_block(vars));
-    line!("- When your own task is finished, set your status to done and stop.".to_string());
-    line!(String::new());
+    line!("- When your own task is finished, set your status to done and stop.");
+    line!("");
     line!(format!("Project root: {}. mx state: {}/.mx", vars.root, vars.root));
     line!(format!("Working directory: {}.", vars.dir));
     line!(format!(

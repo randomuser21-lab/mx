@@ -108,18 +108,18 @@ fn merge_claim(claimed: &Path, target: &Path) -> bool {
         return false;
     };
     let mut needs_newline = false;
-    if dst.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-        if dst.seek(std::io::SeekFrom::End(-1)).is_ok() {
-            let mut last = [0u8, 1];
-            if dst.read(&mut last).is_ok() && last[0] != b'\n' {
-                needs_newline = true;
-            }
+    if dst.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        && dst.seek(std::io::SeekFrom::End(-1)).is_ok()
+    {
+        let mut last = [0u8, 1];
+        if dst.read(&mut last).is_ok() && last[0] != b'\n' {
+            needs_newline = true;
         }
     }
     let ok = (!needs_newline || dst.write_all(b"\n").is_ok())
         && std::io::copy(&mut src, &mut dst).is_ok();
     if ok {
-        let _ = fs::remove_file(&claimed);
+        let _ = fs::remove_file(claimed);
     }
     ok
 }

@@ -286,7 +286,7 @@ impl Server {
         }
         Ok(format!(
             "{}\n{}: {}\nCursor: {}\n\n{}",
-            worker_header(&a.name, &a.harness, &a.status_label(), &a.task),
+            worker_header(&a.name, &a.harness, a.status_label(), &a.task),
             label,
             crate::util::display_safe(&outcome.path.display().to_string(), false),
             outcome.cursor.clone().unwrap_or_else(|| "null".to_string()),

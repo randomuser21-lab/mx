@@ -112,7 +112,7 @@ impl Tmux {
     /// several full-screen harnesses, so the second fork buys nothing there;
     /// an unknown version keeps the fallback rather than risk a blank read.
     pub(super) fn alternate_capture_reliable(&self) -> bool {
-        self.version().map_or(true, |(major, minor)| !matches!((major, minor), (3, 8)))
+        self.version().is_none_or(|(major, minor)| !matches!((major, minor), (3, 8)))
     }
 }
 

@@ -320,7 +320,7 @@ impl Line {
 /// The one blank-fill path: append `n` spaces to `text`. Every place that pads
 /// a row with blanks goes through here, so the fill cannot drift between sites.
 pub(super) fn push_blanks(text: &mut String, n: usize) {
-    text.extend(std::iter::repeat(' ').take(n));
+    text.extend(std::iter::repeat_n(' ', n));
 }
 
 /// A body row that is always exactly the frame width: optional background,

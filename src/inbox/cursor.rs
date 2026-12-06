@@ -69,7 +69,7 @@ impl Cursor {
         // numbers are split out without a UTF-8 `String` and a JSON tree. A
         // cursor from an older mx, or a hand-written one, falls through to the
         // parser below.
-        if let Some(text) = std::str::from_utf8(&decoded).ok() {
+        if let Ok(text) = std::str::from_utf8(&decoded) {
             if let Some(cursor) = parse_cursor_json(text) {
                 return Ok(cursor);
             }
