@@ -223,12 +223,19 @@ fn tickets(dir: &Path) -> Vec<(u64, u32, PathBuf)> {
     out
 }
 
-/// Drop tickets whose owner is gone, in place. Without this a waiter killed by
-/// the user would keep the queue waiting for a process that will never take a
-/// slot. Survivors stay in `tickets`, oldest first.
+/// A ticket whose owner's pid is alive but which has not been touched in this
+/// long is treated as stale. A recycled pid would otherwise keep a dead
+/// waiter's ticket looking live and block the queue forever; a live waiter
+/// refreshes its ticket (see `acquire`), so it never reaches this age.
+const TICKET_TTL: Duration = Duration::from_secs(900);
+
+/// Drop tickets whose owner is gone or whose age exceeds `TICKET_TTL`, in
+/// place. Without this a waiter killed by the user (or whose pid was recycled)
+/// would keep the queue waiting for a process that will never take a slot.
+/// Survivors stay in `tickets`, oldest first.
 fn reap_tickets(tickets: &mut Vec<(u64, u32, PathBuf)>) {
     tickets.retain(|(_, pid, path)| {
-        if pid_alive(*pid) {
+        if pid_alive(*pid) && age_secs(path) < TICKET_TTL.as_secs() {
             true
         } else {
             let _ = fs::remove_file(path);
@@ -237,20 +244,32 @@ fn reap_tickets(tickets: &mut Vec<(u64, u32, PathBuf)>) {
     });
 }
 
-fn next_seq(dir: &Path) -> u64 {
+/// Claim a sequence and create our ticket atomically. `create_new` (`O_EXCL`)
+/// lets exactly one of two waiters that listed the same last sequence win, so
+/// the loser moves to the next number instead of sharing a sequence and
+/// breaking FIFO. A write failure is returned, not swallowed: a caller that
+/// cannot create its ticket never joins the queue and must fail the acquire.
+fn create_ticket(dir: &Path, pid: u32) -> Result<(u64, PathBuf), String> {
     let last = tickets(dir).last().map(|(seq, _, _)| *seq).unwrap_or(0);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(1);
     let mut seq = now.max(last + 1);
-    // A waiter that took a number between the listing above and now would
-    // otherwise share our sequence and break FIFO. Never hand out a sequence
-    // a live ticket already holds.
-    while tickets(dir).iter().any(|(s, _, _)| *s == seq) {
-        seq += 1;
+    loop {
+        let path = dir.join(format!("ticket-{seq}-{pid}"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok((seq, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => seq += 1,
+            Err(e) => {
+                return Err(format!(
+                    "cannot create ticket in {}: {}",
+                    display_safe(&dir.display().to_string(), false),
+                    e
+                ))
+            }
+        }
     }
-    seq
 }
 
 fn slot_path(dir: &Path, slot: usize) -> PathBuf {
@@ -262,7 +281,7 @@ fn held_path(dir: &Path, slot: usize) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn try_lock(file: &File, shared: bool) -> bool {
+fn try_lock(file: &File, shared: bool) -> Result<bool, String> {
     use std::os::unix::io::AsRawFd;
     unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
@@ -271,12 +290,15 @@ fn try_lock(file: &File, shared: bool) -> bool {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
     let op = if shared { LOCK_SH } else { LOCK_EX } | LOCK_NB;
-    unsafe { flock(file.as_raw_fd(), op) == 0 }
+    Ok(unsafe { flock(file.as_raw_fd(), op) == 0 })
 }
 
+// The whole lock is built on `flock` and `/proc`, so a non-unix target cannot
+// provide mutual exclusion. Fail loudly instead of returning `true`, which
+// would silently hand the same slot to every caller.
 #[cfg(not(unix))]
-fn try_lock(_file: &File, _shared: bool) -> bool {
-    true
+fn try_lock(_file: &File, _shared: bool) -> Result<bool, String> {
+    Err("mx lock requires a unix target (flock)".to_string())
 }
 
 /// Take one token of `name`, waiting up to `wait` for a free slot.
@@ -314,11 +336,17 @@ pub fn acquire(
             key: Some(key),
         });
     }
-    let seq = next_seq(&dir);
-    let ticket = dir.join(format!("ticket-{seq}-{pid}"));
-    let _ = fs::write(&ticket, b"");
+    let (seq, ticket) = create_ticket(&dir, pid)?;
     let started = Instant::now();
+    let mut last_touch = Instant::now();
     let token = loop {
+        // Keep our ticket fresh so the TTL reaper never mistakes a live waiter
+        // for a recycled pid. Throttled to ~1s; the ticket is only touched while
+        // we are still waiting.
+        if last_touch.elapsed() >= Duration::from_secs(1) {
+            let _ = fs::write(&ticket, b"");
+            last_touch = Instant::now();
+        }
         // One listing per tick: reap the dead, then reuse the survivors for the
         // head instead of a second read_dir.
         let mut live = tickets(&dir);
@@ -341,7 +369,7 @@ pub fn acquire(
                 else {
                     continue;
                 };
-                if !try_lock(&file, false) {
+                if !try_lock(&file, false)? {
                     continue;
                 }
                 HELD.with(|h| h.borrow_mut().entry(key.clone()).or_default().push(slot));
@@ -444,7 +472,7 @@ pub fn status(root: &Path, name: &str) -> Result<Status, String> {
         };
         // A shared, non-blocking flock fails exactly when someone holds the
         // exclusive one: the only liveness signal that cannot go stale.
-        if try_lock(&file, true) {
+        if try_lock(&file, true)? {
             continue;
         }
         let text = fs::read_to_string(held_path(&dir, slot)).unwrap_or_default();
