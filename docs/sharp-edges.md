@@ -86,8 +86,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `MX_AGENT`, `MX_WORKER`, `TMUX_PANE` and `MX_TMUX_SOCKET` therefore keeps its
   `--mx-tools` policy; the environment is consulted only for a process with no
   controlling tty (pipes, non-Linux). Both the CLI gate and `mx mcp` use this
-  resolver. Residual: a process that fully detaches from its pty (`setsid`) is
-  indistinguishable from an orchestrator.
+  resolver. `MX_TMUX_SOCKET` only picks which server to ask: a pane is trusted
+  only when its tty is the caller's own, so exporting a sibling's `TMUX_PANE`
+  cannot borrow its identity. Residual: a process that fully detaches from its
+  pty (`setsid`) is indistinguishable from an orchestrator.
 - `restore`, `init`, `install` and `mcp install` have no MCP tool, so the
   policy map denies them to a restricted worker. `restore` is a spawn under
   another name and is gated as `spawn_worker`.
