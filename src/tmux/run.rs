@@ -42,21 +42,34 @@ fn collect(rx: std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
 /// draining stdout and stderr concurrently while polling. A wedged server is
 /// killed at the deadline; a child emitting more than a pipe buffer is read
 /// without being killed.
-pub(super) fn drive(mut child: std::process::Child) -> Result<Output, String> {
+pub(super) fn drive(child: std::process::Child) -> Result<Output, String> {
+    drive_until(child, TMUX_TIMEOUT)
+}
+
+/// Drive an already-spawned child to completion within `timeout`, draining
+/// stdout and stderr concurrently while polling. A wedged server is killed at
+/// the deadline; a child emitting more than a pipe buffer is read without being
+/// killed. Split out from [`drive`] so the deadline path is testable without a
+/// 5 s wait.
+fn drive_until(mut child: std::process::Child, timeout: Duration) -> Result<Output, String> {
     let stdout_rx = spawn_reader(child.stdout.take());
     let stderr_rx = spawn_reader(child.stderr.take());
     // Bound every round-trip: a wedged server must not hang the caller
     // forever. Poll instead of a blocking `wait_with_output` so the child
     // can be killed at the deadline while the reader threads drain the pipes.
-    let deadline = std::time::Instant::now() + TMUX_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
+                // Reap the killed child: this process is long-lived (the
+                // dashboard), so an un-waited corpse would linger as a zombie
+                // on every timed-out call.
+                let _ = child.wait();
                 return Err(format!(
                     "tmux timed out after {}s",
-                    TMUX_TIMEOUT.as_secs()
+                    timeout.as_secs()
                 ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
@@ -136,5 +149,33 @@ mod tests {
         assert!(out.status.success(), "child was killed: {out:?}");
         assert_eq!(out.stdout.len(), 204800, "stdout was truncated");
         assert_eq!(out.stderr, &b"done\n"[..], "stderr was truncated");
+    }
+
+    #[test]
+    fn timeout_kills_and_reaps_the_child() {
+        // A child that outlives the deadline must be killed *and* reaped, or it
+        // stays a zombie for the life of this long-running process.
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let res = super::drive_until(child, std::time::Duration::from_millis(150));
+        assert!(res.is_err(), "the wedged child must time out");
+        // Once reaped, /proc/<pid> is gone; a zombie would still be there in
+        // state Z. Poll briefly to let the kill land.
+        let mut gone = false;
+        for _ in 0..50 {
+            if std::fs::read_to_string(format!("/proc/{pid}/stat")).is_err() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(gone, "killed child {pid} was not reaped (zombie)");
     }
 }
