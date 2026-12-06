@@ -69,6 +69,9 @@ module map beats reading files end to end.
 
 ## Commands
 
+**Use `forge`, not `cargo` directly** — it is the project's build command now
+(a Cargo wrapper with the Forge backend and a shared crate store).
+
 ```sh
 forge check                                    # iterate here: no codegen, 3-5x faster than build
 forge build                                    # only when the binary itself is needed
