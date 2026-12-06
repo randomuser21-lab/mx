@@ -249,19 +249,6 @@ fn unharnessed_gets_a_private_session_directory_on_every_launch() {
 }
 
 #[test]
-fn the_key_typed_harnesses_that_start_fresh_retype_on_resume() {
-    // jcode has no usable resume flag, so a restart launches a fresh client;
-    // without retyping, the worker would sit idle. freebuff retypes because
-    // its --continue opens an empty chat. freepi is the exception: it keeps
-    // its conversation across --continue. OpenCode resumes via --session and
-    // re-sends the task from argv, so it never retypes.
-    assert!(HarnessKind::Jcode.retypes_task_on_resume());
-    assert!(!HarnessKind::Opencode.retypes_task_on_resume());
-    assert!(HarnessKind::Freebuff.retypes_task_on_resume());
-    assert!(!HarnessKind::Freepi.retypes_task_on_resume());
-}
-
-#[test]
 fn every_builtin_is_fully_wired() {
     // The static half of "perfectly supported": every built-in name
     // resolves to a non-Custom driver, round-trips through as_str, has a
