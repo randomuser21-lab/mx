@@ -178,123 +178,177 @@ fn respawns(p: &Project) -> Vec<String> {
     respawn_commands(&p.logged())
 }
 
-#[test]
-fn every_spawnable_harness_spawns_resumes_and_reinstalls() {
-    for e in SPAWNABLE {
-        let p = Project::new(&format!("harness-{}", e.name));
-        install_fake_bin(&p);
-        write_config(&p, e.name);
-        let task = "do the thing";
+/// Spawn, resume-restart, fresh-restart and (twice) install one harness through
+/// the real binary, asserting the argv log each time. Split per harness into the
+/// tests below so nextest runs them in parallel instead of one 47s loop.
+fn check_spawnable(e: &Expect) {
+    let p = Project::new(&format!("harness-{}", e.name));
+    install_fake_bin(&p);
+    write_config(&p, e.name);
+    let task = "do the thing";
 
-        // --- fresh spawn ---------------------------------------------------
-        let (ok, _, err) = run_iso(&p, &["worker", "spawn", "--name", "w", "--task", task]);
-        assert!(ok, "[{}] spawn failed: {err}", e.name);
-        let cmds = respawns(&p);
-        assert_eq!(cmds.len(), 1, "[{}] one spawn: {:?}", e.name, cmds);
-        let spawn = &cmds[0];
-        assert!(spawn.contains(FAKE_BIN), "[{}] command: {spawn}", e.name);
-        assert!(
-            !spawn.contains("--continue"),
-            "[{}] fresh spawn: {spawn}",
-            e.name
-        );
-        match e.delivery {
-            Delivery::Argv => assert!(spawn.contains(task), "[{}] argv task: {spawn}", e.name),
-            Delivery::Keys => {
-                assert!(
-                    !spawn.contains(task),
-                    "[{}] keys not in argv: {spawn}",
-                    e.name
-                );
-                assert!(
-                    sent_texts(&p).contains(task),
-                    "[{}] keys typed: {}",
-                    e.name,
-                    sent_texts(&p)
-                );
-            }
-        }
-
-        // --- resume restart ------------------------------------------------
-        let typed_before = sent_texts(&p).matches(task).count();
-        let (ok, _, err) = run_iso(&p, &["worker", "restart", "w"]);
-        assert!(ok, "[{}] restart failed: {err}", e.name);
-        let cmds = respawns(&p);
-        assert_eq!(cmds.len(), 2, "[{}] a resume respawn: {:?}", e.name, cmds);
-        let resumed = cmds.last().unwrap();
-        assert_eq!(
-            resumed.contains("--continue"),
-            e.resume_continue,
-            "[{}] resume --continue: {resumed}",
-            e.name
-        );
-        match (e.delivery, e.retypes) {
-            (Delivery::Argv, false) => {
-                assert!(
-                    !resumed.contains(task),
-                    "[{}] resume must not resend: {resumed}",
-                    e.name
-                )
-            }
-            (Delivery::Argv, true) => {
-                assert!(
-                    resumed.contains(task),
-                    "[{}] resume resends: {resumed}",
-                    e.name
-                )
-            }
-            (Delivery::Keys, false) => {
-                assert_eq!(
-                    sent_texts(&p).matches(task).count(),
-                    typed_before,
-                    "[{}] keys not retyped",
-                    e.name
-                )
-            }
-            (Delivery::Keys, true) => {
-                assert!(
-                    sent_texts(&p).matches(task).count() > typed_before,
-                    "[{}] keys retyped",
-                    e.name
-                )
-            }
-        }
-
-        // --- fresh restart -------------------------------------------------
-        let (ok, _, err) = run_iso(&p, &["worker", "restart", "w", "--fresh"]);
-        assert!(ok, "[{}] fresh restart failed: {err}", e.name);
-        let cmds = respawns(&p);
-        let fresh = cmds.last().unwrap();
-        assert!(
-            !fresh.contains("--continue"),
-            "[{}] --fresh drops --continue: {fresh}",
-            e.name
-        );
-        // A fresh restart is a brand-new conversation, so the task is delivered.
-        match e.delivery {
-            Delivery::Argv => assert!(
-                fresh.contains(task),
-                "[{}] fresh argv task: {fresh}",
+    // --- fresh spawn ---------------------------------------------------
+    let (ok, _, err) = run_iso(&p, &["worker", "spawn", "--name", "w", "--task", task]);
+    assert!(ok, "[{}] spawn failed: {err}", e.name);
+    let cmds = respawns(&p);
+    assert_eq!(cmds.len(), 1, "[{}] one spawn: {:?}", e.name, cmds);
+    let spawn = &cmds[0];
+    assert!(spawn.contains(FAKE_BIN), "[{}] command: {spawn}", e.name);
+    assert!(
+        !spawn.contains("--continue"),
+        "[{}] fresh spawn: {spawn}",
+        e.name
+    );
+    match e.delivery {
+        Delivery::Argv => assert!(spawn.contains(task), "[{}] argv task: {spawn}", e.name),
+        Delivery::Keys => {
+            assert!(
+                !spawn.contains(task),
+                "[{}] keys not in argv: {spawn}",
                 e.name
-            ),
-            Delivery::Keys => assert!(
+            );
+            assert!(
                 sent_texts(&p).contains(task),
-                "[{}] fresh keys typed",
-                e.name
-            ),
+                "[{}] keys typed: {}",
+                e.name,
+                sent_texts(&p)
+            );
         }
-
-        // --- install is idempotent ----------------------------------------
-        let (ok, out, err) = run_iso(&p, &["install", e.name]);
-        assert!(ok, "[{}] install failed: {err}", e.name);
-        assert!(
-            !out.trim().is_empty(),
-            "[{}] install prints a summary",
-            e.name
-        );
-        let (ok, _, err) = run_iso(&p, &["install", e.name]);
-        assert!(ok, "[{}] reinstall failed: {err}", e.name);
     }
+
+    // --- resume restart ------------------------------------------------
+    let typed_before = sent_texts(&p).matches(task).count();
+    let (ok, _, err) = run_iso(&p, &["worker", "restart", "w"]);
+    assert!(ok, "[{}] restart failed: {err}", e.name);
+    let cmds = respawns(&p);
+    assert_eq!(cmds.len(), 2, "[{}] a resume respawn: {:?}", e.name, cmds);
+    let resumed = cmds.last().unwrap();
+    assert_eq!(
+        resumed.contains("--continue"),
+        e.resume_continue,
+        "[{}] resume --continue: {resumed}",
+        e.name
+    );
+    match (e.delivery, e.retypes) {
+        (Delivery::Argv, false) => {
+            assert!(
+                !resumed.contains(task),
+                "[{}] resume must not resend: {resumed}",
+                e.name
+            )
+        }
+        (Delivery::Argv, true) => {
+            assert!(
+                resumed.contains(task),
+                "[{}] resume resends: {resumed}",
+                e.name
+            )
+        }
+        (Delivery::Keys, false) => {
+            assert_eq!(
+                sent_texts(&p).matches(task).count(),
+                typed_before,
+                "[{}] keys not retyped",
+                e.name
+            )
+        }
+        (Delivery::Keys, true) => {
+            assert!(
+                sent_texts(&p).matches(task).count() > typed_before,
+                "[{}] keys retyped",
+                e.name
+            )
+        }
+    }
+
+    // --- fresh restart -------------------------------------------------
+    let (ok, _, err) = run_iso(&p, &["worker", "restart", "w", "--fresh"]);
+    assert!(ok, "[{}] fresh restart failed: {err}", e.name);
+    let cmds = respawns(&p);
+    let fresh = cmds.last().unwrap();
+    assert!(
+        !fresh.contains("--continue"),
+        "[{}] --fresh drops --continue: {fresh}",
+        e.name
+    );
+    // A fresh restart is a brand-new conversation, so the task is delivered.
+    match e.delivery {
+        Delivery::Argv => assert!(
+            fresh.contains(task),
+            "[{}] fresh argv task: {fresh}",
+            e.name
+        ),
+        Delivery::Keys => assert!(
+            sent_texts(&p).contains(task),
+            "[{}] fresh keys typed",
+            e.name
+        ),
+    }
+
+    // --- install is idempotent ----------------------------------------
+    let (ok, out, err) = run_iso(&p, &["install", e.name]);
+    assert!(ok, "[{}] install failed: {err}", e.name);
+    assert!(
+        !out.trim().is_empty(),
+        "[{}] install prints a summary",
+        e.name
+    );
+    let (ok, _, err) = run_iso(&p, &["install", e.name]);
+    assert!(ok, "[{}] reinstall failed: {err}", e.name);
+}
+
+fn expect(name: &str) -> &'static Expect {
+    SPAWNABLE.iter().find(|e| e.name == name).unwrap()
+}
+
+#[test]
+fn claude_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("claude"));
+}
+
+#[test]
+fn codex_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("codex"));
+}
+
+#[test]
+fn pi_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("pi"));
+}
+
+#[test]
+fn omp_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("omp"));
+}
+
+#[test]
+fn freepi_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("freepi"));
+}
+
+#[test]
+fn freebuff_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("freebuff"));
+}
+
+#[test]
+fn fx_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("fx"));
+}
+
+#[test]
+fn jcode_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("jcode"));
+}
+
+#[test]
+fn opencode_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("opencode"));
+}
+
+#[test]
+fn unharnessed_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("unharnessed"));
 }
 
 #[test]
