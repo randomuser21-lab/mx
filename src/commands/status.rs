@@ -1,0 +1,300 @@
+//! `mx worker status` and `mx worker submit-result`: reading and writing a
+//! record's state, and recording a structured result (outbox line first, then
+//! the status, so a reported worker always has a result to read).
+
+use super::named_in;
+use super::policy::{caller_name, env_agent};
+use crate::config::Config;
+use crate::dashboard::refresh_statuses;
+use crate::inbox;
+use crate::registry::{self, Worker};
+use crate::util::{self, human_age};
+use crate::worker;
+use std::path::Path;
+pub(crate) const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
+/// The usage of `mx worker status`, printed for the shapes that are still
+/// ambiguous: no argument from the orchestrator, or an option in a positional
+/// slot.
+pub(crate) const STATUS_USAGE: &str = "usage: mx worker status NAME (read) | mx worker status NAME STATE (write) | inside a worker: mx worker status [STATE]";
+
+const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]";
+/// Print one worker's state, its harness, and — when something is wrong — the
+/// liveness the record already carries. Refreshing that one record first is
+/// what makes the line true in a fresh process instead of `unknown`.
+fn print_status(root: &Path, name: &str) -> Result<i32, String> {
+    let record = registry::find(root, name)?
+        .ok_or_else(|| format!("unknown worker `{}`", util::display_safe(name, false)))?;
+    let mut workers = [record];
+    // The same config `list` reads: a Prime harness's real state lives in the
+    // daemon roster, and a broken config must not hide the record.
+    let cfg = Config::load(root).ok();
+    let _ = refresh_statuses(root, cfg.as_ref(), &mut workers, false);
+    let worker = &workers[0];
+    let mut line = format!(
+        "{} {} ({} old), harness {}",
+        util::display_safe(&worker.name, false),
+        util::display_safe(worker.status_label(), false),
+        human_age(worker.updated),
+        util::display_safe(&worker.harness, false)
+    );
+    // `ok` is the quiet case and says nothing: a healthy worker must not read
+    // like a warning. The health is the only thing that tells a wedged harness
+    // (status still `running`) from a working one.
+    match &worker.health {
+        worker::Health::Ok => {}
+        worker::Health::Stalled => match worker.last_output_secs {
+            Some(secs) => line.push_str(&format!(", health stalled (no output for {secs}s)")),
+            None => line.push_str(", health stalled"),
+        },
+        worker::Health::Error(reason) => line.push_str(&format!(
+            ", health error ({})",
+            util::display_safe(reason, false)
+        )),
+        worker::Health::Unknown => line.push_str(", health unknown"),
+    }
+    println!("{line}");
+    Ok(0)
+}
+
+/// `mx worker status NAME STATE` writes; `mx worker status NAME` reads.
+///
+/// One positional argument is ambiguous on purpose: from inside a worker a
+/// state word is the self-write shorthand (`mx worker status done`), so a
+/// worker literally named `done` cannot be read with one argument — the price
+/// of the shorthand is `mx worker list --json` for that case.
+pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
+    // An option in a positional slot is a usage mistake, not a status value:
+    // `mx worker status NAME --json` used to reach `set_status` and come back
+    // as "invalid status `--json`", which reads as if the flag had been
+    // understood and only its value was wrong. Say what the flag is instead.
+    // A worker name may itself start with dashes - spawn accepts them and
+    // `kill` supports them on purpose - so an option-looking argument is only
+    // rejected when no record carries that exact name.
+    // The listing behind `named_in` is taken only when an option-looking
+    // argument actually appears, so the common `status NAME` reads it once.
+    let mut listed: Option<Vec<Worker>> = None;
+    if let Some(flag) = args.iter().find(|arg| {
+        arg.starts_with('-') && arg.len() > 1 && !named_in(&mut listed, root, arg.as_str())
+    }) {
+        return Err(format!(
+            "`{}` is an option, not a worker name or a status\n\n{}",
+            util::display_safe(flag, false),
+            STATUS_USAGE
+        ));
+    }
+    let env_agent = env_agent();
+    let write = match (args.first(), args.get(1), env_agent.as_deref()) {
+        (Some(a), Some(s), _) => Some((a.clone(), s.clone())),
+        (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => {
+            Some((a.to_string(), s.clone()))
+        }
+        _ => None,
+    };
+    let (name, status) = match write {
+        Some(write) => write,
+        None => match args.len() {
+            // Inside a worker the natural default is its own record, the same
+            // way `inbox` defaults to its own outbox.
+            0 => match env_agent.as_deref() {
+                Some(agent) => return print_status(root, agent),
+                None => return Err(STATUS_USAGE.to_string()),
+            },
+            1 => return print_status(root, &args[0]),
+            _ => return Err(STATUS_USAGE.to_string()),
+        },
+    };
+    let agent = worker::set_status(root, &name, &status)?;
+    println!(
+        "{} {}",
+        util::display_safe(&agent.name, false),
+        util::display_safe(&agent.status, false)
+    );
+    Ok(0)
+}
+
+/// The `ok` value carried by `--ok=` / `--fail=`: only `true` and `false`
+/// (any case), and `--fail` is the negation of its value.
+///
+/// A bad value is refused by name. Falling through to "unknown option" would
+/// blame the flag for a value the caller got wrong.
+pub(crate) fn submit_ok_value(arg: &str, flag: &str) -> Result<bool, String> {
+    let value = &arg[flag.len() + 1..];
+    let value = if value.eq_ignore_ascii_case("true") {
+        true
+    } else if value.eq_ignore_ascii_case("false") {
+        false
+    } else {
+        return Err(format!(
+            "`{}` takes true or false, not `{}`\n\n{USAGE}",
+            flag,
+            util::display_safe(value, false)
+        ));
+    };
+    Ok(if flag == "--fail" { !value } else { value })
+}
+
+/// A pointer is trimmed, must not be empty, and must stay a pointer.
+///
+/// The length cap is what keeps a prose body out of the channel: past it the
+/// caller wrote the report into the line instead of into a file.
+fn check_artifact(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("--artifact needs a path".to_string());
+    }
+    if value.len() > inbox::MAX_ARTIFACT {
+        return Err(format!(
+            "--artifact path is longer than {} bytes: {}",
+            inbox::MAX_ARTIFACT,
+            util::display_safe(value, false)
+        ));
+    }
+    Ok(value.to_string())
+}
+/// `mx worker submit-result`: record a structured result and set the status.
+///
+/// Two writes, in this order: the outbox line first, then the status. A
+/// status without a line would make `wait_workers` return a worker whose
+/// result a parent can never read.
+pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut name: Option<String> = None;
+    let mut ok = true;
+    let mut summary: Option<String> = None;
+    let mut files: Vec<String> = Vec::new();
+    let mut artifact: Vec<String> = Vec::new();
+    let mut blocked: Option<String> = None;
+    let mut from_stdin = false;
+    let env_agent = env_agent();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ok" => {
+                ok = true;
+                i += 1;
+            }
+            "--fail" | "--error" => {
+                ok = false;
+                i += 1;
+            }
+            // The boolean form: a harness that always passes the flag spells
+            // "this went fine" as `--fail=false`. Rejecting it as an unknown
+            // option blamed the flag for a value it never saw.
+            other if other.starts_with("--fail=") => {
+                ok = submit_ok_value(other, "--fail")?;
+                i += 1;
+            }
+            other if other.starts_with("--ok=") => {
+                ok = submit_ok_value(other, "--ok")?;
+                i += 1;
+            }
+            "--stdin" => {
+                from_stdin = true;
+                i += 1;
+            }
+            "--summary" => {
+                summary = Some(args.get(i + 1).ok_or("--summary needs text")?.to_string());
+                i += 2;
+            }
+            "--files" => {
+                let value = args.get(i + 1).ok_or("--files needs a list")?;
+                files = value
+                    .split(',')
+                    .map(|f| f.trim())
+                    .filter(|f| !f.is_empty())
+                    .map(|f| f.to_string())
+                    .collect();
+                i += 2;
+            }
+            "--blocked" => {
+                blocked = Some(args.get(i + 1).ok_or("--blocked needs text")?.to_string());
+                i += 2;
+            }
+            "--artifact" => {
+                let value = args.get(i + 1).ok_or("--artifact needs a path")?;
+                artifact.push(check_artifact(value)?);
+                i += 2;
+            }
+            other if other.starts_with("--artifact=") => {
+                artifact.push(check_artifact(&other["--artifact=".len()..])?);
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown submit-result option `{}`\n\n{}",
+                    util::display_safe(other, false),
+                    USAGE
+                ))
+            }
+            other => {
+                if name.is_some() {
+                    // The name is the target, and inside a worker it is
+                    // already known: a second positional is almost always a
+                    // caller that did not know it should pass none at all.
+                    return Err(format!(
+                        "mx worker submit-result takes at most one worker name, not two; from inside a worker pass none — MX_AGENT/MX_WORKER names the caller\n\n{USAGE}"
+                    ));
+                }
+                name = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if from_stdin && summary.is_some() {
+        return Err("--stdin and --summary both give the summary; use one".to_string());
+    }
+    if from_stdin {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .map_err(|e| format!("cannot read stdin: {}", e))?;
+        summary = Some(text.trim().to_string());
+    }
+    let name = match (name, env_agent) {
+        (Some(name), _) => name,
+        (None, Some(agent)) => agent,
+        (None, None) => {
+            return Err(
+                "mx worker submit-result needs a worker name, or MX_AGENT/MX_WORKER when called from inside a worker"
+                    .to_string(),
+            )
+        }
+    };
+    // The completion channel is open to every policy, so it must not become a
+    // way to write another worker's record. A caller with a record may submit
+    // only its own result; the orchestrator has no record and may name one.
+    if let Some(caller) = caller_name(root) {
+        if caller != name {
+            return Err(format!(
+                "worker `{}` may only submit its own result (not `{}`)",
+                util::display_safe(&caller, false),
+                util::display_safe(&name, false)
+            ));
+        }
+    }
+    let worker = registry::find(root, &name)?
+        .ok_or_else(|| format!("unknown worker `{}`", util::display_safe(&name, false)))?;
+    let summary = summary.unwrap_or_default();
+    let blocked = blocked.unwrap_or_default();
+    // The line format has no room for a newline: a second line would be read
+    // as a second report. Multi-line summaries (--stdin) are folded to spaces.
+    let line = inbox::result_line(&inbox::ResultLine {
+        ok,
+        status: if ok { "done" } else { "error" },
+        summary: &fold_lines(&summary),
+        files: &files,
+        blocked: &fold_lines(&blocked),
+        artifact: &artifact,
+    });
+    let path = inbox::append_line(&worker, &line)?;
+    let agent = worker::set_status(root, &name, if ok { "done" } else { "error" })?;
+    println!(
+        "{} {} {}",
+        util::display_safe(&agent.name, false),
+        util::display_safe(&agent.status, false),
+        util::display_safe(&path.display().to_string(), false)
+    );
+    Ok(0)
+}
+/// Anything that has to fit on one JSONL line cannot carry a line break.
+fn fold_lines(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}

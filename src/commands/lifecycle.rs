@@ -1,0 +1,400 @@
+//! The worker lifecycle commands that move, wait on, or remove workers:
+//! `restore`, `open`, `send`, `back`, `wait`, `restart`, `kill` and `prune`,
+//! plus the shared `find_agent` / `enter_agent` / `enter_session` helpers.
+
+use super::named_in;
+use super::policy::caller_name;
+use crate::config::Config;
+use crate::registry::{self, Worker};
+use crate::tmux::{self, Tmux};
+use crate::util;
+use crate::worker;
+use std::env;
+use std::path::Path;
+pub(crate) fn cmd_restore(root: &Path, cfg: &Config) -> Result<i32, String> {
+    let restored = worker::restore(root, cfg)?;
+    if restored.is_empty() {
+        println!("No worker to restore; every live session is still running.");
+        return Ok(0);
+    }
+    let mut failed = 0;
+    for item in restored {
+        match item.result {
+            Ok(desc) => println!("restored  {}", util::display_safe(&desc, false)),
+            Err(e) => {
+                println!(
+                    "failed    {}: {}",
+                    util::display_safe(&item.name, false),
+                    util::display_safe(&e, false)
+                );
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(format!("{} worker(s) could not be restored", failed));
+    }
+    Ok(0)
+}
+pub(crate) fn cmd_open(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    let name = args.first().ok_or("mx open needs a worker name")?;
+    let agent = find_agent(root, name)?;
+    let cfg = Config::load(root)?;
+    enter_agent(&agent, &cfg, tmux)
+}
+
+pub(crate) fn cmd_send(root: &Path, args: &[String]) -> Result<i32, String> {
+    let name = args.first().ok_or("mx send needs a worker name")?;
+    let text = args[1..].join(" ");
+    if text.trim().is_empty() {
+        return Err("mx send needs a message".to_string());
+    }
+    // Accept a session name too, then send through the locked helper so a
+    // concurrent kill cannot be resurrected by the status write.
+    let agent = find_agent(root, name)?;
+    // Name the sender when the CLI runs inside a worker: the message log is
+    // how a parent tells several children apart, and an empty `from` made
+    // every child look like the same anonymous caller.
+    let from = caller_name(root).unwrap_or_default();
+    worker::send_as(root, &agent.name, &from, &text)?;
+    Ok(0)
+}
+pub(crate) fn cmd_back(cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    let target = args.first().cloned().unwrap_or_else(|| {
+        if !cfg.general.orchestrator_session.trim().is_empty() {
+            cfg.general.orchestrator_session.trim().to_string()
+        } else {
+            env::var("MX_ORCHESTRATOR").unwrap_or_default()
+        }
+    });
+    if target.trim().is_empty() {
+        return Err(
+            "no orchestrator session known; pass one explicitly: mx back SESSION".to_string(),
+        );
+    }
+    if !tmux.has_session(&target) {
+        return Err(format!(
+            "orchestrator session `{}` is not running",
+            util::display_safe(&target, false)
+        ));
+    }
+    enter_session(&target, tmux)?;
+    Ok(0)
+}
+
+pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut timeout = 45u64;
+    let mut names = Vec::new();
+    let mut objective = String::new();
+    let mut parent = None;
+    let mut idle_settle = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" | "-t" => {
+                timeout = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--timeout needs seconds")?;
+                i += 2;
+            }
+            "--objective" | "-O" => {
+                objective = args
+                    .get(i + 1)
+                    .ok_or("--objective needs a name; see `mx objective list`")?
+                    .clone();
+                i += 2;
+            }
+            "--parent" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or("--parent needs a worker name, or an empty string for the roots")?
+                    .clone();
+                parent = Some(value);
+                i += 2;
+            }
+            "--idle" => {
+                idle_settle = Some(true);
+                i += 1;
+            }
+            "--no-idle" => {
+                idle_settle = Some(false);
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown wait option `{}`\n\n  usage: mx worker wait [NAME...] [--objective NAME] [--parent NAME]\n     [--idle|--no-idle] [--timeout SEC]",
+                    util::display_safe(other, false)
+                ));
+            }
+            other => {
+                names.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let names = if names.is_empty() { None } else { Some(names) };
+    // A scoped wait - by name, objective or parent - defaults to the strict
+    // rule: only a reported status ends it. An explicit list of names is a
+    // scope too: a quiet model that is merely thinking must not be reported
+    // as finished while its status is still running.
+    let scoped = names.is_some() || !objective.trim().is_empty() || parent.is_some();
+    let idle_settle = idle_settle.unwrap_or(!scoped);
+    let report = worker::wait(
+        root,
+        &worker::WaitRequest {
+            names,
+            objective,
+            parent,
+            idle_settle,
+            timeout_secs: timeout,
+        },
+    )?;
+    // The report names workers and their statuses, both read from records.
+    println!("{}", util::display_safe(&report, false));
+    Ok(0)
+}
+
+pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
+    let mut name = None;
+    let mut fresh = false;
+    let mut mx_tools = None;
+    let mut model = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fresh" => {
+                fresh = true;
+                i += 1;
+            }
+            "--mx-tools" => {
+                mx_tools = Some(
+                    args.get(i + 1)
+                        .ok_or("--mx-tools needs `all`, `parent-only`, `none` or a list")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--model" => {
+                model = Some(
+                    args.get(i + 1)
+                        .ok_or("--model needs a name (an empty value clears it)")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh] [--mx-tools all|parent-only|none|LIST] [--model NAME]",
+                    util::display_safe(other, false)
+                ))
+            }
+            other => {
+                if name.is_some() {
+                    return Err("mx worker restart takes one worker name".to_string());
+                }
+                name = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let name = name.ok_or("mx worker restart needs a worker name")?;
+    let options = worker::RestartOptions {
+        fresh,
+        mx_tools,
+        model,
+    };
+    let agent = worker::restart_with(root, cfg, &name, options)?;
+    println!(
+        "{} restarted in {}",
+        util::display_safe(&agent.name, false),
+        util::display_safe(&agent.session, false)
+    );
+    Ok(0)
+}
+
+pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    // "mx worker rm --purge NAME" and "mx worker kill NAME --purge" both put
+    // the flag where the other expects the payload, so scan every position.
+    // A worker name may itself start with dashes - the spawn path accepts
+    // them - so an option-looking argument is only rejected when no record
+    // carries that exact name. Without this, `kill --weird` could never
+    // close the worker `spawn --name --weird` had just created.
+    // The listing behind `named_in` is taken only when a `--flag` argument
+    // actually appears, so `kill NAME` still parses the store once.
+    let mut listed: Option<Vec<Worker>> = None;
+    if let Some(other) = args.iter().find(|a| {
+        a.starts_with("--")
+            && *a != "--forget"
+            && *a != "--force"
+            && !named_in(&mut listed, root, a.as_str())
+    }) {
+        if other == "--purge" {
+            return Err(
+                "unknown kill option `--purge`: not implemented yet; kill closes the tmux\n  session and keeps the record (--forget removes the record)".to_string(),
+            );
+        }
+        return Err(format!(
+            "unknown kill option `{}`\n\n  usage: mx worker kill NAME [--forget] [--force]",
+            util::display_safe(other, false)
+        ));
+    }
+    // The flag may precede the name ("kill --forget NAME"); taking the
+    // first argument blindly made `--forget` the worker name, so the command
+    // printed success while removing nothing.
+    let forget = args.iter().any(|a| a == "--forget");
+    // A worker that closes its own session dies before it can report, so the
+    // kill is refused unless the caller insists. See `worker::check_self_kill`.
+    let force = args.iter().any(|a| a == "--force");
+    let name = args
+        .iter()
+        // Skip only the flags themselves: a worker name may legally start with
+        // a single dash, and rejecting it was a regression.
+        .find(|a| a.as_str() != "--forget" && a.as_str() != "--force")
+        .ok_or("mx kill needs a worker name")?;
+    worker::kill(root, tmux, name, forget, force)?;
+    if forget {
+        println!("{} removed", util::display_safe(name, false));
+    } else {
+        println!("{} closed", util::display_safe(name, false));
+    }
+    Ok(0)
+}
+
+/// `mx worker prune [--done] [--failed] [--forget] [--dry-run]`.
+///
+/// Bulk-remove finished workers. After a wave the only way to clear a screen
+/// full of done sessions was a `kill --forget` loop, one process per worker;
+/// prune does the same kill+forget for every selected record in a single pass.
+///
+/// It reuses [`worker::kill`] with `forget = true`, so the tmux argv, the
+/// descendant cascade and the Prime stop are byte for
+/// byte what `mx worker kill NAME --forget` already does - the fake-tmux log
+/// contract is unchanged. A worker already taken by an earlier cascade (a
+/// selected child of a selected parent) is a harmless no-op inside
+/// `worker::kill`.
+///
+/// Scope is the safe default: with no selector, only `done` workers are
+/// touched. `--failed` widens the set to the `error` workers (the status the
+/// registry stores for a failed run); `--done` makes the default explicit and
+/// unions with `--failed` when both are given.
+///
+/// Forgetting the record is what prune always does - the point is to clear the
+/// list, not just close panes. `--forget` is accepted so `prune --done
+/// --forget` reads the same as `kill NAME --forget`, but it changes nothing.
+/// `--dry-run` lists the set and removes nothing.
+pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    let mut done = false;
+    let mut failed = false;
+    let mut dry_run = false;
+    // `--parent NAME` scopes the prune to one subtree, which is what `kill`
+    // already takes with the worker. No `--root` flag: an empty parent is
+    // already the roots, and a flag for it would be a second spelling.
+    let mut parent: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        match arg {
+            "--done" => done = true,
+            "--failed" => failed = true,
+            // Accepted for symmetry with `kill --forget`; prune forgets by
+            // default, so the flag is a documented no-op.
+            "--forget" => {}
+            "--dry-run" => dry_run = true,
+            "--parent" => {
+                parent = Some(args.get(i).ok_or("--parent needs a worker name")?.clone());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown prune option `{}`\n\n  usage: mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME]",
+                    util::display_safe(other, false)
+                ));
+            }
+        }
+    }
+    // Default scope is done only; --failed widens it to the error workers.
+    let want_done = done || !failed;
+    // One snapshot for the whole prune: the same records feed the dry-run
+    // listing, the per-worker kill and the descendant walk inside it, so a
+    // large prune does not re-parse the registry once per removed worker.
+    let all = registry::list(root)?;
+    let selected: Vec<&str> = all
+        .iter()
+        .filter(|w| parent.as_ref().is_none_or(|p| &*w.parent == p.as_str()))
+        .filter(|w| (want_done && &*w.status == "done") || (failed && &*w.status == "error"))
+        .map(|w| &*w.name)
+        .collect();
+    if selected.is_empty() {
+        println!("no matching workers to prune");
+        return Ok(0);
+    }
+    if dry_run {
+        println!("would prune {} worker(s):", selected.len());
+        for name in &selected {
+            println!("  {}", util::display_safe(name, false));
+        }
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for name in &selected {
+        worker::kill_with_list(&all, root, tmux, name, true, false)?;
+        removed += 1;
+        println!("{} pruned", util::display_safe(name, false));
+    }
+    println!("pruned {removed} worker(s)");
+    Ok(0)
+}
+pub(crate) fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {
+    // Exact name first: a file read, not a full listing. A miss reuses the one
+    // listing `find_with_listing` built to also build the hint, so a failed
+    // lookup parses the registry once instead of twice.
+    let (found, known) = registry::find_with_listing(root, name)?;
+    if let Some(a) = found {
+        return Ok(a);
+    }
+    let known = known.unwrap_or_default();
+    if let Some(a) = known.iter().find(|a| &*a.session == name) {
+        return Ok(a.clone());
+    }
+    let hint = if known.is_empty() {
+        "no workers exist yet".to_string()
+    } else {
+        format!(
+            "available: {}",
+            known
+                .iter()
+                .map(|a| crate::util::display_safe(&a.name, false))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    Err(format!(
+        "unknown worker `{}` ({})",
+        crate::util::display_safe(name, false),
+        hint
+    ))
+}
+
+pub(crate) fn enter_agent(agent: &Worker, _cfg: &Config, _tmux: &Tmux) -> Result<i32, String> {
+    let target = worker::tmux_for(agent);
+    if !target.session_live(&agent.session) {
+        return Err(format!(
+            "session `{}` is gone (start it again with `mx worker restart {}`)",
+            util::display_safe(&agent.session, false),
+            util::display_safe(&agent.name, false)
+        ));
+    }
+    enter_session(&agent.session, &target)?;
+    Ok(0)
+}
+
+fn enter_session(session: &str, tmux: &Tmux) -> Result<(), String> {
+    if tmux::inside_tmux() {
+        tmux.switch_client(session)?;
+    } else {
+        tmux.attach(session)?;
+    }
+    Ok(())
+}

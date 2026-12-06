@@ -1,0 +1,184 @@
+//! `mx objective list|show|write|rm`: the shared objective document a team of
+//! workers answers to, written by the orchestrator and read at spawn time.
+
+use super::write_json_array;
+use crate::help::OBJECTIVE_HELP;
+use crate::registry;
+use crate::util::{self, shorten_path};
+use std::io::Write;
+use std::path::Path;
+/// The shared objective document a team of workers answers to. Written by the
+/// orchestrator, read at spawn time: `mx worker spawn --objective NAME` records
+/// the slug and folds the text into the brief of every worker that carries it.
+pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print!("{}", OBJECTIVE_HELP);
+        return Ok(0);
+    };
+    let rest = &args[1..];
+    match sub {
+        "list" | "ls" => {
+            let json = rest.iter().any(|a| a == "--json");
+            let workers = registry::list(root)?;
+            let entries = crate::objective::list(root);
+            // One pass over the workers to count each objective, instead of a
+            // full scan per objective document (and another per orphan check).
+            let mut counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for worker in &workers {
+                if !worker.objective.is_empty() {
+                    *counts.entry(&worker.objective).or_insert(0) += 1;
+                }
+            }
+            let count = |slug: &str| counts.get(slug).copied().unwrap_or(0);
+            if json {
+                let stdout = std::io::stdout();
+                let mut out = std::io::BufWriter::new(stdout.lock());
+                write_json_array(&mut out, &entries, |w, (slug, path)| {
+                    write!(
+                        w,
+                        "{{\"objective\":{},\"workers\":{},\"path\":{}}}",
+                        registry::json_string(slug),
+                        count(slug),
+                        registry::json_string(&path.display().to_string())
+                    )
+                })
+                .map_err(|e| e.to_string())?;
+                writeln!(out).map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+                return Ok(0);
+            }
+            // A worker may carry an objective whose document was never
+            // written, or was removed later. Naming them keeps the count from
+            // silently disagreeing with `mx worker list`.
+            let mut orphans: Vec<&str> = workers
+                .iter()
+                .filter(|w| !w.objective.is_empty() && !entries.iter().any(|(s, _)| s == &*w.objective))
+                .map(|w| &*w.objective)
+                .collect();
+            orphans.sort();
+            orphans.dedup();
+            if entries.is_empty() && orphans.is_empty() {
+                println!(
+                    "No objectives yet. Create one with `mx objective write NAME \"goal\"`, then\nspawn a team with `mx worker spawn --objective NAME ...`."
+                );
+                return Ok(0);
+            }
+            if !entries.is_empty() {
+                println!("{:<28} {:<8} FILE", "OBJECTIVE", "WORKERS");
+                for (slug, path) in &entries {
+                    println!(
+                        "{:<28} {:<8} {}",
+                        util::display_safe(slug, false),
+                        count(slug),
+                        shorten_path(&util::display_safe(&path.display().to_string(), false), 60)
+                    );
+                }
+            }
+            if !orphans.is_empty() {
+                println!();
+                let named: Vec<String> = orphans
+                    .iter()
+                    .map(|slug| util::display_safe(slug, false))
+                    .collect();
+                println!("workers with no document: {}", named.join(", "));
+            }
+            Ok(0)
+        }
+        "show" | "cat" => {
+            let name = rest
+                .first()
+                .ok_or("mx objective show needs a name; see `mx objective list`")?;
+            let slug = crate::objective::slug(name);
+            match crate::objective::read(root, &slug) {
+                Some(text) if !text.is_empty() => {
+                    // The document is written by the orchestrator but lives in
+                    // a file mx does not control: keep its line breaks, drop
+                    // any escape or control character.
+                    println!("{}", util::display_safe(&text, true));
+                    Ok(0)
+                }
+                Some(_) => {
+                    println!("{}: the document is empty", util::display_safe(&slug, false));
+                    Ok(0)
+                }
+                None => Err(format!(
+                    "no objective named `{}` ({}); see `mx objective list`",
+                    util::display_safe(&slug, false),
+                    util::display_safe(&crate::objective::path(root, &slug).display().to_string(), false)
+                )),
+            }
+        }
+        "write" | "new" | "set" => {
+            let mut stdin = false;
+            let mut force = false;
+            let mut name = None;
+            let mut words = Vec::new();
+            for arg in rest {
+                match arg.as_str() {
+                    "--stdin" => stdin = true,
+                    "--force" | "-f" => force = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "unknown objective option `{}`\n\n  usage: mx objective write NAME [TEXT...] [--stdin] [--force]",
+                            util::display_safe(other, false)
+                        ))
+                    }
+                    other => {
+                        if name.is_none() {
+                            name = Some(other.to_string());
+                        } else {
+                            words.push(other.to_string());
+                        }
+                    }
+                }
+            }
+            let name = name.ok_or("mx objective write needs a name")?;
+            let slug = crate::objective::slug(&name);
+            let mut text = if stdin {
+                let mut buffer = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer)
+                    .map_err(|e| format!("cannot read stdin: {}", e))?;
+                buffer
+            } else {
+                words.join(" ")
+            };
+            if text.trim().is_empty() {
+                return Err(
+                    "the objective text is empty; pass it as an argument or with --stdin".to_string(),
+                );
+            }
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            let existing = crate::objective::path(root, &slug);
+            if existing.is_file() && !force {
+                return Err(format!(
+                    "objective `{}` already exists ({}); pass --force to replace it",
+                    util::display_safe(&slug, false),
+                    util::display_safe(&existing.display().to_string(), false)
+                ));
+            }
+            let path = crate::objective::write(root, &slug, &text)?;
+            println!(
+                "{} {}",
+                util::display_safe(&slug, false),
+                util::display_safe(&path.display().to_string(), false)
+            );
+            Ok(0)
+        }
+        "rm" | "remove" | "delete" => {
+            let name = rest
+                .first()
+                .ok_or("mx objective rm needs a name; see `mx objective list`")?;
+            let slug = crate::objective::slug(name);
+            crate::objective::remove(root, &slug)?;
+            println!("removed {}", util::display_safe(&slug, false));
+            Ok(0)
+        }
+        other => Err(format!(
+            "unknown objective subcommand `{}`\n\n  mx objective list|show|write|rm\n  mx objective --help explains the file",
+            util::display_safe(other, false)
+        )),
+    }
+}

@@ -1,0 +1,447 @@
+//! `mx worker inbox`, `messages` and `broadcast`: the JSONL channels a worker
+//! writes and reads. A channel read is bounded by the caller's subtree, and the
+//! inbox and messages surfaces share one body apart from their labels.
+
+use super::policy::{caller_name, env_agent};
+use crate::inbox;
+use crate::log;
+use crate::messages;
+use crate::registry::{self, Worker};
+use crate::util;
+use crate::worker;
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::Path;
+/// The worker this CLI process belongs to, for scoping a channel read.
+///
+/// `worker::caller_identity` is authoritative but deliberately drops the
+/// environment when the process owns a terminal: a human shell must never be
+/// read as the worker whose name happens to be exported there. That is right
+/// for a person and wrong for a test harness driving the real binary, so
+/// MX_AGENT/MX_WORKER decides when the pane did not. A stale name no record
+/// owns is dropped by `readable_workers`, which leaves that caller
+/// unrestricted.
+fn inbox_caller(root: &Path) -> Option<String> {
+    caller_name(root).or_else(env_agent)
+}
+
+/// The workers whose channel `caller` may read: itself and its whole subtree.
+///
+/// `read_worker` used to reach any record, so a child could read a sibling's
+/// message log and `--all` listed every outbox in the project. A worker's
+/// business is its own reports and its descendants'; the orchestrator, and a
+/// caller no record owns, keep reading everything, which is what every build
+/// before this one did. `None` means unrestricted.
+///
+/// One helper for the three channel readers - `mx worker inbox`, `mx worker
+/// messages` and the MCP `read_worker` tool - so the CLI and the tool cannot
+/// disagree about which workers a caller may read. The caller is a parameter
+/// rather than something this reads from the environment: the MCP server is
+/// started with `--self` precisely because a harness need not forward the
+/// worker environment to it, so an env-only helper would silently stop
+/// scoping the tool.
+///
+/// The registry is listed here because the scope needs its size to bound the
+/// walk: `worker::subtree` follows parent links one hop at a time and a broken
+/// or cyclic chain would otherwise spin, and no chain can be longer than the
+/// records it is drawn from.
+pub(crate) fn readable_workers(
+    root: &Path,
+    caller: &str,
+) -> Result<Option<HashSet<String>>, String> {
+    let all = registry::list(root)?;
+    readable_workers_from(&all, caller)
+}
+
+/// [`readable_workers`] over a registry listing the caller already parsed.
+///
+/// `mx worker inbox --all` needs the records twice: once to decide what the
+/// caller may read and once to drain each channel. Handing the snapshot in
+/// keeps that to the single parse [`readable_workers`] does, instead of the
+/// three a `--all` invocation used to make (`readable_workers`, `subtree`,
+/// then the drain loop).
+pub(crate) fn readable_workers_from(
+    all: &[Worker],
+    caller: &str,
+) -> Result<Option<HashSet<String>>, String> {
+    let caller = caller.trim();
+    if caller.is_empty() || !all.iter().any(|w| &*w.name == caller) {
+        return Ok(None);
+    }
+    // The snapshot is the caller's, so the walk below never re-lists the
+    // registry: it must not sit inside the per-worker loop of `--all` either.
+    let mut allowed: HashSet<String> =
+        worker::subtree_names_from(all, caller, all.len() as u64)?
+            .into_iter()
+            .collect();
+    allowed.insert(caller.to_string());
+    Ok(Some(allowed))
+}
+
+/// The refusal for a channel read outside the caller's subtree. It names the
+/// worker that was asked for and what the caller may actually read, because a
+/// bare "denied" leaves a parent guessing which of its names are in range.
+pub(crate) fn outside_channel_scope(name: &str, allowed: &HashSet<String>) -> String {
+    const SHOWN: usize = 8;
+    let mut names: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    let mut list: Vec<String> = names
+        .iter()
+        .take(SHOWN)
+        .map(|n| util::display_safe(n, false))
+        .collect();
+    let rest = names.len().saturating_sub(SHOWN);
+    if rest > 0 {
+        list.push(format!("…, {} more", rest));
+    }
+    // The caller is always in its own set, so the list is never empty; the
+    // fallback keeps the sentence readable if that ever stops being true.
+    let readable = if list.is_empty() {
+        "nothing".to_string()
+    } else {
+        list.join(", ")
+    };
+    format!(
+        "worker `{}` is outside your subtree; you may read: {}",
+        util::display_safe(name, false),
+        readable
+    )
+}
+/// Which channel a [`cmd_channel`] read drains. The inbox and messages
+/// surfaces are byte-for-byte identical apart from the labels in their
+/// diagnostics and the reader they call, so the difference is captured here.
+#[derive(Clone, Copy)]
+enum Channel {
+    Inbox,
+    Messages,
+}
+
+impl Channel {
+    /// Word used in usage lines and diagnostics: "inbox" or "messages".
+    fn label(self) -> &'static str {
+        match self {
+            Channel::Inbox => "inbox",
+            Channel::Messages => "messages",
+        }
+    }
+
+    /// Whether this worker has anything to read at all.
+    fn has(self, root: &Path, worker: &Worker) -> bool {
+        match self {
+            Channel::Inbox => inbox::has_outbox(worker),
+            Channel::Messages => messages::has_log(root, &worker.name),
+        }
+    }
+
+    /// Drain the channel since the cursor.
+    fn read(
+        self,
+        root: &Path,
+        worker: &Worker,
+        options: &inbox::Options,
+    ) -> Result<inbox::Outcome, String> {
+        match self {
+            Channel::Inbox => inbox::read(root, worker, options),
+            Channel::Messages => messages::read(root, worker, options),
+        }
+    }
+}
+
+/// Shared body of `mx worker inbox` and `mx worker messages`: read a JSONL
+/// channel a worker writes, advancing a persisted cursor so messages are read
+/// exactly once. Pull-only and read-only: the
+/// channel itself is never modified. `channel` selects the outbox or the
+/// message log; every label in the output derives from it.
+fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, String> {
+    let label = channel.label();
+    let mut name: Option<String> = None;
+    let mut all = false;
+    let mut json = false;
+    let mut since: Option<inbox::Cursor> = None;
+    let mut reset = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => {
+                all = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--reset" => {
+                reset = true;
+                i += 1;
+            }
+            "--since" => {
+                let value = args.get(i + 1).ok_or("--since needs a cursor")?;
+                since = Some(inbox::Cursor::decode(value)?);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown {} option `{}`\n\nusage: mx worker {} [NAME] [--all] [--json] [--since CURSOR] [--reset]",
+                    label,
+                    util::display_safe(other, false),
+                    label
+                ))
+            }
+            other => {
+                if name.is_some() {
+                    return Err(format!("mx worker {} takes one worker name", label));
+                }
+                name = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let options = inbox::Options {
+        since,
+        reset,
+        // A replay from an explicit cursor must not move the stored position;
+        // a plain read and --reset both persist where they stopped.
+        persist: since.is_none(),
+    };
+    if since.is_some() && all {
+        return Err("--since takes one worker; it cannot be combined with --all".to_string());
+    }
+    if name.is_some() && all {
+        // Silently ignoring the name would read every worker while the caller
+        // believes it asked for one.
+        return Err(format!(
+            "mx worker {} takes a name or --all, not both",
+            label
+        ));
+    }
+    if since.is_some() && reset {
+        return Err("--since and --reset both choose a starting point; use one".to_string());
+    }
+    // Every channel read below is bounded by the caller's subtree: a worker's
+    // reports are its own and its descendants', never a sibling's. `None` is
+    // the orchestrator, or a caller no record owns, and stays unrestricted.
+    // One parse of the registry serves the whole command: the scope below and
+    // every worker the `--all` loop drains read this snapshot, so a many-worker
+    // project no longer re-parses the store once per worker.
+    let workers = registry::list(root)?;
+    let caller = inbox_caller(root);
+    let scope = readable_workers_from(&workers, caller.as_deref().unwrap_or_default())?;
+    if all {
+        // Drain and print one worker at a time: the whole `--all` report used
+        // to be accumulated in memory before a single byte was written, so a
+        // project with many workers held every channel at once.
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        if json {
+            write!(out, "{{\"workers\":{{").map_err(|e| e.to_string())?;
+        }
+        let mut first = true;
+        for worker in &workers {
+            // Out of scope first: a worker whose channel this caller may not
+            // read is not even stat'ed, let alone drained.
+            if scope
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&*worker.name))
+            {
+                continue;
+            }
+            // Only workers that actually have a channel appear in the dict.
+            if !channel.has(root, worker) {
+                continue;
+            }
+            let outcome = channel.read(root, worker, &options)?;
+            for warning in &outcome.warnings {
+                log::warning(label, warning);
+            }
+            if json {
+                if !first {
+                    write!(out, ",").map_err(|e| e.to_string())?;
+                }
+                first = false;
+                write!(
+                    out,
+                    "{}:{{\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
+                    registry::json_string(&worker.name),
+                    outcome
+                        .cursor
+                        .as_ref()
+                        .map(|c| registry::json_string(c))
+                        .unwrap_or_else(|| "null".to_string()),
+                    outcome.lines_json(),
+                    outcome.skipped
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                print_inbox_lines(&worker.name, &outcome, &mut out);
+            }
+        }
+        if json {
+            writeln!(out, "}}}}").map_err(|e| e.to_string())?;
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    let name = match name {
+        Some(name) => name,
+        // Inside a worker the natural default is its own channel: the CLI is
+        // how a worker reads back what it reported, and requiring a name it
+        // already carries in MX_AGENT was a papercut.
+        None => {
+            caller.ok_or_else(|| format!("mx worker {} needs a worker name or --all", label))?
+        }
+    };
+    // Same snapshot the scope above used: a single-worker read must not
+    // re-parse the registry it already holds.
+    let worker = workers
+        .iter()
+        .find(|w| &*w.name == name)
+        .ok_or_else(|| format!("unknown worker '{}'", util::display_safe(&name, false)))?;
+    if let Some(allowed) = &scope {
+        if !allowed.contains(&*worker.name) {
+            return Err(outside_channel_scope(&worker.name, allowed));
+        }
+    }
+    let outcome = channel.read(root, worker, &options)?;
+    for warning in &outcome.warnings {
+        log::warning(label, warning);
+    }
+    if json {
+        println!(
+            "{{\"name\":{},\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
+            registry::json_string(&worker.name),
+            outcome
+                .cursor
+                .as_ref()
+                .map(|c| registry::json_string(c))
+                .unwrap_or_else(|| "null".to_string()),
+            outcome.lines_json(),
+            outcome.skipped
+        );
+    } else {
+        // Human output distinguishes "nothing new" (silence) from "this
+        // worker never wrote anything", which JSON consumers read from the
+        // null cursor instead.
+        if outcome.present {
+            print_inbox_lines(&worker.name, &outcome, &mut std::io::stdout());
+        } else {
+            let empty = match channel {
+                Channel::Inbox => "no OUTBOX.jsonl yet",
+                Channel::Messages => "no messages yet",
+            };
+            println!(
+                "{}: {} ({})",
+                util::display_safe(&worker.name, false),
+                empty,
+                util::display_safe(&outcome.path.display().to_string(), false)
+            );
+        }
+    }
+    Ok(0)
+}
+
+/// `mx worker inbox`: read the JSONL outbox a worker writes, advancing a
+/// persisted cursor so messages are read exactly once. Pull-only and read-only:
+/// the outbox itself is never modified.
+pub(crate) fn cmd_inbox(root: &Path, args: &[String]) -> Result<i32, String> {
+    cmd_channel(Channel::Inbox, root, args)
+}
+
+/// Human output: one prefixed line per message. A malformed line still
+/// prints, marked as such, so nothing is swallowed silently.
+fn print_inbox_lines(name: &str, outcome: &inbox::Outcome, out: &mut impl std::io::Write) {
+    // `name` is a worker record name and `text` a line of its outbox: both are
+    // untrusted display data on a human path.
+    let name = crate::util::display_safe(name, false);
+    for line in &outcome.lines {
+        let text = crate::util::display_safe(&line.text, false);
+        match line.json_text() {
+            Some(json) => {
+                let _ = writeln!(out, "{}:{}  {}", name, line.number, json);
+            }
+            None => {
+                let _ = writeln!(out, "{}:{}  invalid JSON: {}", name, line.number, text);
+            }
+        }
+    }
+    let _ = out.flush();
+}
+
+/// `mx worker messages NAME`: read what callers messaged this worker, as
+/// `worker::send_as` appended it to the message log. The same surface as
+/// `read_worker` with `messages: true`: a stored cursor advances on a plain
+/// read, `--since` replays without consuming, `--reset` starts over.
+pub(crate) fn cmd_messages(root: &Path, args: &[String]) -> Result<i32, String> {
+    cmd_channel(Channel::Messages, root, args)
+}
+
+/// `mx worker broadcast`: one message to every live worker of a scope, with
+/// the same exclusion rule as the MCP tool (the caller and its ancestors are
+/// never targets) and the same report.
+pub(crate) fn cmd_broadcast(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut objective: Option<String> = None;
+    let mut parent: Option<String> = None;
+    let mut message: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--objective" => {
+                let value = args.get(i + 1).ok_or("--objective needs a name")?;
+                if objective.is_some() {
+                    return Err("--objective takes one objective".to_string());
+                }
+                objective = Some(value.clone());
+                i += 2;
+            }
+            "--parent" => {
+                let value = args.get(i + 1).ok_or("--parent needs a name")?;
+                if parent.is_some() {
+                    return Err("--parent takes one name".to_string());
+                }
+                parent = Some(value.clone());
+                i += 2;
+            }
+            other if other.starts_with('-') && message.is_empty() => {
+                return Err(format!(
+                    "unknown broadcast option `{}`\n\nusage: mx worker broadcast --objective NAME|--parent NAME MESSAGE",
+                    util::display_safe(other, false)
+                ))
+            }
+            other => {
+                message.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let text = message.join(" ");
+    if text.trim().is_empty() {
+        return Err("mx worker broadcast needs a message".to_string());
+    }
+    let scope = match (objective, parent) {
+        (Some(objective), _) => worker::BroadcastScope::Objective(objective),
+        (None, Some(parent)) => worker::BroadcastScope::Parent(parent),
+        (None, None) => {
+            return Err("mx worker broadcast needs --objective NAME or --parent NAME".to_string());
+        }
+    };
+    // The plain CLI knows no caller identity outside a worker; the same
+    // broadcast from inside a worker excludes the caller chain.
+    let caller = caller_name(root).unwrap_or_default();
+    let result = worker::broadcast(root, &caller, &scope, &text)?;
+    // Names and failure reasons come from records and tmux, so both go
+    // through the display sanitizer like every other record print.
+    let delivered = if result.delivered.is_empty() {
+        "none".to_string()
+    } else {
+        util::display_safe(&result.delivered.join(", "), false)
+    };
+    let failed = if result.failed.is_empty() {
+        "none".to_string()
+    } else {
+        util::display_safe(&result.failed.join("; "), false)
+    };
+    println!("Delivered to: {}. Failed: {}.", delivered, failed);
+    if result.delivered.is_empty() {
+        return Ok(1);
+    }
+    Ok(0)
+}
