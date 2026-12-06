@@ -96,39 +96,6 @@ fn help_overlay_renders_within_the_frame_at_all_sizes() {
     }
 }
 
-/// A panel column and the panels overlay are rows like any other: each one
-/// must carry exactly the frame width, or a wider previous frame shows
-/// through the gap.
-#[test]
-fn panel_rows_are_exactly_the_frame_width() {
-    fn panels_app(screen: Screen) -> App {
-        let mut app = app_with(screen);
-        app.panels = vec![
-            crate::plugin::PanelData {
-                name: "demo".into(),
-                title: "demo panel".into(),
-                lines: (0..8).map(|n| format!("line {n}")).collect(),
-                error: None,
-            },
-            crate::plugin::PanelData {
-                name: "broken".into(),
-                title: "broken".into(),
-                lines: Vec::new(),
-                error: Some("exit 3".into()),
-            },
-        ];
-        app
-    }
-    for (width, height) in [(48, 12), (80, 20), (100, 30), (150, 40)] {
-        assert_rows_exact(&panels_app(Screen::Browse), "panels column", width, height);
-        assert_rows_exact(&panels_app(Screen::Panels), "panels overlay", width, height);
-    }
-    let overlay = compose(&panels_app(Screen::Panels), 100, 30);
-    let text: String = (0..30).map(|row| strip_escapes(overlay.row(row))).collect();
-    assert!(text.contains("demo panel"), "panel title missing:\n{text}");
-    assert!(text.contains("exit 3"), "panel error missing:\n{text}");
-}
-
 #[test]
 fn every_row_is_exactly_the_frame_width() {
     // One worker per hostile shape: wide CJK, an emoji, a tab and a

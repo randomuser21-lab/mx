@@ -36,9 +36,6 @@ pub enum Screen {
     /// on text that is already in memory, so nothing stats or tails the file
     /// while the overlay is up.
     Log,
-    /// The panel plugins' output. An overlay that owns the screen, like the
-    /// log box: `p` opens it and closes it again.
-    Panels,
 }
 
 pub struct App {
@@ -73,9 +70,6 @@ pub struct App {
     /// The latest structured result per worker, from the refresh thread. Only
     /// the SELECTED row renders it, so this is one lookup per frame.
     pub results: HashMap<String, crate::dashboard::ResultHead>,
-    /// The latest output of every enabled panel plugin, filled by the loop
-    /// from [`crate::plugin::PanelCache`] and read by the painters.
-    pub panels: Vec<crate::plugin::PanelData>,
     /// True while keystrokes go to the selected worker's pane instead of the
     /// dashboard: the worker's session becomes a terminal you can type into.
     pub input: bool,

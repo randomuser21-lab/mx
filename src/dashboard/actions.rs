@@ -134,7 +134,6 @@ fn handle_action(
                     memory_mb: None,
                     pending: false,
                     approve_timeout_secs: 0,
-                    hook_args: None,
                 },
             ) {
                 Ok(spawned) => {

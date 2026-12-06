@@ -14,7 +14,7 @@ mod worker;
 pub(crate) use commands::{
     BACK_HELP, CONFIG_HELP, DASHBOARD_HELP, DOCTOR_HELP, FEEDBACK_HELP, HISTORY_HELP, INIT_HELP,
     INSTALL_HELP, LOCK_HELP, MASTER_HELP, MCP_HELP, MODELS_HELP, OBJECTIVE_HELP,
-    ORCHESTRATOR_PROMPT_HELP, ORCHESTRATOR_SKILL_HELP, PLUGINS_HELP, RESTORE_HELP,
+    ORCHESTRATOR_PROMPT_HELP, ORCHESTRATOR_SKILL_HELP, RESTORE_HELP,
 };
 use commands::LOG_HELP;
 use worker::{WORKER_HELP, WORKER_SUBS};
@@ -70,7 +70,6 @@ Usage:
   mx log [--lines N]         read the project diagnostics log
   mx history [--lines N]     global audit trail of every mx call and error
   mx config                  show the project root, config files and harnesses
-  mx plugins list|validate|show   inspect the configured plugins
   mx mcp                     run the MCP server on stdio (used by harnesses)
   mx mcp install             prepare native MCP wiring for each harness
   mx models [HARNESS] [--json]  list the models a harness offers
@@ -137,7 +136,6 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
         ("install", _) => INSTALL_HELP,
         ("doctor", _) => DOCTOR_HELP,
         ("config", _) => CONFIG_HELP,
-        ("plugins" | "plugin", _) => PLUGINS_HELP,
         ("restore", _) => RESTORE_HELP,
         ("models", _) => MODELS_HELP,
         ("mcp", _) => MCP_HELP,
@@ -204,7 +202,7 @@ pub(crate) fn help_request(args: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HELP, PLUGINS_HELP};
+    use super::HELP;
 
     /// The index is the only discovery surface before config loads. A command
     /// that dispatch answers but the index omits is invisible to an agent, so
@@ -242,7 +240,6 @@ mod tests {
             "mx doctor",
             "mx log",
             "mx config",
-            "mx plugins",
             "mx mcp",
             "mx install",
             "mx restore",
@@ -252,30 +249,5 @@ mod tests {
         ] {
             assert!(HELP.contains(needle), "HELP index lost `{needle}`");
         }
-    }
-
-    /// The manifest in [`PLUGINS_HELP`] is the contract an agent copies: a
-    /// page that teaches a manifest the parser refuses is worse than no page.
-    #[test]
-    fn the_plugins_help_manifest_parses() {
-        let start = PLUGINS_HELP
-            .find("schema_version = 1")
-            .expect("the example manifest has a schema_version line");
-        let end = PLUGINS_HELP[start..]
-            .find("\n\nKinds:")
-            .map(|i| start + i)
-            .unwrap_or(PLUGINS_HELP.len());
-        let example = &PLUGINS_HELP[start..end];
-        let plugin = crate::config::parse_plugin(example)
-            .unwrap_or_else(|e| panic!("PLUGINS_HELP manifest refused: {e}\n{example}"));
-        assert_eq!(plugin.name, "status-panel");
-        assert_eq!(plugin.kind, crate::plugin::Kind::Panel);
-        assert_eq!(plugin.requires, ["STATUS", "ARGV"]);
-        assert_eq!(plugin.interval, 30);
-        assert!(plugin.enabled);
-        assert_eq!(
-            plugin.hooks.status.as_deref(),
-            Some(&["status-panel".to_string(), "--line".to_string()][..])
-        );
     }
 }

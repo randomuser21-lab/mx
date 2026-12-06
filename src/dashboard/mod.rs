@@ -4,12 +4,11 @@
 //!
 //! The loop itself lives here; the pieces it drives are split out:
 //! [`refresh`] owns the registry-scan thread and the result-head reader,
-//! [`panels`] owns the panel-plugin thread, [`draw`] owns the frame
-//! pipeline, and [`actions`] turns a key into a lifecycle call.
+//! [`draw`] owns the frame pipeline, and [`actions`] turns a key into a
+//! lifecycle call.
 
 mod actions;
 mod draw;
-mod panels;
 mod refresh;
 
 pub use refresh::ResultHead;
@@ -26,7 +25,6 @@ use std::time::{Duration, Instant};
 
 use actions::dispatch_key;
 use draw::{draw, expire_toast, resize, wait_for_input};
-use panels::PanelThread;
 use refresh::RefreshThread;
 
 /// Status refresh shared by `list` and the dashboard. `cfg` is `None` when
@@ -57,10 +55,6 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
         app.toast = Some((warning, now_secs()));
     }
     let refresh = RefreshThread::start(root.clone(), app.cfg.clone());
-    // Panel plugins run on their own thread: the cache is what keeps that to
-    // one process per plugin per interval, and the thread is what keeps a
-    // hanging plugin off the draw loop. The loop only ever reads `app.panels`.
-    let panels = PanelThread::start(root.clone(), app.cfg.plugins.clone());
     let mut tick = LoopState::new(now_secs());
     // The body is a closure only so `?` still returns the loop's error to the
     // teardown below instead of skipping it.
@@ -70,21 +64,6 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
                 break Ok(0);
             }
             tick.now = now_secs();
-            // Ask the panel thread to refresh only when a frame is due anyway:
-            // an idle tick must not re-fork every panel plugin just because the
-            // loop woke up. The thread coalesces, so a request that piles up
-            // behind a slow panel is dropped, never queued.
-            if tick.dirty || tick.refresh_due() {
-                panels.request();
-            }
-            // Absorb whatever the panel thread has produced. The paint path
-            // only ever reads `app.panels`, so a hanging plugin can no longer
-            // stall the draw loop.
-            if panels.drain(&mut app) {
-                // A panel that changed is a frame input like any other: the
-                // compose is skipped on an idle tick, so mark it here.
-                tick.dirty = true;
-            }
             resize(&mut terminal, &mut app, &mut tick)?;
             expire_toast(&mut app, &mut tick);
             refresh.drain(&mut app, &mut tick);
@@ -112,10 +91,9 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
             }
         }
     })();
-    // Dropping the refresh and panel handles ends their helpers' `recv`, so the
-    // threads exit before the terminal is restored.
+    // Dropping the refresh handle ends its helper's `recv`, so the thread
+    // exits before the terminal is restored.
     drop(refresh);
-    drop(panels);
     terminal.leave_raw();
     result
 }
@@ -166,10 +144,6 @@ impl LoopState {
             held_pass: 0,
             out: String::with_capacity(256),
         }
-    }
-
-    fn refresh_due(&self) -> bool {
-        self.last_refresh.elapsed() >= REFRESH_PERIOD
     }
 
     /// How long the next pass waits. Two identical passes in a row mean the
@@ -244,7 +218,6 @@ fn bootstrap(
         feed: std::collections::HashMap::new(),
         seen: std::collections::HashMap::new(),
         results: std::collections::HashMap::new(),
-        panels: Vec::new(),
         input: false,
         tree_index: std::collections::HashMap::new(),
         tree_last_child: Vec::new(),

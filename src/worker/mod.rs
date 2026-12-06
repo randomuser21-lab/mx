@@ -44,10 +44,6 @@ pub struct SpawnRequest {
     /// Seconds the pending worker may wait for approval. 0 means no deadline;
     /// the config default applies when this is left at 0.
     pub approve_timeout_secs: u64,
-    /// Hook argv computed by the caller before a disruptive step (a restart's
-    /// session kill, a pending spawn's first pass). `spawn` reuses it instead
-    /// of running the hook a second time.
-    pub hook_args: Option<Vec<String>>,
 }
 
 pub struct Spawned {
@@ -92,7 +88,6 @@ mod approve;
 mod broadcast;
 mod diagnose;
 mod health;
-mod hooks;
 mod identity;
 mod kill;
 mod prime_identity;
@@ -111,7 +106,6 @@ pub use approve::*;
 pub use broadcast::*;
 pub(crate) use diagnose::*;
 pub use health::*;
-pub(crate) use hooks::*;
 pub use identity::*;
 pub use kill::*;
 pub use prime_identity::*;

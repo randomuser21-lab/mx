@@ -6,7 +6,6 @@ mod value;
 
 pub use brief::{brief, default_config_text, orchestrator_instructions};
 pub use build::expand;
-pub(crate) use value::parse_plugin;
 #[cfg(test)]
 pub(crate) use value::unquote;
 
@@ -99,9 +98,6 @@ pub struct General {
 pub struct Config {
     pub general: General,
     pub harnesses: Vec<Harness>,
-    /// Every plugin that loaded, in load order. A plugin of kind `harness` is
-    /// also merged into `harnesses`, so it spawns like a built-in.
-    pub plugins: crate::plugin::Registry,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -142,34 +138,9 @@ struct HarnessLayer {
 }
 
 #[derive(Clone, Debug, Default)]
-struct PluginLayer {
-    name: Option<String>,
-    kind: Option<String>,
-    description: Option<String>,
-    command: Option<Vec<String>>,
-    requires: Option<Vec<String>>,
-    enabled: Option<bool>,
-    mcp: Option<String>,
-    schema_version: Option<u32>,
-    engines: Option<String>,
-    interval: Option<u64>,
-    hooks: PluginHookLayer,
-}
-
-#[derive(Clone, Debug, Default)]
-struct PluginHookLayer {
-    status: Option<Vec<String>>,
-    install: Option<Vec<String>>,
-    doctor: Option<Vec<String>>,
-    spawn: Option<Vec<String>>,
-    mcp: Option<Vec<String>>,
-}
-
-#[derive(Clone, Debug, Default)]
 struct Layer {
     general: GeneralLayer,
     harnesses: Vec<HarnessLayer>,
-    plugin: PluginLayer,
 }
 
 impl Default for Config {
@@ -193,7 +164,6 @@ impl Default for Config {
                 approve_timeout_secs: 0,
             },
             harnesses: builtin_harnesses(),
-            plugins: Default::default(),
         }
     }
 }
@@ -220,74 +190,8 @@ impl Config {
             let layer = parse_file(&project)?;
             cfg.apply(layer);
         }
-        let plugins = crate::plugin::load(project_root)?;
-        // A broken manifest must not be silent: `mx config` and `mx doctor`
-        // are how a user diagnoses a plugin that never loaded, and the
-        // registry's warnings are the only record of why.
-        for warning in &plugins.warnings {
-            crate::log::warning("plugin", warning);
-        }
-        // Iterate every harness plugin, enabled or not: a disabled same-name
-        // plugin must still be able to disable the built-in it shadows.
-        for p in plugins.plugins.iter().filter(|p| p.kind == crate::plugin::Kind::Harness) {
-            let label = if p.description.trim().is_empty() {
-                p.name.clone()
-            } else {
-                p.description.clone()
-            };
-            if let Some(existing) = cfg.harnesses.iter_mut().find(|h| h.name == p.name) {
-                crate::log::warning(
-                    "plugin",
-                    &format!("harness `{}` from plugin overrides the configured harness", p.name),
-                );
-                // A plugin may retarget a harness but must not disable the
-                // default one: `normalize` would then fail and block every
-                // command, which breaks "loading never blocks the boot".
-                let enabled = if !p.enabled
-                    && p.name == cfg.general.default_harness
-                {
-                    crate::log::warning(
-                        "plugin",
-                        &format!("harness `{}` is the default and stays enabled", p.name),
-                    );
-                    true
-                } else {
-                    p.enabled
-                };
-                // Overlay only what the manifest declares: a same-name plugin
-                // keeps the built-in's resume/model/brief argv and status
-                // source, which the flat manifest cannot re-declare. A wholesale
-                // replace left a resumed worker without its `--resume` flag.
-                existing.label = label;
-                existing.command = p.command[0].clone();
-                existing.args = p.command[1..].to_vec();
-                existing.enabled = enabled;
-            } else if p.enabled {
-                // A disabled plugin with a new name is inert: it must not add a
-                // harness that is switched off before it is ever used.
-                cfg.harnesses.push(Harness {
-                    label,
-                    name: p.name.clone(),
-                    command: p.command[0].clone(),
-                    args: p.command[1..].to_vec(),
-                    prompt: "{task}".into(),
-                    brief_args: vec![],
-                    resume_args: vec![],
-                    model_args: vec![],
-                    models: vec![],
-                    models_command: vec![],
-                    models_json_key: String::new(),
-                    models_column: 0,
-                    models_skip_lines: 0,
-                    enabled: p.enabled,
-                });
-            }
-        }
-        cfg.plugins = plugins;
-        // The merge happens before `normalize` so a plugin harness can be the
-        // default harness: it is a harness like any other, and a default that
-        // only names built-ins would make half the point of the plugin surface
-        // moot.
+        // The merge happens before `normalize` so the default harness is
+        // validated like any other.
         cfg.normalize()?;
         Ok(cfg)
     }

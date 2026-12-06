@@ -251,7 +251,7 @@ j/k move, i types into the selected worker's session (esc leaves typing mode),
 g/G jump to the first/last worker, enter or o attaches to a session, / filters
 the list by name, harness, status or task, enter applies the filter and esc
 clears it, ? shows the keys, n creates a worker, r restarts, d marks done, P
-pauses, p opens the plugin panels, x closes the session (history stays listed),
+pauses, x closes the session (history stays listed),
 X deletes the record permanently, q quits. L opens .mx/mx.log, the dashboard's
 own log: pgup/pgdn scroll it a page and home/end jump to the oldest line and
 back to the live tail; L, esc or q closes it. It refreshes every two seconds.
@@ -301,47 +301,4 @@ deeper reference (delegation, failure recovery, anti-patterns).
 
 OpenCode also advertises the same text as the `orchestrator-supervision`
 skill, which loads it into the conversation automatically.
-"#;
-
-/// Page for `mx plugins`. The manifest is the contract, so the page carries a
-/// full example: an agent that cannot see a field cannot use it.
-pub(crate) const PLUGINS_HELP: &str = r#"mx plugins — inspect the configured plugins
-
-Usage:
-  mx plugins list [--json]
-  mx plugins validate <file>
-  mx plugins show <name>
-
-A plugin is a manifest at .mx/plugins/<name>/plugin.toml in the project, or
-~/.mx/plugins/<name>/plugin.toml for the whole machine; the project scope wins
-when both declare the same name. `validate` reads one file without installing
-it, `list` prints what is configured and `show` prints one plugin's manifest
-values, including a disabled one.
-
-  schema_version = 1
-  name = "status-panel"
-  kind = "panel"
-  description = "one line, shown by mx plugins show"
-  command = ["status-panel", "--watch"]
-  requires = ["STATUS", "ARGV"]
-  enabled = true
-  engines = "0.2"
-  interval = 30
-
-  [hooks.status]
-  status = ["status-panel", "--line"]
-
-Kinds:
-  cli      a command mx runs; `command` is its argv
-  panel    a read-only surface rendered inside the dashboard
-  tool     a wiring/install recipe override for a harness of the same name
-  harness  a harness overlay: label, command and args; keeps the driver's resume/model/status source
-  hook     a command mx runs at a lifecycle point, such as [hooks.status]
-
-`requires` names the capabilities the plugin needs (`STATUS`, `ARGV`),
-`engines` bounds the mx versions it supports and `interval` is the default
-refresh in seconds, for a panel only. A hook is a table of argv arrays keyed by
-lifecycle point (`status`, `install`, `doctor`, `spawn`, `mcp`). `enabled =
-false` hides a plugin from `mx plugins list` without deleting it, and `show`
-still prints it.
 "#;

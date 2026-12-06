@@ -145,8 +145,8 @@ esac
             "PRIME_AGENT_CODING_AGENT_DIR",
             self.dir.join("prime-agent-dir"),
         );
-        // Isolate the global plugin tier from the developer's real
-        // `~/.mx/plugins`, so tests never depend on the machine's plugins.
+        // Isolate HOME from the developer's real one, so tests never depend
+        // on the machine's global state.
         command.env("HOME", self.dir.join("test-home"));
         for (key, value) in envs {
             command.env(key, value);

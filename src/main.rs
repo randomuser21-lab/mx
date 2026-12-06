@@ -16,7 +16,6 @@ mod mcpconfig;
 mod messages;
 mod objective;
 mod policy;
-mod plugin;
 mod prime;
 mod registry;
 mod robustness;

@@ -6,7 +6,6 @@
 
 mod dispatch;
 mod globals;
-mod plugin_cli;
 mod resolve_root;
 mod socket;
 

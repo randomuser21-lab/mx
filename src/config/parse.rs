@@ -22,17 +22,10 @@ pub(super) fn parse_file(path: &Path) -> Result<Layer, String> {
 }
 
 pub(super) fn parse(content: &str) -> Result<Layer, String> {
-    parse_inner(content, false)
+    parse_inner(content)
 }
 
-/// Parse a plugin manifest, whose root keys describe the plugin. A
-/// `config.toml` goes through [`parse`], which rejects root keys instead of
-/// silently swallowing them into the plugin layer.
-pub(super) fn parse_manifest(content: &str) -> Result<Layer, String> {
-    parse_inner(content, true)
-}
-
-fn parse_inner(content: &str, allow_root_keys: bool) -> Result<Layer, String> {
+fn parse_inner(content: &str) -> Result<Layer, String> {
     let mut layer = Layer::default();
     let mut section = Section::Root;
     let mut pending: Option<(usize, String)> = None;
@@ -53,7 +46,7 @@ fn parse_inner(content: &str, allow_root_keys: bool) -> Result<Layer, String> {
                 let (_, assignment) = split_line(&joined);
                 let (key, value) = assignment
                     .ok_or_else(|| format!("line {}: expected key = value", start_line))?;
-                apply_value(&mut layer, &section, key, value, start_line, allow_root_keys)?;
+                apply_value(&mut layer, &section, key, value, start_line)?;
             }
             continue;
         }
@@ -77,21 +70,9 @@ fn parse_inner(content: &str, allow_root_keys: bool) -> Result<Layer, String> {
                     });
                 }
                 section = Section::Harness(name);
-            } else if let Some(kind) = inner.strip_prefix("hooks.") {
-                let kind = unquote(kind.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
-                if crate::plugin::Hooks::ALL.contains(&kind.as_str()) {
-                    section = Section::Hook(kind);
-                } else {
-                    return Err(format!(
-                        "line {}: unknown hook `{}` (known: {})",
-                        line_no,
-                        display_safe(&kind, false),
-                        crate::plugin::Hooks::ALL.join(", ")
-                    ));
-                }
             } else {
                 return Err(format!(
-                    "line {}: unknown section [{}] (expected [general], [harnesses.NAME] or [hooks.NAME])",
+                    "line {}: unknown section [{}] (expected [general] or [harnesses.NAME])",
                     line_no,
                     display_safe(inner, false)
                 ));
@@ -106,7 +87,7 @@ fn parse_inner(content: &str, allow_root_keys: bool) -> Result<Layer, String> {
             pending = Some((line_no, line.to_string()));
             continue;
         }
-        apply_value(&mut layer, &section, key, value, line_no, allow_root_keys)?;
+        apply_value(&mut layer, &section, key, value, line_no)?;
     }
     if let Some((line_no, _)) = pending {
         return Err(format!("line {}: unterminated array", line_no));
@@ -144,7 +125,6 @@ fn apply_value(
     raw_key: &str,
     value: &str,
     line_no: usize,
-    allow_root_keys: bool,
 ) -> Result<(), String> {
     let key = unquote(raw_key.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
     // Each helper parses `value` and tags any error with its line, so the match
@@ -243,77 +223,13 @@ fn apply_value(
             }
         }
         Section::Root => {
-            // A config.toml has no root keys: they belong to a plugin manifest.
-            // Reject them loudly instead of swallowing them into `layer.plugin`,
-            // where `apply` never reads them.
-            if !allow_root_keys {
-                return Err(format!(
-                    "line {}: key `{}` is not valid at the root of config.toml (root keys belong to a plugin manifest; use [general] or [harnesses.NAME])",
-                    line_no,
-                    display_safe(&key, false)
-                ));
-            }
-            let p = &mut layer.plugin;
-            match key.as_str() {
-                "name" => p.name = Some(string(value)?),
-                "kind" => p.kind = Some(string(value)?),
-                "description" => p.description = Some(string(value)?),
-                "command" => p.command = Some(array(value)?),
-                "requires" => p.requires = Some(array(value)?),
-                "enabled" => p.enabled = Some(boolean(value)?),
-                "mcp" => p.mcp = Some(string(value)?),
-                "engines" => p.engines = Some(string(value)?),
-                "schema_version" => {
-                    p.schema_version = Some(number(
-                        value,
-                        line_no,
-                        "schema_version must be a non-negative whole number",
-                    )?)
-                }
-                "interval" => {
-                    p.interval = Some(number(
-                        value,
-                        line_no,
-                        "interval must be a non-negative whole number",
-                    )?)
-                }
-                other => {
-                    return Err(format!(
-                        "line {}: unknown key `{}` in plugin (known: schema_version, name, kind, description, command, requires, enabled, mcp, engines, interval)",
-                        line_no,
-                        display_safe(other, false)
-                    ))
-                }
-            }
-        }
-        Section::Hook(hook) => {
-            let p = &mut layer.plugin;
-            // The section name is the hook: `[hooks.status] doctor = [...]` is
-            // a typo, not a doctor hook.
-            if key.as_str() != hook.as_str() {
-                return Err(format!(
-                    "line {}: key `{}` does not match [hooks.{}]",
-                    line_no,
-                    display_safe(&key, false),
-                    display_safe(hook, false)
-                ));
-            }
-            match key.as_str() {
-                "status" => p.hooks.status = Some(array(value)?),
-                "install" => p.hooks.install = Some(array(value)?),
-                "doctor" => p.hooks.doctor = Some(array(value)?),
-                "spawn" => p.hooks.spawn = Some(array(value)?),
-                "mcp" => p.hooks.mcp = Some(array(value)?),
-                other => {
-                    return Err(format!(
-                        "line {}: unknown key `{}` in [hooks.{}] (known: {})",
-                        line_no,
-                        display_safe(other, false),
-                        display_safe(hook, false),
-                        crate::plugin::Hooks::ALL.join(", ")
-                    ))
-                }
-            }
+            // A config.toml has no root keys: every key lives in a section.
+            // Reject them loudly instead of silently ignoring them.
+            return Err(format!(
+                "line {}: key `{}` is not valid at the root of config.toml (use [general] or [harnesses.NAME])",
+                line_no,
+                display_safe(&key, false)
+            ));
         }
     }
     Ok(())
@@ -354,7 +270,6 @@ enum Section {
     Root,
     General,
     Harness(String),
-    Hook(String),
 }
 
 /// Split one config line in a single pass: strip a trailing `#` comment

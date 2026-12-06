@@ -1,6 +1,6 @@
 //! `mx install`, `mx mcp install`, `mx init` and `mx config`: the wiring and
-//! configuration surfaces. The setup itself goes through `mcpconfig`, so a
-//! plugin hook can take over; these commands own the CLI shape and the advice.
+//! configuration surfaces. The setup itself goes through `mcpconfig`; these
+//! commands own the CLI shape and the advice.
 
 use crate::config::{self, Config};
 use crate::mcpconfig;
@@ -23,21 +23,8 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
             util::display_safe(extra, false)
         ));
     }
-    let cfg = Config::load(root)?;
-    match mcpconfig::install_for(root, &cfg, harness.as_str()) {
+    match mcpconfig::install_into_harness(root, harness.as_str()) {
         Ok(files) => {
-            // A plugin install hook returns no files: say the hook ran, not that
-            // files were written.
-            if files.is_empty() {
-                println!(
-                    "{} install hook ran for {}",
-                    util::display_safe(harness, false),
-                    util::display_safe(&root.display().to_string(), false)
-                );
-                // The hook owns the install; built-in restart advice does not
-                // apply to a wiring mx did not write.
-                return Ok(0);
-            }
             println!(
                 "{} integration installed for {}",
                 util::display_safe(harness, false),
@@ -87,11 +74,7 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
     }
 }
 
-/// `mx mcp install`: explicit setup of every enabled harness, through the
-/// plugins.
-///
-/// The wiring itself goes through `mcpconfig::setup_for`, so a plugin named
-/// after the harness with an `mcp` hook takes over instead of the built-in setup.
+/// `mx mcp install`: explicit setup of every enabled harness.
 pub(crate) fn cmd_mcp_install(root: &Path, cfg: &Config) -> Result<i32, String> {
     let mut failed = 0;
     for h in cfg.enabled_harnesses() {
@@ -105,9 +88,8 @@ pub(crate) fn cmd_mcp_install(root: &Path, cfg: &Config) -> Result<i32, String> 
                 "binary `{}` is not on PATH (skipped)",
                 util::display_safe(&bin, false)
             )),
-            _ => crate::mcpconfig::setup_for(
+            _ => crate::mcpconfig::setup_in(
                 root,
-                cfg,
                 &h.name,
                 "",
                 "",
@@ -287,12 +269,5 @@ pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> Result<i32, String> {
             util::display_safe(&h.command, false)
         );
     }
-    // The registry `Config::load` already built: reading the manifests again
-    // would both cost a second pass and lose the warnings the load reported.
-    // Only enabled plugins count, the same set `mx plugins list` shows.
-    println!(
-        "plugins       {} (mx plugins)",
-        cfg.plugins.plugins.iter().filter(|p| p.enabled).count()
-    );
     Ok(0)
 }

@@ -1,10 +1,8 @@
 //! `mx doctor`: the environment probe. Reports the project, config, memory,
 //! tmux, every enabled harness (binary, login, MCP wiring, codex flags),
-//! plugin doctor hooks, and the worker/session counts. Only doctor's own
-//! problems fail the command.
+//! and the worker/session counts. Only doctor's own problems fail the command.
 
 use crate::config::Config;
-use crate::log;
 use crate::registry;
 use crate::socket_for;
 use crate::tmux::Tmux;
@@ -162,38 +160,6 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
             println!(
                 "warning     codex    no --no-alt-screen: capture only sees the visible screen"
             );
-        }
-    }
-    // A plugin with a `doctor` hook is asked to check itself. A broken plugin
-    // is reported, never fatal: only doctor's own problems fail the command.
-    for plugin in cfg
-        .plugins
-        .plugins
-        .iter()
-        .filter(|p| p.enabled && p.hooks.doctor.is_some())
-    {
-        let argv = plugin.hooks.doctor.as_ref().expect("filtered above");
-        let name = util::display_safe(&plugin.name, false);
-        let shown = util::display_safe(&argv[0], false);
-        // The hook is bounded and killed if it does not answer: `mx doctor`
-        // must not hang on a wedged plugin.
-        let outcome = crate::worker::run_hook_line(argv, "", root);
-        let ok = outcome
-            .as_ref()
-            .map(|(code, _)| *code == Some(0))
-            .unwrap_or(false);
-        println!("plugin {} {}", name, if ok { "ok" } else { "ko" });
-        if !ok {
-            let reason = match outcome {
-                Ok((code, _)) => format!(
-                    "doctor hook `{}` exited with {}",
-                    shown,
-                    code.map(|c| c.to_string())
-                        .unwrap_or_else(|| "no code".into())
-                ),
-                Err(e) => e,
-            };
-            log::warning("plugin", &reason);
         }
     }
     let state = project_state_dir(root);
