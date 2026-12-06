@@ -391,7 +391,8 @@ channel, which the host merges into the record. Prime's session model is in
 
 ## Testing
 
-`cargo test --offline` is the gate (~14s). It needs `python3` and `sh` on PATH,
+`cargo nextest run --offline` is the gate (~45s, parallel across all binaries;
+`cargo test --offline` is the serial fallback). It needs `python3` and `sh` on PATH,
 but no tmux and no real harness.
 
 - Unit tests live beside the code (`#[cfg(test)]` in the module).
@@ -408,8 +409,8 @@ but no tmux and no real harness.
 Run a focused test first, then the full suite:
 
 ```sh
-cargo test --offline --test integration <filter>
-cargo test --offline
+cargo nextest run --offline --test integration <filter>
+cargo nextest run --offline
 ```
 
 ## Reading strategy

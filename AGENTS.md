@@ -73,8 +73,9 @@ module map beats reading files end to end.
 ```sh
 cargo check --offline                          # iterate here: no codegen, 3-5x faster than build
 cargo build --offline                          # only when the binary itself is needed
-cargo test -p mx --lib --offline     # targeted unit tests
-cargo test -p mx --test <name>       # one integration suite
+cargo nextest run --offline                    # full suite, parallel across all binaries (~45s)
+cargo nextest run -p mx --lib --offline        # targeted unit tests
+cargo nextest run -p mx --test <name>          # one integration suite
 cargo build --profile dist --offline           # shipped binary: thin LTO, cgu=1, stripped
 ```
 
@@ -185,7 +186,7 @@ task-to-file router.
 
 ## Done means
 
-- `cargo test --offline` is green.
+- `cargo nextest run --offline` is green (`cargo test --offline` still works as a fallback).
 - Changed argv, launch flags or JSON shapes have updated `tests/`
   expectations.
 - The change runs from `./target/debug/mx`; no global install was performed.

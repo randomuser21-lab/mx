@@ -24,10 +24,10 @@ mod kind;
 #[cfg(test)]
 mod tests;
 
-// Re-exported for API parity with the old flat module: `HarnessDriver`,
-// `LoginCheck` and `SpawnPlan` name the trait and the types it returns, even
-// when no sibling reaches them by path today.
-#[allow(unused_imports)]
-pub use ctx::{HarnessCtx, HarnessDriver, LoginCheck, SpawnPlan, StatusSource, TaskDelivery};
+// The shared harness types the sibling modules name by path
+// (`crate::harness::HarnessCtx`, `StatusSource`, `TaskDelivery`). The driver
+// trait and its `LoginCheck`/`SpawnPlan` return types stay reachable only
+// inside this module, through `super::ctx::`.
+pub use ctx::{HarnessCtx, StatusSource, TaskDelivery};
 pub use helpers::omp_session_dir;
 pub use kind::HarnessKind;

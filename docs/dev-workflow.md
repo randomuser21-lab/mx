@@ -105,10 +105,14 @@ re-running `mx install`.
 ### 5. Test
 
 ```sh
-cargo test --offline                              # full suite, ~14s
-cargo test --offline --test integration <filter>  # one integration test
-cargo test --offline <filter>                     # one unit test
+cargo nextest run --offline                              # full suite, parallel, ~45s
+cargo nextest run --offline --test integration <filter>  # one integration test
+cargo nextest run --offline <filter>                     # one unit test
 ```
+
+`cargo nextest run` runs every test in its own process, in parallel across the
+whole suite, so the slow end-to-end binaries overlap (121s sequential to ~45s).
+`cargo test --offline` still works when nextest is not installed.
 
 The integration suite uses a fake tmux script and asserts on the argv it logged.
 If you change a command line, an env var, a launch flag or a JSON shape, update
@@ -226,7 +230,7 @@ registry expects the naming and the flock.
 
 ## Done means
 
-- `cargo test --offline` is green.
+- `cargo nextest run --offline` is green (`cargo test --offline` is the fallback).
 - The changed behavior was exercised with `./target/debug/mx`, not the installed
   binary.
 - argv/flags/JSON changes have updated integration expectations.

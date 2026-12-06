@@ -50,8 +50,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install the pinned toolchain
         run: rustup show
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # nextest runs every test in its own process, in parallel across the
+      # whole suite, so the slow end-to-end binaries overlap instead of
+      # running one after the other.
       - name: Test
-        run: cargo test --workspace --offline
+        run: cargo nextest run --workspace --offline
 
   deny:
     name: deny
