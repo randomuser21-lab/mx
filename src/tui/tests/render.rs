@@ -1,0 +1,339 @@
+//! Frame composition and painting: row coverage, the diff, wrapping, and the
+//! sanitising that keeps external text from injecting escape sequences.
+
+use super::*;
+
+#[test]
+fn place_never_erases_beyond_the_written_text() {
+    let mut buf = String::new();
+    place(&mut buf, 4, 3, "short");
+    assert_eq!(buf, "\x1b[4;3Hshort");
+    // Row addresses above 9 must not be formatted with a `format!` pass.
+    let mut big = String::new();
+    place(&mut big, 120, 400, "x");
+    assert_eq!(big, "\x1b[120;400Hx");
+}
+
+#[test]
+fn every_frame_row_covers_its_width() {
+    // A row the composer never writes stays an empty string, and paint
+    // turns that into a bare cursor move: whatever a previous, wider frame
+    // left there survives. Every row of a composed frame must therefore
+    // carry its full width.
+    let mut app = app_with(Screen::Browse);
+    app.workers = vec![
+        worker_named("alpha", "running"),
+        worker_named("beta", "waiting"),
+    ];
+    app.workers[1].parent = "alpha".into();
+    for (width, height) in [(48, 12), (80, 20), (100, 30), (150, 40)] {
+        let frame = compose(&app, width, height);
+        for row in 0..height {
+            let text = frame.row(row);
+            assert!(!text.is_empty(), "{width}x{height} row {row} is empty");
+            let visible = crate::util::display_width(&strip_escapes(text));
+            assert!(
+                visible <= width,
+                "{width}x{height} row {row} is {visible} wide: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_too_small_frame_blank_fills_every_row() {
+    let app = app_with(Screen::Browse);
+    // Shrinking onto a too-small terminal used to leave the previous
+    // frame's cells behind: an empty row is only a cursor move, not an
+    // erase, so every row must carry the frame's full width of blanks.
+    for (width, height) in [(40, 20), (47, 12), (30, 6), (48, 11)] {
+        let frame = compose(&app, width, height);
+        for row in 0..height {
+            let text = frame.row(row);
+            assert!(!text.is_empty(), "{width}x{height} row {row} is empty");
+            assert_eq!(
+                crate::util::display_width(&strip_escapes(text)),
+                width,
+                "{width}x{height} row {row} width"
+            );
+        }
+        assert!(frame.row(1.min(height - 1)).contains("need 48x12"));
+    }
+}
+
+#[test]
+fn paint_only_rewrites_changed_rows() {
+    let app = app_with(Screen::Browse);
+    let first = compose(&app, 80, 24);
+    let mut out = String::new();
+    paint(&first, None, &mut out);
+    assert_eq!(out.matches(";1H").count(), 24, "first paint writes it all");
+    let mut idle = String::new();
+    paint(&first, Some(&first), &mut idle);
+    assert!(idle.is_empty(), "an identical frame must write nothing");
+    let mut second = compose(&app, 80, 24);
+    second.put(5, "changed".to_string());
+    let mut delta = String::new();
+    paint(&second, Some(&first), &mut delta);
+    assert_eq!(delta.matches(";1H").count(), 1, "only the changed row");
+    assert!(delta.contains("changed"));
+}
+
+#[test]
+fn external_strings_cannot_inject_escape_sequences() {
+    let mut app = app_with(Screen::Browse);
+    app.workers.push(crate::registry::Worker {
+        name: "evil".into(),
+        harness: "omp".into(),
+        task: "x\x1b[2Jy\u{9b}2J".into(),
+        dir: std::path::PathBuf::from("/tmp/\x1b]8;;http://x\x07").into(),
+        session: "mx-evil".into(),
+        created: 0,
+        updated: 0,
+        status: "running".into(),
+        orchestrator: "".into(),
+        parent: "".into(),
+        depth: 0,
+        socket: "".into(),
+        prime_session_file: None,
+        prime_session_id: None,
+        mx_tools: None,
+        model: "".into(),
+        objective: "".into(),
+        health: crate::worker::Health::Unknown,
+        last_output_secs: None,
+        turn_failures: 0,
+        turn_retry_at: None,
+        idle: false,
+    });
+    // A task carrying only C1 controls (no ESC) takes the ASCII fast-path
+    // on its own: the 8-bit CSI U+009B and NEL U+0085 must still be
+    // stripped, proving the fast-path is ASCII-only.
+    app.workers.push(crate::registry::Worker {
+        name: "c1".into(),
+        harness: "omp".into(),
+        task: "\u{9b}2J\u{85}".into(),
+        dir: std::path::PathBuf::from("/tmp").into(),
+        session: "mx-c1".into(),
+        created: 0,
+        updated: 0,
+        status: "running".into(),
+        orchestrator: "".into(),
+        parent: "".into(),
+        depth: 0,
+        socket: "".into(),
+        prime_session_file: None,
+        prime_session_id: None,
+        mx_tools: None,
+        model: "".into(),
+        objective: "".into(),
+        health: crate::worker::Health::Unknown,
+        last_output_secs: None,
+        turn_failures: 0,
+        turn_retry_at: None,
+        idle: false,
+    });
+    let frame = frame_text(&app, 100, 30, false);
+    // Our own styling uses ESC, so look for the injected payloads only.
+    assert!(!frame.contains("\x1b[2J"), "CSI injection survived");
+    assert!(!frame.contains("\u{9b}"), "C1 CSI injection survived");
+    assert!(!frame.contains("\u{85}"), "C1 NEL injection survived");
+    assert!(!frame.contains("http://x"), "OSC payload survived");
+    assert!(!frame.contains("\x07"), "BEL survived");
+}
+
+#[test]
+fn task_is_visible_at_common_heights() {
+    let mut app = app_with(Screen::Browse);
+    app.workers.push(crate::registry::Worker {
+        name: "w".into(),
+        harness: "omp".into(),
+        task: "visible task text".into(),
+        dir: std::path::PathBuf::from("/tmp").into(),
+        session: "mx-w".into(),
+        created: 0,
+        updated: 0,
+        status: "running".into(),
+        orchestrator: "".into(),
+        parent: "".into(),
+        depth: 0,
+        socket: "".into(),
+        prime_session_file: None,
+        prime_session_id: None,
+        mx_tools: None,
+        model: "".into(),
+        objective: "".into(),
+        health: crate::worker::Health::Unknown,
+        last_output_secs: None,
+        turn_failures: 0,
+        turn_retry_at: None,
+        idle: false,
+    });
+    for height in [18, 19, 20, 24] {
+        let frame = frame_text(&app, 100, height, false);
+        assert!(
+            frame.contains("visible task text"),
+            "task missing at height {height}"
+        );
+    }
+}
+
+#[test]
+fn the_list_header_counts_objectives() {
+    let mut app = app_with(Screen::Browse);
+    app.workers.push(crate::registry::Worker {
+        name: "w".into(),
+        harness: "omp".into(),
+        task: "x".into(),
+        dir: std::path::PathBuf::from("/tmp").into(),
+        session: "mx-w".into(),
+        created: 0,
+        updated: 0,
+        status: "running".into(),
+        orchestrator: "".into(),
+        parent: "".into(),
+        depth: 0,
+        socket: "".into(),
+        prime_session_file: None,
+        prime_session_id: None,
+        mx_tools: None,
+        model: "".into(),
+        objective: "de-risk-mx".into(),
+        health: crate::worker::Health::Unknown,
+        last_output_secs: None,
+        turn_failures: 0,
+        turn_retry_at: None,
+        idle: false,
+    });
+    let frame = frame_text(&app, 100, 30, false);
+    let plain = strip_escapes(&frame);
+    assert!(
+        plain.contains("1 objective"),
+        "the list header must count the objectives\n{plain}"
+    );
+}
+
+#[test]
+fn toast_survives_narrow_terminals() {
+    let mut app = app_with(Screen::Browse);
+    app.toast = Some(("saved".to_string(), 0));
+    for width in [60, 80, 120] {
+        let frame = frame_text(&app, width, 24, false);
+        assert!(
+            frame.contains("saved") || frame.contains("av"),
+            "toast missing at width {width}\n{frame}"
+        );
+    }
+}
+
+/// A long token has to be broken on rendered-cluster boundaries: cutting
+/// between the base of `❤️` and its variation selector, or inside a ZWJ
+/// family, draws columns the code points do not predict and overflows the
+/// row the wrapped line is placed in.
+#[test]
+fn wrap_breaks_long_tokens_between_clusters() {
+    let token = "❤️👨‍👩🇫🇷中文abc";
+    for width in 1..=12 {
+        for line in wrap(token, width) {
+            assert!(
+                display_width(&line) <= width.max(2),
+                "wrap({token:?}, {width}) produced {line:?}"
+            );
+            // A line may end on a selector that finished its own cluster
+            // (`❤️`), but never on a joiner - that cluster continues on
+            // the next row - and never starts inside a cluster.
+            let last = line.chars().last().unwrap_or(' ');
+            assert!(
+                last != '\u{200d}',
+                "wrap({token:?}, {width}) split a join: {line:?}"
+            );
+            let first = line.chars().next().unwrap_or(' ');
+            assert!(
+                first != '\u{200d}' && first != '\u{fe0f}' && first != '\u{fe0e}',
+                "wrap({token:?}, {width}) started a row inside a cluster: {line:?}"
+            );
+        }
+        let joined: String = wrap(token, width).concat();
+        assert_eq!(
+            joined.replace(' ', ""),
+            token,
+            "wrap({token:?}, {width}) lost or duplicated characters"
+        );
+    }
+}
+
+#[test]
+fn wrap_preserves_indentation() {
+    let lines = wrap("  fn main() {\n    run();\n  }", 40);
+    assert_eq!(lines, vec!["  fn main() {", "    run();", "  }"]);
+}
+
+#[test]
+fn list_rows_show_the_status_word() {
+    let mut app = filter_app(vec![
+        worker_named("able", "running"),
+        worker_named("baker", "error"),
+    ]);
+    app.selected = 0;
+    let frame = frame_text(&app, 100, 30, false);
+    let plain = strip_escapes(&frame);
+    assert!(
+        plain.contains("able running"),
+        "running should be spelled out"
+    );
+    assert!(plain.contains("baker error"), "error should be spelled out");
+}
+
+#[test]
+fn a_result_summary_cannot_inject_escape_sequences() {
+    // The selected row's sub-line is the one place external result text is
+    // drawn. It goes through `push_data2`, the same sanitising path as the
+    // task line, so a hostile summary or artifact must not survive.
+    let mut app = app_with(Screen::Browse);
+    app.workers.push(crate::registry::Worker {
+        name: "evil".into(),
+        harness: "omp".into(),
+        task: "x".into(),
+        dir: std::path::PathBuf::from("/tmp").into(),
+        session: "mx-evil".into(),
+        created: 0,
+        updated: 0,
+        status: "running".into(),
+        orchestrator: "".into(),
+        parent: "".into(),
+        depth: 0,
+        socket: "".into(),
+        prime_session_file: None,
+        prime_session_id: None,
+        mx_tools: None,
+        model: "".into(),
+        objective: "".into(),
+        health: crate::worker::Health::Unknown,
+        last_output_secs: None,
+        turn_failures: 0,
+        turn_retry_at: None,
+        idle: false,
+    });
+    app.results = [result_of(
+        "evil",
+        false,
+        "SUMMARYMARK x\x1b[2Jy\u{9b}2J http\x3a//x\x07\ttab\nline",
+        "/tmp/ARTMARK\x1b]8;;http\x3a//x\x07",
+    )]
+    .into_iter()
+    .collect();
+    let frame = frame_text(&app, 100, 30, false);
+    assert!(!frame.contains("\x1b[2J"), "CSI injection survived");
+    assert!(!frame.contains("\u{9b}"), "C1 CSI injection survived");
+    assert!(!frame.contains("\x07"), "BEL survived");
+    assert!(!frame.contains('\n'), "a newline survived into the frame");
+    assert!(!frame.contains("\x1b]"), "OSC introducer survived");
+    assert!(!frame.contains("\u{9b}]"), "C1 OSC introducer survived");
+    // The row is drawn, and only its sanitised text: the summary and the
+    // artifact pointer are visible with their control bytes removed.
+    let plain = strip_escapes(&frame);
+    assert!(plain.contains("SUMMARYMARK"), "summary missing: {plain:?}");
+    assert!(plain.contains("ARTMARK"), "artifact missing: {plain:?}");
+    assert!(!plain.contains('\u{9b}'), "C1 survived");
+    assert!(!plain.contains('\x07'), "BEL survived");
+}

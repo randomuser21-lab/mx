@@ -1,0 +1,156 @@
+//! Filter matching, the shown-set, and moving the selection over it.
+
+use super::*;
+
+#[test]
+fn filter_matches_each_field_case_insensitively() {
+    // One worker per field: name, harness, status, task.
+    let mut app = filter_app(vec![
+        worker_named("Alpha", "running"),
+        crate::registry::Worker {
+            harness: "Claude".into(),
+            ..worker_named("beta", "done")
+        },
+        crate::registry::Worker {
+            status: "ERROR".into(),
+            ..worker_named("gamma", "done")
+        },
+        crate::registry::Worker {
+            task: "Fix the LoGiN flow".into(),
+            ..worker_named("delta", "done")
+        },
+    ]);
+    for needle in ["alpha", "CLAUDE", "error", "login"] {
+        app.filter = Field::new(needle);
+        let shown = shown_indices(&app).expect("filter active");
+        assert_eq!(shown.len(), 1, "needle {:?} should match one row", needle);
+    }
+    // No match: the shown set is empty, and the filter state still
+    // composes without panicking.
+    app.filter = Field::new("zzz-nothing");
+    assert!(shown_indices(&app).unwrap().is_empty());
+    let frame = frame_text(&app, 100, 30, false);
+    assert!(frame.contains("no workers match"));
+}
+
+#[test]
+fn filter_folds_unicode_in_free_text_task() {
+    // `task` is free text: an accented or uppercase non-ASCII needle must
+    // still match, which ASCII-only folding would miss.
+    let mut app = filter_app(vec![
+        crate::registry::Worker {
+            task: "Corriger le bug ÉNORME".into(),
+            ..worker_named("delta", "done")
+        },
+        worker_named("epsilon", "done"),
+    ]);
+    for needle in ["énorme", "ÉNORME", "bug énorme"] {
+        app.filter = Field::new(needle);
+        let shown = shown_indices(&app).expect("filter active");
+        assert_eq!(shown.len(), 1, "needle {:?} should match the task", needle);
+        assert_eq!(shown[0], 0);
+    }
+}
+
+#[test]
+fn empty_filter_shows_every_worker() {
+    let mut app = filter_app(vec![
+        worker_named("Alpha", "running"),
+        worker_named("beta", "done"),
+    ]);
+    app.filter = Field::new("");
+    assert!(
+        shown_indices(&app).is_none(),
+        "no allocation without a filter"
+    );
+}
+
+#[test]
+fn selection_follows_the_same_record_while_visible() {
+    let mut app = filter_app(vec![
+        worker_named("alpha", "running"),
+        worker_named("beta", "running"),
+        worker_named("gamma", "running"),
+    ]);
+    app.selected = 1; // beta
+    app.filter = Field::new("b");
+    snap_selection(&mut app);
+    assert_eq!(app.selected, 1, "beta still matches and must stay selected");
+}
+
+#[test]
+fn selection_clamps_into_the_shown_set_when_hidden() {
+    let mut app = filter_app(vec![
+        worker_named("alpha", "done"),
+        worker_named("beta", "done"),
+        worker_named("gamma", "done"),
+    ]);
+    app.selected = 0; // alpha, filtered out by "b"
+    app.filter = Field::new("b");
+    snap_selection(&mut app);
+    assert_eq!(app.selected, 1, "must snap to the next shown row, beta");
+
+    // The visible set shrinks further: only gamma remains.
+    app.filter = Field::new("g");
+    snap_selection(&mut app);
+    assert_eq!(app.selected, 2);
+
+    // Nothing is shown: the selection stays in bounds and the list shows
+    // the no-match hint.
+    app.filter = Field::new("zzz");
+    snap_selection(&mut app);
+    assert!(app.selected < app.workers.len());
+}
+
+#[test]
+fn slash_opens_the_prompt_and_keys_edit_it() {
+    let mut app = filter_app(vec![worker_named("alpha", "running")]);
+    assert!(handle_key(&mut app, Key::Char('/')).is_none());
+    assert!(app.filtering);
+    assert_eq!(screen_id(&app), 6, "the prompt must own the screen");
+    assert!(handle_key(&mut app, Key::Char('a')).is_none());
+    assert!(handle_key(&mut app, Key::Char('B')).is_none());
+    assert_eq!(app.filter.text, "aB");
+    assert!(handle_key(&mut app, Key::Backspace).is_none());
+    assert_eq!(app.filter.text, "a");
+    // Enter keeps the filter applied and returns to Browse.
+    assert!(handle_key(&mut app, Key::Enter).is_none());
+    assert!(!app.filtering);
+    assert_eq!(app.filter.text, "a");
+    assert_eq!(screen_id(&app), 7, "an applied filter reflows the list");
+    // Esc clears it and leaves the prompt.
+    assert!(handle_key(&mut app, Key::Char('/')).is_none());
+    assert!(handle_key(&mut app, Key::Esc).is_none());
+    assert!(!app.filtering);
+    assert_eq!(app.filter.text, "");
+    assert_eq!(screen_id(&app), 0);
+}
+
+#[test]
+fn filter_states_have_distinct_screen_ids() {
+    let mut app = filter_app(vec![worker_named("alpha", "running")]);
+    assert_eq!(screen_id(&app), 0);
+    app.filter = Field::new("a");
+    assert_eq!(screen_id(&app), 7);
+    app.filtering = true;
+    assert_eq!(screen_id(&app), 6);
+}
+
+#[test]
+fn navigation_moves_over_the_shown_set_only() {
+    let mut app = filter_app(vec![
+        worker_named("able", "done"),
+        worker_named("baker", "done"),
+        worker_named("cold", "done"),
+    ]);
+    app.filter = Field::new("a"); // able and baker match
+    app.selected = 0;
+    handle_key(&mut app, Key::Down);
+    assert_eq!(app.selected, 1, "down moves to baker");
+    handle_key(&mut app, Key::Up);
+    assert_eq!(app.selected, 0);
+    handle_key(&mut app, Key::Char('G'));
+    assert_eq!(app.selected, 1, "G jumps to the last shown row");
+    handle_key(&mut app, Key::Char('g'));
+    assert_eq!(app.selected, 0, "g jumps to the first shown row");
+}
