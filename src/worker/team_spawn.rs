@@ -345,7 +345,11 @@ pub(crate) fn launch_streaming(
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let (settled, hit_timeout) = settle_any(root, cfg, &names, remaining);
         running.retain(|(_, name)| !settled.iter().any(|done| done == name));
-        if hit_timeout && settled.is_empty() {
+        // The settle budget is a deadline, not a "no progress" signal: once it
+        // passed, the members that never started are `deferred`, whatever the
+        // last poll also settled. Starting another wave here overran the
+        // caller's budget by a whole spawn (the MCP tool's own timeout).
+        if hit_timeout {
             break;
         }
     }

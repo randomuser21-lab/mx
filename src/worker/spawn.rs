@@ -105,6 +105,12 @@ pub(crate) fn spawn_with_existing(
         ));
     }
     check_spawn_collisions(existing, name, &session)?;
+    // The name is free, so any status channel still on disk is a report from an
+    // earlier incarnation (a restart removes the record, not the channel). Its
+    // timestamp can tie with the record written below, and the merge applies a
+    // channel that is not older — which would make the new worker read `done`
+    // before it ran. Consume it here, whatever path is claiming the name.
+    let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
     if tmux.has_session(&session) {
         return Err(format!(
             "tmux session `{}` already exists but is not tracked; close it or choose another name",
