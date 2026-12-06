@@ -8,11 +8,11 @@ machine-wide harness config.
 
 | Do | Don't |
 |---|---|
-| Run `./target/debug/mx ...` or `cargo run --offline -- ...` | Run the globally installed `mx` to test a change |
-| Build with `cargo build --offline` while iterating | Build release + LTO for every edit |
+| Run `./target/debug/mx ...` or `forge run -- ...` | Run the globally installed `mx` to test a change |
+| Build with `forge build` while iterating | Build release + LTO for every edit |
 | Install only from the main checkout after merge, deliberately | Run `install -m 755 ... ~/.local/bin/mx` from a worktree |
 | Keep the change inside its worktree | Run `mx install ...` from a worktree (it rewrites global config) |
-| `cargo nextest run --offline` before claiming done | Leave probe workers, stray files or a worktree behind |
+| `forge test --fast` before claiming done | Leave probe workers, stray files or a worktree behind |
 
 The installed `mx` is a released artifact. A worktree build is a preview: it
 should be possible to tell them apart with `./target/debug/mx --version`
@@ -64,7 +64,7 @@ git worktree add --detach ../mx-review-<name> <commit>
 ### 3. Build and probe the environment
 
 ```sh
-cargo build --offline
+forge build
 ./target/debug/mx doctor
 ```
 
@@ -105,14 +105,14 @@ re-running `mx install`.
 ### 5. Test
 
 ```sh
-cargo nextest run --offline                              # full suite, parallel, ~45s
-cargo nextest run --offline --test integration <filter>  # one integration test
-cargo nextest run --offline <filter>                     # one unit test
+forge test --fast                              # full suite, parallel, ~45s
+forge test --fast --test integration <filter>  # one integration test
+forge test --fast <filter>                     # one unit test
 ```
 
-`cargo nextest run` runs every test in its own process, in parallel across the
+`forge test --fast` runs every test in its own process, in parallel across the
 whole suite, so the slow end-to-end binaries overlap (121s sequential to ~45s).
-`cargo test --offline` still works when nextest is not installed.
+`forge test` (without `--fast`) and `cargo test` still work as fallbacks.
 
 The integration suite uses a fake tmux script and asserts on the argv it logged.
 If you change a command line, an env var, a launch flag or a JSON shape, update
@@ -163,7 +163,7 @@ banned while a feature is in progress:
 A deliberate install happens only from the main checkout, after merge:
 
 ```sh
-cargo build --release --offline
+forge build --release
 install -m 755 target/release/mx ~/.local/bin/mx
 ```
 
@@ -230,7 +230,7 @@ registry expects the naming and the flock.
 
 ## Done means
 
-- `cargo nextest run --offline` is green (`cargo test --offline` is the fallback).
+- `forge test --fast` is green (`cargo test` is the fallback).
 - The changed behavior was exercised with `./target/debug/mx`, not the installed
   binary.
 - argv/flags/JSON changes have updated integration expectations.

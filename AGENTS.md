@@ -70,37 +70,47 @@ module map beats reading files end to end.
 ## Commands
 
 ```sh
-cargo check --offline                          # iterate here: no codegen, 3-5x faster than build
-cargo build --offline                          # only when the binary itself is needed
-cargo nextest run --offline                    # full suite, parallel across all binaries (~45s)
-cargo nextest run -p mx --lib --offline        # targeted unit tests
-cargo nextest run -p mx --test <name>          # one integration suite
-cargo build --profile dist --offline           # shipped binary: thin LTO, cgu=1, stripped
+forge check                                    # iterate here: no codegen, 3-5x faster than build
+forge build                                    # only when the binary itself is needed
+forge test --fast                              # full suite, parallel across all binaries (~45s)
+forge test --fast -p mx --lib                  # targeted unit tests
+forge test --fast -p mx --test <name>          # one integration suite
+forge build --profile dist                     # shipped binary: thin LTO, cgu=1, stripped
 ```
+
+`forge <cmd>` runs the real Cargo with the Forge backend, so every other Cargo
+command works too (`forge run`, `forge clippy`, ...). Add `--offline` to any of
+them when the network must stay out of it.
 
 ## Compilation rules
 
-This machine (RK3588, SD card, shared by several agents) treats compilation as
-the bottleneck. The full rules live in `~/.cargo/build-rules.md`; they apply to
-**every** cargo command and these are the ones that matter here:
+This machine (x86_64 Linux, shared by several agents) treats compilation as the
+bottleneck. Builds go through **Forge** (`~/.forge/bin/forge`, on `PATH`), a
+Cargo wrapper that swaps LLVM for a Rust codegen backend and shares compiled
+crates through a content-addressed store in `~/.forge/store`. `Cargo.toml`,
+`Cargo.lock` and `build.rs` are unchanged. These rules apply to **every** forge
+command and are the ones that matter here:
 
-- **Iterate with `cargo check`.** A `cargo build` per edit burns the SD card.
+- **Iterate with `forge check`.** A `forge build` per edit burns the SD card.
+- **Toolchain is 1.100.1** (`rust-toolchain.toml`), the version Forge ships a
+  backend for. Do not pin another version: `forge` has no backend for it and
+  falls back to LLVM per crate.
 - **Never override** `RUSTFLAGS`, `CARGO_BUILD_JOBS`, `RUSTC_WRAPPER` or
-  `RUSTUP_TOOLCHAIN`: `~/.cargo/config.toml` already sets `target-cpu=native`,
-  `sccache`, `mold`, `jobs = 4`, a fast `release` profile and the `dist` profile.
-  Any other `RUSTFLAGS` is a full rebuild outside the cache.
-- **Use `cargo` from `~/.cargo/bin` (1.99.1)**, never `/usr/bin/cargo` (1.85.1):
-  two toolchains mean two fingerprints and everything recompiles both ways.
-  `~/.cargo/bin` must come first on `PATH`.
-- **One cargo command at a time** in a task, never two in parallel; batch edits
-  and run one check per batch. Prefer `nice -n 10 ionice -c 2 -n 7 cargo check`
+  `RUSTUP_TOOLCHAIN`: `~/.cargo/config.toml` already sets `mold`, a fast
+  `release` profile and the `dist` profile. Any other `RUSTFLAGS` is a full
+  rebuild outside the cache.
+- **One forge command at a time** in a task, never two in parallel; batch edits
+  and run one check per batch. Prefer `nice -n 10 ionice -c 2 -n 7 forge check`
   over blocking, and keep output short (`| tail -40`).
-- **Target everything**: `cargo test -p mx`, `cargo clippy -p mx
-  --all-targets`, never `--workspace`; `cargo doc` is off-limits.
-- **No `cargo clean`**, no `--release`/`--profile dist` build without an explicit
+- **Target everything**: `forge test -p mx`, `forge clippy -p mx
+  --all-targets`, never `--workspace`; `forge doc` is off-limits.
+- **No `forge clean`**, no `--release`/`--profile dist` build without an explicit
   request. Installing `mx` means `--profile dist`, then copying to `~/.local/bin`.
+- **Update Forge** with `forge self-update` (stable), `forge self-update
+  --nightly`, or `--version vX`; `forge self-update --check` shows installed vs
+  available.
 
-`cargo test` needs no tmux and no real harness: `Project::new`
+`forge test` needs no tmux and no real harness: `Project::new`
 (`tests/common/mod.rs`) puts a fake tmux script on PATH and asserts on the argv it
 logged (the log is the contract). `mx` with no arguments opens the dashboard and
 needs `/dev/tty`; `mx doctor` is the fastest environment probe.
@@ -114,13 +124,13 @@ digits, dashes). Full commands and cleanup checklist are in
 ```sh
 git worktree add -b feat/<name> ../mx-<name> main
 cd ../mx-<name>
-cargo build --offline
+forge build
 ./target/debug/mx doctor
-cargo nextest run --offline
+forge test --fast
 ```
 
 The local debug binary is the preview. Use `./target/debug/mx ...` (or
-`cargo run --offline -- ...`) for every mx command while developing.
+`forge run -- ...`) for every mx command while developing.
 
 **Never install globally during feature work.** Do not run
 `install -m 755 target/.../mx ~/.local/bin/mx`, and do not run `mx install
@@ -184,7 +194,7 @@ task-to-file router.
 
 ## Done means
 
-- `cargo nextest run --offline` is green (`cargo test --offline` still works as a fallback).
+- `forge test --fast` is green (`cargo test` still works as a fallback).
 - Changed argv, launch flags or JSON shapes have updated `tests/`
   expectations.
 - The change runs from `./target/debug/mx`; no global install was performed.
