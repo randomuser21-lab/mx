@@ -115,6 +115,9 @@ struct LoopState {
     last_screen: u8,
     dirty: bool,
     refreshing: bool,
+    /// One-shot guard: a dead refresh thread is logged once per incident, not
+    /// once per frame. Reset when a new pass is launched.
+    refresh_failed_logged: bool,
     last_refresh: Instant,
     /// One clock reading per tick, shared by the toast deadline and the wait
     /// computation so neither calls `now_secs` again.
@@ -138,6 +141,7 @@ impl LoopState {
             last_screen: u8::MAX,
             dirty: true,
             refreshing: false,
+            refresh_failed_logged: false,
             // The timer starts long expired so the first tick refreshes
             // without waiting out a full period.
             last_refresh: Instant::now() - Duration::from_secs(10),
@@ -460,6 +464,9 @@ impl RefreshThread {
             .unwrap_or(false);
         if sent {
             tick.refreshing = true;
+            // A fresh pass is in flight: the next dead-thread report, if any,
+            // is a new incident worth logging.
+            tick.refresh_failed_logged = false;
         }
         tick.last_refresh = Instant::now();
     }
@@ -545,7 +552,10 @@ impl RefreshThread {
             self.result_rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ) {
-            log::error("dashboard refresh", "refresh thread stopped unexpectedly");
+            if !tick.refresh_failed_logged {
+                log::error("dashboard refresh", "refresh thread stopped unexpectedly");
+                tick.refresh_failed_logged = true;
+            }
             tick.refreshing = false;
         }
     }
