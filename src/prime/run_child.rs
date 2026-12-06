@@ -5,6 +5,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::Harness;
@@ -95,8 +96,18 @@ fn run_child(mut command: Command, timeout: Duration) -> Result<ChildOutput, Str
         .stderr
         .take()
         .ok_or_else(|| "cannot read Prime Agent stderr".to_string())?;
-    let stdout_reader = std::thread::spawn(move || read_all(stdout));
-    let stderr_reader = std::thread::spawn(move || read_all(stderr));
+    // Readers write into a shared buffer, not a thread-local one: a join that
+    // times out abandons the thread but must not lose the bytes already read.
+    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let stdout_reader = {
+        let buf = Arc::clone(&stdout_buf);
+        std::thread::spawn(move || read_all(stdout, buf))
+    };
+    let stderr_reader = {
+        let buf = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || read_all(stderr, buf))
+    };
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -109,14 +120,15 @@ fn run_child(mut command: Command, timeout: Duration) -> Result<ChildOutput, Str
                 // that inherited our stdout/stderr would otherwise keep the
                 // pipe open, so the readers never see EOF and the join below
                 // blocks forever (the refresh-thread hang). The group kill
-                // closes those write ends; the bounded stderr read below can
-                // never outlive the deadline.
+                // closes those write ends; the bounded reads below can never
+                // outlive the deadline.
                 kill_process_group(child.id());
                 let _status = child
                     .wait()
                     .map_err(|e| format!("cannot wait for Prime Agent CLI: {}", e))?;
-                let stderr = join_within(stderr_reader, STDERR_JOIN_BUDGET);
+                let _ = join_within(stderr_reader, STDERR_JOIN_BUDGET);
                 drop(stdout_reader);
+                let stderr = take_buffer(&stderr_buf);
                 return Err(format!(
                     "Prime Agent CLI timed out after {}s{}",
                     timeout.as_secs(),
@@ -130,31 +142,49 @@ fn run_child(mut command: Command, timeout: Duration) -> Result<ChildOutput, Str
             Err(e) => return Err(format!("cannot poll Prime Agent CLI: {}", e)),
         }
     };
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    // The child exited on its own, but a helper it spawned (a detached daemon,
+    // a subagent) may still hold the pipe open. An unbounded join here would
+    // hang the refresh thread until that helper exits — the same hang the
+    // timeout path kills the group to avoid — so bound both joins and read
+    // whatever reached the shared buffers. The group is left alive: the
+    // resident daemon must survive the CLI that spawned it.
+    let _ = join_within(stdout_reader, STDERR_JOIN_BUDGET);
+    let _ = join_within(stderr_reader, STDERR_JOIN_BUDGET);
     Ok(ChildOutput {
         status,
-        stdout,
-        stderr,
+        stdout: take_buffer(&stdout_buf),
+        stderr: take_buffer(&stderr_buf),
     })
 }
 
-fn read_all(mut reader: impl Read) -> String {
-    let mut buffer = Vec::new();
-    let _ = reader.read_to_end(&mut buffer);
-    String::from_utf8_lossy(&buffer).to_string()
+fn take_buffer(buf: &Mutex<Vec<u8>>) -> String {
+    let bytes = std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner()));
+    String::from_utf8_lossy(&bytes).to_string()
 }
 
-/// Join a reader thread without ever blocking past `budget`. Returns whatever
-/// was read, or an empty string if the thread is still wedged (a grandchild
-/// that escaped the process group and still holds the pipe). The abandoned
-/// thread is detached; it exits on its own once the pipe finally closes.
-fn join_within(handle: std::thread::JoinHandle<String>, budget: Duration) -> String {
+fn read_all(mut reader: impl Read, buf: Arc<Mutex<Vec<u8>>>) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut guard) = buf.lock() {
+                    guard.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+    }
+}
+
+/// Join a reader thread without ever blocking past `budget`. The abandoned
+/// thread is detached; it exits on its own once the pipe finally closes. Bytes
+/// it already read live in the shared buffer, so the caller still sees them.
+fn join_within(handle: std::thread::JoinHandle<()>, budget: Duration) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(handle.join().unwrap_or_default());
+        let _ = tx.send(handle.join());
     });
-    rx.recv_timeout(budget).unwrap_or_default()
+    let _ = rx.recv_timeout(budget);
 }
 
 /// SIGKILL the process group led by `pid` (the child was started with

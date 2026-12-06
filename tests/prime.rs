@@ -459,3 +459,63 @@ esac
         "list hung for {elapsed:?} instead of returning after the timeout"
     );
 }
+
+/// A Prime CLI that exits 0 promptly but leaves a helper holding the stdout/
+/// stderr pipe open must not wedge the refresh thread either. The child is
+/// reaped successfully, so the timeout branch never runs; the success-path join
+/// must still be bounded, or `list` blocks until the helper exits (~30s).
+#[test]
+fn prime_success_with_lingering_helper_does_not_hang() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let mut p = Project::new("prime-lingering");
+    write_prime_config(&p.dir);
+    let created = now_rfc3339();
+    let sessions = format!(
+        r#"{{"sessions":[{}]}}"#,
+        prime_session("sess-ling", &p.dir, &created, "idle")
+    );
+    p.with_prime(&sessions, &sessions);
+    let (ok, _, err) = p.run(&["spawn", "--name", "lg", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    // Replace the fake CLI: on `sessions` it spawns a helper that inherits the
+    // pipe and then exits 0 itself. Killing the group is wrong here (the helper
+    // stands in for a resident daemon that must survive), so the success path
+    // must bound its reader joins instead.
+    let fake = p.dir.join("prime-agent");
+    let script = format!(
+        r#"#!/bin/sh
+echo "$@" >> {log}
+case "$1" in
+  sessions)
+    if [ -n "$PRIME_LINGER" ]; then
+      sleep 30 &
+    fi
+    cat {sessions} ;;
+  list) cat {catalog} ;;
+  stop) echo "stopped $2" >> {log} ;;
+  *) exit 0 ;;
+esac
+"#,
+        log = shell_quote(&p.prime_log.display().to_string()),
+        sessions = shell_quote(&p.dir.join("prime-sessions.json").display().to_string()),
+        catalog = shell_quote(&p.dir.join("prime-catalog.json").display().to_string()),
+    );
+    fs::write(&fake, script).unwrap();
+    let mut perms = fs::metadata(&fake).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake, perms).unwrap();
+
+    let start = Instant::now();
+    let (ok, _, err) = p.run_env(&["list", "--json"], &[("PRIME_LINGER", "1")]);
+    let elapsed = start.elapsed();
+    assert!(ok, "{err}");
+    // The lingering helper sleeps 30s; a bounded success-path join returns in
+    // well under 10s. The old unbounded join would take ~30s.
+    assert!(
+        elapsed.as_secs() < 10,
+        "list hung for {elapsed:?} on a lingering helper instead of returning promptly"
+    );
+}
