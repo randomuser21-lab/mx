@@ -30,12 +30,18 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
     rx
 }
 
-/// Collect a reader thread's bytes, waiting at most 200 ms. On timeout the
+/// Upper bound on draining a child's stdout/stderr after it has exited. A
+/// persistent helper can keep a pipe open (no EOF), so the wait must stay
+/// bounded; 2 s is generous enough that a large output under scheduler
+/// contention is fully collected, while a wedged pipe still resolves. The old
+/// 200 ms bound could render a big-but-slow flush as empty output.
+const COLLECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Collect a reader thread's bytes, waiting at most `timeout`. On timeout the
 /// thread is left to finish on its own (the child is already gone, so its pipe
 /// is closed and the read returns); we just stop waiting for it.
-fn collect(rx: std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
-    rx.recv_timeout(Duration::from_millis(200))
-        .unwrap_or_default()
+fn collect(rx: std::sync::mpsc::Receiver<Vec<u8>>, timeout: Duration) -> Vec<u8> {
+    rx.recv_timeout(timeout).unwrap_or_default()
 }
 
 /// Drive an already-spawned child to completion under [`TMUX_TIMEOUT`],
@@ -83,8 +89,8 @@ fn drive_until(mut child: std::process::Child, timeout: Duration) -> Result<Outp
     };
     Ok(Output {
         status,
-        stdout: collect(stdout_rx),
-        stderr: collect(stderr_rx),
+        stdout: collect(stdout_rx, COLLECT_TIMEOUT),
+        stderr: collect(stderr_rx, COLLECT_TIMEOUT),
     })
 }
 
@@ -116,22 +122,27 @@ impl Tmux {
 
     /// `(major, minor)` of the server, parsed once from `-V`. `None` when the
     /// version could not be read or parsed.
-    fn version(&self) -> Option<(u32, u32)> {
+    pub(crate) fn version(&self) -> Option<(u32, u32)> {
         parse_version(self.version_string()?)
-    }
-
-    /// Whether `capture-pane -a` (the alternate screen) is worth a fallback
-    /// probe on this server. tmux 3.8 returns an empty grid for `-a` on
-    /// several full-screen harnesses, so the second fork buys nothing there;
-    /// an unknown version keeps the fallback rather than risk a blank read.
-    pub(super) fn alternate_capture_reliable(&self) -> bool {
-        self.version().is_none_or(|(major, minor)| !matches!((major, minor), (3, 8)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::drive;
+
+    #[test]
+    fn collect_waits_past_the_old_200ms_bound() {
+        // A reader that delivers after 500 ms must survive the production
+        // bound: the old 200 ms collect dropped such output as empty.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let _ = tx.send(b"late output".to_vec());
+        });
+        let got = super::collect(rx, super::COLLECT_TIMEOUT);
+        assert_eq!(got, b"late output");
+    }
 
     #[test]
     fn large_output_is_drained_without_killing_the_child() {

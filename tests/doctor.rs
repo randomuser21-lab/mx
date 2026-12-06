@@ -95,3 +95,19 @@ fn doctor_reports_mcp_ok_and_missing_skipped() {
     assert!(!out.contains("mcp         pi       unwired"), "{out}");
     assert!(out.contains("mcp         nope     missing (skipped)"), "{out}");
 }
+
+/// A pre-2.4 tmux still runs but mis-delivers bracketed paste and reports no
+/// `window_activity`; doctor warns (never fails) so the operator can see it.
+#[test]
+fn doctor_warns_on_a_pre_2_4_tmux() {
+    let p = Project::new("doctor-tmux-old");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run_env(&["doctor"], &[("MX_FAKE_TMUX_VERSION", "tmux 2.3")]);
+    assert!(ok, "{err}");
+    assert!(out.contains("older than 2.4"), "{out}");
+
+    // A modern server must not warn.
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "{err}");
+    assert!(!out.contains("older than 2.4"), "{out}");
+}

@@ -58,7 +58,7 @@ if [ "$1" = "-L" ]; then echo "$2" >> {sockets}; shift 2; fi
 echo "$@" >> {log}
 echo "tmux $*" >> {timeline}
 case "$1" in
-  -V) echo "tmux 3.8"; exit 0 ;;
+  -V) echo "${{MX_FAKE_TMUX_VERSION:-tmux 3.8}}"; exit 0 ;;
   has-session) if [ -n "$MX_FAKE_TMUX_REBOOT" ] && [ ! -f {reboot} ]; then echo "error connecting to /tmp/tmux-1000/mx-it (No such file or directory)" >&2; exit 1; fi; if [ -n "$MX_FAKE_TMUX_FAIL" ]; then echo "error connecting to server" >&2; exit 1; fi; target="${{3#=}}"; if grep -qx "$target" {state}; then exit 0; else echo "can't find session: $target" >&2; exit 1; fi ;;
   new-session) name=""; prev=""; for a in "$@"; do if [ "$prev" = "-s" ]; then name="$a"; fi; prev="$a"; done; echo "$name" >> {state}; if [ -n "$MX_FAKE_TMUX_REBOOT" ]; then touch {reboot}; fi; exit 0 ;;
   list-sessions) cat {state} 2>/dev/null; exit 0 ;;
@@ -95,7 +95,9 @@ case "$1" in
   esac ;;
   # A test that needs a pane holding unsubmitted text sets MX_FAKE_PANE to
   # that text; every other test keeps the fixed greeting.
-  capture-pane) printf '%s\n' "${{MX_FAKE_PANE:-hello from fake pane}}"; exit 0 ;;
+  # A test that needs the alternate screen to differ from the primary sets
+  # MX_FAKE_ALT; otherwise both return the same fixed text (the old behaviour).
+  capture-pane) case "$*" in *-a*) printf '%s\n' "${{MX_FAKE_ALT-${{MX_FAKE_PANE-hello from fake pane}}}}" ;; *) printf '%s\n' "${{MX_FAKE_PANE-hello from fake pane}}" ;; esac; exit 0 ;;
   # No attached client: real tmux answers '#S' with the most recently created
   # session, which is the previous worker from the second spawn on.
   display-message) case "$*" in *#{{session_name}}*) tail -n 1 {state} 2>/dev/null ;; *#S*) tail -n 1 {state} 2>/dev/null ;; esac; exit 0 ;;

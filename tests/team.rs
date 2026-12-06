@@ -613,3 +613,34 @@ fn a_wait_settles_on_a_wedged_worker_and_names_the_error() {
     assert!(!out.contains("finished: wedged"), "{out}");
     assert!(out.contains("wedged (error)=running"), "{out}");
 }
+
+/// The scrollback cap is re-applied for every session in one process: a
+/// per-socket "already set" memo would survive a server that died and respawned
+/// (all workers killed), leaving the new server at the 50000-line default. A
+/// three-member team spawns three sessions in one process, so the cap must be
+/// emitted three times.
+#[test]
+fn spawn_team_reapplies_the_scrollback_cap_per_session() {
+    let p = Project::new("team-history");
+    write_config(&p.dir);
+    let spec = p.dir.join("team.json");
+    fs::write(
+        &spec,
+        r#"{
+  "workers": [
+    {"name": "one", "task": "a"},
+    {"name": "two", "task": "b"},
+    {"name": "three", "task": "c"}
+  ]
+}"#,
+    )
+    .unwrap();
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        p.logged().matches("set-option -g history-limit").count(),
+        3,
+        "the cap must ride every spawn, not once per socket: {}",
+        p.logged()
+    );
+}

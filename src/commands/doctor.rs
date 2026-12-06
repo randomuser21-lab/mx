@@ -56,6 +56,17 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
                 format!(" (socket {})", util::display_safe(&tmux.socket, false))
             }
         );
+        // `paste-buffer -p` (bracketed paste) and `#{window_activity}` predate
+        // 2.4; an older server still runs but mis-delivers multiline input and
+        // reports no activity. Warn, never fail: the operator may be pinned.
+        if let Some((major, minor)) = tmux.version() {
+            if (major, minor) < (2, 4) {
+                println!(
+                    "warning     tmux        version {}.{} is older than 2.4: paste-buffer -p and window_activity may misbehave",
+                    major, minor
+                );
+            }
+        }
     } else {
         println!("tmux        missing");
         problems += 1;

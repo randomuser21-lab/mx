@@ -204,7 +204,7 @@ impl Tmux {
         let _ = self.run(["set-option", "-t", &target, "status-right", &text]);
     }
 
-    /// Cap the scrollback of new panes on this server, once per handle.
+    /// Cap the scrollback of new panes on this server.
     ///
     /// tmux defaults to 50000 lines per pane and a user `~/.tmux.conf` may
     /// raise it further: at 200x50 a full pane costs 15-68 MB of the server's
@@ -212,27 +212,16 @@ impl Tmux {
     /// at most `PREVIEW_CAPTURE_LINES` lines, so a far smaller history keeps
     /// everything mx shows. A tmux that rejects the option keeps its default;
     /// the failure is deliberately ignored.
+    ///
+    /// Both options are server-wide, so this runs on *every* spawn instead of
+    /// once per socket. A per-socket "already set" flag outlives the server it
+    /// describes: a server that dies (all workers killed) and respawns inside
+    /// the same process would otherwise keep the 50000-line default. The cost
+    /// is one extra `set-option -g` fork per spawn (~15 ms) on a path that is
+    /// not hot; correctness across a respawn is worth it. The two `set-option
+    /// -g` ride a single tmux invocation (commands separated by a bare `;`, the
+    /// rule `new_session` already uses) instead of two forks.
     fn limit_scrollback(&self) {
-        // Both options are server-wide, so one process sets them once *per
-        // socket*: a process that spawns toward two servers must set them on
-        // each, or the second server's panes keep the 50000-line default. The
-        // "already set" flag is therefore keyed by socket, not a process-global
-        // `Once`. The two `set-option -g` ride a single tmux invocation
-        // (commands separated by a bare `;`, the rule `new_session` already
-        // uses) instead of two forks.
-        static HISTORY_SET: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashSet<String>>,
-        > = std::sync::OnceLock::new();
-        let set = HISTORY_SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-        let mut set = match set.lock() {
-            Ok(guard) => guard,
-            // A poisoned lock only means a previous holder panicked mid-set;
-            // recovering the guard is safe and keeps the flag usable.
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if !set.insert(self.socket.clone()) {
-            return;
-        }
         let _ = self.run([
             "set-option",
             "-g",
@@ -253,20 +242,41 @@ impl Tmux {
         ]);
     }
 
+    /// The `bind-key` argv that makes the prefix key jump to the pressing
+    /// session's own `@mx_return` target. `run-shell` expands `#{@mx_return}`
+    /// at press time (a `switch-client -t` argument does not), and the child
+    /// inherits `TMUX`, so bare `tmux` reaches the right server.
+    fn return_key_argv(key: &str) -> Vec<String> {
+        vec![
+            "bind-key".to_string(),
+            "-T".to_string(),
+            "prefix".to_string(),
+            key.to_string(),
+            "run-shell".to_string(),
+            "tmux switch-client -t =#{@mx_return}".to_string(),
+        ]
+    }
+
+    /// Record one session's return target (best effort).
+    fn set_return_target(&self, session: &str, orchestrator: &str) {
+        let target = format!("={}:", session);
+        let _ = self.run(["set-option", "-t", &target, "@mx_return", orchestrator]);
+    }
+
     pub fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
         if key.trim().is_empty() || orchestrator.trim().is_empty() {
             return Ok(());
         }
-        let target = format!("={}", orchestrator);
-        let out = self.run([
-            "bind-key",
-            "-T",
-            "prefix",
-            key,
-            "switch-client",
-            "-t",
-            &target,
-        ])?;
+        // tmux key tables are server-global: a plain `bind-key ... switch-client
+        // -t =ORCH` would be overwritten by the next spawn and retarget every
+        // session on the server. The binding is therefore identical everywhere
+        // and reads the pressing session's own `@mx_return` (see
+        // `return_key_argv`); each session's target is set separately. The
+        // dashboard runs inside the orchestrator session, so record it there.
+        if let Some(current) = self.current_session() {
+            self.set_return_target(&current, orchestrator);
+        }
+        let out = self.run(Self::return_key_argv(key))?;
         if out.status.success() {
             Ok(())
         } else {
@@ -357,15 +367,15 @@ impl Tmux {
             ]);
         }
         if let Some((key, orchestrator)) = return_key {
+            // Per-session target first, then the shared binding that reads it.
             commands.push(vec![
-                "bind-key".to_string(),
-                "-T".to_string(),
-                "prefix".to_string(),
-                key.to_string(),
-                "switch-client".to_string(),
+                "set-option".to_string(),
                 "-t".to_string(),
-                format!("={}", orchestrator),
+                target.clone(),
+                "@mx_return".to_string(),
+                orchestrator.to_string(),
             ]);
+            commands.push(Self::return_key_argv(key));
         }
         if extended_keys {
             commands.push(vec![
@@ -387,7 +397,10 @@ impl Tmux {
                 self.set_status_hint(session, text);
             }
             let bound = match return_key {
-                Some((key, orchestrator)) => self.bind_return_key(key, orchestrator),
+                Some((key, orchestrator)) => {
+                    self.set_return_target(session, orchestrator);
+                    self.bind_return_key(key, orchestrator)
+                }
                 None => Ok(()),
             };
             if extended_keys {

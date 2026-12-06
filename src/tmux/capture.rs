@@ -6,27 +6,21 @@ impl Tmux {
         // capture-pane addresses a pane, so target the session's active pane.
         let target = format!("={}:", session);
         let start = format!("-{}", lines.max(1));
-        // tmux 3.8 returns an empty grid for `capture-pane -a` on several
-        // full-screen harnesses, while the plain capture still contains the
-        // visible content. Prefer the plain capture and only fall back to -a
-        // when the primary screen is blank.
+        // The primary screen and the alternate screen each hold content the
+        // other may lack: a full-screen harness paints the alternate while the
+        // primary is blank, and tmux 3.8 returns an empty grid for `-a` on some
+        // harnesses while the primary still has the visible text. Probe both and
+        // keep the one with more content, so the choice no longer hinges on a
+        // version guess (the old code only skipped `-a` on exactly 3.8).
         let plain = self.run(["capture-pane", "-p", "-J", "-t", &target, "-S", &start])?;
-        if plain.status.success() {
-            let text = String::from_utf8_lossy(&plain.stdout).to_string();
-            if text.trim().chars().any(|c| c.is_alphanumeric()) {
-                return Ok(text);
-            }
+        let plain_text = String::from_utf8_lossy(&plain.stdout).to_string();
+        let alternate = self.run(["capture-pane", "-p", "-J", "-t", &target, "-a"])?;
+        let alternate_text = String::from_utf8_lossy(&alternate.stdout).to_string();
+        if alternate_text.trim().len() > plain_text.trim().len() {
+            Ok(alternate_text)
+        } else {
+            Ok(plain_text)
         }
-        if self.alternate_capture_reliable() {
-            let alternate = self.run(["capture-pane", "-p", "-J", "-t", &target, "-a"])?;
-            if alternate.status.success() {
-                let text = String::from_utf8_lossy(&alternate.stdout).to_string();
-                if !text.trim().is_empty() {
-                    return Ok(text);
-                }
-            }
-        }
-        Ok(String::from_utf8_lossy(&plain.stdout).to_string())
     }
 
     pub fn sessions(&self) -> Vec<String> {
