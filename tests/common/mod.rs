@@ -77,6 +77,20 @@ case "$1" in
 '; else printf '0
 '; fi; else printf '1
 '; fi; else sed 's/$/\t0/' {state} 2>/dev/null; fi ;;
+    # Identity resolution asks for `#{{pane_tty}} #{{session_name}}`. A test that
+    # needs a pane to own the caller's tty sets MX_FAKE_PANE_TTY: the fake then
+    # reports this process's controlling pty (from /proc/self/stat, the same
+    # source mx reads) for every session. Unset keeps the old empty answer, so
+    # no other test's identity path changes.
+    *pane_tty*)
+      if [ -n "$MX_FAKE_PANE_TTY" ]; then
+        st=$(cat /proc/self/stat); rest=${{st##*) }}; set -- $rest; tn=$5
+        if [ "$tn" != "0" ]; then
+          maj=$(( (tn>>8)&0xfff )); min=$(( (tn&0xff)|((tn>>12)&0xfff00) ))
+          if [ "$maj" = "136" ]; then pty="/dev/pts/$min"; else pty=""; fi
+          if [ -n "$pty" ]; then while IFS= read -r s; do [ -z "$s" ] && continue; printf '%s %s\n' "$pty" "$s"; done < {state} 2>/dev/null; fi
+        fi
+      fi ;;
     *) exit 0 ;;
   esac ;;
   # A test that needs a pane holding unsubmitted text sets MX_FAKE_PANE to
@@ -133,6 +147,41 @@ esac
         );
         // Isolate the global plugin tier from the developer's real
         // `~/.mx/plugins`, so tests never depend on the machine's plugins.
+        command.env("HOME", self.dir.join("test-home"));
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let out = command.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
+    /// Like `run_env`, but runs mx on a real pty (via `script`) so it has a
+    /// controlling terminal. Identity resolution matches the caller by its
+    /// controlling tty, so a test that exercises that path needs a pty; the
+    /// pty merges stderr into stdout, so callers check the combined output.
+    pub fn run_pty_env(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
+        let path = format!(
+            "{}:{}",
+            self.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut inner = shell_quote(&mx().display().to_string());
+        for a in args {
+            inner.push(' ');
+            inner.push_str(&shell_quote(a));
+        }
+        let mut command = Command::new("script");
+        command
+            .args(["-qec", &inner, "/dev/null"])
+            .current_dir(&self.dir)
+            .env("PATH", path);
+        scrub_worker_env(&mut command);
+        command.env("MX_STATE_MODE", "local");
+        command.env("MX_STATE_HOME", self.dir.join("state-home"));
         command.env("HOME", self.dir.join("test-home"));
         for (key, value) in envs {
             command.env(key, value);

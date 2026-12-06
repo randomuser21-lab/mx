@@ -622,12 +622,17 @@ fn the_tmux_pane_keeps_a_restricted_worker_identified() {
         "parent-only",
     ]);
     assert!(ok, "{err}");
-    // The fake tmux answers the pane lookup with the last created session,
-    // which is `child`; no MX_AGENT or MX_WORKER is present in this env.
-    let env = [("MX_TMUX_SOCKET", "mx-test"), ("TMUX_PANE", "%0")];
-    let (ok, _, err) = p.run_env(&["worker", "list"], &env);
+    // The pane identifies the caller by its controlling tty: run on a real pty
+    // and let the fake `list-panes` report that pty for the last created
+    // session (`child`). No MX_AGENT or MX_WORKER is present in this env.
+    let env = [
+        ("MX_TMUX_SOCKET", "mx-test"),
+        ("TMUX_PANE", "%0"),
+        ("MX_FAKE_PANE_TTY", "1"),
+    ];
+    let (ok, out, _) = p.run_pty_env(&["worker", "list"], &env);
     assert!(!ok, "the pane must identify the restricted worker");
-    assert!(err.contains("list_workers"), "{err}");
+    assert!(out.contains("list_workers"), "{out}");
 }
 
 /// `restore`, `install`, `init` and `mcp install` are spawns or project writers
