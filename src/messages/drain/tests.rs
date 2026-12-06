@@ -93,6 +93,31 @@ fn a_maildrop_line_cannot_claim_a_different_sender() {
 }
 
 #[test]
+fn a_failed_requeue_after_delivery_does_not_leave_the_full_claim() {
+    let root = temp_root("maildrop-requeue-after-delivery");
+    let dir = root.join("sandbox/child");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("MESSAGES.jsonl");
+    let claimed = dir.join(".draining");
+    let requeue = dir.join(".draining.requeue");
+    fs::write(&claimed, "delivered line\nundelivered line\n").unwrap();
+    fs::write(&requeue, "undelivered line\n").unwrap();
+    // The publish target is a non-empty directory, so the final rename onto it
+    // fails while the directory stays writable (so recovery can still unlink).
+    fs::create_dir_all(path.join("blocker")).unwrap();
+
+    recover_after_failed_publish(&claimed, &requeue, &path, "child", 1);
+
+    // The full claim must be gone: a later reclaim must not re-deliver the
+    // already-sent line.
+    assert!(
+        !claimed.exists(),
+        "the full claim is dropped, not left to be reclaimed"
+    );
+    assert!(!requeue.exists(), "the undelivered temp is dropped too");
+}
+
+#[test]
 fn a_batch_that_cannot_be_requeued_is_kept_on_disk() {
     use std::os::unix::fs::PermissionsExt;
     let root = temp_root("maildrop-requeue-fail");

@@ -111,7 +111,7 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
     // A fallback listing, built at most once per pass and outside the lock, so
     // locating a renamed record never parses the whole registry while the
     // exclusive lock is held (which would block a concurrent save/spawn).
-    let mut scan: Option<Vec<Worker>> = None;
+    let mut scan: Option<Vec<(String, PathBuf)>> = None;
     for path in channels {
         // The channel is worker-writable: refuse a symlink and cap the read so
         // a planted link to /dev/zero cannot stall the 2 s refresh.
@@ -187,16 +187,21 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
             let record_path = match read_worker(&direct) {
                 Ok(live) if *live.name == *w.name => direct,
                 _ => {
+                    // Renamed or legacy record: its file name is not the
+                    // canonical `file_stem(name)`, so the direct path above does
+                    // not exist. Resolve the real path by content, the same way
+                    // `remove` does, instead of rebuilding another canonical
+                    // path that would miss it and drop the report.
                     if scan.is_none() {
-                        scan = super::list(root).ok();
+                        scan = super::store::record_paths(root).ok();
                     }
-                    let target = scan
-                        .as_ref()
-                        .and_then(|workers| workers.iter().find(|a| *a.name == *w.name));
-                    match target {
-                        Some(target) => {
-                            workers_dir(root).join(format!("{}.json", file_stem(&target.name)))
-                        }
+                    match scan.as_ref().and_then(|paths| {
+                        paths
+                            .iter()
+                            .find(|(n, _)| n == &*w.name)
+                            .map(|(_, p)| p.clone())
+                    }) {
+                        Some(record_path) => record_path,
                         None => {
                             // A missing listing is a read error, not proof the
                             // record is gone: keep the channel for the next
