@@ -98,32 +98,14 @@ impl KeyParser {
                 return Some(Ok(Key::Esc));
             }
             if self.buf[1] == b'[' {
-                // A bare introducer held from the previous read: this read's
-                // first byte decides. A recognised sequence with no parameters
-                // (`ESC[A` -> Up) reassembles; anything else means the
-                // introducer was stray, so drop the ESC and re-parse from the
-                // `[` — a following `q` still reaches the dashboard.
-                if self.held_csi {
-                    self.held_csi = false;
-                    if self.buf.len() == 2 {
-                        // No new byte yet: keep holding for one more read.
-                        self.held_csi = true;
-                        return None;
-                    }
-                    let b2 = self.buf[2];
-                    if (0x40..=0x7e).contains(&b2) {
-                        let key = map_csi(&self.buf[2..3]);
-                        if !matches!(key, Key::Unknown) {
-                            self.buf.drain(..3);
-                            return Some(Ok(key));
-                        }
-                        // Stray introducer: drop the ESC and re-parse from the
-                        // `[` now, so a following `q` is delivered this read.
-                        self.buf.remove(0);
-                        return self.next_key();
-                    }
-                    // A parameter or intermediate byte: a real sequence being
-                    // typed, fall through to the normal scan below.
+                // A sequence held over from the previous read: keep the guard
+                // until it completes or is abandoned. Clearing it on a
+                // parameter byte let a later user key become the "final byte"
+                // and be silently eaten.
+                let held = self.held_csi;
+                if held && self.buf.len() == 2 {
+                    // No new byte yet: keep holding for one more read.
+                    return None;
                 }
                 // Parameter and intermediate bytes (0x20..=0x3f) may repeat;
                 // the first byte in 0x40..=0x7e is the final byte.
@@ -131,9 +113,19 @@ impl KeyParser {
                 while i < self.buf.len() {
                     let b = self.buf[i];
                     if (0x40..=0x7e).contains(&b) {
-                        let seq = self.buf[2..=i].to_vec();
+                        let key = map_csi(&self.buf[2..=i]);
+                        // A held sequence that completes to an unmapped key
+                        // was a stray introducer, not a key: drop the ESC so
+                        // the bytes — including a user's `q` — reach the
+                        // dashboard instead of being consumed as Unknown.
+                        if held && matches!(key, Key::Unknown) {
+                            self.buf.remove(0);
+                            self.held_csi = false;
+                            return self.next_key();
+                        }
                         self.buf.drain(..=i);
-                        return Some(Ok(map_csi(&seq)));
+                        self.held_csi = false;
+                        return Some(Ok(key));
                     }
                     // A byte that cannot continue a CSI sequence means the
                     // introducer was stray (a mouse report's tail, an escape
@@ -142,22 +134,21 @@ impl KeyParser {
                     // reaches the dashboard.
                     if !matches!(b, b'0'..=b'?') {
                         self.buf.remove(0);
+                        self.held_csi = false;
                         return Some(Ok(Key::Esc));
                     }
                     i += 1;
                 }
-                // No final byte yet. A bare `ESC[` with nothing after it is held
-                // (not parked) for one read, so a sequence split across reads
-                // reassembles. If the next read doesn't complete a recognised
-                // sequence, the held_csi fallback above parks it — a stray
-                // introducer then can't freeze the dashboard with no way to quit.
-                if self.buf.len() == 2 {
-                    self.held_csi = true;
-                    return None;
-                }
-                // A real sequence split across reads: wait for the rest.
+                // No final byte yet: hold for one read so a sequence split
+                // across reads reassembles. Any later byte that completes it
+                // to something unmapped is re-parsed above, so a stray
+                // introducer can never swallow the next keystroke.
+                self.held_csi = true;
+                // A CSI with no final byte is capped at 32 bytes: a malformed
+                // stream cannot grow the buffer without bound.
                 if self.buf.len() > 32 {
                     self.buf.clear();
+                    self.held_csi = false;
                 }
                 return None;
             }
@@ -375,6 +366,24 @@ mod tests {
         // A parameter byte also continues the held sequence.
         assert!(p.push(b"\x1b[").is_empty());
         assert_eq!(p.push(b"3~"), vec![Key::Delete]);
+    }
+
+    #[test]
+    fn a_split_csi_with_parameters_does_not_eat_the_next_key() {
+        let mut p = KeyParser::default();
+        // A terminal's `ESC[` arrives alone, then a parameter byte. The old
+        // guard was cleared on that byte, so the user's `q` was taken as the
+        // sequence's final byte and silently dropped: one dead keystroke.
+        assert!(p.push(b"\x1b[").is_empty());
+        assert!(p.push(b"2").is_empty());
+        assert_eq!(
+            p.push(b"q"),
+            vec![Key::Char('['), Key::Char('2'), Key::Char('q')]
+        );
+        // A genuine split sequence still reassembles after parameters.
+        assert!(p.push(b"\x1b[").is_empty());
+        assert!(p.push(b"3").is_empty());
+        assert_eq!(p.push(b"~"), vec![Key::Delete]);
     }
 
     #[test]
