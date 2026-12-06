@@ -1,0 +1,271 @@
+//! The machine-wide feedback box: `report` is what agents call, `list`, `path`
+//! and `prune` are for the human collecting the reports. `report` stays ungated
+//! so a worker can always say its harness is broken.
+
+use super::policy::caller_name;
+use super::write_json_array;
+use crate::help::FEEDBACK_HELP;
+use crate::registry;
+use crate::util::{self, shorten_path};
+use std::io::Write;
+use std::path::Path;
+/// The machine-wide feedback box. `report` is what agents and the OMP native
+/// tool call; `list` and `path` are for the human collecting the reports.
+pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print!("{}", FEEDBACK_HELP);
+        return Ok(0);
+    };
+    let tail = &args[1..];
+    // `report` stays ungated on purpose: a worker with no mx tools must still
+    // be able to say that its harness is broken. Deleting from the same box is
+    // the opposite: it is one machine-wide file shared by every project, so
+    // only the session that owns the box may rewrite it.
+    if sub == "prune" && caller_name(root).is_some() {
+        return Err(
+            "only the orchestrator prunes the feedback box; a worker reports with `mx feedback report`"
+                .to_string(),
+        );
+    }
+    match sub {
+        "report" | "submit" => {
+            let mut feedback: Option<String> = None;
+            let mut context = String::new();
+            let mut from_stdin = false;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--feedback" | "--message" => {
+                        feedback = Some(
+                            tail.get(i + 1)
+                                .ok_or("mx feedback report --feedback needs text")?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "--context" => {
+                        context = tail
+                            .get(i + 1)
+                            .ok_or("mx feedback report --context needs text")?
+                            .clone();
+                        i += 2;
+                    }
+                    "--stdin" => {
+                        from_stdin = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown feedback report option `{other}`\n\n  mx feedback report --feedback TEXT [--context TEXT] [--stdin]"
+                        ));
+                    }
+                }
+            }
+            if from_stdin {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    .map_err(|e| format!("cannot read feedback from stdin: {e}"))?;
+                feedback = Some(text);
+            }
+            let feedback = feedback.ok_or(
+                "mx feedback report needs --feedback TEXT (or --stdin); see `mx feedback --help`",
+            )?;
+            if feedback.trim().is_empty() {
+                return Err("feedback must not be empty".to_string());
+            }
+            let file = crate::feedback::path();
+            let entry = crate::feedback::new(root, feedback, context);
+            crate::feedback::append(&file, &entry)?;
+            println!(
+                "Feedback saved to {}. Thanks — it is kept on this machine, not in the project.",
+                file.display()
+            );
+            Ok(0)
+        }
+        "list" | "ls" => {
+            let mut json = false;
+            let mut limit: Option<usize> = None;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--limit" => {
+                        let value = tail
+                            .get(i + 1)
+                            .ok_or("mx feedback list --limit needs a number")?;
+                        limit = Some(value.parse().map_err(|_| {
+                            format!("invalid --limit `{value}`; expected a positive integer")
+                        })?);
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown feedback list option `{other}`\n\n  mx feedback list [--json] [--limit N]"
+                        ));
+                    }
+                }
+            }
+            let mut entries = crate::feedback::read(&crate::feedback::path());
+            if let Some(limit) = limit {
+                if entries.len() > limit {
+                    let from = entries.len() - limit;
+                    entries.drain(..from);
+                }
+            }
+            if json {
+                let stdout = std::io::stdout();
+                let mut out = std::io::BufWriter::new(stdout.lock());
+                write_json_array(&mut out, &entries, |w, entry| {
+                    write!(w, "{}", entry.to_json_line())
+                })
+                .map_err(|e| e.to_string())?;
+                writeln!(out).map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+            } else if entries.is_empty() {
+                println!(
+                    "No feedback yet. Agents can report with the `report_feedback` tool or\n`mx feedback report --feedback TEXT --context TEXT`."
+                );
+            } else {
+                for entry in &entries {
+                    print!("{}", entry.display());
+                    println!();
+                }
+            }
+            Ok(0)
+        }
+        "path" => {
+            println!("{}", crate::feedback::path().display());
+            Ok(0)
+        }
+        "prune" => cmd_feedback_prune(tail),
+        other => Err(format!(
+            "unknown feedback subcommand `{other}`\n\n  mx feedback report|list|prune|path"
+        )),
+    }
+}
+
+/// `mx feedback prune [--before DATE] [--worker NAME] [--dry-run] [--json]`.
+///
+/// The box is append-only by design and machine-wide, so it only grows: a
+/// report that has been dealt with has no way out except a hand-edited file.
+/// A prune is the same box with the named reports removed, rewritten through
+/// `feedback::prune` in one atomic step.
+///
+/// At least one filter is required. A prune with no filter would mean "empty
+/// the box", which is one typo away from deleting the machine's whole history,
+/// and the command refuses rather than guess. Filters combine as a filter on
+/// the same report: `--before DATE` selects what is older than DATE,
+/// `--worker NAME` what one worker filed, and together they mean "that worker's
+/// old reports".
+fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
+    let mut before: Option<u64> = None;
+    let mut worker: Option<String> = None;
+    let mut dry_run = false;
+    let mut json = false;
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--before" => {
+                let value = tail
+                    .get(i + 1)
+                    .ok_or("mx feedback prune --before needs a date")?;
+                before = Some(crate::feedback::parse_timestamp(value).ok_or_else(|| {
+                    format!(
+                        "invalid --before `{}`; expected YYYY-MM-DD or an RFC 3339 stamp (2026-11-22T17:16:26Z)",
+                        util::display_safe(value, false)
+                    )
+                })?);
+                i += 2;
+            }
+            "--worker" => {
+                worker = Some(
+                    tail.get(i + 1)
+                        .ok_or("mx feedback prune --worker needs a name")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown feedback prune option `{other}`\n\n  usage: mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]"
+                ));
+            }
+        }
+    }
+    if before.is_none() && worker.is_none() {
+        return Err("mx feedback prune needs --before DATE or --worker NAME".to_string());
+    }
+    // The predicate is the drop set, so two filters narrow each other: a
+    // report survives when it fails either one.
+    let doomed = |entry: &crate::feedback::Entry| match (before, worker.as_deref()) {
+        (Some(limit), Some(name)) => entry.ts < limit && entry.worker == name,
+        (Some(limit), None) => entry.ts < limit,
+        (None, Some(name)) => entry.worker == name,
+        (None, None) => false,
+    };
+    let file = crate::feedback::path();
+    if dry_run {
+        let entries = crate::feedback::read(&file);
+        let dropped: Vec<&crate::feedback::Entry> =
+            entries.iter().filter(|entry| doomed(entry)).collect();
+        for entry in &dropped {
+            if json {
+                continue;
+            }
+            println!(
+                "would drop {}  worker={}  {}",
+                crate::log::iso8601(entry.ts),
+                util::display_safe(&entry.worker, false),
+                summarize(&entry.feedback)
+            );
+        }
+        if json {
+            println!(
+                "{{\"kept\":{},\"dropped\":{},\"path\":{}}}",
+                entries.len() - dropped.len(),
+                dropped.len(),
+                registry::json_string(&file.display().to_string())
+            );
+        } else {
+            println!(
+                "would prune {} of {} reports (dry run, nothing written)",
+                dropped.len(),
+                entries.len()
+            );
+            println!("{}", file.display());
+        }
+        return Ok(0);
+    }
+    let (kept, dropped) = crate::feedback::prune(&file, |entry| !doomed(entry))?;
+    let total = kept + dropped;
+    if json {
+        println!(
+            "{{\"kept\":{kept},\"dropped\":{dropped},\"path\":{}}}",
+            registry::json_string(&file.display().to_string())
+        );
+    } else {
+        println!("pruned {dropped} of {total} reports");
+        println!("{}", file.display());
+    }
+    Ok(0)
+}
+
+/// One line of a report for `--dry-run`: the first line of the feedback, cut to
+/// the width of a terminal line.
+fn summarize(text: &str) -> String {
+    shorten_path(
+        &util::display_safe(text.lines().next().unwrap_or("").trim(), false),
+        70,
+    )
+}
