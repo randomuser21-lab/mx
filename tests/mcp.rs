@@ -20,7 +20,7 @@ fn mcp_spawn_records_the_calling_worker_as_parent() {
     let (ok, out, err) = p.run_stdin(
         &["mcp", "--self", "child", "--parent", "lead"],
         request,
-        &[],
+        &[("MX_AGENT", "child")],
     );
     assert!(ok, "{err}\n{out}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
@@ -158,7 +158,15 @@ fn read_worker_call(
     request.push('"');
     request.push_str(flags);
     request.push_str("}}}\n");
-    p.run_stdin(&["mcp", "--self", who, "--parent", parent], &request, &[])
+    // The real wiring runs inside the worker's session, where the pane tty
+    // resolves the caller; a piped test process has no tty, so the identity
+    // comes from the environment instead. `--self` is cross-checked against
+    // it, which is what this exercises.
+    p.run_stdin(
+        &["mcp", "--self", who, "--parent", parent],
+        &request,
+        &[("MX_AGENT", who)],
+    )
 }
 
 /// `read_worker` with `inbox: true` reads a channel, so it stops at the

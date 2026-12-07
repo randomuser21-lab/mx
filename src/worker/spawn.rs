@@ -141,7 +141,9 @@ pub(crate) fn spawn_with_existing(
         set_approval_deadline(
             root,
             name,
-            (timeout > 0).then(|| crate::util::now_secs() + timeout),
+                        // Saturating: `--approve-timeout 18446744073709551615` used to
+            // panic on the add; past u64::MAX the deadline is "never".
+            (timeout > 0).then(|| crate::util::now_secs().saturating_add(timeout)),
         );
         agent.status = "pending".into();
         crate::registry::save(root, &agent)?;

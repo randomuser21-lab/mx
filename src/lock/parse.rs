@@ -13,8 +13,11 @@ pub(crate) fn parse_duration(raw: &str) -> Option<Duration> {
     let value: u64 = raw[..digits].parse().ok()?;
     let secs = match raw[digits..].trim() {
         "" | "s" | "sec" | "secs" | "second" | "seconds" => value,
-        "m" | "min" | "mins" | "minute" | "minutes" => value * 60,
-        "h" | "hour" | "hours" => value * 3600,
+        // Saturating, not wrapping: `--ttl 18446744073709551615h` used to
+        // panic with a multiply overflow (panic = abort in the dist profile).
+        // A ttl past u64::MAX seconds is "never expires" in practice.
+        "m" | "min" | "mins" | "minute" | "minutes" => value.saturating_mul(60),
+        "h" | "hour" | "hours" => value.saturating_mul(3600),
         "ms" | "milli" | "millis" | "millisecond" | "milliseconds" => {
             return Some(Duration::from_millis(value))
         }

@@ -276,9 +276,9 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
                         root,
                         cfg,
                         tmux,
-                        self_name,
+                        &self_name,
                         opt("--parent").unwrap_or_default(),
-                    ),
+                    )?,
                     None => mcp::Server::new(root, cfg, tmux),
                 };
                 server.run()?;

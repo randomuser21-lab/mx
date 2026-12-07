@@ -2013,3 +2013,27 @@ prompt = "{task}"
     assert!(!sessions.contains("mx-main"), "{sessions}");
     assert!(!sessions.contains("mx-donew"), "{sessions}");
 }
+
+/// `--approve-timeout 18446744073709551615` used to panic on
+/// `now_secs() + timeout`; the dist profile aborts on panic. The deadline now
+/// saturates: past `u64::MAX` the approval simply never times out.
+#[test]
+fn an_approve_timeout_past_u64_max_does_not_panic() {
+    let p = Project::new("approve-timeout-overflow");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "t",
+        "--task",
+        "x",
+        "--approve",
+        "--approve-timeout",
+        "18446744073709551615",
+    ]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"name\":\"t\""), "{json}");
+    assert!(json.contains("pending"), "{json}");
+}

@@ -93,21 +93,49 @@ impl Server {
     ///
     /// `self_name` is the worker running this server; `parent_name` is the
     /// worker that spawned it. Mixing them made `message_parent` self-send.
+    ///
+    /// The declared name is never taken on trust: it is cross-checked against
+    /// the process's real identity, resolved the same way the CLI gate
+    /// resolves it (pane tty first, then the worker environment). A worker
+    /// relaunching mx as an MCP server with `--self` of a richer name used to
+    /// inherit that name's policy — the one escalation an argv flag could
+    /// carry. A process with no resolvable identity is refused too: `--self`
+    /// is written only by mx's own spawn wiring inside the worker's session,
+    /// where the pane tty resolves the caller.
     pub(crate) fn with_identity(
         root: PathBuf,
         cfg: Config,
         tmux: Tmux,
-        self_name: String,
+        self_name: &str,
         parent_name: String,
-    ) -> Server {
-        Server {
-            policy: policy::policy_for(&root, &self_name),
+    ) -> Result<Server, String> {
+        let declared = self_name.trim();
+        let real = crate::worker::caller_identity(&root);
+        let mismatch = match &real {
+            Some(real) => real != declared,
+            None => true,
+        };
+        if mismatch {
+            let seen = real
+                .as_deref()
+                .map(|r| format!("this process resolves to `{}`", crate::util::display_safe(r, false)))
+                .unwrap_or_else(|| {
+                    "this process has no worker identity (no pane tty, no MX_AGENT)".to_string()
+                });
+            return Err(format!(
+                "refusing `--self {}`: {} — the flag is only for the MCP child mx spawns inside that worker's session",
+                crate::util::display_safe(declared, false),
+                seen
+            ));
+        }
+        Ok(Server {
+            policy: policy::policy_for(&root, declared),
             root,
             cfg,
             tmux,
-            agent: self_name,
+            agent: declared.to_string(),
             parent: parent_name,
-        }
+        })
     }
 
     pub(crate) fn run(&mut self) -> Result<(), String> {

@@ -364,13 +364,14 @@ fn tool_business_errors_stay_is_error_results() {
 fn message_children_rejects_a_huge_depth() {
     let root = crate::util::TempRoot::new("mcpdepth");
     std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
-    let mut server = Server::with_identity(
-        root.clone(),
-        Config::default(),
-        Tmux::default(),
-        "orchestrator".to_string(),
-        String::new(),
-    );
+    let mut server = Server {
+        policy: crate::policy::ToolPolicy::all(),
+        root: root.clone(),
+        cfg: Config::default(),
+        tmux: Tmux::default(),
+        agent: "orchestrator".to_string(),
+        parent: String::new(),
+    };
     server.policy = crate::policy::ToolPolicy::all();
     let response = server
         .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"message_children\",\"arguments\":{\"message\":\"hi\",\"depth\":33}}}",).ok())
@@ -383,13 +384,14 @@ fn message_children_rejects_a_huge_depth() {
 fn message_parent_refuses_a_self_parent() {
     let root = crate::util::TempRoot::new("mcpparent");
     std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
-    let mut server = Server::with_identity(
-        root.clone(),
-        Config::default(),
-        Tmux::default(),
-        "self".to_string(),
-        "self".to_string(),
-    );
+    let mut server = Server {
+        policy: crate::policy::ToolPolicy::all(),
+        root: root.clone(),
+        cfg: Config::default(),
+        tmux: Tmux::default(),
+        agent: "self".to_string(),
+        parent: "self".to_string(),
+    };
     server.policy = crate::policy::ToolPolicy::all();
     let response = server
         .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"message_parent\",\"arguments\":{\"message\":\"hi\"}}}",).ok())

@@ -139,3 +139,35 @@ fn a_ttl_releases_the_slot_by_itself() {
     assert!(p.dir.join(".mx").join("locks").join("build").is_dir());
     let _ = fs::remove_dir_all(p.dir.join(".mx"));
 }
+
+/// A ttl past `u64::MAX` seconds used to panic with a multiply overflow
+/// (`value * 3600`); the dist profile aborts on panic, so a worker could take
+/// mx down with one argv. The parse now saturates: a ttl that large means
+/// "never expires", which is what the holder asked for in effect.
+#[test]
+fn a_ttl_past_u64_max_seconds_does_not_panic() {
+    let p = Project::new("lock-ttl-overflow");
+    write_config(&p.dir);
+    // Run under `-- CMD` so the acquire completes instead of holding the slot
+    // until a ttl that outlives the universe. The point is the parse: the
+    // multiply used to panic before anything else ran.
+    let (ok, out, err) = p.run(&[
+        "lock",
+        "acquire",
+        "big",
+        "--ttl",
+        "18446744073709551615h",
+        "--owner",
+        "t",
+        "--",
+        "sh",
+        "-c",
+        "echo ran",
+    ]);
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("ran"), "{out}");
+    // The slot is free again: the holder left with its command.
+    let (ok, out, err) = p.run(&["lock", "status", "big"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("0 held"), "{out}");
+}

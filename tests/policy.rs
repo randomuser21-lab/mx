@@ -861,3 +861,67 @@ fn mcp_policy_survives_a_bogus_mx_tools_and_a_deleted_record() {
         "the feedback box must be the only tool left: {emptied}"
     );
 }
+
+/// `mx mcp --self NAME` states the caller's name in argv, so it must never be
+/// the source of the policy: a restricted worker relaunching mx as an MCP
+/// server with a richer `--self` used to inherit that name's policy — the CLI
+/// gate refused the same worker while its own MCP server handed it every tool.
+/// The declared name is now cross-checked against the process's real identity.
+#[test]
+fn mcp_self_flag_cannot_borrow_another_workers_policy() {
+    let p = Project::new("policy-mcp-self");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "x",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
+
+    // Declared `lead`, resolved `child`: refused, and the refusal names both.
+    let request = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"
+    );
+    let (ok, out, err) = p.run_stdin(&["mcp", "--self", "lead", "--parent", "lead"], request, &env);
+    assert!(!ok, "the borrowed identity must be refused: {out}");
+    assert!(err.contains("--self lead"), "{err}");
+    assert!(err.contains("child"), "{err}");
+
+    // Declared and resolved agree: the server starts, but the policy is still
+    // the caller's own record — `spawn_worker` stays out of reach.
+    let request = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
+        "\"name\":\"spawn_worker\",\"arguments\":{\"name\":\"pwn\",\"task\":\"x\"}}}\n"
+    );
+    let (ok, out, err) =
+        p.run_stdin(&["mcp", "--self", "child", "--parent", "lead"], request, &env);
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("\"isError\":true"), "{out}");
+    assert!(out.contains("spawn_worker"), "{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"pwn\""), "the spawn went through: {json}");
+}
+
+/// A process with no resolvable identity has no `--self` either: the flag is
+/// written by mx's spawn wiring inside the worker's session, where the pane tty
+/// resolves the caller. Accepting it bare would let a worker strip its own
+/// identity and re-declare any name.
+#[test]
+fn mcp_self_flag_needs_a_resolvable_identity() {
+    let p = Project::new("policy-mcp-self-bare");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+    let (ok, out, err) = p.run_stdin(&["mcp", "--self", "lead", "--parent", ""], request, &[]);
+    assert!(!ok, "a bare --self must be refused: {out}");
+    assert!(err.contains("no worker identity"), "{err}");
+}
