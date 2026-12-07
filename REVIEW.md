@@ -3,6 +3,13 @@
 Revue seule, aucun fichier de code modifié. Base vérifiée : `forge test --fast`
 580/580 vert, `forge clippy -p mx --all-targets -- -D warnings` propre.
 
+> **Statut 2026-12-07 (après coup) :** les items 1 et 2 de l'ordre de
+> correction sont traités (commit `6b82b4f`) : `--self` est recoupé avec
+> `caller_identity` (refus sur mismatch ou identité insoluble ; repro du
+> High re-vérifié fermé sur le binaire reconstruit), et les deux panics
+> d'overflow saturent. 584/584 tests, pedantic 0 warning. Le reste suit
+> l'ordre ci-dessous.
+
 ## High — escalade de politique par `mx mcp --self NAME`
 
 `src/cli/dispatch.rs:331-340` : `mx mcp --self NAME [--parent P]` passe NAME à
