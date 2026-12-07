@@ -37,8 +37,9 @@ impl InboxLine {
 
     /// `{"line":N,"json":VALUE}`; `json` is null on a malformed line. The
     /// production paths render into the caller's buffer (see `render_json`);
-    /// this owned form is what the unit tests pin the bytes with.
-    #[allow(dead_code)]
+    /// this owned form is what the unit tests pin the bytes with, so it only
+    /// exists in the test build.
+    #[cfg(test)]
     pub(crate) fn to_json(&self) -> String {
         let mut out = String::new();
         self.render_json(&mut out);

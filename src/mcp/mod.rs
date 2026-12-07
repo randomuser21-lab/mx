@@ -387,7 +387,7 @@ fn json_structured(text: String) -> (String, Option<String>) {
     (text, Some(structured))
 }
 
-// Only the test build calls this (via `crate::mcp::spawn_worker_description`);
-// a re-export unused in the normal build would otherwise warn.
-#[allow(unused_imports)]
+// Only the test build calls this (via `crate::mcp::spawn_worker_description`),
+// so the re-export only exists there.
+#[cfg(test)]
 pub(crate) use schema::spawn_worker_description;
