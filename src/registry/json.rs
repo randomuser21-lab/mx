@@ -183,7 +183,6 @@ fn write_pretty(value: &Json, indent: usize, out: &mut String) {
                         .collect::<Vec<_>>()
                         .join(", "),
                 );
-                out.push(']');
             } else {
                 out.push_str("[\n");
                 for (i, item) in items.iter().enumerate() {
@@ -195,8 +194,8 @@ fn write_pretty(value: &Json, indent: usize, out: &mut String) {
                     out.push('\n');
                 }
                 out.push_str(&pad(indent));
-                out.push(']');
             }
+            out.push(']');
         }
         other => out.push_str(&other.to_json()),
     }

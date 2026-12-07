@@ -162,7 +162,7 @@ fn since_reads_from_a_given_cursor_without_persisting_it() {
     let w = worker(&root, "w");
     append(&w, "{\"n\":1}\n");
     let first = read_now(&root, &w);
-    let saved = first.cursor.clone().unwrap();
+    let saved = first.cursor.unwrap();
     append(&w, "{\"n\":2}\n{\"n\":3}\n");
     // A targeted re-read from zero is non-destructive.
     let replay = read(

@@ -144,12 +144,11 @@ pub(super) fn extract_globals(args: &[String]) -> Result<Globals, String> {
                 // `--` ends the global options; anything else is the command
                 // and everything after it is the command's own tail.
                 before_command = false;
-                if args[i] == "--" {
-                    i += 1;
-                } else {
+                // `--` itself is consumed; everything after it is payload.
+                if args[i] != "--" {
                     rest.push(args[i].clone());
-                    i += 1;
                 }
+                i += 1;
             }
             Err(e) => return Err(e),
         }

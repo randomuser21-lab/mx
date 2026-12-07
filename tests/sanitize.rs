@@ -272,8 +272,7 @@ fn record_newlines_cannot_forge_a_second_stderr_line() {
     let (ok, out, err) = p.run(&["worker", "capture", "not-a-worker"]);
     assert!(!ok);
     assert_no_escapes(&err, "capture stderr");
-    let lines: Vec<&str> = err.lines().collect();
-    assert_eq!(lines.len(), 1, "one error is one line: {err:?}");
+    assert_eq!(err.lines().count(), 1, "one error is one line: {err:?}");
     assert!(
         !err.lines().any(|l| l.starts_with(forged)),
         "the record forged an mx line: {err:?}"

@@ -230,16 +230,14 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
         // One set per tick for the membership tests below, instead of a
         // rescan of `settled` per pending name.
         let settled_set: HashSet<&str> = settled.iter().map(|s| &**s).collect();
-        let still_working: Vec<String> = pending
+        let still_working = !pending
             .iter()
-            .filter(|n| !settled_set.contains(n.as_str()))
-            .cloned()
-            .collect();
+            .all(|n| settled_set.contains(n.as_str()));
         // An unresolved name outranks an empty pending set: reporting
         // success while the requested worker still does not exist would
         // hide exactly the typo this check is for.
         let waiting_on_unknown = !unknown.is_empty() && now < deadline;
-        if (still_working.is_empty() && !waiting_on_unknown) || now >= deadline {
+        if (!still_working && !waiting_on_unknown) || now >= deadline {
             if !unknown.is_empty() {
                 return Err(unknown_wait_error(&unknown));
             }

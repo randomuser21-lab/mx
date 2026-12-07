@@ -34,7 +34,7 @@ impl Server {
             &self.cfg,
             &self.tmux,
             &SpawnRequest {
-                name: agent_name.clone(),
+                name: agent_name,
                 harness,
                 task,
                 dir,

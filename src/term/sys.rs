@@ -176,7 +176,7 @@ mod tests {
         let mut fds = [0i32; 2];
         let rc = unsafe { pipe(fds.as_mut_ptr()) };
         assert_eq!(rc, 0, "pipe(2) failed");
-        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let [read_fd, write_fd] = fds;
 
         // Empty pipe, zero timeout: nothing to read.
         assert!(!poll_readable(read_fd, std::time::Duration::ZERO));
@@ -210,7 +210,7 @@ mod tests {
         let mut fds = [0i32; 2];
         let rc = unsafe { pipe(fds.as_mut_ptr()) };
         assert_eq!(rc, 0, "pipe(2) failed");
-        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let [read_fd, write_fd] = fds;
 
         let mut writer = unsafe { File::from_raw_fd(write_fd) };
         // An X10 mouse report: exactly the stray bytes a tmux attach leaves.
