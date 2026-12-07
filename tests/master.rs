@@ -60,8 +60,7 @@ fn master_lists_workers_from_every_project() {
         .find(|p| {
             p.extension().and_then(|x| x.to_str()) == Some("json")
                 && fs::read_to_string(p)
-                    .map(|s| s.contains("\"name\": \"beta\""))
-                    .unwrap_or(false)
+                    .is_ok_and(|s| s.contains("\"name\": \"beta\""))
         })
         .expect("beta record missing");
     let beta_json = fs::read_to_string(&beta_record).unwrap();

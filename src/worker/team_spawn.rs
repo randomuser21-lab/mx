@@ -1,4 +1,4 @@
-use super::*;
+use super::{refresh_statuses, is_finished_status, SpawnRequest, StreamBudget, TeamSpawned, MAX_TEAM, check_name, resolve_working_dir, session_name, session_slug, inherited_tools, depth_in, plan_stream, spawn_with_existing, StreamPlan, ready_to_start, spawn};
 use crate::config::Config;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -26,17 +26,16 @@ pub(crate) fn settle_any(
     // across instead of re-read and re-parsed on every poll.
     let mut prev: Option<crate::registry::Listing> = None;
     loop {
-        let (pass, mut workers) = match crate::registry::list_snapshot(root, prev.take()) {
-            Ok(crate::registry::Listing { pass, workers }) => (pass, workers),
+        let Ok(crate::registry::Listing { pass, mut workers }) =
+            crate::registry::list_snapshot(root, prev.take())
+        else {
             // A registry that cannot be read is not an empty one: retrying is
             // the only honest answer, and the deadline still bounds it.
-            Err(_) => {
-                if std::time::Instant::now() >= deadline {
-                    return (settled, true);
-                }
-                std::thread::sleep(Duration::from_millis(250));
-                continue;
+            if std::time::Instant::now() >= deadline {
+                return (settled, true);
             }
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
         };
         let _ = refresh_statuses(root, Some(cfg), &mut workers, true);
         live.retain(|name| {
@@ -80,7 +79,7 @@ pub(crate) fn settle_any(
 /// and the price of that is the settle timeout — a member that has not settled
 /// by then leaves the rest of the team in `deferred` instead of blocking
 /// forever.
-pub fn spawn_team(
+pub(crate) fn spawn_team(
     root: &Path,
     cfg: &Config,
     tmux: &Tmux,
@@ -92,8 +91,7 @@ pub fn spawn_team(
     }
     if requests.len() > MAX_TEAM {
         return Err(format!(
-            "a team is at most {} workers; split it or spawn the rest with spawn_worker",
-            MAX_TEAM
+            "a team is at most {MAX_TEAM} workers; split it or spawn the rest with spawn_worker"
         ));
     }
     for (i, request) in requests.iter().enumerate() {
@@ -135,12 +133,7 @@ pub fn spawn_team(
             ));
         }
     }
-    let dir = resolve_working_dir(
-        requests[0]
-            .dir
-            .clone()
-            .unwrap_or_else(|| root.to_path_buf()),
-    )?;
+    let dir = resolve_working_dir(requests[0].dir.as_deref().unwrap_or(root))?;
     if requests
         .iter()
         .any(|r| r.dir.as_ref().is_some_and(|d| d != &dir))
@@ -175,8 +168,7 @@ pub fn spawn_team(
                 sessions[..i]
                     .iter()
                     .position(|s| s == session)
-                    .map(|p| p + 1)
-                    .unwrap_or(0),
+                    .map_or(0, |p| p + 1),
                 i + 1,
                 session
             ));
@@ -185,7 +177,7 @@ pub fn spawn_team(
     for (i, request) in requests.iter().enumerate() {
         let name = request.name.trim();
         if existing.iter().any(|a| &*a.name == name) {
-            return Err(format!("worker `{}` already exists", name));
+            return Err(format!("worker `{name}` already exists"));
         }
         let tmux_session = &sessions[i];
         if tmux.has_session(tmux_session) {
@@ -256,7 +248,7 @@ pub fn spawn_team(
             // collision check.
             let result = crate::registry::lock(root).and_then(|lock| {
                 let existing = crate::registry::list(root)?;
-                spawn_with_existing(root, cfg, tmux, request, &existing, lock)
+                spawn_with_existing(root, cfg, tmux, &request, &existing, lock)
             });
             match result {
                 Ok(spawned) => launch.created.push(spawned),
@@ -276,9 +268,9 @@ pub fn spawn_team(
 /// the rest as deferred. A CLI caller gets a generous default — a batch run
 /// can take an hour — while an MCP caller passes its own, bounded by the tool
 /// timeout.
-pub const DEFAULT_SETTLE_SECS: u64 = 3600;
+pub(crate) const DEFAULT_SETTLE_SECS: u64 = 3600;
 /// Upper bound on one settle wait, so a typo cannot wedge a caller for a day.
-pub const MAX_SETTLE_SECS: u64 = 86_400;
+pub(crate) const MAX_SETTLE_SECS: u64 = 86_400;
 
 pub(crate) fn settle_timeout(secs: u64) -> Duration {
     let secs = if secs == 0 { DEFAULT_SETTLE_SECS } else { secs };
@@ -307,7 +299,7 @@ pub(crate) fn launch_streaming(
         for index in ready_to_start(plan, &in_flight, next) {
             let request = slots[index].take().expect("a member starts at most once");
             let name = request.name.trim().to_string();
-            match spawn(root, cfg, tmux, request) {
+            match spawn(root, cfg, tmux, &request) {
                 Ok(spawned) => {
                     out.created.push(spawned);
                     running.push((index, name));

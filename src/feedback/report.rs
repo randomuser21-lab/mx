@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// Append one report. A malformed path is reported so an agent learns that its
 /// feedback did not land instead of believing it was heard.
-pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
+pub(crate) fn append(path: &Path, entry: &Entry) -> Result<(), String> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     ensure_dir(dir).map_err(|e| {
         format!(

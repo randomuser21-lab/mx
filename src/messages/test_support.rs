@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn temp_root(tag: &str) -> TempRoot {
-    let root = TempRoot::new(&format!("messages-{}", tag));
+    let root = TempRoot::new(&format!("messages-{tag}"));
     fs::create_dir_all(registry::workers_dir(&root)).unwrap();
     root
 }

@@ -7,7 +7,7 @@ use crate::log;
 use crate::registry;
 use crate::util::{self, project_state_dir};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 /// `mx log` — the per-project diagnostic trail (`.mx/mx.log`).
 pub(crate) fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
     let Some(path) = log::candidate(root) else {
@@ -16,13 +16,13 @@ pub(crate) fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
             util::display_safe(&project_state_dir(root).display().to_string(), false)
         ));
     };
-    dump_log(path, args)
+    dump_log(&path, args)
 }
 
 /// Print a log file (`mx log` or `mx history`): `--lines`/`-n` tail length,
 /// `--json` as `{"path","lines":[...]}`, `--path` prints just the location.
 /// Both commands differ only in which path they resolve; this is the body.
-fn dump_log(path: PathBuf, args: &[String]) -> Result<i32, String> {
+fn dump_log(path: &Path, args: &[String]) -> Result<i32, String> {
     let mut lines = 40usize;
     if let Some(pos) = args.iter().position(|a| a == "--lines" || a == "-n") {
         lines = args
@@ -47,7 +47,7 @@ fn dump_log(path: PathBuf, args: &[String]) -> Result<i32, String> {
     }
     // A project that never hit a problem has no file yet; that is not an
     // error, it is the answer.
-    let entries = log::read_tail(&path, lines).unwrap_or_default();
+    let entries = log::read_tail(path, lines).unwrap_or_default();
     if json {
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
@@ -84,5 +84,5 @@ fn dump_log(path: PathBuf, args: &[String]) -> Result<i32, String> {
 /// per-project `mx log`. Works with no project state and a broken config, so it
 /// sits next to `log` in the early dispatch.
 pub(crate) fn cmd_history(args: &[String]) -> Result<i32, String> {
-    dump_log(log::history_path(), args)
+    dump_log(&log::history_path(), args)
 }

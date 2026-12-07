@@ -21,8 +21,8 @@ pub(crate) fn caller_name(root: &Path) -> Option<String> {
     crate::worker::caller_identity(root)
 }
 
-/// The worker identity from the environment alone. MX_AGENT can disappear
-/// inside a harness subagent; MX_WORKER is the stable fallback mx sets for
+/// The worker identity from the environment alone. `MX_AGENT` can disappear
+/// inside a harness subagent; `MX_WORKER` is the stable fallback mx sets for
 /// exactly that case.
 pub(crate) fn env_agent() -> Option<String> {
     env::var("MX_AGENT")
@@ -79,9 +79,7 @@ pub(crate) fn enforce_worker_policy_for(
     };
     let policy = match registry::find(root, &agent)? {
         Some(record) => record
-            .mx_tools
-            .map(crate::policy::ToolPolicy::from_names)
-            .unwrap_or_else(crate::policy::ToolPolicy::all),
+            .mx_tools.map_or_else(crate::policy::ToolPolicy::all, crate::policy::ToolPolicy::from_names),
         None => crate::policy::ToolPolicy::from_names(Vec::<String>::new()),
     };
     // The completion channel is not a tool a policy can take away: a worker

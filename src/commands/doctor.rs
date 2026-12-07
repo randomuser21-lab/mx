@@ -33,7 +33,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
     // the budget is declared per worker, so the operator has to see what the
     // host actually has to set it against.
     match available_memory_mib() {
-        Some(mib) => println!("memory      MemAvailable {} MiB", mib),
+        Some(mib) => println!("memory      MemAvailable {mib} MiB"),
         None => println!("memory      MemAvailable unknown (/proc/meminfo unreadable)"),
     }
     let cfg = match Config::load(root) {
@@ -62,8 +62,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         if let Some((major, minor)) = tmux.version() {
             if (major, minor) < (2, 4) {
                 println!(
-                    "warning     tmux        version {}.{} is older than 2.4: paste-buffer -p and window_activity may misbehave",
-                    major, minor
+                    "warning     tmux        version {major}.{minor} is older than 2.4: paste-buffer -p and window_activity may misbehave"
                 );
             }
         }
@@ -86,22 +85,19 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         let bin = bin.trim().trim_matches('"').trim_matches('\'').to_string();
         let required = h.name == cfg.general.default_harness;
         let installed = which_cached(&bin).is_some();
-        match which_cached(&bin) {
-            Some(path) => println!(
-                "harness     {:<8} ok  {}",
+        if let Some(path) = which_cached(&bin) { println!(
+            "harness     {:<8} ok  {}",
+            util::display_safe(&h.name, false),
+            util::display_safe(&path.display().to_string(), false)
+        ); } else {
+            println!(
+                "harness     {:<8} missing  {} (not installed{})",
                 util::display_safe(&h.name, false),
-                util::display_safe(&path.display().to_string(), false)
-            ),
-            None => {
-                println!(
-                    "harness     {:<8} missing  {} (not installed{})",
-                    util::display_safe(&h.name, false),
-                    util::display_safe(&h.command, false),
-                    if required { ", default harness" } else { "" }
-                );
-                if required {
-                    problems += 1;
-                }
+                util::display_safe(&h.command, false),
+                if required { ", default harness" } else { "" }
+            );
+            if required {
+                problems += 1;
             }
         }
         // A harness that is installed but signed out starts a worker that can
@@ -124,12 +120,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         // harness row above already owns the only failure (missing default).
         // An absent binary prints the same `missing (skipped)` as
         // Keep the mcp diagnostic in step with `mx mcp install`, so the two agree.
-        if !installed {
-            println!(
-                "mcp         {:<8} missing (skipped)",
-                util::display_safe(&h.name, false)
-            );
-        } else {
+        if installed {
             let kind = crate::harness::from_name(&h.name);
             match kind.wiring_path(root) {
                 Some((scope, path)) => {
@@ -147,6 +138,11 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
                     util::display_safe(&h.name, false),
                 ),
             }
+        } else {
+            println!(
+                "mcp         {:<8} missing (skipped)",
+                util::display_safe(&h.name, false)
+            );
         }
         // Codex stalls on its first shell command when it is launched with an
         // interactive approval policy, and the stall looks like a busy worker.
@@ -190,7 +186,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         println!("hint        status hint disabled");
     }
     if problems > 0 {
-        return Err(format!("{} problem(s) found", problems));
+        return Err(format!("{problems} problem(s) found"));
     }
     println!("\nEverything is ready.");
     Ok(0)

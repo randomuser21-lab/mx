@@ -14,13 +14,13 @@ mod counter;
 #[cfg(test)]
 mod tests;
 
-pub use counter::Counter;
+pub(crate) use counter::Counter;
 
 use std::sync::Arc;
 
 /// One worker's channels, as the refresh pass reports them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Feed {
+pub(crate) struct Feed {
     /// The worker's name, shared with the memo's key: a pass clones this
     /// `Arc` (a refcount bump) rather than allocating a fresh `String` per
     /// worker per pass.
@@ -37,7 +37,7 @@ pub struct Feed {
 /// What one pass asked of the filesystem. Every field is a plain counter, so
 /// recording it costs no allocation on the per-worker path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Cost {
+pub(crate) struct Cost {
     /// `lstat` calls (`fs::symlink_metadata`), one per channel per worker by
     /// design: the path itself must be checked, not only its target.
     pub stats: usize,

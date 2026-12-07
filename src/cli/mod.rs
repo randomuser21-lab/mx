@@ -9,5 +9,5 @@ mod globals;
 mod resolve_root;
 mod socket;
 
-pub use dispatch::run;
+pub(crate) use dispatch::run;
 pub use socket::socket_for;

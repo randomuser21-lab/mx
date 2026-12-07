@@ -71,24 +71,17 @@ fn help_overlay_renders_within_the_frame_at_all_sizes() {
         for row in &plain {
             assert!(
                 crate::util::display_width(row) <= width,
-                "row wider than the frame at {}x{}: {:?}",
-                width,
-                height,
-                row
+                "row wider than the frame at {width}x{height}: {row:?}"
             );
         }
         assert!(
             plain.iter().any(|row| row.contains("keys")),
-            "title missing at {}x{}",
-            width,
-            height
+            "title missing at {width}x{height}"
         );
         if height >= 20 {
             assert!(
                 plain.iter().any(|row| row.contains("filter the list")),
-                "filter hint missing at {}x{}",
-                width,
-                height
+                "filter hint missing at {width}x{height}"
             );
         }
     }

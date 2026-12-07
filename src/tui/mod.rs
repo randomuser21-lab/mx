@@ -24,7 +24,7 @@ const BG_BOX: &str = "\x1b[48;5;236m";
 const BG_TOAST: &str = "\x1b[48;5;238m";
 const BG_DIM: &str = "\x1b[48;5;234m";
 
-pub enum Screen {
+pub(crate) enum Screen {
     Browse,
     New(NewAgentForm),
     ConfirmRestart(String),
@@ -38,57 +38,57 @@ pub enum Screen {
     Log,
 }
 
-pub struct App {
-    pub root: std::path::PathBuf,
-    pub cfg: Config,
-    pub workers: Vec<Worker>,
-    pub selected: usize,
-    pub screen: Screen,
+pub(crate) struct App {
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) cfg: Config,
+    pub(crate) workers: Vec<Worker>,
+    pub(crate) selected: usize,
+    pub(crate) screen: Screen,
     /// `window_activity` per session, from the refresh pass's `list-panes -a`.
-    pub pane_activity: std::collections::HashMap<String, u64>,
-    pub toast: Option<(String, u64)>,
-    pub orchestrator: String,
-    pub quit: bool,
+    pub(crate) pane_activity: std::collections::HashMap<String, u64>,
+    pub(crate) toast: Option<(String, u64)>,
+    pub(crate) orchestrator: String,
+    pub(crate) quit: bool,
     /// Last rendered terminal size, so key handling can refuse actions on a
     /// screen that is currently not visible.
-    pub size: (usize, usize),
+    pub(crate) size: (usize, usize),
     /// The live list filter, shared by the `/` prompt and the applied state.
-    pub filter: Field,
+    pub(crate) filter: Field,
     /// True while the `/` prompt is open and keystrokes edit `filter`.
-    pub filtering: bool,
+    pub(crate) filtering: bool,
     /// The log overlay's text, sanitized when it was loaded. Empty whenever
     /// the overlay is closed, so a dismissal frees it.
-    pub log: Vec<String>,
+    pub(crate) log: Vec<String>,
     /// How far back from the tail of `log` the overlay is parked, in lines.
-    pub log_scroll: usize,
+    pub(crate) log_scroll: usize,
     /// Absolute line count of each worker's channels, as the refresh thread
     /// last measured them. Filled by the loop, never by `compose`.
-    pub feed: HashMap<String, u64>,
+    pub(crate) feed: HashMap<String, u64>,
     /// The count the dashboard has already shown for each worker: viewing a
     /// worker raises it to `feed`, which clears the badge.
-    pub seen: HashMap<String, u64>,
+    pub(crate) seen: HashMap<String, u64>,
     /// The latest structured result per worker, from the refresh thread. Only
     /// the SELECTED row renders it, so this is one lookup per frame.
-    pub results: HashMap<String, crate::dashboard::ResultHead>,
+    pub(crate) results: HashMap<String, crate::dashboard::ResultHead>,
     /// True while keystrokes go to the selected worker's pane instead of the
     /// dashboard: the worker's session becomes a terminal you can type into.
-    pub input: bool,
+    pub(crate) input: bool,
     /// Memoized tree index for `workers`, rebuilt when the list changes at
     /// refresh: name → position, the sibling `is_last` flags, and the count of
     /// distinct non-empty objectives. Read by every `compose` in between, so
     /// the O(n) passes run once per list generation instead of once per frame.
-    pub tree_index: HashMap<String, usize>,
-    pub tree_last_child: Vec<bool>,
-    pub objective_count: usize,
+    pub(crate) tree_index: HashMap<String, usize>,
+    pub(crate) tree_last_child: Vec<bool>,
+    pub(crate) objective_count: usize,
 }
 
-pub struct Field {
-    pub text: String,
-    pub cursor: usize,
+pub(crate) struct Field {
+    pub(crate) text: String,
+    pub(crate) cursor: usize,
 }
 
 impl Field {
-    pub fn new(text: &str) -> Self {
+    pub(crate) fn new(text: &str) -> Self {
         Field {
             text: text.to_string(),
             cursor: text.chars().count(),
@@ -124,8 +124,7 @@ impl Field {
         self.text
             .char_indices()
             .nth(chars)
-            .map(|(i, _)| i)
-            .unwrap_or(self.text.len())
+            .map_or(self.text.len(), |(i, _)| i)
     }
 
     fn left(&mut self) {
@@ -165,19 +164,19 @@ impl Field {
     }
 }
 
-pub struct NewAgentForm {
-    pub name: Field,
-    pub task: Field,
-    pub harness_idx: usize,
+pub(crate) struct NewAgentForm {
+    pub(crate) name: Field,
+    pub(crate) task: Field,
+    pub(crate) harness_idx: usize,
     /// Model pinned on the harness command line, blank for its default.
-    pub model: Field,
-    pub mx_tools: Field,
-    pub focus: usize,
-    pub error: Option<String>,
+    pub(crate) model: Field,
+    pub(crate) mx_tools: Field,
+    pub(crate) focus: usize,
+    pub(crate) error: Option<String>,
 }
 
 impl NewAgentForm {
-    pub fn new(cfg: &Config) -> Self {
+    pub(crate) fn new(cfg: &Config) -> Self {
         NewAgentForm {
             name: Field::new(""),
             task: Field::new(""),
@@ -197,27 +196,27 @@ impl NewAgentForm {
 
 /// One answer from the background refresh: the worker list as the registry
 /// sees it now, plus any transport warning worth showing as a toast.
-pub struct Refresh {
+pub(crate) struct Refresh {
     /// Generation of the registry pass that produced `workers`. The dashboard
     /// hands lists back to the refresher and this tells it whether a record may
     /// be reused or has to be re-read.
-    pub pass: u32,
-    pub workers: Vec<Worker>,
-    pub warning: Option<String>,
+    pub(crate) pass: u32,
+    pub(crate) workers: Vec<Worker>,
+    pub(crate) warning: Option<String>,
     /// Channel line counts, measured by the refresh thread's `feed::Counter`.
-    pub feed: Vec<crate::feed::Feed>,
+    pub(crate) feed: Vec<crate::feed::Feed>,
     /// `window_activity` per session, from the refresh pass's `list-panes -a`.
-    pub activity: std::collections::HashMap<String, u64>,
+    pub(crate) activity: std::collections::HashMap<String, u64>,
     /// Latest structured result per worker, read by the refresh thread only for
     /// workers whose outbox grew this pass. Empty on an idle pass.
-    pub results: Vec<(String, crate::dashboard::ResultHead)>,
+    pub(crate) results: Vec<(String, crate::dashboard::ResultHead)>,
 }
 
 /// One composed screen. `rows[row]` holds the styled text of a whole terminal
 /// row, already padded to the frame width and free of newlines. Composing whole
 /// rows, instead of emitting an absolute cursor move for every cell, is what
 /// lets the dashboard write only the lines that actually changed.
-pub struct Frame {
+pub(crate) struct Frame {
     width: usize,
     height: usize,
     rows: Vec<String>,
@@ -227,11 +226,11 @@ impl Frame {
     /// Every composed row, top to bottom. The dashboard only ever needs the
     /// diff, so this exists for the frame-level tests.
     #[cfg(test)]
-    pub fn rows(&self) -> &[String] {
+    pub(crate) fn rows(&self) -> &[String] {
         &self.rows
     }
 
-    pub fn new(width: usize, height: usize) -> Frame {
+    pub(crate) fn new(width: usize, height: usize) -> Frame {
         Frame {
             width,
             height,
@@ -239,16 +238,16 @@ impl Frame {
         }
     }
 
-    pub fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         self.width
     }
 
-    pub fn row(&self, row: usize) -> &str {
-        self.rows.get(row).map(String::as_str).unwrap_or("")
+    pub(crate) fn row(&self, row: usize) -> &str {
+        self.rows.get(row).map_or("", String::as_str)
     }
 
     /// Row storage for the overlay painters, which stamp whole rows.
-    pub fn rows_mut(&mut self) -> &mut [String] {
+    pub(crate) fn rows_mut(&mut self) -> &mut [String] {
         &mut self.rows
     }
 
@@ -260,7 +259,7 @@ impl Frame {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Action {
+pub(crate) enum Action {
     None,
     Quit,
     Open(String),

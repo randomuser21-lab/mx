@@ -105,7 +105,7 @@ impl HarnessDriver for Driver {
             format!(
                 "cannot update {}: {}",
                 display_safe(&file.display().to_string(), false),
-                display_safe(&e.to_string(), false)
+                display_safe(&e, false)
             )
         })?;
         atomic_write(&file, &body).map_err(|e| {
@@ -150,17 +150,14 @@ pub(crate) fn merge_mcp_servers_json(
     let Json::Object(ref mut top) = value else {
         return Err(".mcp.json must contain a JSON object".to_string());
     };
-    let servers = match top.iter().position(|(k, _)| k == "mcpServers") {
-        Some(i) => match &mut top[i].1 {
+    let servers = if let Some(i) = top.iter().position(|(k, _)| k == "mcpServers") { match &mut top[i].1 {
+        Json::Object(items) => items,
+        _ => return Err("the mcpServers setting must be a JSON object".to_string()),
+    } } else {
+        top.push(("mcpServers".to_string(), Json::Object(Vec::new())));
+        match &mut top.last_mut().unwrap().1 {
             Json::Object(items) => items,
-            _ => return Err("the mcpServers setting must be a JSON object".to_string()),
-        },
-        None => {
-            top.push(("mcpServers".to_string(), Json::Object(Vec::new())));
-            match &mut top.last_mut().unwrap().1 {
-                Json::Object(items) => items,
-                _ => unreachable!(),
-            }
+            _ => unreachable!(),
         }
     };
     let mut fields = vec![

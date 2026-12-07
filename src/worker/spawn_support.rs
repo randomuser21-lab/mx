@@ -1,4 +1,4 @@
-use super::*;
+use super::{SpawnRequest, orchestrator_session_among, depth_in, inherited_tools, Health, infer_parent};
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
 use crate::util::display_safe;
@@ -37,7 +37,7 @@ pub(crate) fn missing_harness_hint(
 ///
 /// Shared by `spawn` and `spawn_team` so a missing or unresolvable directory
 /// is reported the same way whether one worker or a whole team asked for it.
-pub(crate) fn resolve_working_dir(dir: PathBuf) -> Result<PathBuf, String> {
+pub(crate) fn resolve_working_dir(dir: &Path) -> Result<PathBuf, String> {
     if !dir.is_dir() {
         return Err(format!(
             "working directory does not exist: {}",
@@ -287,7 +287,7 @@ pub(crate) fn build_record(
         mx_tools: if mx_tools.is_unrestricted() {
             None
         } else {
-            Some(mx_tools.names().iter().map(|n| n.to_string()).collect())
+            Some(mx_tools.names().iter().map(std::string::ToString::to_string).collect())
         },
         objective: objective_slug.into(),
         model: request.model.trim().into(),

@@ -189,9 +189,9 @@ pub(crate) fn sample(name: &str, updated: u64) -> Worker {
     Worker {
         name: name.into(),
         harness: "omp".into(),
-        task: format!("task for {}", name).into(),
+        task: format!("task for {name}").into(),
         dir: PathBuf::from("/tmp").into(),
-        session: format!("mx-{}", name).into(),
+        session: format!("mx-{name}").into(),
         created: 1,
         updated,
         status: "running".into(),

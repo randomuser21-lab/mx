@@ -2,6 +2,7 @@
 //! record's state, and recording a structured result (outbox line first, then
 //! the status, so a reported worker always has a result to read).
 
+use std::fmt::Write as _;
 use super::named_in;
 use super::policy::{caller_name, env_agent};
 use crate::config::Config;
@@ -44,13 +45,18 @@ fn print_status(root: &Path, name: &str) -> Result<i32, String> {
     match &worker.health {
         worker::Health::Ok => {}
         worker::Health::Stalled => match worker.last_output_secs {
-            Some(secs) => line.push_str(&format!(", health stalled (no output for {secs}s)")),
+            Some(secs) => {
+                let _ = write!(line, ", health stalled (no output for {secs}s)");
+            }
             None => line.push_str(", health stalled"),
         },
-        worker::Health::Error(reason) => line.push_str(&format!(
-            ", health error ({})",
-            util::display_safe(reason, false)
-        )),
+        worker::Health::Error(reason) => {
+            let _ = write!(
+                line,
+                ", health error ({})",
+                util::display_safe(reason, false)
+            );
+        }
         worker::Health::Unknown => line.push_str(", health unknown"),
     }
     println!("{line}");
@@ -91,9 +97,8 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
         }
         _ => None,
     };
-    let (name, status) = match write {
-        Some(write) => write,
-        None => match args.len() {
+    let Some((name, status)) = write else {
+        match args.len() {
             // Inside a worker the natural default is its own record, the same
             // way `inbox` defaults to its own outbox.
             0 => match env_agent.as_deref() {
@@ -102,7 +107,7 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
             },
             1 => return print_status(root, &args[0]),
             _ => return Err(STATUS_USAGE.to_string()),
-        },
+        }
     };
     let agent = worker::set_status(root, &name, &status)?;
     println!(
@@ -193,21 +198,21 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
                 i += 1;
             }
             "--summary" => {
-                summary = Some(args.get(i + 1).ok_or("--summary needs text")?.to_string());
+                summary = Some(args.get(i + 1).ok_or("--summary needs text")?.clone());
                 i += 2;
             }
             "--files" => {
                 let value = args.get(i + 1).ok_or("--files needs a list")?;
                 files = value
                     .split(',')
-                    .map(|f| f.trim())
+                    .map(str::trim)
                     .filter(|f| !f.is_empty())
-                    .map(|f| f.to_string())
+                    .map(std::string::ToString::to_string)
                     .collect();
                 i += 2;
             }
             "--blocked" => {
-                blocked = Some(args.get(i + 1).ok_or("--blocked needs text")?.to_string());
+                blocked = Some(args.get(i + 1).ok_or("--blocked needs text")?.clone());
                 i += 2;
             }
             "--artifact" => {
@@ -246,7 +251,7 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     if from_stdin {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-            .map_err(|e| format!("cannot read stdin: {}", e))?;
+            .map_err(|e| format!("cannot read stdin: {e}"))?;
         summary = Some(text.trim().to_string());
     }
     let name = match (name, env_agent) {

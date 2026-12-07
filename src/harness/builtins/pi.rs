@@ -47,6 +47,10 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 };
 
 /// Pi's persistent wiring is the project `.pi/mcp.json`.
+// The `Option` is the contract: `claude` and `codex` return `None` for the
+// same fn-pointer shape, so this harness's always-present wiring keeps the
+// signature instead of specializing one member of the table.
+#[allow(clippy::unnecessary_wraps)]
 fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
     Some(("project", root.join(PI_MCP_FILE)))
 }
@@ -116,7 +120,7 @@ pub(crate) fn write_pi_extension(path: &Path, mx: &str) -> Result<(), String> {
 
 /// The shared project entry. Pi expands `${VAR}` in `env` values, not in
 /// `args`, so identity stays implicit here: the stdio transport inherits the
-/// worker's environment, and `mx mcp` falls back to MX_AGENT/MX_PARENT.
+/// worker's environment, and `mx mcp` falls back to `MX_AGENT/MX_PARENT`.
 fn pi_mcp_entry(mx: &str, root: &Path) -> Json {
     let root_s = root.display().to_string();
     Json::Object(vec![

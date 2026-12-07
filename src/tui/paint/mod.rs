@@ -6,7 +6,7 @@
 //! [`overlays`], and the word-wrap helper in [`text`]. Everything the rest of
 //! the crate reaches through `paint::*` is re-exported here.
 
-use super::*;
+use super::{Frame, App, NewAgentForm, FORM_MIN_SIZE, BG_DIM, YELLOW, FAINT, RED, ACCENT, BOLD, MUTED, FG, Field, GREEN, LOG_LINES, tree_rows_filtered, objective_count, TreeRow, SEL_BG, unread_for, tree_rows, build_tree_index, Screen, shown_indices, BG_BAR, RESET, log_scrollable, BG_TOAST, BG_BOX, BLUE};
 pub(super) use crate::util::{display_width, human_age, shorten_path};
 use std::fmt::Write as _;
 
@@ -19,10 +19,9 @@ pub(super) use self::text::wrap;
 
 /// Write `frame` to `out`, skipping every row identical to `prev`. An idle
 /// dashboard therefore writes nothing at all.
-pub fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
+pub(crate) fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
     let reshaped = prev
-        .map(|p| p.width != frame.width || p.height != frame.height)
-        .unwrap_or(true);
+        .is_none_or(|p| p.width != frame.width || p.height != frame.height);
     for row in 0..frame.height {
         let text = frame.row(row);
         if !reshaped && prev.map(|p| p.row(row)) == Some(text) {
@@ -34,7 +33,7 @@ pub fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
 
 /// Build the screen one row at a time, leaving no row empty: a composed frame
 /// always overwrites the previous one, so nothing can linger from a past view.
-pub fn compose(app: &App, width: usize, height: usize) -> Frame {
+pub(crate) fn compose(app: &App, width: usize, height: usize) -> Frame {
     let mut frame = Frame::new(width, height);
     if width < 48 || height < 12 {
         // Below the layout minimum there is no dashboard to draw, but every
@@ -46,7 +45,7 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
             frame.put(row, blank_row(width, ""));
         }
         let mut line = Line::new(width);
-        line.push(&[BOLD], &format!("need 48x12, got {}x{}", width, height));
+        line.push(&[BOLD], &format!("need 48x12, got {width}x{height}"));
         frame.put(1.min(height.saturating_sub(1)), line.finish(""));
         return frame;
     }
@@ -57,14 +56,7 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
     // between them. Short-changing it by one leaves the row above the key bar
     // uncomposed, and an uncomposed row keeps the previous frame's pixels.
     let body_height = footer_row - body_top;
-    if !matches!(app.screen, Screen::Browse) {
-        // An overlay owns the whole screen: rather than composing the panes
-        // and painting over them, the rows under the box are stamped as one
-        // dimmed background. Same picture, a fraction of the work.
-        for row in 0..footer_row {
-            frame.put(row, blank_row(width, BG_DIM));
-        }
-    } else {
+    if matches!(app.screen, Screen::Browse) {
         // The minimum is 48x12, so a drawn frame always has body_height >= 9:
         // the list always fits and there is no short-body path to blank. The
         // worker list takes the full width.
@@ -75,12 +67,19 @@ pub fn compose(app: &App, width: usize, height: usize) -> Frame {
         for (offset, line) in rows.into_iter().enumerate() {
             frame.put(body_top + offset, line);
         }
+    } else {
+        // An overlay owns the whole screen: rather than composing the panes
+        // and painting over them, the rows under the box are stamped as one
+        // dimmed background. Same picture, a fraction of the work.
+        for row in 0..footer_row {
+            frame.put(row, blank_row(width, BG_DIM));
+        }
     }
     match &app.screen {
         Screen::Browse => {}
         Screen::New(form) => forms::draw_new_form(&mut frame, app, form, width, height),
         Screen::ConfirmRestart(name) => {
-            forms::draw_restart_confirm(&mut frame, name, width, height)
+            forms::draw_restart_confirm(&mut frame, name, width, height);
         }
         Screen::ConfirmKill(name) => forms::draw_confirm(&mut frame, name, width, height),
         Screen::ConfirmDelete(name) => forms::draw_delete_confirm(&mut frame, name, width, height),
@@ -126,7 +125,7 @@ fn draw_header(frame: &mut Frame, app: &App, width: usize) {
     // so the bar is one row wide. Padding it to `width` and appending would
     // wrap the label onto the row below.
     let mut text = Line::new(width.saturating_sub(right_w));
-    text.append(left);
+    text.append(&left);
     let mut text = text.finish(BG_BAR);
     if !right.is_empty() {
         text.push_str(MUTED);
@@ -184,14 +183,14 @@ fn draw_footer(frame: &mut Frame, app: &App, width: usize, height: usize) {
     // over. Measuring the two pieces separately and concatenating their styled
     // strings is what let this row grow past `width` and wrap the screen.
     let mut line = Line::new(width);
-    line.push(&[BG_BAR], &format!(" {}", keys));
+    line.push(&[BG_BAR], &format!(" {keys}"));
     if let Some((msg, _)) = &app.toast {
         let rest = width.saturating_sub(line.used);
         if rest >= 6 {
             let mut toast = Line::new(rest);
-            toast.push_data(&[BG_TOAST, FG], &format!(" {} ", msg));
+            toast.push_data(&[BG_TOAST, FG], &format!(" {msg} "));
             toast.pad(BG_TOAST);
-            line.append(toast);
+            line.append(&toast);
         }
     }
     frame.put(height - 1, line.finish(BG_BAR));
@@ -285,7 +284,7 @@ impl Line {
     /// on its own budget and then positioned inside a wider row: handing over
     /// the text and the column count keeps the accounting exact (re-parsing
     /// the styled text would miscount the escape bytes).
-    pub(super) fn append(&mut self, other: Line) {
+    pub(super) fn append(&mut self, other: &Line) {
         self.text.push_str(&other.text);
         self.used += other.used;
     }
@@ -389,7 +388,7 @@ pub(super) fn set_box_row(
     let mut line = Line::new(w);
     line.push(&[bg, ACCENT], "│");
     line.push(&[bg], " ");
-    line.append(interior);
+    line.append(&interior);
     line.push(&[bg], " ");
     line.push(&[bg, ACCENT], "│");
     set_overlay_row(rows, row, frame_width, x, w, line, bg);
@@ -433,9 +432,9 @@ pub(super) fn put_row(rows: &mut [String], index: usize, line: Line) {
 
 pub(super) fn place(buf: &mut String, row: usize, col: usize, line: &str) {
     buf.push_str("\x1b[");
-    write!(buf, "{}", row).unwrap();
+    write!(buf, "{row}").unwrap();
     buf.push(';');
-    write!(buf, "{}", col).unwrap();
+    write!(buf, "{col}").unwrap();
     buf.push('H');
     buf.push_str(line);
 }

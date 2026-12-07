@@ -12,7 +12,7 @@
 /// preserve the line structure of multi-line terminal output (the preview
 /// joins captured lines before drawing). Use [`display_safe`] directly when
 /// you need the flattened, single-line form (`keep_newlines = false`).
-pub fn sanitize_terminal_text(input: &str) -> String {
+pub(crate) fn sanitize_terminal_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     sanitize_into(&mut out, input, false);
     out
@@ -88,13 +88,13 @@ fn sanitize_into(out: &mut String, input: &str, flatten_newlines: bool) {
 ///
 /// Worker names, tasks and paths come from state files and config, so they
 /// must be treated as untrusted display data.
-pub fn display_safe(input: &str, keep_newlines: bool) -> String {
+pub(crate) fn display_safe(input: &str, keep_newlines: bool) -> String {
     let mut out = String::with_capacity(input.len());
     display_safe_into(&mut out, input, keep_newlines);
     out
 }
 
 /// Append the [`display_safe`] form of `input` to `out`.
-pub fn display_safe_into(out: &mut String, input: &str, keep_newlines: bool) {
+pub(super) fn display_safe_into(out: &mut String, input: &str, keep_newlines: bool) {
     sanitize_into(out, input, !keep_newlines);
 }

@@ -2,7 +2,7 @@ use crate::registry::Worker;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
-pub struct SpawnRequest {
+pub(crate) struct SpawnRequest {
     pub name: String,
     pub harness: String,
     pub task: String,
@@ -43,7 +43,7 @@ pub struct SpawnRequest {
     pub approve_timeout_secs: u64,
 }
 
-pub struct Spawned {
+pub(crate) struct Spawned {
     pub agent: Worker,
     pub warnings: Vec<String>,
 }
@@ -53,17 +53,13 @@ fn inherited_tools(root: &Path, parent: &str) -> Result<crate::policy::ToolPolic
         return Ok(crate::policy::ToolPolicy::all());
     }
     Ok(crate::registry::find(root, parent)?
-        .and_then(|record| record.mx_tools)
-        .map(crate::policy::ToolPolicy::from_names)
-        .unwrap_or_else(crate::policy::ToolPolicy::all))
+        .and_then(|record| record.mx_tools).map_or_else(crate::policy::ToolPolicy::all, crate::policy::ToolPolicy::from_names))
 }
 
 fn policy_for_record(worker: &Worker) -> crate::policy::ToolPolicy {
     worker
         .mx_tools
-        .as_ref()
-        .map(|names| crate::policy::ToolPolicy::from_names(names.iter().cloned()))
-        .unwrap_or_else(crate::policy::ToolPolicy::all)
+        .as_ref().map_or_else(crate::policy::ToolPolicy::all, |names| crate::policy::ToolPolicy::from_names(names.iter().cloned()))
 }
 
 mod approve;
@@ -83,19 +79,19 @@ mod team_spawn;
 mod tree;
 mod wait;
 
-pub use approve::*;
-pub use broadcast::*;
+pub(crate) use approve::*;
+pub(crate) use broadcast::*;
 pub(crate) use diagnose::*;
-pub use health::*;
-pub use identity::*;
-pub use kill::*;
-pub use refresh::*;
-pub use restart::*;
+pub(crate) use health::*;
+pub(crate) use identity::*;
+pub(crate) use kill::*;
+pub(crate) use refresh::*;
+pub(crate) use restart::*;
 pub(crate) use session::*;
-pub use spawn::*;
+pub(crate) use spawn::*;
 pub(crate) use spawn_support::*;
-pub use status::*;
-pub use team::*;
-pub use team_spawn::*;
-pub use tree::*;
-pub use wait::*;
+pub(crate) use status::*;
+pub(crate) use team::*;
+pub(crate) use team_spawn::*;
+pub(crate) use tree::*;
+pub(crate) use wait::*;

@@ -5,24 +5,24 @@
 //! pinned by the tests in [`super::tests`].
 use crate::registry;
 
-pub use crate::registry::Json as Value;
+pub(super) use crate::registry::Json as Value;
 
 pub(super) fn obj_get<'a>(obj: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
     obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-pub(super) fn success(id: Value, result: &str) -> String {
+pub(super) fn success(id: &Value, result: &str) -> String {
     format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
-        id_json(&id),
+        id_json(id),
         result
     )
 }
 
-pub(super) fn error_response(id: Value, code: i32, message: &str) -> String {
+pub(super) fn error_response(id: &Value, code: i32, message: &str) -> String {
     format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{},\"message\":{}}}}}",
-        id_json(&id),
+        id_json(id),
         code,
         registry::json_string(message)
     )
@@ -30,7 +30,7 @@ pub(super) fn error_response(id: Value, code: i32, message: &str) -> String {
 
 fn id_json(id: &Value) -> String {
     match id {
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => n.clone(),
         Value::String(s) => registry::json_string(s),
         _ => "null".to_string(),
     }

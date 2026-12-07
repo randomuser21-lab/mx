@@ -72,7 +72,7 @@ fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
                 i += 2;
             }
             "--owner" => {
-                owner = args.get(i + 1).ok_or("--owner needs a name")?.clone();
+                owner.clone_from(args.get(i + 1).ok_or("--owner needs a name")?);
                 i += 2;
             }
             "--json" => {
@@ -125,18 +125,16 @@ fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
             }
         });
     }
-    match ttl {
-        // The holder decides when it has held long enough; nobody else can.
-        Some(ttl) => lock::hold(token, ttl),
-        None => {
-            if !json {
-                println!("holding; kill this process to release");
-            }
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(3600));
-            }
+    // The holder decides when it has held long enough; nobody else can.
+    let Some(ttl) = ttl else {
+        if !json {
+            println!("holding; kill this process to release");
         }
-    }
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    };
+    lock::hold(token, ttl);
     Ok(0)
 }
 
@@ -170,7 +168,7 @@ fn cmd_lock_release(root: &Path, args: &[String]) -> Result<i32, String> {
     }
     let name = name.ok_or("lock release needs a name")?;
     let token = token.ok_or("lock release needs --token ID (printed by acquire)")?;
-    lock::release(root, &name, token)?;
+    lock::release(root, &name, &token)?;
     Ok(0)
 }
 

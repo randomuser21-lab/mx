@@ -33,7 +33,7 @@ static CONTEXT: OnceLock<Option<Context>> = OnceLock::new();
 /// Point the log at `root`'s `.mx/mx.log`. Called once, right after
 /// the project root is resolved. A root without a state directory logs
 /// nowhere, on purpose: see the module comment.
-pub fn init(root: &Path) {
+pub(crate) fn init(root: &Path) {
     let state = crate::util::project_state_dir(root);
     let context = if state.is_dir() {
         Some(Context {
@@ -52,7 +52,7 @@ fn context() -> Option<&'static Context> {
 }
 
 /// The log file this root would use, if it has a state directory.
-pub fn candidate(root: &Path) -> Option<PathBuf> {
+pub(crate) fn candidate(root: &Path) -> Option<PathBuf> {
     let state = crate::util::project_state_dir(root);
     if state.is_dir() {
         Some(state.join("mx.log"))
@@ -68,10 +68,8 @@ fn record(level: &str, scope: &str, message: &str) {
     // state directory: the history is the cross-project audit trail, and an
     // error must never be lost just because the project log has nowhere to go.
     if level == "error" {
-        let cmd = context()
-            .map(|c| c.command.clone())
-            .unwrap_or_else(command_line);
-        history("error", &format!("cmd={} {}: {}", cmd, scope, message));
+        let cmd = context().map_or_else(command_line, |c| c.command.clone());
+        history("error", &format!("cmd={cmd} {scope}: {message}"));
     }
     let Some(context) = context() else { return };
     let mut line = String::with_capacity(160 + message.len());
@@ -100,7 +98,7 @@ fn record(level: &str, scope: &str, message: &str) {
     append(&context.path, &line);
 }
 
-pub fn error(scope: &str, message: &str) {
+pub(crate) fn error(scope: &str, message: &str) {
     record("error", scope, message);
 }
 
@@ -110,10 +108,10 @@ fn warn(scope: &str, message: &str) {
 
 /// Report a warning the way mx always has (one sanitized stderr line) and log
 /// it: the user sees it now, the next session finds it later.
-pub fn warning(scope: &str, message: &str) {
+pub(crate) fn warning(scope: &str, message: &str) {
     let text = crate::util::display_safe(message, false);
     warn(scope, &text);
-    eprintln!("warning: {}", text);
+    eprintln!("warning: {text}");
 }
 
 /// The global, cross-project history of every mx invocation and every error.
@@ -124,12 +122,12 @@ pub fn warning(scope: &str, message: &str) {
 /// and what went wrong. "Always" is per invocation; like `mx.log` the file is
 /// rotated to `history.log.1` once it reaches the 1 MiB cap (`MAX_BYTES`), so
 /// only the current and previous file are kept.
-pub fn history_path() -> PathBuf {
+pub(crate) fn history_path() -> PathBuf {
     crate::util::state_home().join("history.log")
 }
 
 /// Append one event to the global history. Never fails, never panics.
-pub fn history(level: &str, message: &str) {
+pub(crate) fn history(level: &str, message: &str) {
     let path = history_path();
     if let Some(parent) = path.parent() {
         let _ = crate::util::ensure_dir(parent);
@@ -216,7 +214,7 @@ fn lock_path(path: &Path) -> PathBuf {
 /// file. When the window starts mid-line the leading fragment is dropped,
 /// which is exactly the line a whole-file `lines()` would not count, keeping
 /// the result byte-identical to reading the file whole.
-pub fn read_tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
+pub(crate) fn read_tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -240,7 +238,7 @@ pub fn read_tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
         let all: Vec<&str> = body.lines().collect();
         if start == 0 || all.len() >= lines || cap >= len {
             let skip = all.len().saturating_sub(lines);
-            return Ok(all[skip..].iter().map(|line| line.to_string()).collect());
+            return Ok(all[skip..].iter().map(std::string::ToString::to_string).collect());
         }
         cap = (cap * 2).min(len);
     }
@@ -253,8 +251,7 @@ fn truncate(text: &mut String, max: usize) {
     let cut = text
         .char_indices()
         .nth(max)
-        .map(|(i, _)| i)
-        .unwrap_or(text.len());
+        .map_or(text.len(), |(i, _)| i);
     text.truncate(cut);
     text.push_str("...");
 }
@@ -277,8 +274,7 @@ pub(crate) fn iso8601(secs: u64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { year + 1 } else { year };
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, month, day, hour, minute, second
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
     )
 }
 
@@ -287,7 +283,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> crate::util::TempRoot {
-        crate::util::TempRoot::new(&format!("log-{}", tag))
+        crate::util::TempRoot::new(&format!("log-{tag}"))
     }
 
     #[test]

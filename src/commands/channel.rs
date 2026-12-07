@@ -18,7 +18,7 @@ use std::path::Path;
 /// environment when the process owns a terminal: a human shell must never be
 /// read as the worker whose name happens to be exported there. That is right
 /// for a person and wrong for a test harness driving the real binary, so
-/// MX_AGENT/MX_WORKER decides when the pane did not. A stale name no record
+/// `MX_AGENT/MX_WORKER` decides when the pane did not. A stale name no record
 /// owns is dropped by `readable_workers`, which leaves that caller
 /// unrestricted.
 fn inbox_caller(root: &Path) -> Option<String> {
@@ -50,7 +50,7 @@ pub(crate) fn readable_workers(
     caller: &str,
 ) -> Result<Option<HashSet<String>>, String> {
     let all = registry::list(root)?;
-    readable_workers_from(&all, caller)
+    Ok(readable_workers_from(&all, caller))
 }
 
 /// [`readable_workers`] over a registry listing the caller already parsed.
@@ -63,18 +63,18 @@ pub(crate) fn readable_workers(
 pub(crate) fn readable_workers_from(
     all: &[Worker],
     caller: &str,
-) -> Result<Option<HashSet<String>>, String> {
+) -> Option<HashSet<String>> {
     let caller = caller.trim();
     if caller.is_empty() || !all.iter().any(|w| &*w.name == caller) {
-        return Ok(None);
+        return None;
     }
     // The snapshot is the caller's, so the walk below never re-lists the
     // registry: it must not sit inside the per-worker loop of `--all` either.
-    let mut allowed: HashSet<String> = worker::subtree_names_from(all, caller, all.len() as u64)?
+    let mut allowed: HashSet<String> = worker::subtree_names_from(all, caller, all.len() as u64)
         .into_iter()
         .collect();
     allowed.insert(caller.to_string());
-    Ok(Some(allowed))
+    Some(allowed)
 }
 
 /// The refusal for a channel read outside the caller's subtree. It names the
@@ -91,7 +91,7 @@ pub(crate) fn outside_channel_scope(name: &str, allowed: &HashSet<String>) -> St
         .collect();
     let rest = names.len().saturating_sub(SHOWN);
     if rest > 0 {
-        list.push(format!("…, {} more", rest));
+        list.push(format!("…, {rest} more"));
     }
     // The caller is always in its own set, so the list is never empty; the
     // fallback keeps the sentence readable if that ever stops being true.
@@ -188,7 +188,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
             }
             other => {
                 if name.is_some() {
-                    return Err(format!("mx worker {} takes one worker name", label));
+                    return Err(format!("mx worker {label} takes one worker name"));
                 }
                 name = Some(other.to_string());
                 i += 1;
@@ -209,8 +209,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
         // Silently ignoring the name would read every worker while the caller
         // believes it asked for one.
         return Err(format!(
-            "mx worker {} takes a name or --all, not both",
-            label
+            "mx worker {label} takes a name or --all, not both"
         ));
     }
     if since.is_some() && reset {
@@ -224,7 +223,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     // project no longer re-parses the store once per worker.
     let workers = registry::list(root)?;
     let caller = inbox_caller(root);
-    let scope = readable_workers_from(&workers, caller.as_deref().unwrap_or_default())?;
+    let scope = readable_workers_from(&workers, caller.as_deref().unwrap_or_default());
     if all {
         // Drain and print one worker at a time: the whole `--all` report used
         // to be accumulated in memory before a single byte was written, so a
@@ -263,9 +262,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
                     registry::json_string(&worker.name),
                     outcome
                         .cursor
-                        .as_ref()
-                        .map(|c| registry::json_string(c))
-                        .unwrap_or_else(|| "null".to_string()),
+                        .as_ref().map_or_else(|| "null".to_string(), |c| registry::json_string(c)),
                     outcome.lines_json(),
                     outcome.skipped
                 )
@@ -286,7 +283,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
         // how a worker reads back what it reported, and requiring a name it
         // already carries in MX_AGENT was a papercut.
         None => {
-            caller.ok_or_else(|| format!("mx worker {} needs a worker name or --all", label))?
+            caller.ok_or_else(|| format!("mx worker {label} needs a worker name or --all"))?
         }
     };
     // Same snapshot the scope above used: a single-worker read must not
@@ -295,7 +292,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
         .iter()
         .find(|w| *w.name == name)
         .ok_or_else(|| format!("unknown worker '{}'", util::display_safe(&name, false)))?;
-    if let Some(allowed) = &scope {
+    if let Some(allowed) = scope.as_ref() {
         if !allowed.contains(&*worker.name) {
             return Err(outside_channel_scope(&worker.name, allowed));
         }
@@ -310,9 +307,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
             registry::json_string(&worker.name),
             outcome
                 .cursor
-                .as_ref()
-                .map(|c| registry::json_string(c))
-                .unwrap_or_else(|| "null".to_string()),
+                .as_ref().map_or_else(|| "null".to_string(), |c| registry::json_string(c)),
             outcome.lines_json(),
             outcome.skipped
         );
@@ -438,7 +433,7 @@ pub(crate) fn cmd_broadcast(root: &Path, args: &[String]) -> Result<i32, String>
     } else {
         util::display_safe(&result.failed.join("; "), false)
     };
-    println!("Delivered to: {}. Failed: {}.", delivered, failed);
+    println!("Delivered to: {delivered}. Failed: {failed}.");
     if result.delivered.is_empty() {
         return Ok(1);
     }

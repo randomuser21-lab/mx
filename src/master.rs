@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// One project and the workers that belong to it.
-pub struct Group {
+pub(crate) struct Group {
     /// The store directory the records live in (`state_home()/projects/<key>`):
     /// the authority on which project a record belongs to.
     pub key: PathBuf,
@@ -35,9 +35,7 @@ pub struct Group {
 impl Group {
     fn name(&self) -> String {
         self.root
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| self.root.display().to_string())
+            .file_name().map_or_else(|| self.root.display().to_string(), |n| n.to_string_lossy().to_string())
     }
 }
 
@@ -45,7 +43,7 @@ impl Group {
 ///
 /// A record that will not parse is skipped, the same way the registry scan
 /// skips a corrupt file: one bad record must not hide every other project.
-pub fn scan() -> Vec<Group> {
+pub(crate) fn scan() -> Vec<Group> {
     let base = state_home().join("projects");
     let mut groups: Vec<Group> = Vec::new();
     let Ok(projects) = fs::read_dir(&base) else {
@@ -85,7 +83,7 @@ pub fn scan() -> Vec<Group> {
             .workers
             .sort_by(|a, b| (a.created, &a.name).cmp(&(b.created, &b.name)));
     }
-    groups.sort_by_key(|g| g.name());
+    groups.sort_by_key(Group::name);
     groups
 }
 
@@ -167,17 +165,16 @@ fn print_json(groups: &[Group]) {
         out.push_str("]}");
     }
     out.push(']');
-    println!("{}", out);
+    println!("{out}");
 }
 
-pub fn run(args: &[String]) -> Result<i32, String> {
+pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     // A flag mx does not know is a usage mistake, not a reason to fall through
     // to the interactive TUI: `mx master --jsn` must fail, not open a screen.
     for arg in args {
         if arg.starts_with('-') && arg != "--json" && arg != "--list" && arg != "-l" {
             return Err(format!(
-                "unknown option `{}`\n\n  usage: mx master [--list] [--json]\n  run `mx master --help` for the options mx accepts",
-                arg
+                "unknown option `{arg}`\n\n  usage: mx master [--list] [--json]\n  run `mx master --help` for the options mx accepts"
             ));
         }
     }
@@ -218,15 +215,12 @@ fn row_key(groups: &[Group], row: &Row) -> String {
     }
 }
 
-fn action_for(groups: &[Group], row: &Row) -> Option<Action> {
+fn action_for(groups: &[Group], row: &Row) -> Action {
     match row {
-        Row::Project(gi) => Some(Action::Dashboard(groups[*gi].root.clone())),
+        Row::Project(gi) => Action::Dashboard(groups[*gi].root.clone()),
         Row::Worker(gi, wi) => {
             let worker = &groups[*gi].workers[*wi];
-            Some(Action::Attach(
-                groups[*gi].root.clone(),
-                worker.name.to_string(),
-            ))
+            Action::Attach(groups[*gi].root.clone(), worker.name.to_string())
         }
     }
 }
@@ -263,7 +257,7 @@ fn render_row(groups: &[Group], row: &Row, width: usize) -> String {
 /// already been restored by the caller, so the new process starts clean.
 fn exec_action(action: &Action) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find the mx binary: {}", e))?;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the mx binary: {e}"))?;
     let mut cmd = Command::new(exe);
     match action {
         Action::Dashboard(root) => {
@@ -274,7 +268,7 @@ fn exec_action(action: &Action) -> Result<i32, String> {
         }
     }
     let err = cmd.exec();
-    Err(format!("cannot launch mx master action: {}", err))
+    Err(format!("cannot launch mx master action: {err}"))
 }
 
 fn interactive() -> Result<i32, String> {
@@ -345,7 +339,7 @@ fn interactive() -> Result<i32, String> {
                         // over the full-width row, zero display columns of
                         // escape codes.
                         lines[1 + (index - top)] = if index == selected {
-                            format!("\x1b[7m{}\x1b[0m", text)
+                            format!("\x1b[7m{text}\x1b[0m")
                         } else {
                             text
                         };
@@ -377,7 +371,7 @@ fn interactive() -> Result<i32, String> {
             }
             for k in parser.push(&bytes) {
                 match k {
-                    Key::Char('q') => return Ok(0),
+                    Key::Char('q') | Key::Esc => return Ok(0),
                     Key::Char('r') => {
                         groups = scan();
                         rebuild(&groups, &mut rows);
@@ -394,14 +388,12 @@ fn interactive() -> Result<i32, String> {
                     }
                     Key::Enter => {
                         if let Some(action) =
-                            rows.get(selected).and_then(|r| action_for(&groups, r))
+                            rows.get(selected).map(|r| action_for(&groups, r))
                         {
                             term.suspend();
                             return exec_action(&action);
                         }
                     }
-                    // A bare ESC quits; arrow keys arrive as their own Key.
-                    Key::Esc => return Ok(0),
                     _ => {}
                 }
             }

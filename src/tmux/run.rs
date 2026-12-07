@@ -40,7 +40,7 @@ const COLLECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Collect a reader thread's bytes, waiting at most `timeout`. On timeout the
 /// thread is left to finish on its own (the child is already gone, so its pipe
 /// is closed and the read returns); we just stop waiting for it.
-fn collect(rx: std::sync::mpsc::Receiver<Vec<u8>>, timeout: Duration) -> Vec<u8> {
+fn collect(rx: &std::sync::mpsc::Receiver<Vec<u8>>, timeout: Duration) -> Vec<u8> {
     rx.recv_timeout(timeout).unwrap_or_default()
 }
 
@@ -86,8 +86,8 @@ fn drive_until(mut child: std::process::Child, timeout: Duration) -> Result<Outp
     };
     Ok(Output {
         status,
-        stdout: collect(stdout_rx, COLLECT_TIMEOUT),
-        stderr: collect(stderr_rx, COLLECT_TIMEOUT),
+        stdout: collect(&stdout_rx, COLLECT_TIMEOUT),
+        stderr: collect(&stderr_rx, COLLECT_TIMEOUT),
     })
 }
 
@@ -99,7 +99,7 @@ fn parse_version(raw: &str) -> Option<(u32, u32)> {
 }
 
 impl Tmux {
-    pub fn available(&self) -> bool {
+    pub(crate) fn available(&self) -> bool {
         self.version_string().is_some()
     }
 
@@ -137,7 +137,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(500));
             let _ = tx.send(b"late output".to_vec());
         });
-        let got = super::collect(rx, super::COLLECT_TIMEOUT);
+        let got = super::collect(&rx, super::COLLECT_TIMEOUT);
         assert_eq!(got, b"late output");
     }
 
@@ -155,7 +155,7 @@ mod tests {
             .unwrap();
         let out = drive(child).expect("large output must not time out");
         assert!(out.status.success(), "child was killed: {out:?}");
-        assert_eq!(out.stdout.len(), 204800, "stdout was truncated");
+        assert_eq!(out.stdout.len(), 204_800, "stdout was truncated");
         assert_eq!(out.stderr, &b"done\n"[..], "stderr was truncated");
     }
 

@@ -102,7 +102,7 @@ mod cli_tests {
     }
 
     fn strings(args: &[&str]) -> Vec<String> {
-        args.iter().map(|a| a.to_string()).collect()
+        args.iter().map(|a| String::from(*a)).collect()
     }
 
     /// `mx worker status NAME --json` must not read as a status write: the

@@ -6,11 +6,11 @@ mod run;
 mod send;
 mod session;
 
-pub use crate::backend::PaneInfo;
+pub(crate) use crate::backend::PaneInfo;
 
 /// The tmux implementation of [`crate::backend::Backend`].
 #[derive(Debug)]
-pub struct Tmux {
+pub(crate) struct Tmux {
     pub socket: String,
     /// The server version, parsed once from `-V` and cached on the handle.
     /// `None` until the first probe (or when the probe failed). A `OnceLock`
@@ -38,7 +38,7 @@ impl Clone for Tmux {
 }
 
 impl Tmux {
-    pub fn new(socket: &str) -> Self {
+    pub(crate) fn new(socket: &str) -> Self {
         Tmux {
             socket: socket.trim().to_string(),
             version: std::sync::OnceLock::new(),
@@ -47,7 +47,7 @@ impl Tmux {
 
     /// The server a worker record refers to. An empty socket is the
     /// pre-migration shared server, not the project's current server.
-    pub fn for_record(socket: &str) -> Self {
+    pub(crate) fn for_record(socket: &str) -> Self {
         if socket.trim().is_empty() {
             Tmux::new("default")
         } else {
@@ -63,7 +63,7 @@ impl Tmux {
         cmd
     }
 
-    pub fn run<I, S>(&self, args: I) -> Result<Output, String>
+    pub(crate) fn run<I, S>(&self, args: I) -> Result<Output, String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
@@ -155,7 +155,7 @@ impl crate::backend::Backend for Tmux {
     }
 
     fn enable_extended_keys(&self, session: &str) {
-        Tmux::enable_extended_keys(self, session)
+        Tmux::enable_extended_keys(self, session);
     }
 
     fn attach(&self, session: &str) -> Result<(), String> {
@@ -175,7 +175,7 @@ impl crate::backend::Backend for Tmux {
     }
 
     fn set_status_hint(&self, session: &str, text: &str) {
-        Tmux::set_status_hint(self, session, text)
+        Tmux::set_status_hint(self, session, text);
     }
 
     fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
@@ -193,12 +193,12 @@ impl crate::backend::Backend for Tmux {
 /// value. The hint embeds an orchestrator name that comes from a config file
 /// or a record, so doubling every `#` is what stops a crafted name from
 /// running a command on the next status redraw.
-pub fn escape_status_text(text: &str) -> String {
+pub(crate) fn escape_status_text(text: &str) -> String {
     crate::util::display_safe(text, false).replace('#', "##")
 }
 
-pub fn inside_tmux() -> bool {
-    env::var_os("TMUX").map(|v| !v.is_empty()).unwrap_or(false)
+pub(crate) fn inside_tmux() -> bool {
+    env::var_os("TMUX").is_some_and(|v| !v.is_empty())
 }
 
 #[cfg(test)]

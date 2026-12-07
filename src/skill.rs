@@ -1,6 +1,6 @@
 //! The orchestrator supervision playbook, shipped inside the mx binary.
 //!
-//! OpenCode also advertises the same text as a project skill, but a skill ID is
+//! `OpenCode` also advertises the same text as a project skill, but a skill ID is
 //! meaningless to Claude, Codex, Prime, Pi, OMP, free-pi or Freebuff. The
 //! canonical copy lives in the tracked skill file and is baked into every build
 //! with `include_str!`, so `mx orchestrator-skill` works in any harness, in any
@@ -12,19 +12,18 @@ const CHECKLIST_MD: &str = include_str!(
 );
 
 /// The skill body without its YAML frontmatter: the frontmatter is discovery
-/// metadata for OpenCode, not instructions for a model reading shell output.
-pub fn playbook() -> &'static str {
+/// metadata for `OpenCode`, not instructions for a model reading shell output.
+pub(crate) fn playbook() -> &'static str {
     let body = SKILL_MD
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n"))
-        .map(|(_, body)| body)
-        .unwrap_or(SKILL_MD);
+        .map_or(SKILL_MD, |(_, body)| body);
     body.trim_start_matches('\n')
 }
 
 /// The deeper checklist, read on demand instead of being pushed into every
 /// brief and project file.
-pub fn checklist() -> &'static str {
+pub(crate) fn checklist() -> &'static str {
     CHECKLIST_MD
 }
 

@@ -6,13 +6,13 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
-pub fn config_dir() -> PathBuf {
+pub(super) fn config_dir() -> PathBuf {
     env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -21,7 +21,7 @@ pub fn config_dir() -> PathBuf {
         .join("mx")
 }
 
-pub fn global_config_path() -> PathBuf {
+pub(crate) fn global_config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
@@ -31,7 +31,7 @@ pub fn global_config_path() -> PathBuf {
 /// store elsewhere); otherwise it is `~/.mx`. This is deliberately a
 /// *global* location: a project's workers, transcripts and status survive the
 /// deletion of the project folder, because they never lived inside it.
-pub fn state_home() -> PathBuf {
+pub(crate) fn state_home() -> PathBuf {
     env::var_os("MX_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -56,14 +56,13 @@ fn project_key(root: &Path) -> String {
     let abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let name = abs
         .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().to_string());
     let hash = fnv1a(&abs.to_string_lossy());
     let slug = slugify(&name);
     if slug == "worker" {
-        format!("{:016x}", hash)
+        format!("{hash:016x}")
     } else {
-        format!("{}-{:016x}", slug, hash)
+        format!("{slug}-{hash:016x}")
     }
 }
 
@@ -72,7 +71,7 @@ fn project_key(root: &Path) -> String {
 /// In local mode the store is `root/.mx` (the historical layout, kept
 /// for the test suite and for anyone who wants the data to live with the
 /// project). The default is global: `state_home()/projects/<key>`.
-pub fn project_state_dir(root: &Path) -> PathBuf {
+pub(crate) fn project_state_dir(root: &Path) -> PathBuf {
     let local = match env::var_os("MX_STATE_MODE") {
         Some(v) => v.to_string_lossy() == "local",
         // Unit tests compile this crate with `cfg(test)` and call this directly
@@ -91,15 +90,15 @@ pub fn project_state_dir(root: &Path) -> PathBuf {
 /// regardless of `MX_STATE_MODE`. `master` reads this store directly, so it
 /// must recover a project root by comparing against it, not against the
 /// local `root/.mx` that `project_state_dir` returns in local mode.
-pub fn project_store_dir(root: &Path) -> PathBuf {
+pub(crate) fn project_store_dir(root: &Path) -> PathBuf {
     state_home().join("projects").join(project_key(root))
 }
 
-pub fn project_config_path(root: &Path) -> PathBuf {
+pub(crate) fn project_config_path(root: &Path) -> PathBuf {
     project_state_dir(root).join("config.toml")
 }
 
-pub fn shorten_path(path: &str, max: usize) -> String {
+pub(crate) fn shorten_path(path: &str, max: usize) -> String {
     if display_width(path) <= max || max < 8 {
         return clip(path, max);
     }
@@ -133,7 +132,7 @@ pub fn shorten_path(path: &str, max: usize) -> String {
 
 /// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), for the `{runtime}` placeholder.
 /// Empty when the session did not set it.
-pub fn runtime_dir() -> String {
+pub(crate) fn runtime_dir() -> String {
     std::env::var("XDG_RUNTIME_DIR")
         .ok()
         .filter(|v| !v.is_empty())
@@ -141,18 +140,16 @@ pub fn runtime_dir() -> String {
 }
 
 /// Directory holding the per-user tmux sockets.
-pub fn socket_dir() -> Option<PathBuf> {
+pub(crate) fn socket_dir() -> PathBuf {
     // tmux places its per-user sockets under TMPDIR (usually /tmp) in a
     // directory named after the uid.
     let base = std::env::var_os("TMPDIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    Some(base.join(format!("tmux-{}", uid())))
+        .filter(|v| !v.is_empty()).map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    base.join(format!("tmux-{}", uid()))
 }
 
 /// Effective uid, read from /proc so mx needs no libc dependency.
-pub fn uid() -> u32 {
+pub(crate) fn uid() -> u32 {
     // The uid cannot change for the life of the process, so the status file is
     // parsed once and the result cached.
     static UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -170,7 +167,7 @@ pub fn uid() -> u32 {
 }
 
 /// Locate an executable on `PATH`, or a direct path if it contains `/`.
-pub fn which(command: &str) -> Option<PathBuf> {
+pub(crate) fn which(command: &str) -> Option<PathBuf> {
     if command.contains('/') {
         let p = PathBuf::from(command);
         return if is_executable(&p) { Some(p) } else { None };
@@ -188,6 +185,5 @@ pub fn which(command: &str) -> Option<PathBuf> {
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }

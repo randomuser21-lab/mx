@@ -37,7 +37,7 @@ const MAILDROP_READ_CAP: usize = 4 << 20;
 /// such a line is requeued for the pass that holds the recipient, the same
 /// rule the status-channel merge applies. Only a complete pass concludes a
 /// recipient is gone and drops the line.
-pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize {
+pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize {
     let mut delivered = 0;
     // The loop below binds a local `complete` (byte count of whole lines), so
     // keep the "is this the whole registry" flag under its own name.
@@ -104,8 +104,7 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
         let claimed = path.with_file_name(format!(
             ".{}.draining-{}-{}",
             path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+                .map_or_default(|n| n.to_string_lossy().into_owned()),
             std::process::id(),
             index
         ));
@@ -162,24 +161,20 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
             ".{}.requeue",
             claimed
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .map_or_default(|n| n.to_string_lossy().into_owned())
         ));
-        let mut requeue_file = match fs::File::create(&requeue_tmp) {
-            Ok(file) => file,
-            Err(_) => {
-                // Without a temp file the batch cannot be requeued safely: put
-                // the untouched claim back and leave it for the next pass.
-                let _ = fs::rename(&claimed, &path);
-                warn_once(
-                    &path,
-                    &format!(
-                        "could not create a requeue file for `{}`; it stays queued",
-                        display_safe(&worker.name, false)
-                    ),
-                );
-                continue;
-            }
+        let Ok(mut requeue_file) = fs::File::create(&requeue_tmp) else {
+            // Without a temp file the batch cannot be requeued safely: put
+            // the untouched claim back and leave it for the next pass.
+            let _ = fs::rename(&claimed, &path);
+            warn_once(
+                &path,
+                &format!(
+                    "could not create a requeue file for `{}`; it stays queued",
+                    display_safe(&worker.name, false)
+                ),
+            );
+            continue;
         };
         let mut requeued = true;
         let mut dropped = 0usize;
@@ -301,8 +296,7 @@ pub fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -> usize
         if requeued {
             let empty = requeue_file
                 .metadata()
-                .map(|m| m.len() == 0)
-                .unwrap_or(true);
+                .map_or(true, |m| m.len() == 0);
             drop(requeue_file);
             if empty {
                 let _ = fs::remove_file(&requeue_tmp);

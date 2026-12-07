@@ -1,10 +1,10 @@
 //! Small state transitions over `App`: the screen id the loop diffs on, and the
 //! per-worker unread-feed bookkeeping. Rendering and key handling live elsewhere.
 
-use super::*;
+use super::{App, Screen};
 use std::collections::HashSet;
 
-pub fn screen_id(app: &App) -> u8 {
+pub(crate) fn screen_id(app: &App) -> u8 {
     match app.screen {
         Screen::Browse => {
             // The filter prompt is an overlay too: the loop must clear once
@@ -32,7 +32,7 @@ pub fn screen_id(app: &App) -> u8 {
 
 /// Unread lines for one worker: what its channels hold beyond the figure the
 /// dashboard has already shown. Zero when nothing arrived since the last look.
-pub fn unread_for(app: &App, name: &str) -> u64 {
+pub(crate) fn unread_for(app: &App, name: &str) -> u64 {
     let feed = app.feed.get(name).copied().unwrap_or(0);
     let seen = app.seen.get(name).copied().unwrap_or(0);
     feed.saturating_sub(seen)
@@ -45,7 +45,7 @@ pub fn unread_for(app: &App, name: &str) -> u64 {
 /// is the point of the badge, since an orchestrator opens the dashboard to find
 /// out which child spoke while it was away. A worker that vanished from the
 /// registry loses its figures instead of leaving them behind forever.
-pub fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
+pub(crate) fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
     // The map is updated in place: a pass over an unchanged registry keeps the
     // name allocations it already holds, where rebuilding it cloned a name per
     // worker every two seconds. The key sets are equal exactly when the lengths
@@ -71,7 +71,7 @@ pub fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
 
 /// This worker has been viewed: everything it has written so far is now read,
 /// so its badge clears, the way an opened inbox stops being unread.
-pub fn mark_viewed(app: &mut App, name: &str) {
+pub(crate) fn mark_viewed(app: &mut App, name: &str) {
     if let Some(lines) = app.feed.get(name).copied() {
         app.seen.insert(name.to_string(), lines);
     }

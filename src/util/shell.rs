@@ -1,6 +1,6 @@
 //! Shell-word helpers: quoting and first-token extraction.
 
-pub fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
     }
@@ -25,7 +25,7 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
-pub fn first_token(command: &str) -> String {
+pub(crate) fn first_token(command: &str) -> String {
     command
         .split_whitespace()
         .next()

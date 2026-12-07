@@ -3,6 +3,7 @@
 //! Each method is one arm of [`Server::call_tool`](super::Server::call_tool);
 //! the bodies are the verbatim handlers from the old single-file server, so the
 //! JSON, error codes and side effects are unchanged.
+use std::fmt::Write as _;
 use super::args::{
     array_arg, optional_bool_arg, optional_string_arg, optional_u64_arg, push_opt, string_arg,
 };
@@ -32,7 +33,7 @@ impl Server {
             &self.root,
             &self.cfg,
             &self.tmux,
-            SpawnRequest {
+            &SpawnRequest {
                 name: agent_name.clone(),
                 harness,
                 task,
@@ -91,7 +92,7 @@ impl Server {
             if let Some(value) = args.and_then(|a| obj_get(a, key)) {
                 if !matches!(value, Value::Null) {
                     if value.as_u64().is_none_or(|n| n == 0) {
-                        return Err(format!("argument `{}` must be a positive integer", label));
+                        return Err(format!("argument `{label}` must be a positive integer"));
                     }
                     object.push((key.to_string(), value.clone()));
                 }
@@ -117,7 +118,7 @@ impl Server {
         };
         // Copy the budget out before `requests` consumes the spec.
         let budget = spec.budget;
-        let requests = spec.requests(parent, &self.cfg.general.default_harness);
+        let requests = spec.requests(parent.as_deref(), &self.cfg.general.default_harness);
         let team = worker::spawn_team(&self.root, &self.cfg, &self.tmux, requests, budget)?;
         Ok(team.to_json())
     }
@@ -263,10 +264,9 @@ impl Server {
         let output = captured_lines[start..].join("\n");
         let mut text = worker_text(&a.name, &a.harness, a.status_label(), &a.task, &output);
         if truncated {
-            text.push_str(&format!(
-                "\n… (truncated to last {} lines; older output was dropped)",
-                cap
-            ));
+            let _ = write!(text, 
+                "\n… (truncated to last {cap} lines; older output was dropped)"
+            );
         }
         let lines = output
             .lines()
@@ -337,8 +337,7 @@ impl Server {
         let cursor_json = outcome
             .cursor
             .clone()
-            .map(|c| registry::json_string(&c))
-            .unwrap_or_else(|| "null".to_string());
+            .map_or_else(|| "null".to_string(), |c| registry::json_string(&c));
         let channel = if inbox { "inbox" } else { "messages" };
         let structured = format!(
             "{{\"name\":{},\"harness\":{},\"status\":{},\"task\":{},\"channel\":{},\"cursor\":{},\"lines\":{}}}",

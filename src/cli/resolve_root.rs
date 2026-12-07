@@ -8,7 +8,7 @@ use std::path::PathBuf;
 pub(super) fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
     let start = match explicit {
         Some(p) => PathBuf::from(p),
-        None => env::current_dir().map_err(|e| format!("cannot read current directory: {}", e))?,
+        None => env::current_dir().map_err(|e| format!("cannot read current directory: {e}"))?,
     };
     let start = start.canonicalize().map_err(|e| {
         format!(

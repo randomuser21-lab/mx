@@ -10,7 +10,7 @@
 /// staying flat. `malloc_trim` only releases memory that is already free and
 /// takes no pointers, so it cannot disturb live allocations.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub fn release_free_memory() {
+pub(crate) fn release_free_memory() {
     unsafe extern "C" {
         fn malloc_trim(pad: usize) -> i32;
     }
@@ -33,7 +33,7 @@ pub fn release_free_memory() {}
 /// single-threaded figure. Must run before the first extra thread allocates;
 /// calling it later changes nothing.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub fn limit_malloc_arenas() {
+pub(crate) fn limit_malloc_arenas() {
     unsafe extern "C" {
         fn mallopt(param: i32, value: i32) -> i32;
     }

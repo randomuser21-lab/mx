@@ -1,7 +1,7 @@
 //! The single dispatch point that turns a harness name into an [`McpSetup`].
 use std::path::{Path, PathBuf};
 
-pub struct McpSetup {
+pub(crate) struct McpSetup {
     pub args: Vec<String>,
     pub files: Vec<PathBuf>,
 }
@@ -16,7 +16,7 @@ pub struct McpSetup {
 /// resolve configuration relative to where they start. `socket` is the tmux
 /// socket the worker lives on; harnesses that do not document environment
 /// inheritance get it in argv so nested calls cannot drift to another server.
-pub fn setup_in(
+pub(crate) fn setup_in(
     root: &Path,
     harness: &str,
     worker: &str,

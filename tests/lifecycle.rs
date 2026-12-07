@@ -1,3 +1,6 @@
+// Long scenario functions are the shape of these suites: one test, one
+// documented story. The length is the documentation, not a smell.
+#![allow(clippy::too_many_lines)]
 mod common;
 
 use common::*;
@@ -43,7 +46,7 @@ fn send_keeps_text_and_enter_in_separate_reads() {
         fs::read_to_string(dir.join("stamps.log"))
             .unwrap()
             .lines()
-            .map(|l| l.to_string())
+            .map(std::string::ToString::to_string)
             .collect()
     };
     let gap_ms = |a: &str, b: &str| -> u128 {
@@ -341,7 +344,7 @@ fn deleting_a_parent_deletes_its_children() {
         );
     }
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    assert!(!json.is_empty());
+    assert_ne!(json, "");
     let (ok, _, err) = p.run(&["worker", "kill", "lead", "--forget"]);
     assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
@@ -456,7 +459,7 @@ fn explicit_status_survives_a_stopped_session() {
     assert!(out.contains("\"status\":\"done\""), "{out}");
 }
 
-/// A harness subagent can lose MX_AGENT but keeps MX_WORKER. Reporting
+/// A harness subagent can lose `MX_AGENT` but keeps `MX_WORKER`. Reporting
 /// completion must still resolve the worker instead of failing usage.
 #[test]
 fn status_done_falls_back_to_mx_worker() {
@@ -566,7 +569,7 @@ fn prune_bulk_removes_done_and_failed_and_dry_run_removes_nothing() {
     );
 }
 
-/// The legacy spellings used to dispatch straight to cmd_list/cmd_kill, so a
+/// The legacy spellings used to dispatch straight to `cmd_list/cmd_kill`, so a
 /// restricted worker could read and kill through them.
 /// `--root=/dir` was treated as an unknown command.
 #[test]
@@ -1493,7 +1496,7 @@ fn reading_a_status_is_not_gated_by_the_status_policy() {
 
 /// A harness that exits the instant it is launched must be reported as a
 /// spawn failure, not recorded as a live worker. The fake reports
-/// `pane_dead=1` for an *existing* session only when MX_FAKE_PANE_DEAD is
+/// `pane_dead=1` for an *existing* session only when `MX_FAKE_PANE_DEAD` is
 /// set, which is what a real instantly-exiting harness looks like on the
 /// first liveness sample; without the knob the session is always alive and
 /// this guard (src/tmux.rs, the "harness exited immediately" branch) is

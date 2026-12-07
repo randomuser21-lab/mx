@@ -1,7 +1,7 @@
 //! The modal dialogs: the new-worker form and the three confirm boxes. Each
 //! draws a `draw_box` and stamps its interior rows with [`set_box_row`].
 
-use super::*;
+use super::{Frame, App, NewAgentForm, FORM_MIN_SIZE, Line, BG_DIM, YELLOW, set_overlay_row, FAINT, draw_box, set_box_row, RED, ACCENT, BOLD, MUTED, FG, wrap, Field, GREEN};
 
 /// The new-worker form: a boxed set of labelled fields, a live info line and
 /// an error line. Below `FORM_MIN_SIZE` it degrades to a two-line notice.
@@ -80,12 +80,12 @@ pub(super) fn draw_new_form(
         row.spaces(10usize.saturating_sub(label.chars().count()));
         let field = inner.saturating_sub(10);
         match idx {
-            0 => row.append(field_line(&form.name, field, focused, "reviewer")),
+            0 => row.append(&field_line(&form.name, field, focused, "reviewer")),
             1 => {
                 let mut value = Line::new(field);
                 value.push_data(&[FG], &harness.label);
                 value.push_data(&[FAINT], &format!("  ({})", harness.command));
-                row.append(value);
+                row.append(&value);
             }
             2 => {
                 let placeholder = if harness.model_args.is_empty() {
@@ -93,15 +93,15 @@ pub(super) fn draw_new_form(
                 } else {
                     "harness default"
                 };
-                row.append(field_line(&form.model, field, focused, placeholder));
+                row.append(&field_line(&form.model, field, focused, placeholder));
             }
-            3 => row.append(field_line(
+            3 => row.append(&field_line(
                 &form.task,
                 field,
                 focused,
                 "what should it work on?",
             )),
-            _ => row.append(field_line(
+            _ => row.append(&field_line(
                 &form.mx_tools,
                 field,
                 focused,
@@ -201,7 +201,7 @@ pub(super) fn field_line(field: &Field, width: usize, focused: bool, placeholder
         line.push(&["\x1b[7m"], &cur);
         line.push(&["\x1b[27m"], &rest);
     } else {
-        line.push(&[FG], &format!("{}{}{}", before, cur, rest));
+        line.push(&[FG], &format!("{before}{cur}{rest}"));
     }
     line
 }
@@ -234,7 +234,7 @@ fn draw_confirm_dialog(
     name: &str,
     width: usize,
     height: usize,
-    confirm: Confirm,
+    confirm: &Confirm,
 ) {
     let fw = frame.width();
     let w = confirm.max_width.min(width.saturating_sub(6)).max(30);
@@ -244,17 +244,14 @@ fn draw_confirm_dialog(
     draw_box(frame.rows_mut(), fw, x, y, w, h);
     let iw = w.saturating_sub(4);
     let mut title = Line::new(iw);
-    match confirm.verb_style {
-        Some(style) => {
-            title.push(&[style], confirm.title);
-            title.push_data(&[BOLD], name);
-            title.push(&[style], "?");
-        }
-        None => {
-            title.push(&[BOLD], confirm.title);
-            title.push_data(&[BOLD], name);
-            title.push(&[BOLD], "?");
-        }
+    if let Some(style) = confirm.verb_style {
+        title.push(&[style], confirm.title);
+        title.push_data(&[BOLD], name);
+        title.push(&[style], "?");
+    } else {
+        title.push(&[BOLD], confirm.title);
+        title.push_data(&[BOLD], name);
+        title.push(&[BOLD], "?");
     }
     set_box_row(frame.rows_mut(), y + 1, fw, x, w, title);
     if confirm.wrap_body {
@@ -282,7 +279,7 @@ pub(super) fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: 
         name,
         width,
         height,
-        Confirm {
+        &Confirm {
             max_width: 60,
             title: "Close ",
             action: "close",
@@ -300,7 +297,7 @@ pub(super) fn draw_restart_confirm(frame: &mut Frame, name: &str, width: usize, 
         name,
         width,
         height,
-        Confirm {
+        &Confirm {
             max_width: 68,
             title: "Restart ",
             action: "restart",
@@ -318,7 +315,7 @@ pub(super) fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, h
         name,
         width,
         height,
-        Confirm {
+        &Confirm {
             max_width: 74,
             title: "Delete ",
             action: "delete",

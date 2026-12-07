@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use super::count::MAX_DELTA;
 use super::*;
 use crate::inbox;
@@ -13,7 +14,7 @@ fn worker(dir: &Path, name: &str) -> Worker {
         harness: "omp".into(),
         task: "tick".into(),
         dir: dir.into(),
-        session: format!("mx-{}", name).into(),
+        session: format!("mx-{name}").into(),
         created: 1,
         updated: 2,
         status: "running".into(),
@@ -49,7 +50,6 @@ fn counts_lines_and_reads_only_the_growth() {
     assert_eq!(first[0].lines, 2);
 
     let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
-    use std::io::Write;
     file.write_all(b"three\n").unwrap();
     let second = counter.scan(&tmp, &[w]);
     assert_eq!(second[0].lines, 3, "only the appended line is counted");
@@ -87,8 +87,6 @@ fn grew_is_true_only_on_the_pass_that_appended() {
         !counter.scan(&tmp, std::slice::from_ref(&w))[0].grew,
         "idle pass grows nothing"
     );
-
-    use std::io::Write;
     fs::OpenOptions::new()
         .append(true)
         .open(&outbox)
@@ -165,7 +163,7 @@ fn the_message_log_adds_to_the_outbox() {
 fn an_idle_pass_over_a_thousand_workers_opens_nothing() {
     let tmp = crate::util::TempRoot::new("thousand");
     let workers: Vec<Worker> = (0..1000)
-        .map(|i| worker(&tmp, &format!("worker-{}", i)))
+        .map(|i| worker(&tmp, &format!("worker-{i}")))
         .collect();
     let mut counter = Counter::default();
     let first = counter.scan(&tmp, &workers);
@@ -202,8 +200,7 @@ fn an_idle_pass_over_a_thousand_workers_opens_nothing() {
     assert_eq!(first, second, "counts must not drift between passes");
     assert!(
         elapsed < std::time::Duration::from_millis(500),
-        "a pass over 2000 stats took {:?}",
-        elapsed
+        "a pass over 2000 stats took {elapsed:?}"
     );
 }
 
@@ -216,7 +213,7 @@ fn an_idle_pass_over_a_thousand_workers_opens_nothing() {
 fn a_scan_resolves_the_workers_directory_once_per_pass() {
     let tmp = crate::util::TempRoot::new("dironce");
     let workers: Vec<Worker> = (0..1000)
-        .map(|i| worker(&tmp, &format!("worker-{}", i)))
+        .map(|i| worker(&tmp, &format!("worker-{i}")))
         .collect();
     let mut counter = Counter::default();
     crate::registry::reset_workers_dir_calls();
@@ -238,7 +235,7 @@ fn a_scan_resolves_the_workers_directory_once_per_pass() {
 fn an_idle_pass_does_not_rederive_the_log_stem() {
     let tmp = crate::util::TempRoot::new("stemmemo");
     let workers: Vec<Worker> = (0..1000)
-        .map(|i| worker(&tmp, &format!("worker-{}", i)))
+        .map(|i| worker(&tmp, &format!("worker-{i}")))
         .collect();
     let mut counter = Counter::default();
     crate::registry::reset_file_stem_derivations();
@@ -280,7 +277,6 @@ fn a_pass_opens_one_file_and_reads_only_the_bytes_that_appeared() {
     assert_eq!(counter.read_bytes(), 4);
 
     let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
-    use std::io::Write;
     file.write_all(b"two\n").unwrap();
     counter.scan(&tmp, &[w]);
     assert_eq!(
@@ -321,7 +317,6 @@ fn a_delta_over_the_cap_is_bounded_and_catches_up() {
     counter.scan(&tmp, std::slice::from_ref(&w));
 
     // Append more than MAX_DELTA in one go: two lines of ~0.6 MiB each.
-    use std::io::Write;
     let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
     let big = "x".repeat((MAX_DELTA as usize * 3) / 5);
     file.write_all(big.as_bytes()).unwrap();
@@ -350,7 +345,7 @@ fn name_churn_at_constant_size_does_not_grow_the_memo() {
     let tmp = crate::util::TempRoot::new("churn");
     let mut counter = Counter::default();
     for i in 0..8 {
-        let w = worker(&tmp, &format!("worker-{}", i));
+        let w = worker(&tmp, &format!("worker-{i}"));
         counter.scan(&tmp, std::slice::from_ref(&w));
     }
     assert_eq!(counter.counted.len(), 1, "only the last name is ever live");
@@ -360,7 +355,7 @@ fn name_churn_at_constant_size_does_not_grow_the_memo() {
     let b = worker(&tmp, "b");
     counter.scan(&tmp, &[a.clone(), b.clone()]);
     for i in 0..50 {
-        let fresh = worker(&tmp, &format!("fresh-{}", i));
+        let fresh = worker(&tmp, &format!("fresh-{i}"));
         let live = if i % 2 == 0 { &a } else { &b };
         counter.scan(&tmp, std::slice::from_ref(live));
         counter.scan(&tmp, &[live.clone(), fresh]);

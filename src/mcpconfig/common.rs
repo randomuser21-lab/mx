@@ -1,11 +1,12 @@
 //! Shared helpers for the per-harness MCP wiring: the mx binary path, the
 //! locked read-merge-write primitives, JSON/TOML serialization and the small
 //! identity/merge utilities every harness driver reuses.
+use std::fmt::Write as _;
 use crate::registry::{self, Json};
 use crate::util::{atomic_write, display_safe};
 use std::path::{Path, PathBuf};
 
-pub fn mx_binary() -> PathBuf {
+pub(crate) fn mx_binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mx"))
 }
 
@@ -38,14 +39,13 @@ pub(crate) fn lock_config(path: &Path, user_level: bool) -> Result<std::fs::File
         let canonical = match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) => parent
                 .canonicalize()
-                .map(|p| p.join(name))
-                .unwrap_or_else(|_| path.to_path_buf()),
+                .map_or_else(|_| path.to_path_buf(), |p| p.join(name)),
             _ => path.to_path_buf(),
         };
         let hash = crate::util::fnv1a(&canonical.to_string_lossy());
         crate::util::state_home()
             .join("locks")
-            .join(format!("mcpconfig-{:016x}.lock", hash))
+            .join(format!("mcpconfig-{hash:016x}.lock"))
     } else {
         let mut name = path.as_os_str().to_os_string();
         name.push(".lock");
@@ -96,7 +96,7 @@ pub(crate) fn json_pretty(value: &Json, depth: usize) -> String {
                 .iter()
                 .map(|v| json_pretty(v, depth + 1))
                 .collect::<Vec<_>>()
-                .join(&format!(",\n{}", pad)),
+                .join(&format!(",\n{pad}")),
             close
         ),
         Json::Object(items) if items.is_empty() => "{}".to_string(),
@@ -111,7 +111,7 @@ pub(crate) fn json_pretty(value: &Json, depth: usize) -> String {
                     json_pretty(v, depth + 1)
                 ))
                 .collect::<Vec<_>>()
-                .join(&format!(",\n{}", pad)),
+                .join(&format!(",\n{pad}")),
             close
         ),
         other => other.to_json(),
@@ -170,7 +170,7 @@ pub(crate) fn toml_string(s: &str) -> String {
             '\u{0c}' => out.push_str("\\f"),
             '\r' => out.push_str("\\r"),
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\u{:04X}", c as u32));
+                let _ = write!(out, "\\u{:04X}", c as u32);
             }
             c => out.push(c),
         }
@@ -224,23 +224,25 @@ pub(crate) fn merge_mcp_server(
             display_safe(&path.display().to_string(), false)
         )
     })?;
-    let servers = match object_get_mut(top, "mcpServers") {
-        Some(value) => value.as_object_mut().ok_or_else(|| {
-            format!(
-                "{}: expected \"mcpServers\" to be an object",
-                display_safe(&path.display().to_string(), false)
-            )
-        })?,
-        None => {
-            top.push(("mcpServers".into(), Json::Object(Vec::new())));
-            object_get_mut(top, "mcpServers")
-                .and_then(Json::as_object_mut)
-                .expect("mcpServers was just inserted as an object")
-        }
+    let servers = if let Some(value) = object_get_mut(top, "mcpServers") {
+        value
+            .as_object_mut()
+            .ok_or_else(|| {
+                format!(
+                    "{}: expected \"mcpServers\" to be an object",
+                    display_safe(&path.display().to_string(), false)
+                )
+            })?
+    } else {
+        top.push(("mcpServers".into(), Json::Object(Vec::new())));
+        object_get_mut(top, "mcpServers")
+            .and_then(Json::as_object_mut)
+            .expect("mcpServers was just inserted as an object")
     };
-    match object_get_mut(servers, "mx") {
-        Some(slot) => *slot = entry,
-        None => servers.push(("mx".into(), entry)),
+    if let Some(slot) = object_get_mut(servers, "mx") {
+        *slot = entry;
+    } else {
+        servers.push(("mx".into(), entry));
     }
     let body = format!("{}\n", json_pretty(&parsed, 0));
     atomic_write(path, &body).map_err(|e| {

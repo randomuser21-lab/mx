@@ -1,13 +1,14 @@
+use std::fmt::Write as _;
 use super::scan::{scan_literal, scan_number, scan_string};
 
-pub fn json_string(s: &str) -> String {
+pub(crate) fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     json_string_into(&mut out, s);
     out
 }
 
 /// Append the JSON string literal for `s` to `out` without allocating.
-pub fn json_string_into(out: &mut String, s: &str) {
+pub(crate) fn json_string_into(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -17,7 +18,7 @@ pub fn json_string_into(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
-                out.push_str(&format!("\\u{:04x}", c as u32))
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }
@@ -27,7 +28,7 @@ pub fn json_string_into(out: &mut String, s: &str) {
 
 /// Shared lightweight JSON value, used by the state files and the MCP server.
 #[derive(Debug, Clone)]
-pub enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     /// The literal as written. Kept raw so floats, exponents and large
@@ -39,7 +40,7 @@ pub enum Json {
 }
 
 impl Json {
-    pub fn parse(text: &str) -> Result<Json, String> {
+    pub(crate) fn parse(text: &str) -> Result<Json, String> {
         let mut parser = JsonParser {
             text: text.as_bytes(),
             pos: 0,
@@ -53,7 +54,7 @@ impl Json {
         Ok(value)
     }
 
-    pub fn as_object(&self) -> Option<&Vec<(String, Json)>> {
+    pub(crate) fn as_object(&self) -> Option<&Vec<(String, Json)>> {
         match self {
             Json::Object(items) => Some(items),
             _ => None,
@@ -62,14 +63,14 @@ impl Json {
 
     /// Mutable view for read-modify-write of files mx shares with a harness,
     /// such as `.pi/mcp.json`.
-    pub fn as_object_mut(&mut self) -> Option<&mut Vec<(String, Json)>> {
+    pub(crate) fn as_object_mut(&mut self) -> Option<&mut Vec<(String, Json)>> {
         match self {
             Json::Object(items) => Some(items),
             _ => None,
         }
     }
 
-    pub fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::String(s) => Some(s),
             _ => None,
@@ -77,24 +78,24 @@ impl Json {
     }
 
     /// String array helper, used by MCP tool arguments.
-    pub fn as_array_strings(&self) -> Option<Vec<String>> {
+    pub(crate) fn as_array_strings(&self) -> Option<Vec<String>> {
         match self {
             Json::Array(items) => items
                 .iter()
-                .map(|v| v.as_str().map(|s| s.to_string()))
+                .map(|v| v.as_str().map(str::to_owned))
                 .collect(),
             _ => None,
         }
     }
 
-    pub fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Json::Number(n) => n.parse().ok(),
             _ => None,
         }
     }
 
-    pub fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(b) => Some(*b),
             _ => None,
@@ -103,7 +104,7 @@ impl Json {
 
     /// Serialize a value as compact JSON. Used to rewrite settings files that
     /// mx only partially owns, so untouched keys keep their exact meaning.
-    pub fn to_json(&self) -> String {
+    pub(crate) fn to_json(&self) -> String {
         let mut out = String::new();
         self.write_into(&mut out);
         out
@@ -111,7 +112,7 @@ impl Json {
 
     /// Append the compact JSON form of `self` to `out` without allocating a
     /// throwaway `String` per value. `to_json` is the owned wrapper around this.
-    pub fn write_into(&self, out: &mut String) {
+    pub(crate) fn write_into(&self, out: &mut String) {
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -144,7 +145,7 @@ impl Json {
 
     /// Readable rendering, used when mx edits a configuration file it shares
     /// with the user (Prime Agent's settings keep their shape this way).
-    pub fn to_json_pretty(&self) -> String {
+    pub(crate) fn to_json_pretty(&self) -> String {
         let mut out = String::new();
         write_pretty(self, 0, &mut out);
         out
@@ -214,7 +215,7 @@ struct JsonParser<'a> {
     depth: usize,
 }
 
-impl<'a> JsonParser<'a> {
+impl JsonParser<'_> {
     fn skip_ws(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
@@ -240,7 +241,7 @@ impl<'a> JsonParser<'a> {
                 char::from(byte),
                 self.pos - 1
             )),
-            None => Err(format!("expected `{}` but input ended", expected)),
+            None => Err(format!("expected `{expected}` but input ended")),
         }
     }
 
@@ -309,7 +310,7 @@ impl<'a> JsonParser<'a> {
             items.push(self.value()?);
             self.skip_ws();
             match self.next() {
-                Some(b',') => continue,
+                Some(b',') => {}
                 Some(b']') => return Ok(Json::Array(items)),
                 _ => return Err("expected `,` or `]` in array".to_string()),
             }
@@ -340,7 +341,7 @@ impl<'a> JsonParser<'a> {
             items.push((key, value));
             self.skip_ws();
             match self.next() {
-                Some(b',') => continue,
+                Some(b',') => {}
                 Some(b'}') => return Ok(Json::Object(items)),
                 _ => return Err("expected `,` or `}` in object".to_string()),
             }

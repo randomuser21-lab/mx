@@ -3,7 +3,7 @@
 //! reads) into [`Key`] events.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
+pub(crate) enum Key {
     Char(char),
     Enter,
     Esc,
@@ -32,7 +32,7 @@ pub enum Key {
 }
 
 #[derive(Default)]
-pub struct KeyParser {
+pub(crate) struct KeyParser {
     buf: Vec<u8>,
     /// Inside a bracketed paste: drop every byte until ESC[201~. Bounded by
     /// [`PASTE_MAX`], because a start marker whose end never arrives (a paste
@@ -54,7 +54,7 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 const PASTE_MAX: usize = 1 << 20;
 
 impl KeyParser {
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<Key> {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<Key> {
         self.buf.extend_from_slice(bytes);
         let mut keys = Vec::new();
         loop {
@@ -208,16 +208,13 @@ impl KeyParser {
             return None;
         }
         let bytes = self.buf[..len].to_vec();
-        match std::str::from_utf8(&bytes) {
-            Ok(s) => {
-                let ch = s.chars().next().unwrap_or('?');
-                self.buf.drain(..len);
-                Some(Ok(Key::Char(ch)))
-            }
-            Err(_) => {
-                self.buf.remove(0);
-                Some(Err(()))
-            }
+        if let Ok(s) = std::str::from_utf8(&bytes) {
+            let ch = s.chars().next().unwrap_or('?');
+            self.buf.drain(..len);
+            Some(Ok(Key::Char(ch)))
+        } else {
+            self.buf.remove(0);
+            Some(Err(()))
         }
     }
 
@@ -276,7 +273,7 @@ fn map_csi(seq: &[u8]) -> Key {
         b'F' => Key::End,
         b'Z' => Key::BackTab,
         b'~' => {
-            let num: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+            let num: String = s.chars().filter(char::is_ascii_digit).collect();
             match num.as_str() {
                 "1" | "7" => Key::Home,
                 "3" => Key::Delete,

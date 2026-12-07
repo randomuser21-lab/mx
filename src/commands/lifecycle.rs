@@ -32,7 +32,7 @@ pub(crate) fn cmd_restore(root: &Path, cfg: &Config) -> Result<i32, String> {
         }
     }
     if failed > 0 {
-        return Err(format!("{} worker(s) could not be restored", failed));
+        return Err(format!("{failed} worker(s) could not be restored"));
     }
     Ok(0)
 }
@@ -64,10 +64,10 @@ pub(crate) fn cmd_send(root: &Path, args: &[String]) -> Result<i32, String> {
 }
 pub(crate) fn cmd_back(cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let target = args.first().cloned().unwrap_or_else(|| {
-        if !cfg.general.orchestrator_session.trim().is_empty() {
-            cfg.general.orchestrator_session.trim().to_string()
-        } else {
+        if cfg.general.orchestrator_session.trim().is_empty() {
             env::var("MX_ORCHESTRATOR").unwrap_or_default()
+        } else {
+            cfg.general.orchestrator_session.trim().to_string()
         }
     });
     if target.trim().is_empty() {
@@ -103,10 +103,11 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
                 i += 2;
             }
             "--objective" | "-O" => {
-                objective = args
-                    .get(i + 1)
-                    .ok_or("--objective needs a name; see `mx objective list`")?
-                    .clone();
+                objective.clone_from(
+                    args
+                        .get(i + 1)
+                        .ok_or("--objective needs a name; see `mx objective list`")?,
+                );
                 i += 2;
             }
             "--parent" => {

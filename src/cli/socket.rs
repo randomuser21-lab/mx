@@ -4,6 +4,7 @@
 use crate::config::Config;
 use std::path::Path;
 
+#[must_use]
 pub fn socket_for(cfg: &Config, root: &Path, explicit: Option<String>) -> String {
     if let Some(socket) = explicit {
         return socket;
@@ -21,13 +22,11 @@ pub fn socket_for(cfg: &Config, root: &Path, explicit: Option<String>) -> String
 
 /// One tmux server per project. Two projects can then both have a `tests`
 /// worker without their sessions colliding on `mx-tests`.
-pub fn project_socket(root: &Path) -> String {
+pub(super) fn project_socket(root: &Path) -> String {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let hash = crate::util::fnv1a(&canonical.display().to_string());
     let name = canonical
-        .file_name()
-        .map(|n| crate::util::truncate_slug(&n.to_string_lossy(), 20))
-        .unwrap_or_else(|| "project".to_string());
+        .file_name().map_or_else(|| "project".to_string(), |n| crate::util::truncate_slug(&n.to_string_lossy(), 20));
     // The project folder may already be named mx-something; avoid mx-mx-.
     let name = name.trim_start_matches("mx-").to_string();
     format!("mx-{}-{:08x}", name, hash as u32)

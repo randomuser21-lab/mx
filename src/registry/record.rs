@@ -5,13 +5,13 @@ use std::sync::{Arc, LazyLock, Mutex};
 /// synthesized by refresh and never persisted; `pending` (approval) is set at
 /// spawn and never through a status write. This is the one definition of the
 /// vocabulary; every other list derives from it.
-pub const RECORD_STATUSES: &[&str] =
+pub(crate) const RECORD_STATUSES: &[&str] =
     &["running", "waiting", "done", "error", "paused", "killed"];
 
 /// The statuses a worker may set itself: everything except `killed`, which is
 /// the record of a closed session and only `mx worker kill` may write it. The
 /// MCP `set_worker_status` schema enumerates exactly this list.
-pub const SETTABLE_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
+pub(crate) const SETTABLE_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
 
 /// A record's text fields are boxed strings rather than `String`s: the
 /// dashboard keeps two of these lists alive between refreshes, so eight bytes
@@ -26,7 +26,7 @@ pub const SETTABLE_STATUSES: &[&str] = &["running", "waiting", "done", "error", 
 /// allocation between them, not 2000. The saving is 0.32 MB at 1000 workers
 /// and 0.64 MB at 2000, and it costs one atomic increment per clone.
 #[derive(Clone, Debug)]
-pub struct Worker {
+pub(crate) struct Worker {
     pub name: Box<str>,
     pub harness: Arc<str>,
     pub task: Box<str>,
@@ -85,7 +85,7 @@ pub struct Worker {
 pub(crate) fn intern(text: &str) -> Arc<str> {
     static CACHE: LazyLock<Mutex<HashMap<Box<str>, Arc<str>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(existing) = cache.get(text) {
         return existing.clone();
     }
@@ -95,7 +95,7 @@ pub(crate) fn intern(text: &str) -> Arc<str> {
 }
 
 impl Worker {
-    pub fn status_label(&self) -> &str {
+    pub(crate) fn status_label(&self) -> &str {
         // A running worker that has been idle past the configured timeout is
         // surfaced as waiting without touching the persisted status.
         if self.idle && &*self.status == "running" {

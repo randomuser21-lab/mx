@@ -3,11 +3,12 @@
 // Shared harness for the mx integration tests, moved verbatim out of the old
 // tests/integration.rs. Each tests/*.rs is its own crate, so every helper is
 // `pub` and imported per file with `use common::*;`.
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-pub fn mx() -> PathBuf {
+pub(crate) fn mx() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mx"))
 }
 
@@ -15,7 +16,7 @@ pub fn mx() -> PathBuf {
 /// inside an mx worker would otherwise inherit a policy, an identity or a
 /// socket and fail for reasons unrelated to the code under test. Keep this
 /// in sync with the spawn environment in src/worker.rs.
-pub fn scrub_worker_env(command: &mut Command) {
+pub(crate) fn scrub_worker_env(command: &mut Command) {
     for key in [
         "MX_AGENT",
         "MX_AGENT_SESSION",
@@ -36,13 +37,13 @@ pub fn scrub_worker_env(command: &mut Command) {
     }
 }
 
-pub struct Project {
+pub(crate) struct Project {
     pub dir: PathBuf,
     pub logs: PathBuf,
 }
 
 impl Project {
-    pub fn new(tag: &str) -> Project {
+    pub(crate) fn new(tag: &str) -> Project {
         let dir =
             std::env::temp_dir().join(format!("mx-it-{}-{}-{}", tag, std::process::id(), stamp()));
         let _ = fs::remove_dir_all(&dir);
@@ -123,11 +124,11 @@ esac
         Project { dir, logs }
     }
 
-    pub fn run(&self, args: &[&str]) -> (bool, String, String) {
+    pub(crate) fn run(&self, args: &[&str]) -> (bool, String, String) {
         self.run_env(args, &[])
     }
 
-    pub fn run_env(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
+    pub(crate) fn run_env(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
         let path = format!(
             "{}:{}",
             self.dir.display(),
@@ -156,7 +157,7 @@ esac
     /// controlling terminal. Identity resolution matches the caller by its
     /// controlling tty, so a test that exercises that path needs a pty; the
     /// pty merges stderr into stdout, so callers check the combined output.
-    pub fn run_pty_env(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
+    pub(crate) fn run_pty_env(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
         let path = format!(
             "{}:{}",
             self.dir.display(),
@@ -190,7 +191,7 @@ esac
     /// Like `run_env`, but in global state mode: the store lives under
     /// `state_home` (keyed by the project path) instead of `dir/.mx`.
     /// Used to prove the store survives the project folder being deleted.
-    pub fn run_global(
+    pub(crate) fn run_global(
         &self,
         args: &[&str],
         state_home: &Path,
@@ -216,20 +217,20 @@ esac
         )
     }
 
-    pub fn logged(&self) -> String {
+    pub(crate) fn logged(&self) -> String {
         fs::read_to_string(&self.logs).unwrap_or_default()
     }
 
     /// Socket names passed through `tmux -L`; empty entries mean the default
     /// server. Lets tests prove which server a lifecycle command targeted.
-    pub fn socket_log(&self) -> String {
+    pub(crate) fn socket_log(&self) -> String {
         fs::read_to_string(self.dir.join("sockets")).unwrap_or_default()
     }
 
     /// Like `run_env`, for the tests that need a custom environment
     /// (`CODEX_HOME`, a fake agent dir) while still scrubbing every MX_*
     /// variable mx would otherwise inherit from the shell running the suite.
-    pub fn run_extra(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
+    pub(crate) fn run_extra(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
         use std::process::Command as StdCommand;
         let path = format!(
             "{}:{}",
@@ -254,7 +255,7 @@ esac
 
     /// Run mx and feed one line to its stdin. The MCP server is line-framed,
     /// so this exercises the real dispatch instead of a stubbed tool call.
-    pub fn run_stdin(
+    pub(crate) fn run_stdin(
         &self,
         args: &[&str],
         input: &str,
@@ -295,7 +296,7 @@ esac
         )
     }
 
-    pub fn timeline(&self) -> String {
+    pub(crate) fn timeline(&self) -> String {
         fs::read_to_string(self.dir.join("timeline.log")).unwrap_or_default()
     }
 }
@@ -306,7 +307,7 @@ impl Drop for Project {
     }
 }
 
-pub fn stamp() -> u128 {
+pub(crate) fn stamp() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -316,14 +317,13 @@ pub fn stamp() -> u128 {
 /// Current unix time in seconds, the unit `window_activity` reports. A test
 /// passes `epoch_secs() - 400` as `MX_FAKE_ACTIVITY` to make a live worker
 /// look wedged without waiting four minutes.
-pub fn epoch_secs() -> u64 {
+pub(crate) fn epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
-pub fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -331,9 +331,9 @@ pub fn shell_quote(s: &str) -> String {
 /// integration tests drive the shipped binary, so they cannot import
 /// `worker::UNKNOWN_NAME_GRACE_SECS`; this is the one place the two are tied
 /// together, and a test derives its late-spawn delay from it.
-pub const UNKNOWN_NAME_GRACE_SECS: u64 = 2;
+pub(crate) const UNKNOWN_NAME_GRACE_SECS: u64 = 2;
 
-pub fn write_config(dir: &Path) {
+pub(crate) fn write_config(dir: &Path) {
     fs::create_dir_all(dir.join(".mx")).unwrap();
     fs::write(
         dir.join(".mx/config.toml"),
@@ -358,7 +358,7 @@ prompt = ""
     .unwrap();
 }
 
-pub fn write_omp_config(dir: &Path) {
+pub(crate) fn write_omp_config(dir: &Path) {
     fs::create_dir_all(dir.join(".mx")).unwrap();
     fs::write(
         dir.join(".mx/config.toml"),
@@ -379,7 +379,7 @@ prompt = "{task}"
     .unwrap();
 }
 
-pub fn respawn_commands(log: &str) -> Vec<String> {
+pub(crate) fn respawn_commands(log: &str) -> Vec<String> {
     log.lines()
         .filter(|line| line.starts_with("respawn-pane "))
         .map(str::to_string)
@@ -387,7 +387,7 @@ pub fn respawn_commands(log: &str) -> Vec<String> {
 }
 
 /// Feed one JSON-RPC line to `mx mcp` and return its response.
-pub fn mcp_call(p: &Project, envs: &[(&str, &str)], request: &str) -> String {
+pub(crate) fn mcp_call(p: &Project, envs: &[(&str, &str)], request: &str) -> String {
     use std::io::Write;
     let path = format!(
         "{}:{}",
@@ -422,13 +422,15 @@ pub fn mcp_call(p: &Project, envs: &[(&str, &str)], request: &str) -> String {
 /// Encode a string as a JSON string literal, escaping control bytes the way
 /// `registry::to_json` does, so a record fixture can carry the OSC and BEL
 /// sequences a hostile harness would write.
-pub fn json_lit(s: &str) -> String {
+pub(crate) fn json_lit(s: &str) -> String {
     let mut out = String::from("\"");
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -439,7 +441,7 @@ pub fn json_lit(s: &str) -> String {
 /// Quote a value for the config parser, which decodes `\n` but not `\uXXXX`
 /// (see `config::unescape`): a real newline becomes the two characters `\n` so
 /// the parsed value holds a real LF while the file stays one line per entry.
-pub fn toml_escape_lit(s: &str) -> String {
+pub(crate) fn toml_escape_lit(s: &str) -> String {
     let mut out = String::from("\"");
     for ch in s.chars() {
         match ch {
@@ -458,7 +460,7 @@ pub fn toml_escape_lit(s: &str) -> String {
 /// than mx can hold any bytes in any field, so every string field is a
 /// candidate injection point.
 #[allow(clippy::too_many_arguments)]
-pub fn write_record(
+pub(crate) fn write_record(
     dir: &Path,
     file: &str,
     name: &str,
@@ -482,7 +484,7 @@ pub fn write_record(
     fs::write(dir.join(".mx/workers").join(file), record).unwrap();
 }
 
-pub fn assert_no_escapes(stream: &str, what: &str) {
+pub(crate) fn assert_no_escapes(stream: &str, what: &str) {
     assert!(
         !stream.contains('\x1b'),
         "{what} leaked a raw ESC byte: {stream:?}"
@@ -494,7 +496,7 @@ pub fn assert_no_escapes(stream: &str, what: &str) {
 }
 /// Append raw bytes to a worker's outbox, creating `sandbox/<name>/` the way
 /// a worker writes it.
-pub fn outbox_append(project: &Project, name: &str, text: &str) {
+pub(crate) fn outbox_append(project: &Project, name: &str, text: &str) {
     use std::io::Write;
     let dir = project.dir.join("sandbox").join(name);
     fs::create_dir_all(&dir).unwrap();
@@ -506,20 +508,20 @@ pub fn outbox_append(project: &Project, name: &str, text: &str) {
     file.write_all(text.as_bytes()).unwrap();
 }
 
-pub fn spawn_one(p: &Project, name: &str) {
+pub(crate) fn spawn_one(p: &Project, name: &str) {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", name, "--task", "x"]);
     assert!(ok, "{err}");
 }
 /// True when any `send-keys` line targeted this worker's session.
-pub fn sent_any(log: &str, name: &str) -> bool {
+pub(crate) fn sent_any(log: &str, name: &str) -> bool {
     log.lines()
-        .any(|l| l.starts_with("send-keys") && l.contains(&format!("=mx-{}:", name)))
+        .any(|l| l.starts_with("send-keys") && l.contains(&format!("=mx-{name}:")))
 }
 /// The two "free" harnesses reject a positional prompt on their command line,
 /// so mx types the task into the pane. These tests pin both halves: the launch
 /// argv carries no task, and the send does. Multiline sends travel through a
 /// tmux buffer, so the payload is read from the file the fake tmux recorded.
-pub fn sent_texts(p: &Project) -> String {
+pub(crate) fn sent_texts(p: &Project) -> String {
     let stamps = fs::read_to_string(p.dir.join("stamps.log")).unwrap_or_default();
     let buffers = fs::read_to_string(p.dir.join("buffers.log")).unwrap_or_default();
     format!("{stamps}\n{buffers}")

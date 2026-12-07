@@ -20,9 +20,9 @@ mod list;
 mod prune;
 mod report;
 
-pub use list::read;
-pub use prune::prune;
-pub use report::append;
+pub(crate) use list::read;
+pub(crate) use prune::prune;
+pub(crate) use report::append;
 
 use crate::registry::{json_string, Json};
 use crate::util::{home_dir, now_secs};
@@ -36,7 +36,7 @@ const MAX_TEXT: usize = 4000;
 
 /// One feedback report.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
+pub(crate) struct Entry {
     pub ts: u64,
     pub worker: String,
     pub parent: String,
@@ -49,7 +49,7 @@ pub struct Entry {
 
 /// The file this machine uses. `MX_FEEDBACK_FILE` wins so a test can point the
 /// box at a temp path without touching the user's data.
-pub fn path() -> PathBuf {
+pub(crate) fn path() -> PathBuf {
     if let Some(file) = std::env::var_os("MX_FEEDBACK_FILE").filter(|v| !v.is_empty()) {
         return PathBuf::from(file);
     }
@@ -64,7 +64,7 @@ pub fn path() -> PathBuf {
 /// Fill the identity fields from mx's environment and the worker record.
 /// Missing context is not an error: the orchestrator and a harness-started
 /// process may carry none of these variables.
-pub fn new(root: &Path, feedback: String, context: String) -> Entry {
+pub(crate) fn new(root: &Path, feedback: &str, context: &str) -> Entry {
     let worker = std::env::var("MX_AGENT")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -92,8 +92,8 @@ pub fn new(root: &Path, feedback: String, context: String) -> Entry {
         root: root.display().to_string(),
         session,
         harness,
-        feedback: clip(&feedback),
-        context: clip(&context),
+        feedback: clip(feedback),
+        context: clip(context),
     }
 }
 
@@ -109,7 +109,7 @@ fn clip(text: &str) -> String {
 
 impl Entry {
     /// One physical line, safe to append to the global file.
-    pub fn to_json_line(&self) -> String {
+    pub(crate) fn to_json_line(&self) -> String {
         format!(
             "{{\"ts\":{},\"worker\":{},\"parent\":{},\"root\":{},\"session\":{},\"harness\":{},\"feedback\":{},\"context\":{}}}",
             self.ts,
@@ -165,7 +165,7 @@ impl Entry {
 ///
 /// The parsing lives in [`crate::util::parse_rfc3339_secs`], shared with the
 /// Prime roster so the two can never drift apart again.
-pub fn parse_timestamp(text: &str) -> Option<u64> {
+pub(crate) fn parse_timestamp(text: &str) -> Option<u64> {
     crate::util::parse_rfc3339_secs(text)
 }
 

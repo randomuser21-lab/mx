@@ -13,7 +13,7 @@ use std::path::Path;
 /// tool call; `list` and `path` are for the human collecting the reports.
 pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        print!("{}", FEEDBACK_HELP);
+        print!("{FEEDBACK_HELP}");
         return Ok(0);
     };
     let tail = &args[1..];
@@ -44,10 +44,7 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                         i += 2;
                     }
                     "--context" => {
-                        context = tail
-                            .get(i + 1)
-                            .ok_or("mx feedback report --context needs text")?
-                            .clone();
+                        context.clone_from(tail.get(i + 1).ok_or("mx feedback report --context needs text")?);
                         i += 2;
                     }
                     "--stdin" => {
@@ -74,7 +71,7 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                 return Err("feedback must not be empty".to_string());
             }
             let file = crate::feedback::path();
-            let entry = crate::feedback::new(root, feedback, context);
+            let entry = crate::feedback::new(root, &feedback, &context);
             crate::feedback::append(&file, &entry)?;
             println!(
                 "Feedback saved to {}. Thanks — it is kept on this machine, not in the project.",

@@ -1,16 +1,16 @@
 //! Key handling: the top-level router and one handler per screen. Produces an
 //! `Action` for the loop; never touches the disk or tmux.
 
-use super::*;
+use super::{App, Action, Screen, snap_selection, close_log, move_selection, jump_selection, NewAgentForm, scroll_log, scroll_log_start, scroll_log_end};
 use crate::term::Key;
 
 /// Smallest terminal that can show every row of the new-worker form, as
 /// `draw_new_form` draws it. Key handling and the painter must agree on this:
 /// routing keys to a form the painter replaced with a "terminal too small"
 /// notice would let Ctrl-S or Enter spawn from a prompt nobody can see.
-pub const FORM_MIN_SIZE: (usize, usize) = (50, 23);
+pub(crate) const FORM_MIN_SIZE: (usize, usize) = (50, 23);
 
-pub fn handle_key(app: &mut App, key: Key) -> Option<Action> {
+pub(crate) fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     let visible = app.size.0 >= 48 && app.size.1 >= 12;
     // The form is only drawn at or above `FORM_MIN_SIZE`; below it the painter
     // shows a notice instead, so no key may reach the form.
@@ -157,7 +157,7 @@ fn handle_browse_key(app: &mut App, key: Key) -> Option<Action> {
             .map(|a| Action::Status(a.name.to_string(), "paused".to_string())),
         Key::Char('x') => app.workers.get(app.selected).map(|a| {
             let name = a.name.to_string();
-            app.screen = Screen::ConfirmKill(name.clone());
+            app.screen = Screen::ConfirmKill(name);
             Action::None
         }),
         Key::Delete | Key::Char('X') => app.workers.get(app.selected).map(|a| {
@@ -187,12 +187,12 @@ fn handle_confirm_key(
     enter_confirms: bool,
 ) -> Option<Action> {
     let confirms =
-        matches!(key, Key::Char('y') | Key::Char('Y')) || (enter_confirms && key == Key::Enter);
+        matches!(key, Key::Char('y' | 'Y')) || (enter_confirms && key == Key::Enter);
     if confirms {
         let n = name.to_string();
         app.screen = Screen::Browse;
         Some(action(n))
-    } else if matches!(key, Key::Esc | Key::Char('n') | Key::Char('N') | Key::CtrlC) {
+    } else if matches!(key, Key::Esc | Key::Char('n' | 'N') | Key::CtrlC) {
         app.screen = Screen::Browse;
         None
     } else {
@@ -253,7 +253,7 @@ fn new_form_key(
             (None, true)
         }
         Key::CtrlS | Key::Enter => (spawn_from_form(app, form), true),
-        key @ (Key::Left | Key::Right | Key::Char('h') | Key::Char('l')) if form.focus == 1 => {
+        key @ (Key::Left | Key::Right | Key::Char('h' | 'l')) if form.focus == 1 => {
             let n = app.cfg.enabled_harnesses().count();
             if n > 0 {
                 // Left/h go back, right/l go forward; a disabled harness
@@ -334,7 +334,7 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
         return None;
     }
     if app.workers.iter().any(|a| a.name.as_ref() == name.as_str()) {
-        form.error = Some(format!("A worker named `{}` already exists.", name));
+        form.error = Some(format!("A worker named `{name}` already exists."));
         form.focus = 0;
         return None;
     }
@@ -351,7 +351,7 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
 fn handle_log_key(app: &mut App, key: Key) -> Option<Action> {
     match key {
         // The same dismiss keys as the help box: none of them may quit.
-        Key::Char('L') | Key::Char('q') | Key::Esc | Key::CtrlC => {
+        Key::Char('L' | 'q') | Key::Esc | Key::CtrlC => {
             close_log(app);
             None
         }
@@ -378,7 +378,7 @@ fn handle_log_key(app: &mut App, key: Key) -> Option<Action> {
 /// Keys on the help overlay: any dismiss key closes it, none may quit.
 fn handle_help_key(app: &mut App, key: Key) -> Option<Action> {
     match key {
-        Key::Char('?') | Key::Char('q') | Key::Esc | Key::CtrlC => {
+        Key::Char('?' | 'q') | Key::Esc | Key::CtrlC => {
             app.screen = Screen::Browse;
             None
         }

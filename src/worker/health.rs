@@ -1,4 +1,4 @@
-use super::*;
+use super::{is_terminal_status, tmux_for, turn_failure_reason};
 use crate::registry::Worker;
 use std::time::Duration;
 
@@ -7,14 +7,14 @@ use std::time::Duration;
 /// 180 s is above every harness's think time on a normal turn, and below the
 /// point where an orchestrator has already launched the next wave over a
 /// harness that stopped making progress.
-pub const STALL_AFTER_SECS: u64 = 180;
+pub(crate) const STALL_AFTER_SECS: u64 = 180;
 
 /// How long a pane must be quiet before `wait --idle` settles on it.
 ///
 /// This is the 6 s the text-hash rule used, read from the activity stamp
 /// `set_health` derives from the `#{window_activity}` column the status pass
 /// already fetches, instead of a `capture-pane` fork per worker per tick.
-pub const IDLE_SETTLE_SECS: u64 = 6;
+pub(crate) const IDLE_SETTLE_SECS: u64 = 6;
 
 /// How often the text-hash fallback samples a pane whose activity stamp is
 /// unusable. The wait tick is 400 ms, so sampling every tick forked
@@ -30,8 +30,8 @@ pub(crate) const IDLE_SAMPLE: Duration = Duration::from_secs(2);
 /// The seconds count is separate because the integration tests drive the
 /// shipped binary and cannot import this crate's constants; they derive their
 /// late-spawn delay from it instead of sleeping a number kept in sync by hand.
-pub const UNKNOWN_NAME_GRACE_SECS: u64 = 2;
-pub const UNKNOWN_NAME_GRACE: Duration = Duration::from_secs(UNKNOWN_NAME_GRACE_SECS);
+pub(crate) const UNKNOWN_NAME_GRACE_SECS: u64 = 2;
+pub(crate) const UNKNOWN_NAME_GRACE: Duration = Duration::from_secs(UNKNOWN_NAME_GRACE_SECS);
 
 /// Liveness of one worker's harness, derived from its pane.
 ///
@@ -39,7 +39,7 @@ pub const UNKNOWN_NAME_GRACE: Duration = Duration::from_secs(UNKNOWN_NAME_GRACE_
 /// provider answers 404 on every request keeps `status: "running"`, and a
 /// transient 404 while a model list loads must not relabel a live worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Health {
+pub(crate) enum Health {
     /// Nothing wrong mx can see: the pane is quiet, dead, or too young to
     /// judge.
     Ok,
@@ -54,7 +54,7 @@ pub enum Health {
 
 impl Health {
     /// The word `mx worker list --json` reports.
-    pub fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Health::Ok => "ok",
             Health::Stalled => "stalled",
@@ -170,7 +170,7 @@ pub(crate) fn retry_after_secs(lower: &str) -> Option<u64> {
     let digits: String = rest
         .chars()
         .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect();
     digits.parse().ok()
 }
@@ -230,7 +230,7 @@ mod tests {
             status: "running".into(),
             orchestrator: "".into(),
             parent: parent.into(),
-            depth: if parent.is_empty() { 0 } else { 1 },
+            depth: usize::from(!parent.is_empty()),
             socket: "".into(),
             mx_tools: None,
             model: "".into(),

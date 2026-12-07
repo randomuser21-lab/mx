@@ -47,6 +47,10 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 };
 
 /// free-pi's persistent wiring is the project `.pi/mcp.json`.
+// The `Option` is the contract: `claude` and `codex` return `None` for the
+// same fn-pointer shape, so this harness's always-present wiring keeps the
+// signature instead of specializing one member of the table.
+#[allow(clippy::unnecessary_wraps)]
 fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
     Some(("project", root.join(super::pi::PI_MCP_FILE)))
 }
@@ -199,7 +203,7 @@ mod tests {
         assert_eq!(trust, agent_dir.join("trust.json"));
         let stored = std::fs::read_to_string(&trust).unwrap();
         let key = std::fs::canonicalize(&root).unwrap().display().to_string();
-        assert!(stored.contains(&format!("\"{}\": true", key)), "{stored}");
+        assert!(stored.contains(&format!("\"{key}\": true")), "{stored}");
 
         let trust_again = trust_freepi_project_in(&agent_dir, &root).unwrap();
         assert_eq!(trust_again, trust);

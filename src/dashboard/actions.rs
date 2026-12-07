@@ -20,9 +20,9 @@ pub(super) fn dispatch_key(
     tmux: &Tmux,
     terminal: &mut Terminal,
     key: Key,
-) -> Result<bool, String> {
+) -> bool {
     let Some(action) = tui::handle_key(app, key) else {
-        return Ok(false);
+        return false;
     };
     // Restart, kill, delete, status and spawn each assign a freshly read
     // `app.workers`: that list's generation is unknown here, so it must not
@@ -35,11 +35,11 @@ pub(super) fn dispatch_key(
             | Action::Delete(_)
             | Action::Status(..)
     );
-    match handle_action(app, root, tmux, terminal, action)? {
+    match handle_action(app, root, tmux, terminal, action) {
         ActionFlow::Continue => {}
         ActionFlow::Quit => app.quit = true,
     }
-    Ok(replaced)
+    replaced
 }
 
 enum ActionFlow {
@@ -53,10 +53,10 @@ fn handle_action(
     tmux: &Tmux,
     terminal: &mut Terminal,
     action: Action,
-) -> Result<ActionFlow, String> {
+) -> ActionFlow {
     match action {
-        Action::None => Ok(ActionFlow::Continue),
-        Action::Quit => Ok(ActionFlow::Quit),
+        Action::None => ActionFlow::Continue,
+        Action::Quit => ActionFlow::Quit,
         Action::Open(session) => {
             // Resolve the worker's own socket: a session created before the
             // move to per-project servers lives on the shared one.
@@ -66,9 +66,7 @@ fn handle_action(
                 .find(|w| w.session.as_ref() == session.as_str())
                 .cloned();
             let target = worker
-                .as_ref()
-                .map(crate::worker::tmux_for)
-                .unwrap_or_else(|| tmux.clone());
+                .as_ref().map_or_else(|| tmux.clone(), crate::worker::tmux_for);
             // The preview is gone: attaching is now the moment a worker counts
             // as read, so its unread badge clears here (keyed by record name,
             // which is what the feed and `seen` use).
@@ -77,18 +75,18 @@ fn handle_action(
             }
             if !target.session_live(&session) {
                 app.toast = Some((
-                    format!("{} is not running - press r to restart it", session),
+                    format!("{session} is not running - press r to restart it"),
                     now_secs(),
                 ));
-                return Ok(ActionFlow::Continue);
+                return ActionFlow::Continue;
             }
             if tmux::inside_tmux() {
                 match target.switch_client(&session) {
-                    Ok(()) => return Ok(ActionFlow::Quit),
+                    Ok(()) => return ActionFlow::Quit,
                     Err(e) => {
                         log::error("dashboard switch_client", &e);
-                        app.toast = Some((format!("switch: {}", e), now_secs()));
-                        return Ok(ActionFlow::Continue);
+                        app.toast = Some((format!("switch: {e}"), now_secs()));
+                        return ActionFlow::Continue;
                     }
                 }
             }
@@ -101,9 +99,9 @@ fn handle_action(
             let _ = terminal.flush_pending();
             if let Err(e) = attached {
                 log::error("dashboard attach", &e);
-                app.toast = Some((format!("attach: {}", e), now_secs()));
+                app.toast = Some((format!("attach: {e}"), now_secs()));
             }
-            Ok(ActionFlow::Continue)
+            ActionFlow::Continue
         }
         Action::Spawn {
             name,
@@ -116,7 +114,7 @@ fn handle_action(
                 root,
                 &app.cfg,
                 tmux,
-                SpawnRequest {
+                &SpawnRequest {
                     name: name.clone(),
                     harness,
                     task,
@@ -150,7 +148,7 @@ fn handle_action(
                         .position(|a| a.name.as_ref() == name.as_str())
                         .unwrap_or(0);
                     let message = if warnings.is_empty() {
-                        format!("{} started", name)
+                        format!("{name} started")
                     } else {
                         format!("{} started ({})", name, warnings.join("; "))
                     };
@@ -163,7 +161,7 @@ fn handle_action(
                     }
                 }
             }
-            Ok(ActionFlow::Continue)
+            ActionFlow::Continue
         }
         Action::Restart(name) => {
             match worker::restart(root, &app.cfg, &name, false) {
@@ -180,11 +178,11 @@ fn handle_action(
                     app.toast = Some((e, now_secs()));
                 }
             }
-            Ok(ActionFlow::Continue)
+            ActionFlow::Continue
         }
         Action::Kill(name) => {
             match worker::kill(root, tmux, &name, false, false) {
-                Ok(()) => app.toast = Some((format!("{} killed", name), now_secs())),
+                Ok(()) => app.toast = Some((format!("{name} killed"), now_secs())),
                 Err(e) => {
                     log::error("dashboard kill", &e);
                     app.toast = Some((e, now_secs()));
@@ -195,7 +193,7 @@ fn handle_action(
                 Err(e) => {
                     log::error("dashboard list", &e);
                     app.toast = Some((e, now_secs()));
-                    return Ok(ActionFlow::Continue);
+                    return ActionFlow::Continue;
                 }
             };
             let (warning, activity) = refresh_statuses(root, Some(&app.cfg), &mut list, true);
@@ -204,11 +202,11 @@ fn handle_action(
             }
             app.pane_activity = activity;
             app.workers = list;
-            Ok(ActionFlow::Continue)
+            ActionFlow::Continue
         }
         Action::Delete(name) => {
             match worker::kill(root, tmux, &name, true, false) {
-                Ok(()) => app.toast = Some((format!("{} deleted", name), now_secs())),
+                Ok(()) => app.toast = Some((format!("{name} deleted"), now_secs())),
                 Err(e) => {
                     log::error("dashboard delete", &e);
                     app.toast = Some((e, now_secs()));
@@ -219,7 +217,7 @@ fn handle_action(
                 Err(e) => {
                     log::error("dashboard list", &e);
                     app.toast = Some((e, now_secs()));
-                    return Ok(ActionFlow::Continue);
+                    return ActionFlow::Continue;
                 }
             };
             let (warning, activity) = refresh_statuses(root, Some(&app.cfg), &mut list, true);
@@ -231,7 +229,7 @@ fn handle_action(
             if app.selected >= app.workers.len() && !app.workers.is_empty() {
                 app.selected = app.workers.len() - 1;
             }
-            Ok(ActionFlow::Continue)
+            ActionFlow::Continue
         }
         Action::OpenLog => {
             // Read the tail once, here, and hand the overlay text that is
@@ -252,27 +250,27 @@ fn handle_action(
             app.log = lines;
             app.log_scroll = 0;
             app.screen = Screen::Log;
-            Ok(ActionFlow::Continue)
+            ActionFlow::Continue
         }
         Action::Input(key) => {
             let Some(worker) = app.workers.get(app.selected).cloned() else {
                 app.input = false;
-                return Ok(ActionFlow::Continue);
+                return ActionFlow::Continue;
             };
             let target = crate::worker::tmux_for(&worker);
             match target.send_key(&worker.session, key) {
                 Ok(()) => {}
                 Err(e) => {
                     log::error("dashboard input", &e);
-                    app.toast = Some((format!("input: {}", e), now_secs()));
+                    app.toast = Some((format!("input: {e}"), now_secs()));
                     app.input = false;
                 }
             }
-            Ok(ActionFlow::Continue)
+            ActionFlow::Continue
         }
         Action::Status(name, status) => {
             match worker::set_status(root, &name, &status) {
-                Ok(_) => app.toast = Some((format!("{} {}", name, status), now_secs())),
+                Ok(_) => app.toast = Some((format!("{name} {status}"), now_secs())),
                 Err(e) => {
                     log::error("dashboard status", &e);
                     app.toast = Some((e, now_secs()));
@@ -285,7 +283,7 @@ fn handle_action(
                     app.toast = Some((e, now_secs()));
                 }
             }
-            Ok(ActionFlow::Continue)
+            ActionFlow::Continue
         }
     }
 }

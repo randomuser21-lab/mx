@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// `<root>/.mx/workers/<stem>.messages.jsonl`.
-pub fn log_path(root: &Path, name: &str) -> PathBuf {
+pub(crate) fn log_path(root: &Path, name: &str) -> PathBuf {
     let mut out = PathBuf::new();
     log_path_into(root, name, &mut out);
     out
@@ -18,7 +18,7 @@ pub fn log_path(root: &Path, name: &str) -> PathBuf {
 /// (the dashboard's feed scan) allocates no `String` and no second `PathBuf`
 /// per worker. The bytes are exactly [`log_path`]'s.
 pub(crate) fn log_path_into(root: &Path, name: &str, out: &mut PathBuf) {
-    log_path_into_dir(&registry::workers_dir(root), name, &mut String::new(), out)
+    log_path_into_dir(&registry::workers_dir(root), name, &mut String::new(), out);
 }
 
 /// The `<stem>.messages.jsonl` path component, derived once per worker name.
@@ -59,14 +59,14 @@ pub(crate) fn log_path_into_dir(dir: &Path, name: &str, stem: &mut String, out: 
 }
 
 /// `<root>/.mx/workers/<stem>.messages.cursor`.
-pub fn cursor_path(root: &Path, name: &str) -> PathBuf {
+pub(crate) fn cursor_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.messages.cursor", registry::file_stem(name)))
 }
 
 /// `<worker dir>/sandbox/<component>/MESSAGES.jsonl`: the outbound queue a
 /// worker can write. The host moves each line into the recipient's
 /// log (`drain_maildrops`) and removes the queue.
-pub fn maildrop_path(worker: &Worker) -> PathBuf {
+pub(crate) fn maildrop_path(worker: &Worker) -> PathBuf {
     let mut out = PathBuf::new();
     maildrop_path_into(worker, &mut out);
     out

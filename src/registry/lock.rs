@@ -16,16 +16,16 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub fn workers_dir_calls() -> u64 {
-    WORKERS_DIR_CALLS.with(|c| c.get())
+pub(crate) fn workers_dir_calls() -> u64 {
+    WORKERS_DIR_CALLS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
-pub fn reset_workers_dir_calls() {
+pub(crate) fn reset_workers_dir_calls() {
     WORKERS_DIR_CALLS.with(|c| c.set(0));
 }
 
-pub fn workers_dir(root: &Path) -> PathBuf {
+pub(crate) fn workers_dir(root: &Path) -> PathBuf {
     #[cfg(test)]
     WORKERS_DIR_CALLS.with(|c| c.set(c.get() + 1));
     project_state_dir(root).join("workers")
@@ -46,9 +46,9 @@ const TMP_STALE_SECS: u64 = 3600;
 /// every save and lock path, and the dashboard is long-lived.
 static TMP_SWEPT: AtomicBool = AtomicBool::new(false);
 
-pub fn ensure_state(root: &Path) -> Result<(), String> {
+pub(crate) fn ensure_state(root: &Path) -> Result<(), String> {
     let dir = workers_dir(root);
-    ensure_dir(&dir).map_err(|e| format!("cannot create state directory: {}", e))?;
+    ensure_dir(&dir).map_err(|e| format!("cannot create state directory: {e}"))?;
     // Startup hygiene: reap temp files a crashed writer left behind. The swap
     // keeps all but the first caller on a thread from rescanning the directory.
     if !TMP_SWEPT.swap(true, Ordering::Relaxed) {
@@ -76,10 +76,8 @@ fn sweep_temp_files(dir: &Path) {
             continue;
         };
         // tail is `<pid>.<rand>`; the leading segment must be a real pid.
-        if !tail
-            .split_once('.')
-            .map(|(pid, _)| pid.parse::<u32>().is_ok())
-            .unwrap_or(false)
+        if tail
+            .split_once('.').is_none_or(|(pid, _)| pid.parse::<u32>().is_err())
         {
             continue;
         }
@@ -87,8 +85,7 @@ fn sweep_temp_files(dir: &Path) {
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.elapsed().ok())
-            .map(|age| age.as_secs() > TMP_STALE_SECS)
-            .unwrap_or(false);
+            .is_some_and(|age| age.as_secs() > TMP_STALE_SECS);
         if stale {
             let _ = fs::remove_file(&path);
         }
@@ -97,7 +94,7 @@ fn sweep_temp_files(dir: &Path) {
 
 /// Advisory project lock around read-modify-write sequences. Reads stay
 /// lock-free because writes are atomic renames.
-pub struct RegistryLock {
+pub(crate) struct RegistryLock {
     /// `None` for a nested acquisition: the outermost guard owns the file.
     _file: Option<fs::File>,
     /// Which depth entry this guard owns, so drop releases exactly that one.
@@ -113,7 +110,7 @@ thread_local! {
     static LOCK_DEPTH: RefCell<HashMap<PathBuf, usize>> = RefCell::new(HashMap::new());
 }
 
-pub fn lock(root: &Path) -> Result<RegistryLock, String> {
+pub(crate) fn lock(root: &Path) -> Result<RegistryLock, String> {
     ensure_state(root)?;
     let path = project_state_dir(root).join("workers.lock");
     let file = fs::OpenOptions::new()

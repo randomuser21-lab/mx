@@ -23,7 +23,7 @@ pub(super) fn resize(
     app.size = size;
     terminal
         .clear_screen()
-        .map_err(|e| format!("cannot clear: {}", e))?;
+        .map_err(|e| format!("cannot clear: {e}"))?;
     tick.painted = None;
     tick.dirty = true;
     Ok(())
@@ -58,7 +58,7 @@ pub(super) fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> 
         if screen_changed {
             terminal
                 .clear_screen()
-                .map_err(|e| format!("cannot clear: {}", e))?;
+                .map_err(|e| format!("cannot clear: {e}"))?;
         }
         tick.painted = None;
     }
@@ -69,7 +69,7 @@ pub(super) fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> 
     if !out.is_empty() {
         terminal
             .draw(out)
-            .map_err(|e| format!("cannot draw: {}", e))?;
+            .map_err(|e| format!("cannot draw: {e}"))?;
     }
     tick.painted = Some(frame);
     tick.dirty = false;

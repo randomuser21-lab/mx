@@ -17,7 +17,7 @@ use crate::term::Key;
 
 /// One pane as a backend last saw it.
 #[derive(Clone, Debug, Default)]
-pub struct PaneInfo {
+pub(crate) struct PaneInfo {
     pub dead: bool,
     /// The program the pane is running, as `#{pane_current_command}` reports
     /// it. Empty when the backend did not answer that column.
@@ -43,7 +43,7 @@ pub struct PaneInfo {
 /// dashboard). They are part of the seam, not dead weight — a second backend
 /// has to answer all of them — so the few unused ones carry a per-method
 /// `#[allow(dead_code)]` rather than silencing the whole trait.
-pub trait Backend: Send + Sync {
+pub(crate) trait Backend: Send + Sync {
     /// The server this handle talks to. Empty means the legacy shared server.
     fn socket(&self) -> &str;
 

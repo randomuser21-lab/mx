@@ -232,7 +232,7 @@ fn inbox_all_lists_only_workers_with_an_outbox() {
     assert!(ok, "{err}");
     assert!(out.starts_with("{\"workers\":{"), "{out}");
     for name in ["alpha", "bravo", "charlie"] {
-        assert!(out.contains(&format!("\"{}\":{{", name)), "{}: {out}", name);
+        assert!(out.contains(&format!("\"{name}\":{{")), "{name}: {out}");
     }
     assert!(!out.contains("delta"), "{out}");
     assert!(out.contains("\"skipped\":1"), "{out}");
@@ -297,7 +297,7 @@ fn inbox_reads_a_killed_worker_and_forget_drops_the_cursor() {
 }
 
 /// Inside a worker, `mx worker inbox` with no name reads its own outbox: the
-/// name is already in MX_AGENT/MX_WORKER, and requiring it again was a papercut.
+/// name is already in `MX_AGENT/MX_WORKER`, and requiring it again was a papercut.
 #[test]
 fn inbox_without_a_name_defaults_to_the_callers_own_outbox() {
     let p = Project::new("inbox-self");

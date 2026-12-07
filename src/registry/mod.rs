@@ -24,18 +24,18 @@ mod store;
 mod tree;
 mod write;
 
-pub use json::{json_string, Json};
-pub use lock::{ensure_state, lock, workers_dir, RegistryLock};
+pub(crate) use json::{json_string, Json};
+pub(crate) use lock::{ensure_state, lock, workers_dir, RegistryLock};
 #[cfg(test)]
-pub use lock::{reset_workers_dir_calls, workers_dir_calls};
-pub use record::{Worker, RECORD_STATUSES, SETTABLE_STATUSES};
-pub use record_io::{file_stem, file_stem_into, read_record};
+pub(crate) use lock::{reset_workers_dir_calls, workers_dir_calls};
+pub(crate) use record::{Worker, RECORD_STATUSES, SETTABLE_STATUSES};
+pub(crate) use record_io::{file_stem, file_stem_into, read_record};
 #[cfg(test)]
-pub use record_io::{file_stem_derivations, reset_file_stem_derivations};
-pub use snapshot::{list, list_snapshot, Listing};
-pub use status::{merge_status_channels_into, status_channel, write_status_channel};
-pub use store::{find, find_with_listing, remove, save, update};
-pub use write::{to_json, to_json_line};
+pub(crate) use record_io::{file_stem_derivations, reset_file_stem_derivations};
+pub(crate) use snapshot::{list, list_snapshot, Listing};
+pub(crate) use status::{merge_status_channels_into, status_channel, write_status_channel};
+pub(crate) use store::{find, find_with_listing, remove, save, update};
+pub(crate) use write::{to_json, to_json_line};
 
 #[cfg(test)]
 pub(crate) use lock::legacy_agents_dir;
@@ -45,7 +45,7 @@ pub(crate) use record_io::read_worker;
 #[cfg(test)]
 pub(crate) use snapshot::{Remembered, RECORD_STAMPS};
 #[cfg(test)]
-pub use tree::tree_order;
+pub(crate) use tree::tree_order;
 
 #[cfg(test)]
 mod escaping_tests;

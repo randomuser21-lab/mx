@@ -31,7 +31,7 @@ fn submit_result_writes_a_line_then_the_status() {
         line.contains("\"files\":[\"src/a.rs\",\"src/b.rs\"]"),
         "{line}"
     );
-    assert!(line.ends_with("}"), "{line}");
+    assert!(line.ends_with('}'), "{line}");
     // The record follows the line, and the status is terminal, so a waiting
     // parent returns.
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);

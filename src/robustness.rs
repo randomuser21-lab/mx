@@ -41,7 +41,7 @@ fn worker(dir: &Path, name: &str) -> Worker {
 }
 
 fn inbox_root(tag: &str) -> TempRoot {
-    let root = TempRoot::new(&format!("robust-inbox-{}", tag));
+    let root = TempRoot::new(&format!("robust-inbox-{tag}"));
     fs::create_dir_all(root.join(".mx/workers")).unwrap();
     root
 }

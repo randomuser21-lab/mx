@@ -1,4 +1,4 @@
-use super::*;
+use super::{Pane, sweep_approvals, socket_ref, Health, is_terminal_status, set_health, maybe_retry_turn_failure, is_idle};
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -18,7 +18,7 @@ type RefreshFull = (
 /// Prime daemon roster. The CLI, the dashboard and the MCP server all call
 /// this, so the same record does not read "running" on one surface and
 /// "exited" on another.
-pub fn refresh_statuses(
+pub(crate) fn refresh_statuses(
     root: &Path,
     cfg: Option<&Config>,
     workers: &mut [Worker],
@@ -54,7 +54,7 @@ pub(crate) fn refresh_statuses_full(
     // Query each recorded server once. A record with an empty socket is the
     // pre-migration shared server, not whatever socket this process resolved.
     let mut sockets: Vec<&str> = workers.iter().map(socket_ref).collect();
-    sockets.sort();
+    sockets.sort_unstable();
     sockets.dedup();
     let mut panes_by_socket: HashMap<String, Vec<(String, crate::tmux::PaneInfo)>> = HashMap::new();
     let mut unavailable: HashSet<String> = HashSet::new();
@@ -133,7 +133,7 @@ pub(crate) fn refresh_statuses_full(
     // Derive the idle visibility signal last, so it sees the activity clock
     // `set_health` just refreshed. Nothing here is persisted: `status` stays
     // `running` and only `status_label` reads `idle` to surface `waiting`.
-    let idle_timeout_secs = cfg.map(|c| c.general.idle_timeout_secs).unwrap_or(0);
+    let idle_timeout_secs = cfg.map_or(0, |c| c.general.idle_timeout_secs);
     for worker in workers.iter_mut() {
         worker.idle = is_idle(worker, idle_timeout_secs, now);
     }

@@ -16,7 +16,7 @@ use std::path::Path;
 /// was never written is a no-op, and there is no report to name. When nothing
 /// would be dropped the file is left alone rather than rewritten with the same
 /// bytes.
-pub fn prune<F: Fn(&Entry) -> bool>(path: &Path, keep: F) -> Result<(usize, usize), String> {
+pub(crate) fn prune<F: Fn(&Entry) -> bool>(path: &Path, keep: F) -> Result<(usize, usize), String> {
     let entries = read(path);
     let kept: Vec<&Entry> = entries.iter().filter(|entry| keep(entry)).collect();
     let dropped = entries.len() - kept.len();

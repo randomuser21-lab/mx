@@ -1,10 +1,10 @@
-use super::*;
+use super::{unknown_worker_error, tmux_for, confirm_submitted, is_terminal_status};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
 
-pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, String> {
+pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, String> {
     // One vocabulary, defined in `registry::record`.
     const ALLOWED: &[&str] = crate::registry::RECORD_STATUSES;
     if !ALLOWED.contains(&status) {
@@ -48,7 +48,7 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
             // status can be reported this way: no other channel file is
             // writable.
             crate::registry::write_status_channel(root, name, status).map_err(|e| {
-                format!("{} (the shared record could not be updated: {})", e, first)
+                format!("{e} (the shared record could not be updated: {first})")
             })?;
             let mut agent = crate::registry::find(root, name)?.ok_or(first)?;
             agent.status = status.into();
@@ -77,7 +77,7 @@ pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, Strin
 /// A settled worker stays settled: delivering a message to a done/error/
 /// paused/killed worker does not flip it back to running, so a broadcast to
 /// a finished team does not un-finish it and hang every wait.
-pub fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker, String> {
+pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker, String> {
     if text.trim().is_empty() {
         return Err("message cannot be empty".to_string());
     }

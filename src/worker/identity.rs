@@ -5,7 +5,7 @@ use crate::util::{display_safe, random_id, truncate_slug};
 use std::env;
 use std::path::Path;
 
-pub fn generate_name() -> String {
+pub(crate) fn generate_name() -> String {
     format!("worker-{}", random_id())
 }
 
@@ -13,7 +13,7 @@ pub fn generate_name() -> String {
 /// records written before `depth` existed. Takes an already listed registry:
 /// a spawn lists it once and derives the session-occupant check, the
 /// orchestrator and this from the same pass.
-pub fn depth_in(agents: &[Worker], name: &str) -> usize {
+pub(crate) fn depth_in(agents: &[Worker], name: &str) -> usize {
     let mut depth = 0;
     let mut current = name.to_string();
     // Track visited names, not just self-loops: a legacy or hand-edited
@@ -32,14 +32,14 @@ pub fn depth_in(agents: &[Worker], name: &str) -> usize {
     depth
 }
 
-pub fn session_name(cfg: &Config, slug: &str) -> String {
+pub(crate) fn session_name(cfg: &Config, slug: &str) -> String {
     format!("{}{}", cfg.general.session_prefix, slug)
 }
 
 /// Resolve the tmux server a worker actually lives on. Only `open` used to do
 /// this, so kill/restart/restore/send/wait looked on the current project
 /// server and reported pre-migration workers as gone.
-pub fn tmux_for(worker: &Worker) -> Tmux {
+pub(crate) fn tmux_for(worker: &Worker) -> Tmux {
     Tmux::for_record(&worker.socket)
 }
 
@@ -47,7 +47,7 @@ pub fn tmux_for(worker: &Worker) -> Tmux {
 /// [`tmux_for`] (empty is the pre-migration `default` server), but without the
 /// `String` a `Tmux` allocates: the status tick reads this three times per
 /// worker and only needs the name.
-pub fn socket_ref(worker: &Worker) -> &str {
+pub(crate) fn socket_ref(worker: &Worker) -> &str {
     let socket = worker.socket.trim();
     if socket.is_empty() {
         "default"
@@ -61,17 +61,17 @@ pub fn socket_ref(worker: &Worker) -> &str {
 /// `denied` is terminal because a refused request never starts: a `wait` that
 /// counted it as pending would block for the whole timeout on a worker that
 /// will never run.
-pub fn is_terminal_status(status: &str) -> bool {
+pub(crate) fn is_terminal_status(status: &str) -> bool {
     matches!(status, "killed" | "done" | "error" | "paused" | "denied")
 }
 
 /// Terminal statuses plus the synthesized `exited` state.
-pub fn is_finished_status(status: &str) -> bool {
+pub(crate) fn is_finished_status(status: &str) -> bool {
     is_terminal_status(status) || status == "exited"
 }
 /// Session slugs must stay unique after truncation, otherwise two distinct
 /// agent names silently map to the same tmux session.
-pub fn session_slug(name: &str, max: usize) -> String {
+pub(crate) fn session_slug(name: &str, max: usize) -> String {
     let slug = truncate_slug(name, max);
     let plain = crate::util::slugify(name);
     // Two collisions exist. Truncation is the obvious one. The other is a
@@ -94,7 +94,7 @@ pub fn session_slug(name: &str, max: usize) -> String {
 /// Split out of `spawn` so a team can be checked in full before any of it is
 /// created: a name that fails here must fail before the first tmux session
 /// exists, because a session cannot be rolled back.
-pub fn check_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("worker name cannot be empty".to_string());
     }
@@ -143,7 +143,7 @@ pub(crate) fn unknown_wait_error(unknown: &[String]) -> String {
 /// The environment is only a fallback for a process with no controlling tty
 /// (a pipe, a non-Linux host): there the pane cannot be identified at all.
 /// `None` means "the orchestrator, or a plain terminal": not a worker.
-pub fn caller_identity(root: &Path) -> Option<String> {
+pub(crate) fn caller_identity(root: &Path) -> Option<String> {
     if let Some(name) = caller_from_pane_or_tty(root) {
         return Some(name);
     }
@@ -180,7 +180,7 @@ pub(crate) fn caller_from_pane_or_tty(root: &Path) -> Option<String> {
         }
     }
     let tty = controlling_tty()?;
-    let dir = crate::util::socket_dir()?;
+    let dir = crate::util::socket_dir();
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let Some(socket) = entry.file_name().to_str().map(str::to_string) else {
             continue;
@@ -236,7 +236,7 @@ pub(crate) fn controlling_tty() -> Option<String> {
 /// verbatim, and falling back to the environment there turned a root record
 /// into a child of the restoring worker, creating a cycle. Only an absent
 /// parent means "infer it from the environment".
-pub fn infer_parent(requested: Option<&str>) -> String {
+pub(crate) fn infer_parent(requested: Option<&str>) -> String {
     match requested {
         Some(p) => p.trim().to_string(),
         // MX_AGENT is the harness-facing identity and can disappear inside a
@@ -251,7 +251,7 @@ pub fn infer_parent(requested: Option<&str>) -> String {
     }
 }
 /// The orchestrator for a spawn that has already listed the registry.
-pub fn orchestrator_session_among(
+pub(crate) fn orchestrator_session_among(
     cfg: &Config,
     tmux: &dyn crate::backend::Backend,
     known: &[Worker],
@@ -262,7 +262,7 @@ pub fn orchestrator_session_among(
     orchestrator_from_env_or_tmux(cfg, tmux, known)
 }
 
-pub fn orchestrator_session_for_tui(tmux: &dyn crate::backend::Backend, root: &Path) -> String {
+pub(crate) fn orchestrator_session_for_tui(tmux: &dyn crate::backend::Backend, root: &Path) -> String {
     let cfg = Config::load(root).unwrap_or_default();
     let listed = crate::registry::list(root).unwrap_or_default();
     orchestrator_session_among(&cfg, tmux, &listed)
@@ -345,6 +345,7 @@ mod tests {
     /// fails.
     #[test]
     fn the_slow_path_matches_the_callers_tty_across_socket_dirs() {
+        use std::os::unix::fs::PermissionsExt;
         static ENV: Mutex<()> = Mutex::new(());
         let _guard = ENV.lock().unwrap();
 
@@ -364,7 +365,7 @@ mod tests {
         // Drop a socket file into the real socket dir so the slow path has an
         // entry to probe. The fake tmux answers for every socket, so the first
         // entry resolves.
-        let sock_dir = crate::util::socket_dir().unwrap();
+        let sock_dir = crate::util::socket_dir();
         std::fs::create_dir_all(&sock_dir).unwrap();
         let sock = sock_dir.join(format!("mx-slow-{}", random_id()));
         std::fs::write(&sock, "").unwrap();
@@ -373,11 +374,9 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let fake = bin.join("tmux");
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\ncase \"$1\" in\n  list-panes) printf '%s %s\\n' '{tty}' 'mx-lead'; exit 0 ;;\n  *) exit 0 ;;\nesac\n",
-            tty = tty
+            "#!/bin/sh\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\ncase \"$1\" in\n  list-panes) printf '%s %s\\n' '{tty}' 'mx-lead'; exit 0 ;;\n  *) exit 0 ;;\nesac\n"
         );
         std::fs::write(&fake, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(&fake).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake, perms).unwrap();
@@ -390,8 +389,7 @@ mod tests {
                 bin.display(),
                 saved_path
                     .clone()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                    .map_or_default(|p| p.to_string_lossy().into_owned())
             ),
         );
         env::remove_var("MX_TMUX_SOCKET");
@@ -424,6 +422,7 @@ mod tests {
     #[test]
     fn a_spoofed_env_pane_does_not_borrow_a_siblings_identity() {
         // Serialise the process-global env mutation against any other test.
+        use std::os::unix::fs::PermissionsExt;
         static ENV: Mutex<()> = Mutex::new(());
         let _guard = ENV.lock().unwrap();
 
@@ -451,15 +450,13 @@ mod tests {
             r#"#!/bin/sh
 if [ "$1" = "-L" ]; then shift 2; fi
 case "$1" in
-  list-panes) printf '%s %s\n' '{tty}' 'mx-sibling'; exit 0 ;;
+  list-panes) printf '%s %s\n' '{sibling_tty}' 'mx-sibling'; exit 0 ;;
   display-message) echo 'mx-sibling'; exit 0 ;;
   *) exit 0 ;;
 esac
-"#,
-            tty = sibling_tty
+"#
         );
         std::fs::write(&fake, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(&fake).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake, perms).unwrap();

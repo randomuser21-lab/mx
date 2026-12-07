@@ -178,33 +178,33 @@ impl Builtin {
     }
 
     /// How a worker of this harness receives its task.
-    pub fn task_delivery(self) -> super::ctx::TaskDelivery {
+    pub(crate) fn task_delivery(self) -> super::ctx::TaskDelivery {
         self.driver.task_delivery()
     }
 
     /// Whether a restart must hand the task over again because the harness
     /// cannot be trusted to have restored its conversation.
-    pub fn retypes_task_on_resume(self) -> bool {
+    pub(crate) fn retypes_task_on_resume(self) -> bool {
         self.driver.retypes_task_on_resume()
     }
 
     /// Whether a typed task may keep its newlines.
-    pub fn multiline_keys(self) -> bool {
+    pub(crate) fn multiline_keys(self) -> bool {
         self.driver.multiline_keys()
     }
 
     /// How many Enter presses a typed task gets before mx stops trying.
-    pub fn submit_presses(self) -> u8 {
+    pub(crate) fn submit_presses(self) -> u8 {
         self.driver.submit_presses()
     }
 
     /// The login marker `mx doctor` reports, if this harness has one.
-    pub fn login_check(self) -> Option<super::ctx::LoginCheck> {
+    pub(crate) fn login_check(self) -> Option<super::ctx::LoginCheck> {
         self.driver.login_check()
     }
 
     /// Where `mx install` writes the persistent wiring, as `(scope, path)`.
-    pub fn wiring_path(self, root: &Path) -> Option<(&'static str, PathBuf)> {
+    pub(crate) fn wiring_path(self, root: &Path) -> Option<(&'static str, PathBuf)> {
         (self.wiring_path)(root)
     }
 }

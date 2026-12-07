@@ -1,4 +1,4 @@
-use super::*;
+use super::{caller_identity, session_name, session_slug, unknown_worker_error, descendants_from, tmux_for};
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::util::display_safe;
@@ -9,7 +9,7 @@ use std::path::Path;
 /// A worker that closes its own session - or an ancestor's, which takes the
 /// whole subtree with it - dies before it can report, so the parent waits out
 /// its timeout and gets no result at all. The caller comes from
-/// [`caller_identity`], so unsetting MX_WORKER does not turn the guard off.
+/// [`caller_identity`], so unsetting `MX_WORKER` does not turn the guard off.
 /// `force` is the explicit override, for a caller that really means it.
 pub(crate) fn check_self_kill(
     root: &Path,
@@ -56,7 +56,7 @@ pub(crate) fn check_self_kill(
 /// `all` is a pre-parsed registry snapshot for a caller that already holds one
 /// (a prune walking many workers); `None` reads the registry once here. Both
 /// paths share [`kill_impl`], so a Prime/forget fix lands in one place.
-pub fn kill(
+pub(crate) fn kill(
     root: &Path,
     tmux: &dyn crate::backend::Backend,
     name: &str,
@@ -66,7 +66,7 @@ pub fn kill(
     kill_impl(root, tmux, name, forget, force, None)
 }
 
-pub fn kill_with_list(
+pub(crate) fn kill_with_list(
     all: &[Worker],
     root: &Path,
     tmux: &dyn crate::backend::Backend,
@@ -92,12 +92,9 @@ pub(crate) fn kill_impl(
     // that already parsed the registry (prune) passes it in, otherwise read it
     // once here instead of once per phase.
     let owned;
-    let all: &[Worker] = match all {
-        Some(slice) => slice,
-        None => {
-            owned = crate::registry::list(root)?;
-            &owned
-        }
+    let all: &[Worker] = if let Some(slice) = all { slice } else {
+        owned = crate::registry::list(root)?;
+        &owned
     };
     let target = match all.iter().find(|w| &*w.name == name).cloned() {
         Some(worker) => worker,

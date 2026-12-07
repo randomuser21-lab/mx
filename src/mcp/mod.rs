@@ -43,25 +43,25 @@ const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Most `wait_workers`/`spawn_team` calls allowed to run on their own thread at
-/// once. Each one parks a thread for up to WAIT_WORKERS_MAX_SEC; a harness that
+/// once. Each one parks a thread for up to `WAIT_WORKERS_MAX_SEC`; a harness that
 /// loops those calls would otherwise exhaust threads and memory. Beyond this the
 /// read loop waits for a slot (backpressure), so the thread count stays bounded.
 const MAX_BLOCKING_CALLS: usize = 8;
 
-/// Statuses accepted by the set_worker_status tool: every record status
+/// Statuses accepted by the `set_worker_status` tool: every record status
 /// except `killed`, which is the record of a closed session and only
 /// `mx worker kill` may write. `tool_schemas_match_the_arguments_they_accept`
 /// asserts the schema enum against this list.
 use crate::registry::SETTABLE_STATUSES as WORKER_STATUSES;
 
 #[derive(Clone)]
-pub struct Server {
+pub(crate) struct Server {
     root: PathBuf,
     cfg: Config,
     tmux: Tmux,
-    /// Name of the worker owning this MCP server. `--self`, or MX_AGENT.
+    /// Name of the worker owning this MCP server. `--self`, or `MX_AGENT`.
     agent: String,
-    /// Name of that worker's parent. `--parent`, or MX_PARENT.
+    /// Name of that worker's parent. `--parent`, or `MX_PARENT`.
     parent: String,
     /// mx tools this worker may call. Loaded from its record, from `MX_TOOLS`
     /// as a fallback, or unrestricted when neither is present.
@@ -69,7 +69,7 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(root: PathBuf, cfg: Config, tmux: Tmux) -> Server {
+    pub(crate) fn new(root: PathBuf, cfg: Config, tmux: Tmux) -> Server {
         // The pane (or controlling pty) is the authority, not MX_AGENT: a
         // worker can unset the environment, and a blank identity used to mean
         // "orchestrator" with every tool allowed. `caller_identity` reads the
@@ -93,7 +93,7 @@ impl Server {
     ///
     /// `self_name` is the worker running this server; `parent_name` is the
     /// worker that spawned it. Mixing them made `message_parent` self-send.
-    pub fn with_identity(
+    pub(crate) fn with_identity(
         root: PathBuf,
         cfg: Config,
         tmux: Tmux,
@@ -110,7 +110,7 @@ impl Server {
         }
     }
 
-    pub fn run(&mut self) -> Result<(), String> {
+    pub(crate) fn run(&mut self) -> Result<(), String> {
         let stdin = std::io::stdin();
         // `wait_workers` blocks up to WAIT_WORKERS_MAX_SEC and `spawn_team`
         // streams its members, so those two calls run on their own thread and
@@ -132,7 +132,7 @@ impl Server {
             let line = match io::read_line(&mut input, MAX_LINE_BYTES) {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
-                Err(err) => return Err(format!("cannot read MCP input: {}", err)),
+                Err(err) => return Err(format!("cannot read MCP input: {err}")),
             };
             if line.trim().is_empty() {
                 continue;
@@ -140,7 +140,7 @@ impl Server {
             // Parse once: the same `Value` feeds both the blocking decision
             // and the handler, so a request is no longer parsed twice.
             let request = Value::parse(&line).ok();
-            if io::blocks_the_loop(&request) {
+            if io::blocks_the_loop(request.as_ref()) {
                 // Take a slot before spawning; this parks the loop when the
                 // in-flight blocking calls are already at the cap.
                 if slots_rx.recv().is_err() {
@@ -172,16 +172,13 @@ impl Server {
     }
 
     fn handle_line(&mut self, request: Option<Value>) -> Option<String> {
-        let request = match request {
-            Some(v) => v,
-            None => {
-                return Some(error_response(Value::Null, -32700, "parse error"));
-            }
+        let Some(request) = request else {
+            return Some(error_response(&Value::Null, -32700, "parse error"));
         };
         let Some(obj) = request.as_object() else {
             // A non-object request is malformed JSON-RPC, not a notification:
             // answer so a waiting client does not hang.
-            return Some(error_response(Value::Null, -32600, "invalid request"));
+            return Some(error_response(&Value::Null, -32600, "invalid request"));
         };
         let id = obj_get(obj, "id").cloned().unwrap_or(Value::Null);
         let method = obj_get(obj, "method").and_then(Value::as_str).unwrap_or("");
@@ -193,7 +190,7 @@ impl Server {
         // id is a malformed request, not one to answer with `id:null`: that
         // told the client its request had been handled.
         if !matches!(&id, Value::Number(_) | Value::String(_) | Value::Null) {
-            return Some(error_response(Value::Null, -32600, "invalid request"));
+            return Some(error_response(&Value::Null, -32600, "invalid request"));
         }
         match method {
             "initialize" => {
@@ -239,7 +236,7 @@ impl Server {
                     format!("This worker may call only these mx tools: {available}.")
                 };
                 Some(success(
-                    id,
+                    &id,
                     &format!(
                         "{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"mx\",\"version\":{}}},\"instructions\":{}}}",
                         registry::json_string(protocol),
@@ -252,26 +249,26 @@ impl Server {
             // `&str`, so this clones the refcount, never the schema text.
             "tools/list" => {
                 let payload = tools_json(&self.policy);
-                Some(success(id, &payload))
+                Some(success(&id, &payload))
             }
             "tools/call" => {
                 let Some(params) = obj_get(obj, "params").and_then(Value::as_object) else {
                     return Some(error_response(
-                        id,
+                        &id,
                         -32602,
                         "invalid params: tools/call requires an object",
                     ));
                 };
                 let Some(name) = obj_get(params, "name").and_then(Value::as_str) else {
                     return Some(error_response(
-                        id,
+                        &id,
                         -32602,
                         "invalid params: tools/call requires a string name",
                     ));
                 };
                 if name.is_empty() {
                     return Some(error_response(
-                        id,
+                        &id,
                         -32602,
                         "invalid params: tools/call requires a non-empty name",
                     ));
@@ -281,7 +278,7 @@ impl Server {
                     Some(Value::Object(items)) => Some(items.as_slice()),
                     Some(_) => {
                         return Some(error_response(
-                            id,
+                            &id,
                             -32602,
                             "invalid params: arguments must be an object",
                         ))
@@ -297,13 +294,13 @@ impl Server {
                         // A tool error reaches the harness as text, where it is
                         // easy for a model to swallow. The log is where the
                         // next session finds what actually went wrong.
-                        crate::log::error(&format!("mcp {}", name), &text);
+                        crate::log::error(&format!("mcp {name}"), &text);
                         tool_success(&id, &text, true)
                     }
                 })
             }
-            "ping" => Some(success(id, "{}")),
-            _ => Some(error_response(id, -32601, "method not found")),
+            "ping" => Some(success(&id, "{}")),
+            _ => Some(error_response(&id, -32601, "method not found")),
         }
     }
 
@@ -327,9 +324,9 @@ impl Server {
             // refusal reads as a redirect.
             return Err(match self.policy.denial_hint(name) {
                 Some(hint) => {
-                    format!("tool {} is not available to this worker; {}", name, hint)
+                    format!("tool {name} is not available to this worker; {hint}")
                 }
-                None => format!("tool {} is not available to this worker", name),
+                None => format!("tool {name} is not available to this worker"),
             });
         }
         // One thin arm per tool: each handler is the verbatim body of the old
@@ -348,7 +345,7 @@ impl Server {
             "message_objective" => self.message_objective(args).map(|t| (t, None)),
             "set_worker_status" => self.set_worker_status(args).map(|t| (t, None)),
             "wait_workers" => self.wait_workers(args).map(|t| (t, None)),
-            other => Err(format!("unknown tool `{}`", other)),
+            other => Err(format!("unknown tool `{other}`")),
         }
     }
 }

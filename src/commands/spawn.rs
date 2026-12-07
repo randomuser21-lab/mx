@@ -65,17 +65,19 @@ pub(crate) fn cmd_spawn(
                 i += 2;
             }
             "--objective" | "-O" => {
-                objective = args
-                    .get(i + 1)
-                    .ok_or("--objective needs a name; see `mx objective list`")?
-                    .clone();
+                objective.clone_from(
+                    args
+                        .get(i + 1)
+                        .ok_or("--objective needs a name; see `mx objective list`")?,
+                );
                 i += 2;
             }
             "--model" | "-m" => {
-                model = args
-                    .get(i + 1)
-                    .ok_or("--model needs a model name; see `mx models`")?
-                    .clone();
+                model.clone_from(
+                    args
+                        .get(i + 1)
+                        .ok_or("--model needs a model name; see `mx models`")?,
+                );
                 i += 2;
             }
             "--approve" => {
@@ -145,7 +147,7 @@ pub(crate) fn cmd_spawn(
         root,
         cfg,
         tmux,
-        SpawnRequest {
+        &SpawnRequest {
             name,
             harness,
             task,
@@ -252,7 +254,7 @@ pub(crate) fn cmd_deny(root: &Path, args: &[String]) -> Result<i32, String> {
                 i += 2;
             }
             "--reason" => {
-                reason = args.get(i + 1).ok_or("--reason needs text")?.clone();
+                reason.clone_from(args.get(i + 1).ok_or("--reason needs text")?);
                 i += 2;
             }
             other if other.starts_with('-') => {
@@ -414,15 +416,12 @@ pub(crate) fn cmd_spawn_team(
     // `worker::infer_parent` does for a single spawn. A team must behave the
     // same way, or a harness-driven team would be rooted while its
     // individually spawned workers are not.
-    let parent = match parent {
-        Some(name) => Some(name),
-        None => {
-            let inferred = worker::infer_parent(None);
-            if inferred.is_empty() {
-                None
-            } else {
-                Some(inferred)
-            }
+    let parent = if let Some(name) = parent { Some(name) } else {
+        let inferred = worker::infer_parent(None);
+        if inferred.is_empty() {
+            None
+        } else {
+            Some(inferred)
         }
     };
     // A flag beats the spec, and a spec that names no budget at all keeps the
@@ -434,7 +433,7 @@ pub(crate) fn cmd_spawn_team(
         memory_mb: memory_budget.or(spec_budget.memory_mb),
         settle_secs: settle_secs.unwrap_or(spec_budget.settle_secs),
     };
-    let requests = spec.requests(parent, &cfg.general.default_harness);
+    let requests = spec.requests(parent.as_deref(), &cfg.general.default_harness);
     let team = worker::spawn_team(root, cfg, tmux, requests, budget)?;
     println!("{}", team.to_json());
     for spawned in &team.created {

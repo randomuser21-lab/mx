@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use super::base64::base64_encode;
 use super::cursor::{load_cursor, save_cursor};
 use super::read::CHANNEL_READ_CAP;
@@ -8,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 fn project(tag: &str) -> crate::util::TempRoot {
-    let root = crate::util::TempRoot::new(&format!("inbox-{}", tag));
+    let root = crate::util::TempRoot::new(&format!("inbox-{tag}"));
     fs::create_dir_all(root.join(".mx/workers")).unwrap();
     root
 }
@@ -356,7 +357,7 @@ fn concurrent_reads_do_not_double_deliver() {
     let w = worker(&root, "w");
     let mut expected = String::new();
     for n in 0..40 {
-        expected.push_str(&format!("{{\"n\":{}}}\n", n));
+        let _ = writeln!(expected, "{{\"n\":{n}}}");
     }
     append(&w, &expected);
     // The scan is lock-free by design (only the cursor RMW is serialized),

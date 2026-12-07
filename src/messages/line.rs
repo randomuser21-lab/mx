@@ -5,7 +5,7 @@ use crate::registry;
 /// One delivered message, as `worker::send` records it. Every field is
 /// always written: a reader parses this shape, so a key that disappears
 /// when it is empty turns a read into a presence check.
-pub fn line(to: &str, from: &str, text: &str) -> String {
+pub(crate) fn line(to: &str, from: &str, text: &str) -> String {
     format!(
         "{{\"kind\":\"message\",\"ts\":{},\"from\":{},\"to\":{},\"text\":{}}}",
         crate::util::now_secs(),

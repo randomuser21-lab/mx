@@ -28,8 +28,7 @@ fn record_stamp(meta: &fs::Metadata) -> RecordStamp {
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-            .unwrap_or(0),
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
         len: meta.len(),
     }
 }
@@ -155,13 +154,13 @@ impl Memo {
 /// back, and a record changed since that listing was parsed must be read again
 /// rather than moved across as if its file had not moved.
 #[derive(Clone)]
-pub struct Listing {
+pub(crate) struct Listing {
     /// Generation (`pass_gen`) of the pass that produced this list.
     pub pass: u32,
     pub workers: Vec<Worker>,
 }
 
-pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
+pub(crate) fn list(root: &Path) -> Result<Vec<Worker>, String> {
     Ok(list_snapshot(root, None)?.workers)
 }
 
@@ -175,7 +174,7 @@ pub fn list(root: &Path) -> Result<Vec<Worker>, String> {
 /// list may be older than the memo's parse of that file, and reusing it would
 /// put a stale value back on screen a pass later. That bounce is what made a
 /// status oscillate between two words without anything changing on disk.
-pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, String> {
+pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, String> {
     // A list produced by an older pass than the memo's parse is not a reuse
     // candidate: only a record the memo parsed no later than the caller's last
     // pass can be moved across unchanged.
@@ -237,7 +236,7 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
                 ))
             }
         };
-        let dir_rank = if index == 0 { 1u8 } else { 0u8 };
+        let dir_rank = u8::from(index == 0);
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
@@ -339,7 +338,7 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
                     .expect("a filled slot")
                     .updated
             };
-            ranked.push(((dir_rank, canonical as u8, updated), at));
+            ranked.push(((dir_rank, u8::from(canonical), updated), at));
         }
     }
     // Forget the records that are gone, then merge in the ones this pass
@@ -389,7 +388,7 @@ pub fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, 
                 best.entry(name_of[at])
                     .and_modify(|b| {
                         if rank > *b {
-                            *b = rank
+                            *b = rank;
                         }
                     })
                     .or_insert(rank);

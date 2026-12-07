@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use super::lock::{lock, workers_dir};
 use super::record::Worker;
 use super::record_io::{file_stem, file_stem_into, read_worker};
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// Worker records (and the `mx_tools` policy inside them) are mounted
 /// read-only to the worker, so a self-report travels through this channel
 /// and the host merges it into the record.
-pub fn status_channel(root: &Path, name: &str) -> PathBuf {
+pub(crate) fn status_channel(root: &Path, name: &str) -> PathBuf {
     project_state_dir(root)
         .join("status")
         .join(format!("{}.status", file_stem(name)))
@@ -21,7 +22,7 @@ pub fn status_channel(root: &Path, name: &str) -> PathBuf {
 
 /// Write a status channel. Called only when the record itself cannot be
 /// written, which is every status write for a read-only caller.
-pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(), String> {
+pub(crate) fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(), String> {
     let path = status_channel(root, name);
     if let Some(parent) = path.parent() {
         ensure_dir(parent).map_err(|e| {
@@ -41,7 +42,6 @@ pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(),
             let _ = fs::remove_file(&path);
         }
     }
-    use std::io::Write;
     fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -60,7 +60,7 @@ pub fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(),
 /// `O_NOFOLLOW` for Linux (asm-generic and x86 value, `00400000`). Used to
 /// refuse a symlink planted at a worker-writable status channel path. Spelled
 /// here because the crate stays zero-dependency (no `libc`).
-const O_NOFOLLOW: i32 = 0o400000;
+const O_NOFOLLOW: i32 = 0o400_000;
 
 /// Merge the pending status channels into an already-loaded worker list and
 /// persist the ones that changed. A worker that cannot write its own
@@ -73,7 +73,7 @@ const O_NOFOLLOW: i32 = 0o400000;
 /// (`read_worker`, an MCP objective filter) would otherwise delete every
 /// other worker's pending report. An incomplete list still *applies* what it
 /// can match and leaves the rest on disk for the pass that reads them.
-pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete: bool) -> usize {
+pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete: bool) -> usize {
     let dir = project_state_dir(root).join("status");
     let Ok(entries) = fs::read_dir(&dir) else {
         return 0;
@@ -127,13 +127,12 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
         // refuses that final-component symlink (ELOOP), and `.take(4096)`
         // bounds the read on the very same descriptor, so even a racing
         // replacement cannot exceed the cap.
-        let file = match fs::OpenOptions::new()
+        let Ok(file) = fs::OpenOptions::new()
             .read(true)
             .custom_flags(O_NOFOLLOW)
             .open(&path)
-        {
-            Ok(file) => file,
-            Err(_) => continue,
+        else {
+            continue;
         };
         let mut text = String::new();
         if file.take(4096).read_to_string(&mut text).is_err() {
@@ -193,25 +192,22 @@ pub fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete:
                     if scan.is_none() {
                         scan = super::store::record_paths(root).ok();
                     }
-                    match scan.as_ref().and_then(|paths| {
+                    if let Some(record_path) = scan.as_ref().and_then(|paths| {
                         paths
                             .iter()
                             .find(|(n, _)| n == &*w.name)
                             .map(|(_, p)| p.clone())
-                    }) {
-                        Some(record_path) => record_path,
-                        None => {
-                            // A missing listing is a read error, not proof the
-                            // record is gone: keep the channel for the next
-                            // pass. Otherwise the record is gone (a concurrent
-                            // forget removed it) — drop the channel and never
-                            // recreate it from this stale snapshot.
-                            if scan.is_none() {
-                                continue;
-                            }
-                            let _ = fs::remove_file(&path);
+                    }) { record_path } else {
+                        // A missing listing is a read error, not proof the
+                        // record is gone: keep the channel for the next
+                        // pass. Otherwise the record is gone (a concurrent
+                        // forget removed it) — drop the channel and never
+                        // recreate it from this stale snapshot.
+                        if scan.is_none() {
                             continue;
                         }
+                        let _ = fs::remove_file(&path);
+                        continue;
                     }
                 }
             };

@@ -28,14 +28,14 @@ fn key_name(key: crate::term::Key) -> Option<String> {
         Key::CtrlS => "C-s",
         Key::CtrlU => "C-u",
         Key::CtrlW => "C-w",
-        Key::Ctrl(ch) => return Some(format!("C-{}", ch)),
+        Key::Ctrl(ch) => return Some(format!("C-{ch}")),
         Key::Char(_) | Key::Unknown => return None,
     };
     Some(name.to_string())
 }
 
 impl Tmux {
-    pub fn send_text(&self, session: &str, text: &str) -> Result<(), String> {
+    pub(crate) fn send_text(&self, session: &str, text: &str) -> Result<(), String> {
         self.type_text(session, text)?;
         // A harness TUI that reads the text and the Enter in the same batch
         // can drop the Enter: the message stays parked in the composer while
@@ -52,9 +52,9 @@ impl Tmux {
     /// Type text into the session's pane without submitting it. A newline in
     /// the payload is pasted as one bracketed block, so a multiline prompt is
     /// not run fragment by fragment.
-    pub fn type_text(&self, session: &str, text: &str) -> Result<(), String> {
+    pub(crate) fn type_text(&self, session: &str, text: &str) -> Result<(), String> {
         // send-keys addresses a pane, so target the session's active pane.
-        let target = format!("={}:", session);
+        let target = format!("={session}:");
         if text.contains('\n') {
             // `send-keys -l` turns each newline into an Enter, which would run
             // a multiline prompt fragment by fragment. Buffer and paste it as
@@ -119,8 +119,8 @@ impl Tmux {
 
     /// Submit whatever is in the session's composer. An empty composer ignores
     /// it, so this is safe as a retry.
-    pub fn press_enter(&self, session: &str) -> Result<(), String> {
-        let target = format!("={}:", session);
+    pub(crate) fn press_enter(&self, session: &str) -> Result<(), String> {
+        let target = format!("={session}:");
         let out = self.run(["send-keys", "-t", &target, "Enter"])?;
         if !out.status.success() {
             return Err(stderr_of(&out));
@@ -132,9 +132,9 @@ impl Tmux {
     /// would. A printable character goes in as literal text (so a layout with
     /// dead keys still sends what the user typed); every other key uses its
     /// tmux name.
-    pub fn send_key(&self, session: &str, key: crate::term::Key) -> Result<(), String> {
+    pub(crate) fn send_key(&self, session: &str, key: crate::term::Key) -> Result<(), String> {
         use crate::term::Key;
-        let target = format!("={}:", session);
+        let target = format!("={session}:");
         match key {
             Key::Char(ch) => {
                 let mut buf = [0u8; 4];

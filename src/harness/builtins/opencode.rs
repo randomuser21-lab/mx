@@ -1,4 +1,4 @@
-//! OpenCode has no per-launch flag for an MCP server: it reads `opencode.json`
+//! `OpenCode` has no per-launch flag for an MCP server: it reads `opencode.json`
 //! from the directory it starts in and from `.opencode/opencode.json`, which
 //! takes precedence. The per-worker wiring writes that second file, so a worker
 //! gets its own server entry without touching the project's shared
@@ -54,7 +54,11 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     wiring_path,
 };
 
-/// OpenCode's persistent wiring is the project `opencode.json`.
+/// `OpenCode`'s persistent wiring is the project `opencode.json`.
+// The `Option` is the contract: `claude` and `codex` return `None` for the
+// same fn-pointer shape, so this harness's always-present wiring keeps the
+// signature instead of specializing one member of the table.
+#[allow(clippy::unnecessary_wraps)]
 fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
     Some(("project", root.join("opencode.json")))
 }
@@ -99,7 +103,7 @@ impl HarnessDriver for Driver {
 
 /// `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`.
 ///
-/// The one directory OpenCode reads both `opencode.json` and `auth.json` from,
+/// The one directory `OpenCode` reads both `opencode.json` and `auth.json` from,
 /// so the install path and the doctor login check cannot disagree.
 pub(crate) fn opencode_config_home() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -110,7 +114,7 @@ pub(crate) fn opencode_config_home() -> PathBuf {
     base.join("opencode")
 }
 
-/// OpenCode's entry. The server list lives under `mcp.servers`, not
+/// `OpenCode`'s entry. The server list lives under `mcp.servers`, not
 /// `mcpServers`, and the entry is shared by every worker: identity rides in
 /// `environment`, which each worker's own process fills in.
 fn opencode_mcp_entry(mx: &str, root: &Path, dir: &Path) -> Json {
@@ -145,7 +149,7 @@ fn opencode_mcp_entry(mx: &str, root: &Path, dir: &Path) -> Json {
     ])
 }
 
-/// Merge the `mx` server into OpenCode's `mcp.servers` table.
+/// Merge the `mx` server into `OpenCode`'s `mcp.servers` table.
 fn merge_opencode_config(existing: &str, entry: Json) -> Result<String, String> {
     let mut value = if existing.trim().is_empty() {
         Json::Object(Vec::new())
@@ -155,30 +159,24 @@ fn merge_opencode_config(existing: &str, entry: Json) -> Result<String, String> 
     let Json::Object(top) = &mut value else {
         return Err("opencode.json must contain a JSON object".to_string());
     };
-    let mcp = match top.iter().position(|(k, _)| k == "mcp") {
-        Some(i) => match &mut top[i].1 {
+    let mcp = if let Some(i) = top.iter().position(|(k, _)| k == "mcp") { match &mut top[i].1 {
+        Json::Object(items) => items,
+        _ => return Err("the mcp setting must be a JSON object".to_string()),
+    } } else {
+        top.push(("mcp".to_string(), Json::Object(Vec::new())));
+        match &mut top.last_mut().unwrap().1 {
             Json::Object(items) => items,
-            _ => return Err("the mcp setting must be a JSON object".to_string()),
-        },
-        None => {
-            top.push(("mcp".to_string(), Json::Object(Vec::new())));
-            match &mut top.last_mut().unwrap().1 {
-                Json::Object(items) => items,
-                _ => unreachable!(),
-            }
+            _ => unreachable!(),
         }
     };
-    let servers = match mcp.iter().position(|(k, _)| k == "servers") {
-        Some(i) => match &mut mcp[i].1 {
+    let servers = if let Some(i) = mcp.iter().position(|(k, _)| k == "servers") { match &mut mcp[i].1 {
+        Json::Object(items) => items,
+        _ => return Err("the mcp.servers setting must be a JSON object".to_string()),
+    } } else {
+        mcp.push(("servers".to_string(), Json::Object(Vec::new())));
+        match &mut mcp.last_mut().unwrap().1 {
             Json::Object(items) => items,
-            _ => return Err("the mcp.servers setting must be a JSON object".to_string()),
-        },
-        None => {
-            mcp.push(("servers".to_string(), Json::Object(Vec::new())));
-            match &mut mcp.last_mut().unwrap().1 {
-                Json::Object(items) => items,
-                _ => unreachable!(),
-            }
+            _ => unreachable!(),
         }
     };
     match servers.iter().position(|(k, _)| k == "mx") {
@@ -190,10 +188,10 @@ fn merge_opencode_config(existing: &str, entry: Json) -> Result<String, String> 
     Ok(body)
 }
 
-/// The project config OpenCode loads with the highest precedence.
+/// The project config `OpenCode` loads with the highest precedence.
 const OPENCODE_PROJECT_CONFIG: &str = ".opencode/opencode.json";
 
-/// Write one OpenCode configuration file, keeping every other key and server.
+/// Write one `OpenCode` configuration file, keeping every other key and server.
 pub(crate) fn write_opencode_config(
     file: &Path,
     mx: &str,

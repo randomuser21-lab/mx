@@ -1,4 +1,4 @@
-use super::*;
+use super::missing_harness_hint;
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -81,7 +81,7 @@ pub(crate) fn post_session_warnings(
         Some(if orchestrator.is_empty() {
             "  mx | harness session".to_string()
         } else if cfg.general.return_key.trim().is_empty() {
-            format!("  mx | return: {}", orchestrator)
+            format!("  mx | return: {orchestrator}")
         } else {
             format!(
                 "  mx | prefix {} returns to {}",
@@ -106,7 +106,7 @@ pub(crate) fn post_session_warnings(
     // contains the original task, and typing it again would duplicate it.
     if kind.task_delivery() == crate::harness::TaskDelivery::Keys
         && !task.is_empty()
-        && (!(resume && !fresh) || kind.retypes_task_on_resume())
+        && (!resume || fresh || kind.retypes_task_on_resume())
     {
         let text = if brief_text.trim().is_empty() {
             task.to_string()
@@ -224,14 +224,13 @@ pub(crate) fn confirm_submitted(tmux: &dyn crate::backend::Backend, session: &st
     }
     let name = display_safe(session, false);
     if let Err(e) = tmux.press_enter(session) {
-        crate::log::warning("send", &format!("{}: re-submit failed: {}", name, e));
+        crate::log::warning("send", &format!("{name}: re-submit failed: {e}"));
         return;
     }
     crate::log::warning(
         "send",
         &format!(
-            "message still parked in `{}` after the submit; pressed Enter again",
-            name
+            "message still parked in `{name}` after the submit; pressed Enter again"
         ),
     );
 }

@@ -4,8 +4,8 @@ mod parse;
 mod spec;
 mod value;
 
-pub use brief::{brief, default_config_text, orchestrator_instructions};
-pub use build::expand;
+pub(crate) use brief::{brief, default_config_text, orchestrator_instructions};
+pub(crate) use build::expand;
 #[cfg(test)]
 pub(crate) use value::unquote;
 
@@ -22,7 +22,7 @@ pub struct Harness {
     pub args: Vec<String>,
     pub prompt: String,
     /// Arguments that receive the mx system brief via the {brief} placeholder.
-    /// OMP leaves this empty because its extension reads MX_BRIEF instead.
+    /// OMP leaves this empty because its extension reads `MX_BRIEF` instead.
     pub brief_args: Vec<String>,
     /// Arguments used instead of the task prompt when resuming a saved
     /// conversation. Empty means the harness has no resume mode.

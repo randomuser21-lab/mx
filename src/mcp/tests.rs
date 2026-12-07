@@ -15,14 +15,14 @@ fn tools_list_is_valid_json() {
 fn tool<'a>(list: &'a Value, name: &str) -> &'a Value {
     let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
         Value::Array(items) => items,
-        other => panic!("tools is not an array: {:?}", other),
+        other => panic!("tools is not an array: {other:?}"),
     };
     tools
         .iter()
         .find(|tool| {
             obj_get(tool.as_object().unwrap(), "name").and_then(Value::as_str) == Some(name)
         })
-        .unwrap_or_else(|| panic!("missing tool {}", name))
+        .unwrap_or_else(|| panic!("missing tool {name}"))
 }
 
 fn schema<'a>(list: &'a Value, name: &str) -> &'a Value {
@@ -53,7 +53,7 @@ fn every_tool_carries_behaviour_annotations() {
     let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
     let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
         Value::Array(items) => items,
-        other => panic!("tools is not an array: {:?}", other),
+        other => panic!("tools is not an array: {other:?}"),
     };
     for (name, ro, de, idem, ow) in expected {
         let t = tool(&list, name);
@@ -84,7 +84,7 @@ fn tools_list_matches_the_shared_tool_names() {
     let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
     let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
         Value::Array(items) => items,
-        other => panic!("tools is not an array: {:?}", other),
+        other => panic!("tools is not an array: {other:?}"),
     };
     let names: Vec<&str> = tools
         .iter()
@@ -142,8 +142,7 @@ fn tool_schemas_match_the_arguments_they_accept() {
     ] {
         assert!(
             obj_get(props.as_object().unwrap(), key).is_some(),
-            "spawn_worker schema lacks `{}`",
-            key
+            "spawn_worker schema lacks `{key}`"
         );
     }
     let status = obj_get(
@@ -156,7 +155,7 @@ fn tool_schemas_match_the_arguments_they_accept() {
     .unwrap();
     let values = match obj_get(status, "enum").unwrap() {
         Value::Array(items) => items,
-        other => panic!("enum is not an array: {:?}", other),
+        other => panic!("enum is not an array: {other:?}"),
     }
     .iter()
     .map(|v| v.as_str().unwrap())
@@ -193,8 +192,7 @@ fn tool_schemas_match_the_arguments_they_accept() {
                 key
             )
             .is_some(),
-            "wait_workers schema lacks `{}`",
-            key
+            "wait_workers schema lacks `{key}`"
         );
     }
     let team_props = obj_get(
@@ -215,8 +213,7 @@ fn tool_schemas_match_the_arguments_they_accept() {
     ] {
         assert!(
             obj_get(team_props, key).is_some(),
-            "spawn_team schema lacks `{}`",
-            key
+            "spawn_team schema lacks `{key}`"
         );
     }
     let read_props = obj_get(
@@ -228,8 +225,7 @@ fn tool_schemas_match_the_arguments_they_accept() {
     for key in ["name", "inbox", "since", "messages"] {
         assert!(
             obj_get(read_props, key).is_some(),
-            "read_worker schema lacks `{}`",
-            key
+            "read_worker schema lacks `{key}`"
         );
     }
 }
@@ -266,11 +262,10 @@ fn initialize_negotiates_the_protocol_and_adds_instructions() {
     server.policy = crate::policy::ToolPolicy::all();
     for version in PROTOCOL_VERSIONS {
         let request = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{}\"}}}}",
-                version
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{version}\"}}}}"
             );
         let response = server.handle_line(Value::parse(&request).ok()).unwrap();
-        assert!(response.contains(&format!("\"protocolVersion\":\"{}\"", version)));
+        assert!(response.contains(&format!("\"protocolVersion\":\"{version}\"")));
         assert!(response.contains("\"instructions\":"));
         assert!(response.contains("spawn_worker"));
         assert!(response.contains("wait_workers"));
@@ -289,8 +284,7 @@ fn initialize_negotiates_the_protocol_and_adds_instructions() {
             .handle_line(Value::parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}",).ok())
             .unwrap();
     assert!(unknown.contains(&format!(
-        "\"protocolVersion\":\"{}\"",
-        LATEST_PROTOCOL_VERSION
+        "\"protocolVersion\":\"{LATEST_PROTOCOL_VERSION}\""
     )));
 }
 
@@ -329,8 +323,8 @@ fn instructions_name_exactly_the_tools_the_policy_allows() {
             let instructions = obj_get(result.as_object().unwrap(), "instructions")
                 .and_then(Value::as_str)
                 .unwrap();
-            assert_eq!(instructions, expected, "policy {}", spec);
-            assert!(!instructions.contains("spawn_worker"), "policy {}", spec);
+            assert_eq!(instructions, expected, "policy {spec}");
+            assert!(!instructions.contains("spawn_worker"), "policy {spec}");
         }
 }
 
@@ -344,15 +338,12 @@ fn structurally_invalid_tools_call_is_invalid_params() {
         r#""params":{"name":"list_workers","arguments":[]}"#,
     ] {
         let request = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",{}}}",
-            params
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",{params}}}"
         );
         let response = server.handle_line(Value::parse(&request).ok()).unwrap();
         assert!(
             response.contains("\"error\":{\"code\":-32602"),
-            "{} -> {}",
-            request,
-            response
+            "{request} -> {response}"
         );
     }
 }
@@ -475,7 +466,7 @@ fn data_tools_declare_output_schema_and_required() {
     let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
     let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
         Value::Array(items) => items,
-        other => panic!("tools is not an array: {:?}", other),
+        other => panic!("tools is not an array: {other:?}"),
     };
     for t in tools {
         let name = obj_get(t.as_object().unwrap(), "name")

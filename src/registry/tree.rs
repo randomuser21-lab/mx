@@ -7,7 +7,7 @@ use std::collections::HashMap;
 /// iterative, so the cost is linear in the registry size instead of a scan per
 /// parent. A record whose `parent` names nobody is emitted at the root, which
 /// keeps orphans and older-version records visible.
-pub fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
+pub(crate) fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
     // Bucket 0 is the walk order: roots first, then every record, so an orphan
     // that hangs off a missing parent still shows up at the root. Every other
     // bucket is the child list of one worker name, in ascending index order.
@@ -26,14 +26,11 @@ pub fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
             roots += 1;
             continue;
         }
-        let bucket = match by_parent.get(&*worker.parent) {
-            Some(&bucket) => bucket,
-            None => {
-                let bucket = counts.len();
-                counts.push(0);
-                by_parent.insert(&*worker.parent, bucket);
-                bucket
-            }
+        let bucket = if let Some(&bucket) = by_parent.get(&*worker.parent) { bucket } else {
+            let bucket = counts.len();
+            counts.push(0);
+            by_parent.insert(&*worker.parent, bucket);
+            bucket
         };
         counts[bucket] += 1;
     }

@@ -10,9 +10,8 @@ pub(super) fn parse_string(value: &str) -> Result<String, String> {
 
 pub(crate) fn unquote(v: &str) -> Result<String, String> {
     let v = v.trim();
-    let quote = match v.chars().next() {
-        Some(c @ ('"' | '\'')) => c,
-        _ => return Ok(v.to_string()),
+    let Some(quote @ ('"' | '\'')) = v.chars().next() else {
+        return Ok(v.to_string());
     };
     // Walk to the real closing quote, honoring `\"` escapes in basic (double)
     // strings; literal (single) strings have no escapes. Anything non-blank
@@ -34,19 +33,23 @@ pub(crate) fn unquote(v: &str) -> Result<String, String> {
             break;
         }
     }
-    let close = close.ok_or_else(|| format!("unterminated string (missing closing {})", quote))?;
+    let close = close.ok_or_else(|| format!("unterminated string (missing closing {quote})"))?;
     if !v[close + 1..].trim().is_empty() {
         return Err("unexpected text after closing quote".to_string());
     }
     let inner = &v[1..close];
     if quote == '"' {
-        unescape(inner)
+        Ok(unescape(inner))
     } else {
         Ok(inner.to_string())
     }
 }
 
-fn unescape(s: &str) -> Result<String, String> {
+/// Expand the `\n`-style escapes of a double-quoted TOML literal string.
+/// Literal (single-quoted) strings never reach here. Unrecognized escapes
+/// keep the backslash, and a trailing backslash is kept too: neither can
+/// fail, so this returns `String`.
+fn unescape(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
@@ -58,8 +61,8 @@ fn unescape(s: &str) -> Result<String, String> {
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
             Some('r') => out.push('\r'),
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
+            // `\"` and `\\` push the escaped character itself.
+            Some(escaped @ ('"' | '\\')) => out.push(escaped),
             Some(other) => {
                 out.push('\\');
                 out.push(other);
@@ -67,7 +70,7 @@ fn unescape(s: &str) -> Result<String, String> {
             None => out.push('\\'),
         }
     }
-    Ok(out)
+    out
 }
 
 pub(super) fn parse_bool(value: &str) -> Result<bool, String> {

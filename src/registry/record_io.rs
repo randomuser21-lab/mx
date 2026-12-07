@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// Derived file name (without extension) for a worker record. Also used for
 /// the inbox cursor file so both share the same name mapping.
-pub fn file_stem(name: &str) -> String {
+pub(crate) fn file_stem(name: &str) -> String {
     let mut out = String::new();
     file_stem_into(name, &mut out);
     out
@@ -21,13 +21,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub fn reset_file_stem_derivations() {
+pub(crate) fn reset_file_stem_derivations() {
     FILE_STEM_DERIVATIONS.with(|c| c.set(0));
 }
 
 #[cfg(test)]
-pub fn file_stem_derivations() -> u64 {
-    FILE_STEM_DERIVATIONS.with(|c| c.get())
+pub(crate) fn file_stem_derivations() -> u64 {
+    FILE_STEM_DERIVATIONS.with(std::cell::Cell::get)
 }
 
 /// Append the derived file name (without extension) for `name` to `out`,
@@ -35,13 +35,13 @@ pub fn file_stem_derivations() -> u64 {
 /// time. The bytes match [`file_stem`] exactly: the slug, a dash, then the
 /// full 64-bit FNV hash as 16 zero-padded lowercase hex digits (32 bits were
 /// too easy to collide on for long names).
-pub fn file_stem_into(name: &str, out: &mut String) {
+pub(crate) fn file_stem_into(name: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     #[cfg(test)]
     FILE_STEM_DERIVATIONS.with(|c| c.set(c.get() + 1));
     out.push_str(&crate::util::truncate_slug(name, 40));
     out.push('-');
     let hash = crate::util::fnv1a(name);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     for shift in (0..64).step_by(4).rev() {
         out.push(HEX[((hash >> shift) & 0xf) as usize] as char);
     }
@@ -52,7 +52,7 @@ pub fn file_stem_into(name: &str, out: &mut String) {
 /// `mx master` walks the global store, where a record's directory — not a
 /// project root it is handed — is what it has, so it cannot go through
 /// [`list`](super::list). The same symlink and size guards as the registry scan apply.
-pub fn read_record(path: &Path) -> Result<Worker, String> {
+pub(crate) fn read_record(path: &Path) -> Result<Worker, String> {
     read_worker(path)
 }
 
@@ -141,7 +141,7 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
             "socket" if socket.is_none() => socket = Some(scan.string()?),
             "mx_tools" if !mx_tools_seen => {
                 mx_tools_seen = true;
-                mx_tools = scan.string_array()?
+                mx_tools = scan.string_array()?;
             }
             "objective" if objective.is_none() => objective = Some(scan.string()?),
             "model" if model.is_none() => model = Some(scan.string()?),

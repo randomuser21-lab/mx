@@ -19,7 +19,7 @@ use super::base64::{base64_decode, base64_encode};
 /// (`byte_offset`, `last_line`); `encode`/`decode` turn a cursor into the
 /// opaque base64 value that `--json` prints and `--since` accepts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Cursor {
+pub(crate) struct Cursor {
     /// Bytes consumed in OUTBOX.jsonl.
     pub byte_offset: u64,
     /// 1-based number of the last complete line consumed.
@@ -47,7 +47,7 @@ impl Cursor {
     /// the cursor no longer costs a `format!` `String` plus the base64 `String`
     /// on top. The bytes are the ones `decode` and the integration tests pin
     /// (`eyJvZmZzZXQiOjQyMzEsImxpbmUiOjE3fQ==`).
-    pub fn encode(&self) -> String {
+    pub(crate) fn encode(&self) -> String {
         use std::fmt::Write as _;
         let mut json = String::with_capacity(40);
         // `write!` into a `String` is infallible.
@@ -59,11 +59,11 @@ impl Cursor {
         base64_encode(json.as_bytes())
     }
 
-    pub fn decode(text: &str) -> Result<Cursor, String> {
+    pub(crate) fn decode(text: &str) -> Result<Cursor, String> {
         // Every failure names the cursor: `--since` gets its value from a
         // caller, and "invalid cursor" is what tells them which argument to
         // fix instead of a bare JSON or UTF-8 complaint.
-        let failed = |detail: String| format!("invalid cursor: {}", detail);
+        let failed = |detail: String| format!("invalid cursor: {detail}");
         let decoded = base64_decode(text.trim()).map_err(failed)?;
         // Fast path: `encode` writes exactly `{"offset":N,"line":M}`, so the two
         // numbers are split out without a UTF-8 `String` and a JSON tree. A
@@ -94,13 +94,13 @@ impl Cursor {
 }
 
 /// `<stem>.inbox.cursor` under the project state dir.
-pub fn cursor_path(root: &Path, name: &str) -> PathBuf {
+pub(crate) fn cursor_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.inbox.cursor", registry::file_stem(name)))
 }
 
 /// Drop the persisted cursor. Called by `mx worker kill --forget` so no orphan
 /// file outlives the record.
-pub fn remove_cursor(root: &Path, name: &str) -> Result<(), String> {
+pub(crate) fn remove_cursor(root: &Path, name: &str) -> Result<(), String> {
     let path = cursor_path(root, name);
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -124,29 +124,27 @@ fn cursor_is_stale(path: &Path) -> bool {
     const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
     fs::metadata(path)
         .and_then(|m| m.modified())
-        .map(|t| t.elapsed().map(|age| age > MAX_AGE).unwrap_or(false))
-        .unwrap_or(false)
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > MAX_AGE))
 }
 /// Drop `.inbox.cursor` / `.messages.cursor` files whose stem has no matching
 /// record. A crash between `kill --forget` and the cursor removal (or a record
 /// removed by an older version) otherwise leaves a cursor no reader will ever
 /// consult. The live stems come from one listing; anything not in that set is
 /// an orphan.
-pub fn gc_cursors(root: &Path) {
+pub(crate) fn gc_cursors(root: &Path) {
     if CURSORS_GC.swap(true, Ordering::Relaxed) {
         return;
     }
-    let live: std::collections::HashSet<String> = match registry::list(root) {
-        Ok(workers) => workers
+    let Ok(live) = registry::list(root).map(|workers| {
+        workers
             .iter()
             .map(|w| registry::file_stem(&w.name))
-            .collect(),
+            .collect::<std::collections::HashSet<String>>()
+    }) else {
         // A registry that will not list must not have its cursors reaped: clear
         // the once-flag so the next pass tries again instead of never sweeping.
-        Err(_) => {
-            CURSORS_GC.store(false, Ordering::Relaxed);
-            return;
-        }
+        CURSORS_GC.store(false, Ordering::Relaxed);
+        return;
     };
     let dir = registry::workers_dir(root);
     let Ok(entries) = fs::read_dir(&dir) else {

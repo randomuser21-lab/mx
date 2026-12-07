@@ -6,7 +6,7 @@
 
 use super::sanitize::skip_escape;
 
-pub fn char_width(ch: char) -> usize {
+pub(crate) fn char_width(ch: char) -> usize {
     let cp = ch as u32;
     if cp == 0 || ch.is_control() {
         return 0;
@@ -85,7 +85,7 @@ pub fn char_width(ch: char) -> usize {
     }
 }
 
-pub fn display_width(s: &str) -> usize {
+pub(crate) fn display_width(s: &str) -> usize {
     let mut walk = ClusterWalk::new(s.chars());
     let mut width = 0;
     while let Some(w) = walk_cluster(&mut walk, |_| {}) {
@@ -215,7 +215,7 @@ fn walk_cluster<I: Iterator<Item = char>>(
 }
 
 /// Byte length of the first rendered cluster of `s`, or 0 when it is empty.
-pub fn cluster_len(s: &str) -> usize {
+pub(crate) fn cluster_len(s: &str) -> usize {
     let mut walk = ClusterWalk::new(s.chars());
     let mut len = 0;
     let _ = walk_cluster(&mut walk, |c| len += c.len_utf8());
@@ -229,7 +229,7 @@ pub fn cluster_len(s: &str) -> usize {
 /// arithmetic keeps a variation selector (`❤️`), a ZWJ join (`👨‍👩`) or a
 /// regional-indicator pair together: splitting one across two rows renders
 /// columns the sum of the code points does not predict.
-pub fn boundary_at(s: &str, max_width: usize) -> usize {
+pub(crate) fn boundary_at(s: &str, max_width: usize) -> usize {
     boundary_at_with_width(s, max_width).0
 }
 
@@ -237,7 +237,7 @@ pub fn boundary_at(s: &str, max_width: usize) -> usize {
 /// prefix occupies. Wrapping needs both the cut point and its width; taking
 /// them from one walk avoids re-measuring the same clusters with
 /// [`display_width`].
-pub fn boundary_at_with_width(s: &str, max_width: usize) -> (usize, usize) {
+pub(crate) fn boundary_at_with_width(s: &str, max_width: usize) -> (usize, usize) {
     let mut walk = ClusterWalk::new(s.chars());
     let mut used = 0;
     let mut len = 0;
@@ -263,7 +263,7 @@ pub fn boundary_at_with_width(s: &str, max_width: usize) -> (usize, usize) {
 /// do, which is the only reason this is safe. A future caller with raw text
 /// must sanitize before calling, or use [`push_display`] which sanitizes and
 /// clips in one pass.
-pub fn clip(s: &str, max_width: usize) -> String {
+pub(crate) fn clip(s: &str, max_width: usize) -> String {
     let mut out = String::with_capacity(s.len());
     clip_into(&mut out, s, max_width);
     out
@@ -273,7 +273,7 @@ pub fn clip(s: &str, max_width: usize) -> String {
 /// returning the number of columns appended. The destination is reused rather
 /// than allocated, and the walk matches [`display_width`] cluster for cluster
 /// so the result is never wider than the budget.
-pub fn clip_into(out: &mut String, s: &str, max_width: usize) -> usize {
+pub(super) fn clip_into(out: &mut String, s: &str, max_width: usize) -> usize {
     let mut walk = ClusterWalk::new(s.chars());
     let mut used = 0;
     // Mark where each cluster begins so a cluster that would overrun the
@@ -294,7 +294,7 @@ pub fn clip_into(out: &mut String, s: &str, max_width: usize) -> usize {
 /// four spaces, flatten `\n` to a space) and append the largest prefix that
 /// fits `max_width` display columns to `out`. Returns the columns actually
 /// appended. One cluster walk, no intermediate allocation.
-pub fn push_display(out: &mut String, input: &str, max_width: usize) -> usize {
+pub(crate) fn push_display(out: &mut String, input: &str, max_width: usize) -> usize {
     let mut walk = ClusterWalk::new(SanitizedChars::new(input));
     let mut used = 0;
     // As with `clip_into`, a cluster that overruns the budget is undone by

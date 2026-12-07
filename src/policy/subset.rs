@@ -3,7 +3,7 @@ use super::{ToolPolicy, STATUS_TOOL};
 
 impl ToolPolicy {
     /// `True` when every tool this policy allows is also allowed by `parent`.
-    pub fn is_subset_of(&self, parent: &ToolPolicy) -> bool {
+    pub(crate) fn is_subset_of(&self, parent: &ToolPolicy) -> bool {
         match &self.allowed {
             None => parent.is_unrestricted(),
             Some(names) => {

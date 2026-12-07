@@ -8,11 +8,11 @@ use super::tickets::{age_secs, held_path, lock_dir, pid_alive, slot_path, ticket
 use super::{Holder, Status, Waiter};
 
 /// What `mx lock status` reports.
-pub fn status(root: &Path, name: &str) -> Result<Status, String> {
+pub(crate) fn status(root: &Path, name: &str) -> Result<Status, String> {
     let dir = lock_dir(root, name)?;
     let slots = fs::read_dir(&dir)
         .ok()
-        .map(|entries| {
+        .map_or(0, |entries| {
             entries
                 .flatten()
                 .filter_map(|e| {
@@ -23,10 +23,8 @@ pub fn status(root: &Path, name: &str) -> Result<Status, String> {
                         .and_then(|s| s.parse::<usize>().ok())
                 })
                 .max()
-                .map(|max| max + 1)
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
+                .map_or(0, |max| max + 1)
+        });
     let mut held = Vec::new();
     for slot in 0..slots {
         let path = slot_path(&dir, slot);
@@ -35,7 +33,7 @@ pub fn status(root: &Path, name: &str) -> Result<Status, String> {
         };
         // A shared, non-blocking flock fails exactly when someone holds the
         // exclusive one: the only liveness signal that cannot go stale.
-        if try_lock(&file, true)? {
+        if try_lock(&file, true) {
             continue;
         }
         let text = fs::read_to_string(held_path(&dir, slot)).unwrap_or_default();

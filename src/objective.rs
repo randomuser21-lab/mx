@@ -18,10 +18,10 @@ use std::path::{Path, PathBuf};
 /// Cap on the text folded into a worker's brief. The brief travels as an
 /// argument and an environment variable, so a runaway objective must not be
 /// able to push a spawn past the argv limit.
-pub const MAX_BRIEF_CHARS: usize = 2000;
+pub(crate) const MAX_BRIEF_CHARS: usize = 2000;
 
 /// Directory holding one Markdown file per objective.
-pub fn dir(root: &Path) -> PathBuf {
+pub(crate) fn dir(root: &Path) -> PathBuf {
     project_state_dir(root).join("objectives")
 }
 
@@ -33,7 +33,7 @@ pub fn dir(root: &Path) -> PathBuf {
 /// file (and `--force` cannot rewrite another team's objective). Same shape as
 /// [`crate::registry::file_stem`]; the hash is over the folded slug, so the two
 /// spellings of one long name still fold together.
-pub fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let full = slugify(name);
     match full.char_indices().nth(40) {
         None => full,
@@ -44,12 +44,12 @@ pub fn slug(name: &str) -> String {
     }
 }
 
-pub fn path(root: &Path, slug: &str) -> PathBuf {
-    dir(root).join(format!("{}.md", slug))
+pub(crate) fn path(root: &Path, slug: &str) -> PathBuf {
+    dir(root).join(format!("{slug}.md"))
 }
 
 /// Write (or replace) an objective. Returns the path it wrote.
-pub fn write(root: &Path, slug: &str, text: &str) -> Result<PathBuf, String> {
+pub(crate) fn write(root: &Path, slug: &str, text: &str) -> Result<PathBuf, String> {
     if slug.trim().is_empty() {
         return Err("an objective needs a name".to_string());
     }
@@ -75,7 +75,7 @@ pub fn write(root: &Path, slug: &str, text: &str) -> Result<PathBuf, String> {
 /// The objective text, truncated to `MAX_BRIEF_CHARS`. `None` when the file
 /// does not exist, which is not an error: a parent may name an objective it
 /// has not written down yet, and the worker still belongs to that objective.
-pub fn read(root: &Path, slug: &str) -> Option<String> {
+pub(crate) fn read(root: &Path, slug: &str) -> Option<String> {
     if slug.trim().is_empty() {
         return None;
     }
@@ -112,7 +112,7 @@ pub fn read(root: &Path, slug: &str) -> Option<String> {
 }
 
 /// Every objective in the project, as (slug, path), sorted by slug.
-pub fn list(root: &Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn list(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir(root)) else {
         return out;
@@ -130,7 +130,7 @@ pub fn list(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-pub fn remove(root: &Path, slug: &str) -> Result<(), String> {
+pub(crate) fn remove(root: &Path, slug: &str) -> Result<(), String> {
     let path = path(root, slug);
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -151,7 +151,7 @@ mod tests {
     use super::*;
 
     fn temp(tag: &str) -> crate::util::TempRoot {
-        crate::util::TempRoot::new(&format!("objective-{}", tag))
+        crate::util::TempRoot::new(&format!("objective-{tag}"))
     }
 
     #[test]

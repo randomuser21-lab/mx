@@ -53,11 +53,10 @@ fn brief_and_instructions_name_every_tool() {
         .copied()
         .chain(std::iter::once(crate::mcpconfig::FEEDBACK_TOOL))
     {
-        assert!(brief_text.contains(name), "{} missing from brief", name);
+        assert!(brief_text.contains(name), "{name} missing from brief");
         assert!(
             instructions.contains(name),
-            "{} missing from orchestrator instructions",
-            name
+            "{name} missing from orchestrator instructions"
         );
     }
     assert!(!brief_text.contains("mx status done"));
@@ -105,7 +104,7 @@ fn supervision_skill_is_discoverable_and_names_real_tools() {
         "read_worker",
         "message_worker",
     ] {
-        assert!(SKILL.contains(tool), "skill omits the {} tool", tool);
+        assert!(SKILL.contains(tool), "skill omits the {tool} tool");
     }
     assert!(
         SKILL.contains("references/supervision-checklist.md"),

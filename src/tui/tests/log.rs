@@ -36,7 +36,7 @@ fn the_log_overlay_shows_the_tail_of_the_file() {
         parked_text.contains("line 1 "),
         "home does not reach the start"
     );
-    assert!(parked_text.contains(&format!("1-{} of 200", available)));
+    assert!(parked_text.contains(&format!("1-{available} of 200")));
 }
 
 #[test]
@@ -45,14 +45,13 @@ fn the_log_overlay_dismisses_without_quitting() {
         let mut app = log_app(20, (80, 24));
         app.quit = false;
         let action = handle_key(&mut app, key);
-        assert!(action.is_none(), "{:?} returned an action", key);
+        assert!(action.is_none(), "{key:?} returned an action");
         assert!(
             matches!(app.screen, Screen::Browse),
-            "{:?} did not close",
-            key
+            "{key:?} did not close"
         );
-        assert!(!app.quit, "{:?} quit the dashboard", key);
-        assert!(app.log.is_empty(), "{:?} kept the log text", key);
+        assert!(!app.quit, "{key:?} quit the dashboard");
+        assert!(app.log.is_empty(), "{key:?} kept the log text");
     }
 }
 

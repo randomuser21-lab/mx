@@ -158,7 +158,7 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
             util::display_safe(&parent, false)
         ));
     }
-    let mut children = worker::subtree_from(&all, &parent, depth)?;
+    let mut children = worker::subtree_from(&all, &parent, depth);
     // The same config `list` refreshes against: a Prime child's real state
     // lives in the daemon roster, so passing `None` here left `mx worker
     // children` showing a stale status the other surfaces already corrected.

@@ -14,7 +14,7 @@ impl ToolPolicy {
     /// Parse the value of `--mx-tools`: `all`, `parent-only`, `none`, or a
     /// comma-separated list. A blank value is rejected so an accidental empty
     /// flag can never mean "no tools"; `none` is the explicit empty allowlist.
-    pub fn parse(spec: &str) -> Result<ToolPolicy, String> {
+    pub(crate) fn parse(spec: &str) -> Result<ToolPolicy, String> {
         let spec = spec.trim();
         if spec.is_empty() {
             return Err("a tool policy cannot be empty; use `all`, `parent-only`, `none` or a comma-separated list".to_string());
@@ -84,14 +84,14 @@ impl ToolPolicy {
     /// that names only retired tools round-trips as "no tools" instead of
     /// collapsing into the unrestricted default.
     #[cfg(test)]
-    pub fn parse_optional(spec: &str) -> Result<ToolPolicy, String> {
+    pub(crate) fn parse_optional(spec: &str) -> Result<ToolPolicy, String> {
         if spec.trim().is_empty() || spec.trim() == "all" {
             return Ok(ToolPolicy::all());
         }
         ToolPolicy::parse(spec)
     }
 
-    pub fn from_names<I, S>(names: I) -> Self
+    pub(crate) fn from_names<I, S>(names: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,

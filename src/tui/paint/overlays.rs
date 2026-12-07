@@ -2,7 +2,7 @@
 //! has already dimmed the rows under the box, so these only stamp the box;
 //! every row they leave alone stays a full-width blank.
 
-use super::*;
+use super::{LOG_LINES, Frame, App, draw_box, Line, BOLD, display_width, FAINT, set_box_row, MUTED, FG, ACCENT};
 
 /// `lines 25-48 of 120`, or empty when the whole log already fits.
 fn log_note(available: usize, scroll: usize, len: usize) -> String {

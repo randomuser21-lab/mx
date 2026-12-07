@@ -7,14 +7,14 @@ use crate::util::{atomic_write, display_safe};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub fn find(root: &Path, name: &str) -> Result<Option<Worker>, String> {
+pub(crate) fn find(root: &Path, name: &str) -> Result<Option<Worker>, String> {
     Ok(find_with_listing(root, name)?.0)
 }
 
 /// Like [`find`], but on a miss also returns the listing it built, so a caller
 /// that needs the full set (for a hint) reuses it instead of parsing the
 /// registry a second time. The listing is `None` on the fast direct-read hit.
-pub fn find_with_listing(
+pub(crate) fn find_with_listing(
     root: &Path,
     name: &str,
 ) -> Result<(Option<Worker>, Option<Vec<Worker>>), String> {
@@ -31,7 +31,7 @@ pub fn find_with_listing(
     Ok((found, Some(known)))
 }
 
-pub fn save(root: &Path, worker: &Worker) -> Result<(), String> {
+pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
     // This lock covers the write only, not the read-modify-write around it:
     // two callers that each `find` a record, mutate their own snapshot and
     // `save` it back can still clobber each other (a concurrent kill lost to a
@@ -62,7 +62,7 @@ pub fn save(root: &Path, worker: &Worker) -> Result<(), String> {
 /// stale snapshot) or now belongs to a different worker (killed and respawned
 /// under the same name), or when `f` declined to write. The snapshot identity
 /// (`created` + `session`) is matched against the live record for that check.
-pub fn update<F>(root: &Path, snapshot: &Worker, f: F) -> Result<Option<Worker>, String>
+pub(crate) fn update<F>(root: &Path, snapshot: &Worker, f: F) -> Result<Option<Worker>, String>
 where
     F: FnOnce(&mut Worker) -> bool,
 {
@@ -120,7 +120,7 @@ pub(crate) fn record_paths(root: &Path) -> Result<Vec<(String, PathBuf)>, String
     Ok(out)
 }
 
-pub fn remove(root: &Path, name: &str) -> Result<(), String> {
+pub(crate) fn remove(root: &Path, name: &str) -> Result<(), String> {
     // Take the same advisory lock `save` does: a concurrent spawn or status
     // merge writes through this lock, so removing without it could race a
     // write that recreates the record we just deleted.
@@ -152,8 +152,7 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
             let stem_matches = path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .map(|s| s == stem)
-                .unwrap_or(false);
+                .is_some_and(|s| s == stem);
             if stem_matches {
                 fs::remove_file(&path).map_err(|e| {
                     format!(
@@ -165,8 +164,7 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
                 continue;
             }
             if read_worker(&path)
-                .map(|a| &*a.name == name)
-                .unwrap_or(false)
+                .is_ok_and(|a| &*a.name == name)
             {
                 fs::remove_file(&path).map_err(|e| {
                     format!(

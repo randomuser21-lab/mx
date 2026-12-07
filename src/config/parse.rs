@@ -16,7 +16,7 @@ pub(super) fn parse_file(path: &Path) -> Result<Layer, String> {
         format!(
             "{}: {}",
             display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
+            display_safe(&e, false)
         )
     })
 }
@@ -45,7 +45,7 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
             } else {
                 let (_, assignment) = split_line(&joined);
                 let (key, value) = assignment
-                    .ok_or_else(|| format!("line {}: expected key = value", start_line))?;
+                    .ok_or_else(|| format!("line {start_line}: expected key = value"))?;
                 apply_value(&mut layer, &section, key, value, start_line)?;
             }
             continue;
@@ -54,14 +54,14 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
             // The header ends at the first `]` outside a quoted name; text after
             // it is ignored, so `[general] junk` is a valid section header.
             let end = section_end(line)
-                .ok_or_else(|| format!("line {}: unterminated section", line_no))?;
+                .ok_or_else(|| format!("line {line_no}: unterminated section"))?;
             let inner = line[1..end].trim();
             if inner == "general" {
                 section = Section::General;
             } else if let Some(name) = inner.strip_prefix("harnesses.") {
-                let name = unquote(name.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
+                let name = unquote(name.trim()).map_err(|e| format!("line {line_no}: {e}"))?;
                 if name.is_empty() {
-                    return Err(format!("line {}: empty harness name", line_no));
+                    return Err(format!("line {line_no}: empty harness name"));
                 }
                 if !layer.harnesses.iter().any(|h| h.name == name) {
                     layer.harnesses.push(HarnessLayer {
@@ -80,7 +80,7 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
             continue;
         }
         let (key, value) =
-            assignment.ok_or_else(|| format!("line {}: expected key = value", line_no))?;
+            assignment.ok_or_else(|| format!("line {line_no}: expected key = value"))?;
         if value.trim_start().starts_with('[') && bracket_depth(value) > 0 {
             // The only allocation left on this path: a multi-line array joins
             // its lines into one buffer until the brackets balance.
@@ -90,7 +90,7 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
         apply_value(&mut layer, &section, key, value, line_no)?;
     }
     if let Some((line_no, _)) = pending {
-        return Err(format!("line {}: unterminated array", line_no));
+        return Err(format!("line {line_no}: unterminated array"));
     }
     Ok(layer)
 }
@@ -126,7 +126,7 @@ fn number<T: std::str::FromStr>(value: &str, line_no: usize, what: &str) -> Resu
     value
         .trim()
         .parse::<T>()
-        .map_err(|_| format!("line {}: {}", line_no, what))
+        .map_err(|_| format!("line {line_no}: {what}"))
 }
 
 fn apply_value(
@@ -136,18 +136,17 @@ fn apply_value(
     value: &str,
     line_no: usize,
 ) -> Result<(), String> {
-    let key = unquote(raw_key.trim()).map_err(|e| format!("line {}: {}", line_no, e))?;
+    let key = unquote(raw_key.trim()).map_err(|e| format!("line {line_no}: {e}"))?;
     // Each helper parses `value` and tags any error with its line, so the match
     // arms below read as `field = Some(kind(value)?)` without repeating the
     // `map_err` boilerplate.
-    let string = |v: &str| parse_string(v).map_err(|e| format!("line {}: {}", line_no, e));
-    let boolean = |v: &str| parse_bool(v).map_err(|e| format!("line {}: {}", line_no, e));
-    let array = |v: &str| parse_array(v).map_err(|e| format!("line {}: {}", line_no, e));
+    let string = |v: &str| parse_string(v).map_err(|e| format!("line {line_no}: {e}"));
+    let boolean = |v: &str| parse_bool(v).map_err(|e| format!("line {line_no}: {e}"));
+    let array = |v: &str| parse_array(v).map_err(|e| format!("line {line_no}: {e}"));
     let column = |v: &str| {
         v.trim().parse::<usize>().map_err(|e| {
             format!(
-                "line {}: models_column and models_skip_lines must be non-negative whole numbers (models_column is 1-based, 0 = off): {}",
-                line_no, e
+                "line {line_no}: models_column and models_skip_lines must be non-negative whole numbers (models_column is 1-based, 0 = off): {e}"
             )
         })
     };
@@ -164,7 +163,7 @@ fn apply_value(
                 "brief" => g.brief = Some(boolean(value)?),
                 "brief_extra" => g.brief_extra = Some(string(value)?),
                 "max_depth" => {
-                    g.max_depth = Some(number(value, line_no, "max_depth must be a number")?)
+                    g.max_depth = Some(number(value, line_no, "max_depth must be a number")?);
                 }
                 "restore_on_start" => g.restore_on_start = Some(boolean(value)?),
                 "turn_retry_max" => {
@@ -172,21 +171,21 @@ fn apply_value(
                         value,
                         line_no,
                         "turn_retry_max must be a number",
-                    )?)
+                    )?);
                 }
                 "turn_retry_backoff_ms" => {
                     g.turn_retry_backoff_ms = Some(number(
                         value,
                         line_no,
                         "turn_retry_backoff_ms must be a number",
-                    )?)
+                    )?);
                 }
                 "idle_timeout_secs" => {
                     g.idle_timeout_secs = Some(number(
                         value,
                         line_no,
                         "idle_timeout_secs must be a number",
-                    )?)
+                    )?);
                 }
                 "default_approve" => g.default_approve = Some(boolean(value)?),
                 "approve_timeout_secs" => {
@@ -194,7 +193,7 @@ fn apply_value(
                         value,
                         line_no,
                         "approve_timeout_secs must be a number",
-                    )?)
+                    )?);
                 }
                 other => {
                     return Err(format!(

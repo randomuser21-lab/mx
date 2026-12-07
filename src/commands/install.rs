@@ -55,8 +55,7 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
                     "  restart unharnessed in this project, then check with `unharnessed mcp list`"
                 ),
                 _ => println!(
-                    "  restart {} in this project, then check its MCP server list",
-                    harness
+                    "  restart {harness} in this project, then check its MCP server list"
                 ),
             }
             Ok(0)
@@ -91,7 +90,7 @@ pub(crate) fn cmd_mcp_install(root: &Path, cfg: &Config) -> Result<i32, String> 
         };
         match result {
             Ok(setup) if setup.args.is_empty() && setup.files.is_empty() => {
-                println!("mcp         {:<8} not supported yet", name);
+                println!("mcp         {name:<8} not supported yet");
             }
             Ok(setup) => println!(
                 "mcp         {:<8} ready{} ({} file(s))",
@@ -104,7 +103,7 @@ pub(crate) fn cmd_mcp_install(root: &Path, cfg: &Config) -> Result<i32, String> 
                 setup.files.len()
             ),
             Err(e) if e.ends_with("(skipped)") => {
-                println!("mcp         {:<8} missing (skipped)", name);
+                println!("mcp         {name:<8} missing (skipped)");
             }
             Err(e) => {
                 println!(
@@ -117,7 +116,7 @@ pub(crate) fn cmd_mcp_install(root: &Path, cfg: &Config) -> Result<i32, String> 
         }
     }
     if failed > 0 {
-        return Err(format!("{} harness(es) could not be configured", failed));
+        return Err(format!("{failed} harness(es) could not be configured"));
     }
     Ok(0)
 }
@@ -151,7 +150,7 @@ fn harness_binary(h: &crate::config::Harness) -> Option<String> {
 }
 
 pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
-    ensure_dir(&project_state_dir(root)).map_err(|e| format!("cannot create .mx: {}", e))?;
+    ensure_dir(&project_state_dir(root)).map_err(|e| format!("cannot create .mx: {e}"))?;
     let path = project_config_path(root);
     if path.exists() {
         // If the file does not parse, `init` is the repair command: keep the
@@ -218,7 +217,7 @@ pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
     Ok(0)
 }
 
-pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> Result<i32, String> {
+pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> i32 {
     println!(
         "project root  {}",
         util::display_safe(&root.display().to_string(), false)
@@ -258,5 +257,5 @@ pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> Result<i32, String> {
             util::display_safe(&h.command, false)
         );
     }
-    Ok(0)
+    0
 }

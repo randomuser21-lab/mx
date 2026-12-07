@@ -90,7 +90,7 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
             registry::json_string(clean)
         );
     } else {
-        println!("{}", clean);
+        println!("{clean}");
     }
     Ok(0)
 }
@@ -119,7 +119,7 @@ fn trim_blank_edges(text: &mut String) {
     // never shrink.
     let mut end = text.len();
     while end > 0 {
-        let line_start = text[..end].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let line_start = text[..end].rfind('\n').map_or(0, |p| p + 1);
         if line_start == end {
             end -= 1;
             continue;

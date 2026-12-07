@@ -1,4 +1,4 @@
-use super::*;
+use super::{send_as, tmux_for};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -6,7 +6,7 @@ use std::path::Path;
 
 /// What one broadcast addresses: an objective, or the children of one worker.
 #[derive(Clone, Debug, Default)]
-pub enum BroadcastScope {
+pub(crate) enum BroadcastScope {
     #[default]
     All,
     Objective(String),
@@ -27,7 +27,7 @@ impl BroadcastScope {
 
 /// The outcome of one broadcast. `delivered` and `failed` carry one entry
 /// per live target; the caller reports them, the registry carries nothing.
-pub struct BroadcastResult {
+pub(crate) struct BroadcastResult {
     pub delivered: Vec<String>,
     pub failed: Vec<String>,
 }
@@ -37,7 +37,7 @@ pub struct BroadcastResult {
 /// target in this set would be the conversation talking to itself. The
 /// chain walk stops at the first missing record or a link it has already
 /// seen, so a parent loop costs at most one lap.
-pub fn exclusion_set(all: &[Worker], caller: &str) -> std::collections::HashSet<String> {
+pub(crate) fn exclusion_set(all: &[Worker], caller: &str) -> std::collections::HashSet<String> {
     let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
     if caller.trim().is_empty() {
         return excluded;
@@ -57,7 +57,7 @@ pub fn exclusion_set(all: &[Worker], caller: &str) -> std::collections::HashSet<
 /// True when `w` is a target of `scope`. The objective matches on its
 /// slug, like every other objective selector in mx, so a caller passing
 /// the raw objective text still selects its team.
-pub fn in_scope(scope: &BroadcastScope, w: &Worker) -> bool {
+pub(crate) fn in_scope(scope: &BroadcastScope, w: &Worker) -> bool {
     match scope {
         BroadcastScope::All => true,
         BroadcastScope::Objective(objective) => {
@@ -102,7 +102,7 @@ pub(crate) fn scope_label(objective: Option<&str>, parent: Option<&str>) -> Stri
 ///
 /// A dead target fails its own delivery (`name: not running`) instead of
 /// shortening the list: a broadcast to nobody must not look like success.
-pub fn broadcast(
+pub(crate) fn broadcast(
     root: &Path,
     caller: &str,
     scope: &BroadcastScope,
@@ -140,12 +140,11 @@ pub fn broadcast(
         if let std::collections::hash_map::Entry::Vacant(e) = live_panes.entry(socket) {
             let listed = Tmux::new(e.key())
                 .panes_state()
-                .map(|rows| {
+                .map_or_default(|rows| {
                     rows.into_iter()
                         .map(|(session, pane)| (session.into_boxed_str(), !pane.dead))
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             e.insert(listed);
         }
     }
@@ -159,10 +158,10 @@ pub fn broadcast(
             rows.iter()
                 .any(|(session, up)| *up && **session == *w.session)
         });
-        if !live {
-            failed.push(format!("{}: not running", w.name));
-        } else {
+        if live {
             sendable.push(w);
+        } else {
+            failed.push(format!("{}: not running", w.name));
         }
     }
 
@@ -195,7 +194,7 @@ pub fn broadcast(
                     // One target at a time per thread: the queue, not the
                     // thread count, decides who sends next.
                     let next = {
-                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         q.pop().map(|w| {
                             let from = caller.to_string();
                             (w, from)
@@ -205,17 +204,17 @@ pub fn broadcast(
                     let outcome = send_as(root, &w.name, &from, message);
                     collected
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((w.name.clone(), outcome));
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((w.name, outcome));
                 });
             }
         });
-        collected.into_inner().unwrap_or_else(|e| e.into_inner())
+        collected.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     for (name, outcome) in results {
         match outcome {
             Ok(_) => delivered.push(name.to_string()),
-            Err(e) => failed.push(format!("{}: {}", name, e)),
+            Err(e) => failed.push(format!("{name}: {e}")),
         }
     }
     delivered.sort();
@@ -226,6 +225,7 @@ pub fn broadcast(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::Health;
     fn worker(name: &str, parent: &str, objective: &str) -> Worker {
         Worker {
             name: name.into(),
@@ -238,7 +238,7 @@ mod tests {
             status: "running".into(),
             orchestrator: "".into(),
             parent: parent.into(),
-            depth: if parent.is_empty() { 0 } else { 1 },
+            depth: usize::from(!parent.is_empty()),
             socket: "".into(),
             mx_tools: None,
             model: "".into(),

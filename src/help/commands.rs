@@ -2,7 +2,7 @@
 //! is not a `mx worker` subcommand; those live in [`super::worker`] and
 //! [`super::spawn`]).
 
-pub(crate) const OBJECTIVE_HELP: &str = r#"mx objective — the shared goal a set of workers answers to
+pub(crate) const OBJECTIVE_HELP: &str = r"mx objective — the shared goal a set of workers answers to
 
 Usage:
   mx objective list [--json]         list objectives and how many workers share them
@@ -19,7 +19,7 @@ instead of from a task string repeated by hand. The file is written by the
 orchestrator and read at spawn time: rewriting it does not change a team that is
 already running. The slug is lowercased, non-alphanumerics become dashes, and
 `--objective` accepts any spelling of the same name.
-"#;
+";
 
 pub(crate) const FEEDBACK_HELP: &str = r#"mx feedback — the machine-wide problem box
 
@@ -107,23 +107,23 @@ Examples:
   mx lock status gpu
 "#;
 
-pub(crate) const INIT_HELP: &str = r#"mx init — write .mx/config.toml and .mx/ORCHESTRATOR.md
+pub(crate) const INIT_HELP: &str = r"mx init — write .mx/config.toml and .mx/ORCHESTRATOR.md
 
 An existing valid config is kept. If the file no longer parses, mx saves a
 config.toml.invalid backup and writes a fresh one.
-"#;
+";
 
-pub(crate) const INSTALL_HELP: &str = r#"mx install claude|codex|pi|omp|freepi|opencode|unharnessed
+pub(crate) const INSTALL_HELP: &str = r"mx install claude|codex|pi|omp|freepi|opencode|unharnessed
 
 Writes mx's wiring into that harness's own configuration, so mx works outside
 a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
 for Codex, .pi/ for Pi, .pi/mcp.json plus a free-pi trust entry for free-pi,
 .omp/extensions/ for OMP, opencode.json for OpenCode and
 .unharnessed/settings.json for Unharnessed.
-"#;
+";
 
-pub(crate) const DOCTOR_HELP: &str = r#"mx doctor — check tmux, harness binaries, login state, host memory and worker state
-"#;
+pub(crate) const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login state, host memory and worker state
+";
 
 pub(crate) const LOG_HELP: &str = r#"mx log — read the project diagnostics log
 
@@ -162,12 +162,12 @@ trail, so it answers even outside a project and with a broken config.
   --path                  print the history file path only
 "#;
 
-pub(crate) const CONFIG_HELP: &str = r#"mx config — show the project root, the config files and every harness
+pub(crate) const CONFIG_HELP: &str = r"mx config — show the project root, the config files and every harness
 
 Prints the project root, the project and global config.toml paths, the default
 harness and session prefix, then one row per configured harness with its
 label, whether its command is installed and that command.
-"#;
+";
 
 pub(crate) const MODELS_HELP: &str = r#"mx models — list the models a harness offers
 
@@ -197,14 +197,14 @@ Pin a model with `mx worker spawn --model NAME`; a harness without model_args
 refuses the flag instead of ignoring it.
 "#;
 
-pub(crate) const RESTORE_HELP: &str = r#"mx restore — recreate workers whose tmux session vanished
+pub(crate) const RESTORE_HELP: &str = r"mx restore — recreate workers whose tmux session vanished
 
 Sessions that are still alive are left untouched, and done/killed records are
 skipped. Parents are restored before their children, so the dashboard tree is
 rebuilt in order. Set general.restore_on_start to run it with the dashboard.
-"#;
+";
 
-pub(crate) const MCP_HELP: &str = r#"mx mcp — mx's MCP server and its wiring
+pub(crate) const MCP_HELP: &str = r"mx mcp — mx's MCP server and its wiring
 
 Usage:
   mx mcp          run the MCP server on stdio (harnesses start this themselves)
@@ -223,9 +223,9 @@ once, and a member may declare its own memory_mb.
 read_worker takes inbox: true to read a worker's reports instead of its
 terminal, and wait_workers takes an objective or a parent to join a whole
 group.
-"#;
+";
 
-pub(crate) const MASTER_HELP: &str = r#"mx master — browse every project's workers
+pub(crate) const MASTER_HELP: &str = r"mx master — browse every project's workers
 
 The global state store (~/.mx/projects) holds every project's workers, so one
 screen can list them all. Select a project and press enter to open its
@@ -241,9 +241,9 @@ Keys:
   enter          open the selected project dashboard or worker session
   r              rescan the store
   q, esc         quit
-"#;
+";
 
-pub(crate) const DASHBOARD_HELP: &str = r#"mx — the worker dashboard
+pub(crate) const DASHBOARD_HELP: &str = r"mx — the worker dashboard
 
 j/k move, i types into the selected worker's session (esc leaves typing mode),
 g/G jump to the first/last worker, enter or o attaches to a session, / filters
@@ -253,9 +253,9 @@ pauses, x closes the session (history stays listed),
 X deletes the record permanently, q quits. L opens .mx/mx.log, the dashboard's
 own log: pgup/pgdn scroll it a page and home/end jump to the oldest line and
 back to the live tail; L, esc or q closes it. It refreshes every two seconds.
-"#;
+";
 
-pub(crate) const BACK_HELP: &str = r#"mx back — return to the orchestrator session
+pub(crate) const BACK_HELP: &str = r"mx back — return to the orchestrator session
 
 Usage:
   mx back [SESSION]
@@ -263,12 +263,12 @@ Usage:
 Inside a worker, mx back switches to general.orchestrator_session (or the
 MX_ORCHESTRATOR the worker was launched with). The tmux return key does the
 same.
-"#;
+";
 
 /// Page for `mx orchestrator-prompt`. Its alias `prompt` had none, so
 /// `mx help prompt` printed the generic overview while `mx prompt --help`
 /// silently ran the command and dumped the notes instead of answering.
-pub(crate) const ORCHESTRATOR_PROMPT_HELP: &str = r#"mx orchestrator-prompt — print notes meant for the orchestrator
+pub(crate) const ORCHESTRATOR_PROMPT_HELP: &str = r"mx orchestrator-prompt — print notes meant for the orchestrator
 
 Usage:
   mx orchestrator-prompt
@@ -278,12 +278,12 @@ Prints the delegation notes mx would give your orchestrator session: how to
 spawn workers, how to read them back, where to find the supervision playbook
 (`mx orchestrator-skill`), and what the dashboard shows. `mx init` writes the
 same text to .mx/ORCHESTRATOR.md.
-"#;
+";
 
 /// Page for `mx orchestrator-skill`. Unlike a harness skill, this text ships
-/// inside the binary: Claude, Codex, Pi, OMP, free-pi, OpenCode and Unharnessed agents
+/// inside the binary: Claude, Codex, Pi, OMP, free-pi, `OpenCode` and Unharnessed agents
 /// all read the same playbook from the same command.
-pub(crate) const ORCHESTRATOR_SKILL_HELP: &str = r#"mx orchestrator-skill — print the orchestrator supervision playbook
+pub(crate) const ORCHESTRATOR_SKILL_HELP: &str = r"mx orchestrator-skill — print the orchestrator supervision playbook
 
 Usage:
   mx orchestrator-skill
@@ -299,4 +299,4 @@ deeper reference (delegation, failure recovery, anti-patterns).
 
 OpenCode also advertises the same text as the `orchestrator-supervision`
 skill, which loads it into the conversation automatically.
-"#;
+";

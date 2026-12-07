@@ -49,6 +49,10 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 };
 
 /// Unharnessed's persistent wiring is the project `.unharnessed/settings.json`.
+// The `Option` is the contract: `claude` and `codex` return `None` for the
+// same fn-pointer shape, so this harness's always-present wiring keeps the
+// signature instead of specializing one member of the table.
+#[allow(clippy::unnecessary_wraps)]
 fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
     Some(("project", root.join(".unharnessed").join("settings.json")))
 }

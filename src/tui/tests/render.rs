@@ -15,7 +15,7 @@ mod alloc_probe {
         static ALLOCS: Cell<usize> = const { Cell::new(0) };
     }
 
-    pub struct Counting;
+    pub(crate) struct Counting;
 
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -23,7 +23,7 @@ mod alloc_probe {
             System.alloc(layout)
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            System.dealloc(ptr, layout)
+            System.dealloc(ptr, layout);
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             ALLOCS.with(|c| c.set(c.get() + 1));
@@ -34,8 +34,8 @@ mod alloc_probe {
     #[global_allocator]
     static ALLOC: Counting = Counting;
 
-    pub fn count() -> usize {
-        ALLOCS.with(|c| c.get())
+    pub(crate) fn count() -> usize {
+        ALLOCS.with(Cell::get)
     }
 }
 
@@ -209,7 +209,7 @@ fn external_strings_cannot_inject_escape_sequences() {
     assert!(!frame.contains("\u{9b}"), "C1 CSI injection survived");
     assert!(!frame.contains("\u{85}"), "C1 NEL injection survived");
     assert!(!frame.contains("http://x"), "OSC payload survived");
-    assert!(!frame.contains("\x07"), "BEL survived");
+    assert!(!frame.contains('\x07'), "BEL survived");
 }
 
 #[test]
@@ -389,7 +389,7 @@ fn a_result_summary_cannot_inject_escape_sequences() {
     let frame = frame_text(&app, 100, 30, false);
     assert!(!frame.contains("\x1b[2J"), "CSI injection survived");
     assert!(!frame.contains("\u{9b}"), "C1 CSI injection survived");
-    assert!(!frame.contains("\x07"), "BEL survived");
+    assert!(!frame.contains('\x07'), "BEL survived");
     assert!(!frame.contains('\n'), "a newline survived into the frame");
     assert!(!frame.contains("\x1b]"), "OSC introducer survived");
     assert!(!frame.contains("\u{9b}]"), "C1 OSC introducer survived");

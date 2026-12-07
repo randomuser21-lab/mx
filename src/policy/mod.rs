@@ -17,7 +17,7 @@ mod parse;
 mod subset;
 mod tool_for_command;
 
-pub use tool_for_command::tool_for_command;
+pub(crate) use tool_for_command::tool_for_command;
 
 use std::collections::BTreeSet;
 
@@ -26,7 +26,7 @@ use crate::mcpconfig::TOOL_NAMES;
 /// Names accepted by `--mx-tools` in canonical order. `TOOL_NAMES` stays the
 /// ten MCP tools so `tools/list` and per-harness wiring do not advertise a
 /// tool the server cannot serve.
-pub fn known_tools() -> Vec<&'static str> {
+pub(crate) fn known_tools() -> Vec<&'static str> {
     TOOL_NAMES
         .iter()
         .copied()
@@ -36,21 +36,21 @@ pub fn known_tools() -> Vec<&'static str> {
 
 /// The preset the CLI calls `parent-only`: report to the parent and nothing
 /// else.
-pub const PARENT_ONLY: &[&str] = &["message_parent"];
+pub(crate) const PARENT_ONLY: &[&str] = &["message_parent"];
 
 /// Tool name for `mx back` / `mx worker open`. It has no MCP schema: it is a
 /// policy name for a terminal-navigation verb.
-pub const NAVIGATE: &str = "navigate";
+pub(crate) const NAVIGATE: &str = "navigate";
 
 /// The default form of `set_worker_status`.
 const STATUS_TOOL: &str = "set_worker_status";
 
 /// `set_worker_status:self` allows the tool only when the target is the
 /// caller's own record.
-pub const STATUS_SELF: &str = "set_worker_status:self";
+pub(crate) const STATUS_SELF: &str = "set_worker_status:self";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ToolPolicy {
+pub(crate) struct ToolPolicy {
     /// `None` means every mx tool is allowed.
     allowed: Option<BTreeSet<String>>,
     /// The `set_worker_status:self` form: the tool is allowed, but only for
@@ -59,24 +59,24 @@ pub struct ToolPolicy {
 }
 
 impl ToolPolicy {
-    pub fn all() -> Self {
+    pub(crate) fn all() -> Self {
         ToolPolicy {
             allowed: None,
             status_self_only: false,
         }
     }
 
-    pub fn is_unrestricted(&self) -> bool {
+    pub(crate) fn is_unrestricted(&self) -> bool {
         self.allowed.is_none()
     }
 
     /// True for the `set_worker_status:self` form. The CLI gate and the MCP
     /// tool then reject a target other than the caller.
-    pub fn status_self_only(&self) -> bool {
+    pub(crate) fn status_self_only(&self) -> bool {
         self.status_self_only
     }
 
-    pub fn allows(&self, tool: &str) -> bool {
+    pub(crate) fn allows(&self, tool: &str) -> bool {
         match &self.allowed {
             None => true,
             Some(names) => names.contains(tool),
@@ -86,7 +86,7 @@ impl ToolPolicy {
     /// Allowed tools in the canonical declaration order. The `:self` form is
     /// serialized as its own name so a record round-trips without losing the
     /// narrower scope.
-    pub fn names(&self) -> Vec<&'static str> {
+    pub(crate) fn names(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         for name in TOOL_NAMES.iter().chain(std::iter::once(&NAVIGATE)) {
             if !self.allows(name) {
@@ -102,7 +102,7 @@ impl ToolPolicy {
     }
 
     /// Canonical value for the registry and `MX_TOOLS`.
-    pub fn spec(&self) -> String {
+    pub(crate) fn spec(&self) -> String {
         match &self.allowed {
             None => "all".to_string(),
             // Keep the empty allowlist distinct from the unrestricted default:
@@ -120,14 +120,13 @@ impl ToolPolicy {
     /// channel (`submit-result`) is mapped to `message_parent`, so a worker that
     /// may report to its parent may always finish. `None` when the tool is
     /// allowed, so `mx worker status done` is only named when it works.
-    pub fn status_denial_hint(&self) -> Option<String> {
+    pub(crate) fn status_denial_hint(&self) -> Option<String> {
         if self.allows(STATUS_TOOL) {
             return None;
         }
         Some(format!(
             "to end this worker use `mx worker submit-result --ok --summary \"...\"`: \
-             `mx worker status done` needs the `{}` capability, which this policy denies",
-            STATUS_TOOL
+             `mx worker status done` needs the `{STATUS_TOOL}` capability, which this policy denies"
         ))
     }
 
@@ -139,7 +138,7 @@ impl ToolPolicy {
     /// may report to its parent can always finish, whatever else it lost.
     /// `None` when the tool is allowed, so a caller that is not being denied
     /// gets no hint at all.
-    pub fn denial_hint(&self, tool: &str) -> Option<String> {
+    pub(crate) fn denial_hint(&self, tool: &str) -> Option<String> {
         if self.allows(tool) {
             return None;
         }
@@ -166,7 +165,7 @@ impl ToolPolicy {
     /// names, or "none" when a record allowed only tools this mx no longer
     /// defines. That last case is a real, empty allowlist - nothing is
     /// permitted - and printing "" for it read like a bug.
-    pub fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match &self.allowed {
             None => "all".to_string(),
             Some(names) if names.is_empty() => "none".to_string(),

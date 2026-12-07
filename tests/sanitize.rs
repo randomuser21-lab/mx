@@ -1,3 +1,6 @@
+// Long scenario functions are the shape of these suites: one test, one
+// documented story. The length is the documentation, not a smell.
+#![allow(clippy::too_many_lines)]
 mod common;
 
 use common::*;

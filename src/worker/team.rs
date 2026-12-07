@@ -1,10 +1,10 @@
-use super::*;
+use super::{Spawned, SpawnRequest};
 use std::path::PathBuf;
 
 /// One team spawn: the workers created, the ones that failed, and — when a
 /// streaming budget stopped the batch early — the ones that never started.
 #[derive(Default)]
-pub struct TeamSpawned {
+pub(crate) struct TeamSpawned {
     pub created: Vec<Spawned>,
     pub failed: Vec<(String, String)>,
     /// Members the stream did not reach before its settle timeout. They were
@@ -17,7 +17,7 @@ impl TeamSpawned {
     /// The report both surfaces return: the MCP tool and `mx worker
     /// spawn-team` must answer the same thing, or a caller cannot switch
     /// between them without re-reading its own parsing code.
-    pub fn to_json(&self) -> String {
+    pub(crate) fn to_json(&self) -> String {
         let created: Vec<String> = self
             .created
             .iter()
@@ -85,7 +85,7 @@ impl TeamSpawned {
 /// team with neither starts every member at once, exactly as it did before
 /// there was a budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StreamBudget {
+pub(crate) struct StreamBudget {
     /// `--max-in-flight`: at most this many members running at once.
     pub max_in_flight: Option<usize>,
     /// `--memory-budget`: the declared memory the running members may add up
@@ -121,7 +121,7 @@ impl StreamBudget {
 /// members' own declarations. Pure arithmetic: the whole batching policy is
 /// here, so it is testable without a tmux server.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamPlan {
+pub(crate) struct StreamPlan {
     /// How many members may be in flight at once.
     pub cap: usize,
     /// Assumed cost of each member, in MB, in spec order. Zero means "the
@@ -132,7 +132,7 @@ pub struct StreamPlan {
 }
 
 impl StreamPlan {
-    pub fn is_streaming(&self) -> bool {
+    pub(crate) fn is_streaming(&self) -> bool {
         self.cap != usize::MAX || self.budget.is_some()
     }
 }
@@ -147,7 +147,7 @@ impl StreamPlan {
 /// declares anything is assumed to cost the whole budget per member, so it
 /// runs one at a time. That is the safe reading of a budget with no other
 /// information, and it is what makes `--memory-budget` alone useful.
-pub fn plan_stream(declared: &[Option<u64>], budget: StreamBudget) -> StreamPlan {
+pub(crate) fn plan_stream(declared: &[Option<u64>], budget: StreamBudget) -> StreamPlan {
     let cap = match budget.max_in_flight {
         Some(cap) => cap.max(1),
         None if budget.memory_mb.is_some() => {
@@ -178,7 +178,7 @@ pub fn plan_stream(declared: &[Option<u64>], budget: StreamBudget) -> StreamPlan
 /// member whose own estimate is bigger than the whole budget still starts,
 /// alone: an estimate is a scheduling hint, not a refusal, and refusing it
 /// would make the team unstartable. Nothing else starts with it.
-pub fn ready_to_start(plan: &StreamPlan, running: &[usize], next: usize) -> Vec<usize> {
+pub(crate) fn ready_to_start(plan: &StreamPlan, running: &[usize], next: usize) -> Vec<usize> {
     let mut chosen: Vec<usize> = Vec::new();
     let mut used: u64 = running.iter().map(|index| plan.estimates[*index]).sum();
     for index in next..plan.estimates.len() {
@@ -203,7 +203,7 @@ pub fn ready_to_start(plan: &StreamPlan, running: &[usize], next: usize) -> Vec<
     chosen
 }
 /// One member of a team specification, before it becomes a `SpawnRequest`.
-pub struct TeamMember {
+pub(crate) struct TeamMember {
     pub name: String,
     pub task: String,
     pub harness: Option<String>,
@@ -218,7 +218,7 @@ pub struct TeamMember {
 /// A parsed `spawn_team` specification: the fields shared by every member,
 /// plus one entry per worker. Parsing lives here rather than in each caller
 /// so the MCP tool and the CLI accept exactly the same shape.
-pub struct TeamSpec {
+pub(crate) struct TeamSpec {
     pub objective: String,
     pub directory: Option<PathBuf>,
     pub mx_tools: Option<String>,
@@ -233,7 +233,7 @@ pub struct TeamSpec {
 
 impl TeamSpec {
     /// Turn the specification into spawn requests for one parent.
-    pub fn requests(self, parent: Option<String>, default_harness: &str) -> Vec<SpawnRequest> {
+    pub(crate) fn requests(self, parent: Option<&str>, default_harness: &str) -> Vec<SpawnRequest> {
         self.members
             .into_iter()
             .map(|member| SpawnRequest {
@@ -244,7 +244,7 @@ impl TeamSpec {
                     .unwrap_or_else(|| default_harness.to_string()),
                 task: member.task,
                 dir: self.directory.clone(),
-                parent: parent.clone(),
+                parent: parent.map(str::to_string),
                 // A member may narrow the team policy; a member that names
                 // none inherits the team's.
                 mx_tools: member.mx_tools.or_else(|| self.mx_tools.clone()),
@@ -260,7 +260,7 @@ impl TeamSpec {
 /// Read a team specification from the JSON shape both surfaces accept:
 /// `{"objective":…,"directory":…,"mx_tools":…,"workers":[…]}`
 /// where each worker is `{"name":…,"task":…,"harness":…,"mx_tools":…}`.
-pub fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSpec, String> {
+pub(crate) fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSpec, String> {
     let object = spec
         .as_object()
         .ok_or("the team spec must be a JSON object")?;
@@ -270,11 +270,10 @@ pub fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSpec, Str
         Some(value) => value
             .as_str()
             .map(|s| Some(s.to_string()))
-            .ok_or_else(|| format!("`{}` must be a string", key)),
+            .ok_or_else(|| format!("`{key}` must be a string")),
     };
-    let members_json = match field("workers") {
-        Some(crate::registry::Json::Array(items)) => items,
-        _ => return Err("the team spec needs a `workers` array".to_string()),
+    let Some(crate::registry::Json::Array(members_json)) = field("workers") else {
+        return Err("the team spec needs a `workers` array".to_string());
     };
     if members_json.is_empty() {
         return Err("the team spec needs at least one worker".to_string());
@@ -283,26 +282,26 @@ pub fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSpec, Str
     for (i, item) in members_json.iter().enumerate() {
         let member = item
             .as_object()
-            .ok_or_else(|| format!("`workers[{}]` must be an object", i))?;
+            .ok_or_else(|| format!("`workers[{i}]` must be an object"))?;
         let pick = |key: &str| member.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         let name = pick("name")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("`workers[{}].name` is required", i))?;
+            .ok_or_else(|| format!("`workers[{i}].name` is required"))?;
         let task = pick("task")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("`workers[{}].task` is required", i))?;
+            .ok_or_else(|| format!("`workers[{i}].task` is required"))?;
         let optional = |key: &str| match pick(key) {
             None | Some(crate::registry::Json::Null) => Ok(None),
             Some(value) => value
                 .as_str()
                 .map(|s| Some(s.to_string()))
-                .ok_or_else(|| format!("`workers[{}].{}` must be a string", i, key)),
+                .ok_or_else(|| format!("`workers[{i}].{key}` must be a string")),
         };
         let memory_mb =
             match pick("memory_mb") {
                 None | Some(crate::registry::Json::Null) => None,
                 Some(value) => Some(value.as_u64().filter(|mb| *mb > 0).ok_or_else(|| {
-                    format!("`workers[{}].memory_mb` must be a positive integer", i)
+                    format!("`workers[{i}].memory_mb` must be a positive integer")
                 })?),
             };
         members.push(TeamMember {
@@ -326,7 +325,7 @@ pub fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSpec, Str
 /// Upper bound on one `spawn_team` call. A batch is a fan-out, not a fleet:
 /// past this the caller wants a script, not one tool call whose failure mode
 /// is a partial team.
-pub const MAX_TEAM: usize = 12;
+pub(crate) const MAX_TEAM: usize = 12;
 
 #[cfg(test)]
 mod tests {

@@ -29,8 +29,7 @@ fn main() {
             let dirty = Command::new("git")
                 .args(["status", "--porcelain"])
                 .output()
-                .map(|out| out.status.success() && !out.stdout.is_empty())
-                .unwrap_or(false);
+                .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
             // `git status` is only consulted when this script runs, and it
             // runs on HEAD/ref/index changes. The worktree index file is
             // what `git add`/`commit`/`checkout` rewrite, so watching it (and
@@ -46,7 +45,7 @@ fn main() {
         }
         _ => base,
     };
-    println!("cargo:rustc-env=MX_VERSION={}", version);
+    println!("cargo:rustc-env=MX_VERSION={version}");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
     // The `.dirty` suffix is only recomputed when this script runs. Watching
@@ -55,7 +54,7 @@ fn main() {
     // every source file (plus the directory, to catch new and deleted ones)
     // so the marker follows the worktree.
     for dir in ["src", "tests", "tools"] {
-        println!("cargo:rerun-if-changed={}", dir);
+        println!("cargo:rerun-if-changed={dir}");
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();

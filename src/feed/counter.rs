@@ -45,7 +45,7 @@ pub(super) struct Channels {
 
 /// Remembers the last count per worker so a pass reads only what is new.
 #[derive(Default)]
-pub struct Counter {
+pub(crate) struct Counter {
     pub(super) counted: HashMap<Arc<str>, Channels>,
     /// Bumped once per `scan`, so `counted` can be updated in place and the
     /// entries of vanished workers found without a second map.
@@ -62,20 +62,20 @@ impl Counter {
     /// What the last `scan` cost. A pass over unchanged files reports
     /// `opened == 0, bytes_read == 0` and exactly one `stat` per channel.
     #[cfg(test)]
-    pub fn cost(&self) -> Cost {
+    pub(crate) fn cost(&self) -> Cost {
         self.cost
     }
 
     /// Bytes read from channel files so far. Only the tests read it.
     #[cfg(test)]
-    pub fn read_bytes(&self) -> u64 {
+    pub(crate) fn read_bytes(&self) -> u64 {
         self.read
     }
 
     /// Count both channels of every worker. Entries for workers that are no
     /// longer listed are dropped in the same pass, so the memo stays the size
     /// of the registry rather than its history.
-    pub fn scan(&mut self, root: &Path, workers: &[Worker]) -> Vec<Feed> {
+    pub(crate) fn scan(&mut self, root: &Path, workers: &[Worker]) -> Vec<Feed> {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let mut feed = Vec::with_capacity(workers.len());

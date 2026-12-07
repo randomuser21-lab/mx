@@ -2,11 +2,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Parse an RFC 3339 timestamp into whole seconds since the Unix epoch. The
@@ -18,7 +17,7 @@ pub fn now_secs() -> u64 {
 /// to 1970..=9999: a report's `ts` is seconds since the epoch, so nothing older
 /// exists to match, and the bound keeps a 19-digit typo out of the civil-date
 /// math, where it would overflow instead of parsing.
-pub fn parse_rfc3339_secs(text: &str) -> Option<u64> {
+pub(crate) fn parse_rfc3339_secs(text: &str) -> Option<u64> {
     let text = text.trim();
     let (date, time) = match text.split_once('T') {
         Some((date, time)) => (date, Some(time)),
@@ -109,11 +108,11 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-pub fn human_age(created: u64) -> String {
+pub(crate) fn human_age(created: u64) -> String {
     let now = now_secs();
     let age = now.saturating_sub(created);
     if age < 60 {
-        format!("{}s", age)
+        format!("{age}s")
     } else if age < 3600 {
         format!("{}m", age / 60)
     } else if age < 86_400 {

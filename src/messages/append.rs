@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 /// Drop the cursor (and the log) a forgotten worker leaves behind, so a
 /// later worker reusing the name starts from a clean slate instead of
 /// inheriting a foreign conversation. Called by `mx worker kill --forget`.
-pub fn forget(root: &Path, name: &str) -> Result<(), String> {
+pub(crate) fn forget(root: &Path, name: &str) -> Result<(), String> {
     let ignore_missing = |path: &Path, what: &str| -> Result<(), String> {
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -30,7 +30,7 @@ pub fn forget(root: &Path, name: &str) -> Result<(), String> {
 }
 
 /// True when the worker has a message log, even an empty one.
-pub fn has_log(root: &Path, name: &str) -> bool {
+pub(crate) fn has_log(root: &Path, name: &str) -> bool {
     log_path(root, name).is_file()
 }
 
@@ -39,7 +39,7 @@ pub fn has_log(root: &Path, name: &str) -> bool {
 /// Append-only, same reasoning as the outbox: a cursor points into this
 /// file by byte offset and a rewrite would shift it. Called only after a
 /// send succeeded, so the log records what landed, not what was aimed.
-pub fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf, String> {
+pub(crate) fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<PathBuf, String> {
     let first = match append_to(root, name, from, text) {
         Ok(path) => return Ok(path),
         Err(first) => first,

@@ -1,4 +1,4 @@
-use super::*;
+use super::{refresh_statuses_full, UNKNOWN_NAME_GRACE, unknown_wait_error, tmux_for, is_finished_status, Health, IDLE_SETTLE_SECS, IDLE_SAMPLE, health_note, scope_label};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -18,7 +18,7 @@ use std::time::Duration;
 /// rule on, an idle worker is only an early end to the wait: it stays in
 /// `pending`, never in `finished`, while its status is still running.
 #[derive(Debug, Clone)]
-pub struct WaitRequest {
+pub(crate) struct WaitRequest {
     pub names: Option<Vec<String>>,
     pub objective: String,
     pub parent: Option<String>,
@@ -40,7 +40,7 @@ impl Default for WaitRequest {
 
 /// Wait for workers to finish. Shared by the MCP tool and `mx worker wait`,
 /// so both surfaces behave identically.
-pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
+pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
     use std::collections::{HashMap, HashSet};
     let timeout = request.timeout_secs.clamp(1, 120);
     // An empty list means "all workers", matching the CLI and the tool schema.
@@ -72,8 +72,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         }
         names
             .as_ref()
-            .map(|n| n.iter().any(|name| name.as_str() == &*w.name))
-            .unwrap_or(true)
+            .is_none_or(|n| n.iter().any(|name| name.as_str() == &*w.name))
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
@@ -164,7 +163,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
         let now = std::time::Instant::now();
         // One membership set per tick: the filter used to rescan `pending` for
         // every worker, which is O(N^2) string compares on a wide wait.
-        let pending_set: HashSet<&str> = pending.iter().map(|n| n.as_str()).collect();
+        let pending_set: HashSet<&str> = pending.iter().map(std::string::String::as_str).collect();
         for w in workers.iter().filter(|w| pending_set.contains(&*w.name)) {
             let key = (tmux_for(w).socket, w.session.to_string());
             let handle = handles.get(&key.0).cloned().unwrap_or_else(|| tmux_for(w));
@@ -255,7 +254,7 @@ pub fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
                 .filter(|w| is_finished_status(&w.status))
                 .map(|w| w.name.to_string())
                 .collect();
-            let finished_set: HashSet<&str> = finished.iter().map(|f| f.as_str()).collect();
+            let finished_set: HashSet<&str> = finished.iter().map(std::string::String::as_str).collect();
             let reported_pending: Vec<String> = pending
                 .iter()
                 .filter(|name| !finished_set.contains(name.as_str()))

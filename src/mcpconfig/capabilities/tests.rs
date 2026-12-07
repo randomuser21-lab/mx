@@ -31,10 +31,10 @@ fn enabled_tools_block_matches_the_shared_list() {
         .iter()
         .copied()
         .chain(std::iter::once(FEEDBACK_TOOL))
-        .map(|name| format!("\"{}\"", name))
+        .map(|name| format!("\"{name}\""))
         .collect::<Vec<_>>()
         .join(",");
-    assert_eq!(block, format!("[{}]", expected));
+    assert_eq!(block, format!("[{expected}]"));
     assert!(!block.contains("back_to_orchestrator"));
 }
 
@@ -327,7 +327,7 @@ fn instruction_splice_stays_idempotent() {
     let text = String::from_utf8(second).unwrap();
     assert_eq!(text.matches(INSTRUCTIONS_END).count(), 1);
     assert!(
-        text.contains(&format!("{}\n\n# Existing project rules", INSTRUCTIONS_END)),
+        text.contains(&format!("{INSTRUCTIONS_END}\n\n# Existing project rules")),
         "expected exactly one blank line after the marker:\n{text}"
     );
     assert!(

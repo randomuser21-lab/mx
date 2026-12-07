@@ -3,14 +3,14 @@
 //! frame with the pane's own width.
 
 use super::forms::field_line;
-use super::*;
+use super::{App, blank_unwritten, tree_rows_filtered, Line, display_width, FAINT, put_row, ACCENT, BOLD, objective_count, MUTED, TreeRow, SEL_BG, status_style, human_age, unread_for, tree_rows, build_tree_index};
 use crate::registry::Worker;
 
 /// Columns a worker's name starts at on the first list row: the margin, the
 /// selection bar, one three-column guide per ancestor, one elbow when nested,
 /// then the status dot and the space after it.
 fn name_indent(depth: usize, selected: bool) -> usize {
-    1 + selected as usize + 3 * depth + if depth > 0 { 3 } else { 0 } + 2
+    1 + usize::from(selected) + 3 * depth + if depth > 0 { 3 } else { 0 } + 2
 }
 
 /// The list pane. Fills exactly `height` rows so the composed frame always
@@ -104,7 +104,7 @@ fn draw_workers_inner(
             row,
             last_row,
             app,
-            WorkerRow {
+            &WorkerRow {
                 worker: &app.workers[i],
                 info: tree.get(pos - start),
                 selected: i == selected,
@@ -124,7 +124,7 @@ fn draw_workers_inner(
     if let Some(prompt_row) = prompt_row {
         let mut line = Line::new(width);
         line.push(&[ACCENT], "  / ");
-        line.append(field_line(&app.filter, width.saturating_sub(6), true, ""));
+        line.append(&field_line(&app.filter, width.saturating_sub(6), true, ""));
         put_row(rows, prompt_row, line);
     }
 }
@@ -145,7 +145,7 @@ fn draw_workers_title(
     }
     let teams = objective_count(app);
     if teams > 0 {
-        title.push(&[FAINT], &format!("  ·  {}", teams));
+        title.push(&[FAINT], &format!("  ·  {teams}"));
         title.push(
             &[FAINT],
             if teams == 1 {
@@ -187,7 +187,7 @@ fn draw_workers_row(
     row: usize,
     last_row: usize,
     app: &App,
-    entry: WorkerRow<'_>,
+    entry: &WorkerRow<'_>,
     width: usize,
 ) -> usize {
     let WorkerRow {
@@ -195,7 +195,7 @@ fn draw_workers_row(
         info,
         selected: is_sel,
     } = entry;
-    let bg = if is_sel { SEL_BG } else { "" };
+    let bg = if *is_sel { SEL_BG } else { "" };
     let status = worker.status_label();
     let (dot, color) = status_style(status);
     // An unknown status comes straight from the record, so it can carry a
@@ -227,17 +227,17 @@ fn draw_workers_row(
     );
     let mut line = Line::new(width);
     line.push(&[bg], " ");
-    if is_sel {
+    if *is_sel {
         line.push(&[bg, ACCENT], "▌");
     }
     // One guide column per ancestor level, then a single elbow for this
     // row. U+2502/U+2514 render cleanly even in narrow panes.
-    let depth = info.map(|r| r.depth).unwrap_or(0);
+    let depth = info.map_or(0, |r| r.depth);
     if depth > 0 {
-        for continues in info.map(|r| r.guides.iter()).unwrap_or_default() {
+        for continues in info.map_or_default(|r| r.guides.iter()) {
             line.push(&[bg, FAINT], if *continues { "│  " } else { "   " });
         }
-        let is_last = info.map(|r| r.is_last).unwrap_or(true);
+        let is_last = info.is_none_or(|r| r.is_last);
         line.push(&[bg, FAINT], if is_last { "└─ " } else { "├─ " });
     }
     line.push(&[color], dot);
@@ -252,7 +252,7 @@ fn draw_workers_row(
     // stays exact for the tests.
     let badge = match unread {
         0 => String::new(),
-        1..=9999 => format!("•{}", unread),
+        1..=9999 => format!("•{unread}"),
         _ => "•9999+".to_string(),
     };
     let badge_w = if badge.is_empty() {
@@ -266,15 +266,15 @@ fn draw_workers_row(
     let status_w = display_width(&status) + 1;
     let room = width.saturating_sub(line.used + right_w + 3 + badge_w + status_w);
     let mut name = Line::new(room);
-    name.push_data(&[bg, if is_sel { BOLD } else { "" }], &worker.name);
-    line.append(name);
+    name.push_data(&[bg, if *is_sel { BOLD } else { "" }], &worker.name);
+    line.append(&name);
     // Show the status word, not just the dot, so a stuck or failed worker
     // is legible even without colour; error and exited rows use the
     // existing attribute constants — no new palette. It gets its own
     // budget: the name shrinks to nothing before this word is cut.
     let mut state = Line::new(status_w);
-    state.push_data(&[bg, color], &format!(" {}", status));
-    line.append(state);
+    state.push_data(&[bg, color], &format!(" {status}"));
+    line.append(&state);
     if !badge.is_empty() {
         line.push(&[bg], " ");
         line.push_data(&[bg, ACCENT], &badge);
@@ -284,7 +284,7 @@ fn draw_workers_row(
     line.push(&[bg], " ");
     put_row(rows, row, line);
     let mut next = row + 1;
-    if is_sel && next < last_row {
+    if *is_sel && next < last_row {
         // The SELECTED row's sub-line carries the worker's latest structured
         // result when the refresh thread read one: a glyph, a clipped summary
         // and the first artifact pointer. Everything external goes through
@@ -295,7 +295,7 @@ fn draw_workers_row(
         // Start the task under the name, not at a fixed three spaces:
         // margin, selection bar, one guide column per ancestor, the elbow,
         // when nested, then the dot and its trailing space.
-        line.push(&[SEL_BG], &" ".repeat(name_indent(depth, is_sel)));
+        line.push(&[SEL_BG], &" ".repeat(name_indent(depth, *is_sel)));
         match result {
             Some(head) => {
                 let (glyph, glyph_style) = if head.ok {

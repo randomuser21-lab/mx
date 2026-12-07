@@ -244,8 +244,8 @@ impl Server {
         // finished when only the quiet half stopped talking. An
         // explicit name list is a scope as well: a model that is
         // loading or thinking without printing is still running.
-        let named = names.as_ref().is_some_and(|n| !n.is_empty());
-        let scoped = named || !objective.trim().is_empty() || parent.is_some();
+        let has_names = names.as_ref().is_some_and(|n| !n.is_empty());
+        let scoped = has_names || !objective.trim().is_empty() || parent.is_some();
         let idle_settle = optional_bool_arg(args, "idle_settle")?.unwrap_or(!scoped);
         crate::worker::wait(
             &self.root,
@@ -277,7 +277,7 @@ impl Server {
         let feedback = crate::util::display_safe(&feedback, true);
         let context = crate::util::display_safe(&context, true);
         let file = crate::feedback::path();
-        let entry = crate::feedback::new(&self.root, feedback, context);
+        let entry = crate::feedback::new(&self.root, &feedback, &context);
         crate::feedback::append(&file, &entry)?;
         Ok(format!(
             "Feedback saved to {}. It is kept on this machine, not in the project.",

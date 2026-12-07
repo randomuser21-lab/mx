@@ -16,21 +16,21 @@ mod time;
 mod version;
 mod width;
 
-pub use fs::{atomic_write, atomic_write_durable, ensure_dir};
-pub use id::random_id;
-pub use memory::{limit_malloc_arenas, release_free_memory};
-pub use paths::{
+pub(crate) use fs::{atomic_write, atomic_write_durable, ensure_dir};
+pub(crate) use id::random_id;
+pub(crate) use memory::{limit_malloc_arenas, release_free_memory};
+pub(crate) use paths::{
     global_config_path, home_dir, project_config_path, project_state_dir, project_store_dir,
     runtime_dir, shorten_path, socket_dir, state_home, uid, which,
 };
-pub use sanitize::{display_safe, sanitize_terminal_text};
-pub use shell::{first_token, shell_quote};
-pub use slug::{fnv1a, slugify, truncate_slug};
-pub use time::{human_age, now_secs, parse_rfc3339_secs};
-pub use version::{parse_version, version};
+pub(crate) use sanitize::{display_safe, sanitize_terminal_text};
+pub(crate) use shell::{first_token, shell_quote};
+pub(crate) use slug::{fnv1a, slugify, truncate_slug};
+pub(crate) use time::{human_age, now_secs, parse_rfc3339_secs};
+pub(crate) use version::{parse_version, version};
 #[cfg(test)]
-pub use width::boundary_at;
-pub use width::{
+pub(crate) use width::boundary_at;
+pub(crate) use width::{
     boundary_at_with_width, char_width, clip, cluster_len, display_width, push_display,
 };
 
@@ -41,12 +41,12 @@ pub use width::{
 /// directory on every exit path, a panicking assertion included — a cleanup
 /// call at the end of the test body does not.
 #[cfg(test)]
-pub struct TempRoot(std::path::PathBuf);
+pub(crate) struct TempRoot(std::path::PathBuf);
 
 #[cfg(test)]
 impl TempRoot {
     /// Creates `<tmp>/mx-<prefix>-<pid>-<secs>`, clearing anything left over.
-    pub fn new(prefix: &str) -> TempRoot {
+    pub(crate) fn new(prefix: &str) -> TempRoot {
         let dir = std::env::temp_dir().join(format!(
             "mx-{}-{}-{}",
             prefix,
@@ -58,7 +58,7 @@ impl TempRoot {
         TempRoot(dir)
     }
 
-    pub fn path(&self) -> &std::path::Path {
+    pub(crate) fn path(&self) -> &std::path::Path {
         &self.0
     }
 }

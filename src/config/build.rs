@@ -1,6 +1,6 @@
 use super::{Harness, Vars};
 
-pub fn expand(template: &str, vars: &Vars) -> String {
+pub(crate) fn expand(template: &str, vars: &Vars) -> String {
     expand_inner(template, vars, false)
 }
 

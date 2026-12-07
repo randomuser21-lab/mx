@@ -5,7 +5,7 @@ use super::sanitize::display_safe;
 use std::fs;
 use std::path::Path;
 
-pub fn ensure_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn ensure_dir(path: &Path) -> std::io::Result<()> {
     match fs::metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(()),
         // `create_dir_all` would fail here too, but the callers treat any
@@ -22,7 +22,7 @@ pub fn ensure_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
-pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
     atomic_write_durable(path, content, true)
 }
 
@@ -30,7 +30,7 @@ pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
 /// and the parent directory are `sync_all`ed so a crash leaves either the old
 /// or the new state; callers that only need atomicity (not crash durability)
 /// pass `false` and skip the two fsyncs.
-pub fn atomic_write_durable(path: &Path, content: &str, durable: bool) -> std::io::Result<()> {
+pub(crate) fn atomic_write_durable(path: &Path, content: &str, durable: bool) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     // A unique temp name keeps concurrent mx processes from writing the same
@@ -52,8 +52,7 @@ pub fn atomic_write_durable(path: &Path, content: &str, durable: bool) -> std::i
             // to 0644 just because mx rewrote it. Only correct the mode when the
             // created file (after umask) actually differs from the target's.
             let created = fs::metadata(&tmp)
-                .map(|m| m.permissions().mode())
-                .unwrap_or(0);
+                .map_or(0, |m| m.permissions().mode());
             if created & 0o7777 != mode.mode() & 0o7777 {
                 fs::set_permissions(&tmp, mode.clone())?;
             }

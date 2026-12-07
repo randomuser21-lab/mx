@@ -1,6 +1,6 @@
 //! Filesystem-safe slugs and the FNV-1a hash behind project keys.
 
-pub fn slugify(input: &str) -> String {
+pub(crate) fn slugify(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut last_dash = false;
     for ch in input.chars() {
@@ -27,21 +27,19 @@ pub fn slugify(input: &str) -> String {
 /// Session names and file names stay ASCII, which keeps tmux targets simple.
 fn fold_latin(ch: char) -> char {
     match ch {
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'a',
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'æ' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Æ' => 'a',
         'ç' | 'Ç' => 'c',
         'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => 'e',
         'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => 'i',
         'ñ' | 'Ñ' => 'n',
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => 'o',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'œ' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Œ' => 'o',
         'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => 'u',
         'ý' | 'ÿ' | 'Ý' | 'Ÿ' => 'y',
-        'œ' | 'Œ' => 'o',
-        'æ' | 'Æ' => 'a',
         other => other,
     }
 }
 
-pub fn truncate_slug(input: &str, max: usize) -> String {
+pub(crate) fn truncate_slug(input: &str, max: usize) -> String {
     let s = slugify(input);
     if s.chars().count() <= max {
         s
@@ -54,10 +52,10 @@ pub fn truncate_slug(input: &str, max: usize) -> String {
     }
 }
 
-pub fn fnv1a(s: &str) -> u64 {
+pub(crate) fn fnv1a(s: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for b in s.as_bytes() {
-        hash ^= *b as u64;
+        hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     hash

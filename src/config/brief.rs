@@ -1,65 +1,66 @@
 use super::Vars;
+use std::fmt::Write as _;
 
-pub fn default_config_text() -> String {
+pub(crate) fn default_config_text() -> String {
     let cfg = super::Config::default();
     let mut out = String::new();
     out.push_str("# Multiplexeur — mx workers, each in its own harness session\n");
     out.push_str("# This file is safe to commit with your project.\n\n");
     out.push_str("[general]\n");
-    out.push_str(&format!(
-        "default_harness = \"{}\"\n",
+    let _ = writeln!(out, 
+        "default_harness = \"{}\"",
         cfg.general.default_harness
-    ));
-    out.push_str(&format!(
-        "session_prefix = \"{}\"\n",
+    );
+    let _ = writeln!(out, 
+        "session_prefix = \"{}\"",
         cfg.general.session_prefix
-    ));
-    out.push_str(&format!(
-        "return_key = \"{}\"   # prefix key in worker sessions\n",
+    );
+    let _ = writeln!(out, 
+        "return_key = \"{}\"   # prefix key in worker sessions",
         cfg.general.return_key
-    ));
+    );
     out.push_str("status_hint = true      # show a return hint in worker status bars\n");
     out.push_str("brief = true            # introduce mx workers alongside built-in subagents\n");
     out.push_str("# brief_extra = \"Project-specific rules for every worker.\"\n");
     out.push_str("# restore_on_start = true   # recreate workers after a reboot\n");
     out.push_str("# orchestrator_session = \"main\"\n");
     out.push_str("# socket = \"default\"\n");
-    out.push_str(&format!(
-        "turn_retry_max = {}          # re-check a failing turn this many times, then set status=error\n",
+    let _ = writeln!(out, 
+        "turn_retry_max = {}          # re-check a failing turn this many times, then set status=error",
         cfg.general.turn_retry_max
-    ));
-    out.push_str(&format!(
-        "turn_retry_backoff_ms = {}   # base backoff between re-checks (1s, 2s, 4s, capped at 30s)\n\n",
+    );
+    let _ = writeln!(out, 
+        "turn_retry_backoff_ms = {}   # base backoff between re-checks (1s, 2s, 4s, capped at 30s)\n",
         cfg.general.turn_retry_backoff_ms
-    ));
+    );
     out.push_str("# idle_timeout_secs = 1800   # surface a stuck `running` worker as `waiting` (0 = off)\n\n");
     for h in &cfg.harnesses {
-        out.push_str(&format!("[harnesses.{}]\n", h.name));
-        out.push_str(&format!("label = \"{}\"\n", h.label));
-        out.push_str(&format!("command = \"{}\"\n", h.command));
+        let _ = writeln!(out, "[harnesses.{}]", h.name);
+        let _ = writeln!(out, "label = \"{}\"", h.label);
+        let _ = writeln!(out, "command = \"{}\"", h.command);
         // The harness's own args matter: Codex blocks on an approval prompt
         // and loses its scrollback unless it is launched unattended with
         // --no-alt-screen. Writing a blanket `args = []` silently dropped
         // them for every project created by `mx init`.
-        out.push_str(&format!("args = {}\n", toml_string_array(&h.args)));
+        let _ = writeln!(out, "args = {}", toml_string_array(&h.args));
         // Same for the prompt: free-pi rejects a positional task
         // and must keep `prompt = ""`, or every worker spawned from a generated
         // config dies on an unknown argument.
         if h.prompt == "{task}" {
             out.push_str("prompt = \"{task}\"   # empty string = open interactively\n");
         } else {
-            out.push_str(&format!(
-                "prompt = {}   # empty string = open interactively\n",
+            let _ = writeln!(out, 
+                "prompt = {}   # empty string = open interactively",
                 toml_string(&h.prompt)
-            ));
+            );
         }
         if h.brief_args.is_empty() {
             out.push_str("brief_args = []\n");
         } else {
-            out.push_str(&format!(
-                "brief_args = {}\n",
+            let _ = writeln!(out, 
+                "brief_args = {}",
                 toml_string_array(&h.brief_args)
-            ));
+            );
         }
         if !h.resume_args.is_empty() {
             let args = h
@@ -68,7 +69,7 @@ pub fn default_config_text() -> String {
                 .map(|a| toml_string(a))
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push_str(&format!("resume_args = [{}]\n", args));
+            let _ = writeln!(out, "resume_args = [{args}]");
         }
         out.push('\n');
     }
@@ -88,7 +89,7 @@ fn toml_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-pub fn orchestrator_instructions() -> String {
+pub(crate) fn orchestrator_instructions() -> String {
     format!(
         r#"# Multiplexeur orchestrator notes
 
@@ -155,16 +156,16 @@ fn objective_block(vars: &Vars) -> String {
         vars.objective
     );
     if vars.objective_text.is_empty() {
-        out.push_str(&format!(
+        let _ = write!(out, 
             "\n  Its document is {}/.mx/objectives/{}.md (not written yet).",
             vars.root, vars.objective
-        ));
+        );
         return out;
     }
-    out.push_str(&format!(
+    let _ = write!(out, 
         "\n  Objective `{}` ({}/.mx/objectives/{}.md):",
         vars.objective, vars.root, vars.objective
-    ));
+    );
     for line in vars.objective_text.lines() {
         out.push_str("\n  | ");
         out.push_str(line);
@@ -179,7 +180,7 @@ fn objective_block(vars: &Vars) -> String {
 /// so the system prompt, the project context file and the Codex note cannot
 /// drift apart again, and `policy` is the worker's own: a restricted worker
 /// reads an inventory it can actually call.
-pub fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
+pub(crate) fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
     let parent = if vars.parent.is_empty() {
         "none (root)"
     } else {

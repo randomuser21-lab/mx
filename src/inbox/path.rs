@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// `<worker dir>/sandbox/<component>/OUTBOX.jsonl`.
-pub fn outbox_path(worker: &Worker) -> PathBuf {
+pub(crate) fn outbox_path(worker: &Worker) -> PathBuf {
     outbox_path_into(&worker.name, &worker.dir)
 }
 
@@ -50,7 +50,7 @@ pub(crate) fn outbox_path_into_buf(name: &str, dir: &Path, out: &mut PathBuf) {
 
 /// True when the worker has an outbox file, even an empty one. Reported as
 /// `has_outbox` by `mx worker list --json` and the MCP `list_workers` tool.
-pub fn has_outbox(worker: &Worker) -> bool {
+pub(crate) fn has_outbox(worker: &Worker) -> bool {
     // `symlink_metadata` (not `is_file`, which follows symlinks) for parity with
     // `read_channel` and `append_line_path`: a worker that planted a dangling
     // symlink must not report `has_outbox:true` while read/append refuse it.

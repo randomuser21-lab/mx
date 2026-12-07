@@ -1,3 +1,6 @@
+// Long scenario functions are the shape of these suites: one test, one
+// documented story. The length is the documentation, not a smell.
+#![allow(clippy::too_many_lines)]
 mod common;
 
 // Aggressive, data-driven coverage for every built-in harness. Each harness is
@@ -31,8 +34,8 @@ struct Expect {
     /// A resume restart puts `--continue` in argv.
     resume_continue: bool,
     /// A resume restart delivers the task again. For Argv this means the task
-    /// is re-sent (empty resume_args); for Keys it means the task is re-typed
-    /// (retypes_task_on_resume). Harnesses that restore their own conversation
+    /// is re-sent (empty `resume_args`); for Keys it means the task is re-typed
+    /// (`retypes_task_on_resume`). Harnesses that restore their own conversation
     /// set this false.
     retypes: bool,
 }
@@ -135,7 +138,7 @@ fn run_iso(p: &Project, args: &[&str]) -> (bool, String, String) {
 }
 
 /// Point one harness's command at the fake binary, keep every other built-in
-/// field (resume_args, brief_args, prompt) and disable the multi-line brief so
+/// field (`resume_args`, `brief_args`, prompt) and disable the multi-line brief so
 /// the task stays on one logged line.
 fn write_config(p: &Project, name: &str) {
     fs::create_dir_all(p.dir.join(".mx")).unwrap();
@@ -209,14 +212,14 @@ fn check_spawnable(e: &Expect) {
                 !resumed.contains(task),
                 "[{}] resume must not resend: {resumed}",
                 e.name
-            )
+            );
         }
         (Delivery::Argv, true) => {
             assert!(
                 resumed.contains(task),
                 "[{}] resume resends: {resumed}",
                 e.name
-            )
+            );
         }
         (Delivery::Keys, false) => {
             assert_eq!(
@@ -224,14 +227,14 @@ fn check_spawnable(e: &Expect) {
                 typed_before,
                 "[{}] keys not retyped",
                 e.name
-            )
+            );
         }
         (Delivery::Keys, true) => {
             assert!(
                 sent_texts(&p).matches(task).count() > typed_before,
                 "[{}] keys retyped",
                 e.name
-            )
+            );
         }
     }
 
@@ -315,11 +318,10 @@ fn every_builtin_installs() {
     for name in ALL {
         let p = Project::new(&format!("harness-install-{name}"));
         let (ok, out, err) = run_iso(&p, &["install", name]);
-        assert!(ok, "[{name}] install failed: {err}", name = name);
+        assert!(ok, "[{name}] install failed: {err}");
         assert!(
             !out.trim().is_empty(),
-            "[{name}] install summary",
-            name = name
+            "[{name}] install summary"
         );
     }
 }

@@ -5,18 +5,17 @@ use super::run::stderr_of;
 use super::Tmux;
 
 impl Tmux {
-    pub fn has_session(&self, name: &str) -> bool {
-        let target = format!("={}", name);
+    pub(crate) fn has_session(&self, name: &str) -> bool {
+        let target = format!("={name}");
         self.run(["has-session", "-t", &target])
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|o| o.status.success())
     }
 
     /// Like `has_session`, but reports transport failures instead of hiding
     /// them as "absent". A dead socket must not make mx mark a live worker as
     /// killed.
-    pub fn session_state(&self, name: &str) -> Result<bool, String> {
-        let target = format!("={}", name);
+    pub(crate) fn session_state(&self, name: &str) -> Result<bool, String> {
+        let target = format!("={name}");
         let out = self.run(["has-session", "-t", &target])?;
         if out.status.success() {
             return Ok(true);
@@ -31,7 +30,7 @@ impl Tmux {
             // answers `error connecting to <path> (No such file or
             // directory)`. Nothing is listening, so the session is absent and
             // a restart must be allowed to recreate the server.
-            || self.socket_is_gone(&out)
+            || Self::socket_is_gone(&out)
         {
             Ok(false)
         } else {
@@ -42,7 +41,7 @@ impl Tmux {
     /// True when tmux could not find its socket file at all, which is what a
     /// reboot leaves behind. Any other connect failure - a permission error, a
     /// wedged server - stays a real error.
-    pub(super) fn socket_is_gone(&self, out: &Output) -> bool {
+    pub(super) fn socket_is_gone(out: &Output) -> bool {
         let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
         err.contains("error connecting to") && err.contains("no such file or directory")
     }
@@ -50,19 +49,18 @@ impl Tmux {
     /// True while the session exists and at least one pane is alive. With
     /// remain-on-exit, the session survives its harness; this is what callers
     /// need to decide whether to send or attach.
-    pub fn session_live(&self, name: &str) -> bool {
-        let target = format!("={}:", name);
+    pub(crate) fn session_live(&self, name: &str) -> bool {
+        let target = format!("={name}:");
         self.run(["list-panes", "-t", &target, "-F", "#{pane_dead}"])
-            .map(|o| {
+            .is_ok_and(|o| {
                 o.status.success()
                     && String::from_utf8_lossy(&o.stdout)
                         .lines()
                         .any(|l| l.trim() == "0")
             })
-            .unwrap_or(false)
     }
 
-    pub fn new_session(
+    pub(crate) fn new_session(
         &self,
         name: &str,
         dir: &str,
@@ -81,8 +79,8 @@ impl Tmux {
         if !out.status.success() {
             return Err(stderr_of(&out));
         }
-        let target = format!("={}:", name);
-        let session_target = format!("={}", name);
+        let target = format!("={name}:");
+        let session_target = format!("={name}");
         // One tmux command per variable cost a fork each (twelve forks, ~15 ms
         // apiece, is most of a spawn). tmux separates chained commands with a
         // bare `;` argument, so the whole option and environment setup is a
@@ -190,7 +188,7 @@ impl Tmux {
         Ok(())
     }
 
-    pub fn set_status_hint(&self, session: &str, text: &str) {
+    pub(crate) fn set_status_hint(&self, session: &str, text: &str) {
         // Session option, not a global one: `-g` would append the hint to the
         // server-wide status-right, leaking it into every session on the
         // server and growing without bound on each spawn.
@@ -199,7 +197,7 @@ impl Tmux {
         // every `#` makes the hint literal text: without this, a name such as
         // `x#(sh -c ...)` runs a shell command on the next status redraw.
         let text = escape_status_text(text);
-        let target = format!("={}:", session);
+        let target = format!("={session}:");
         // Assign, never append: a restart re-sends the hint, and `-a` grew
         // status-right by one fragment per restart for the life of the
         // session.
@@ -261,11 +259,11 @@ impl Tmux {
 
     /// Record one session's return target (best effort).
     fn set_return_target(&self, session: &str, orchestrator: &str) {
-        let target = format!("={}:", session);
+        let target = format!("={session}:");
         let _ = self.run(["set-option", "-t", &target, "@mx_return", orchestrator]);
     }
 
-    pub fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
+    pub(crate) fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
         if key.trim().is_empty() || orchestrator.trim().is_empty() {
             return Ok(());
         }
@@ -286,8 +284,8 @@ impl Tmux {
         }
     }
 
-    pub fn switch_client(&self, session: &str) -> Result<(), String> {
-        let target = format!("={}", session);
+    pub(crate) fn switch_client(&self, session: &str) -> Result<(), String> {
+        let target = format!("={session}");
         let client = self.current_client_tty();
         let out = if let Some(tty) = client {
             self.run(["switch-client", "-c", &tty, "-t", &target])?
@@ -301,8 +299,8 @@ impl Tmux {
         }
     }
 
-    pub fn attach(&self, session: &str) -> Result<(), String> {
-        let target = format!("={}", session);
+    pub(crate) fn attach(&self, session: &str) -> Result<(), String> {
+        let target = format!("={session}");
         let status = self
             .base()
             .args(["attach-session", "-t", &target])
@@ -321,11 +319,11 @@ impl Tmux {
         if !self.has_session(session) {
             return Ok(());
         }
-        Err(format!("tmux attach exited with {}", status))
+        Err(format!("tmux attach exited with {status}"))
     }
 
-    pub fn kill_session(&self, session: &str) -> Result<(), String> {
-        let target = format!("={}", session);
+    pub(crate) fn kill_session(&self, session: &str) -> Result<(), String> {
+        let target = format!("={session}");
         let out = self.run(["kill-session", "-t", &target])?;
         if out.status.success() || matches!(self.session_state(session), Ok(false)) {
             Ok(())
@@ -337,8 +335,8 @@ impl Tmux {
     /// Best-effort: free-pi warns that modified Enter keys may not work while
     /// tmux has `extended-keys` off. Older tmux servers reject the option, so
     /// the result is deliberately ignored; the harness still gets plain Enter.
-    pub fn enable_extended_keys(&self, session: &str) {
-        let target = format!("={}:", session);
+    pub(crate) fn enable_extended_keys(&self, session: &str) {
+        let target = format!("={session}:");
         let _ = self.run(["set-option", "-w", "-t", &target, "extended-keys", "on"]);
     }
 
@@ -350,14 +348,14 @@ impl Tmux {
     /// three. A value that is exactly `;` would read as a separator, so that
     /// case falls back to the per-command methods. Only the return-key binding
     /// reports failure; the hint and extended keys stay best-effort.
-    pub fn configure_session(
+    pub(crate) fn configure_session(
         &self,
         session: &str,
         status_hint: Option<&str>,
         return_key: Option<(&str, &str)>,
         extended_keys: bool,
     ) -> Result<(), String> {
-        let target = format!("={}:", session);
+        let target = format!("={session}:");
         let mut commands: Vec<Vec<String>> = Vec::new();
         if let Some(text) = status_hint {
             commands.push(vec![
@@ -384,7 +382,7 @@ impl Tmux {
                 "set-option".to_string(),
                 "-w".to_string(),
                 "-t".to_string(),
-                target.clone(),
+                target,
                 "extended-keys".to_string(),
                 "on".to_string(),
             ]);

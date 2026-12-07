@@ -4,7 +4,7 @@
 /// script derives `MX_VERSION` from the checkout (Cargo version plus the
 /// commit count and short hash), so the number changes with every commit;
 /// a build without git falls back to the Cargo version alone.
-pub fn version() -> &'static str {
+pub(crate) fn version() -> &'static str {
     option_env!("MX_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
@@ -14,12 +14,11 @@ pub fn version() -> &'static str {
 /// The first whitespace token that yields a major number wins, which lets a
 /// prefixed line such as `tmux 3.8` parse the same as a bare `3.8`.
 /// `None` when no component carries a leading number.
-pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
     for token in s.split_whitespace() {
         let mut parts = token.split('.');
-        let major = match parts.next().and_then(head_number) {
-            Some(n) => n,
-            None => continue,
+        let Some(major) = parts.next().and_then(head_number) else {
+            continue;
         };
         let minor = parts.next().and_then(head_number).unwrap_or(0);
         let patch = parts.next().and_then(head_number).unwrap_or(0);

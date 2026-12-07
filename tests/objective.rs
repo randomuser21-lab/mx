@@ -37,7 +37,7 @@ fn spawn_records_the_objective_and_passes_it_in_the_brief() {
             "worker",
             "spawn",
             "--name",
-            format!("team-{}", i).as_str(),
+            format!("team-{i}").as_str(),
             "--task",
             "work",
             "--objective",

@@ -20,7 +20,7 @@ use super::{cursor_path, gc_cursors, outbox_path, Cursor, InboxLine, Options, Ou
 pub(crate) const CHANNEL_READ_CAP: u64 = 4 << 20;
 
 /// Read the complete lines this worker appended since the cursor.
-pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
+pub(crate) fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
     gc_cursors(root);
     read_channel(
         root,
@@ -48,6 +48,10 @@ pub(crate) fn read_channel(
     label: &str,
     options: &Options,
 ) -> Result<Outcome, String> {
+    // Bounded read: a worker controls this file, and a 4 GiB line with no
+    // newline must not be buffered on the host. A line longer than the cap is
+    // skipped rather than reported forever.
+    const MAX_SKIPS: usize = 64;
     if !read.is_file() {
         return Ok(Outcome {
             path: read.to_path_buf(),
@@ -153,7 +157,6 @@ pub(crate) fn read_channel(
     // newline must not be buffered on the host. A line longer than the cap is
     // skipped rather than reported forever: leaving the cursor on it made one
     // oversized report hide every later line and froze the unread badge.
-    const MAX_SKIPS: usize = 64;
     let mut buffer = Vec::new();
     let mut complete = 0;
     let mut saw_oversized = false;

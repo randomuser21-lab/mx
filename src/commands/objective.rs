@@ -12,7 +12,7 @@ use std::path::Path;
 /// the slug and folds the text into the brief of every worker that carries it.
 pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        print!("{}", OBJECTIVE_HELP);
+        print!("{OBJECTIVE_HELP}");
         return Ok(0);
     };
     let rest = &args[1..];
@@ -56,7 +56,7 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
                 .filter(|w| !w.objective.is_empty() && !entries.iter().any(|(s, _)| s == &*w.objective))
                 .map(|w| &*w.objective)
                 .collect();
-            orphans.sort();
+            orphans.sort_unstable();
             orphans.dedup();
             if entries.is_empty() && orphans.is_empty() {
                 println!(
@@ -138,7 +138,7 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             let mut text = if stdin {
                 let mut buffer = String::new();
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer)
-                    .map_err(|e| format!("cannot read stdin: {}", e))?;
+                    .map_err(|e| format!("cannot read stdin: {e}"))?;
                 buffer
             } else {
                 words.join(" ")

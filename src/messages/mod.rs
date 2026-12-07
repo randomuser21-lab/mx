@@ -30,10 +30,10 @@ mod route;
 #[cfg(test)]
 mod test_support;
 
-pub use append::{append, forget, has_log};
-pub use drain::drain_maildrops;
-pub use line::line;
-pub use paths::{cursor_path, log_path, maildrop_path};
+pub(crate) use append::{append, forget, has_log};
+pub(crate) use drain::drain_maildrops;
+pub(crate) use line::line;
+pub(crate) use paths::{cursor_path, log_path, maildrop_path};
 pub(crate) use paths::{log_component, log_path_into_component};
 
 use crate::inbox::{Options, Outcome};
@@ -45,7 +45,7 @@ use std::path::Path;
 /// only, a malformed line survives as `"json":null`, an absent file is an
 /// empty read rather than an error, and `persist` moves the stored cursor
 /// under the project lock.
-pub fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
+pub(crate) fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
     crate::inbox::read_channel(
         root,
         &log_path(root, &worker.name),
@@ -86,7 +86,7 @@ mod tests {
         assert_eq!(second["text"], "\"second\"");
 
         // The cursor advanced: a second read sees nothing new.
-        let cursor = outcome.cursor.clone().expect("cursor");
+        let cursor = outcome.cursor.expect("cursor");
         let next = read_now(&root, &w);
         assert!(next.lines.is_empty(), "cursor did not advance");
 

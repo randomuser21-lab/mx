@@ -11,8 +11,7 @@ use super::record::Worker;
 fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
     let mx_tools = w
         .mx_tools
-        .as_ref()
-        .map(|names| {
+        .as_ref().map_or_else(|| "null".to_string(), |names| {
             format!(
                 "[{}]",
                 names
@@ -21,8 +20,7 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
                     .collect::<Vec<_>>()
                     .join(",")
             )
-        })
-        .unwrap_or_else(|| "null".to_string());
+        });
     let mut first = true;
     // Append one `"key":value` pair, separated and indented for the active
     // layout, without building an intermediate `Vec` or a `format!` per field.
@@ -77,9 +75,7 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
         field!("idle", w.idle.to_string());
         field!(
             "last_output_secs",
-            w.last_output_secs
-                .map(|secs| secs.to_string())
-                .unwrap_or_else(|| "null".to_string())
+            w.last_output_secs.map_or_else(|| "null".to_string(), |secs| secs.to_string())
         );
     }
     let _ = first;
@@ -93,7 +89,7 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
 /// One-line JSON for `--json` consumers. The on-disk format stays readable,
 /// but line-delimited consumers (CLI scripts, the OMP extension) need a single
 /// line per record.
-pub fn to_json_line(w: &Worker) -> String {
+pub(crate) fn to_json_line(w: &Worker) -> String {
     let mut out = String::new();
     write_json(&mut out, w, true, false);
     out
@@ -102,7 +98,7 @@ pub fn to_json_line(w: &Worker) -> String {
 /// The on-disk record, pretty-printed and storing the raw status: the file
 /// is what `parse` reads back, so it keeps the lifecycle value as recorded
 /// rather than its presentation label.
-pub fn to_json(worker: &Worker) -> String {
+pub(crate) fn to_json(worker: &Worker) -> String {
     let mut out = String::new();
     write_json(&mut out, worker, false, true);
     out

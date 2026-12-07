@@ -9,7 +9,7 @@ use super::capabilities::write_instructions;
 
 /// Write the integration into the harness's own configuration, so `mx` is
 /// available there without launching through mx.
-pub fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn install_into_harness(root: &Path, harness: &str) -> Result<Vec<PathBuf>, String> {
     let builtin = crate::harness::from_name(harness);
     builtin.driver.install(harness, root)
 }

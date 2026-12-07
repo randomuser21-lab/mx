@@ -1,3 +1,6 @@
+// Long scenario functions are the shape of these suites: one test, one
+// documented story. The length is the documentation, not a smell.
+#![allow(clippy::too_many_lines)]
 mod common;
 
 use common::*;
@@ -90,7 +93,7 @@ fn list_merges_a_status_channel_without_prime_workers() {
 
 /// A worker controls `.mx/status/`: a symlink to /dev/zero or an oversized
 /// file planted there must not stall the 2 s refresh. `merge_status_channels_into`
-/// refuses both (a symlink via O_NOFOLLOW, an oversized file via the 4 KiB cap)
+/// refuses both (a symlink via `O_NOFOLLOW`, an oversized file via the 4 KiB cap)
 /// instead of reopening the path and reading forever.
 #[test]
 fn status_channel_symlink_and_huge_file_do_not_hang() {
@@ -505,9 +508,7 @@ fn spawn_list_capture_and_kill() {
     );
     let value = |key: &str| -> &str {
         env.iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| *v)
-            .unwrap_or_else(|| panic!("missing {key}; log was:\n{log}"))
+            .find(|(k, _)| *k == key).map_or_else(|| panic!("missing {key}; log was:\n{log}"), |(_, v)| *v)
     };
     // A direct spawn from the orchestrator: the worker's own name, no parent,
     // depth 0, the unrestricted tool policy and the project it was started in.
@@ -612,7 +613,7 @@ fn legacy_aliases_respect_the_worker_policy() {
     assert!(err.contains("not allowed"), "{err}");
 }
 
-/// F2: the tmux pane identifies the caller, so unsetting MX_AGENT/MX_WORKER
+/// F2: the tmux pane identifies the caller, so unsetting `MX_AGENT/MX_WORKER`
 /// does not turn a restricted worker into the orchestrator.
 #[test]
 fn the_tmux_pane_keeps_a_restricted_worker_identified() {
@@ -814,7 +815,7 @@ fn set_worker_status_self_is_enforced_on_both_surfaces() {
     assert!(err.contains("cannot be combined"), "{err}");
 }
 
-/// F2: the MCP policy comes from the host-side record, never MX_TOOLS, and a
+/// F2: the MCP policy comes from the host-side record, never `MX_TOOLS`, and a
 /// record deleted while the worker still runs denies every tool.
 #[test]
 fn mcp_policy_survives_a_bogus_mx_tools_and_a_deleted_record() {

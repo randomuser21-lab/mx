@@ -33,7 +33,7 @@ enum Outcome {
 /// measures or trims. Every field is small and `Clone`, so absorbing a pass
 /// allocates only for a worker whose result actually changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResultHead {
+pub(crate) struct ResultHead {
     pub ok: bool,
     pub summary: Box<str>,
     pub artifact: Box<str>,
@@ -105,8 +105,7 @@ fn read_result_head(path: &Path) -> Option<ResultHead> {
             .iter()
             .find(|(k, _)| k == "artifact")
             .and_then(|(_, v)| v.as_array_strings())
-            .map(|paths| paths.join(", "))
-            .unwrap_or_default();
+            .map_or_default(|paths| paths.join(", "));
         return Some(ResultHead {
             ok,
             summary: crate::util::clip(field("summary"), RESULT_SUMMARY_COLS).into_boxed_str(),
@@ -152,7 +151,6 @@ impl RefreshThread {
         let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<registry::Listing>(1);
         let (result_tx, result_rx) = std::sync::mpsc::channel::<Outcome>();
         let handle = {
-            let root = root.clone();
             std::thread::spawn(move || {
                 let mut previous: Option<registry::Listing> = None;
                 // Line counts memo, kept here so a pass stats each channel and
@@ -224,8 +222,7 @@ impl RefreshThread {
         let sent = self
             .request_tx
             .as_ref()
-            .map(|tx| tx.send(Msg::Pass).is_ok())
-            .unwrap_or(false);
+            .is_some_and(|tx| tx.send(Msg::Pass).is_ok());
         if sent {
             tick.refreshing = true;
             // A fresh pass is in flight: the next dead-thread report, if any,
@@ -347,7 +344,7 @@ mod tests {
 
     // Temp dir helper, same pattern as src/log.rs:257.
     fn temp_dir(tag: &str) -> crate::util::TempRoot {
-        crate::util::TempRoot::new(&format!("dash-{}", tag))
+        crate::util::TempRoot::new(&format!("dash-{tag}"))
     }
 
     // Build one result line exactly as `submit-result` writes it.

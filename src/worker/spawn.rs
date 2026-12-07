@@ -1,4 +1,4 @@
-use super::*;
+use super::{SpawnRequest, Spawned, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_tools, resolve_objective, build_brief, build_record, set_approval_deadline, build_envs, start_session, post_session_warnings};
 use crate::backend::Backend;
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
@@ -17,7 +17,7 @@ pub(crate) fn check_spawn_collisions(
     session: &str,
 ) -> Result<(), String> {
     if existing.iter().any(|a| &*a.name == name) {
-        return Err(format!("worker `{}` already exists", name));
+        return Err(format!("worker `{name}` already exists"));
     }
     if let Some(occupant) = existing.iter().find(|a| &*a.session == session) {
         return Err(format!(
@@ -29,11 +29,11 @@ pub(crate) fn check_spawn_collisions(
     Ok(())
 }
 
-pub fn spawn(
+pub(crate) fn spawn(
     root: &Path,
     cfg: &Config,
     tmux: &Tmux,
-    request: SpawnRequest,
+    request: &SpawnRequest,
 ) -> Result<Spawned, String> {
     // Serialise the check-then-create sequence: two concurrent spawns of the
     // same name would otherwise both pass the duplicate check.
@@ -57,7 +57,7 @@ pub(crate) fn spawn_with_existing(
     root: &Path,
     cfg: &Config,
     tmux: &Tmux,
-    request: SpawnRequest,
+    request: &SpawnRequest,
     existing: &[Worker],
     lock: crate::registry::RegistryLock,
 ) -> Result<Spawned, String> {
@@ -70,8 +70,7 @@ pub(crate) fn spawn_with_existing(
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
     {
         return Err(format!(
-            "invalid session name `{}`: use only letters, digits, - and _",
-            session
+            "invalid session name `{session}`: use only letters, digits, - and _"
         ));
     }
     check_spawn_collisions(existing, name, &session)?;
@@ -88,14 +87,14 @@ pub(crate) fn spawn_with_existing(
         ));
     }
 
-    let dir = resolve_working_dir(request.dir.clone().unwrap_or_else(|| root.to_path_buf()))?;
+    let dir = resolve_working_dir(request.dir.as_deref().unwrap_or(root))?;
     let harness = resolve_harness(cfg, &request.harness, &request.model)?;
     let task = request.task.trim().to_string();
     // Configured aliases such as `prime-fast` resolve through the same
     // classifier as the built-in name; an exact match skipped identity
     // tracking and resume for every alias.
     let kind = crate::harness::from_name(&harness.name);
-    let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, &request, name, existing)?;
+    let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, request, name, existing)?;
     let mx_tools = resolve_tools(root, request.mx_tools.as_deref(), &parent)?;
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
     let brief_text = build_brief(
@@ -117,7 +116,7 @@ pub(crate) fn spawn_with_existing(
     // leaves nothing behind but the record the audit needs.
     if request.pending {
         let mut agent = build_record(
-            &request,
+            request,
             name,
             &harness.name,
             &task,
@@ -190,7 +189,7 @@ pub(crate) fn spawn_with_existing(
         resume: request.resume,
         fresh: request.fresh,
     })?;
-    let command_args = [mcp.args.clone(), plan.args].concat();
+    let command_args = [mcp.args, plan.args].concat();
     let vars = Vars {
         name,
         task: &task,
@@ -205,8 +204,7 @@ pub(crate) fn spawn_with_existing(
         // flags after the positional message.
         mcp_args: &command_args,
         home: &crate::util::home_dir()
-            .map(|h| h.display().to_string())
-            .unwrap_or_default(),
+            .map_or_default(|h| h.display().to_string()),
         uid: &crate::util::uid().to_string(),
         runtime: &crate::util::runtime_dir(),
         objective: &objective_slug,
@@ -233,7 +231,7 @@ pub(crate) fn spawn_with_existing(
     );
     let now = crate::util::now_secs();
     let agent = build_record(
-        &request,
+        request,
         name,
         &harness.name,
         &task,

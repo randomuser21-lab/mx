@@ -9,7 +9,7 @@ use super::tickets::{create_ticket, held_path, lock_dir, reap_tickets, slot_path
 use super::{Token, HELD};
 
 #[cfg(unix)]
-pub(crate) fn try_lock(file: &File, shared: bool) -> Result<bool, String> {
+pub(crate) fn try_lock(file: &File, shared: bool) -> bool {
     use std::os::unix::io::AsRawFd;
     unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
@@ -18,7 +18,7 @@ pub(crate) fn try_lock(file: &File, shared: bool) -> Result<bool, String> {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
     let op = if shared { LOCK_SH } else { LOCK_EX } | LOCK_NB;
-    Ok(unsafe { flock(file.as_raw_fd(), op) == 0 })
+    unsafe { flock(file.as_raw_fd(), op) == 0 }
 }
 
 // The whole lock is built on `flock` and `/proc`, so a non-unix target cannot
@@ -34,7 +34,7 @@ pub(crate) fn try_lock(_file: &File, _shared: bool) -> Result<bool, String> {
 /// `slots` is how many tokens the lock has; asking for more than an existing
 /// lock is the normal way to grow it. The returned token must be kept alive for
 /// as long as the caller is inside the critical section.
-pub fn acquire(
+pub(crate) fn acquire(
     root: &Path,
     name: &str,
     slots: usize,
@@ -80,9 +80,9 @@ pub fn acquire(
         let mut live = tickets(&dir);
         reap_tickets(&mut live);
         // FIFO: only the oldest live ticket may try the slots.
-        let head = live.first().map(|(seq, _, _)| *seq);
+        let oldest = live.first().map(|(seq, _, _)| *seq);
         let mut taken = None;
-        if head.is_none_or(|head| head == seq) {
+        if oldest.is_none_or(|head| head == seq) {
             for slot in 0..slots {
                 // A slot this thread already holds is ours; do not re-`flock` it.
                 if held.contains(&slot) {
@@ -97,7 +97,7 @@ pub fn acquire(
                 else {
                     continue;
                 };
-                if !try_lock(&file, false)? {
+                if !try_lock(&file, false) {
                     continue;
                 }
                 HELD.with(|h| h.borrow_mut().entry(key.clone()).or_default().push(slot));

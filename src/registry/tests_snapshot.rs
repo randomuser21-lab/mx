@@ -27,7 +27,7 @@ fn the_record_memo_stays_within_its_budget() {
     let root = TempRoot::new("regmemo");
     ensure_state(&root).unwrap();
     for i in 0..2000 {
-        save(&root, &sample(&format!("w{:04}", i), 1)).unwrap();
+        save(&root, &sample(&format!("w{i:04}"), 1)).unwrap();
     }
     let cold = list_snapshot(&root, None).unwrap();
     assert_eq!(cold.workers.len(), 2000);
@@ -43,7 +43,7 @@ fn the_record_memo_stays_within_its_budget() {
     );
     assert_eq!(cold_bytes, warm_bytes, "a steady pass changed the memo");
     // The old shape (a HashMap keyed by PathBuf) measured 577 kB here.
-    assert!(warm_bytes < 210_000, "memo grew to {} bytes", warm_bytes);
+    assert!(warm_bytes < 210_000, "memo grew to {warm_bytes} bytes");
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn a_deleted_record_leaves_the_list_and_the_memo() {
     save(&root, &sample("beta", 1)).unwrap();
     let before = list_snapshot(&root, None).unwrap();
     remove(&root, "beta").unwrap();
-    let after = list_snapshot(&root, Some(before.clone())).unwrap();
+    let after = list_snapshot(&root, Some(before)).unwrap();
     assert_eq!(after.workers.len(), 1);
     assert_eq!(after.workers[0].name, "alpha".into());
     // Re-creating beta under a fresh inode must parse it rather than

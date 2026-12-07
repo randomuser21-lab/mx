@@ -12,8 +12,8 @@ fn pending_is(out: &str, expected: &[&str]) -> bool {
     let list = rest.split('.').next().unwrap_or("");
     let mut got: Vec<&str> = list.split(", ").collect();
     let mut want: Vec<&str> = expected.to_vec();
-    got.sort();
-    want.sort();
+    got.sort_unstable();
+    want.sort_unstable();
     got == want
 }
 #[test]
@@ -40,14 +40,14 @@ fn spawn_team_starts_every_member_from_one_spec() {
     assert!(out.contains("\"created\":["), "{out}");
     assert!(out.contains("\"failed\":[]"), "{out}");
     for name in ["api", "cli", "docs"] {
-        assert!(out.contains(&format!("\"name\":\"{}\"", name)), "{out}");
+        assert!(out.contains(&format!("\"name\":\"{name}\"")), "{out}");
     }
     // Every member is on the record with the objective and the same parent.
     let (ok, listed, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
     for name in ["api", "cli", "docs"] {
         assert!(
-            listed.contains(&format!("\"name\":\"{}\"", name)),
+            listed.contains(&format!("\"name\":\"{name}\"")),
             "{listed}"
         );
     }
@@ -192,7 +192,7 @@ fn spawn_team_streams_through_mcp() {
     assert!(out.contains(r#"\"name\":\"two\""#), "{out}");
 }
 
-/// A restricted worker holding spawn_worker must not fan out: the batch verb
+/// A restricted worker holding `spawn_worker` must not fan out: the batch verb
 /// is its own capability.
 #[test]
 fn a_spawn_worker_policy_does_not_grant_spawn_team() {
@@ -232,8 +232,8 @@ fn children_depth_reaches_the_whole_subtree() {
     let lead = [("MX_AGENT", "lead")];
     let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "leaf", "--task", "y"], &lead);
     assert!(ok, "{err}");
-    let leaf = [("MX_AGENT", "leaf"), ("MX_PARENT", "lead")];
-    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "bud", "--task", "z"], &leaf);
+    let leaf_env = [("MX_AGENT", "leaf"), ("MX_PARENT", "lead")];
+    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "bud", "--task", "z"], &leaf_env);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "other", "--task", "w"]);
     assert!(ok, "{err}");
@@ -251,7 +251,7 @@ fn children_depth_reaches_the_whole_subtree() {
     assert!(!two.contains("\"name\":\"other\""), "{two}");
 
     // A grandchild broadcasts to its own subtree, not to its leader's.
-    let (ok, bud, err) = p.run_env(&["worker", "children", "--json", "--depth", "3"], &leaf);
+    let (ok, bud, err) = p.run_env(&["worker", "children", "--json", "--depth", "3"], &leaf_env);
     assert!(ok, "{err}");
     assert!(bud.contains("\"name\":\"bud\""), "{bud}");
     assert!(!bud.contains("\"name\":\"leaf\""), "{bud}");
@@ -277,8 +277,8 @@ fn message_children_reaches_grandchildren_with_depth() {
     assert!(ok, "{err}");
     let lead = [("MX_AGENT", "lead")];
     p.run_env(&["worker", "spawn", "--name", "leaf", "--task", "y"], &lead);
-    let leaf = [("MX_AGENT", "leaf"), ("MX_PARENT", "lead")];
-    p.run_env(&["worker", "spawn", "--name", "bud", "--task", "z"], &leaf);
+    let leaf_env = [("MX_AGENT", "leaf"), ("MX_PARENT", "lead")];
+    p.run_env(&["worker", "spawn", "--name", "bud", "--task", "z"], &leaf_env);
 
     let one = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"message_children\",\"arguments\":{\"message\":\"hold\"}}}\n";
     let out = mcp_call(&p, &lead, one);
@@ -465,7 +465,7 @@ fn spawn_team_streams_members_under_a_budget() {
     assert!(out.contains("\"failed\":[]"), "{out}");
     assert!(!out.contains("deferred"), "nothing was deferred: {out}");
     for name in ["one", "two"] {
-        assert!(out.contains(&format!("\"name\":\"{}\"", name)), "{out}");
+        assert!(out.contains(&format!("\"name\":\"{name}\"")), "{out}");
     }
     // The stream started them in spec order, one `new-session` per member.
     let log = p.logged();

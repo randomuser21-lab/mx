@@ -53,7 +53,7 @@ last_output_secs is how long ago the pane last wrote, or null. health never
 changes status: a wedged harness still reads "running".
 "#;
 
-const WORKER_CHILDREN_HELP: &str = r#"mx worker children [NAME] — list the workers below a parent
+const WORKER_CHILDREN_HELP: &str = r"mx worker children [NAME] — list the workers below a parent
 
 Usage:
   mx worker children [NAME] [--json] [--depth N]
@@ -65,7 +65,7 @@ worker NAME when one is given.
 
 --json prints the same records as `mx worker list --json`. This is the read
 behind the message_children tool, and it is gated as message_children.
-"#;
+";
 
 const WORKER_OPEN_HELP: &str = r#"mx worker open NAME — attach to the worker's tmux session
 
@@ -75,16 +75,16 @@ Usage:
 Use "mx back" inside a worker to return to the orchestrator session.
 "#;
 
-const WORKER_SEND_HELP: &str = r#"mx worker send NAME TEXT — type a message into a worker
+const WORKER_SEND_HELP: &str = r"mx worker send NAME TEXT — type a message into a worker
 
 Usage:
   mx worker send NAME TEXT
 
 TEXT is sent as keys followed by enter, so it can answer a harness that is
 waiting on a prompt.
-"#;
+";
 
-const WORKER_CAPTURE_HELP: &str = r#"mx worker capture NAME [--lines N] [--json] — read a worker's terminal
+const WORKER_CAPTURE_HELP: &str = r"mx worker capture NAME [--lines N] [--json] — read a worker's terminal
 
 Usage:
   mx worker capture NAME [--lines N] [--json]
@@ -92,7 +92,7 @@ Usage:
 --lines N (default 80) limits how much scrollback is read. The capture still
 works after the harness exits: remain-on-exit keeps the final output visible.
 --json returns name, session, status and output.
-"#;
+";
 
 const WORKER_INBOX_HELP: &str = r#"mx worker inbox — read what a worker wrote to its outbox
 
@@ -262,7 +262,7 @@ is still running. The report line is
 "finished: ... . pending: ... . errors: ... . statuses: ...".
 "#;
 
-const WORKER_RESTART_HELP: &str = r#"mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
+const WORKER_RESTART_HELP: &str = r"mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
 
 Usage:
   mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
@@ -277,9 +277,9 @@ with `model_args`. A child can never widen its parent's policy, so a request
 that would do so fails before the worker is stopped. `--mx-tools none` gives
 the worker no gated mx tools; it can still report its result and use the
 feedback box.
-"#;
+";
 
-const WORKER_KILL_HELP: &str = r#"mx worker kill NAME [--forget] [--force] — close a worker's session
+const WORKER_KILL_HELP: &str = r"mx worker kill NAME [--forget] [--force] — close a worker's session
 
 Usage:
   mx worker kill NAME [--forget] [--force]
@@ -292,9 +292,9 @@ descendant of it - is refused: the kill would end that session before it can
 report, and the parent would wait out its timeout with no result. Finish with
 `mx worker submit-result` or `mx worker status done` and let the parent close
 the session. --force closes it anyway.
-"#;
+";
 
-const WORKER_PRUNE_HELP: &str = r#"mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME] — bulk-remove finished workers
+const WORKER_PRUNE_HELP: &str = r"mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME] — bulk-remove finished workers
 
 Usage:
   mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME]
@@ -314,7 +314,7 @@ Examples:
   mx worker prune --dry-run          preview the done workers
   mx worker prune                    remove every done worker
   mx worker prune --failed --forget  also clear the failed ones
-"#;
+";
 
 const WORKER_APPROVE_HELP: &str = r#"mx worker approve|deny — decide a worker spawned with --approve
 

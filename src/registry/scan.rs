@@ -16,9 +16,9 @@ pub(crate) fn scan_hex4(b: &[u8], pos: &mut usize) -> Result<u32, String> {
         let byte = b.get(*pos).copied().ok_or("truncated unicode escape")?;
         *pos += 1;
         let digit = match byte {
-            b'0'..=b'9' => (byte - b'0') as u32,
-            b'a'..=b'f' => (byte - b'a' + 10) as u32,
-            b'A'..=b'F' => (byte - b'A' + 10) as u32,
+            b'0'..=b'9' => u32::from(byte - b'0'),
+            b'a'..=b'f' => u32::from(byte - b'a' + 10),
+            b'A'..=b'F' => u32::from(byte - b'A' + 10),
             _ => return Err("invalid unicode escape".to_string()),
         };
         code = code * 16 + digit;
@@ -172,9 +172,9 @@ pub(crate) fn scan_number<'a>(b: &'a [u8], pos: &mut usize) -> Result<&'a str, S
         None => true,
         Some(e) => digits(e.strip_prefix(['+', '-']).unwrap_or(e)),
     };
-    if int_ok && frac.map(digits).unwrap_or(true) && exp_ok {
+    if int_ok && frac.is_none_or(digits) && exp_ok {
         Ok(raw)
     } else {
-        Err(format!("invalid number `{}`", raw))
+        Err(format!("invalid number `{raw}`"))
     }
 }

@@ -46,6 +46,10 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 };
 
 /// OMP's persistent wiring is the project extension file.
+// The `Option` is the contract: `claude` and `codex` return `None` for the
+// same fn-pointer shape, so this harness's always-present wiring keeps the
+// signature instead of specializing one member of the table.
+#[allow(clippy::unnecessary_wraps)]
 fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
     Some((
         "project",
@@ -95,8 +99,7 @@ impl HarnessDriver for Driver {
         // install omp" is the repair.
         if installed.exists() {
             let fresh = std::fs::read_to_string(&installed)
-                .map(|text| omp_extension_is_current(&text))
-                .unwrap_or(false);
+                .is_ok_and(|text| omp_extension_is_current(&text));
             // The tracked copy is refreshed with the sentinel body, never with this
             // machine's binary path: a spawn must not rewrite a file the repository
             // tracks with a machine-specific absolute path. The template falls back

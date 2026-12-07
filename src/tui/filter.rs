@@ -1,7 +1,7 @@
 //! The live list filter: matching, the shown-set, and moving the selection
 //! over it. State lives in `super`; rendering in `paint`.
 
-use super::*;
+use super::App;
 use crate::registry::Worker;
 
 /// Case-insensitive substring test with no allocation: a windowed search that
@@ -69,7 +69,7 @@ pub(crate) fn snap_into(selected: &mut usize, workers_len: usize, shown: &[usize
 }
 
 /// Snap the selection onto the shown set, computing it from `app`.
-pub fn snap_selection(app: &mut App) {
+pub(crate) fn snap_selection(app: &mut App) {
     let next = if let Some(shown) = shown_indices(app) {
         let len = app.workers.len();
         let mut selected = app.selected;
@@ -83,7 +83,7 @@ pub fn snap_selection(app: &mut App) {
 
 /// Point the dashboard at another worker. Every navigation path goes through
 /// here so the selection moves in one place.
-pub fn set_selected(app: &mut App, index: usize) {
+pub(crate) fn set_selected(app: &mut App, index: usize) {
     app.selected = index;
 }
 
@@ -108,8 +108,7 @@ pub(crate) fn move_selection(app: &mut App, dir: i32) {
     let pos = shown
         .iter()
         .position(|&i| i == app.selected)
-        .map(|p| p as i32 + dir)
-        .unwrap_or(0)
+        .map_or(0, |p| p as i32 + dir)
         .clamp(0, shown.len() as i32 - 1) as usize;
     set_selected(app, shown[pos]);
 }

@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::fmt::Write as _;
 use common::{mx, scrub_worker_env, shell_quote, Project};
 use std::fs;
 use std::process::Command;
@@ -14,10 +15,13 @@ fn returning_from_a_worker_repaints_every_row() {
     let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
     fs::write(
         p.dir.join("sessions"),
-        names
-            .iter()
-            .map(|n| format!("mx-{n}\n"))
-            .collect::<String>(),
+        {
+            let mut sessions = String::new();
+            for n in names {
+                let _ = writeln!(sessions, "mx-{n}");
+            }
+            sessions
+        },
     )
     .unwrap();
 

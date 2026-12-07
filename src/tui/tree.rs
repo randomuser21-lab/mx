@@ -1,7 +1,7 @@
 //! The worker tree: ancestry, sibling guides and the per-generation cache the
 //! painters read. The rows are built in one O(n) pass and memoized on refresh.
 
-use super::*;
+use super::{App, snap_selection};
 use crate::registry::Worker;
 use std::collections::{HashMap, HashSet};
 
@@ -41,7 +41,7 @@ pub(crate) fn build_tree_index(workers: &[Worker]) -> (HashMap<String, usize>, V
 
 /// Recompute the per-generation tree cache after `app.workers` changes. Called
 /// from the refresh drain, never from `compose`.
-pub fn rebuild_tree_cache(app: &mut App) {
+pub(crate) fn rebuild_tree_cache(app: &mut App) {
     let (index, last_child) = build_tree_index(&app.workers);
     app.objective_count = app
         .workers

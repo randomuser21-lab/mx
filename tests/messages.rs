@@ -106,7 +106,7 @@ fn broadcast_verb_reaches_live_members_of_an_objective() {
     let log = p.logged();
     for name in ["alpha", "beta", "gamma"] {
         assert!(
-            log.contains(&format!("send-keys -t =mx-{}: -l -- fall in", name)),
+            log.contains(&format!("send-keys -t =mx-{name}: -l -- fall in")),
             "{name} did not get the text: {log}"
         );
     }

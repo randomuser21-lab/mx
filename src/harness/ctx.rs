@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 /// Everything a driver may read about the worker it is wiring. Borrowed: a
 /// spawn builds one and passes it to each hook.
-pub struct HarnessCtx<'a> {
+pub(crate) struct HarnessCtx<'a> {
     /// This worker's own name; `parent` is the worker that spawned it. They
     /// must stay distinct: `message_parent` targets the parent, `spawn_worker`
     /// records this worker as the parent of its children.
@@ -33,7 +33,7 @@ pub struct HarnessCtx<'a> {
 impl HarnessCtx<'_> {
     /// The context MCP wiring needs. `session`, `resume` and `fresh` are only
     /// meaningful while launching, so they stay empty here.
-    pub fn new<'a>(
+    pub(crate) fn new<'a>(
         root: &'a Path,
         worker: &'a str,
         parent: &'a str,
@@ -55,8 +55,10 @@ impl HarnessCtx<'_> {
     }
 
     /// The mx binary path. Resolved lazily so a driver that does not need it
-    /// never pays for `current_exe`.
-    pub fn mx(&self) -> String {
+    /// never pays for `current_exe`. Deliberately a method: drivers call it on
+    /// the context they were handed, and `clippy::unused_self` is allowed here.
+    #[allow(clippy::unused_self)]
+    pub(crate) fn mx(&self) -> String {
         crate::mcpconfig::mx_binary().display().to_string()
     }
 }
@@ -65,7 +67,7 @@ impl HarnessCtx<'_> {
 /// file does so while building the plan (Codex writes its trust profile, OMP
 /// creates its session directory): a spawn owns those writes.
 #[derive(Default)]
-pub struct SpawnPlan {
+pub(crate) struct SpawnPlan {
     /// Placed after the MCP arguments and before the brief: `resume_args`
     /// replace the task prompt, so anything that must precede the prompt has to
     /// ride here.
@@ -79,7 +81,7 @@ pub struct SpawnPlan {
 /// task into the TUI once the pane has painted, which is the only delivery
 /// those two offer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TaskDelivery {
+pub(crate) enum TaskDelivery {
     Argv,
     Keys,
 }
@@ -88,7 +90,7 @@ pub enum TaskDelivery {
 /// has not. `mx doctor` prints this next to the binary check: a harness that is
 /// installed but signed out starts a worker that can only ask for a login.
 #[derive(Clone, Debug)]
-pub struct LoginCheck {
+pub(crate) struct LoginCheck {
     pub path: PathBuf,
     pub hint: &'static str,
 }
@@ -97,7 +99,7 @@ pub struct LoginCheck {
 /// special", so a driver only writes the parts its harness actually needs.
 ///
 /// `Sync` is required to hand out `&'static dyn HarnessDriver`.
-pub trait HarnessDriver: Sync {
+pub(crate) trait HarnessDriver: Sync {
     /// Arguments and files this harness needs to start, beyond MCP wiring.
     fn spawn_plan(&self, _ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
         Ok(SpawnPlan::default())

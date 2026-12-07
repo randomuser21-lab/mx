@@ -22,23 +22,23 @@ use crate::help::{
 use crate::tmux::Tmux;
 use crate::{log, master, mcp, skill, util};
 
-pub fn run(args: Vec<String>) -> Result<i32, String> {
+pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     if args.is_empty() {
         let root = resolve_root(None)?;
         log::init(&root);
         let cfg = Config::load(&root)?;
         let socket = socket_for(&cfg, &root, None);
-        return run_tui(root, cfg, Tmux::new(&socket));
+        return run_tui(&root, &cfg, &Tmux::new(&socket));
     }
     if matches!(args[0].as_str(), "-h" | "--help") {
-        println!("{}", HELP);
+        println!("{HELP}");
         return Ok(0);
     }
     // "mx help COMMAND" prints the same page a command prints for its own
     // --help; without a known command it falls back to the overview.
     if args[0] == "help" {
         let page = command_help(&command_path(&args[1..])).unwrap_or_else(|| HELP.to_string());
-        print!("{}", page);
+        print!("{page}");
         return Ok(0);
     }
     if args[0] == "--version" || args[0] == "-V" {
@@ -50,7 +50,7 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
         root: mut root_arg,
         socket: mut socket_arg,
         mut rest,
-    } = extract_globals(&args)?;
+    } = extract_globals(args)?;
     // Legacy top-level spellings of worker subcommands (`mx kill`, `mx read`,
     // ...) route through the one `worker` dispatch arm, so each verb is
     // parsed and policy-gated in exactly one place instead of twice. `mx back`
@@ -71,7 +71,7 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
     // catch-all below would read `help` as an external command.
     if rest.first().is_some_and(|a| a == "help") {
         let page = command_help(&command_path(&rest[1..])).unwrap_or_else(|| HELP.to_string());
-        print!("{}", page);
+        print!("{page}");
         return Ok(0);
     }
     // After the command, still honour --root/--socket for subcommands that do
@@ -98,7 +98,7 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
     // filesystem: a broken config or a missing directory must not hide the
     // documentation an agent is asking for.
     if let Some(page) = help_request(&rest) {
-        print!("{}", page);
+        print!("{page}");
         return Ok(0);
     }
     let root = resolve_root(root_arg.as_deref())?;
@@ -145,8 +145,7 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
                 if let Some(flag) = tail.iter().find(|a| a.starts_with('-')) {
                     if flag.as_str() != "--checklist" {
                         return Err(format!(
-                            "unknown option `{}`\n\n{}",
-                            flag, ORCHESTRATOR_SKILL_HELP
+                            "unknown option `{flag}`\n\n{ORCHESTRATOR_SKILL_HELP}"
                         ));
                     }
                 }
@@ -155,7 +154,7 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
                 } else {
                     skill::playbook()
                 };
-                print!("{}", text);
+                print!("{text}");
                 return Ok(0);
             }
             _ => {}
@@ -165,17 +164,17 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
     let socket = socket_for(&cfg, &root, socket_arg);
     let tmux = Tmux::new(&socket);
     let Some(command) = rest.first() else {
-        return run_tui(root, cfg, tmux);
+        return run_tui(&root, &cfg, &tmux);
     };
     let command = command.as_str();
     let tail = &rest[1..];
     match command {
-        "tui" | "dashboard" => run_tui(root, cfg, tmux),
+        "tui" | "dashboard" => run_tui(&root, &cfg, &tmux),
         "restore" => {
             enforce_worker_policy(&root, "restore", tail)?;
             cmd_restore(&root, &cfg)
         }
-        "config" => cmd_config(&root, &cfg),
+        "config" => Ok(cmd_config(&root, &cfg)),
         "models" => cmd_models(&cfg, tail),
         // The objective document is shared state: rewriting it mid-flight
         // would move the goal under a team that already read it. It belongs
@@ -274,13 +273,13 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
                 };
                 let mut server = match opt("--self") {
                     Some(self_name) => mcp::Server::with_identity(
-                        root.clone(),
+                        root,
                         cfg,
                         tmux,
                         self_name,
                         opt("--parent").unwrap_or_default(),
                     ),
-                    None => mcp::Server::new(root.clone(), cfg, tmux),
+                    None => mcp::Server::new(root, cfg, tmux),
                 };
                 server.run()?;
                 Ok(0)
@@ -292,7 +291,7 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
         }
         other => {
             // An external `mx-<verb>` on PATH is the last extension point.
-            if let Some(bin) = util::which(&format!("mx-{}", other)) {
+            if let Some(bin) = util::which(&format!("mx-{other}")) {
                 let status = std::process::Command::new(bin)
                     .args(tail)
                     .status()

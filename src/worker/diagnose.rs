@@ -1,4 +1,6 @@
-use super::*;
+use super::{
+    Health, Pane, is_terminal_status, tmux_for,
+};
 use crate::config::Config;
 use crate::registry::Worker;
 use std::path::Path;
@@ -61,9 +63,9 @@ pub(crate) fn provider_status_code(lower: &str) -> Option<&str> {
             && (i == 0 || !bytes[i - 1].is_ascii_digit())
             && (i + 3 == bytes.len() || !bytes[i + 3].is_ascii_digit())
         {
-            let n = (bytes[i] - b'0') as u32 * 100
-                + (bytes[i + 1] - b'0') as u32 * 10
-                + (bytes[i + 2] - b'0') as u32;
+            let n = u32::from(bytes[i] - b'0') * 100
+                + u32::from(bytes[i + 1] - b'0') * 10
+                + u32::from(bytes[i + 2] - b'0');
             if (400..=599).contains(&n) {
                 return Some(&lower[i..i + 3]);
             }
@@ -99,16 +101,12 @@ pub(crate) fn maybe_retry_turn_failure(
         return;
     }
     let (max, base_ms) = cfg
-        .map(|c| (c.general.turn_retry_max, c.general.turn_retry_backoff_ms))
-        .unwrap_or((DEFAULT_TURN_RETRY_MAX, DEFAULT_TURN_RETRY_BACKOFF_MS));
+        .map_or((DEFAULT_TURN_RETRY_MAX, DEFAULT_TURN_RETRY_BACKOFF_MS), |c| (c.general.turn_retry_max, c.general.turn_retry_backoff_ms));
     let cap_ms = TURN_BACKOFF_CAP_MS.max(base_ms);
-    let text = match tmux_for(worker).capture(&worker.session, 40) {
-        Ok(text) => text,
-        Err(_) => {
-            // Cannot read the pane: try again on the normal recheck cadence.
-            worker.turn_retry_at = Some(now.saturating_add(TURN_RECHECK_SECS));
-            return;
-        }
+    let Ok(text) = tmux_for(worker).capture(&worker.session, 40) else {
+        // Cannot read the pane: try again on the normal recheck cadence.
+        worker.turn_retry_at = Some(now.saturating_add(TURN_RECHECK_SECS));
+        return;
     };
     match turn_failure_reason(&text) {
         None => {
@@ -158,6 +156,7 @@ pub(crate) fn maybe_retry_turn_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::{diagnose_tail, quoted_after, retry_after_secs};
     #[test]
     fn diagnose_tail_names_the_missing_command() {
         let reason = diagnose_tail("zsh:1: command not found: codex", "codex").unwrap();

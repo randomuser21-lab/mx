@@ -19,7 +19,7 @@ pub(crate) const MAX_ARTIFACT: usize = 512;
 /// bytes verbatim instead of re-serializing the `Json` tree a second time, which
 /// is what made a full read cost ~13 allocations per line.
 #[derive(Clone, Debug)]
-pub struct InboxLine {
+pub(crate) struct InboxLine {
     /// 1-based line number in OUTBOX.jsonl.
     pub number: u64,
     /// The line exactly as written, without the trailing newline or a trailing
@@ -31,7 +31,7 @@ pub struct InboxLine {
 
 impl InboxLine {
     /// Compact JSON value, or `None` for a malformed line.
-    pub fn json_text(&self) -> Option<String> {
+    pub(crate) fn json_text(&self) -> Option<String> {
         self.parsed.as_ref().map(Json::to_json)
     }
 
@@ -39,7 +39,7 @@ impl InboxLine {
     /// production paths render into the caller's buffer (see `render_json`);
     /// this owned form is what the unit tests pin the bytes with.
     #[allow(dead_code)]
-    pub fn to_json(&self) -> String {
+    pub(crate) fn to_json(&self) -> String {
         let mut out = String::new();
         self.render_json(&mut out);
         out
@@ -76,7 +76,7 @@ impl InboxLine {
 
 /// What a read starts from and whether it moves the persisted cursor.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Options {
+pub(crate) struct Options {
     /// Explicit starting point from `--since`; bypasses the stored cursor.
     pub since: Option<Cursor>,
     /// Start from zero (`--reset`).
@@ -85,7 +85,7 @@ pub struct Options {
     pub persist: bool,
 }
 
-pub struct Outcome {
+pub(crate) struct Outcome {
     /// Path of the OUTBOX.jsonl this read looked at.
     pub path: PathBuf,
     /// False when the worker has no OUTBOX.jsonl at all.
@@ -100,7 +100,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    pub fn lines_json(&self) -> String {
+    pub(crate) fn lines_json(&self) -> String {
         // Build the array in one string, rendering each line into it directly
         // (see `InboxLine::render_json`): no intermediate `Vec<String>` and no
         // per-line `to_json` allocation. The bytes match the previous
@@ -118,7 +118,7 @@ impl Outcome {
 }
 
 /// One structured result, as `mx worker submit-result` writes it.
-pub struct ResultLine<'a> {
+pub(crate) struct ResultLine<'a> {
     pub ok: bool,
     /// `done` when the task succeeded, `error` when it failed.
     pub status: &'a str,
@@ -133,7 +133,7 @@ pub struct ResultLine<'a> {
 ///
 /// Every field is always written, even empty: a parent parses this, and a key
 /// that disappears when it is empty turns a read into a presence check.
-pub fn result_line(result: &ResultLine) -> String {
+pub(crate) fn result_line(result: &ResultLine) -> String {
     use std::fmt::Write as _;
     // One buffer for the whole line: the files array used to be a `Vec<String>`
     // of per-file `json_string` results, joined into a second `String` and then

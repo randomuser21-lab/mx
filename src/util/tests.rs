@@ -98,7 +98,7 @@ fn sanitize_leaves_nothing_that_moves_the_cursor() {
     // lines before drawing) but is otherwise just as inert.
     let multiline = display_safe("a\tb\r\nc", true);
     assert_eq!(multiline, "a    b\nc");
-    assert!(multiline.chars().filter(|c| *c == '\n').count() == 1);
+    assert_eq!(multiline.chars().filter(|c| *c == '\n').count(), 1);
     // `push_display` streams the same sanitized form, so the two agree on
     // every hostile input the width tests use.
     for input in TRICKY.iter().chain(std::iter::once(&hostile)) {

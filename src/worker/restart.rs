@@ -1,4 +1,4 @@
-use super::*;
+use super::{unknown_worker_error, inherited_tools, policy_for_record, tmux_for, spawn, SpawnRequest, is_terminal_status};
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -6,13 +6,13 @@ use crate::util::display_safe;
 use std::path::Path;
 
 /// What a restart may replace. `None`/`false` keeps the recorded value.
-pub struct RestartOptions {
+pub(crate) struct RestartOptions {
     pub fresh: bool,
     pub mx_tools: Option<String>,
     pub model: Option<String>,
 }
 
-pub fn restart(root: &Path, cfg: &Config, name: &str, fresh: bool) -> Result<Worker, String> {
+pub(crate) fn restart(root: &Path, cfg: &Config, name: &str, fresh: bool) -> Result<Worker, String> {
     let options = RestartOptions {
         fresh,
         mx_tools: None,
@@ -23,7 +23,7 @@ pub fn restart(root: &Path, cfg: &Config, name: &str, fresh: bool) -> Result<Wor
 
 /// Restart a worker with the requested replacements. An omitted option keeps
 /// the recorded value; a failure leaves the live harness running.
-pub fn restart_with(
+pub(crate) fn restart_with(
     root: &Path,
     cfg: &Config,
     name: &str,
@@ -42,7 +42,7 @@ pub fn restart_with(
         candidate.mx_tools = if policy.is_unrestricted() {
             None
         } else {
-            Some(policy.names().iter().map(|n| n.to_string()).collect())
+            Some(policy.names().iter().map(std::string::ToString::to_string).collect())
         };
     }
     // Validate everything that can fail before stopping a live harness. A
@@ -159,7 +159,7 @@ pub(crate) fn respawn_record(
         root,
         cfg,
         tmux,
-        SpawnRequest {
+        &SpawnRequest {
             name: old.name.to_string(),
             harness: harness.name.clone(),
             // A resumed conversation already contains the original task;
@@ -231,14 +231,14 @@ pub(crate) fn respawn_record(
     }
 }
 
-pub struct Restored {
+pub(crate) struct Restored {
     pub name: String,
     pub result: Result<String, String>,
 }
 
 /// Recreate every worker whose tmux session vanished, parents first, so a
 /// reboot can be recovered from the state directory alone.
-pub fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
+pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
     // `list` is already in tree order, so parents still come before children.
     // Sorting by the stored depth broke that for legacy records (depth 0).
     let workers = crate::registry::list(root)?;

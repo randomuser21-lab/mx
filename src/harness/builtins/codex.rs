@@ -192,7 +192,7 @@ fn write_codex_profile_in(
     let Some(profile) = codex_profile_name(worker, root) else {
         return Ok(None);
     };
-    let file = home.join(format!("{}.config.toml", profile));
+    let file = home.join(format!("{profile}.config.toml"));
     let body = format!(
         "[projects.{}]\ntrust_level = \"trusted\"\n",
         toml_string(&dir.display().to_string())
@@ -286,21 +286,18 @@ pub(crate) fn rewrite_codex_config(existing: &str, mcp_block: &str, note: &str) 
         }
         kept.push(line.to_string());
     }
-    while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
         kept.pop();
     }
     let note_line = format!("developer_instructions = {}", toml_string(note));
-    match first_table {
-        Some(idx) => {
-            kept.insert(idx, note_line);
-            kept.insert(idx + 1, String::new());
+    if let Some(idx) = first_table {
+        kept.insert(idx, note_line);
+        kept.insert(idx + 1, String::new());
+    } else {
+        if !kept.is_empty() {
+            kept.push(String::new());
         }
-        None => {
-            if !kept.is_empty() {
-                kept.push(String::new());
-            }
-            kept.push(note_line);
-        }
+        kept.push(note_line);
     }
     let mut out = kept.join("\n");
     // Collapse the blank runs introduced by removing the old table in a single
@@ -374,7 +371,7 @@ mod tests {
         assert!(joined.contains("\"--self\",\"child\""), "{joined}");
         assert!(joined.contains("\"--parent\",\"parent\""), "{joined}");
         assert!(
-            joined.contains(&format!("tool_timeout_sec={}", TOOL_TIMEOUT_SEC)),
+            joined.contains(&format!("tool_timeout_sec={TOOL_TIMEOUT_SEC}")),
             "{joined}"
         );
         for name in crate::mcpconfig::TOOL_NAMES
@@ -383,9 +380,8 @@ mod tests {
             .chain(std::iter::once(crate::mcpconfig::FEEDBACK_TOOL))
         {
             assert!(
-                joined.contains(&format!("\"{}\"", name)),
-                "{} missing: {joined}",
-                name
+                joined.contains(&format!("\"{name}\"")),
+                "{name} missing: {joined}"
             );
         }
         assert!(!joined.contains("back_to_orchestrator"), "{joined}");

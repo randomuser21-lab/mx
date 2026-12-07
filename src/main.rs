@@ -1,3 +1,40 @@
+// Deliberate exceptions to `clippy::pedantic`, each with its reason. The
+// crate compiles warning-free under pedantic except for these:
+//
+// - assert_is_empty: `assert!(x.is_empty())` is the idiomatic emptiness
+//   assertion for collections; rewriting each to a typed `assert_eq!` literal
+//   would make the tests worse. String emptiness uses `assert_eq!(x, "")`.
+// - cast_possible_truncation / cast_possible_wrap / cast_precision_loss /
+//   cast_sign_loss: the byte-level parsers (JSON scanner, base64, ANSI keys,
+//   sanitizer) and the hash truncations cast deliberately; the crate targets
+//   x86_64 (see AGENTS.md), so the pointer-width casts are exact there.
+// - large_stack_arrays: the 64 KiB read buffers in `feed` and `inbox` sit on
+//   threads with multi-megabyte stacks; boxing them would add a heap round
+//   trip per pass for no benefit.
+// - too_many_lines: the dispatch tables, the parser loops and the refresh
+//   pass are intentionally long, table-style functions whose comments are
+//   the documentation of the protocol they implement.
+// - similar_names: `lead`/`leaf`, `head`/`read` pairs in tests are the roles
+//   they play; renaming would obscure them.
+// - struct_field_names: `Winsize` mirrors the C struct it wraps, `ws_` and all.
+// - struct_excessive_bools: `config::General` mirrors the documented option
+//   surface one bool per flag.
+// - naive_bytecount: counting newlines with `filter().count()` is the only
+//   way without adding a dependency, and the zero-dependency rule holds.
+#![allow(
+    clippy::assert_is_empty,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::large_stack_arrays,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::struct_field_names,
+    clippy::struct_excessive_bools,
+    clippy::naive_bytecount
+)]
+
 mod backend;
 mod cli;
 mod commands;
@@ -43,7 +80,7 @@ fn main() {
     // through mx, in every project. The matching `exit` line carries the code
     // and duration, so a report can pair a call with its outcome.
     log::history("call", &args.join(" "));
-    match cli::run(args) {
+    match cli::run(&args) {
         Ok(code) => {
             log::history(
                 "exit",
@@ -57,7 +94,7 @@ fn main() {
             // drop escapes so a poisoned record cannot type to the terminal.
             let text = util::display_safe(&err, true);
             log::error("cli", &text);
-            eprintln!("mx: {}", text);
+            eprintln!("mx: {text}");
             log::history(
                 "exit",
                 &format!("code=1 ms={}", started.elapsed().as_millis()),

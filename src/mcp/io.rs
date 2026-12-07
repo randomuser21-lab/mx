@@ -7,8 +7,8 @@ use std::io::{BufRead, Write};
 /// True when a request is one of the tools that blocks for a long time, so
 /// [`Server::run`](super::Server::run) must not wait for it before reading the
 /// next line.
-pub(super) fn blocks_the_loop(request: &Option<Value>) -> bool {
-    let Some(value) = request.as_ref() else {
+pub(super) fn blocks_the_loop(request: Option<&Value>) -> bool {
+    let Some(value) = request else {
         return false;
     };
     let Some(obj) = value.as_object() else {
@@ -22,7 +22,7 @@ pub(super) fn blocks_the_loop(request: &Option<Value>) -> bool {
             .and_then(Value::as_object)
             .and_then(|params| obj_get(params, "name"))
             .and_then(Value::as_str),
-        Some("wait_workers") | Some("spawn_team")
+        Some("wait_workers" | "spawn_team")
     )
 }
 
@@ -49,12 +49,11 @@ pub(super) fn read_line<R: BufRead>(reader: &mut R, cap: usize) -> std::io::Resu
         let take = available
             .iter()
             .position(|&b| b == b'\n')
-            .map(|i| i + 1)
-            .unwrap_or(available.len());
+            .map_or(available.len(), |i| i + 1);
         if buf.len() + take > cap {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("input line exceeds {} bytes", cap),
+                format!("input line exceeds {cap} bytes"),
             ));
         }
         let ended = available[take - 1] == b'\n';
@@ -82,7 +81,7 @@ pub(super) fn write_response(response: Option<&str>) -> Result<(), String> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     out.write_all(response.as_bytes())
-        .and_then(|_| out.write_all(b"\n"))
-        .and_then(|_| out.flush())
-        .map_err(|e| format!("cannot write MCP output: {}", e))
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("cannot write MCP output: {e}"))
 }

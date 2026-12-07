@@ -6,7 +6,7 @@ mod flush;
 mod key;
 mod sys;
 
-pub use key::{Key, KeyParser};
+pub(crate) use key::{Key, KeyParser};
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -14,7 +14,7 @@ use std::io::{self, Read, Write};
 use flush::{strip_private_modes, FLUSH_PENDING_MAX};
 use sys::{drain_ready, poll_readable, stty, stty_save, tty_size};
 
-pub struct Terminal {
+pub(crate) struct Terminal {
     saved: String,
     raw: bool,
     alt: bool,
@@ -33,15 +33,15 @@ const BRACKETED_PASTE_ON: &[u8] = b"\x1b[?2004h";
 const BRACKETED_PASTE_OFF: &[u8] = b"\x1b[?2004l";
 
 impl Terminal {
-    pub fn new() -> Result<Terminal, String> {
+    pub(crate) fn new() -> Result<Terminal, String> {
         let input = OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/tty")
-            .map_err(|e| format!("mx needs an interactive terminal: {}", e))?;
+            .map_err(|e| format!("mx needs an interactive terminal: {e}"))?;
         let output = input
             .try_clone()
-            .map_err(|e| format!("cannot open terminal output: {}", e))?;
+            .map_err(|e| format!("cannot open terminal output: {e}"))?;
         let saved = stty_save().unwrap_or_default();
         let mut term = Terminal {
             saved,
@@ -68,7 +68,7 @@ impl Terminal {
     /// True once the screen was wiped behind the paint cache's back, e.g. by
     /// [`Terminal::resume`] after `tmux attach`. Consumed by the draw loop,
     /// which drops the cached frame so the next paint covers every row.
-    pub fn take_screen_reset(&mut self) -> bool {
+    pub(crate) fn take_screen_reset(&mut self) -> bool {
         std::mem::take(&mut self.screen_reset)
     }
 
@@ -83,7 +83,7 @@ impl Terminal {
     /// Put the tty in raw mode with a non-blocking read: `min 0 time 0` makes
     /// `read` return immediately instead of sleeping, so the dashboard decides
     /// when to wait via [`Terminal::wait_readable`].
-    pub fn enter_raw(&mut self) {
+    pub(crate) fn enter_raw(&mut self) {
         if self.raw {
             return;
         }
@@ -91,8 +91,7 @@ impl Terminal {
             crate::log::warning(
                 "term",
                 &format!(
-                    "cannot enter raw mode (stty failed: {}); tty stays cooked",
-                    e
+                    "cannot enter raw mode (stty failed: {e}); tty stays cooked"
                 ),
             );
             return;
@@ -102,7 +101,7 @@ impl Terminal {
 
     /// Wait until the tty has input, or `timeout` elapses. Returns true when
     /// input is ready (so the caller may `read_input` without blocking).
-    pub fn wait_readable(&self, timeout: std::time::Duration) -> bool {
+    pub(crate) fn wait_readable(&self, timeout: std::time::Duration) -> bool {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
@@ -116,25 +115,25 @@ impl Terminal {
         }
     }
 
-    pub fn leave_raw(&mut self) {
+    pub(crate) fn leave_raw(&mut self) {
         if !self.raw {
             return;
         }
-        if !self.saved.is_empty() {
-            let _ = stty(&[&self.saved]);
-        } else {
+        if self.saved.is_empty() {
             let _ = stty(&["sane"]);
+        } else {
+            let _ = stty(&[&self.saved]);
         }
         self.raw = false;
     }
 
     /// Restore the terminal before handing it to `tmux attach`.
-    pub fn suspend(&mut self) {
+    pub(crate) fn suspend(&mut self) {
         self.leave_raw();
         self.leave_screen();
     }
 
-    pub fn resume(&mut self) {
+    pub(crate) fn resume(&mut self) {
         self.enter_screen();
         self.enter_raw();
     }
@@ -143,7 +142,7 @@ impl Terminal {
     /// [`crate::tui::render`] emits when `full_clear` is true: the caller must
     /// forget its cached frame whenever this is used, or the next diff would
     /// be drawn against content that is no longer on screen.
-    pub fn clear_screen(&mut self) -> io::Result<()> {
+    pub(crate) fn clear_screen(&mut self) -> io::Result<()> {
         self.output.write_all(b"\x1b[2J\x1b[H\x1b[0m")?;
         self.output.flush()
     }
@@ -155,7 +154,7 @@ impl Terminal {
     /// by themselves. Reads at most 8 KiB, then stops. DEC private mode
     /// toggles (`ESC[?...h/l`) are stripped first: echoing one back would
     /// reactivate a mouse or paste mode the dashboard turned off.
-    pub fn flush_pending(&mut self) -> io::Result<()> {
+    pub(crate) fn flush_pending(&mut self) -> io::Result<()> {
         let pending = drain_ready(&self.input, FLUSH_PENDING_MAX);
         if pending.is_empty() {
             return Ok(());
@@ -168,7 +167,7 @@ impl Terminal {
         self.output.flush()
     }
 
-    pub fn read_input(&mut self) -> Vec<u8> {
+    pub(crate) fn read_input(&mut self) -> Vec<u8> {
         let mut buf = [0u8; 4096];
         match self.input.read(&mut buf) {
             Ok(0) | Err(_) => Vec::new(),
@@ -176,7 +175,7 @@ impl Terminal {
         }
     }
 
-    pub fn draw(&mut self, frame: &str) -> io::Result<()> {
+    pub(crate) fn draw(&mut self, frame: &str) -> io::Result<()> {
         self.output.write_all(frame.as_bytes())?;
         self.output.flush()
     }
@@ -184,7 +183,7 @@ impl Terminal {
     /// Window size as `(cols, rows)`. Reads it with the `TIOCGWINSZ` ioctl on
     /// the tty fd; when that fails, falls back to `COLUMNS`/`LINES`, then
     /// `(100, 30)`. A zero row or column is rejected.
-    pub fn size(&self) -> (usize, usize) {
+    pub(crate) fn size(&self) -> (usize, usize) {
         if let Some((cols, rows)) = tty_size(&self.input) {
             return (cols, rows);
         }

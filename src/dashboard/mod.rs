@@ -11,7 +11,7 @@ mod actions;
 mod draw;
 mod refresh;
 
-pub use refresh::ResultHead;
+pub(crate) use refresh::ResultHead;
 
 use crate::config::Config;
 use crate::registry::{self, Worker};
@@ -20,7 +20,7 @@ use crate::tmux::{self, Tmux};
 use crate::tui::{self, App, Screen};
 use crate::util::now_secs;
 use crate::worker;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use actions::dispatch_key;
@@ -40,24 +40,25 @@ pub(crate) fn refresh_statuses(
     worker::refresh_statuses(root, cfg, workers, complete)
 }
 
-pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, String> {
+pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, String> {
     if !tmux.available() {
         return Err("tmux is required but was not found in PATH".to_string());
     }
-    let (mut app, restore_note, warning) = bootstrap(&root, cfg.clone(), &tmux)?;
+    let (mut app, restore_note, warning) = bootstrap(root, cfg.clone(), tmux)?;
     let mut terminal = Terminal::new()?;
     let mut parser = KeyParser::default();
-    bind_return_key(&mut app, &tmux);
+    bind_return_key(&mut app, tmux);
     if let Some(note) = restore_note {
         app.toast = Some((note, now_secs()));
     }
     if let Some(warning) = warning {
         app.toast = Some((warning, now_secs()));
     }
-    let refresh = RefreshThread::start(root.clone(), app.cfg.clone());
+    let refresh = RefreshThread::start(root.to_path_buf(), app.cfg.clone());
     let mut tick = LoopState::new(now_secs());
     // The body is a closure only so `?` still returns the loop's error to the
     // teardown below instead of skipping it.
+    let root = root.to_path_buf();
     let result = (|| -> Result<i32, String> {
         loop {
             if app.quit {
@@ -80,7 +81,7 @@ pub(crate) fn run_tui(root: PathBuf, cfg: Config, tmux: Tmux) -> Result<i32, Str
                 // quit from inside a session or an overlay, which the key
                 // handlers document against.
                 for key in parser.push(&bytes) {
-                    let replaced = dispatch_key(&mut app, &root, &tmux, &mut terminal, key)?;
+                    let replaced = dispatch_key(&mut app, &root, tmux, &mut terminal, key);
                     if replaced {
                         tick.held_pass = 0;
                     }
@@ -139,7 +140,7 @@ impl LoopState {
             refresh_failed_logged: false,
             // The timer starts long expired so the first tick refreshes
             // without waiting out a full period.
-            last_refresh: Instant::now() - Duration::from_secs(10),
+            last_refresh: Instant::now().checked_sub(Duration::from_secs(10)).unwrap(),
             now,
             idle_passes: 0,
             held_pass: 0,
@@ -193,7 +194,7 @@ fn bootstrap(
                 })
             }
             Ok(_) => None,
-            Err(e) => Some(format!("restore failed: {}", e)),
+            Err(e) => Some(format!("restore failed: {e}")),
         }
     } else {
         None
@@ -237,6 +238,6 @@ fn bind_return_key(app: &mut App, tmux: &Tmux) {
         return;
     }
     if let Err(e) = tmux.bind_return_key(&return_key, &app.orchestrator) {
-        app.toast = Some((format!("return key not bound: {}", e), now_secs()));
+        app.toast = Some((format!("return key not bound: {e}"), now_secs()));
     }
 }

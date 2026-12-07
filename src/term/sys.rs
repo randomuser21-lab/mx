@@ -101,7 +101,7 @@ pub(super) fn poll_readable(fd: core::ffi::c_int, timeout: std::time::Duration) 
         events: POLLIN,
         revents: 0,
     };
-    let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+    let rc = unsafe { poll(&raw mut pfd, 1, timeout_ms) };
     rc > 0 && (pfd.revents & POLLIN) != 0
 }
 
@@ -119,9 +119,9 @@ pub(super) fn drain_ready(mut input: &File, max: usize) -> Vec<u8> {
         }
         let want = (max - out.len()).min(buf.len());
         match input.read(&mut buf[..want]) {
-            Ok(0) => break,
+            // EOF and a would-block/other error both end this drain.
+            Ok(0) | Err(_) => break,
             Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(_) => break,
         }
     }
     out

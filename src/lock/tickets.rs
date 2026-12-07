@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::parse::slug;
 
-pub fn lock_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
+pub(super) fn lock_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
     let slug = slug(name);
     if slug.is_empty() {
         return Err("lock needs a name".to_string());
@@ -36,29 +36,28 @@ pub fn lock_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-pub fn pid_alive(pid: u32) -> bool {
+pub(super) fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     // A zombie still has a /proc entry but is not running; treating it as alive
     // would strand a ticket forever.
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => !stat.split_whitespace().nth(2).is_some_and(|s| s == "Z"),
+        Ok(stat) => stat.split_whitespace().nth(2).is_none_or(|s| s != "Z"),
         Err(_) => false,
     }
 }
 
-pub fn age_secs(path: &Path) -> u64 {
+pub(super) fn age_secs(path: &Path) -> u64 {
     fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Every ticket, oldest first.
-pub fn tickets(dir: &Path) -> Vec<(u64, u32, PathBuf)> {
+pub(super) fn tickets(dir: &Path) -> Vec<(u64, u32, PathBuf)> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return out;
@@ -88,13 +87,13 @@ pub fn tickets(dir: &Path) -> Vec<(u64, u32, PathBuf)> {
 /// long is treated as stale. A recycled pid would otherwise keep a dead
 /// waiter's ticket looking live and block the queue forever; a live waiter
 /// refreshes its ticket (see `acquire`), so it never reaches this age.
-const TICKET_TTL: Duration = Duration::from_secs(900);
+const TICKET_TTL: Duration = Duration::from_mins(15);
 
 /// Drop tickets whose owner is gone or whose age exceeds `TICKET_TTL`, in
 /// place. Without this a waiter killed by the user (or whose pid was recycled)
 /// would keep the queue waiting for a process that will never take a slot.
 /// Survivors stay in `tickets`, oldest first.
-pub fn reap_tickets(tickets: &mut Vec<(u64, u32, PathBuf)>) {
+pub(super) fn reap_tickets(tickets: &mut Vec<(u64, u32, PathBuf)>) {
     tickets.retain(|(_, pid, path)| {
         if pid_alive(*pid) && age_secs(path) < TICKET_TTL.as_secs() {
             true
@@ -110,12 +109,11 @@ pub fn reap_tickets(tickets: &mut Vec<(u64, u32, PathBuf)>) {
 /// the loser moves to the next number instead of sharing a sequence and
 /// breaking FIFO. A write failure is returned, not swallowed: a caller that
 /// cannot create its ticket never joins the queue and must fail the acquire.
-pub fn create_ticket(dir: &Path, pid: u32) -> Result<(u64, PathBuf), String> {
-    let last = tickets(dir).last().map(|(seq, _, _)| *seq).unwrap_or(0);
+pub(super) fn create_ticket(dir: &Path, pid: u32) -> Result<(u64, PathBuf), String> {
+    let last = tickets(dir).last().map_or(0, |(seq, _, _)| *seq);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1);
+        .map_or(1, |d| d.as_nanos() as u64);
     let mut seq = now.max(last + 1);
     loop {
         let path = dir.join(format!("ticket-{seq}-{pid}"));
@@ -133,10 +131,10 @@ pub fn create_ticket(dir: &Path, pid: u32) -> Result<(u64, PathBuf), String> {
     }
 }
 
-pub fn slot_path(dir: &Path, slot: usize) -> PathBuf {
+pub(super) fn slot_path(dir: &Path, slot: usize) -> PathBuf {
     dir.join(format!("slot-{slot}.lock"))
 }
 
-pub fn held_path(dir: &Path, slot: usize) -> PathBuf {
+pub(super) fn held_path(dir: &Path, slot: usize) -> PathBuf {
     dir.join(format!("held-{slot}"))
 }

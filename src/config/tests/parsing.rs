@@ -236,7 +236,7 @@ fn trailing_text_after_closing_quote_is_rejected() {
     // A real parser must reject parasite text after the closing quote,
     // including when an escaped quote appears earlier in the value.
     for bad in ["\"a\"b", "\"a\"b\\\"c\"", "\"echo\" extra"] {
-        let text = format!("[harnesses.claude]\nprompt = {}\n", bad);
+        let text = format!("[harnesses.claude]\nprompt = {bad}\n");
         assert!(parse(&text).is_err(), "expected reject: {bad}");
     }
     // The nominal cases still parse.
@@ -297,10 +297,10 @@ fn unescape_handles_the_documented_escapes() {
 
     // A single-quoted value is literal: no escape processing.
     let layer = parse(
-        r#"
+        r"
         [harnesses.claude]
         prompt = 'a\nb'
-        "#,
+        ",
     )
     .unwrap();
     assert_eq!(layer.harnesses[0].prompt.as_deref(), Some(r"a\nb"));
@@ -311,10 +311,10 @@ fn backslash_is_literal_inside_single_quoted_strings() {
     // A single-quoted (literal) TOML string has no escapes: a backslash
     // before the closing quote does not escape it, so the value is `a\`.
     let layer = parse(
-        r#"
+        r"
         [harnesses.claude]
         prompt = 'a\' # c
-        "#,
+        ",
     )
     .unwrap();
     assert_eq!(layer.harnesses[0].prompt.as_deref(), Some(r"a\"));

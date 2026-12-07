@@ -19,7 +19,7 @@ use super::path::outbox_path;
 /// The outbox is append-only. A rewrite would invisible-shift every byte the
 /// stored cursor points at, so nothing here opens the file for anything but
 /// `append`.
-pub fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String> {
+pub(crate) fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String> {
     if line.trim().is_empty() {
         return Err("refusing to append an empty outbox line".to_string());
     }
@@ -55,8 +55,7 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
         let in_worker_sandbox = parent
             .parent()
             .and_then(|grand| grand.file_name())
-            .map(|name| name == "sandbox")
-            .unwrap_or(false);
+            .is_some_and(|name| name == "sandbox");
         if in_worker_sandbox {
             for dir in [Some(parent), parent.parent()].into_iter().flatten() {
                 if let Ok(meta) = fs::symlink_metadata(dir) {
@@ -91,7 +90,7 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
                 display_safe(&e.to_string(), false)
             )
         })?;
-    writeln!(file, "{}", line).map_err(|e| {
+    writeln!(file, "{line}").map_err(|e| {
         format!(
             "cannot append to {}: {}",
             display_safe(&path.display().to_string(), false),

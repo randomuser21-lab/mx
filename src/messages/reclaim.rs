@@ -14,7 +14,7 @@ pub(crate) const MAILDROP_MAX: u64 = 64 << 20;
 /// True when a process with this id is running. Linux exposes `/proc/<pid>`;
 /// a missing entry means the owner is gone.
 fn pid_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{}", pid)).exists()
+    Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// A claim at least this old is treated as abandoned even when its pid is
@@ -40,8 +40,7 @@ fn claim_age_secs(claimed: &Path) -> u64 {
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(meta.ctime());
+        .map_or(meta.ctime(), |d| d.as_secs() as i64);
     (now - meta.ctime()).max(0) as u64
 }
 
@@ -108,7 +107,7 @@ fn merge_claim(claimed: &Path, target: &Path) -> bool {
         return false;
     };
     let mut needs_newline = false;
-    if dst.metadata().map(|m| m.len() > 0).unwrap_or(false)
+    if dst.metadata().is_ok_and(|m| m.len() > 0)
         && dst.seek(std::io::SeekFrom::End(-1)).is_ok()
     {
         let mut last = [0u8, 1];

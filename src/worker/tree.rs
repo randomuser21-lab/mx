@@ -45,61 +45,56 @@ pub(crate) fn within_mapped(
 /// what lets a team leader address its squad with one broadcast. Both the MCP
 /// `message_children` tool and `mx worker children --depth` read this, so the
 /// two surfaces cannot disagree about who is in the subtree.
-pub fn subtree(root: &Path, ancestor: &str, depth: u64) -> Result<Vec<Worker>, String> {
+pub(crate) fn subtree(root: &Path, ancestor: &str, depth: u64) -> Result<Vec<Worker>, String> {
     let all = crate::registry::list(root)?;
-    subtree_from(&all, ancestor, depth)
+    Ok(subtree_from(&all, ancestor, depth))
 }
 
 /// [`subtree`] over a registry listing the caller already parsed, so a command
 /// that needs the records itself does not make the walk re-read the store.
-pub fn subtree_from(all: &[Worker], ancestor: &str, depth: u64) -> Result<Vec<Worker>, String> {
+pub(crate) fn subtree_from(all: &[Worker], ancestor: &str, depth: u64) -> Vec<Worker> {
     if ancestor.trim().is_empty() || depth == 0 {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     // The direct-children case is answered exactly, without a walk: a record
     // whose parent link points back into itself must still appear once.
     if depth == 1 {
-        return Ok(all
+        return all
             .iter()
             .filter(|w| &*w.parent == ancestor)
             .cloned()
-            .collect());
+            .collect();
     }
     let map = parent_map(all);
-    Ok(all
+    all
         .iter()
         .filter(|w| within_mapped(&map, ancestor, &w.name, depth))
         .cloned()
-        .collect())
+        .collect()
 }
 
 /// [`subtree_from`] reduced to names: the same walk, no `Worker` clones.
 ///
 /// `readable_workers_from` builds a set of names, so cloning every record in
 /// the subtree just to map it back to a name was waste on every channel read.
-pub fn subtree_names_from(
-    all: &[Worker],
-    ancestor: &str,
-    depth: u64,
-) -> Result<Vec<String>, String> {
+pub(crate) fn subtree_names_from(all: &[Worker], ancestor: &str, depth: u64) -> Vec<String> {
     if ancestor.trim().is_empty() || depth == 0 {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     if depth == 1 {
-        return Ok(all
+        return all
             .iter()
             .filter(|w| &*w.parent == ancestor)
             .map(|w| w.name.to_string())
-            .collect());
+            .collect();
     }
     let map = parent_map(all);
-    Ok(all
-        .iter()
+    all.iter()
         .filter(|w| within_mapped(&map, ancestor, &w.name, depth))
         .map(|w| w.name.to_string())
-        .collect())
+        .collect()
 }
-pub fn descendants_from(all: &[Worker], name: &str) -> Vec<Worker> {
+pub(crate) fn descendants_from(all: &[Worker], name: &str) -> Vec<Worker> {
     fn walk(
         all: &[Worker],
         parent: &str,

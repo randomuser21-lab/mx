@@ -31,11 +31,11 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-pub use append::append_line;
-pub use cursor::{cursor_path, gc_cursors, remove_cursor, Cursor};
-pub use line::{result_line, InboxLine, Options, Outcome, ResultLine};
-pub use path::{has_outbox, outbox_path};
-pub use read::read;
+pub(crate) use append::append_line;
+pub(crate) use cursor::{cursor_path, gc_cursors, remove_cursor, Cursor};
+pub(crate) use line::{result_line, InboxLine, Options, Outcome, ResultLine};
+pub(crate) use path::{has_outbox, outbox_path};
+pub(crate) use read::read;
 
 pub(crate) use append::{append_line_path, rotate_past};
 pub(crate) use line::MAX_ARTIFACT;

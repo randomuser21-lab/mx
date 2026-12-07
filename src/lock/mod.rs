@@ -17,10 +17,10 @@ mod release;
 mod status;
 mod tickets;
 
-pub use acquire::acquire;
-pub use parse::parse_duration;
-pub use release::{hold, release};
-pub use status::status;
+pub(crate) use acquire::acquire;
+pub(crate) use parse::parse_duration;
+pub(crate) use release::{hold, release};
+pub(crate) use status::status;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -29,7 +29,7 @@ use std::path::PathBuf;
 
 /// A held token. The `File` is what keeps the slot locked: dropping it (or the
 /// process exiting) is the release.
-pub struct Token {
+pub(crate) struct Token {
     pub slot: usize,
     pub pid: u32,
     pub seq: u64,
@@ -74,7 +74,7 @@ impl Drop for Token {
 
 impl Token {
     /// The string `mx lock release --token` takes.
-    pub fn id(&self) -> String {
+    pub(crate) fn id(&self) -> String {
         format!("{}-{}-{}", self.slot, self.pid, self.seq)
     }
 
@@ -90,7 +90,7 @@ impl Token {
 
 /// One occupied slot as `status` reports it.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Holder {
+pub(crate) struct Holder {
     pub slot: usize,
     pub owner: String,
     pub pid: u32,
@@ -99,14 +99,14 @@ pub struct Holder {
 
 /// One waiter as `status` reports it.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Waiter {
+pub(crate) struct Waiter {
     pub pid: u32,
     pub seq: u64,
     pub age_secs: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Status {
+pub(crate) struct Status {
     pub name: String,
     pub slots: usize,
     pub held: Vec<Holder>,

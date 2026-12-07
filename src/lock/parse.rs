@@ -4,7 +4,7 @@ use crate::util::fnv1a;
 use std::time::Duration;
 
 /// `15m`, `30s`, `500ms` or a bare number of seconds.
-pub fn parse_duration(raw: &str) -> Option<Duration> {
+pub(crate) fn parse_duration(raw: &str) -> Option<Duration> {
     let raw = raw.trim();
     let digits = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
     if digits == 0 {
@@ -25,7 +25,7 @@ pub fn parse_duration(raw: &str) -> Option<Duration> {
 
 /// A filesystem-safe spelling of a lock name: two names that differ only by
 /// punctuation must not share a directory.
-pub fn slug(name: &str) -> String {
+pub(super) fn slug(name: &str) -> String {
     let slug = name
         .chars()
         .map(|c| {
@@ -56,8 +56,8 @@ mod tests {
     fn durations_parse_in_every_spelling() {
         assert_eq!(parse_duration("30"), Some(Duration::from_secs(30)));
         assert_eq!(parse_duration("30s"), Some(Duration::from_secs(30)));
-        assert_eq!(parse_duration("15m"), Some(Duration::from_secs(900)));
-        assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7200)));
+        assert_eq!(parse_duration("15m"), Some(Duration::from_mins(15)));
+        assert_eq!(parse_duration("2h"), Some(Duration::from_hours(2)));
         assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
         assert_eq!(parse_duration("soon"), None);
     }

@@ -7,8 +7,8 @@ use super::jsonrpc::{obj_get, Value};
 pub(super) fn string_arg(args: Option<&[(String, Value)]>, key: &str) -> Result<String, String> {
     args.and_then(|a| obj_get(a, key))
         .and_then(Value::as_str)
-        .map(|s| s.to_string())
-        .ok_or_else(|| format!("missing string argument `{}`", key))
+        .map(std::string::ToString::to_string)
+        .ok_or_else(|| format!("missing string argument `{key}`"))
 }
 
 /// Distinguish an absent optional argument from a wrongly typed one.
@@ -19,7 +19,7 @@ pub(super) fn optional_string_arg(
     match args.and_then(|a| obj_get(a, key)) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(format!("argument `{}` must be a string", key)),
+        Some(_) => Err(format!("argument `{key}` must be a string")),
     }
 }
 
@@ -35,7 +35,7 @@ pub(super) fn optional_u64_arg(
             .as_u64()
             .filter(|n| *n > 0)
             .map(Some)
-            .ok_or_else(|| format!("argument `{}` must be a positive integer", key)),
+            .ok_or_else(|| format!("argument `{key}` must be a positive integer")),
     }
 }
 
@@ -47,7 +47,7 @@ pub(super) fn optional_bool_arg(
     match args.and_then(|a| obj_get(a, key)) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(format!("argument `{}` must be a boolean", key)),
+        Some(_) => Err(format!("argument `{key}` must be a boolean")),
     }
 }
 
@@ -70,8 +70,8 @@ pub(super) fn array_arg<'a>(
     key: &str,
 ) -> Result<&'a [Value], String> {
     match args.and_then(|a| obj_get(a, key)) {
-        None | Some(Value::Null) => Err(format!("argument `{}` is required", key)),
+        None | Some(Value::Null) => Err(format!("argument `{key}` is required")),
         Some(Value::Array(items)) => Ok(items),
-        Some(_) => Err(format!("argument `{}` must be an array", key)),
+        Some(_) => Err(format!("argument `{key}` must be an array")),
     }
 }

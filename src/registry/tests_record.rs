@@ -41,7 +41,7 @@ fn nested_locks_are_reentrant_on_one_thread() {
 
 /// A forgotten record must not survive under a second, non-canonical file
 /// name. The content scan that removes such a copy used to be skipped for
-/// any file visited before the canonical one (direct_exists was still
+/// any file visited before the canonical one (`direct_exists` was still
 /// true), so a renamed copy could outlive `kill --forget` and the record
 /// would reappear on the next listing.
 #[test]
@@ -73,8 +73,7 @@ fn forget_removes_a_renamed_copy_alongside_the_canonical_record() {
         }
         assert!(
             read_worker(&path)
-                .map(|w| &*w.name != "copy target")
-                .unwrap_or(true),
+                .map_or(true, |w| &*w.name != "copy target"),
             "a copy of the forgotten record survived at {}",
             path.display()
         );
@@ -348,13 +347,11 @@ fn a_record_stays_within_its_size_budget() {
     let struct_bytes = std::mem::size_of::<Worker>();
     let text_bytes = record_text(&worker);
     eprintln!(
-        "record: {} bytes of struct, {} bytes of text",
-        struct_bytes, text_bytes
+        "record: {struct_bytes} bytes of struct, {text_bytes} bytes of text"
     );
     assert!(
         struct_bytes <= 344,
-        "a record grew to {} bytes of struct",
-        struct_bytes
+        "a record grew to {struct_bytes} bytes of struct"
     );
-    assert!(text_bytes < 64, "record text grew to {} bytes", text_bytes);
+    assert!(text_bytes < 64, "record text grew to {text_bytes} bytes");
 }

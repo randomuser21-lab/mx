@@ -23,7 +23,7 @@ fn filter_matches_each_field_case_insensitively() {
     for needle in ["alpha", "CLAUDE", "error", "login"] {
         app.filter = Field::new(needle);
         let shown = shown_indices(&app).expect("filter active");
-        assert_eq!(shown.len(), 1, "needle {:?} should match one row", needle);
+        assert_eq!(shown.len(), 1, "needle {needle:?} should match one row");
     }
     // No match: the shown set is empty, and the filter state still
     // composes without panicking.
@@ -47,7 +47,7 @@ fn filter_folds_unicode_in_free_text_task() {
     for needle in ["énorme", "ÉNORME", "bug énorme"] {
         app.filter = Field::new(needle);
         let shown = shown_indices(&app).expect("filter active");
-        assert_eq!(shown.len(), 1, "needle {:?} should match the task", needle);
+        assert_eq!(shown.len(), 1, "needle {needle:?} should match the task");
         assert_eq!(shown[0], 0);
     }
 }

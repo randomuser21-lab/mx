@@ -208,7 +208,7 @@ fn every_builtin_is_fully_wired() {
         // Codex's spawn plan writes a trust profile under CODEX_HOME (the
         // real home); the isolated integration suite covers it, so the
         // static check skips the plan for Codex to avoid touching $HOME.
-        if std::ptr::eq(kind, &codex::BUILTIN) {
+        if std::ptr::eq(kind, &raw const codex::BUILTIN) {
             continue;
         }
         let fresh = driver.spawn_plan(&base).expect("fresh spawn plan");
@@ -220,7 +220,7 @@ fn every_builtin_is_fully_wired() {
             .expect("resume spawn plan");
         // A resume that isolates a worker's conversation carries --continue
         // (OMP via the plan; the configured-resume harnesses via argv).
-        if std::ptr::eq(kind, &omp::BUILTIN) {
+        if std::ptr::eq(kind, &raw const omp::BUILTIN) {
             assert!(resumed.args.contains(&"--continue".to_string()), "{name}");
             assert!(!fresh.args.contains(&"--continue".to_string()), "{name}");
         }

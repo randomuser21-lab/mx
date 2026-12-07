@@ -14,7 +14,7 @@ const INSTRUCTIONS_END: &str = "<!-- mx:end -->";
 
 /// Tools advertised to every harness. `tools/list`, the Codex
 /// `enabled_tools` blocks and the instructions all derive from this list.
-pub const TOOL_NAMES: &[&str] = &[
+pub(crate) const TOOL_NAMES: &[&str] = &[
     "spawn_worker",
     "spawn_team",
     "wait_workers",
@@ -35,7 +35,7 @@ pub const TOOL_NAMES: &[&str] = &[
 ///
 /// `debug_assert`ed against `TOOL_NAMES` in the tests below: a new tool without
 /// an entry would be advertised by `tools/list` and invisible in the prompt.
-pub const TOOL_DOCS: &[(&str, &str)] = &[
+pub(crate) const TOOL_DOCS: &[(&str, &str)] = &[
     (
         "spawn_worker",
         "`spawn_worker(name, task, harness?, model?, mx_tools?, directory?, objective?)` — start one worker in its own tmux session. It keeps running after your turn, so use it for work that must outlive the turn, for a different harness (`--harness`), or for a context window of its own.",
@@ -86,22 +86,22 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
 /// that hits a broken harness must always be able to report it, including a
 /// worker started with `--mx-tools none`. `tools/list` and both harness
 /// allowlists add it explicitly; `call_tool` serves it before the gate.
-pub const FEEDBACK_TOOL: &str = "report_feedback";
+pub(crate) const FEEDBACK_TOOL: &str = "report_feedback";
 
 /// Longest server-side wait accepted by `wait_workers`.
-pub const WAIT_WORKERS_MAX_SEC: u64 = 120;
+pub(crate) const WAIT_WORKERS_MAX_SEC: u64 = 120;
 /// Codex's per-call timeout must outlive the longest `wait_workers` request.
-pub const TOOL_TIMEOUT_SEC: u64 = 130;
+pub(crate) const TOOL_TIMEOUT_SEC: u64 = 130;
 
 /// Opening line of the canonical capability text.
-pub const CAPABILITY_TITLE: &str =
+pub(crate) const CAPABILITY_TITLE: &str =
     "mx workers (an extra capability, alongside your normal subagents):";
 
 /// The rule itself, naming no tools and no CLI syntax: a surface where the
 /// tools are already in hand (an MCP tool description) states the decision and
 /// nothing else, and one that must respect a restricted tool policy can render
 /// this part verbatim without advertising tools the worker cannot call.
-pub fn capability_rule_lines() -> Vec<String> {
+pub(crate) fn capability_rule_lines() -> Vec<String> {
     vec![
         "- A subagent is your harness's own helper: the harness runs it for a task".to_string(),
         "  and hands you the result. Use one for exploration, search, mechanical".to_string(),
@@ -117,7 +117,7 @@ pub fn capability_rule_lines() -> Vec<String> {
 
 /// How to start a worker from a shell, for a reader that may not have the mx
 /// tools wired at all.
-pub fn capability_cli_lines() -> Vec<String> {
+pub(crate) fn capability_cli_lines() -> Vec<String> {
     vec![
         "- Start one with:".to_string(),
         "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
@@ -129,7 +129,7 @@ pub fn capability_cli_lines() -> Vec<String> {
 
 /// How to call the tools, and how to reach this text: only for surfaces whose
 /// reader may actually see every tool name.
-pub fn capability_tool_lines() -> Vec<String> {
+pub(crate) fn capability_tool_lines() -> Vec<String> {
     capability_tool_lines_for(&crate::policy::ToolPolicy::all())
 }
 
@@ -140,12 +140,12 @@ pub fn capability_tool_lines() -> Vec<String> {
 /// naming the full set is an invitation to burn its context on refusals. The
 /// `wait_workers` advice is dropped for the same reason, and the Prime note only
 /// applies to a reader that has the MCP tools at all.
-pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
+pub(crate) fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
     let mut lines =
         vec!["- Tools available in this session, like the harness's own tools:".to_string()];
     for (name, doc) in TOOL_DOCS {
         if policy.allows(name) {
-            lines.push(format!("  - {}", doc));
+            lines.push(format!("  - {doc}"));
         }
     }
     lines.push(
@@ -171,7 +171,7 @@ pub fn capability_tool_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<Stri
 /// The complete canonical text for `policy`. The shell form is dropped for a
 /// worker the CLI gate refuses to let spawn: telling a `parent-only` worker to
 /// run `mx worker spawn` is advice its next command rejects.
-pub fn capability_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
+pub(crate) fn capability_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
     let mut lines = vec![CAPABILITY_TITLE.to_string()];
     lines.extend(capability_rule_lines());
     if policy.allows("spawn_worker") {
@@ -200,7 +200,7 @@ fn paragraph_of(lines: &[String]) -> String {
 /// Just the rule, as one paragraph. A surface that takes a single line (an MCP
 /// tool description, a TOML value) still has to state the decision, because
 /// that is the text a model reads while it is choosing.
-pub fn capability_rule_paragraph() -> String {
+pub(crate) fn capability_rule_paragraph() -> String {
     paragraph_of(&capability_rule_lines())
 }
 
@@ -210,13 +210,13 @@ pub fn capability_rule_paragraph() -> String {
 /// information, and the value must stay on one line: `toml_string` does not
 /// escape newlines. The shell form is left out: the harness reading this has
 /// the tools themselves.
-pub fn prompt_note() -> String {
+pub(crate) fn prompt_note() -> String {
     let mut lines = capability_rule_lines();
     lines.extend(capability_tool_lines());
     format!("You have the mx worker tools. {}", paragraph_of(&lines))
 }
 
-pub fn instructions_text() -> String {
+pub(crate) fn instructions_text() -> String {
     let mut out = String::new();
     out.push_str(INSTRUCTIONS_BEGIN);
     out.push('\n');
@@ -242,7 +242,7 @@ pub(crate) fn tool_names_missing_from_instructions() -> Vec<&'static str> {
 /// It renders the canonical parts so a worker told how to choose between a
 /// worker and a subagent does not read two different answers: the system
 /// prompt (the brief) and this file say the same thing.
-pub fn instructions_body() -> String {
+pub(crate) fn instructions_body() -> String {
     let mut out = String::new();
     out.push_str("## mx workers\n\n");
     out.push_str(
@@ -272,13 +272,13 @@ pub(crate) fn enabled_tools_toml(policy: &crate::policy::ToolPolicy) -> String {
     let mut names: Vec<String> = TOOL_NAMES
         .iter()
         .filter(|name| policy.allows(name))
-        .map(|name| format!("\"{}\"", name))
+        .map(|name| format!("\"{name}\""))
         .collect();
-    names.push(format!("\"{}\"", FEEDBACK_TOOL));
+    names.push(format!("\"{FEEDBACK_TOOL}\""));
     format!("[{}]", names.join(","))
 }
 
-pub fn write_instructions(root: &Path, file_name: &str) -> Result<PathBuf, String> {
+pub(crate) fn write_instructions(root: &Path, file_name: &str) -> Result<PathBuf, String> {
     let path = root.join(file_name);
     // Hold the per-file lock across the read-merge-write so two concurrent
     // installs/spawns cannot clobber each other's block.

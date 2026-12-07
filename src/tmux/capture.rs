@@ -2,9 +2,9 @@ use super::PaneInfo;
 use super::Tmux;
 
 impl Tmux {
-    pub fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
+    pub(crate) fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
         // capture-pane addresses a pane, so target the session's active pane.
-        let target = format!("={}:", session);
+        let target = format!("={session}:");
         let start = format!("-{}", lines.max(1));
         // The primary screen and the alternate screen each hold content the
         // other may lack: a full-screen harness paints the alternate while the
@@ -26,7 +26,7 @@ impl Tmux {
         }
     }
 
-    pub fn sessions(&self) -> Vec<String> {
+    pub(crate) fn sessions(&self) -> Vec<String> {
         let format = "#{session_name}";
         let out = match self.run(["list-sessions", "-F", format]) {
             Ok(o) if o.status.success() => o,
@@ -49,7 +49,7 @@ impl Tmux {
     ///
     /// The liveness columns ride along in the same format string rather than
     /// costing a second `list-panes` per refresh.
-    pub fn panes_state(&self) -> Result<Vec<(String, PaneInfo)>, String> {
+    pub(crate) fn panes_state(&self) -> Result<Vec<(String, PaneInfo)>, String> {
         let format = "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{window_activity}";
         let out = self.run(["list-panes", "-a", "-F", format])?;
         if !out.status.success() {
@@ -60,7 +60,7 @@ impl Tmux {
             // thing. Any other failure is an unknown state.
             if lower.contains("no server running")
                 || lower.contains("no sessions")
-                || self.socket_is_gone(&out)
+                || Self::socket_is_gone(&out)
             {
                 return Ok(Vec::new());
             }
@@ -90,7 +90,7 @@ impl Tmux {
         Ok(panes)
     }
 
-    pub fn current_session(&self) -> Option<String> {
+    pub(crate) fn current_session(&self) -> Option<String> {
         let out = self.run(["display-message", "-p", "#S"]).ok()?;
         if !out.status.success() {
             return None;
@@ -103,7 +103,7 @@ impl Tmux {
         }
     }
 
-    pub fn current_client_tty(&self) -> Option<String> {
+    pub(crate) fn current_client_tty(&self) -> Option<String> {
         let out = self.run(["display-message", "-p", "#{client_tty}"]).ok()?;
         if !out.status.success() {
             return None;
@@ -122,7 +122,7 @@ impl Tmux {
     /// a specific pane target this instead of spawning `tmux` by hand. Returns
     /// `None` on a transport error or an empty answer, which callers treat as
     /// "no answer" rather than a failure.
-    pub fn display_message(&self, pane: &str, format: &str) -> Option<String> {
+    pub(crate) fn display_message(&self, pane: &str, format: &str) -> Option<String> {
         let out = self
             .run(["display-message", "-p", "-t", pane, format])
             .ok()?;
@@ -143,7 +143,7 @@ impl Tmux {
     /// unset `TMUX_PANE` and `MX_AGENT`, but `/proc/self/stat` still names the
     /// tty its harness was started on, and this query maps that tty back to
     /// the session (and so to the worker record).
-    pub fn pane_ttys(&self) -> Option<Vec<(String, String)>> {
+    pub(crate) fn pane_ttys(&self) -> Option<Vec<(String, String)>> {
         let out = self
             .run(["list-panes", "-a", "-F", "#{pane_tty} #{session_name}"])
             .ok()?;

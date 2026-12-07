@@ -43,7 +43,7 @@ fn a_huge_badge_is_capped_on_the_row() {
     let plain = strip_escapes(&frame_text(&app, 80, 24, false));
     assert!(plain.contains("•9998"), "one short of 9999: {plain:?}");
     assert!(
-        !plain.contains("+"),
+        !plain.contains('+'),
         "cap applied below the boundary: {plain:?}"
     );
 }

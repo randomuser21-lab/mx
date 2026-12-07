@@ -194,7 +194,7 @@ pub(crate) fn unimplemented_worker_hint(sub: &str) -> &'static str {
 
 /// "mx COMMAND --help" is how an agent learns the real option list. Answering
 /// with the generic index instead is what sent agents into mx's source tree.
-/// "mx help COMMAND" is handled separately, at the top of run().
+/// "mx help COMMAND" is handled separately, at the top of `run()`.
 pub(crate) fn help_request(args: &[String]) -> Option<String> {
     let flag = args.iter().position(|a| a == "--help" || a == "-h")?;
     match args[..flag].len() {

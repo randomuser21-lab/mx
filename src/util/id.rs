@@ -4,7 +4,7 @@ use super::time::now_secs;
 use std::fs;
 use std::io::Read;
 
-pub fn random_id() -> String {
+pub(crate) fn random_id() -> String {
     use std::sync::{Mutex, OnceLock};
     // One buffered `/dev/urandom` handle per process instead of opening the
     // device on every `atomic_write`. A poisoned lock or an unavailable device
@@ -14,11 +14,10 @@ pub fn random_id() -> String {
     let ok = URANDOM
         .get_or_init(|| Mutex::new(fs::File::open("/dev/urandom").ok()))
         .lock()
-        .map(|mut guard| match guard.as_mut() {
+        .is_ok_and(|mut guard| match guard.as_mut() {
             Some(f) => f.read_exact(&mut bytes).is_ok(),
             None => false,
-        })
-        .unwrap_or(false);
+        });
     let n = if ok {
         u32::from_le_bytes(bytes)
     } else {

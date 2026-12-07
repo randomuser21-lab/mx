@@ -1,4 +1,4 @@
-use super::*;
+use super::{Spawned, SpawnRequest, spawn};
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// The pending record is removed before the launch — `spawn` refuses a
 /// duplicate name — and put back if the launch fails, so one transient error
 /// does not cost the operator the request.
-pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spawned, String> {
+pub(crate) fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spawned, String> {
     // Hold the lock across the status check and the removal: a concurrent
     // `deny`, or a second `approve`, must not slip in between and launch a
     // record that is no longer pending.
@@ -48,7 +48,7 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
     set_approval_deadline(root, name, None);
     // The launch is slow and takes the lock itself; it must not run under ours.
     drop(lock);
-    match spawn(root, cfg, tmux, request) {
+    match spawn(root, cfg, tmux, &request) {
         Ok(spawned) => Ok(spawned),
         Err(e) => {
             let _ = crate::registry::save(root, &pending);
@@ -61,7 +61,7 @@ pub fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spa
 /// `mx worker deny NAME [REASON]`: refuse a pending worker. The record stays,
 /// marked `denied`, because the interesting question after the fact is who
 /// asked for what and why it was refused — not only what ran.
-pub fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, String> {
+pub(crate) fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, String> {
     // Same lock as `approve`: the pending check and the write are one step, or
     // an approve landing between them would launch a worker this call denies.
     let lock = crate::registry::lock(root)?;
@@ -123,7 +123,7 @@ pub(crate) fn approval_deadline(root: &Path, name: &str) -> Option<u64> {
 /// The deadline is the one resolved at spawn time and kept beside the record
 /// (`.mx/approvals/NAME`); the config value is the fallback for a request that
 /// has no sidecar. Returns the names it denied, so a caller can say so.
-pub fn sweep_approvals(root: &Path, cfg: &Config, workers: &mut [Worker]) -> Vec<String> {
+pub(crate) fn sweep_approvals(root: &Path, cfg: &Config, workers: &mut [Worker]) -> Vec<String> {
     let fallback = cfg.general.approve_timeout_secs;
     let now = crate::util::now_secs();
     let mut denied = Vec::new();

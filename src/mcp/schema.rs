@@ -35,7 +35,7 @@ pub(super) fn tools_json(policy: &ToolPolicy) -> std::sync::Arc<str> {
     type Cache = Vec<(ToolPolicy, Arc<str>)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((_, json)) = cache.iter().find(|(p, _)| p == policy) {
         return Arc::clone(json);
     }
