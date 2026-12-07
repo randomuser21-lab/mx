@@ -51,16 +51,12 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &["open-code", "open_code"],
     driver: &Driver,
-    wiring_path,
+    wiring_path: Some(wiring_path),
 };
 
 /// `OpenCode`'s persistent wiring is the project `opencode.json`.
-// The `Option` is the contract: `claude` and `codex` return `None` for the
-// same fn-pointer shape, so this harness's always-present wiring keeps the
-// signature instead of specializing one member of the table.
-#[allow(clippy::unnecessary_wraps)]
-fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
-    Some(("project", root.join("opencode.json")))
+fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
+    ("project", root.join("opencode.json"))
 }
 
 struct Driver;
@@ -71,7 +67,7 @@ impl HarnessDriver for Driver {
         // not walk up, so the file belongs beside the worker's own working
         // directory: `-d DIR` may point anywhere.
         let file = ctx.dir.join(OPENCODE_PROJECT_CONFIG);
-        write_opencode_config(&file, &ctx.mx(), ctx.root, ctx.dir)?;
+        write_opencode_config(&file, &HarnessCtx::mx(), ctx.root, ctx.dir)?;
         Ok(McpSetup {
             args: vec![],
             files: vec![file],

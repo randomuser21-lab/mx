@@ -159,7 +159,7 @@ pub(crate) fn resolve_objective(root: &Path, objective: &str) -> (String, String
 }
 
 /// Build the brief text injected into the worker's environment and prompt.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
 pub(crate) fn build_brief(
     cfg: &Config,
     name: &str,
@@ -211,7 +211,7 @@ pub(crate) fn build_brief(
 
 /// Build the environment list handed to `tmux new-session`. The order is the
 /// contract the fake-tmux tests pin.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
 pub(crate) fn build_envs(
     name: &str,
     session: &str,
@@ -249,7 +249,7 @@ pub(crate) fn build_envs(
 }
 
 /// Build the worker record written to the registry before the session exists.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
 pub(crate) fn build_record(
     request: &SpawnRequest,
     name: &str,

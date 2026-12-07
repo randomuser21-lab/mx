@@ -12,7 +12,7 @@ use std::time::Duration;
 /// launch below starts the harness process and can block for seconds, and the
 /// flock must not cover it. A launch that fails leaves no record, no session
 /// and nothing left behind.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
 pub(crate) fn start_session(
     root: &Path,
     cfg: &Config,
@@ -59,7 +59,7 @@ pub(crate) fn start_session(
 /// CLI refuses a positional prompt — types the task into the pane. The task is
 /// skipped on a resume: the saved conversation already contains the original
 /// task, and typing it again would duplicate it.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
 pub(crate) fn post_session_warnings(
     cfg: &Config,
     tmux: &Tmux,

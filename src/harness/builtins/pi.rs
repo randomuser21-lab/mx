@@ -43,23 +43,19 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &[],
     driver: &Driver,
-    wiring_path,
+    wiring_path: Some(wiring_path),
 };
 
 /// Pi's persistent wiring is the project `.pi/mcp.json`.
-// The `Option` is the contract: `claude` and `codex` return `None` for the
-// same fn-pointer shape, so this harness's always-present wiring keeps the
-// signature instead of specializing one member of the table.
-#[allow(clippy::unnecessary_wraps)]
-fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
-    Some(("project", root.join(PI_MCP_FILE)))
+fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
+    ("project", root.join(PI_MCP_FILE))
 }
 
 struct Driver;
 
 impl HarnessDriver for Driver {
     fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
-        let mx_s = ctx.mx();
+        let mx_s = HarnessCtx::mx();
         let dir = crate::util::project_state_dir(ctx.root).join("pi");
         crate::util::ensure_dir(&dir).map_err(|e| {
             format!(

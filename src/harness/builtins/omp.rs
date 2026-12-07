@@ -42,19 +42,15 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &[],
     driver: &Driver,
-    wiring_path,
+    wiring_path: Some(wiring_path),
 };
 
 /// OMP's persistent wiring is the project extension file.
-// The `Option` is the contract: `claude` and `codex` return `None` for the
-// same fn-pointer shape, so this harness's always-present wiring keeps the
-// signature instead of specializing one member of the table.
-#[allow(clippy::unnecessary_wraps)]
-fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
-    Some((
+fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
+    (
         "project",
         root.join(".omp").join("extensions").join("mx-omp.ts"),
-    ))
+    )
 }
 
 /// Directory holding one worker's OMP conversations, keyed by its tmux session
@@ -90,7 +86,7 @@ impl HarnessDriver for Driver {
     }
 
     fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
-        let mx_s = ctx.mx();
+        let mx_s = HarnessCtx::mx();
         let installed = ctx.root.join(".omp").join("extensions").join("mx-omp.ts");
         // A copy written by an older mx keeps advertising the tool schema of that
         // binary: an upgrade would leave workers without the new arguments (mx_tools)

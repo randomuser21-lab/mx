@@ -108,7 +108,6 @@ pub(crate) fn restart_with(
 }
 /// Recreate a worker from its saved record, without touching a live session.
 /// Used by restart and by restore after a reboot.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn respawn_record(
     root: &Path,
     cfg: &Config,

@@ -1,13 +1,12 @@
-// Deliberate exceptions to `clippy::pedantic`, each with its reason. The
-// crate compiles warning-free under pedantic except for these:
+// Deliberate exceptions to `clippy::pedantic`, each with its reason. They are
+// `#![expect]`, not `#![allow]`: the moment a lint below stops firing, the
+// unfulfilled expectation itself becomes a warning, so a stale exception
+// cannot outlive the code it excused.
 //
-// - assert_is_empty: `assert!(x.is_empty())` is the idiomatic emptiness
-//   assertion for collections; rewriting each to a typed `assert_eq!` literal
-//   would make the tests worse. String emptiness uses `assert_eq!(x, "")`.
-// - cast_possible_truncation / cast_possible_wrap / cast_precision_loss /
-//   cast_sign_loss: the byte-level parsers (JSON scanner, base64, ANSI keys,
-//   sanitizer) and the hash truncations cast deliberately; the crate targets
-//   x86_64 (see AGENTS.md), so the pointer-width casts are exact there.
+// - cast_possible_truncation / cast_possible_wrap / cast_sign_loss: the
+//   byte-level parsers (JSON scanner, base64, ANSI keys, sanitizer) and the
+//   hash truncations cast deliberately; the crate targets x86_64 (see
+//   AGENTS.md), so the pointer-width casts are exact there.
 // - large_stack_arrays: the 64 KiB read buffers in `feed` and `inbox` sit on
 //   threads with multi-megabyte stacks; boxing them would add a heap round
 //   trip per pass for no benefit.
@@ -21,11 +20,10 @@
 //   surface one bool per flag.
 // - naive_bytecount: counting newlines with `filter().count()` is the only
 //   way without adding a dependency, and the zero-dependency rule holds.
-#![allow(
-    clippy::assert_is_empty,
+#![warn(unfulfilled_lint_expectations)]
+#![expect(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::large_stack_arrays,
     clippy::too_many_lines,
@@ -34,6 +32,9 @@
     clippy::struct_excessive_bools,
     clippy::naive_bytecount
 )]
+// This one fires only in the test build (the emptiness asserts live there); an
+// unconditional expect would sit unfulfilled — and warn — in the non-test unit.
+#![cfg_attr(test, expect(clippy::assert_is_empty))]
 
 mod cli;
 mod commands;

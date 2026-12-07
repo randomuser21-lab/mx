@@ -43,23 +43,19 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &["free-pi", "free_pi"],
     driver: &Driver,
-    wiring_path,
+    wiring_path: Some(wiring_path),
 };
 
 /// free-pi's persistent wiring is the project `.pi/mcp.json`.
-// The `Option` is the contract: `claude` and `codex` return `None` for the
-// same fn-pointer shape, so this harness's always-present wiring keeps the
-// signature instead of specializing one member of the table.
-#[allow(clippy::unnecessary_wraps)]
-fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
-    Some(("project", root.join(super::pi::PI_MCP_FILE)))
+fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
+    ("project", root.join(super::pi::PI_MCP_FILE))
 }
 
 struct Driver;
 
 impl HarnessDriver for Driver {
     fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
-        let file = write_pi_mcp_config(ctx.root, &ctx.mx())?;
+        let file = write_pi_mcp_config(ctx.root, &HarnessCtx::mx())?;
         // Written on every launch: a user who declines once, or a fresh checkout
         // that never answered, must not leave every worker stuck at the prompt.
         let trust = trust_freepi_project(ctx.root)?;

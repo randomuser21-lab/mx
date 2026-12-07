@@ -55,10 +55,9 @@ impl HarnessCtx<'_> {
     }
 
     /// The mx binary path. Resolved lazily so a driver that does not need it
-    /// never pays for `current_exe`. Deliberately a method: drivers call it on
-    /// the context they were handed, and `clippy::unused_self` is allowed here.
-    #[allow(clippy::unused_self)]
-    pub(crate) fn mx(&self) -> String {
+    /// never pays for `current_exe`. An associated function on purpose: the
+    /// context carries nothing it reads, so a method would only pretend to.
+    pub(crate) fn mx() -> String {
         crate::mcpconfig::mx_binary().display().to_string()
     }
 }

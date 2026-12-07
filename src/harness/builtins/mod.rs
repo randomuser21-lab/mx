@@ -50,6 +50,10 @@ pub(crate) struct HarnessSpec {
     pub models_skip_lines: usize,
 }
 
+/// The wiring-location fn pointer every built-in carries: `Some` for a
+/// harness with a project- or user-level wiring file, `None` otherwise.
+type WiringPath = fn(&Path) -> (&'static str, PathBuf);
+
 /// One built-in integration: its launch spec, its driver, any name aliases, and
 /// where its persistent wiring lives (for `mx doctor`). A `&'static Builtin` is
 /// the harness identity used everywhere a name was compared before.
@@ -60,7 +64,7 @@ pub(crate) struct Builtin {
     pub driver: &'static dyn HarnessDriver,
     /// Where `mx install` writes the persistent wiring, as `(scope, path)`;
     /// `None` means wiring is per-worker / launch-arg based. Read-only.
-    pub wiring_path: fn(&Path) -> Option<(&'static str, PathBuf)>,
+    pub wiring_path: Option<WiringPath>,
 }
 
 /// The built-in table, in canonical order. One entry per `mod` above.
@@ -94,13 +98,8 @@ pub(crate) static CUSTOM: Builtin = Builtin {
     },
     aliases: &[],
     driver: &CUSTOM_DRIVER,
-    wiring_path: no_wiring,
+    wiring_path: None,
 };
-
-/// A harness with no single project- or user-level wiring file.
-pub(super) fn no_wiring(_root: &Path) -> Option<(&'static str, PathBuf)> {
-    None
-}
 
 /// The built-in names, canonical order, comma-separated: the list `mx install`
 /// prints when asked for an unsupported harness.
@@ -210,7 +209,7 @@ impl Builtin {
 
     /// Where `mx install` writes the persistent wiring, as `(scope, path)`.
     pub(crate) fn wiring_path(self, root: &Path) -> Option<(&'static str, PathBuf)> {
-        (self.wiring_path)(root)
+        self.wiring_path.map(|path| path(root))
     }
 }
 

@@ -13,7 +13,7 @@ use crate::mcpconfig::install::install_result;
 use crate::mcpconfig::setup::McpSetup;
 use crate::util::{atomic_write_durable, display_safe};
 
-use super::{no_wiring, Builtin, HarnessSpec};
+use super::{Builtin, HarnessSpec};
 
 const SPEC: HarnessSpec = HarnessSpec {
     name: "codex",
@@ -44,7 +44,7 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &[],
     driver: &Driver,
-    wiring_path: no_wiring,
+    wiring_path: None,
 };
 
 struct Driver;
@@ -59,7 +59,7 @@ impl HarnessDriver for Driver {
     }
 
     fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
-        let mx_s = ctx.mx();
+        let mx_s = HarnessCtx::mx();
         let profile = codex_profile_name(ctx.worker, ctx.root);
         let profile_args = match profile {
             Some(name) => vec!["--profile".into(), name],

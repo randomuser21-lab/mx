@@ -1,4 +1,8 @@
-#![allow(dead_code)]
+#![warn(unfulfilled_lint_expectations)]
+
+// Shared helpers every crate imports through `use common::*`; the ones a
+// given crate does not exercise would read as dead in that crate alone.
+#![expect(dead_code)]
 
 // Shared harness for the mx integration tests, moved verbatim out of the old
 // tests/integration.rs. Each tests/*.rs is its own crate, so every helper is
@@ -459,7 +463,7 @@ pub(crate) fn toml_escape_lit(s: &str) -> String {
 /// Write a worker record straight to disk. A record written by anything other
 /// than mx can hold any bytes in any field, so every string field is a
 /// candidate injection point.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "mirrors the CLI argv the test drives")]
 pub(crate) fn write_record(
     dir: &Path,
     file: &str,

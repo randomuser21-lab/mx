@@ -61,8 +61,7 @@ thread_local! {
     /// Bumped once per pass. A record whose `seen` is behind is gone, and the
     /// memo drops it; that costs one integer per record instead of the
     /// `PathBuf` clone a "paths seen this pass" set would need.
-    #[allow(non_upper_case_globals)]
-    static pass_gen: Cell<u32> = const { Cell::new(0) };
+    static PASS_GEN: Cell<u32> = const { Cell::new(0) };
 }
 
 /// One record file as the last pass left it.
@@ -88,7 +87,7 @@ pub(crate) struct Remembered {
     /// a parsed record carries its capacity along.
     pub(crate) name: Box<str>,
     canonical: bool,
-    /// The generation (`pass_gen`) of the pass that read and decoded this file.
+    /// The generation (`PASS_GEN`) of the pass that read and decoded this file.
     /// A record may only be reused when the caller's list was produced by a
     /// pass at least this recent: a list older than the parse would put the
     /// stale value back a pass later, and a status that never changed on disk
@@ -155,7 +154,7 @@ impl Memo {
 /// rather than moved across as if its file had not moved.
 #[derive(Clone)]
 pub(crate) struct Listing {
-    /// Generation (`pass_gen`) of the pass that produced this list.
+    /// Generation (`PASS_GEN`) of the pass that produced this list.
     pub pass: u32,
     pub workers: Vec<Worker>,
 }
@@ -202,7 +201,7 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
         .filter_map(|(i, slot)| slot.as_ref().map(|w| (&*w.name, i)))
         .collect();
     let mut parsed_new: Vec<Option<Worker>> = Vec::new();
-    let pass = pass_gen.with(|p| {
+    let pass = PASS_GEN.with(|p| {
         let next = p.get().wrapping_add(1);
         p.set(next);
         next

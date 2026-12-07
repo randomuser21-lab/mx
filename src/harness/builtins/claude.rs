@@ -15,7 +15,7 @@ use crate::mcpconfig::setup::McpSetup;
 use crate::registry::Json;
 use crate::util::{atomic_write, display_safe};
 
-use super::{no_wiring, Builtin, HarnessSpec};
+use super::{Builtin, HarnessSpec};
 
 const SPEC: HarnessSpec = HarnessSpec {
     name: "claude",
@@ -38,14 +38,14 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &[],
     driver: &Driver,
-    wiring_path: no_wiring,
+    wiring_path: None,
 };
 
 struct Driver;
 
 impl HarnessDriver for Driver {
     fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
-        let mx_s = ctx.mx();
+        let mx_s = HarnessCtx::mx();
         let file = crate::util::project_state_dir(ctx.root)
             .join("mcp")
             .join(format!(

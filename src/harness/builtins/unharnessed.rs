@@ -45,16 +45,12 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &["un-harnessed", "un_harnessed"],
     driver: &Driver,
-    wiring_path,
+    wiring_path: Some(wiring_path),
 };
 
 /// Unharnessed's persistent wiring is the project `.unharnessed/settings.json`.
-// The `Option` is the contract: `claude` and `codex` return `None` for the
-// same fn-pointer shape, so this harness's always-present wiring keeps the
-// signature instead of specializing one member of the table.
-#[allow(clippy::unnecessary_wraps)]
-fn wiring_path(root: &Path) -> Option<(&'static str, PathBuf)> {
-    Some(("project", root.join(".unharnessed").join("settings.json")))
+fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
+    ("project", root.join(".unharnessed").join("settings.json"))
 }
 
 /// Directory holding one worker's Unharnessed conversations, keyed by its tmux
@@ -89,7 +85,7 @@ impl HarnessDriver for Driver {
     fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
         let file = ctx.dir.join(".unharnessed").join("settings.json");
         let args = identity_args(ctx.root, ctx.worker, ctx.parent, ctx.socket);
-        let entry = unharnessed_mcp_entry(&ctx.mx(), &args);
+        let entry = unharnessed_mcp_entry(&HarnessCtx::mx(), &args);
         let path = merge_mcp_server(&file, false, entry)?;
         Ok(McpSetup {
             args: vec![],
