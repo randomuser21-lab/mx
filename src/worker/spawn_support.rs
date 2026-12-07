@@ -1,3 +1,4 @@
+use crate::tmux::Tmux;
 use super::{SpawnRequest, orchestrator_session_among, depth_in, inherited_tools, Health, infer_parent};
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
@@ -84,7 +85,7 @@ pub(crate) fn resolve_harness<'a>(
 /// nesting limit. Returns `(orchestrator, parent, depth)`.
 pub(crate) fn resolve_lineage(
     cfg: &Config,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     request: &SpawnRequest,
     name: &str,
     existing: &[Worker],

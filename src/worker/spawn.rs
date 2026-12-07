@@ -1,5 +1,4 @@
 use super::{SpawnRequest, Spawned, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_tools, resolve_objective, build_brief, build_record, set_approval_deadline, build_envs, start_session, post_session_warnings};
-use crate::backend::Backend;
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -125,7 +124,7 @@ pub(crate) fn spawn_with_existing(
             &orchestrator,
             &parent,
             depth,
-            tmux.socket(),
+            &tmux.socket,
             &mx_tools,
             &objective_slug,
             crate::util::now_secs(),
@@ -166,7 +165,7 @@ pub(crate) fn spawn_with_existing(
         name,
         &parent,
         &dir,
-        tmux.socket(),
+        &tmux.socket,
         &mx_tools,
     )?;
     let lock = crate::registry::lock(root)?;
@@ -185,7 +184,7 @@ pub(crate) fn spawn_with_existing(
         parent: &parent,
         root,
         dir: &dir,
-        socket: tmux.socket(),
+        socket: &tmux.socket,
         policy: &mx_tools,
         session: &session,
         resume: request.resume,
@@ -228,7 +227,7 @@ pub(crate) fn spawn_with_existing(
         &parent,
         depth,
         &brief_text,
-        tmux.socket(),
+        &tmux.socket,
         &mx_tools,
     );
     let now = crate::util::now_secs();
@@ -242,7 +241,7 @@ pub(crate) fn spawn_with_existing(
         &orchestrator,
         &parent,
         depth,
-        tmux.socket(),
+        &tmux.socket,
         &mx_tools,
         &objective_slug,
         now,

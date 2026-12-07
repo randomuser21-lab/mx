@@ -1,3 +1,4 @@
+use crate::tmux::Tmux;
 use super::{is_terminal_status, tmux_for, turn_failure_reason};
 use crate::registry::Worker;
 use std::time::Duration;
@@ -107,7 +108,7 @@ pub(crate) fn set_health(worker: &mut Worker, pane: Option<&Pane>, now: u64) {
 /// The capture is the only thing that needs a live tmux; the matching itself
 /// is [`diagnose_tail`], kept pure so every branch is unit-testable.
 pub(crate) fn failing_tail(
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     session: &str,
     command: &str,
 ) -> Option<String> {

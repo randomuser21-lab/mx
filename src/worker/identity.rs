@@ -253,7 +253,7 @@ pub(crate) fn infer_parent(requested: Option<&str>) -> String {
 /// The orchestrator for a spawn that has already listed the registry.
 pub(crate) fn orchestrator_session_among(
     cfg: &Config,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     known: &[Worker],
 ) -> String {
     if !cfg.general.orchestrator_session.trim().is_empty() {
@@ -262,7 +262,7 @@ pub(crate) fn orchestrator_session_among(
     orchestrator_from_env_or_tmux(cfg, tmux, known)
 }
 
-pub(crate) fn orchestrator_session_for_tui(tmux: &dyn crate::backend::Backend, root: &Path) -> String {
+pub(crate) fn orchestrator_session_for_tui(tmux: &Tmux, root: &Path) -> String {
     let cfg = Config::load(root).unwrap_or_default();
     let listed = crate::registry::list(root).unwrap_or_default();
     orchestrator_session_among(&cfg, tmux, &listed)
@@ -271,7 +271,7 @@ pub(crate) fn orchestrator_session_for_tui(tmux: &dyn crate::backend::Backend, r
 /// The fallbacks both a spawn and the dashboard share.
 pub(crate) fn orchestrator_from_env_or_tmux(
     cfg: &Config,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     known: &[Worker],
 ) -> String {
     // An agent's env carries the orchestrator it was started from. It is more
@@ -300,7 +300,7 @@ pub(crate) fn orchestrator_from_env_or_tmux(
 
 pub(crate) fn unmanaged_session(
     cfg: &Config,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     known: &[Worker],
 ) -> String {
     let prefix = &cfg.general.session_prefix;

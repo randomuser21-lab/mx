@@ -299,7 +299,7 @@ after painting; a `freepi` spawn therefore takes ~12 s. See
 `resume_args = ["--continue"]` and sends nothing: the record keeps the original
 task for the dashboard, and the worker restarts `waiting`.
 
-Any other configured harness gets no mx wiring (`harness.rs` returns no args and
+Any other configured harness gets no mx wiring (`src/harness/` returns no args and
 no files through the driver defaults); its agent can still use the CLI.
 
 OMP appends `MX_BRIEF` to the system prompt in `before_agent_start`, so the

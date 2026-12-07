@@ -1,3 +1,4 @@
+use crate::tmux::Tmux;
 use super::{caller_identity, session_name, session_slug, unknown_worker_error, descendants_from, tmux_for};
 use crate::config::Config;
 use crate::registry::Worker;
@@ -58,7 +59,7 @@ pub(crate) fn check_self_kill(
 /// paths share [`kill_impl`], so a Prime/forget fix lands in one place.
 pub(crate) fn kill(
     root: &Path,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     name: &str,
     forget: bool,
     force: bool,
@@ -69,7 +70,7 @@ pub(crate) fn kill(
 pub(crate) fn kill_with_list(
     all: &[Worker],
     root: &Path,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     name: &str,
     forget: bool,
     force: bool,
@@ -79,7 +80,7 @@ pub(crate) fn kill_with_list(
 
 pub(crate) fn kill_impl(
     root: &Path,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     name: &str,
     forget: bool,
     force: bool,

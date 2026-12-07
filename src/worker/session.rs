@@ -16,7 +16,7 @@ use std::time::Duration;
 pub(crate) fn start_session(
     root: &Path,
     cfg: &Config,
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     harness: &crate::config::Harness,
     session: &str,
     dir: &Path,
@@ -94,7 +94,7 @@ pub(crate) fn post_session_warnings(
     };
     let return_key = (!orchestrator.is_empty() && !cfg.general.return_key.trim().is_empty())
         .then(|| (cfg.general.return_key.trim(), orchestrator));
-    let extended_keys = kind.spec.name == "freepi";
+    let extended_keys = kind.needs_extended_keys();
     if let Err(e) = tmux.configure_session(session, hint.as_deref(), return_key, extended_keys) {
         warnings.push(format!(
             "could not bind tmux return key: {}",
@@ -173,7 +173,9 @@ pub(crate) fn deliver_task_by_keys(
     // reports a successful spawn and `wait_workers` never resolves. Recover
     // the way an operator would - retype and submit once - but only when the
     // text is still visible on the input line.
-    if kind.spec.name == "freepi" && composer_holds(tmux, session, &payload) {
+    if kind.task_delivery() == crate::harness::TaskDelivery::Keys
+        && composer_holds(tmux, session, &payload)
+    {
         let note = format!(
             "task still parked in `{}` after {} submit presses; retrying once",
             crate::util::display_safe(session, false),
@@ -195,7 +197,7 @@ pub(crate) fn deliver_task_by_keys(
 /// characters at the cursor, while free-pi rotates an ad and a credit counter
 /// elsewhere on the screen.
 pub(crate) fn composer_holds(
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     session: &str,
     payload: &str,
 ) -> bool {
@@ -218,7 +220,7 @@ pub(crate) fn composer_holds(
 /// reported as delivered. No retype — an extra Enter on an empty composer is
 /// ignored by every harness, while a second copy of the text would be a real
 /// duplicate if `composer_holds` guessed wrong from a transcript echo.
-pub(crate) fn confirm_submitted(tmux: &dyn crate::backend::Backend, session: &str, payload: &str) {
+pub(crate) fn confirm_submitted(tmux: &Tmux, session: &str, payload: &str) {
     if !composer_holds(tmux, session, payload) {
         return;
     }
@@ -267,7 +269,7 @@ pub(crate) fn collapse_to_one_line(text: &str) -> String {
 /// Enter is sent. Bounded: a harness that animates forever must not hold the
 /// spawn.
 pub(crate) fn wait_for_pane_quiet(
-    tmux: &dyn crate::backend::Backend,
+    tmux: &Tmux,
     session: &str,
     cap: std::time::Duration,
 ) {
@@ -283,7 +285,7 @@ pub(crate) fn wait_for_pane_quiet(
     }
 }
 
-pub(crate) fn wait_for_pane_ready(tmux: &dyn crate::backend::Backend, session: &str) {
+pub(crate) fn wait_for_pane_ready(tmux: &Tmux, session: &str) {
     use std::time::{Duration, Instant};
     let started = Instant::now();
     let mut first_paint: Option<Instant> = None;

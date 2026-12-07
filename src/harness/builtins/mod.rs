@@ -182,6 +182,11 @@ impl Builtin {
         self.driver.task_delivery()
     }
 
+    /// Whether the harness's pane needs tmux extended keys (see the driver).
+    pub(crate) fn needs_extended_keys(self) -> bool {
+        self.driver.needs_extended_keys()
+    }
+
     /// Whether a restart must hand the task over again because the harness
     /// cannot be trusted to have restored its conversation.
     pub(crate) fn retypes_task_on_resume(self) -> bool {

@@ -128,6 +128,13 @@ pub(crate) trait HarnessDriver: Sync {
         TaskDelivery::Argv
     }
 
+    /// Whether the harness's pane needs tmux extended keys: a harness that
+    /// receives its task as keystrokes loses a modified Enter without them.
+    /// The default is false; a keys-delivery driver overrides it.
+    fn needs_extended_keys(&self) -> bool {
+        false
+    }
+
     /// A resume normally relies on the harness restoring its own conversation,
     /// so the task is not sent twice. A harness whose `--continue` opens a new
     /// chat when its history is not local has to be re-tasked on restart.

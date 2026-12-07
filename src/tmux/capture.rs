@@ -116,27 +116,6 @@ impl Tmux {
         }
     }
 
-    /// Expand one tmux format string for a pane, e.g. `#{session_name}`.
-    ///
-    /// Every tmux call goes through this module, so identity lookups that need
-    /// a specific pane target this instead of spawning `tmux` by hand. Returns
-    /// `None` on a transport error or an empty answer, which callers treat as
-    /// "no answer" rather than a failure.
-    pub(crate) fn display_message(&self, pane: &str, format: &str) -> Option<String> {
-        let out = self
-            .run(["display-message", "-p", "-t", pane, format])
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if text.is_empty() {
-            None
-        } else {
-            Some(text)
-        }
-    }
-
     /// Every pane of every session on this server as `(tty, session name)`.
     ///
     /// Identity resolution needs the pane's controlling terminal: a worker can

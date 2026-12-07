@@ -58,7 +58,7 @@ Serious candidate *if* the rule fell. BUT the in-house code has a property
 
 ## 4. TOML (subset)
 
-`src/config/parse.rs` + `value.rs`: `[general]`/`[harnesses.X]`/`[hooks.X]`
+`src/config/parse.rs` + `value.rs`: `[general]`/`[harnesses.X]` (any other section is rejected with a line-numbered error)
 sections, multi-line arrays, comments, basic/literal strings.
 
 | Crate | Version (date) | Licence | Cost | Verdict |

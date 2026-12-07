@@ -24,7 +24,7 @@ mod store;
 mod tree;
 mod write;
 
-pub(crate) use json::{json_string, Json};
+pub(crate) use json::{json_string, json_string_into, Json};
 pub(crate) use lock::{ensure_state, lock, workers_dir, RegistryLock};
 #[cfg(test)]
 pub(crate) use lock::{reset_workers_dir_calls, workers_dir_calls};

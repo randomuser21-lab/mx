@@ -6,7 +6,18 @@ mod run;
 mod send;
 mod session;
 
-pub(crate) use crate::backend::PaneInfo;
+/// One pane as the backend last saw it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PaneInfo {
+    pub(crate) dead: bool,
+    /// The program the pane is running, as `#{pane_current_command}` reports
+    /// it. Empty when tmux did not answer that column.
+    pub(crate) command: String,
+    /// Unix seconds of the window's last activity, `0` when tmux did not
+    /// report one. A wedged harness stops bumping this while its pane stays
+    /// alive, which is the only liveness signal mx has after a spawn.
+    pub(crate) activity: u64,
+}
 
 /// The tmux implementation of [`crate::backend::Backend`].
 #[derive(Debug)]
@@ -82,108 +93,6 @@ impl Tmux {
                 )
             })?;
         run::drive(child)
-    }
-}
-
-/// The tmux side of the seam. Every method forwards to the inherent
-/// implementation above, so there is exactly one place that builds argv.
-impl crate::backend::Backend for Tmux {
-    fn socket(&self) -> &str {
-        &self.socket
-    }
-
-    fn available(&self) -> bool {
-        Tmux::available(self)
-    }
-
-    fn has_session(&self, name: &str) -> bool {
-        Tmux::has_session(self, name)
-    }
-
-    fn session_state(&self, name: &str) -> Result<bool, String> {
-        Tmux::session_state(self, name)
-    }
-
-    fn session_live(&self, name: &str) -> bool {
-        Tmux::session_live(self, name)
-    }
-
-    fn new_session(
-        &self,
-        name: &str,
-        dir: &str,
-        command: &str,
-        envs: &[(String, String)],
-    ) -> Result<(), String> {
-        Tmux::new_session(self, name, dir, command, envs)
-    }
-
-    fn kill_session(&self, session: &str) -> Result<(), String> {
-        Tmux::kill_session(self, session)
-    }
-
-    fn sessions(&self) -> Vec<String> {
-        Tmux::sessions(self)
-    }
-
-    fn panes_state(&self) -> Result<Vec<(String, PaneInfo)>, String> {
-        Tmux::panes_state(self)
-    }
-
-    fn pane_ttys(&self) -> Option<Vec<(String, String)>> {
-        Tmux::pane_ttys(self)
-    }
-
-    fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
-        Tmux::capture(self, session, lines)
-    }
-
-    fn send_text(&self, session: &str, text: &str) -> Result<(), String> {
-        Tmux::send_text(self, session, text)
-    }
-
-    fn type_text(&self, session: &str, text: &str) -> Result<(), String> {
-        Tmux::type_text(self, session, text)
-    }
-
-    fn press_enter(&self, session: &str) -> Result<(), String> {
-        Tmux::press_enter(self, session)
-    }
-
-    fn send_key(&self, session: &str, key: crate::term::Key) -> Result<(), String> {
-        Tmux::send_key(self, session, key)
-    }
-
-    fn enable_extended_keys(&self, session: &str) {
-        Tmux::enable_extended_keys(self, session);
-    }
-
-    fn attach(&self, session: &str) -> Result<(), String> {
-        Tmux::attach(self, session)
-    }
-
-    fn switch_client(&self, session: &str) -> Result<(), String> {
-        Tmux::switch_client(self, session)
-    }
-
-    fn current_session(&self) -> Option<String> {
-        Tmux::current_session(self)
-    }
-
-    fn current_client_tty(&self) -> Option<String> {
-        Tmux::current_client_tty(self)
-    }
-
-    fn set_status_hint(&self, session: &str, text: &str) {
-        Tmux::set_status_hint(self, session, text);
-    }
-
-    fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
-        Tmux::bind_return_key(self, key, orchestrator)
-    }
-
-    fn display_message(&self, pane: &str, format: &str) -> Option<String> {
-        Tmux::display_message(self, pane, format)
     }
 }
 

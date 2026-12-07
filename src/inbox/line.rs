@@ -4,7 +4,7 @@
 //! Rendering (`render_json`, `result_line`, `json_string_into`) streams into a
 //! caller buffer so a full read or a result line costs no per-field `String`.
 
-use crate::registry::Json;
+use crate::registry::{json_string_into, Json};
 use std::path::PathBuf;
 
 use super::cursor::Cursor;
@@ -172,25 +172,4 @@ pub(crate) fn result_line(result: &ResultLine) -> String {
     out
 }
 
-/// Append `s` as a JSON string literal to `out`.
-///
-/// The sibling of `registry::json_string`, which allocates a `String` per call:
-/// a line with N string fields is built in one buffer instead of N+1.
-fn json_string_into(out: &mut String, s: &str) {
-    use std::fmt::Write as _;
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
+
