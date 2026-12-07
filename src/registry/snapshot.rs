@@ -156,6 +156,12 @@ impl Memo {
 pub(crate) struct Listing {
     /// Generation (`PASS_GEN`) of the pass that produced this list.
     pub pass: u32,
+    /// True when the pass moved every record across unchanged: nothing was
+    /// parsed and nothing vanished. Anything derived from the list's content
+    /// (the tree order, the resident-set trim) is still valid then, so a
+    /// caller can skip recomputing it. A recycled list forged by a caller is
+    /// `false`, which costs one recomputation rather than a stale answer.
+    pub steady: bool,
     pub workers: Vec<Worker>,
 }
 
@@ -410,25 +416,38 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
     };
     // `list` consumes this order; tree order keeps children
     // next to their parent in the dashboard.
-    let order = tree_order(&workers);
-    if order.len() == workers.len() {
-        // Reorder in place by following cycles. Collecting into
-        // `Vec<Option<Worker>>` first was a second copy of the registry alive
-        // at the peak of a pass, next to the caller's own list: 2000 records
-        // of 360 bytes is 703 kB of struct bytes that only existed to be
-        // permuted. A permutation table of one `u32` per record does the same
-        // reorder for 8 kB.
-        let mut position: Vec<u32> = vec![0; workers.len()];
-        for (destination, (source, _)) in order.iter().enumerate() {
-            position[*source] = destination as u32;
-        }
-        for i in 0..workers.len() {
-            while position[i] as usize != i {
-                let j = position[i] as usize;
-                workers.swap(i, j);
-                position.swap(i, j);
+    //
+    // A steady pass cannot have changed a name, a parent or a record's
+    // presence, and the list it moved across was already tree-ordered, so the
+    // walk below would return the identity permutation. Skipping it saves six
+    // O(n) allocations per pass on a registry that is not moving, which on a
+    // 2000-record project is the difference between a pass that allocates and
+    // one that does not.
+    if !steady {
+        let order = tree_order(&workers);
+        if order.len() == workers.len() {
+            // Reorder in place by following cycles. Collecting into
+            // `Vec<Option<Worker>>` first was a second copy of the registry alive
+            // at the peak of a pass, next to the caller's own list: 2000 records
+            // of 360 bytes is 703 kB of struct bytes that only existed to be
+            // permuted. A permutation table of one `u32` per record does the same
+            // reorder for 8 kB.
+            let mut position: Vec<u32> = vec![0; workers.len()];
+            for (destination, (source, _)) in order.iter().enumerate() {
+                position[*source] = destination as u32;
+            }
+            for i in 0..workers.len() {
+                while position[i] as usize != i {
+                    let j = position[i] as usize;
+                    workers.swap(i, j);
+                    position.swap(i, j);
+                }
             }
         }
     }
-    Ok(Listing { pass, workers })
+    Ok(Listing {
+        pass,
+        steady,
+        workers,
+    })
 }

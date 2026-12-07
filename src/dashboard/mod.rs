@@ -108,6 +108,9 @@ struct LoopState {
     /// Last geometry handed to the painter, and the frame it produced.
     size: (usize, usize),
     painted: Option<tui::Frame>,
+    /// The frame the previous repaint replaced, kept so the next composition
+    /// reuses its row allocations instead of building new strings.
+    spare: Option<tui::Frame>,
     last_screen: u8,
     dirty: bool,
     refreshing: bool,
@@ -134,6 +137,7 @@ impl LoopState {
         Self {
             size: (0, 0),
             painted: None,
+            spare: None,
             last_screen: u8::MAX,
             dirty: true,
             refreshing: false,
@@ -221,8 +225,7 @@ fn bootstrap(
         seen: std::collections::HashMap::new(),
         results: std::collections::HashMap::new(),
         input: false,
-        tree_index: std::collections::HashMap::new(),
-        tree_last_child: Vec::new(),
+        tree: tui::TreeIndex::default(),
         objective_count: 0,
     };
     // Seed the tree cache so the first frame does not rebuild it per compose.

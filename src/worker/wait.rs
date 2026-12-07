@@ -76,6 +76,11 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
+    // Most ticks find nothing new, and each one is a full registry pass plus a
+    // `tmux list-panes` fork. The delay grows while the answer stands still and
+    // snaps back to the fast figure the moment it moves.
+    let mut last_digest = 0u64;
+    let mut idle_ticks: u32 = 0;
     // Waiting on a name that does not exist is a caller mistake, not a
     // reason to report a quiet success after the whole timeout.
     let known = crate::registry::list(root)?;
@@ -98,13 +103,27 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
     // every file; a record touched since is read again.
     let mut prev: Option<crate::registry::Listing> = None;
     loop {
-        let crate::registry::Listing { pass, mut workers } =
-            crate::registry::list_snapshot(root, prev.take())?;
+        let crate::registry::Listing {
+            pass,
+            mut workers,
+            ..
+        } = crate::registry::list_snapshot(root, prev.take())?;
         // Keep the final summary and the pending set on the same statuses the
         // dashboard and `list` show; a dead pane must not read "running". The
         // pane snapshot comes back too, so the liveness pass below does not
         // fork a second `list-panes -a` per socket.
         let (_, _, panes) = refresh_statuses_full(root, None, &mut workers, true);
+        // Everything this loop's next decision depends on, fingerprinted: two
+        // ticks with the same digest cannot change the answer, so the sleep
+        // between them may grow. Taken here, before any of the early returns,
+        // so a tick that ends the wait never pays for it.
+        let digest = wait_digest(&workers, &selected);
+        if digest == last_digest {
+            idle_ticks = idle_ticks.saturating_add(1);
+        } else {
+            last_digest = digest;
+            idle_ticks = 0;
+        }
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &*w.name == name));
             if !unknown.is_empty() && started.elapsed() >= UNKNOWN_NAME_GRACE {
@@ -310,7 +329,41 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
             ));
         }
         // Hand the (refreshed) listing back for the next pass to recycle.
-        prev = Some(crate::registry::Listing { pass, workers });
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        prev = Some(crate::registry::Listing {
+            pass,
+            steady: false,
+            workers,
+        });
+        // 400 ms while the answer is moving, then 1 s and 2 s once it stands
+        // still: a tick that changes nothing costs a registry pass and a tmux
+        // fork, and a settled wait is exactly when that buys nothing.
+        std::thread::sleep(std::time::Duration::from_millis(match idle_ticks {
+            0..=1 => 400,
+            2..=4 => 1000,
+            _ => 2000,
+        }));
     }
+}
+
+/// A cheap fingerprint of everything the wait loop's next decision depends on:
+/// each selected worker's name, status word, health word, idle flag and last
+/// update. Identical digests mean the loop would do the same thing again, which
+/// is what lets the delay between ticks grow. Nothing is allocated: the fields
+/// are the `&str`/`u64` the refresh pass just produced.
+fn wait_digest(workers: &[crate::registry::Worker], selected: &dyn Fn(&crate::registry::Worker) -> bool) -> u64 {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |hash: &mut u64, bytes: &[u8]| {
+        for &byte in bytes {
+            *hash = (*hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+    };
+    for worker in workers.iter().filter(|w| selected(w)) {
+        mix(&mut hash, worker.name.as_bytes());
+        mix(&mut hash, worker.status_label().as_bytes());
+        mix(&mut hash, worker.health.as_str().as_bytes());
+        mix(&mut hash, &worker.updated.to_le_bytes());
+        mix(&mut hash, &[u8::from(worker.idle)]);
+    }
+    hash
 }

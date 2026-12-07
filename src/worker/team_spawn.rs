@@ -26,8 +26,11 @@ pub(crate) fn settle_any(
     // across instead of re-read and re-parsed on every poll.
     let mut prev: Option<crate::registry::Listing> = None;
     loop {
-        let Ok(crate::registry::Listing { pass, mut workers }) =
-            crate::registry::list_snapshot(root, prev.take())
+        let Ok(crate::registry::Listing {
+            pass,
+            mut workers,
+            ..
+        }) = crate::registry::list_snapshot(root, prev.take())
         else {
             // A registry that cannot be read is not an empty one: retrying is
             // the only honest answer, and the deadline still bounds it.
@@ -59,7 +62,11 @@ pub(crate) fn settle_any(
         if std::time::Instant::now() >= deadline {
             return (settled, true);
         }
-        prev = Some(crate::registry::Listing { pass, workers });
+        prev = Some(crate::registry::Listing {
+            pass,
+            steady: false,
+            workers,
+        });
         std::thread::sleep(Duration::from_millis(250));
     }
 }

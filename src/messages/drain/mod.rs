@@ -57,6 +57,15 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
     // `PathBuf` per worker.
     let mut path = PathBuf::new();
     for (index, worker) in workers.iter().enumerate() {
+        maildrop_path_into(worker, &mut path);
+        // The queue is checked before the lock: an empty queue is the steady
+        // state, and taking the registry lock first cost an open, a
+        // `canonicalize`, a `flock` and a close per worker per pass - on the
+        // dashboard's 2 s path, contending with every concurrent spawn, kill
+        // and save for a queue that does not exist.
+        if fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
         // Two hosts (dashboard plus a CLI) must not deliver the same line
         // twice, so the lock is taken per worker rather than held across the
         // whole sweep: a slow multi-worker drain must not block a concurrent
@@ -66,13 +75,15 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             continue;
         };
         let mut delivered_here = 0usize;
-        maildrop_path_into(worker, &mut path);
-        // The common case is no queue at all, so the cheap existence check
-        // comes first: `reclaim_stale_draining` walks the whole directory, and
-        // one walk per worker per 2 s refresh is what this pass must not cost.
+        // Re-stat under the lock: another drainer may have claimed the queue
+        // between the check above and here, and the length below decides
+        // whether this queue is deliverable at all.
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
+        // The common case is no queue at all, so the cheap existence check
+        // comes first: `reclaim_stale_draining` walks the whole directory, and
+        // one walk per worker per 2 s refresh is what this pass must not cost.
         if !meta.file_type().is_file() {
             continue;
         }

@@ -3,25 +3,81 @@
 
 use super::{App, snap_selection};
 use crate::registry::Worker;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+/// Where each worker's parent sits, plus the sibling `is_last` flags.
+///
+/// The ancestor of a row is an index, so the tree walk is an array read per
+/// level. It used to be a `HashMap<String, usize>` keyed by the parent's name:
+/// that held a fresh `String` per worker for the life of the list and hashed
+/// the parent name once per ancestor per visible row, on every frame. One
+/// `u32` per worker answers both, and the name map that builds it is a
+/// scratch dropped before the cache is stored.
+#[derive(Default)]
+pub(crate) struct TreeIndex {
+    /// Parent's position in `workers`, or `None` for a root, an orphan whose
+    /// parent is not in the list, and anything past the depth limit.
+    parent: Vec<Option<u32>>,
+    /// `false` when the worker has a later sibling, so its ancestor's guide
+    /// column must continue.
+    pub(crate) last_child: Vec<bool>,
+}
+
+impl TreeIndex {
+    pub(crate) fn len(&self) -> usize {
+        self.last_child.len()
+    }
+
+    fn parent_of(&self, worker: usize) -> Option<usize> {
+        self.parent
+            .get(worker)
+            .copied()
+            .flatten()
+            .map(|at| at as usize)
+    }
+
+    fn last_child_of(&self, worker: usize) -> bool {
+        self.last_child.get(worker).copied().unwrap_or(true)
+    }
+}
+
+/// Deepest ancestor chain a row draws a guide for. The walk stops here, so a
+/// cycle cannot ask for more columns than this.
+pub(crate) const MAX_TREE_DEPTH: usize = 32;
 
 /// For each worker, the ancestor chain, whether it is the last child at each
 /// level, and whether it is the last child of its own parent.
+///
+/// `guides` is inline rather than a `Vec<bool>`: the painters build one
+/// `TreeRow` per visible row on every frame, and a heap vector each was one
+/// allocation per row per frame. Only `guides[..depth]` is meaningful.
 pub(crate) struct TreeRow {
     pub(crate) depth: usize,
-    /// One bool per ancestor level: true when that ancestor still has a
-    /// sibling after it, so its guide column must continue.
-    pub(crate) guides: Vec<bool>,
+    pub(crate) guides: [bool; MAX_TREE_DEPTH],
     pub(crate) is_last: bool,
 }
 
-/// Build the name→position index and the sibling `is_last` flags for a worker
-/// list in one O(n) pass. Shared by the refresh-time cache rebuild and the
+/// Build the parent index and the sibling `is_last` flags for a worker list in
+/// one O(n) pass. Shared by the refresh-time cache rebuild and the
 /// compose-time fallback for a list that has not been through a refresh.
-pub(crate) fn build_tree_index(workers: &[Worker]) -> (HashMap<String, usize>, Vec<bool>) {
-    let mut index: HashMap<String, usize> = HashMap::with_capacity(workers.len());
+pub(crate) fn build_tree_index(workers: &[Worker]) -> TreeIndex {
+    // The name map is scratch: it exists to turn a parent *name* into an index
+    // and is dropped as soon as every worker has one. Retaining it (as a
+    // `HashMap<String, usize>`) was the reason every worker also kept a second
+    // allocation of its own name.
+    let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(
+        workers.len(),
+    );
     for (i, w) in workers.iter().enumerate() {
-        index.insert(w.name.to_string(), i);
+        at.insert(&w.name, i);
+    }
+    let mut parent = Vec::with_capacity(workers.len());
+    for w in workers {
+        parent.push(if w.parent.is_empty() {
+            None
+        } else {
+            at.get(&*w.parent).map(|&p| p as u32)
+        });
     }
     // `is_last` is about siblings, and the registry keeps children right after
     // their parent, so the last worker seen for a parent is the last child.
@@ -36,13 +92,12 @@ pub(crate) fn build_tree_index(workers: &[Worker]) -> (HashMap<String, usize>, V
             last_child[i] = false;
         }
     }
-    (index, last_child)
+    TreeIndex { parent, last_child }
 }
 
 /// Recompute the per-generation tree cache after `app.workers` changes. Called
 /// from the refresh drain, never from `compose`.
 pub(crate) fn rebuild_tree_cache(app: &mut App) {
-    let (index, last_child) = build_tree_index(&app.workers);
     app.objective_count = app
         .workers
         .iter()
@@ -50,8 +105,7 @@ pub(crate) fn rebuild_tree_cache(app: &mut App) {
         .filter(|name| !name.is_empty())
         .collect::<HashSet<_>>()
         .len();
-    app.tree_index = index;
-    app.tree_last_child = last_child;
+    app.tree = build_tree_index(&app.workers);
     // The list has changed generation (refresh drain, bootstrap): with a
     // filter applied the stored index can now name a hidden worker, leaving
     // no highlight on screen. Keep the selection on a visible row.
@@ -62,7 +116,7 @@ pub(crate) fn rebuild_tree_cache(app: &mut App) {
 /// current list, recomputed otherwise (a list set without a refresh, as in
 /// tests).
 pub(crate) fn objective_count(app: &App) -> usize {
-    if app.tree_last_child.len() == app.workers.len() {
+    if app.tree.len() == app.workers.len() {
         app.objective_count
     } else {
         app.workers
@@ -74,46 +128,58 @@ pub(crate) fn objective_count(app: &App) -> usize {
     }
 }
 
-/// Build a `TreeRow` for each index in `indices`, walking `index` for ancestry
-/// and `last_child` for sibling guides. The single row builder shared by the
-/// cached full-list path (`paint`) and the filtered shown-set path; only the
-/// index and the index iterator differ. `K` is the index key type — `String`
-/// for the cached list, `&str` for the filtered set rebuilt each compose.
-pub(crate) fn tree_rows<K, I>(
-    workers: &[Worker],
-    index: &HashMap<K, usize>,
-    last_child: &[bool],
+/// Build a `TreeRow` for each index in `indices`, walking `parent_of` for
+/// ancestry and `last_child_of` for sibling guides. The single row builder
+/// shared by the cached list path and the filtered shown-set path; only the
+/// lookups behind the two closures differ.
+fn tree_rows_by<F, G, I>(
+    parent_of: F,
+    last_child_of: G,
     indices: I,
 ) -> Vec<TreeRow>
 where
-    K: std::borrow::Borrow<str> + std::hash::Hash + Eq,
+    F: Fn(usize) -> Option<usize>,
+    G: Fn(usize) -> bool,
     I: Iterator<Item = usize>,
 {
     indices
         .map(|i| {
-            let worker = &workers[i];
             let mut chain: Vec<usize> = Vec::new();
-            let mut current = worker;
-            let mut guard = 0;
-            // The chain ends at the first ancestor missing from `index`, which
-            // makes the row root-level (a hidden parent in the filtered view).
-            while !current.parent.is_empty() && guard < 32 {
-                let Some(&parent) = index.get(&*current.parent) else {
+            let mut current = i;
+            // The chain ends at the first ancestor the index does not know,
+            // which makes the row root-level (a hidden parent in the filtered
+            // view). The guard keeps a cycle from looping forever.
+            while let Some(parent) = parent_of(current) {
+                if chain.len() >= MAX_TREE_DEPTH {
                     break;
-                };
+                }
                 chain.push(parent);
-                current = &workers[parent];
-                guard += 1;
+                current = parent;
             }
             chain.reverse();
-            let guides = chain.iter().map(|&idx| !last_child[idx]).collect();
+            let mut guides = [false; MAX_TREE_DEPTH];
+            for (slot, &ancestor) in guides.iter_mut().zip(chain.iter()) {
+                *slot = !last_child_of(ancestor);
+            }
             TreeRow {
                 depth: chain.len(),
                 guides,
-                is_last: last_child[i],
+                is_last: last_child_of(i),
             }
         })
         .collect()
+}
+
+/// Rows for a contiguous window of the cached full-list order.
+pub(crate) fn tree_rows<I>(index: &TreeIndex, indices: I) -> Vec<TreeRow>
+where
+    I: Iterator<Item = usize>,
+{
+    tree_rows_by(
+        |i| index.parent_of(i),
+        |i| index.last_child_of(i),
+        indices,
+    )
 }
 
 /// Ancestry over the shown rows only. Design choice: a filtered row whose
@@ -126,12 +192,14 @@ pub(crate) fn tree_rows_filtered(
     start: usize,
     end: usize,
 ) -> Vec<TreeRow> {
-    let mut index: HashMap<&str, usize> = HashMap::with_capacity(shown.len());
+    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(
+        shown.len(),
+    );
     for &i in shown {
         index.insert(&*workers[i].name, i);
     }
     let mut last_child = vec![true; workers.len()];
-    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for &i in shown.iter().rev() {
         let parent = &*workers[i].parent;
         if parent.is_empty() {
@@ -142,10 +210,15 @@ pub(crate) fn tree_rows_filtered(
         }
     }
     // Only the visible window `[start, end)` of the shown set needs a row.
-    tree_rows(
-        workers,
-        &index,
-        &last_child,
+    tree_rows_by(
+        |i| {
+            let parent = &*workers[i].parent;
+            if parent.is_empty() {
+                return None;
+            }
+            index.get(parent).copied()
+        },
+        |i| last_child.get(i).copied().unwrap_or(true),
         shown[start..end].iter().copied(),
     )
 }

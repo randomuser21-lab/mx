@@ -33,8 +33,23 @@ pub(crate) fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
 
 /// Build the screen one row at a time, leaving no row empty: a composed frame
 /// always overwrites the previous one, so nothing can linger from a past view.
+/// The one-shot composition the tests and the first frame use; the dashboard
+/// itself composes into a reused frame through [`compose_into`].
+#[cfg(test)]
 pub(crate) fn compose(app: &App, width: usize, height: usize) -> Frame {
     let mut frame = Frame::new(width, height);
+    compose_into(app, width, height, &mut frame);
+    frame
+}
+
+/// The same picture as [`compose`], composed into an existing frame.
+///
+/// The dashboard keeps two frames alive and alternates between them, so a
+/// repaint reuses every row allocation it made last time instead of building a
+/// fresh `String` per row. `compose` is the one-shot wrapper the tests and the
+/// first frame use.
+pub(crate) fn compose_into(app: &App, width: usize, height: usize, frame: &mut Frame) {
+    frame.reset(width, height);
     if width < 48 || height < 12 {
         // Below the layout minimum there is no dashboard to draw, but every
         // row must still cover the screen: an empty row paints as a bare
@@ -42,14 +57,14 @@ pub(crate) fn compose(app: &App, width: usize, height: usize) -> Frame {
         // onto a too-small terminal would leave the previous, wider frame's
         // cells visible underneath the notice.
         for row in 0..height {
-            frame.put(row, blank_row(width, ""));
+            frame.put_blank(row, "");
         }
         let mut line = Line::new(width);
         line.push(&[BOLD], &format!("need 48x12, got {width}x{height}"));
-        frame.put(1.min(height.saturating_sub(1)), line.finish(""));
-        return frame;
+        frame.put_line(1.min(height.saturating_sub(1)), line);
+        return;
     }
-    draw_header(&mut frame, app, width);
+    draw_header(frame, app, width);
     let body_top = 2;
     let footer_row = height - 1;
     // Rows `body_top .. footer_row` are the body, so the height is the gap
@@ -59,37 +74,40 @@ pub(crate) fn compose(app: &App, width: usize, height: usize) -> Frame {
     if matches!(app.screen, Screen::Browse) {
         // The minimum is 48x12, so a drawn frame always has body_height >= 9:
         // the list always fits and there is no short-body path to blank. The
-        // worker list takes the full width.
-        let mut rows = vec![String::new(); body_height];
+        // worker list takes the full width, and it composes straight into the
+        // frame's own rows: staging them in a `Vec<String>` copied every row
+        // twice per frame and allocated a fresh one for each.
         let shown = shown_indices(app);
         let shown = shown.as_deref();
-        rows::draw_workers(&mut rows, app, width, body_height, shown);
-        for (offset, line) in rows.into_iter().enumerate() {
-            frame.put(body_top + offset, line);
-        }
+        rows::draw_workers(
+            frame.body_mut(body_top, footer_row),
+            app,
+            width,
+            body_height,
+            shown,
+        );
     } else {
         // An overlay owns the whole screen: rather than composing the panes
         // and painting over them, the rows under the box are stamped as one
         // dimmed background. Same picture, a fraction of the work.
         for row in 0..footer_row {
-            frame.put(row, blank_row(width, BG_DIM));
+            frame.put_blank(row, BG_DIM);
         }
     }
     match &app.screen {
         Screen::Browse => {}
-        Screen::New(form) => forms::draw_new_form(&mut frame, app, form, width, height),
+        Screen::New(form) => forms::draw_new_form(frame, app, form, width, height),
         Screen::ConfirmRestart(name) => {
-            forms::draw_restart_confirm(&mut frame, name, width, height);
+            forms::draw_restart_confirm(frame, name, width, height);
         }
-        Screen::ConfirmKill(name) => forms::draw_confirm(&mut frame, name, width, height),
-        Screen::ConfirmDelete(name) => forms::draw_delete_confirm(&mut frame, name, width, height),
-        Screen::Help => overlays::draw_help(&mut frame, width, height),
-        Screen::Log => overlays::draw_log(&mut frame, app, width, height),
+        Screen::ConfirmKill(name) => forms::draw_confirm(frame, name, width, height),
+        Screen::ConfirmDelete(name) => forms::draw_delete_confirm(frame, name, width, height),
+        Screen::Help => overlays::draw_help(frame, width, height),
+        Screen::Log => overlays::draw_log(frame, app, width, height),
     }
     // Footer last: an overlay is drawn over the body, so the key bar and the
     // toast must be composed after it.
-    draw_footer(&mut frame, app, width, height);
-    frame
+    draw_footer(frame, app, width, height);
 }
 
 fn draw_header(frame: &mut Frame, app: &App, width: usize) {
@@ -209,7 +227,10 @@ pub(super) struct Line {
 impl Line {
     pub(super) fn new(width: usize) -> Line {
         Line {
-            text: String::new(),
+            // A full row is `width` visible columns plus the SGR prefixes and
+            // the reset; starting at that size turns the four or five growth
+            // reallocations a `String::new` row paid into one allocation.
+            text: String::with_capacity(width + 32),
             used: 0,
             width,
         }
@@ -308,6 +329,18 @@ impl Line {
         self.text.push_str(RESET);
         self.text
     }
+
+    /// Append the finished row to `out` instead of handing back a fresh
+    /// `String`. The dashboard recomposes a whole frame on every repaint, so a
+    /// new allocation per row is the hot path's largest allocator cost: a
+    /// reused `out` keeps the previous frame's capacity and grows to the widest
+    /// row once, not once per frame. The caller owns the buffer and decides
+    /// whether to clear it first.
+    pub(super) fn append_into(mut self, bg: &str, out: &mut String) {
+        self.pad(bg);
+        out.push_str(&self.text);
+        out.push_str(RESET);
+    }
 }
 /// The one blank-fill path: append `n` spaces to `text`. Every place that pads
 /// a row with blanks goes through here, so the fill cannot drift between sites.
@@ -317,12 +350,12 @@ pub(super) fn push_blanks(text: &mut String, n: usize) {
 
 /// A body row that is always exactly the frame width: optional background,
 /// then blanks, then a reset so the row cannot bleed into the next one.
-pub(super) fn blank_row(width: usize, bg: &str) -> String {
-    let mut text = String::with_capacity(bg.len() + width + RESET.len());
+/// Written into the row's own buffer, so a repaint keeps the allocation.
+pub(super) fn blank_row_into(text: &mut String, width: usize, bg: &str) {
+    text.clear();
     text.push_str(bg);
-    push_blanks(&mut text, width);
+    push_blanks(text, width);
     text.push_str(RESET);
-    text
 }
 
 /// Blank every row the painters never wrote, in place. The body painters used
@@ -334,7 +367,7 @@ pub(super) fn blank_row(width: usize, bg: &str) -> String {
 pub(super) fn blank_unwritten(rows: &mut [String], width: usize) {
     for row in rows.iter_mut() {
         if row.is_empty() {
-            *row = blank_row(width, "");
+            blank_row_into(row, width, "");
         }
     }
 }
@@ -357,17 +390,16 @@ pub(super) fn set_overlay_row(
     let Some(slot) = rows.get_mut(row) else {
         return;
     };
-    let mut text = String::with_capacity(BG_DIM.len() + x + w + RESET.len());
-    text.push_str(BG_DIM);
-    push_blanks(&mut text, x - 1);
-    text.push_str(&line.finish(bg));
+    slot.clear();
+    slot.push_str(BG_DIM);
+    push_blanks(slot, x - 1);
+    line.append_into(bg, slot);
     let covered = x - 1 + w;
     if covered < width {
-        text.push_str(BG_DIM);
-        push_blanks(&mut text, width - covered);
-        text.push_str(RESET);
+        slot.push_str(BG_DIM);
+        push_blanks(slot, width - covered);
+        slot.push_str(RESET);
     }
-    *slot = text;
 }
 
 /// Stamp one row of a box: the interior line, framed by the box sides.
@@ -426,7 +458,8 @@ pub(super) fn draw_box(rows: &mut [String], width: usize, x: usize, y: usize, w:
 
 pub(super) fn put_row(rows: &mut [String], index: usize, line: Line) {
     if let Some(slot) = rows.get_mut(index) {
-        *slot = line.finish("");
+        slot.clear();
+        line.append_into("", slot);
     }
 }
 

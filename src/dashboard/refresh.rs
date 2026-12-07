@@ -164,8 +164,17 @@ impl RefreshThread {
                     }
                     // The parse scratch for a large registry would otherwise stay
                     // resident in this thread's malloc arena between passes.
-                    let outcome =
-                        registry::list_snapshot(&root, previous.take()).map(|mut listing| {
+                    let snapshot = registry::list_snapshot(&root, previous.take());
+                    // Only a pass that parsed or dropped a record can have grown
+                    // this thread's heap. A steady pass moves the records across
+                    // and allocates nothing, so `malloc_trim` on it would walk
+                    // every arena and hand back pages the very next pass re-faults:
+                    // work with a resident-set cost and no resident-set gain.
+                    let steady = matches!(&snapshot, Ok(listing) if listing.steady);
+                    if !steady {
+                        crate::util::release_free_memory();
+                    }
+                    let outcome = snapshot.map(|mut listing| {
                             let (warning, activity) =
                                 refresh_statuses(&root, Some(&cfg), &mut listing.workers, true);
                             let feed = counter.scan(&root, &listing.workers);
@@ -196,7 +205,6 @@ impl RefreshThread {
                                 results,
                             }
                         });
-                    crate::util::release_free_memory();
                     if result_tx.send(Outcome::Pass(outcome)).is_err() {
                         break;
                     }
@@ -265,6 +273,11 @@ impl RefreshThread {
                                 if let Some(recycle) = recycle {
                                     let _ = recycle.try_send(registry::Listing {
                                         pass: *held_pass,
+                                        // The dashboard's own list carries no
+                                        // steadiness claim: the refresher must
+                                        // re-check it rather than trust a
+                                        // recycled flag.
+                                        steady: false,
                                         workers: old,
                                     });
                                 }

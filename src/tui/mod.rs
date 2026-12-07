@@ -74,11 +74,11 @@ pub(crate) struct App {
     /// dashboard: the worker's session becomes a terminal you can type into.
     pub(crate) input: bool,
     /// Memoized tree index for `workers`, rebuilt when the list changes at
-    /// refresh: name → position, the sibling `is_last` flags, and the count of
-    /// distinct non-empty objectives. Read by every `compose` in between, so
-    /// the O(n) passes run once per list generation instead of once per frame.
-    pub(crate) tree_index: HashMap<String, usize>,
-    pub(crate) tree_last_child: Vec<bool>,
+    /// refresh: the parent index, the sibling `is_last` flags, and the count
+    /// of distinct non-empty objectives. Read by every `compose` in between,
+    /// so the O(n) passes run once per list generation instead of once per
+    /// frame.
+    pub(crate) tree: TreeIndex,
     pub(crate) objective_count: usize,
 }
 
@@ -238,6 +238,28 @@ impl Frame {
         }
     }
 
+    /// Clear every row for a fresh composition, keeping each row's allocation.
+    /// The dashboard alternates between two frames, so a repaint that changes
+    /// one row keeps the capacity the standalone rows grew to once.
+    pub(crate) fn reset(&mut self, width: usize, height: usize) {
+        if self.rows.len() != height {
+            self.rows.resize(height, String::new());
+        }
+        self.width = width;
+        self.height = height;
+        for row in self.rows.iter_mut() {
+            row.clear();
+        }
+    }
+
+    /// The body rows as one mutable slice, so a pane painter composes straight
+    /// into the frame instead of staging a `Vec<String>` beside it.
+    pub(crate) fn body_mut(&mut self, top: usize, bottom: usize) -> &mut [String] {
+        let end = bottom.min(self.rows.len());
+        let start = top.min(end);
+        &mut self.rows[start..end]
+    }
+
     pub(crate) fn width(&self) -> usize {
         self.width
     }
@@ -254,6 +276,21 @@ impl Frame {
     fn put(&mut self, row: usize, text: String) {
         if row < self.height {
             self.rows[row] = text;
+        }
+    }
+
+    /// Stamp a composed line into `row`, reusing the row's own allocation.
+    fn put_line(&mut self, row: usize, line: Line) {
+        if let Some(slot) = self.rows.get_mut(row) {
+            slot.clear();
+            line.append_into("", slot);
+        }
+    }
+
+    /// Stamp a blanked row (optionally backgrounded), reusing the allocation.
+    fn put_blank(&mut self, row: usize, bg: &str) {
+        if let Some(slot) = self.rows.get_mut(row) {
+            blank_row_into(slot, self.width, bg);
         }
     }
 }

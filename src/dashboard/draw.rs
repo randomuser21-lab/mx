@@ -62,7 +62,15 @@ pub(super) fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> 
         }
         tick.painted = None;
     }
-    let frame = tui::compose(app, size.0, size.1);
+    // Two frames alternate: this one is the spare the last repaint handed
+    // back, so every row comes back with the allocation it grew to instead of
+    // a fresh `String` per row. On a dashboard following a streaming worker
+    // that is the dominant allocator cost of a frame.
+    let mut frame = tick
+        .spare
+        .take()
+        .unwrap_or_else(|| tui::Frame::new(size.0, size.1));
+    tui::compose_into(app, size.0, size.1, &mut frame);
     let out = &mut tick.out;
     out.clear();
     tui::paint(&frame, tick.painted.as_ref(), out);
@@ -71,21 +79,24 @@ pub(super) fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> 
             .draw(out)
             .map_err(|e| format!("cannot draw: {e}"))?;
     }
-    tick.painted = Some(frame);
+    // The frame just painted becomes the comparison for the next one; the frame
+    // it replaced becomes the spare to compose into.
+    tick.spare = tick.painted.replace(frame);
     tick.dirty = false;
     Ok(())
 }
 
 /// Block until the terminal has input or the next refresh is due, instead of
 /// spinning a fixed poll window. The timeout only caps how long a window
-/// resize can go unnoticed; a longer one here would trade CPU for a laggy
-/// resize, which is not a trade worth making — `poll` costs nothing while it
-/// waits.
+/// resize can go unnoticed, and `poll` costs nothing while it waits, so the cap
+/// is a second rather than a quarter of one: four wake-ups a second bought a
+/// resize that lands instantly instead of within a second, and the loop pays for
+/// them on every idle tick.
 pub(super) fn wait_for_input(terminal: &Terminal, app: &App, tick: &LoopState) {
     let refresh_in = tick
         .refresh_period()
         .saturating_sub(tick.last_refresh.elapsed());
-    let mut wait = refresh_in.min(Duration::from_millis(250));
+    let mut wait = refresh_in.min(Duration::from_millis(1000));
     if tick.refreshing {
         // A result may already be waiting on the channel.
         wait = wait.min(Duration::from_millis(25));

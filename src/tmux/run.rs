@@ -63,7 +63,13 @@ fn drive_until(mut child: std::process::Child, timeout: Duration) -> Result<Outp
     // Bound every round-trip: a wedged server must not hang the caller
     // forever. Poll instead of a blocking `wait_with_output` so the child
     // can be killed at the deadline while the reader threads drain the pipes.
+    //
+    // A tmux subcommand normally exits within a millisecond, so the first
+    // rounds spin instead of sleeping: a flat 10 ms nap put that floor on every
+    // single call, and `worker spawn` makes seven of them. The backoff keeps the
+    // syscall rate negligible for a child that really is slow.
     let deadline = std::time::Instant::now() + timeout;
+    let mut spin = 0u32;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -75,7 +81,21 @@ fn drive_until(mut child: std::process::Child, timeout: Duration) -> Result<Outp
                 let _ = child.wait();
                 return Err(format!("tmux timed out after {}s", timeout.as_secs()));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                // Back off instead of napping a flat 10 ms: a fast child exits
+                // inside the first rounds (the 0 ms floor a tmux subcommand
+                // used to pay seven times over on `worker spawn`), and a slow
+                // one still settles at the old ceiling so the syscall rate
+                // stays where it was.
+                match spin {
+                    0 => std::hint::spin_loop(),
+                    1 | 2 => std::thread::yield_now(),
+                    3 | 4 => std::thread::sleep(Duration::from_micros(250)),
+                    5..=7 => std::thread::sleep(Duration::from_millis(1)),
+                    _ => std::thread::sleep(Duration::from_millis(10)),
+                }
+                spin = spin.saturating_add(1);
+            }
             Err(e) => {
                 return Err(format!(
                     "cannot wait for tmux: {}",

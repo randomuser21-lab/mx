@@ -234,7 +234,7 @@ fn draw_workers_row(
     // row. U+2502/U+2514 render cleanly even in narrow panes.
     let depth = info.map_or(0, |r| r.depth);
     if depth > 0 {
-        for continues in info.map_or_default(|r| r.guides.iter()) {
+        for continues in info.map_or_default(|r| r.guides[..r.depth.min(crate::tui::MAX_TREE_DEPTH)].iter()) {
             line.push(&[bg, FAINT], if *continues { "│  " } else { "   " });
         }
         let is_last = info.is_none_or(|r| r.is_last);
@@ -334,13 +334,12 @@ fn draw_workers_row(
 /// this only walks the visible window, so a frame reuses them instead of
 /// rebuilding.
 fn cached_tree_rows(app: &App, start: usize, end: usize) -> Vec<TreeRow> {
-    let workers = &app.workers;
-    if app.tree_last_child.len() == workers.len() {
-        tree_rows(workers, &app.tree_index, &app.tree_last_child, start..end)
+    if app.tree.len() == app.workers.len() {
+        tree_rows(&app.tree, start..end)
     } else {
         // A list set without a refresh (a fresh app, a test): build the index
         // once for this compose rather than trusting a stale cache.
-        let (index, last_child) = build_tree_index(workers);
-        tree_rows(workers, &index, &last_child, start..end)
+        let index = build_tree_index(&app.workers);
+        tree_rows(&index, start..end)
     }
 }
