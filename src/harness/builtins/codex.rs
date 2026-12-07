@@ -50,7 +50,7 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
+    fn spawn_plan(&self, ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
         // Codex asks "Trust this folder?" on a directory it has not seen and
         // stops there. The prompt only disappears when the trust entry is in an
         // effective config layer, so the launch owns writing it.
@@ -58,7 +58,7 @@ impl HarnessDriver for Driver {
         Ok(SpawnPlan::default())
     }
 
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+    fn setup_mcp(&self, ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
         let mx_s = HarnessCtx::mx();
         let profile = codex_profile_name(ctx.worker, ctx.root);
         let profile_args = match profile {

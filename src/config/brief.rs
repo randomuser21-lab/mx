@@ -147,7 +147,7 @@ Configuration: .mx/config.toml
 /// The objective lines of a brief, as one element of the brief array. Empty
 /// string when the worker belongs to no objective, so the brief keeps its
 /// shape without a dangling heading.
-fn objective_block(vars: &Vars) -> String {
+fn objective_block(vars: &Vars<'_>) -> String {
     if vars.objective.is_empty() {
         return String::new();
     }
@@ -180,7 +180,7 @@ fn objective_block(vars: &Vars) -> String {
 /// so the system prompt, the project context file and the Codex note cannot
 /// drift apart again, and `policy` is the worker's own: a restricted worker
 /// reads an inventory it can actually call.
-pub(crate) fn brief(vars: &Vars, policy: &crate::policy::ToolPolicy) -> String {
+pub(crate) fn brief(vars: &Vars<'_>, policy: &crate::policy::ToolPolicy) -> String {
     let parent = if vars.parent.is_empty() {
         "none (root)"
     } else {

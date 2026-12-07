@@ -65,7 +65,7 @@ pub(crate) fn omp_session_dir(root: &Path, session: &str) -> PathBuf {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
+    fn spawn_plan(&self, ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
         // OMP otherwise stores every conversation of a project in one
         // directory, and --continue would resume whichever worker last wrote
         // there. A dedicated directory isolates this worker from its siblings.
@@ -85,7 +85,7 @@ impl HarnessDriver for Driver {
         Ok(SpawnPlan { args })
     }
 
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+    fn setup_mcp(&self, ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
         let mx_s = HarnessCtx::mx();
         let installed = ctx.root.join(".omp").join("extensions").join("mx-omp.ts");
         // A copy written by an older mx keeps advertising the tool schema of that

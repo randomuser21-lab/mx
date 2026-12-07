@@ -247,7 +247,7 @@ impl Frame {
         }
         self.width = width;
         self.height = height;
-        for row in self.rows.iter_mut() {
+        for row in &mut self.rows {
             row.clear();
         }
     }

@@ -100,12 +100,12 @@ pub(crate) struct LoginCheck {
 /// `Sync` is required to hand out `&'static dyn HarnessDriver`.
 pub(crate) trait HarnessDriver: Sync {
     /// Arguments and files this harness needs to start, beyond MCP wiring.
-    fn spawn_plan(&self, _ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
+    fn spawn_plan(&self, _ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
         Ok(SpawnPlan::default())
     }
 
     /// Prepare the MCP wiring for one session of this harness.
-    fn setup_mcp(&self, _ctx: &HarnessCtx) -> Result<McpSetup, String> {
+    fn setup_mcp(&self, _ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
         Ok(McpSetup {
             args: vec![],
             files: vec![],

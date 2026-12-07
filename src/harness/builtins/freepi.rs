@@ -54,7 +54,7 @@ fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+    fn setup_mcp(&self, ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
         let file = write_pi_mcp_config(ctx.root, &HarnessCtx::mx())?;
         // Written on every launch: a user who declines once, or a fresh checkout
         // that never answered, must not leave every worker stuck at the prompt.

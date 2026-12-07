@@ -134,7 +134,7 @@ pub(crate) struct ResultLine<'a> {
 ///
 /// Every field is always written, even empty: a parent parses this, and a key
 /// that disappears when it is empty turns a read into a presence check.
-pub(crate) fn result_line(result: &ResultLine) -> String {
+pub(crate) fn result_line(result: &ResultLine<'_>) -> String {
     use std::fmt::Write as _;
     // One buffer for the whole line: the files array used to be a `Vec<String>`
     // of per-file `json_string` results, joined into a second `String` and then

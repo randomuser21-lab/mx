@@ -44,7 +44,7 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+    fn setup_mcp(&self, ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
         let mx_s = HarnessCtx::mx();
         let file = crate::util::project_state_dir(ctx.root)
             .join("mcp")

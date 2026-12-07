@@ -66,7 +66,7 @@ pub(crate) fn unharnessed_session_dir(root: &Path, session: &str) -> PathBuf {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn spawn_plan(&self, ctx: &HarnessCtx) -> Result<SpawnPlan, String> {
+    fn spawn_plan(&self, ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
         // A dedicated session directory isolates this worker from its siblings,
         // and `--continue` then reloads only this worker's history.
         let dir = unharnessed_session_dir(ctx.root, ctx.session);
@@ -82,7 +82,7 @@ impl HarnessDriver for Driver {
         })
     }
 
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+    fn setup_mcp(&self, ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
         let file = ctx.dir.join(".unharnessed").join("settings.json");
         let args = identity_args(ctx.root, ctx.worker, ctx.parent, ctx.socket);
         let entry = unharnessed_mcp_entry(&HarnessCtx::mx(), &args);

@@ -54,7 +54,7 @@ fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+    fn setup_mcp(&self, ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
         let mx_s = HarnessCtx::mx();
         let dir = crate::util::project_state_dir(ctx.root).join("pi");
         crate::util::ensure_dir(&dir).map_err(|e| {

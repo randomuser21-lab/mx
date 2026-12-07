@@ -62,7 +62,7 @@ fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn setup_mcp(&self, ctx: &HarnessCtx) -> Result<McpSetup, String> {
+    fn setup_mcp(&self, ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
         // OpenCode reads the configuration of the directory it starts in and does
         // not walk up, so the file belongs beside the worker's own working
         // directory: `-d DIR` may point anywhere.

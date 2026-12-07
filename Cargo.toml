@@ -3,11 +3,35 @@ name = "mx"
 version = "0.1.0"
 edition = "2021"
 description = "A tiny tmux-native home for coding harnesses"
+repository = "https://github.com/randomuser21-lab/mx"
+readme = "README.md"
+keywords = ["tmux", "cli", "agents", "harness", "orchestration"]
+categories = ["development-tools", "command-line-utilities"]
 license = "MIT"
 
 [[bin]]
 name = "mx"
 path = "src/main.rs"
+
+# The lint gate, enforced on every build without flags: clippy::all plus
+# clippy::pedantic, unreachable_pub and the future-compat groups, at warn.
+# A warning is a regression; the crate stays at zero. The few deliberate
+# exceptions are `#[expect(..., reason)]` in the code, which turn into
+# warnings themselves the moment the lint they excuse stops firing.
+# (`clippy::nursery` and `clippy::restriction` stay off on purpose: the
+# former is experimental and ~86% one lint that fights the module-surface
+# convention, the latter is an opinion set, not a bug detector.)
+[lints.rust]
+future_incompatible = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+unfulfilled_lint_expectations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
 
 # Daily `--release` builds are fast (fast codegen, no LTO); the binary that
 # gets installed is `--profile dist`. Machine-local speed settings (sccache,

@@ -1,15 +1,15 @@
 use super::{Harness, Vars};
 
-pub(crate) fn expand(template: &str, vars: &Vars) -> String {
+pub(crate) fn expand(template: &str, vars: &Vars<'_>) -> String {
     expand_inner(template, vars, false)
 }
 
 /// Expand a `model_args` template. Only this call site may see `{model}`.
-pub(super) fn expand_model(template: &str, vars: &Vars) -> String {
+pub(super) fn expand_model(template: &str, vars: &Vars<'_>) -> String {
     expand_inner(template, vars, true)
 }
 
-fn expand_inner(template: &str, vars: &Vars, with_model: bool) -> String {
+fn expand_inner(template: &str, vars: &Vars<'_>, with_model: bool) -> String {
     // Single pass: values are never rescanned for placeholders. A task such as
     // "document {dir}" must stay literal instead of turning into a path.
     let mut out = String::with_capacity(template.len());
@@ -50,17 +50,17 @@ fn expand_inner(template: &str, vars: &Vars, with_model: bool) -> String {
 
 impl Harness {
     /// The executable prefix plus arguments, ready for a POSIX shell.
-    pub fn build_command(&self, vars: &Vars) -> String {
+    pub fn build_command(&self, vars: &Vars<'_>) -> String {
         self.build(vars, false)
     }
 
     /// Build a resume command: `resume_args` replaces the task prompt while
     /// the harness args, MCP arguments and brief stay in place.
-    pub fn build_resume_command(&self, vars: &Vars) -> String {
+    pub fn build_resume_command(&self, vars: &Vars<'_>) -> String {
         self.build(vars, true)
     }
 
-    fn build(&self, vars: &Vars, resume: bool) -> String {
+    fn build(&self, vars: &Vars<'_>, resume: bool) -> String {
         // Assemble into one pre-sized buffer and append a separating space only
         // between parts, so the command is built once instead of a `Vec` plus a
         // final `join` copy. `shell_quote` never returns an empty string (an
