@@ -28,7 +28,7 @@ pub use json::{json_string, Json};
 pub use lock::{ensure_state, lock, workers_dir, RegistryLock};
 #[cfg(test)]
 pub use lock::{reset_workers_dir_calls, workers_dir_calls};
-pub use record::Worker;
+pub use record::{Worker, RECORD_STATUSES, SETTABLE_STATUSES};
 pub use record_io::{file_stem, file_stem_into, read_record};
 #[cfg(test)]
 pub use record_io::{file_stem_derivations, reset_file_stem_derivations};

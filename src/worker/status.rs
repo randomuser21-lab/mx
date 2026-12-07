@@ -5,7 +5,8 @@ use crate::util::display_safe;
 use std::path::Path;
 
 pub fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, String> {
-    const ALLOWED: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
+    // One vocabulary, defined in `registry::record`.
+    const ALLOWED: &[&str] = crate::registry::RECORD_STATUSES;
     if !ALLOWED.contains(&status) {
         return Err(format!(
             "invalid status `{}` (use {})",
@@ -92,7 +93,7 @@ pub fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker
         let target = tmux_for(&agent);
         if !target.session_live(&agent.session) {
             return Err(format!(
-                "worker `{}` is not running",
+                "worker `{}` is not running: its session has no live pane",
                 display_safe(&agent.name, false)
             ));
         }
@@ -126,13 +127,16 @@ pub fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker
     let mut agent = crate::registry::find(root, name)?.ok_or_else(|| {
         // Killed while the text was typing. The text may be sitting in a
         // dead pane, but the record is gone: fail rather than resurrect.
-        format!("worker `{}` is not running", display_safe(name, false))
+        format!(
+            "worker `{}` was removed while the message was being delivered",
+            display_safe(name, false)
+        )
     })?;
     if agent.session != gate.1 {
         // Some other worker now owns the name; our text landed elsewhere
         // and this record is not ours to touch.
         return Err(format!(
-            "worker `{}` is not running",
+            "worker `{}` is not running: the name now belongs to another session",
             display_safe(name, false)
         ));
     }

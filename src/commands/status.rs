@@ -11,7 +11,8 @@ use crate::registry::{self, Worker};
 use crate::util::{self, human_age};
 use crate::worker;
 use std::path::Path;
-pub(crate) const STATES: &[&str] = &["running", "waiting", "done", "error", "paused", "killed"];
+// The record-status vocabulary has one definition, in `registry::record`.
+pub(crate) use crate::registry::RECORD_STATUSES as STATES;
 /// The usage of `mx worker status`, printed for the shapes that are still
 /// ambiguous: no argument from the orchestrator, or an option in a positional
 /// slot.

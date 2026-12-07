@@ -1,6 +1,18 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
+/// Every status a record may carry, in canonical order. `exited` is
+/// synthesized by refresh and never persisted; `pending` (approval) is set at
+/// spawn and never through a status write. This is the one definition of the
+/// vocabulary; every other list derives from it.
+pub const RECORD_STATUSES: &[&str] =
+    &["running", "waiting", "done", "error", "paused", "killed"];
+
+/// The statuses a worker may set itself: everything except `killed`, which is
+/// the record of a closed session and only `mx worker kill` may write it. The
+/// MCP `set_worker_status` schema enumerates exactly this list.
+pub const SETTABLE_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
+
 /// A record's text fields are boxed strings rather than `String`s: the
 /// dashboard keeps two of these lists alive between refreshes, so eight bytes
 /// per field is 112 bytes per record, and at 2000 workers that is most of a

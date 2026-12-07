@@ -1,7 +1,9 @@
 //! The top-level verb router: global-option handling, the pre-config commands
 //! that must survive a broken config, and the main dispatch after config load.
 
-use super::globals::{extract_globals, Globals, SAFE_COMMANDS, SAFE_WORKER_SUBCOMMANDS};
+use super::globals::{
+    extract_globals, strip_root_socket, Globals, SAFE_COMMANDS, SAFE_WORKER_SUBCOMMANDS,
+};
 use super::resolve_root::resolve_root;
 use super::socket::socket_for;
 use crate::commands::{
@@ -49,6 +51,15 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
         socket: mut socket_arg,
         mut rest,
     } = extract_globals(&args)?;
+    // Legacy top-level spellings of worker subcommands (`mx kill`, `mx read`,
+    // ...) route through the one `worker` dispatch arm, so each verb is
+    // parsed and policy-gated in exactly one place instead of twice. `mx back`
+    // is navigation, not a worker subcommand, and keeps its own arm.
+    if let Some(sub) = rest.first().and_then(|c| worker_alias(c)) {
+        let mut normalized = vec!["worker".to_string(), sub.to_string()];
+        normalized.extend_from_slice(&rest[1..]);
+        rest = normalized;
+    }
     // Also answer after the global options, the way --help does: the help
     // page lists --version beside --root and --socket, and a user typing
     // `mx --root DIR --version` should not get "unknown command".
@@ -73,31 +84,12 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
                     .get(1)
                     .is_some_and(|s| SAFE_WORKER_SUBCOMMANDS.contains(&s.as_str())));
         if safe {
-            let mut kept = Vec::new();
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--root" | "-C" if i + 1 < rest.len() => {
-                        root_arg = Some(rest[i + 1].clone());
-                        i += 2;
-                    }
-                    "--socket" if i + 1 < rest.len() => {
-                        socket_arg = Some(rest[i + 1].clone());
-                        i += 2;
-                    }
-                    s if s.starts_with("--root=") => {
-                        root_arg = Some(s["--root=".len()..].to_string());
-                        i += 1;
-                    }
-                    s if s.starts_with("--socket=") => {
-                        socket_arg = Some(s["--socket=".len()..].to_string());
-                        i += 1;
-                    }
-                    _ => {
-                        kept.push(rest[i].clone());
-                        i += 1;
-                    }
-                }
+            let (found_root, found_socket, kept) = strip_root_socket(&rest);
+            if let Some(value) = found_root {
+                root_arg = Some(value);
+            }
+            if let Some(value) = found_socket {
+                socket_arg = Some(value);
             }
             rest = kept;
         }
@@ -240,57 +232,9 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
                 )),
             }
         }
-        // Legacy spellings kept so existing scripts keep working.
-        // The policy gate applies here too: routing them straight to the
-        // cmd_* functions let a restricted worker bypass `mx worker ...`
-        // by writing `mx list`, `mx kill` and friends.
-        "list" | "ls" => {
-            enforce_worker_policy(&root, "list", tail)?;
-            cmd_list(&root, &cfg, tail)
-        }
-        "spawn" | "new" => cmd_spawn(&root, &cfg, &tmux, tail),
-        "open" | "attach" | "go" => {
-            enforce_worker_policy(&root, "open", tail)?;
-            cmd_open(&root, &tmux, tail)
-        }
-        "send" => {
-            enforce_worker_policy(&root, "send", tail)?;
-            cmd_send(&root, tail)
-        }
-        "capture" | "tail" => {
-            enforce_worker_policy(&root, "capture", tail)?;
-            cmd_capture(&root, &tmux, tail)
-        }
-        // The remaining worker subcommands are aliased too, so scripts do
-        // not have to discover that `mx wait` exists but `mx read` does not.
-        "read" => {
-            enforce_worker_policy(&root, "capture", tail)?;
-            cmd_capture(&root, &tmux, tail)
-        }
-        "message" => {
-            enforce_worker_policy(&root, "send", tail)?;
-            cmd_send(&root, tail)
-        }
-        "wait" => {
-            enforce_worker_policy(&root, "wait", tail)?;
-            cmd_wait(&root, tail)
-        }
-        "status" => {
-            enforce_worker_policy(&root, "status", tail)?;
-            cmd_status(&root, tail)
-        }
-        "restart" => {
-            enforce_worker_policy(&root, "restart", tail)?;
-            cmd_restart(&root, &cfg, tail)
-        }
-        "kill" | "rm" => {
-            enforce_worker_policy(&root, "kill", tail)?;
-            cmd_kill(&root, &tmux, tail)
-        }
-        "delete" => {
-            enforce_worker_policy(&root, "kill", tail)?;
-            cmd_kill(&root, &tmux, tail)
-        }
+        // Legacy top-level spellings were canonicalized to `mx worker <sub>`
+        // above, so every worker verb — alias or not — is gated and dispatched
+        // by the single arm above. `mx back` is navigation, not a worker verb.
         "back" | "home" => {
             // `mx back` attaches the caller to the orchestrator session. A
             // worker that can call it can take over the orchestrator's
@@ -367,5 +311,28 @@ pub fn run(args: Vec<String>) -> Result<i32, String> {
                 HELP
             ))
         }
+    }
+}
+
+/// The canonical `mx worker` subcommand a legacy top-level spelling names, or
+/// `None` when the command is not a worker verb.
+///
+/// The map is the whole legacy surface: `mx list|ls`, `mx spawn|new`,
+/// `mx open|attach|go`, `mx send|message`, `mx capture|tail|read`, `mx wait`,
+/// `mx status`, `mx restart`, `mx kill|rm|delete`. `mx worker ls` and friends
+/// still accept their own aliases inside the worker arm; only the top-level
+/// forms are rewritten here.
+fn worker_alias(command: &str) -> Option<&'static str> {
+    match command {
+        "list" | "ls" => Some("list"),
+        "spawn" | "new" => Some("spawn"),
+        "open" | "attach" | "go" => Some("open"),
+        "send" | "message" => Some("send"),
+        "capture" | "tail" | "read" => Some("capture"),
+        "wait" => Some("wait"),
+        "status" => Some("status"),
+        "restart" => Some("restart"),
+        "kill" | "rm" | "delete" => Some("kill"),
+        _ => None,
     }
 }

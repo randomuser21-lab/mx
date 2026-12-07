@@ -53,6 +53,10 @@ const RESULT_ARTIFACT_COLS: usize = 40;
 /// idle pass. A tail that does not parse yields `None`: a worker mx does not
 /// own, or a record it cannot read, must never block or clear the row.
 fn read_result_head(path: &Path) -> Option<ResultHead> {
+    use std::fs;
+    use std::io::Read as _;
+    use std::io::Seek as _;
+    use std::io::SeekFrom;
     // A worker controls its own outbox. If it swapped OUTBOX.jsonl for a FIFO
     // (or a symlink to /dev/zero) between the scan and this read, opening it
     // would block the refresh thread forever. Only the regular file mx's own
@@ -64,8 +68,6 @@ fn read_result_head(path: &Path) -> Option<ResultHead> {
     let len = meta.len();
     let start = len.saturating_sub(RESULT_TAIL_CAP);
     let mut file = fs::File::open(path).ok()?;
-    use std::fs;
-    use std::io::{Read as _, Seek as _, SeekFrom};
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut tail = Vec::with_capacity((len - start) as usize);
     file.take(len - start).read_to_end(&mut tail).ok()?;

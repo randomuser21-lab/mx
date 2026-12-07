@@ -6,24 +6,12 @@
 //! `--root`/`--socket` written after them is still a global option.
 
 /// Top-level commands whose tail holds no free text, so a `--root`/`--socket`
-/// written after the command is still a global option rather than payload.
-/// This is the single definition of the post-command global-option allowlist;
-/// `safe_commands_are_real_dispatch_commands` below pins every entry to a real
-/// command so it cannot drift from the dispatch in `run`.
+/// written after them is still a global option rather than payload.
+/// The legacy worker-verb spellings (`mx list`, `mx kill`, ...) are absent on
+/// purpose: `dispatch::run` canonicalizes them to `mx worker <sub>` before
+/// this allowlist is consulted, and the subcommand side of the same rule is
+/// [`SAFE_WORKER_SUBCOMMANDS`]. Pinned to dispatch/help by the tests below.
 pub(super) const SAFE_COMMANDS: &[&str] = &[
-    "list",
-    "ls",
-    "open",
-    "attach",
-    "go",
-    "capture",
-    "tail",
-    "read",
-    "status",
-    "restart",
-    "kill",
-    "rm",
-    "delete",
     "doctor",
     "config",
     "restore",
@@ -51,6 +39,85 @@ pub(super) struct Globals {
     pub(super) rest: Vec<String>,
 }
 
+/// One global option in either spelling.
+pub(super) enum GlobalFlag {
+    Root(String),
+    Socket(String),
+}
+
+/// Recognise one global-option token at `args[i]`: `--root DIR` / `-C DIR`,
+/// `--root=DIR`, `--socket NAME`, `--socket=NAME`. Returns the value and how
+/// many tokens it consumed.
+///
+/// This is the single definition of the flag forms. Both parsing passes call
+/// it: [`extract_globals`] before the command, [`strip_root_socket`] after a
+/// command whose tail holds no free text.
+///
+/// `Ok(None)` when the token is not a global flag. `Err` when it names one but
+/// is missing its value: the pre-command parser refuses the invocation, while
+/// the post-command strip keeps the token as payload (the tail belongs to the
+/// command's own parser, which reports the mistake in its own words).
+pub(super) fn parse_global_flag(
+    args: &[String],
+    i: usize,
+) -> Result<Option<(GlobalFlag, usize)>, String> {
+    let token = args[i].as_str();
+    if token == "--root" || token == "-C" {
+        let value = args
+            .get(i + 1)
+            .ok_or_else(|| "--root needs a directory".to_string())?;
+        return Ok(Some((GlobalFlag::Root(value.clone()), 2)));
+    }
+    if token == "--socket" {
+        let value = args
+            .get(i + 1)
+            .ok_or_else(|| "--socket needs a name".to_string())?;
+        return Ok(Some((GlobalFlag::Socket(value.clone()), 2)));
+    }
+    // `--root=/dir` is the form scripts reach for first; treating it as an
+    // unknown command wasted the whole invocation.
+    if let Some(value) = token.strip_prefix("--root=") {
+        if value.is_empty() {
+            return Err("--root needs a directory".to_string());
+        }
+        return Ok(Some((GlobalFlag::Root(value.to_string()), 1)));
+    }
+    if let Some(value) = token.strip_prefix("--socket=") {
+        if value.is_empty() {
+            return Err("--socket needs a name".to_string());
+        }
+        return Ok(Some((GlobalFlag::Socket(value.to_string()), 1)));
+    }
+    Ok(None)
+}
+
+/// Strip the global options out of a tail that holds no free text, returning
+/// the values found and the arguments kept. The caller decides whether the
+/// tail is a `safe` command; this only does the stripping.
+pub(super) fn strip_root_socket(rest: &[String]) -> (Option<String>, Option<String>, Vec<String>) {
+    let mut root = None;
+    let mut socket = None;
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match parse_global_flag(rest, i) {
+            Ok(Some((GlobalFlag::Root(value), n))) => {
+                root = Some(value);
+                i += n;
+            }
+            Ok(Some((GlobalFlag::Socket(value), n))) => {
+                socket = Some(value);
+                i += n;
+            }
+            Ok(None) | Err(_) => {
+                kept.push(rest[i].clone());
+                i += 1;
+            }
+        }
+    }
+    (root, socket, kept)
+}
+
 pub(super) fn extract_globals(args: &[String]) -> Result<Globals, String> {
     let mut root = None;
     let mut socket = None;
@@ -64,48 +131,27 @@ pub(super) fn extract_globals(args: &[String]) -> Result<Globals, String> {
             rest.extend(args[i..].iter().cloned());
             break;
         }
-        match args[i].as_str() {
-            "--root" | "-C" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("{} needs a directory", args[i]))?;
-                root = Some(value.clone());
-                i += 2;
-            }
-            "--socket" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--socket needs a name".to_string())?;
-                socket = Some(value.clone());
-                i += 2;
-            }
-            // `--root=/dir` is the form scripts reach for first; treating
-            // it as an unknown command wasted the whole invocation.
-            other if other.starts_with("--root=") => {
-                let value = other.trim_start_matches("--root=").to_string();
-                if value.is_empty() {
-                    return Err("--root needs a directory".to_string());
-                }
+        match parse_global_flag(args, i) {
+            Ok(Some((GlobalFlag::Root(value), n))) => {
                 root = Some(value);
-                i += 1;
+                i += n;
             }
-            other if other.starts_with("--socket=") => {
-                let value = other.trim_start_matches("--socket=").to_string();
-                if value.is_empty() {
-                    return Err("--socket needs a name".to_string());
-                }
+            Ok(Some((GlobalFlag::Socket(value), n))) => {
                 socket = Some(value);
-                i += 1;
+                i += n;
             }
-            "--" => {
+            Ok(None) => {
+                // `--` ends the global options; anything else is the command
+                // and everything after it is the command's own tail.
                 before_command = false;
-                i += 1;
+                if args[i] == "--" {
+                    i += 1;
+                } else {
+                    rest.push(args[i].clone());
+                    i += 1;
+                }
             }
-            _ => {
-                before_command = false;
-                rest.push(args[i].clone());
-                i += 1;
-            }
+            Err(e) => return Err(e),
         }
     }
     Ok(Globals { root, socket, rest })

@@ -48,9 +48,11 @@ const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// read loop waits for a slot (backpressure), so the thread count stays bounded.
 const MAX_BLOCKING_CALLS: usize = 8;
 
-/// Statuses accepted by the set_worker_status tool. This must stay in sync
-/// with the enum in its input schema.
-const WORKER_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
+/// Statuses accepted by the set_worker_status tool: every record status
+/// except `killed`, which is the record of a closed session and only
+/// `mx worker kill` may write. `tool_schemas_match_the_arguments_they_accept`
+/// asserts the schema enum against this list.
+use crate::registry::SETTABLE_STATUSES as WORKER_STATUSES;
 
 #[derive(Clone)]
 pub struct Server {
