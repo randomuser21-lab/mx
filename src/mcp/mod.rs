@@ -116,12 +116,15 @@ impl Server {
             None => true,
         };
         if mismatch {
-            let seen = real
-                .as_deref()
-                .map(|r| format!("this process resolves to `{}`", crate::util::display_safe(r, false)))
-                .unwrap_or_else(|| {
-                    "this process has no worker identity (no pane tty, no MX_AGENT)".to_string()
-                });
+            let seen = real.as_deref().map_or_else(
+                || "this process has no worker identity (no pane tty, no MX_AGENT)".to_string(),
+                |r| {
+                    format!(
+                        "this process resolves to `{}`",
+                        crate::util::display_safe(r, false)
+                    )
+                },
+            );
             return Err(format!(
                 "refusing `--self {}`: {} — the flag is only for the MCP child mx spawns inside that worker's session",
                 crate::util::display_safe(declared, false),

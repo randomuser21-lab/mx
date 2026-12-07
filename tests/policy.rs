@@ -887,9 +887,7 @@ fn mcp_self_flag_cannot_borrow_another_workers_policy() {
     let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
 
     // Declared `lead`, resolved `child`: refused, and the refusal names both.
-    let request = concat!(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"
-    );
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
     let (ok, out, err) = p.run_stdin(&["mcp", "--self", "lead", "--parent", "lead"], request, &env);
     assert!(!ok, "the borrowed identity must be refused: {out}");
     assert!(err.contains("--self lead"), "{err}");
