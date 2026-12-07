@@ -3,12 +3,26 @@
 Revue seule, aucun fichier de code modifié. Base vérifiée : `forge test --fast`
 580/580 vert, `forge clippy -p mx --all-targets -- -D warnings` propre.
 
-> **Statut 2026-12-07 (après coup) :** les items 1 et 2 de l'ordre de
-> correction sont traités (commit `6b82b4f`) : `--self` est recoupé avec
-> `caller_identity` (refus sur mismatch ou identité insoluble ; repro du
-> High re-vérifié fermé sur le binaire reconstruit), et les deux panics
-> d'overflow saturent. 584/584 tests, pedantic 0 warning. Le reste suit
-> l'ordre ci-dessous.
+> **Statut 2026-12-07 (après coup) :**
+>
+> - Items 1-2 (commit `6b82b4f`) : `--self` recoupé avec `caller_identity`
+>   (refus sur mismatch ou identité insoluble ; repro du High re-vérifié
+>   fermé sur le binaire reconstruit) ; les deux panics d'overflow
+>   saturent. 584/584 tests, pedantic 0 warning.
+> - Item 3 (commit `a55f7bc`) : trait `Backend` supprimé (un seul
+>   superviseur, `&Tmux` partout), `display_message` mort supprimé avec
+>   lui ; escaper JSON dupliqué retiré au profit de
+>   `registry::json_string_into` ; les deux checks `== "freepi"` de
+>   `worker/session.rs` sont devenus des capacités du driver
+>   (`needs_extended_keys`, `task_delivery == Keys`).
+> - Docs (même commit) : `architecture.md` re-resynchronisée (module map,
+>   dependency shape, noms de modules, comptes de lignes),
+>   `library-review.md` ne prétend plus que `[hooks.X]` est accepté.
+> - Resté volontairement ouvert : le cycle `tui`↔`dashboard` et le check
+>   `== "omp"` de la migration `brief_args` dans `config/mod.rs` (config
+>   ne peut pas dépendre de `harness` sans inverser la flèche) — à
+>   traiter lors d'un futur refactor du tui, comme le rapport le
+>   conseille.
 
 ## High — escalade de politique par `mx mcp --self NAME`
 
