@@ -355,3 +355,151 @@ fn a_record_stays_within_its_size_budget() {
     );
     assert!(text_bytes < 64, "record text grew to {text_bytes} bytes");
 }
+
+/// A minimal on-disk record for the RG-01/RG-02 tests, with a distinct
+/// incarnation identity per caller so the process-local preservation table
+/// cannot leak between tests running in parallel.
+fn raw_record(name: &str, created: u64, extra: &str) -> String {
+    format!(
+        "{{\"name\":\"{name}\",\"harness\":\"claude\",\"task\":\"x\",\"dir\":\"/tmp\",\
+         \"session\":\"mx-{name}\",\"created\":{created},\"updated\":{created},\
+         \"status\":\"running\",\"orchestrator\":\"\",\"parent\":\"\",\"depth\":0,\
+         \"socket\":\"\",\"mx_tools\":null,\"objective\":\"\",\"model\":\"\"{extra}}}"
+    )
+}
+
+fn write_raw_record(root: &std::path::Path, name: &str, text: &str) -> PathBuf {
+    let path = workers_dir(root).join(format!("{}.json", file_stem(name)));
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// RG-01 downgrade round-trip: a legacy (version-less) record carrying an
+/// unknown, potentially restrictive field is read, mutated, rewritten and
+/// re-read — the unknown field must survive the rewrite, and the rewrite
+/// must gain `version: 1` exactly once.
+#[test]
+fn unknown_fields_survive_a_downgrade_rewrite() {
+    let root = TempRoot::new("regunknown");
+    ensure_state(&root).unwrap();
+    // No `version` key: a legacy v0 record, tolerated on read.
+    let raw = raw_record(
+        "rg01downgrade",
+        424_242,
+        ",\"future_deny\":[\"spawn_worker\"],\
+         \"future_nested\":{\"n\":3,\"ok\":true,\"z\":null}",
+    );
+    let path = write_raw_record(&root, "rg01downgrade", &raw);
+
+    let mut worker = find(&root, "rg01downgrade").unwrap().unwrap();
+    worker.status = "done".into();
+    save(&root, &worker).unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("\"version\"").count(), 1, "{text}");
+    let parsed = Json::parse(&text).unwrap();
+    let obj = parsed.as_object().unwrap();
+    let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    assert_eq!(field("version").and_then(Json::as_u64), Some(1), "{text}");
+    assert_eq!(field("status").and_then(Json::as_str), Some("done"), "{text}");
+    assert_eq!(
+        field("future_deny").map(Json::to_json),
+        Some("[\"spawn_worker\"]".to_string()),
+        "{text}"
+    );
+    assert_eq!(
+        field("future_nested").map(Json::to_json),
+        Some("{\"n\":3,\"ok\":true,\"z\":null}".to_string()),
+        "{text}"
+    );
+    // The presentation view keeps its own documented key set: neither the
+    // schema version nor preserved fields leak into `--json` lines.
+    let line = to_json_line(&worker);
+    assert!(!line.contains("future_deny"), "{line}");
+    assert!(!line.contains("\"version\""), "{line}");
+}
+
+/// RG-01 on a newer-version record: `version: 2` with an unknown field is
+/// not refused — it is rewritten as version 1 with the field preserved, and
+/// never with a duplicated `version` key.
+#[test]
+fn a_future_version_record_is_downgraded_without_losing_unknown_fields() {
+    let root = TempRoot::new("regfuture");
+    ensure_state(&root).unwrap();
+    let raw = raw_record("rg01future", 424_243, ",\"future_field\":\"keep-me\"")
+        .replacen("{\"name\"", "{\"version\":2,\"name\"", 1);
+    let path = write_raw_record(&root, "rg01future", &raw);
+
+    let worker = read_worker(&path).unwrap();
+    let text = to_json(&worker);
+    assert_eq!(text.matches("\"version\"").count(), 1, "{text}");
+    let parsed = Json::parse(&text).unwrap();
+    let obj = parsed.as_object().unwrap();
+    let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    assert_eq!(field("version").and_then(Json::as_u64), Some(1), "{text}");
+    assert_eq!(
+        field("future_field").and_then(Json::as_str),
+        Some("keep-me"),
+        "{text}"
+    );
+}
+
+/// RG-01: a repeated known key is discarded by the parser's first-wins rule,
+/// not preserved as an "unknown" pair with the known key's name.
+#[test]
+fn duplicate_known_keys_are_not_preserved_as_unknown_fields() {
+    let root = TempRoot::new("regdupkey");
+    ensure_state(&root).unwrap();
+    let raw = raw_record("rg01dup", 424_244, ",\"name\":\"second\",\"future_field\":1,\"fut\\u0022ure\":true");
+    let path = write_raw_record(&root, "rg01dup", &raw);
+
+    let worker = read_worker(&path).unwrap();
+    assert_eq!(&*worker.name, "rg01dup");
+    let text = to_json(&worker);
+    assert_eq!(text.matches("\"name\"").count(), 1, "{text}");
+    assert!(text.contains("\"future_field\": 1"), "{text}");
+    // A key carrying an escaped quote round-trips escaped, not raw.
+    assert!(text.contains(r#""fut\"ure": true"#), "{text}");
+    let parsed = Json::parse(&text).unwrap();
+    assert!(
+        parsed.as_object().unwrap().iter().any(|(k, _)| k == "fut\"ure"),
+        "{text}"
+    );
+}
+
+/// RG-02: a record path that is (or has been swapped for) a symlink is
+/// refused by the `O_NOFOLLOW` open, whether it points at a real record or
+/// at an unbounded source.
+#[test]
+fn a_symlinked_record_is_refused_without_following_it() {
+    let root = TempRoot::new("reglink");
+    ensure_state(&root).unwrap();
+    let real = write_raw_record(
+        &root,
+        "rg02real",
+        &raw_record("rg02real", 424_245, ""),
+    );
+    let link = workers_dir(&root).join("evil.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(read_worker(&link).is_err());
+
+    let zero = workers_dir(&root).join("zero.json");
+    std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+    assert!(read_worker(&zero).is_err());
+}
+
+/// RG-02: the size bound is enforced on the opened descriptor, and a
+/// non-regular file is refused — neither can hang the refresh pass.
+#[test]
+fn an_oversized_or_non_regular_record_is_refused() {
+    let root = TempRoot::new("regbig");
+    ensure_state(&root).unwrap();
+    let big = workers_dir(&root).join("big.json");
+    std::fs::write(&big, vec![b'x'; (1 << 20) + 1]).unwrap();
+    let err = read_worker(&big).unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+
+    let dir = workers_dir(&root).join("adir.json");
+    std::fs::create_dir(&dir).unwrap();
+    assert!(read_worker(&dir).is_err());
+}
