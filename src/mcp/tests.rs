@@ -369,6 +369,7 @@ fn message_children_rejects_a_huge_depth() {
         root: root.clone(),
         cfg: Config::default(),
         tmux: Tmux::default(),
+        caller: crate::worker::Caller::Orchestrator,
         agent: "orchestrator".to_string(),
         parent: String::new(),
     };
@@ -389,6 +390,10 @@ fn message_parent_refuses_a_self_parent() {
         root: root.clone(),
         cfg: Config::default(),
         tmux: Tmux::default(),
+        caller: crate::worker::Caller::Worker {
+            name: "self".to_string(),
+            via: crate::worker::CallerVia::Pane,
+        },
         agent: "self".to_string(),
         parent: "self".to_string(),
     };
@@ -625,6 +630,10 @@ fn message_children_counts_dead_children_as_failures() {
         root: root.clone(),
         cfg: Config::default(),
         tmux: Tmux::new(&format!("mx-test-none-{}", std::process::id())),
+        caller: crate::worker::Caller::Worker {
+            name: "lead".to_string(),
+            via: crate::worker::CallerVia::Pane,
+        },
         agent: "lead".to_string(),
         parent: String::new(),
         policy: crate::policy::ToolPolicy::all(),

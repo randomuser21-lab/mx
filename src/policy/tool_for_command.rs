@@ -1,4 +1,10 @@
 //! Map an `mx worker` invocation to the mx tool it performs.
+//!
+//! The `parent` argument is the resolved caller's *record* parent (see
+//! `commands::policy::caller_parent`), never the exported `MX_PARENT`
+//! environment (ID-06): classifying a `send` from the environment let a
+//! restricted worker forge the `message_parent` class for any target it
+//! named as its parent.
 use super::NAVIGATE;
 
 /// Map an `mx worker` invocation (or a top-level navigation verb) to the mx
@@ -45,5 +51,35 @@ pub(crate) fn tool_for_command<'a>(
         // them as: a restricted worker must not stop or relaunch its parent's
         // sessions. They fall through to `None` like the unmapped verbs.
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_for_command;
+
+    #[test]
+    fn send_classifies_by_the_record_parent_it_is_given() {
+        // The parent direction, when the argument is the record parent.
+        assert_eq!(
+            tool_for_command("send", Some("lead"), Some("lead")),
+            Some("message_parent")
+        );
+        assert_eq!(
+            tool_for_command("send", Some("peer"), Some("lead")),
+            Some("message_worker")
+        );
+        // No record parent (orchestrator, sentinel, root worker, or a
+        // claimed name with no record) never classifies as message_parent:
+        // an empty or absent parent matches no target.
+        assert_eq!(
+            tool_for_command("send", Some("lead"), Some("")),
+            Some("message_worker")
+        );
+        assert_eq!(
+            tool_for_command("send", Some("lead"), None),
+            Some("message_worker")
+        );
+        assert_eq!(tool_for_command("send", None, Some("lead")), Some("message_worker"));
     }
 }

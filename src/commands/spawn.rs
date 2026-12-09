@@ -2,7 +2,7 @@
 //! one or a whole batch, and launching a pending one recorded by `--approve`.
 
 use super::lifecycle::enter_agent;
-use super::policy::enforce_worker_policy_for;
+use super::policy::{caller_parent, enforce_worker_policy_for};
 use crate::config::Config;
 use crate::log;
 use crate::registry;
@@ -17,13 +17,13 @@ pub(crate) fn cmd_spawn(
     args: &[String],
 ) -> Result<i32, String> {
     // A restricted worker drives mx through the CLI as well as through MCP.
-    // Refuse the command here so the policy is not just a prompt hint.
-    enforce_worker_policy_for(
-        root,
-        "spawn",
-        args,
-        std::env::var("MX_PARENT").ok().as_deref(),
-    )?;
+    // Refuse the command here so the policy is not just a prompt hint. The
+    // caller is resolved once (pane first, SPEC-02) and reused below as the
+    // child's parent: the environment alone must not reparent a grandchild
+    // to the root when the pane names a restricted caller (ID-01).
+    let caller = worker::resolve_caller(root);
+    let parent_of_caller = caller_parent(root, &caller);
+    enforce_worker_policy_for(root, "spawn", args, &caller, parent_of_caller.as_deref())?;
     let mut name = None;
     let mut harness = None;
     let mut task = None;
@@ -156,7 +156,7 @@ pub(crate) fn cmd_spawn(
             fresh: false,
             created: None,
             orchestrator: None,
-            parent: None,
+            parent: Some(caller.spawn_parent(root)?),
             mx_tools,
             objective,
             model,
@@ -302,12 +302,11 @@ pub(crate) fn cmd_spawn_team(
     tmux: &Tmux,
     args: &[String],
 ) -> Result<i32, String> {
-    enforce_worker_policy_for(
-        root,
-        "spawn-team",
-        args,
-        std::env::var("MX_PARENT").ok().as_deref(),
-    )?;
+    // Same resolved caller as a single spawn (ID-02): team members are
+    // parented to the caller, never to whatever `MX_PARENT` claims.
+    let caller = worker::resolve_caller(root);
+    let parent_of_caller = caller_parent(root, &caller);
+    enforce_worker_policy_for(root, "spawn-team", args, &caller, parent_of_caller.as_deref())?;
     let mut file = None;
     let mut open = false;
     // Streaming overrides: each is optional, and an absent one leaves the
@@ -409,21 +408,11 @@ pub(crate) fn cmd_spawn_team(
             util::display_safe(&e, false)
         )
     })?;
-    let parent = std::env::var("MX_PARENT")
-        .ok()
-        .filter(|p| !p.trim().is_empty());
-    // An absent parent means "infer it from the environment", which is what
-    // `worker::infer_parent` does for a single spawn. A team must behave the
-    // same way, or a harness-driven team would be rooted while its
-    // individually spawned workers are not.
-    let parent = if let Some(name) = parent { Some(name) } else {
-        let inferred = worker::infer_parent(None);
-        if inferred.is_empty() {
-            None
-        } else {
-            Some(inferred)
-        }
-    };
+    // The members' parent is the resolved caller's spawn parent (`""` is an
+    // explicit root), decided once above - never `MX_PARENT` from the
+    // caller's environment, which named the grandparent and rooted the
+    // members under it (ID-02).
+    let parent = caller.spawn_parent(root)?;
     // A flag beats the spec, and a spec that names no budget at all keeps the
     // old behaviour: every member starts at once. The budget is copied out
     // before `requests` consumes the spec.
@@ -433,7 +422,7 @@ pub(crate) fn cmd_spawn_team(
         memory_mb: memory_budget.or(spec_budget.memory_mb),
         settle_secs: settle_secs.unwrap_or(spec_budget.settle_secs),
     };
-    let requests = spec.requests(parent.as_deref(), &cfg.general.default_harness);
+    let requests = spec.requests(Some(parent.as_str()), &cfg.general.default_harness);
     let team = worker::spawn_team(root, cfg, tmux, requests, budget)?;
     println!("{}", team.to_json());
     for spawned in &team.created {

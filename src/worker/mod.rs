@@ -50,7 +50,50 @@ pub(crate) struct Spawned {
 
 fn inherited_tools(root: &Path, parent: &str) -> Result<crate::policy::ToolPolicy, String> {
     if parent.is_empty() {
-        return Ok(crate::policy::ToolPolicy::all());
+        // Defense in depth (ID-01, SPEC-02 §7): an empty parent inherits
+        // `all()` only for a resolved orchestrator or the warned no-tty
+        // unresolved caller. The spawn surfaces already pass an explicit
+        // `Some(caller.spawn_parent(..))`, so an empty parent reaching here
+        // under a restricted pane caller, a record-less pane, or a claimed
+        // name with no (or a restricted) record must not widen to `all()`.
+        // An unrestricted worker keeps `all()` for a root parent, which is
+        // what restarting a root worker under it needs.
+        return match resolve_caller(root) {
+            Caller::Orchestrator | Caller::NoTty { env_name: None } => {
+                Ok(crate::policy::ToolPolicy::all())
+            }
+            Caller::Worker { name, .. } => match crate::registry::find(root, &name) {
+                Ok(Some(record)) if record.mx_tools.is_none() => {
+                    Ok(crate::policy::ToolPolicy::all())
+                }
+                _ => Err(format!(
+                    "tool policy `all` widens what this caller allows (allowed: {}): a root spawn needs a resolved orchestrator",
+                    crate::policy::ToolPolicy::from_names(
+                        crate::registry::find(root, &name)
+                            .ok()
+                            .flatten()
+                            .and_then(|record| record.mx_tools)
+                            .unwrap_or_default()
+                    )
+                    .describe()
+                )),
+            },
+            Caller::NoTty { env_name: Some(name) } => {
+                match crate::registry::find(root, &name) {
+                    Ok(Some(record)) if record.mx_tools.is_none() => {
+                        Ok(crate::policy::ToolPolicy::all())
+                    }
+                    _ => Err(format!(
+                        "tool policy `all` widens what worker `{}` allows: a root spawn needs a resolved orchestrator",
+                        crate::util::display_safe(&name, false)
+                    )),
+                }
+            }
+            Caller::PaneWithoutRecord { .. } => Err(
+                "tool policy `all` widens what this caller allows (allowed: no tools): a pane without a worker record is restricted to nothing"
+                    .to_string(),
+            ),
+        };
     }
     Ok(crate::registry::find(root, parent)?
         .and_then(|record| record.mx_tools).map_or_else(crate::policy::ToolPolicy::all, crate::policy::ToolPolicy::from_names))

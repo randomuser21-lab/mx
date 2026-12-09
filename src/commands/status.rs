@@ -4,13 +4,12 @@
 
 use std::fmt::Write as _;
 use super::named_in;
-use super::policy::{caller_name, env_agent};
 use crate::config::Config;
 use crate::dashboard::refresh_statuses;
 use crate::inbox;
 use crate::registry::{self, Worker};
 use crate::util::{self, human_age};
-use crate::worker;
+use crate::worker::{self, Caller};
 use std::path::Path;
 // The record-status vocabulary has one definition, in `registry::record`.
 pub(crate) use crate::registry::RECORD_STATUSES as STATES;
@@ -89,8 +88,13 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
             STATUS_USAGE
         ));
     }
-    let env_agent = env_agent();
-    let write = match (args.first(), args.get(1), env_agent.as_deref()) {
+    // The self-write shorthand and the no-argument read name the resolved
+    // caller (pane first, SPEC-02), never `MX_AGENT`/`MX_WORKER` from the
+    // environment alone: a spoofed env name must not write another
+    // worker's status (ID-06).
+    let caller = worker::resolve_caller(root);
+    let resolved_agent = caller.effective_worker_name(root);
+    let write = match (args.first(), args.get(1), resolved_agent.as_deref()) {
         (Some(a), Some(s), _) if args.len() == 2 => Some((a.clone(), s.clone())),
         (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => {
             Some((a.to_string(), s.clone()))
@@ -101,7 +105,7 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
         match args.len() {
             // Inside a worker the natural default is its own record, the same
             // way `inbox` defaults to its own outbox.
-            0 => match env_agent.as_deref() {
+            0 => match resolved_agent.as_deref() {
                 Some(agent) => return print_status(root, agent),
                 None => return Err(STATUS_USAGE.to_string()),
             },
@@ -170,7 +174,8 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     let mut artifact: Vec<String> = Vec::new();
     let mut blocked: Option<String> = None;
     let mut from_stdin = false;
-    let env_agent = env_agent();
+    let caller = worker::resolve_caller(root);
+    let resolved_agent = caller.effective_worker_name(root);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -237,7 +242,7 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
                     // already known: a second positional is almost always a
                     // caller that did not know it should pass none at all.
                     return Err(format!(
-                        "mx worker submit-result takes at most one worker name, not two; from inside a worker pass none — MX_AGENT/MX_WORKER names the caller\n\n{USAGE}"
+                        "mx worker submit-result takes at most one worker name, not two; from inside a worker pass none — your resolved worker identity names the caller\n\n{USAGE}"
                     ));
                 }
                 name = Some(other.to_string());
@@ -254,12 +259,12 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             .map_err(|e| format!("cannot read stdin: {e}"))?;
         summary = Some(text.trim().to_string());
     }
-    let name = match (name, env_agent) {
+    let name = match (name, resolved_agent.clone()) {
         (Some(name), _) => name,
         (None, Some(agent)) => agent,
         (None, None) => {
             return Err(
-                "mx worker submit-result needs a worker name, or MX_AGENT/MX_WORKER when called from inside a worker"
+                "mx worker submit-result needs a worker name, or a resolvable worker identity (its tmux pane, or MX_AGENT/MX_WORKER with no controlling tty backed by a record)"
                     .to_string(),
             )
         }
@@ -267,14 +272,30 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     // The completion channel is open to every policy, so it must not become a
     // way to write another worker's record. A caller with a record may submit
     // only its own result; the orchestrator has no record and may name one.
-    if let Some(caller) = caller_name(root) {
-        if caller != name {
+    match &caller {
+        Caller::PaneWithoutRecord { session, .. } => {
             return Err(format!(
-                "worker `{}` may only submit its own result (not `{}`)",
-                util::display_safe(&caller, false),
-                util::display_safe(&name, false)
+                "this process runs on tmux pane `{}` but has no worker record; it is restricted to no tools and may not submit a result",
+                util::display_safe(session, false)
             ));
         }
+        Caller::Worker { .. } | Caller::NoTty { env_name: Some(_) } => {
+            let Some(agent) = resolved_agent.as_deref() else {
+                let claimed = caller.claimed_name().unwrap_or_default();
+                return Err(format!(
+                    "worker `{}` has no worker record and is restricted to no tools; it may not submit a result",
+                    util::display_safe(claimed, false)
+                ));
+            };
+            if agent != name {
+                return Err(format!(
+                    "worker `{}` may only submit its own result (not `{}`)",
+                    util::display_safe(agent, false),
+                    util::display_safe(&name, false)
+                ));
+            }
+        }
+        Caller::Orchestrator | Caller::NoTty { env_name: None } => {}
     }
     let worker = registry::find(root, &name)?
         .ok_or_else(|| format!("unknown worker `{}`", util::display_safe(&name, false)))?;
