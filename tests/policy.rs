@@ -1040,8 +1040,15 @@ fn pane_caller_spawn_lineage_survives_scrubbed_identity_env() {
     // this env adds only the pane markers, as in
     // `the_tmux_pane_keeps_a_restricted_worker_identified`. The fake
     // `list-panes` reports this process's pty for the only session (`child`).
+    let socket = p
+        .socket_log()
+        .lines()
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    assert!(!socket.is_empty(), "spawn never named a tmux socket");
     let env = [
-        ("MX_TMUX_SOCKET", "mx-test"),
+        ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
         ("MX_FAKE_PANE_TTY", "1"),
     ];
@@ -1116,8 +1123,15 @@ fn pane_caller_with_deleted_record_stays_restricted() {
         "parent-only",
     ]);
     assert!(ok, "{err}");
+    let socket = p
+        .socket_log()
+        .lines()
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    assert!(!socket.is_empty(), "spawn never named a tmux socket");
     let env = [
-        ("MX_TMUX_SOCKET", "mx-test"),
+        ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
         ("MX_FAKE_PANE_TTY", "1"),
     ];
@@ -1398,8 +1412,15 @@ fn pane_caller_status_shorthand_writes_itself_not_the_env_name() {
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
+    let socket = p
+        .socket_log()
+        .lines()
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    assert!(!socket.is_empty(), "spawn never named a tmux socket");
     let env = [
-        ("MX_TMUX_SOCKET", "mx-test"),
+        ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
         ("MX_FAKE_PANE_TTY", "1"),
         ("MX_AGENT", "lead"),
@@ -1501,8 +1522,15 @@ fn pane_caller_with_deleted_record_cannot_submit_or_prune_feedback() {
         "parent-only",
     ]);
     assert!(ok, "{err}");
+    let socket = p
+        .socket_log()
+        .lines()
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    assert!(!socket.is_empty(), "spawn never named a tmux socket");
     let env = [
-        ("MX_TMUX_SOCKET", "mx-test"),
+        ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
         ("MX_FAKE_PANE_TTY", "1"),
     ];
