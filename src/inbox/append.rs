@@ -4,6 +4,14 @@
 //! into the file by byte offset: a rewrite would shift every byte the cursor
 //! records. `rotate_past` bounds a channel by renaming the whole file once it
 //! grows past a limit, the same treatment `crate::log` gives the diagnostics log.
+//!
+//! Appends are hardened (IN-03): the channel is opened without following a
+//! final-component symlink (`O_NOFOLLOW`), created with `create_new`
+//! (`O_EXCL`) when it does not exist yet, written with a single `write_all`
+//! and `sync_all`ed before success is reported - a result line must not be
+//! reported durable by `submit-result` and then vanish on power loss. The
+//! parent directory is synced too when this append created the file, so the
+//! new directory entry itself survives the crash.
 
 use crate::registry::Worker;
 use crate::util::{display_safe, ensure_dir};
@@ -12,6 +20,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::path::outbox_path;
+
+/// `O_NOFOLLOW` (Linux asm-generic value `00400000`) and `O_NONBLOCK`
+/// (`00004000`), as in `registry::record_io`: spelled here because the crate
+/// stays zero-dependency (no `libc`).
+const O_NOFOLLOW: i32 = 0o400_000;
+const O_NONBLOCK: i32 = 0o4_000;
 
 /// Append one line to a worker's outbox, creating the directory the worker
 /// writes so a fresh worker can report without a harness running.
@@ -36,6 +50,7 @@ pub(crate) fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String
 /// and the message log: both are append-only because a stored cursor
 /// points into the file by byte offset.
 pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(parent) = path.parent() {
         ensure_dir(parent).map_err(|e| {
             format!(
@@ -70,7 +85,12 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
         }
     }
     // A worker controls its outbox directory. Refuse a symlink or any other
-    // non-regular entry instead of appending through it.
+    // non-regular entry instead of appending through it. This pre-check
+    // names the refusal; the `O_NOFOLLOW` open below is what closes the
+    // check-then-open race (a swap after this point fails with `ELOOP`
+    // instead of being followed), and `O_NONBLOCK` keeps a FIFO swapped in
+    // from blocking the open before the `fstat` below can refuse it - the
+    // same spelling as the readers in `registry::record_io`.
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.file_type().is_file() {
             return Err(format!(
@@ -79,24 +99,83 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
             ));
         }
     }
-    let mut file = fs::OpenOptions::new()
-        .create(true)
+    // `create_new` first: when the channel does not exist yet, `O_EXCL`
+    // refuses a dangling symlink planted at the path (it would otherwise
+    // create the link target) and tells us this append created the file,
+    // which is when the parent directory must be synced as well. An
+    // existing regular file falls through to the `O_NOFOLLOW` append open.
+    let (mut file, created) = match fs::OpenOptions::new()
+        .write(true)
         .append(true)
+        .create_new(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)
-        .map_err(|e| {
-            format!(
+    {
+        Ok(file) => (file, true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .append(true)
+                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                .open(path)
+                .map_err(|e| {
+                    format!(
+                        "cannot open {}: {}",
+                        display_safe(&path.display().to_string(), false),
+                        display_safe(&e.to_string(), false)
+                    )
+                })?;
+            (file, false)
+        }
+        Err(e) => {
+            return Err(format!(
                 "cannot open {}: {}",
                 display_safe(&path.display().to_string(), false),
                 display_safe(&e.to_string(), false)
-            )
-        })?;
-    writeln!(file, "{line}").map_err(|e| {
+            ));
+        }
+    };
+    // Check the opened inode, not just the path: a swap between the
+    // pre-check and the open must not stream an append into a device.
+    if !file
+        .metadata()
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "refusing to append to {}: not a regular file",
+            display_safe(&path.display().to_string(), false)
+        ));
+    }
+    // One `write_all` for line + newline: `writeln!` could split the record
+    // across writes, leaving a torn prefix that a concurrent reader would
+    // have to treat as a partial line.
+    let mut bytes = String::with_capacity(line.len() + 1);
+    bytes.push_str(line);
+    bytes.push('\n');
+    file.write_all(bytes.as_bytes()).map_err(|e| {
         format!(
             "cannot append to {}: {}",
             display_safe(&path.display().to_string(), false),
             display_safe(&e.to_string(), false)
         )
     })?;
+    // Durable before success: without this, `submit-result` could report
+    // success for a line that only ever reached the page cache.
+    file.sync_all().map_err(|e| {
+        format!(
+            "cannot append to {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    if created {
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
     Ok(path.to_path_buf())
 }
 

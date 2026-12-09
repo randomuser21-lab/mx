@@ -72,16 +72,22 @@ fn record(level: &str, scope: &str, message: &str) {
         history("error", &format!("cmd={cmd} {scope}: {message}"));
     }
     let Some(context) = context() else { return };
+    append(&context.path, &event_line(level, scope, message, &context.command));
+}
+
+/// Build one `mx.log` event line. Every event - error or warning - carries
+/// the `cmd=` reproduction line (LOG-02: warnings used to omit it, so a
+/// warning in the trail could not be tied back to the invocation that
+/// produced it). `command` is already redacted by `command_line` callers.
+fn event_line(level: &str, scope: &str, message: &str, command: &str) -> String {
     let mut line = String::with_capacity(160 + message.len());
     line.push_str(&iso8601(crate::util::now_secs()));
     line.push_str(" pid=");
     line.push_str(&std::process::id().to_string());
     line.push_str(" v=");
     line.push_str(crate::util::version());
-    if level == "error" {
-        line.push_str(" cmd=");
-        line.push_str(&context.command);
-    }
+    line.push_str(" cmd=");
+    line.push_str(command);
     line.push(' ');
     line.push_str(level);
     line.push(' ');
@@ -95,7 +101,7 @@ fn record(level: &str, scope: &str, message: &str) {
     truncate(&mut text, MAX_MESSAGE);
     line.push_str(&text);
     line.push('\n');
-    append(&context.path, &line);
+    line
 }
 
 pub(crate) fn error(scope: &str, message: &str) {
@@ -149,53 +155,281 @@ pub(crate) fn history(level: &str, message: &str) {
 fn command_line() -> String {
     // `args_os` + `to_string_lossy`: `std::env::args()` panics on a non-UTF8
     // argv, and this runs on the error path (record -> history), where a panic
-    // would turn a logged failure into a dead mx.
-    let mut joined = std::env::args_os()
+    // would turn a logged failure into a dead mx. The argv is redacted
+    // (LOG-02) before it can reach either log file: `cmd=` is a reproduction
+    // line, not a place to persist a pasted task or a secret.
+    let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut clean = crate::util::display_safe(&joined, false);
+        .collect();
+    let mut clean = crate::util::display_safe(&redact_argv(&args), false);
     truncate(&mut clean, MAX_COMMAND);
-    joined.clear();
     clean
 }
 
-fn append(path: &Path, line: &str) {
-    append_limited(path, line, MAX_BYTES);
+/// Options whose value is free text a user typed (a task brief, a message, a
+/// feedback report) or a credential, never an identifier an audit trail
+/// needs verbatim. Their values are replaced in logged argv; the option
+/// name itself is kept.
+const FREE_VALUE_OPTIONS: &[&str] = &[
+    "--task",
+    "--feedback",
+    "--message",
+    "--summary",
+    "--blocked",
+    "--context",
+    "--reason",
+    "--token",
+];
+
+/// Non-free options that take a value: the value is an identifier, path or
+/// number the audit trail keeps verbatim, and - crucially for the
+/// positional modes below - it must not be mistaken for free positional
+/// text (`spawn --name lead <task>`, `broadcast --objective team-x <msg>`).
+/// `--opt=value` forms need no entry: they arrive as one token and are kept
+/// whole. (`-t` is deliberately absent: a task for `spawn`, a timeout for
+/// `wait`.) Free-value options above take precedence over this list.
+const VALUE_OPTIONS: &[&str] = &[
+    "--name", "-n", "--harness", "-H", "--dir", "-d", "--mx-tools", "--objective", "-O",
+    "--model", "-m", "--approve-timeout", "--since", "--parent", "--timeout", "--lines",
+    "--file", "--max-in-flight", "--memory-budget", "--stream-timeout", "--worker",
+    "--limit", "--before", "--depth", "-D", "--slots", "--ttl", "--owner", "--wait",
+    "--files", "--artifact", "--self",
+];
+
+/// The placeholder a redacted free value becomes: its byte length and a
+/// 64-bit FNV-1a hash, enough to correlate two history lines carrying the
+/// same text and to tell an empty value from a pasted page, without keeping
+/// the text. The hash is unsalted FNV, not a commitment scheme - a short
+/// or guessable secret can be dictionary-checked against it; that is the
+/// accepted trade for keeping history useful as an audit trail (see the
+/// LOG-02 note on `redact_argv`).
+fn redacted_placeholder(value: &str) -> String {
+    format!(
+        "<redacted len={} hash={:016x}>",
+        value.len(),
+        crate::util::fnv1a(value)
+    )
 }
 
-fn append_limited(path: &Path, line: &str, limit: u64) {
+/// How the positional tokens after the command path are treated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PositionalMode {
+    /// Positionals are names/paths/numbers: kept verbatim.
+    Plain,
+    /// `send`: first positional is the worker name, everything after it -
+    /// including tokens starting with `-`, which the send parser treats as
+    /// payload - is the message.
+    Send,
+    /// `broadcast`: every positional is message text; `--objective` and
+    /// `--parent` still consume (and keep) a scope name.
+    Broadcast,
+    /// `spawn`: every positional is task text (the first free argument is
+    /// accepted as `--task`); `-t` is also a task option here, where in
+    /// `wait` it is a timeout and stays verbatim.
+    Spawn,
+    /// `deny` / `objective write`: first positional is a name, the rest is
+    /// free text (a reason, or the objective document words).
+    NameThenFree,
+}
+
+/// Render `args` (argv without the program name) for a log line: the
+/// command path, option names and identifier values (worker names, paths,
+/// numbers) stay, free-text values become `redacted_placeholder`s - both
+/// for the known value options in `FREE_VALUE_OPTIONS` (in `--opt value`
+/// and `--opt=value` form) and for the positional free text of the
+/// commands in `PositionalMode`. A multi-token positional message becomes
+/// one placeholder over the joined text, so its length/hash describe the
+/// message the caller sent, not single words.
+///
+/// Audit-vs-leak trade (LOG-02): the global history is kept for years and
+/// read to reconstruct what was run, but a `--task` brief or a piped
+/// secret in argv is exactly the text least safe to persist forever and
+/// most likely to be handed out with a bug report. So history keeps the
+/// shape of every invocation (command, options, names, file lists) and
+/// reduces only free text to length+hash. Callers still run the result
+/// through `display_safe` (see `command_line` and `history`).
+pub(crate) fn redact_argv(args: &[String]) -> String {
+    // Classify by the command tokens, skipping leading global options
+    // (`--root/--socket/-C` and their `=` forms), which are copied verbatim
+    // by the main loop like any other option.
+    let mut cmd_at = 0;
+    while cmd_at < args.len() {
+        match args[cmd_at].as_str() {
+            "--root" | "--socket" | "-C" => cmd_at = (cmd_at + 2).min(args.len()),
+            s if s.starts_with("--root=") || s.starts_with("--socket=") => cmd_at += 1,
+            _ => break,
+        }
+    }
+    let verb = args.get(cmd_at).map(String::as_str).unwrap_or("");
+    let sub = args.get(cmd_at + 1).map(String::as_str).unwrap_or("");
+    let mode = match (verb, sub) {
+        ("send" | "message", _) | ("worker", "send" | "message") => PositionalMode::Send,
+        ("worker", "broadcast") | ("broadcast", _) => PositionalMode::Broadcast,
+        ("spawn" | "new" | "start", _) | ("worker", "spawn" | "new" | "start") => {
+            PositionalMode::Spawn
+        }
+        ("worker", "deny") | ("deny", _) => PositionalMode::NameThenFree,
+        ("objective", "write" | "new" | "set") => PositionalMode::NameThenFree,
+        _ => PositionalMode::Plain,
+    };
+    // How many leading tokens form the command path and are never treated
+    // as positional payload: `worker <sub>` / `feedback <sub>` /
+    // `objective <sub>` take two, everything else one (after globals).
+    let cmd_tokens = if matches!(verb, "worker" | "feedback" | "objective") && cmd_at + 1 < args.len() {
+        // `mx worker` with no subcommand is a one-token path.
+        cmd_at + 2
+    } else {
+        (cmd_at + 1).min(args.len())
+    };
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    let mut free_words: Vec<String> = Vec::new();
+    // Seen a kept name positional (Send/NameThenFree): everything after it
+    // is free text, even a token starting with `-`.
+    let mut name_seen = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if i < cmd_tokens {
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        // Free positional payload, once started, swallows the rest of the
+        // line for Send (after the name) and Broadcast (the message parser
+        // agrees: a `-` token after message words is payload). Spawn keeps
+        // parsing options after a positional task word, mirroring its
+        // parser, so it does not swallow here.
+        if (mode == PositionalMode::Send && name_seen) || (mode == PositionalMode::Broadcast && !free_words.is_empty()) {
+            free_words.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        // Known free-value options, `--opt value` form.
+        let free_by_equals = FREE_VALUE_OPTIONS
+            .iter()
+            .find(|opt| tok.strip_prefix(**opt).is_some_and(|rest| rest.starts_with('=')));
+        if let Some(opt) = free_by_equals {
+            let value = tok[opt.len() + 1..].to_string();
+            out.push(format!("{opt}={}", redacted_placeholder(&value)));
+            i += 1;
+            continue;
+        }
+        if FREE_VALUE_OPTIONS.contains(&tok.as_str())
+            || (mode == PositionalMode::Spawn && tok == "-t")
+        {
+            out.push(tok.clone());
+            if let Some(value) = args.get(i + 1) {
+                out.push(redacted_placeholder(value));
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if mode != PositionalMode::Send && VALUE_OPTIONS.contains(&tok.as_str()) {
+            out.push(tok.clone());
+            if let Some(value) = args.get(i + 1) {
+                out.push(value.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match mode {
+            PositionalMode::Send => {
+                // First token after the command path is the worker name.
+                out.push(tok.clone());
+                name_seen = true;
+                i += 1;
+            }
+            PositionalMode::Broadcast | PositionalMode::Spawn => {
+                if tok.starts_with('-') {
+                    out.push(tok.clone());
+                    i += 1;
+                } else {
+                    free_words.push(tok.clone());
+                    i += 1;
+                }
+            }
+            PositionalMode::NameThenFree => {
+                if tok.starts_with('-') {
+                    out.push(tok.clone());
+                    i += 1;
+                } else if !name_seen {
+                    out.push(tok.clone());
+                    name_seen = true;
+                    i += 1;
+                } else {
+                    free_words.push(tok.clone());
+                    i += 1;
+                }
+            }
+            PositionalMode::Plain => {
+                out.push(tok.clone());
+                i += 1;
+            }
+        }
+    }
+    if !free_words.is_empty() {
+        out.push(redacted_placeholder(&free_words.join(" ")));
+    }
+    out.join(" ")
+}
+
+fn append(path: &Path, line: &str) {
+    // A failed append is dropped with a stderr warning, never retried
+    // unlocked and never panicked on: the log is a diagnostic aid, and the
+    // lock failure must be visible to the caller that lost the line without
+    // this failure path re-entering the log (which would fail the same way).
+    if let Err(e) = append_limited(path, line, MAX_BYTES) {
+        eprintln!(
+            "warning: cannot append to {}: {}",
+            crate::util::display_safe(&path.display().to_string(), false),
+            crate::util::display_safe(&e.to_string(), false)
+        );
+    }
+}
+
+fn append_limited(path: &Path, line: &str, limit: u64) -> std::io::Result<()> {
     // Rotation and the append are one critical section. Without a lock, a
     // concurrent appender that opened `path` before the rename keeps writing to
     // the now-renamed inode: its lines land in `mx.log.1` and vanish from
     // `mx log`. The lock lives on a sidecar file that is never renamed, so
     // every process serialises on the same inode regardless of the rotation.
-    let lock = OpenOptions::new()
+    // A lock that cannot be taken (sidecar unopenable, `flock` refused or
+    // timed out) fails the append outright (LOG-01): the old code swallowed
+    // that error and appended unlocked, reopening exactly the rotation race
+    // the lock exists to close - silently. The caller (`append`) surfaces
+    // the failure as a warning and drops the line instead.
+    let lock_file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(lock_path(path));
-    if let Ok(ref file) = lock {
-        let _ = crate::registry::lock_file(file);
-    }
+        .open(lock_path(path))?;
+    crate::registry::lock_file(&lock_file)?;
     // Rotation keeps the log bounded without a daemon: the previous file is
     // one rename away, and losing the oldest lines is the right trade for a
     // diagnostics trail. No fsync: a log line is not worth stalling the
     // failing path it records.
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() >= limit {
-            // "mx.log" -> "mx.log.1": append to the whole name rather than
-            // replacing the extension, which would land on "mx.log.1" only by
-            // coincidence of the stem.
-            let mut rotated = path.as_os_str().to_owned();
-            rotated.push(".1");
-            let _ = std::fs::rename(path, PathBuf::from(rotated));
+            let _ = std::fs::rename(path, rotated_path(path));
         }
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(line.as_bytes());
-    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(line.as_bytes())?;
+    Ok(())
+}
+
+/// The rotated predecessor of `path`: "mx.log" -> "mx.log.1". Appending to
+/// the whole name rather than replacing the extension, which would land on
+/// "mx.log.1" only by coincidence of the stem.
+fn rotated_path(path: &Path) -> PathBuf {
+    let mut rotated = path.as_os_str().to_owned();
+    rotated.push(".1");
+    PathBuf::from(rotated)
 }
 
 /// The sidecar lock path for `path`: never renamed, so it is a stable rendezvous
@@ -206,7 +440,43 @@ fn lock_path(path: &Path) -> PathBuf {
     PathBuf::from(locked)
 }
 
-/// The last `lines` entries, oldest first.
+/// The last `lines` entries across the rotated predecessor and the live
+/// file, oldest first (LOG-01).
+///
+/// Rotation renames the live file to `.1` and the next append creates a
+/// fresh one, so right after a rotation the live file holds a single line
+/// and every earlier entry sits in `.1`: reading only the live file made
+/// `mx log` look empty just when a failure storm had rolled the log. So
+/// when the live tail holds fewer than `lines` entries, the missing prefix
+/// is read from the tail of `.1` and prepended. A live file that does not
+/// exist yet (rotation happened, nothing appended since) reads as empty
+/// and the `.1` tail is the answer; when neither file exists the live
+/// file's open error is returned, preserving the old not-found contract
+/// callers rely on (`dump_log` renders it as an empty log).
+pub(crate) fn read_tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
+    let rotated = rotated_path(path);
+    let current = match read_tail_one(path, lines) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if !rotated.is_file() {
+                return Err(e);
+            }
+            Vec::new()
+        }
+    };
+    if lines == 0 || current.len() >= lines {
+        return Ok(current);
+    }
+    if !rotated.is_file() {
+        return Ok(current);
+    }
+    let missing = lines - current.len();
+    let mut older = read_tail_one(&rotated, missing)?;
+    older.extend(current);
+    Ok(older)
+}
+
+/// The last `lines` entries of one file, oldest first.
 ///
 /// Only the tail of the file is read: a bounded window is widened (doubling)
 /// until it holds at least `lines` newlines or reaches the start of the file,
@@ -214,7 +484,7 @@ fn lock_path(path: &Path) -> PathBuf {
 /// file. When the window starts mid-line the leading fragment is dropped,
 /// which is exactly the line a whole-file `lines()` would not count, keeping
 /// the result byte-identical to reading the file whole.
-pub(crate) fn read_tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
+fn read_tail_one(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -298,11 +568,11 @@ mod tests {
     fn append_rotates_at_the_limit() {
         let dir = temp_dir("rotate");
         let path = dir.join("mx.log");
-        append_limited(&path, "first\n", 6);
+        append_limited(&path, "first\n", 6).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
         assert!(!dir.join("mx.log.1").exists());
         // The file is now at the limit, so this append rotates it first.
-        append_limited(&path, "second\n", 6);
+        append_limited(&path, "second\n", 6).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("mx.log.1")).unwrap(),
             "first\n"
@@ -336,4 +606,150 @@ mod tests {
         std::fs::create_dir_all(dir.join(".mx")).unwrap();
         assert_eq!(candidate(&dir).unwrap(), dir.join(".mx").join("mx.log"));
     }
+
+    #[test]
+    fn read_tail_merges_the_rotated_file() {
+        let dir = temp_dir("tail-rotated");
+        let path = dir.join("mx.log");
+        std::fs::write(dir.join("mx.log.1"), "old1\nold2\nold3\n").unwrap();
+        std::fs::write(&path, "new1\nnew2\n").unwrap();
+        // The tail spans the rotation boundary, oldest first.
+        assert_eq!(
+            read_tail(&path, 4).unwrap(),
+            vec!["old2", "old3", "new1", "new2"]
+        );
+        assert_eq!(read_tail(&path, 5).unwrap().len(), 5);
+        // A tail that fits in the live file does not need the predecessor.
+        assert_eq!(read_tail(&path, 2).unwrap(), vec!["new1", "new2"]);
+    }
+
+    #[test]
+    fn read_tail_reads_the_rotated_file_when_the_live_one_is_missing() {
+        let dir = temp_dir("tail-only-rotated");
+        let path = dir.join("mx.log");
+        // Rotation renamed the live file and no append has created a new
+        // one yet: the log must not read as empty.
+        std::fs::write(dir.join("mx.log.1"), "before1\nbefore2\n").unwrap();
+        assert_eq!(read_tail(&path, 5).unwrap(), vec!["before1", "before2"]);
+        // Neither file: the not-found error is preserved for callers.
+        let absent = dir.join("absent.log");
+        assert!(read_tail(&absent, 5).is_err());
+    }
+
+    #[test]
+    fn append_limited_refuses_to_append_without_the_lock() {
+        let dir = temp_dir("lock-fails");
+        let path = dir.join("mx.log");
+        std::fs::write(&path, "first\n").unwrap();
+        // A directory where the sidecar lock file must be created: the lock
+        // can never be taken. The append must fail instead of proceeding
+        // unlocked (which would also rotate past the limit here).
+        std::fs::create_dir_all(lock_path(&path)).unwrap();
+        let err = append_limited(&path, "second\n", 6)
+            .expect_err("an unlockable log must refuse the append");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+        assert!(!dir.join("mx.log.1").exists(), "no rotation happened unlocked");
+    }
+
+    #[test]
+    fn event_line_carries_cmd_for_warnings_too() {
+        let warn = event_line("warn", "scope", "careful", "worker list --json");
+        assert!(warn.contains(" cmd=worker list --json warn scope careful"), "{warn}");
+        let error = event_line("error", "cli", "boom", "worker capture ghost");
+        assert!(error.contains(" cmd=worker capture ghost error cli boom"), "{error}");
+    }
+
+    #[test]
+    fn redact_argv_keeps_the_command_path_and_identifier_values() {
+        // The `cmd=` reproduction line for an ordinary failure keeps the
+        // worker name: it is an identifier, not free text.
+        assert_eq!(
+            redact_argv(&["worker".into(), "capture".into(), "ghost".into()]),
+            "worker capture ghost"
+        );
+        assert_eq!(
+            redact_argv(&["worker".into(), "list".into(), "--json".into()]),
+            "worker list --json"
+        );
+        // `-t` is a timeout for `wait`, a task only for `spawn`.
+        let wait = redact_argv(&["worker".into(), "wait".into(), "-t".into(), "30".into()]);
+        assert!(wait.contains("-t 30"), "{wait}");
+    }
+
+    #[test]
+    fn redact_argv_redacts_task_values_in_both_forms() {
+        let separate = redact_argv(&[
+            "worker".into(), "spawn".into(), "--name".into(), "lead".into(),
+            "--task".into(), "secret task text".into(),
+        ]);
+        assert!(separate.contains("--name lead"), "{separate}");
+        assert!(separate.contains("--task <redacted len=16 hash="), "{separate}");
+        assert!(!separate.contains("secret"), "{separate}");
+
+        let equals = redact_argv(&["worker".into(), "spawn".into(), "--task=secret".into()]);
+        assert!(equals.contains("--task=<redacted len=6 hash="), "{equals}");
+        assert!(!equals.contains("secret"), "{equals}");
+
+        // A positional spawn task is free text too, options stay readable.
+        let positional = redact_argv(&[
+            "worker".into(), "spawn".into(), "--name".into(), "lead".into(),
+            "do".into(), "SECRET".into(),
+        ]);
+        assert!(positional.contains("--name lead"), "{positional}");
+        assert!(positional.contains("<redacted len=9 hash="), "{positional}");
+        assert!(!positional.contains("SECRET"), "{positional}");
+    }
+
+    #[test]
+    fn redact_argv_redacts_send_and_broadcast_messages() {
+        let send = redact_argv(&[
+            "worker".into(), "send".into(), "reviewer".into(),
+            "hello".into(), "secret world".into(),
+        ]);
+        assert!(send.contains("send reviewer"), "{send}");
+        assert!(send.contains("<redacted len=18 hash="), "{send}");
+        assert!(!send.contains("secret"), "{send}");
+        assert!(!send.contains("hello"), "{send}");
+
+        // A `-` token after the worker name is send payload, not an option.
+        let flag_payload = redact_argv(&["worker".into(), "send".into(), "reviewer".into(), "--help".into()]);
+        assert!(!flag_payload.contains("--help"), "{flag_payload}");
+
+        let broadcast = redact_argv(&[
+            "worker".into(), "broadcast".into(), "--objective".into(), "team-x".into(),
+            "hello".into(), "secret".into(),
+        ]);
+        assert!(broadcast.contains("--objective team-x"), "{broadcast}");
+        assert!(broadcast.contains("<redacted len=12 hash="), "{broadcast}");
+        assert!(!broadcast.contains("secret"), "{broadcast}");
+    }
+
+    #[test]
+    fn redact_argv_redacts_feedback_and_result_text() {
+        let feedback = redact_argv(&[
+            "feedback".into(), "report".into(),
+            "--feedback=oopssecret".into(), "--context".into(), "ctxsecret".into(),
+        ]);
+        assert!(feedback.contains("--feedback=<redacted"), "{feedback}");
+        assert!(feedback.contains("--context <redacted"), "{feedback}");
+        assert!(!feedback.contains("oopssecret"), "{feedback}");
+        assert!(!feedback.contains("ctxsecret"), "{feedback}");
+
+        let result = redact_argv(&[
+            "worker".into(), "submit-result".into(),
+            "--summary".into(), "secret summary".into(),
+            "--files".into(), "a.rs,b.rs".into(),
+        ]);
+        assert!(result.contains("--files a.rs,b.rs"), "{result}");
+        assert!(!result.contains("secret summary"), "{result}");
+
+        let objective = redact_argv(&[
+            "objective".into(), "write".into(), "goal-name".into(),
+            "SECRET".into(), "words".into(),
+        ]);
+        assert!(objective.contains("write goal-name"), "{objective}");
+        assert!(!objective.contains("SECRET"), "{objective}");
+    }
+
 }

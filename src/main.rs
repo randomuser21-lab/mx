@@ -78,8 +78,12 @@ fn main() {
         .collect();
     // One history line per invocation: the audit trail of every tool launched
     // through mx, in every project. The matching `exit` line carries the code
-    // and duration, so a report can pair a call with its outcome.
-    log::history("call", &args.join(" "));
+    // and duration, so a report can pair a call with its outcome. Free-text
+    // argv values (a `--task` brief, a sent message, feedback text) are
+    // redacted to length+hash by `redact_argv` (LOG-02): the history is a
+    // long-lived cross-project file and must not persist pasted tasks or
+    // secrets that happened to ride in argv.
+    log::history("call", &log::redact_argv(&args));
     match cli::run(&args) {
         Ok(code) => {
             log::history(
