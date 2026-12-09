@@ -13,7 +13,6 @@ use std::collections::HashSet;
 /// the parent name once per ancestor per visible row, on every frame. One
 /// `u32` per worker answers both, and the name map that builds it is a
 /// scratch dropped before the cache is stored.
-#[derive(Default)]
 pub(crate) struct TreeIndex {
     /// Parent's position in `workers`, or `None` for a root, an orphan whose
     /// parent is not in the list, and anything past the depth limit.
@@ -21,11 +20,62 @@ pub(crate) struct TreeIndex {
     /// `false` when the worker has a later sibling, so its ancestor's guide
     /// column must continue.
     pub(crate) last_child: Vec<bool>,
+    /// Fingerprint of the `(name, parent, objective)` sequence this index was
+    /// built for (DB-07). Length alone cannot tell a rebuilt cache from one
+    /// left behind by a same-length inline replacement in `actions.rs`, so
+    /// validity is this fingerprint plus the length — recomputed over the
+    /// current list, with no allocation.
+    sig: u64,
+}
+
+/// FNV-1a offset basis: the fingerprint of an empty list, and `TreeIndex`'s
+/// default signature so a default-constructed (empty) index validates
+/// against an empty list.
+const SIG_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const SIG_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+impl Default for TreeIndex {
+    fn default() -> Self {
+        TreeIndex {
+            parent: Vec::new(),
+            last_child: Vec::new(),
+            sig: SIG_OFFSET,
+        }
+    }
+}
+
+fn mix_sig(sig: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *sig ^= u64::from(b);
+        *sig = sig.wrapping_mul(SIG_PRIME);
+    }
+}
+
+/// Fingerprint of everything the cache depends on: each worker's name,
+/// parent and objective, in list order, length-prefixed per field so a
+/// field boundary cannot be smuggled across workers.
+fn tree_fingerprint(workers: &[Worker]) -> u64 {
+    let mut sig = SIG_OFFSET;
+    for w in workers {
+        for field in [&*w.name, &*w.parent, &*w.objective] {
+            mix_sig(&mut sig, &(field.len() as u64).to_le_bytes());
+            mix_sig(&mut sig, field.as_bytes());
+            mix_sig(&mut sig, &[0xff]);
+        }
+    }
+    sig
 }
 
 impl TreeIndex {
-    pub(crate) fn len(&self) -> usize {
-        self.last_child.len()
+    /// Whether this index was built for exactly `workers` (DB-07): same
+    /// length *and* same fingerprint. A same-length replacement that
+    /// changed a name, a parent or an objective therefore misses, even
+    /// though the old length-only check passed and served stale guides
+    /// and a stale objective count until the next refresh.
+    pub(crate) fn is_valid_for(&self, workers: &[Worker]) -> bool {
+        self.parent.len() == workers.len()
+            && self.last_child.len() == workers.len()
+            && self.sig == tree_fingerprint(workers)
     }
 
     fn parent_of(&self, worker: usize) -> Option<usize> {
@@ -92,7 +142,11 @@ pub(crate) fn build_tree_index(workers: &[Worker]) -> TreeIndex {
             last_child[i] = false;
         }
     }
-    TreeIndex { parent, last_child }
+    TreeIndex {
+        sig: tree_fingerprint(workers),
+        parent,
+        last_child,
+    }
 }
 
 /// Recompute the per-generation tree cache after `app.workers` changes. Called
@@ -114,9 +168,9 @@ pub(crate) fn rebuild_tree_cache(app: &mut App) {
 
 /// Distinct non-empty objective count: the cached figure when it matches the
 /// current list, recomputed otherwise (a list set without a refresh, as in
-/// tests).
+/// tests, or replaced inline at the same length — DB-07).
 pub(crate) fn objective_count(app: &App) -> usize {
-    if app.tree.len() == app.workers.len() {
+    if app.tree.is_valid_for(&app.workers) {
         app.objective_count
     } else {
         app.workers
@@ -221,4 +275,117 @@ pub(crate) fn tree_rows_filtered(
         |i| last_child.get(i).copied().unwrap_or(true),
         shown[start..end].iter().copied(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn test_worker(name: &str, parent: &str, objective: &str) -> Worker {
+        Worker {
+            name: name.into(),
+            harness: "omp".into(),
+            task: "task".into(),
+            dir: std::path::PathBuf::from("/tmp/project").into(),
+            session: format!("mx-{name}").into(),
+            created: 0,
+            updated: 0,
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: parent.into(),
+            depth: 0,
+            socket: "".into(),
+            mx_tools: None,
+            model: "".into(),
+            objective: objective.into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
+            idle: false,
+        }
+    }
+
+    fn test_app(workers: Vec<Worker>) -> App {
+        App {
+            root: std::path::PathBuf::from("/tmp/project"),
+            cfg: Config::default(),
+            workers,
+            selected: 0,
+            screen: super::super::Screen::Browse,
+            pane_activity: std::collections::HashMap::new(),
+            toast: None,
+            orchestrator: String::new(),
+            quit: false,
+            size: (100, 30),
+            filter: super::super::Field::new(""),
+            filtering: false,
+            log: Vec::new(),
+            log_scroll: 0,
+            feed: std::collections::HashMap::new(),
+            seen: std::collections::HashMap::new(),
+            results: std::collections::HashMap::new(),
+            input: false,
+            tree: TreeIndex::default(),
+            objective_count: 0,
+        }
+    }
+
+    #[test]
+    fn cached_index_is_valid_for_its_own_list_only() {
+        let workers = vec![
+            test_worker("root", "", "obj-a"),
+            test_worker("child", "root", "obj-a"),
+        ];
+        let index = build_tree_index(&workers);
+        assert!(index.is_valid_for(&workers));
+        // A default index validates against an empty list and nothing else.
+        assert!(TreeIndex::default().is_valid_for(&[]));
+        assert!(!TreeIndex::default().is_valid_for(&workers));
+    }
+
+    #[test]
+    fn same_length_replacement_is_detected_by_fingerprint() {
+        // DB-07: replacing a list at the SAME length (an inline
+        // `app.workers = …` in actions.rs) used to pass the length-only
+        // validity check and serve stale guides/objective counts. Any
+        // change to name, parent or objective must invalidate.
+        let workers = vec![
+            test_worker("root", "", "obj-a"),
+            test_worker("child", "root", "obj-a"),
+        ];
+        let index = build_tree_index(&workers);
+
+        let mut reparented = workers.clone();
+        reparented[1].parent = "".into();
+        assert!(!index.is_valid_for(&reparented), "parent change must miss");
+
+        let mut reobjective = workers.clone();
+        reobjective[1].objective = "obj-b".into();
+        assert!(!index.is_valid_for(&reobjective), "objective change must miss");
+
+        let mut renamed = workers.clone();
+        renamed[1].name = "other".into();
+        assert!(!index.is_valid_for(&renamed), "name change must miss");
+
+        // Length still matters on its own.
+        let mut shorter = workers.clone();
+        shorter.pop();
+        assert!(!index.is_valid_for(&shorter));
+    }
+
+    #[test]
+    fn objective_count_recomputes_after_same_length_replacement() {
+        let mut app = test_app(vec![
+            test_worker("a", "", "obj-a"),
+            test_worker("b", "a", "obj-a"),
+        ]);
+        rebuild_tree_cache(&mut app);
+        assert_eq!(objective_count(&app), 1);
+        // Inline replacement, same length, no rebuild: the cached figure
+        // would be stale, so the count is recomputed.
+        app.workers[1].objective = "obj-b".into();
+        assert_eq!(objective_count(&app), 2);
+    }
 }

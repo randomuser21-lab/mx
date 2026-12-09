@@ -21,6 +21,7 @@ use crate::util::{display_safe, project_store_dir, push_display, state_home};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// One project and the workers that belong to it.
 pub(crate) struct Group {
@@ -272,6 +273,26 @@ fn exec_action(action: &Action) -> Result<i32, String> {
     Err(format!("cannot launch mx master action: {err}"))
 }
 
+/// How often the interactive master re-scans the global store on its own
+/// (DB-08), so a snapshot left open does not freeze at spawn time until
+/// the user thinks to press `r`. The dashboard re-reads its registry on
+/// the same 2 s cadence; master is a handful of projects, so a scan per
+/// period is the same order of work.
+const MASTER_RESCAN_PERIOD: Duration = Duration::from_secs(2);
+
+/// Whether the periodic re-scan is due at `now` (DB-08): equality counts,
+/// so the boundary tick is not starved by the throttle that read it.
+fn rescan_due(last_scan: Instant, now: Instant) -> bool {
+    now.duration_since(last_scan) >= MASTER_RESCAN_PERIOD
+}
+
+/// Whether the terminal size moved since `prev` in a way that invalidates
+/// the painted frame (DB-08): any change once a size has been seen. The
+/// first observation (`None`) paints a full frame anyway.
+fn resized(prev: Option<(usize, usize)>, now: (usize, usize)) -> bool {
+    prev.is_some_and(|p| p != now)
+}
+
 fn interactive() -> Result<i32, String> {
     let mut groups = scan();
     let mut rows: Vec<Row> = Vec::new();
@@ -302,10 +323,30 @@ fn interactive() -> Result<i32, String> {
     // redrawing the whole screen each keystroke.
     let mut painted: Option<tui::Frame> = None;
     let mut out = String::new();
+    // DB-08: geometry of the frame currently on screen, and when the
+    // snapshot was taken. A resize invalidates `painted` (a frame composed
+    // for the old geometry diffs away cells the terminal just revealed,
+    // and rows past a shrunken height are never blanked by the diff), so
+    // parity with the dashboard (`dashboard/draw.rs::resize`) is a full
+    // clear plus a dropped cache. The snapshot re-scans itself on the
+    // period above instead of only on `r`.
+    let mut last_size: Option<(usize, usize)> = None;
+    let mut last_scan = Instant::now();
 
     let result = (|| -> Result<i32, String> {
         loop {
             let (cols, height) = term.size();
+            if resized(last_size, (cols, height)) {
+                term.clear_screen()
+                    .map_err(|e| format!("cannot clear: {e}"))?;
+                painted = None;
+            }
+            last_size = Some((cols, height));
+            if rescan_due(last_scan, Instant::now()) {
+                groups = scan();
+                rebuild(&groups, &mut rows);
+                last_scan = Instant::now();
+            }
             let width = cols.max(20);
             let list_height = height.saturating_sub(2).max(1);
             let selected = rows
@@ -347,7 +388,7 @@ fn interactive() -> Result<i32, String> {
                         };
                     }
                 }
-                lines[height - 1] = fit("up/down move · enter open · r rescan · q quit", width);
+                lines[height - 1] = fit("up/down move · enter open · r rescan · q/Ctrl-C quit", width);
             }
             // Blank every row the body did not fill, so the frame always covers
             // what the previous one left behind.
@@ -379,10 +420,16 @@ fn interactive() -> Result<i32, String> {
             }
             for k in keys {
                 match k {
-                    Key::Char('q') | Key::Esc => return Ok(0),
+                    // DB-08: Ctrl-C quits cleanly like `q` (raw mode
+                    // delivers it as a key, not SIGINT); returning here
+                    // drops the rest of the batch un-dispatched and the
+                    // teardown below restores the terminal. The EOF/HUP
+                    // exit above (TUI-04) is untouched.
+                    Key::Char('q') | Key::Esc | Key::CtrlC => return Ok(0),
                     Key::Char('r') => {
                         groups = scan();
                         rebuild(&groups, &mut rows);
+                        last_scan = Instant::now();
                     }
                     Key::Up | Key::Char('k') => {
                         if selected > 0 {
@@ -439,5 +486,30 @@ mod tests {
         let dir = Path::new("/nonexistent-mx-probe/a/b");
         let store = Path::new("/nonexistent-mx-probe/store");
         assert_eq!(project_root(dir, store), dir);
+    }
+
+    #[test]
+    fn resize_only_invalidates_once_a_size_was_seen() {
+        // DB-08: the first frame paints in full anyway; every later move
+        // (grow or shrink, either axis) must clear + drop the cache.
+        assert!(!resized(None, (80, 24)));
+        assert!(!resized(Some((80, 24)), (80, 24)));
+        assert!(resized(Some((80, 24)), (81, 24)));
+        assert!(resized(Some((80, 24)), (80, 23)));
+        assert!(resized(Some((80, 24)), (120, 40)));
+    }
+
+    #[test]
+    fn rescan_is_due_at_the_period_not_before() {
+        // DB-08: the boundary tick is due (>=), just inside it is not, and
+        // a freshly taken scan is never immediately due again.
+        let now = Instant::now();
+        let at_bound = now.checked_sub(MASTER_RESCAN_PERIOD).unwrap();
+        let inside = now
+            .checked_sub(MASTER_RESCAN_PERIOD.checked_sub(Duration::from_millis(1)).unwrap())
+            .unwrap();
+        assert!(rescan_due(at_bound, now), "equality is due");
+        assert!(!rescan_due(inside, now));
+        assert!(!rescan_due(now, now));
     }
 }
