@@ -2398,3 +2398,606 @@ fn an_approve_timeout_past_u64_max_does_not_panic() {
     assert!(json.contains("\"name\":\"t\""), "{json}");
     assert!(json.contains("pending"), "{json}");
 }
+
+
+// ---------------------------------------------------------------------------
+// TST-02b / TST-02c (Phase 1, slug tst02bc-matrix) — matrix tests coding the
+// frozen SPEC-01 target (docs/correction-spec-transitions.md) and the
+// TST-02b/02c lines of CORRECTION-PLAN.md. Tests only: no production code.
+//
+// Per-test status on integ/correction (base of this branch), 2026 audit:
+//   GREEN today  — current code already matches the pinned matrix cell;
+//                  the test closes a coverage hole (twin / sidecar / refresh
+//                  cell that no test reached before).
+//   RED today    — the cell is the *target*: it fails until the named fix
+//                  lands, for the reason stated on the test. A red here is
+//                  the acceptance signal, not a broken test.
+// Missing-knob note (TST-01 not merged when these were written): the fake
+// tmux in tests/common/mod.rs honours MX_FAKE_PANE_DEAD only on the
+// single-target `list-panes -F #{pane_dead}` query (common/mod.rs:80-83);
+// the `-a` sweep branch behind `panes_state` (common/mod.rs:72-79) always
+// reports dead=0. tst02_refresh_dead_pane_in_sweep_reads_exited therefore
+// uses MX_FAKE_PANE_DEAD, the closest existing mechanism, and stays red
+// until TST-01 extends that knob to the sweep branch.
+
+/// Locate the on-disk record for `name` (mx saves with a space after the
+/// colon, `write_record` fixtures without; compare space-free).
+fn tst02_record_path(p: &Project, name: &str) -> std::path::PathBuf {
+    let needle = format!("\"name\":\"{name}\"");
+    for entry in fs::read_dir(p.dir.join(".mx/workers")).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        if text.replace(' ', "").contains(&needle) {
+            return path;
+        }
+    }
+    panic!("no worker record for {name}");
+}
+
+/// Byte span of the value of the first `"status"` key in a record text.
+fn tst02_status_value_span(text: &str) -> (usize, usize) {
+    let key = text.find("\"status\"").expect("status key in record");
+    let after_key = key + "\"status\"".len();
+    let open = after_key + text[after_key..].find('"').expect("status value");
+    let start = open + 1;
+    let end = start + text[start..].find('"').expect("status value end");
+    (start, end)
+}
+
+fn tst02_disk_status(p: &Project, name: &str) -> String {
+    let text = fs::read_to_string(tst02_record_path(p, name)).unwrap();
+    let (start, end) = tst02_status_value_span(&text);
+    text[start..end].to_string()
+}
+
+/// Hand-edit a record's persisted status, the way a record edited outside
+/// mx can carry values the CLI refuses to write (`exited`, `denied`, ...).
+fn tst02_set_disk_status(p: &Project, name: &str, status: &str) {
+    let path = tst02_record_path(p, name);
+    let text = fs::read_to_string(&path).unwrap();
+    let (start, end) = tst02_status_value_span(&text);
+    let mut edited = text[..start].to_string();
+    edited.push_str(status);
+    edited.push_str(&text[end..]);
+    fs::write(path, edited).unwrap();
+}
+
+/// The `status` `list --json` reports for `name` (post-refresh label).
+fn tst02_listed_status(json: &str, name: &str) -> String {
+    let needle = format!("\"name\":\"{name}\"");
+    let at = json
+        .find(&needle)
+        .unwrap_or_else(|| panic!("{name} missing from list json: {json}"));
+    let rest = &json[at..];
+    let key = rest.find("\"status\":\"").expect("status in list json");
+    let start = key + "\"status\":\"".len();
+    let end = start + rest[start..].find('"').expect("status value end");
+    rest[start..end].to_string()
+}
+
+/// The approval-deadline sidecar: `.mx/approvals/NAME` in local state mode
+/// (`src/worker/approve.rs:94-96`, `project_state_dir` local arm).
+fn tst02_sidecar(p: &Project, name: &str) -> std::path::PathBuf {
+    p.dir.join(".mx/approvals").join(name)
+}
+
+fn tst02_add_general_config(p: &Project, line: &str) {
+    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
+    let cfg = cfg.replacen("[general]\n", &format!("[general]\n{line}\n"), 1);
+    fs::write(p.dir.join(".mx/config.toml"), cfg).unwrap();
+}
+
+/// Snapshot of `list --json` statuses for the given names, in order.
+fn tst02_listed_statuses(p: &Project, names: &[&str]) -> Vec<String> {
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    names.iter().map(|n| tst02_listed_status(&json, n)).collect()
+}
+
+/// TST-02b — a dead pane in the sweep reads `exited`, from both live
+/// sources (`running`, `waiting`): SPEC-01 Refresh column, refresh.rs:121-124.
+/// RED today (missing knob, not an LC deviation): MX_FAKE_PANE_DEAD is not
+/// honoured by the fake's `-a` sweep (dead hardcoded 0), so the sweep still
+/// sees a live pane. Turns green when TST-01 extends the knob to the sweep
+/// branch; no LC change is needed for this cell.
+#[test]
+fn tst02_refresh_dead_pane_in_sweep_reads_exited() {
+    let p = Project::new("tst02-refresh-deadpane");
+    write_config(&p.dir);
+    spawn_one(&p, "deadpane");
+    spawn_one(&p, "deadwait");
+    let (ok, _, err) = p.run(&["worker", "status", "deadwait", "waiting"]);
+    assert!(ok, "{err}");
+    // Precondition: both sessions exist, so the sweep sees them present
+    // but dead — the `!pane_live` arm, not the absent-session arm.
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(sessions.contains("mx-deadpane"), "{sessions}");
+    assert!(sessions.contains("mx-deadwait"), "{sessions}");
+
+    let dead = [("MX_FAKE_PANE_DEAD", "1")];
+    let (ok, json, err) = p.run_env(&["worker", "list", "--json"], &dead);
+    assert!(ok, "{err}");
+    assert_eq!(tst02_listed_status(&json, "deadpane"), "exited", "{json}");
+    assert_eq!(tst02_listed_status(&json, "deadwait"), "exited", "{json}");
+}
+
+/// TST-02b — a persisted `exited` record whose pane is alive reads
+/// `waiting` (refresh.rs:125-127, SPEC-01 Refresh `exited → waiting`).
+/// `exited` is synthetic and never persisted by mx itself, so it is
+/// hand-edited onto the disk record (record_io accepts any status string).
+/// GREEN today.
+#[test]
+fn tst02_refresh_exited_record_with_live_pane_reads_waiting() {
+    let p = Project::new("tst02-refresh-exited-live");
+    write_config(&p.dir);
+    spawn_one(&p, "revived");
+    tst02_set_disk_status(&p, "revived", "exited");
+    assert_eq!(tst02_disk_status(&p, "revived"), "exited");
+
+    assert_eq!(
+        tst02_listed_statuses(&p, &["revived"]),
+        ["waiting".to_string()]
+    );
+    // Refresh mutates only the in-memory snapshot: the disk record still
+    // carries the hand-edited `exited` after the pass.
+    assert_eq!(tst02_disk_status(&p, "revived"), "exited");
+}
+
+/// TST-02b — every terminal status survives an absent session unchanged
+/// under refresh: done/error/paused/denied/killed stay as persisted
+/// (refresh.rs:114-116 guards `!is_terminal_status`; SPEC-01 Refresh `id`
+/// for terminal rows). `restart.rs:240-248` restore skipping them is
+/// already pinned elsewhere; the refresh cell was not. GREEN today.
+/// A `running` control proves the pass ran: absent session ⇒ `exited`.
+#[test]
+fn tst02_refresh_terminal_statuses_survive_an_absent_session() {
+    let p = Project::new("tst02-refresh-terminals");
+    write_config(&p.dir);
+    let cases = [
+        ("gone-done", "done"),
+        ("gone-error", "error"),
+        ("gone-paused", "paused"),
+        ("gone-denied", "denied"),
+        ("gone-killed", "killed"),
+        ("gone-running", "running"),
+    ];
+    for (name, status) in cases {
+        write_record(
+            &p.dir,
+            &format!("{name}.json"),
+            name,
+            &format!("mx-{name}"),
+            "claude",
+            status,
+            "x",
+            "",
+        );
+    }
+    // No session survives the reboot: the fake state file is empty, so
+    // every record takes the absent-session arm of the sweep.
+    fs::write(p.dir.join("sessions"), "").unwrap();
+
+    let listed = tst02_listed_statuses(
+        &p,
+        &[
+            "gone-done",
+            "gone-error",
+            "gone-paused",
+            "gone-denied",
+            "gone-killed",
+            "gone-running",
+        ],
+    );
+    assert_eq!(
+        listed,
+        [
+            "done".to_string(),
+            "error".to_string(),
+            "paused".to_string(),
+            "denied".to_string(),
+            "killed".to_string(),
+            "exited".to_string(),
+        ]
+    );
+}
+
+/// TST-02b — sending to a `paused`/`error` worker whose pane is alive
+/// delivers the text but does not revive the record: send_as only poses
+/// `running` from non-terminal statuses (worker/status.rs:143-149,
+/// SPEC-01 Send `id` for terminal rows). GREEN today.
+#[test]
+fn tst02_send_to_paused_and_error_live_workers_does_not_revive_them() {
+    let p = Project::new("tst02-send-terminal");
+    write_config(&p.dir);
+    spawn_one(&p, "sendpaused");
+    spawn_one(&p, "senderror");
+    let (ok, _, err) = p.run(&["worker", "status", "sendpaused", "paused"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "status", "senderror", "error"]);
+    assert!(ok, "{err}");
+
+    for (name, settled) in [("sendpaused", "paused"), ("senderror", "error")] {
+        let before = p.logged();
+        let (ok, _, err) = p.run(&["worker", "send", name, "ping"]);
+        assert!(ok, "send to live {settled} worker must deliver: {err}");
+        let after = p.logged();
+        assert!(
+            after.len() > before.len() && after[before.len()..].contains(&format!("=mx-{name}:")),
+            "send-keys never targeted {name}: {after}"
+        );
+        assert_eq!(
+            tst02_disk_status(&p, name),
+            settled,
+            "send revived a {settled} worker on disk"
+        );
+        assert_eq!(
+            tst02_listed_statuses(&p, &[name]),
+            [settled.to_string()],
+            "send revived a {settled} worker in list"
+        );
+    }
+}
+
+/// TST-02c — `deny` of a non-pending worker is refused (approve.rs:70-76,
+/// the untested twin of the approve guard at :20-26). Covers a live
+/// `running` worker, a terminal `done` worker, and re-denying an already
+/// `denied` record; statuses are untouched. GREEN today.
+#[test]
+fn tst02_deny_refuses_a_worker_who_is_not_pending() {
+    let p = Project::new("tst02-deny-nonpending");
+    write_config(&p.dir);
+    spawn_one(&p, "denyrun");
+    spawn_one(&p, "denydone");
+    let (ok, _, err) = p.run(&["worker", "status", "denydone", "done"]);
+    assert!(ok, "{err}");
+
+    for name in ["denyrun", "denydone"] {
+        let (ok, _, err) = p.run(&["worker", "deny", name, "too late"]);
+        assert!(!ok, "deny of non-pending {name} must be refused");
+        assert!(
+            err.contains("only a pending worker can be denied"),
+            "{err}"
+        );
+    }
+    assert_eq!(
+        tst02_listed_statuses(&p, &["denyrun", "denydone"]),
+        ["running".to_string(), "done".to_string()]
+    );
+
+    // Re-denying a denied record is the same refusal, not a second deny.
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "denyagain", "--approve", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "deny", "denyagain", "no"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "deny", "denyagain", "again"]);
+    assert!(!ok, "a denied worker cannot be denied again");
+    assert!(err.contains("only a pending worker can be denied"), "{err}");
+    assert_eq!(
+        tst02_listed_statuses(&p, &["denyagain"]),
+        ["denied".to_string()]
+    );
+}
+
+/// TST-02c — a successful approve removes the deadline sidecar
+/// (approve.rs:48). File assertion, not just status. GREEN today.
+#[test]
+fn tst02_approve_removes_the_deadline_sidecar() {
+    let p = Project::new("tst02-approve-sidecar");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "sideok",
+        "--approve",
+        "--approve-timeout",
+        "3600",
+        "--task",
+        "x",
+    ]);
+    assert!(ok, "{err}");
+    let sidecar = tst02_sidecar(&p, "sideok");
+    let deadline: u64 = fs::read_to_string(&sidecar)
+        .expect("pending spawn with a timeout writes the sidecar")
+        .trim()
+        .parse()
+        .expect("sidecar holds one decimal deadline");
+    assert!(deadline > epoch_secs(), "deadline {deadline} already past");
+
+    let (ok, _, err) = p.run(&["worker", "approve", "sideok"]);
+    assert!(ok, "{err}");
+    assert!(!sidecar.exists(), "approve left the deadline sidecar behind");
+    assert_eq!(
+        tst02_listed_statuses(&p, &["sideok"]),
+        ["running".to_string()]
+    );
+}
+
+/// TST-02c — deny removes the deadline sidecar (approve.rs:84).
+/// GREEN today.
+#[test]
+fn tst02_deny_removes_the_deadline_sidecar() {
+    let p = Project::new("tst02-deny-sidecar");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "sideno",
+        "--approve",
+        "--approve-timeout",
+        "3600",
+        "--task",
+        "x",
+    ]);
+    assert!(ok, "{err}");
+    let sidecar = tst02_sidecar(&p, "sideno");
+    assert!(sidecar.exists(), "pending spawn must write the sidecar");
+
+    let (ok, _, err) = p.run(&["worker", "deny", "sideno", "no"]);
+    assert!(ok, "{err}");
+    assert!(!sidecar.exists(), "deny left the deadline sidecar behind");
+    assert_eq!(
+        tst02_listed_statuses(&p, &["sideno"]),
+        ["denied".to_string()]
+    );
+}
+
+/// TST-02c — an approve that fails to launch restores the deadline
+/// sidecar byte-for-byte, alongside the pending record (approve.rs:46
+/// capture, :55 restore). The record half is already pinned by
+/// `approve_that_fails_to_launch_keeps_the_pending_record`; the sidecar
+/// half was not. GREEN today.
+#[test]
+fn tst02_failed_approve_restores_the_deadline_sidecar() {
+    let p = Project::new("tst02-approve-fail-sidecar");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "sidefail",
+        "--approve",
+        "--approve-timeout",
+        "3600",
+        "--task",
+        "x",
+    ]);
+    assert!(ok, "{err}");
+    let sidecar = tst02_sidecar(&p, "sidefail");
+    let original = fs::read_to_string(&sidecar).expect("sidecar written at spawn");
+
+    let dead = [("MX_FAKE_PANE_DEAD", "1")];
+    let (ok, _, err) = p.run_env(&["worker", "approve", "sidefail"], &dead);
+    assert!(!ok, "approve of an instantly-exiting harness must fail");
+    assert!(err.contains("harness exited immediately"), "{err}");
+
+    assert_eq!(
+        fs::read_to_string(&sidecar).expect("failed approve restores the sidecar"),
+        original,
+        "restored sidecar differs from the spawn-time deadline"
+    );
+    assert_eq!(
+        tst02_listed_statuses(&p, &["sidefail"]),
+        ["pending".to_string()]
+    );
+}
+
+/// TST-02c — sweep fallback with no sidecar: approve.rs:134-137 derives
+/// the deadline from `updated + general.approve_timeout_secs` when the
+/// sidecar is absent. Expired fallback denies (and the sidecar stays
+/// absent); a future fallback keeps the request pending. The valid-
+/// sidecar path is already pinned by `a_denied_worker_keeps_its_record…`.
+/// GREEN today.
+#[test]
+fn tst02_sweep_uses_the_config_fallback_when_the_sidecar_is_absent() {
+    // Expired fallback: 1 s, deleted sidecar, wait past `updated + 1`.
+    let p = Project::new("tst02-sweep-fallback-expired");
+    write_config(&p.dir);
+    tst02_add_general_config(&p, "approve_timeout_secs = 1");
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "fallbackgone", "--approve", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let sidecar = tst02_sidecar(&p, "fallbackgone");
+    assert!(sidecar.exists(), "config timeout writes a sidecar at spawn");
+    fs::remove_file(&sidecar).unwrap();
+    assert!(!sidecar.exists());
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(
+        tst02_listed_statuses(&p, &["fallbackgone"]),
+        ["denied".to_string()],
+        "config fallback must deny once updated+fallback has passed"
+    );
+    assert!(!sidecar.exists(), "sweep deny must not recreate the sidecar");
+
+    // Future fallback: 3600 s, deleted sidecar, request stays pending.
+    let p = Project::new("tst02-sweep-fallback-future");
+    write_config(&p.dir);
+    tst02_add_general_config(&p, "approve_timeout_secs = 3600");
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "fallbackkept", "--approve", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let sidecar = tst02_sidecar(&p, "fallbackkept");
+    fs::remove_file(&sidecar).unwrap();
+    assert_eq!(
+        tst02_listed_statuses(&p, &["fallbackkept"]),
+        ["pending".to_string()],
+        "a future config fallback must not deny early"
+    );
+    assert!(!sidecar.exists());
+}
+
+/// TST-02c — a malformed sidecar parses as absent (approve.rs:113-117),
+/// so the sweep falls back to the config exactly like a missing file:
+/// expired fallback denies and removes the malformed sidecar (:161);
+/// with no config fallback (`fallback == 0`, :136) the request is left
+/// pending however malformed the bytes. GREEN today.
+#[test]
+fn tst02_sweep_treats_a_malformed_sidecar_as_absent() {
+    let p = Project::new("tst02-sweep-malformed-expired");
+    write_config(&p.dir);
+    tst02_add_general_config(&p, "approve_timeout_secs = 1");
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "malformedgone", "--approve", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let sidecar = tst02_sidecar(&p, "malformedgone");
+    fs::write(&sidecar, "not-a-deadline\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(
+        tst02_listed_statuses(&p, &["malformedgone"]),
+        ["denied".to_string()],
+        "malformed sidecar must fall back to the expired config deadline"
+    );
+    assert!(!sidecar.exists(), "sweep deny removes the malformed sidecar");
+
+    let p = Project::new("tst02-sweep-malformed-nofallback");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "malformedkept",
+        "--approve",
+        "--approve-timeout",
+        "3600",
+        "--task",
+        "x",
+    ]);
+    assert!(ok, "{err}");
+    let sidecar = tst02_sidecar(&p, "malformedkept");
+    fs::write(&sidecar, "still-not-a-number").unwrap();
+    assert_eq!(
+        tst02_listed_statuses(&p, &["malformedkept"]),
+        ["pending".to_string()],
+        "malformed sidecar with no config fallback must not deny"
+    );
+}
+
+/// TST-02c — `wait` on a `denied` worker finishes promptly (denied is
+/// finished, identity.rs:64-70): it returns in far less than its timeout
+/// with the worker under `finished:`, never burning the whole wait on a
+/// request that will never run. GREEN today.
+#[test]
+fn tst02_wait_on_a_denied_worker_finishes_promptly() {
+    let p = Project::new("tst02-wait-denied");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "waitdenied", "--approve", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    // An empty fake-server state file: a pending spawn never calls
+    // `new-session`, so without this the fake has no state file at all and
+    // its `list-panes -a` loop fails instead of reporting an empty server.
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let (ok, _, err) = p.run(&["worker", "deny", "waitdenied", "no"]);
+    assert!(ok, "{err}");
+
+    let started = std::time::Instant::now();
+    let (ok, out, err) = p.run(&["worker", "wait", "waitdenied", "--timeout", "15"]);
+    let elapsed = started.elapsed();
+    assert!(ok, "{err}\n{out}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "wait on denied took {elapsed:?} of a 15 s timeout: {out}"
+    );
+    assert!(out.contains("finished: waitdenied"), "{out}");
+    assert!(out.contains("waitdenied=denied"), "{out}");
+    assert!(out.contains("pending: none"), "{out}");
+}
+
+/// Spawn `mx` as a child (the `wait` under test) with the same scrubbed
+/// environment `Project::run_env` builds, without blocking on it.
+fn tst02_spawn_wait(p: &Project, args: &[&str]) -> std::process::Child {
+    let path = format!(
+        "{}:{}",
+        p.dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut command = Command::new(mx());
+    command.args(args).current_dir(&p.dir).env("PATH", path);
+    scrub_worker_env(&mut command);
+    command.env("MX_STATE_MODE", "local");
+    command.env("MX_STATE_HOME", p.dir.join("state-home"));
+    command.env("HOME", p.dir.join("test-home"));
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// TST-02c — `wait` on a `pending` (approval) worker must not return
+/// early: it stays blocked while the request awaits a decision, then
+/// unblocks when an approve lands mid-wait. The final report must not
+/// read `=pending` any more.
+///
+/// RED today (LC-05 target, wait.rs:115 calls refresh with `cfg = None`
+/// and :163-180 counts only live panes as pending, so a session-less
+/// `pending` record exits the loop on the first tick with the misleading
+/// `finished: none pending: none … =pending`). Green when LC-05 makes
+/// wait approval-aware: whether it then returns at the approve itself
+/// (status `running`) or tracks the approved worker to completion
+/// (status `done`, driven right after the approve below) is accepted —
+/// the pin is "no premature return, unblocks after mid-wait approval".
+#[test]
+fn tst02_wait_on_pending_blocks_until_mid_wait_approval() {
+    let p = Project::new("tst02-wait-pending-midwait");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "waitpending", "--approve", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    // Empty fake-server state file, as in the denied-wait test above: the
+    // wait loop must reach the pending logic, not a fake transport error.
+    fs::write(p.dir.join("sessions"), "").unwrap();
+
+    let mut child = tst02_spawn_wait(
+        &p,
+        &["worker", "wait", "waitpending", "--timeout", "20"],
+    );
+    // Give the wait several ticks: a correct wait is still blocked on the
+    // undecided request; today's wait has already exited by now.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let alive_before_approve = child.try_wait().unwrap().is_none();
+
+    let (ok, _, err) = p.run(&["worker", "approve", "waitpending"]);
+    assert!(ok, "mid-wait approve failed: {err}");
+    // Drive the approved worker to a reported status so a wait that
+    // tracks execution (rather than returning at the approve) finishes.
+    let (ok, _, err) = p.run(&["worker", "status", "waitpending", "done"]);
+    assert!(ok, "{err}");
+
+    let collecting = std::time::Instant::now();
+    let output = child.wait_with_output().unwrap();
+    let collect_elapsed = collecting.elapsed();
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    let err_out = String::from_utf8_lossy(&output.stderr).to_string();
+
+    assert!(
+        alive_before_approve,
+        "wait returned before the mid-wait approve (LC-05): status={} out={out} err={err_out}",
+        output.status
+    );
+    assert!(output.status.success(), "{err_out}\n{out}");
+    assert!(
+        collect_elapsed < std::time::Duration::from_secs(10),
+        "wait did not unblock promptly after the approve: {out}"
+    );
+    assert!(
+        !out.contains("waitpending=pending"),
+        "final report still reads pending after approval: {out}"
+    );
+    assert!(
+        out.contains("waitpending=running") || out.contains("waitpending=done"),
+        "final report does not show the approved worker past pending: {out}"
+    );
+}
