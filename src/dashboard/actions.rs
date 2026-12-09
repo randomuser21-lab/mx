@@ -467,6 +467,28 @@ fn input_loop(rx: Receiver<InputJob>, tx: Sender<Completion>) {
     }
 }
 
+/// Replace `app.workers` with a completion's list (DB-07): preserve the
+/// selection by worker identity (the selected *name* is re-located in the
+/// new list, instead of the old index silently landing on whoever now
+/// sits there), then rebuild the tree cache for the new generation.
+/// Without the rebuild a same-length replacement kept serving the old
+/// list's guides and objective count until the next refresh pass — the
+/// length-only validity check in `tui` could not tell the lists apart
+/// (it is now fingerprint-checked there as a second line of defence).
+/// When the selected worker is gone the index is left for
+/// `rebuild_tree_cache`'s snap/clamp to settle.
+fn replace_workers(app: &mut App, list: Vec<Worker>) {
+    let selected_name: Option<Box<str>> =
+        app.workers.get(app.selected).map(|w| w.name.clone());
+    app.workers = list;
+    if let Some(name) = selected_name.as_deref() {
+        if let Some(pos) = app.workers.iter().position(|w| &*w.name == name) {
+            app.selected = pos;
+        }
+    }
+    tui::rebuild_tree_cache(app);
+}
+
 /// Apply one lifecycle completion to `App`, in memory only, in the same
 /// order the old synchronous handler applied its inline result (result
 /// toast first, then the list read that followed it, then selection
@@ -491,7 +513,7 @@ fn apply_lifecycle(app: &mut App, outcome: LifecycleOutcome) -> bool {
                 if let Some(list) = list {
                     match list {
                         Ok(list) => {
-                            app.workers = list;
+                            replace_workers(app, list);
                             replaced = true;
                         }
                         Err(e) => {
@@ -589,7 +611,7 @@ fn apply_lifecycle(app: &mut App, outcome: LifecycleOutcome) -> bool {
 fn apply_plain_list(app: &mut App, list: Result<Vec<Worker>, String>) -> bool {
     match list {
         Ok(list) => {
-            app.workers = list;
+            replace_workers(app, list);
             true
         }
         Err(e) => {
@@ -618,7 +640,7 @@ fn apply_refreshed_list(
         app.toast = Some((warning, now_secs()));
     }
     app.pane_activity = refreshed.activity;
-    app.workers = refreshed.workers;
+    replace_workers(app, refreshed.workers);
     if clamp_selection && app.selected >= app.workers.len() && !app.workers.is_empty() {
         app.selected = app.workers.len() - 1;
     }
@@ -1254,5 +1276,37 @@ mod tests {
             Some("input: no session")
         );
         assert_eq!(jobs.input_outstanding, 0);
+    }
+
+    #[test]
+    fn inline_list_replacement_rebuilds_cache_and_keeps_selection_by_name() {
+        // DB-07: a lifecycle completion replaces the list inline, at the
+        // same length. The tree cache/objective count must be rebuilt for
+        // the new generation (guides reflect the new parents/objectives),
+        // and the selection must follow the same worker by name, not stay
+        // glued to the old index.
+        let mut child = worker_named("child");
+        child.parent = "root".into();
+        let mut app = test_app(vec![worker_named("root"), child.clone()]);
+        app.selected = 1;
+        tui::rebuild_tree_cache(&mut app);
+        let rows = tui::tree_rows(&app.tree, 0..2);
+        assert_eq!(rows[1].depth, 1, "child starts nested");
+
+        let mut reparented = worker_named("child");
+        reparented.parent = "".into();
+        reparented.objective = "team-b".into();
+        // Reordered same-length replacement: child first, now a root.
+        let replaced = apply_plain_list(&mut app, Ok(vec![reparented, worker_named("root")]));
+        assert!(replaced);
+        assert_eq!(app.selected, 0, "selection followed `child` to its new index");
+        assert_eq!(&*app.workers[app.selected].name, "child");
+        let rows = tui::tree_rows(&app.tree, 0..2);
+        assert_eq!(rows[0].depth, 0, "guides rebuilt for the reparented list");
+        assert!(
+            app.tree.is_valid_for(&app.workers),
+            "cache rebuilt for the replacement generation"
+        );
+        assert_eq!(tui::objective_count(&app), 1, "objective count rebuilt, not stale");
     }
 }

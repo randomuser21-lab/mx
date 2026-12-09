@@ -227,6 +227,59 @@ fn merge_results(
     retained
 }
 
+/// Whether two worker lists are, for everything the dashboard draws and
+/// filters by, the same list (DB-07). The old predicate compared only
+/// `name`/`status`/`updated`, so a pass that changed only a worker's
+/// `task` (its row sub-line and filter text), harness, parent guides or
+/// objective still counted as idle and the refresh cadence backed off
+/// to 10 s / 30 s around a visibly changed screen. Fields that move on
+/// every pass by construction (the pane-output age) are deliberately
+/// absent: comparing them would never let the cadence back off at all.
+fn workers_unchanged(
+    old: &[crate::registry::Worker],
+    new: &[crate::registry::Worker],
+) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new.iter()).all(|(a, b)| {
+            a.name == b.name
+                && a.status == b.status
+                && a.updated == b.updated
+                && a.task == b.task
+                && a.harness == b.harness
+                && a.parent == b.parent
+                && a.objective == b.objective
+        })
+}
+
+/// Whether a pass's channel counts match what the dashboard already
+/// shows (DB-07): the unread badge is `feed - seen` at paint time, so a
+/// count that moved is a visible change even when every record field
+/// stayed put. `grew` is transient; `lines` is the figure on screen.
+fn feed_unchanged(
+    shown: &std::collections::HashMap<String, u64>,
+    feed: &[crate::feed::Feed],
+) -> bool {
+    shown.len() == feed.len()
+        && feed
+            .iter()
+            .all(|entry| shown.get(&*entry.name) == Some(&entry.lines))
+}
+
+/// Whether merging `incoming` would change the retained result heads
+/// (DB-07): a head dropped because its worker left the live list, or an
+/// incoming head that is new or different. An incoming head identical
+/// to the retained one is not a change.
+fn results_changed(
+    retained: &std::collections::HashMap<String, ResultHead>,
+    live: &std::collections::HashSet<&str>,
+    incoming: &[(String, ResultHead)],
+) -> bool {
+    retained.keys().any(|name| !live.contains(name.as_str()))
+        || incoming
+            .iter()
+            .any(|(name, head)| retained.get(name) != Some(head))
+}
+
 /// Spawn one refresh helper thread and its channels. Extracted from
 /// `RefreshThread::start` so a dead helper can be replaced by the same
 /// construction (DB-02) instead of only ever being spawned once.
@@ -456,6 +509,11 @@ impl RefreshThread {
             let mut inner = self.lock_inner();
             let recycle = inner.recycle_tx.clone();
             let mut apply = |outcome: Outcome| {
+                // Only a real change repaints (DB-07): an unchanged pass
+                // leaves `dirty` alone instead of forcing a full recompose
+                // every 2 s around an idle screen. A warning or an error
+                // toasts, which is a change.
+                let mut outcome_dirty = false;
                 match outcome {
                     Outcome::Pass(outcome) => {
                         // A pass means no pass is in flight any more.
@@ -465,20 +523,34 @@ impl RefreshThread {
                                 if let Some(warning) = refresh.warning {
                                     log::warning("dashboard", &warning);
                                     app.toast = Some((warning, now_secs()));
+                                    outcome_dirty = true;
                                 }
+                                // Selection by identity (DB-07): remember
+                                // WHICH worker is selected before the swap,
+                                // so a refresh that reorders or inserts
+                                // rows does not silently move the cursor
+                                // onto a different worker. `selected` stays
+                                // an index into `workers`; it is re-derived
+                                // from the name after the swap.
+                                let selected_name: Option<Box<str>> =
+                                    app.workers.get(app.selected).map(|w| w.name.clone());
                                 // Hand the outgoing list to the refresher: it reuses
                                 // every record whose file it has not touched, so a
                                 // steady-state refresh allocates no worker strings.
                                 let old = std::mem::replace(&mut app.workers, refresh.workers);
                                 // Judged before the handoff below moves `old` into
-                                // the recycle channel: a pass that changed nothing
-                                // is one more reason to believe the screen is idle.
-                                let unchanged = app.workers.len() == old.len()
-                                    && app.workers.iter().zip(old.iter()).all(|(a, b)| {
-                                        a.name == b.name
-                                            && a.status == b.status
-                                            && a.updated == b.updated
-                                    });
+                                // the recycle channel, and before `feed` /
+                                // `activity` / `results` are absorbed below:
+                                // a pass that changed nothing the dashboard
+                                // draws — records (incl. task), channel
+                                // counts, pane activity or result heads —
+                                // is one more reason to believe the screen
+                                // is idle (DB-07). Judging only the records
+                                // backed the cadence off around a changed
+                                // badge, preview clock or result line.
+                                let unchanged = workers_unchanged(&old, &app.workers)
+                                    && feed_unchanged(&app.feed, &refresh.feed)
+                                    && app.pane_activity == refresh.activity;
                                 if !old.is_empty() {
                                     if let Some(recycle) = recycle.as_ref() {
                                         let _ = recycle.try_send(registry::Listing {
@@ -493,6 +565,13 @@ impl RefreshThread {
                                     }
                                 }
                                 tick.held_pass = refresh.pass;
+                                if let Some(name) = selected_name.as_deref() {
+                                    if let Some(pos) =
+                                        app.workers.iter().position(|w| &*w.name == name)
+                                    {
+                                        app.selected = pos;
+                                    }
+                                }
                                 app.pane_activity = refresh.activity;
                                 // Counts arrive with the list they describe: a
                                 // badge is a subtraction between these two maps,
@@ -511,11 +590,14 @@ impl RefreshThread {
                                 // live list are dropped.
                                 let live: std::collections::HashSet<&str> =
                                     app.workers.iter().map(|w| &*w.name).collect();
+                                let heads_changed =
+                                    results_changed(&app.results, &live, &refresh.results);
                                 app.results = merge_results(
                                     std::mem::take(&mut app.results),
                                     &live,
                                     refresh.results,
                                 );
+                                let unchanged = unchanged && !heads_changed;
                                 // The first change snaps the cadence back to the
                                 // 2 s figure.
                                 tick.idle_passes = if unchanged {
@@ -523,15 +605,19 @@ impl RefreshThread {
                                 } else {
                                     0
                                 };
+                                outcome_dirty |= !unchanged;
                             }
                             Err(e) => {
                                 log::error("dashboard refresh", &e);
                                 app.toast = Some((e, now_secs()));
+                                outcome_dirty = true;
                             }
                         }
                     }
                 }
-                tick.dirty = true;
+                if outcome_dirty {
+                    tick.dirty = true;
+                }
             };
             let end = drain_outcomes(&inner.result_rx, &mut apply);
             drop(apply);
@@ -920,4 +1006,157 @@ mod tests {
         assert!(read_result_head(&fifo).is_none());
     }
 
+    fn pass_outcome_feed_activity(
+        workers: Vec<crate::registry::Worker>,
+        feed: Vec<crate::feed::Feed>,
+        activity: std::collections::HashMap<String, u64>,
+        results: Vec<(String, ResultHead)>,
+    ) -> Outcome {
+        Outcome::Pass(Ok(tui::Refresh {
+            pass: 1,
+            workers,
+            warning: None,
+            feed,
+            activity,
+            results,
+        }))
+    }
+
+    fn feed_entry(name: &str, lines: u64) -> crate::feed::Feed {
+        crate::feed::Feed {
+            name: name.into(),
+            lines,
+            grew: false,
+        }
+    }
+
+    /// An app one pass away from idle backoff, displaying a known badge,
+    /// preview clock and result head for `w1`.
+    fn backed_off_app() -> (App, LoopState) {
+        let mut app = test_app(vec![worker_named("w1")]);
+        app.feed.insert("w1".to_string(), 3);
+        app.pane_activity.insert("mx-w1".to_string(), 42);
+        app.results.insert("w1".to_string(), head("same"));
+        let mut tick = LoopState::new(0);
+        tick.idle_passes = 2;
+        tick.dirty = false;
+        tick.refreshing = true;
+        (app, tick)
+    }
+
+    fn drain_one(app: &mut App, tick: &mut LoopState, outcome: Outcome) {
+        let (thread, result_tx) = test_thread();
+        result_tx.send(outcome).unwrap();
+        thread.drain(app, tick);
+    }
+
+    fn same_pass(results: Vec<(String, ResultHead)>) -> Outcome {
+        pass_outcome_feed_activity(
+            vec![worker_named("w1")],
+            vec![feed_entry("w1", 3)],
+            std::collections::HashMap::from([("mx-w1".to_string(), 42)]),
+            results,
+        )
+    }
+
+    #[test]
+    fn unchanged_pass_backs_off_and_does_not_paint() {
+        // DB-07 control: a pass identical in records, feed, activity and
+        // result heads is idle — the cadence backs off and no repaint is
+        // forced around an unchanged screen.
+        let (mut app, mut tick) = backed_off_app();
+        drain_one(&mut app, &mut tick, same_pass(vec![("w1".to_string(), head("same"))]));
+        assert_eq!(tick.idle_passes, 3, "identical pass backs off one more step");
+        assert!(!tick.dirty, "identical pass must not force a recompose");
+    }
+
+    #[test]
+    fn results_change_alone_resets_backoff_and_paints() {
+        // DB-07: only the retained result head changes. The old
+        // name/status/updated predicate called this idle and backed off
+        // to 10 s / 30 s around a visibly changed result line.
+        let (mut app, mut tick) = backed_off_app();
+        drain_one(&mut app, &mut tick, same_pass(vec![("w1".to_string(), head("new"))]));
+        assert_eq!(tick.idle_passes, 0, "a result-head change is a change");
+        assert!(tick.dirty, "a result-head change repaints");
+        assert_eq!(app.results.get("w1").map(|h| &*h.summary), Some("new"));
+    }
+
+    #[test]
+    fn feed_change_alone_resets_backoff_and_paints() {
+        // DB-07: only the unread count moves (badge `feed - seen`).
+        let (mut app, mut tick) = backed_off_app();
+        drain_one(
+            &mut app,
+            &mut tick,
+            pass_outcome_feed_activity(
+                vec![worker_named("w1")],
+                vec![feed_entry("w1", 4)],
+                std::collections::HashMap::from([("mx-w1".to_string(), 42)]),
+                vec![("w1".to_string(), head("same"))],
+            ),
+        );
+        assert_eq!(tick.idle_passes, 0);
+        assert!(tick.dirty);
+    }
+
+    #[test]
+    fn activity_change_alone_resets_backoff_and_paints() {
+        // DB-07: only the pane-activity clock moves.
+        let (mut app, mut tick) = backed_off_app();
+        drain_one(
+            &mut app,
+            &mut tick,
+            pass_outcome_feed_activity(
+                vec![worker_named("w1")],
+                vec![feed_entry("w1", 3)],
+                std::collections::HashMap::from([("mx-w1".to_string(), 43)]),
+                vec![("w1".to_string(), head("same"))],
+            ),
+        );
+        assert_eq!(tick.idle_passes, 0);
+        assert!(tick.dirty);
+    }
+
+    #[test]
+    fn task_change_alone_resets_backoff_and_paints() {
+        // DB-07: only the task text changes — same name/status/updated.
+        let (mut app, mut tick) = backed_off_app();
+        let mut changed = worker_named("w1");
+        changed.task = "a different task".into();
+        drain_one(
+            &mut app,
+            &mut tick,
+            pass_outcome_feed_activity(
+                vec![changed],
+                vec![feed_entry("w1", 3)],
+                std::collections::HashMap::from([("mx-w1".to_string(), 42)]),
+                vec![("w1".to_string(), head("same"))],
+            ),
+        );
+        assert_eq!(tick.idle_passes, 0);
+        assert!(tick.dirty);
+    }
+
+    #[test]
+    fn refresh_follows_the_selected_worker_by_name() {
+        // DB-07 selection by identity: a pass that inserts a row ahead of
+        // the selected worker keeps the cursor on the same worker.
+        let mut app = test_app(vec![worker_named("a"), worker_named("b")]);
+        app.selected = 1;
+        let mut tick = LoopState::new(0);
+        tick.refreshing = true;
+        drain_one(
+            &mut app,
+            &mut tick,
+            pass_outcome(vec![
+                worker_named("x"),
+                worker_named("a"),
+                worker_named("b"),
+            ], Vec::new()),
+        );
+        assert_eq!(app.workers[app.selected].name.as_ref(), "b");
+    }
+
 }
+

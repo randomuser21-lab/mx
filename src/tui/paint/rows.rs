@@ -337,12 +337,92 @@ fn draw_workers_row(
 /// this only walks the visible window, so a frame reuses them instead of
 /// rebuilding.
 fn cached_tree_rows(app: &App, start: usize, end: usize) -> Vec<TreeRow> {
-    if app.tree.len() == app.workers.len() {
+    if app.tree.is_valid_for(&app.workers) {
         tree_rows(&app.tree, start..end)
     } else {
-        // A list set without a refresh (a fresh app, a test): build the index
-        // once for this compose rather than trusting a stale cache.
+        // A list set without a refresh (a fresh app, a test), or replaced
+        // inline at the same length (DB-07): a length match alone is not
+        // proof the cache was built for this list — its fingerprint is.
+        // Build the index for this compose rather than trusting a stale
+        // cache's guides.
         let index = build_tree_index(&app.workers);
         tree_rows(&index, start..end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn test_worker(name: &str, parent: &str) -> Worker {
+        Worker {
+            name: name.into(),
+            harness: "omp".into(),
+            task: "task".into(),
+            dir: std::path::PathBuf::from("/tmp/project").into(),
+            session: format!("mx-{name}").into(),
+            created: 0,
+            updated: 0,
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: parent.into(),
+            depth: 0,
+            socket: "".into(),
+            mx_tools: None,
+            model: "".into(),
+            objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
+            idle: false,
+        }
+    }
+
+    fn test_app(workers: Vec<Worker>) -> App {
+        App {
+            root: std::path::PathBuf::from("/tmp/project"),
+            cfg: Config::default(),
+            workers,
+            selected: 0,
+            screen: super::super::super::Screen::Browse,
+            pane_activity: std::collections::HashMap::new(),
+            toast: None,
+            orchestrator: String::new(),
+            quit: false,
+            size: (100, 30),
+            filter: super::super::super::Field::new(""),
+            filtering: false,
+            log: Vec::new(),
+            log_scroll: 0,
+            feed: std::collections::HashMap::new(),
+            seen: std::collections::HashMap::new(),
+            results: std::collections::HashMap::new(),
+            input: false,
+            tree: super::super::super::TreeIndex::default(),
+            objective_count: 0,
+        }
+    }
+
+    #[test]
+    fn same_length_replacement_rebuilds_guides() {
+        // DB-07: an inline replacement at the same length that reparents a
+        // worker must not keep serving the cached guides. `cached_tree_rows`
+        // is the validity gate; the fingerprint (not the length) decides.
+        let mut app = test_app(vec![
+            test_worker("root", ""),
+            test_worker("child", "root"),
+        ]);
+        crate::tui::rebuild_tree_cache(&mut app);
+        let rows = cached_tree_rows(&app, 0, 2);
+        assert_eq!(rows[1].depth, 1, "child starts nested under root");
+
+        app.workers[1].parent = "".into();
+        let rows = cached_tree_rows(&app, 0, 2);
+        assert_eq!(
+            rows[1].depth, 0,
+            "same-length reparenting rebuilds the guides instead of reusing them"
+        );
     }
 }
