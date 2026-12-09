@@ -324,10 +324,18 @@ impl Config {
                 display_safe(&self.general.session_prefix, false)
             ));
         }
+        // `;` is tmux's command separator: even inside a key token such as
+        // `C-;` the tmux command parser splits on it (probed on tmux 3.8:
+        // a bare `;` key binds nothing, `C-;` reads as the unknown key
+        // `C-`), so a config value carrying it could never reach `bind-key`
+        // as the single key it names. Refuse it here like whitespace and
+        // quotes; the tmux layer escapes `;` as `\;` as well, for callers
+        // that bypass config loading.
         if !self.general.return_key.is_empty()
             && (self.general.return_key.contains(char::is_whitespace)
                 || self.general.return_key.contains('"')
-                || self.general.return_key.contains('\''))
+                || self.general.return_key.contains('\'')
+                || self.general.return_key.contains(';'))
         {
             return Err(format!(
                 "invalid tmux return_key `{}`: use a single key such as O",
