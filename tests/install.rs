@@ -314,8 +314,8 @@ fn install_wires_opencode() {
 
 /// A worker of this harness gets its config in `.opencode/opencode.json`,
 /// which `OpenCode` loads with the highest precedence; the shared project file is
-/// left alone, and the task rides in `--prompt` (with a stable `--session`) so
-/// nothing is typed into the composer.
+/// left alone, and the brief + task ride in `--prompt` (with a stable
+/// `--session`) so nothing is typed into the composer.
 #[test]
 fn opencode_spawn_writes_a_per_worker_config_and_passes_the_task_in_argv() {
     let p = Project::new("opencode-spawn");
@@ -332,14 +332,29 @@ fn opencode_spawn_writes_a_per_worker_config_and_passes_the_task_in_argv() {
     ]);
     assert!(ok, "{err}");
 
-    // The task rides in `--prompt`, and a stable `--session ses_<name>` pins the
-    // conversation; the fake tmux logs the whole respawn command line.
+    // The brief and the task ride together in `--prompt`, and a stable
+    // `--session ses_<name>` pins the conversation; the fake tmux logs the
+    // whole respawn command line. The brief is multi-line, so that command
+    // wraps across log lines: assert the contiguous spans in the full log
+    // instead of one physical line. `--prompt 'You are mx worker oc` can
+    // only come from the launch argv (the `MX_BRIEF` env copy has no
+    // `--prompt` prefix), and `Your first task:` exists only in this
+    // template, never in the bare brief.
     let logged = p.logged();
     let command = respawn_commands(&logged).pop().unwrap();
     assert!(command.contains("--prompt"), "{command}");
-    assert!(command.contains(task), "{command}");
-    assert!(command.contains(" --session ses_"), "{command}");
     assert!(!command.contains(" --model "), "{command}");
+    let brief_at = logged
+        .find(&format!("--prompt 'You are mx worker oc working in {}.", p.dir.display()))
+        .unwrap_or_else(|| panic!("brief not in --prompt argv: {logged}"));
+    let task_at = logged
+        .find(&format!("Your first task:\n{task}"))
+        .unwrap_or_else(|| panic!("task not after the brief label: {logged}"));
+    assert!(brief_at < task_at, "{logged}");
+    assert!(
+        logged.contains(&format!("{task}' --session ses_mx-oc")),
+        "{logged}"
+    );
 
     // Nothing is typed into the pane: no bracketed paste, no `send-keys` payload.
     let sends = sent_texts(&p);

@@ -112,6 +112,162 @@ fn opencode_delivers_its_task_in_argv_without_typing() {
     assert!(!opencode::BUILTIN.retypes_task_on_resume());
 }
 
+fn brief_vars(brief: &str) -> crate::config::Vars<'_> {
+    crate::config::Vars {
+        name: "w",
+        task: "TASK-SENTINEL",
+        dir: "/tmp",
+        session: "mx-w",
+        orchestrator: "main",
+        parent: "p",
+        root: "/tmp",
+        brief,
+        model: "",
+        mcp_args: &[],
+        home: "",
+        uid: "",
+        runtime: "",
+        objective: "",
+        objective_text: "",
+    }
+}
+
+#[test]
+fn opencode_carries_the_brief_in_its_prompt_argv() {
+    // `docs/correction-ha01-spike.md` option F: no system-prompt flag
+    // exists, so the per-worker brief rides in `--prompt` ahead of the
+    // task (the free-pi user-text precedent, delivered by argv instead
+    // of keys). The exact command pins order and the stable session.
+    let cfg = crate::config::Config::default();
+    let h = cfg.harness("opencode").unwrap();
+    let cmd = h.build_command(&brief_vars("BRIEF-SENTINEL"));
+    assert_eq!(
+        cmd,
+        "opencode --prompt 'BRIEF-SENTINEL\n\nYour first task:\nTASK-SENTINEL' --session ses_mx-w"
+    );
+    // Brief disabled (`general.brief = false`): the brief expands empty
+    // and only the label remains ahead of the task. Accepted and pinned
+    // here (spike section F); no brief text is delivered.
+    let cmd = h.build_command(&brief_vars(""));
+    assert_eq!(
+        cmd,
+        "opencode --prompt '\n\nYour first task:\nTASK-SENTINEL' --session ses_mx-w"
+    );
+    assert!(!cmd.contains("BRIEF-SENTINEL"), "{cmd}");
+}
+
+#[test]
+fn every_builtin_receives_the_brief_through_its_channel() {
+    // The matrix the HA-01 spike asked for: one named channel per
+    // built-in, plus `brief = false` delivering nothing. Channels that
+    // are not argv (`MX_BRIEF` for OMP, typed keys for free-pi) are
+    // pinned by the spec/driver facts that select them; the text
+    // assembly for keys lives in `worker::session` and is covered by
+    // the spawn integration suites, not by this spec-level matrix.
+    const BRIEF: &str = "BRIEF-SENTINEL";
+    // A new built-in must be given a channel here before this passes.
+    let handled: Vec<&str> = BUILTINS.iter().map(|b| b.spec.name).collect();
+    assert_eq!(
+        handled,
+        ["claude", "codex", "omp", "pi", "freepi", "opencode", "unharnessed"]
+    );
+
+    let cfg = crate::config::Config::default();
+    // System-prompt argv: brief ahead of the task, and a blank brief
+    // injects no empty system-prompt flag at all.
+    for (name, flag) in [
+        ("claude", "--append-system-prompt"),
+        ("pi", "--append-system-prompt"),
+        ("unharnessed", "--append-system-prompt"),
+        ("codex", "developer_instructions="),
+    ] {
+        let h = cfg.harness(name).unwrap_or_else(|| panic!("{name} config"));
+        let cmd = h.build_command(&brief_vars(BRIEF));
+        let brief_at = cmd.find(BRIEF).unwrap_or_else(|| panic!("{name}: {cmd}"));
+        let task_at = cmd
+            .find("TASK-SENTINEL")
+            .unwrap_or_else(|| panic!("{name}: {cmd}"));
+        assert!(brief_at < task_at, "{name}: {cmd}");
+        let empty = h.build_command(&brief_vars(""));
+        assert!(!empty.contains(BRIEF), "{name}: {empty}");
+        assert!(!empty.contains(flag), "{name}: {empty}");
+    }
+
+    // OpenCode: brief + task in the single `--prompt` argv value
+    // (exact pin in `opencode_carries_the_brief_in_its_prompt_argv`).
+    let oc = cfg.harness("opencode").unwrap();
+    let cmd = oc.build_command(&brief_vars(BRIEF));
+    assert!(
+        cmd.find(BRIEF).unwrap() < cmd.find("TASK-SENTINEL").unwrap(),
+        "{cmd}"
+    );
+
+    // OMP: argv carries no brief (its extension would mask
+    // `.omp/APPEND_SYSTEM.md`); the brief travels as `MX_BRIEF`, which
+    // the spawn exports to every worker. Pin both halves so neither a
+    // duplicate argv brief nor a dropped env brief can slip in.
+    assert!(omp::BUILTIN.spec.brief_args.is_empty());
+    let omp_cfg = cfg.harness("omp").unwrap();
+    assert!(
+        !omp_cfg.build_command(&brief_vars(BRIEF)).contains(BRIEF),
+        "omp argv must not duplicate the MX_BRIEF brief"
+    );
+    let policy = crate::policy::ToolPolicy::all();
+    let envs = crate::worker::build_envs(
+        "w",
+        "mx-w",
+        "main",
+        std::path::Path::new("/tmp"),
+        "p",
+        1,
+        BRIEF,
+        "mx",
+        &policy,
+    );
+    assert_eq!(
+        envs.iter()
+            .find(|(k, _)| k == "MX_BRIEF")
+            .map(|(_, v)| v.as_str()),
+        Some(BRIEF)
+    );
+
+    // free-pi: no argv channel at all; the task (with the brief
+    // prepended by `worker::session`) is typed via Keys delivery.
+    assert_eq!(freepi::BUILTIN.task_delivery(), TaskDelivery::Keys);
+    assert!(freepi::BUILTIN.spec.brief_args.is_empty());
+    assert!(freepi::BUILTIN.spec.prompt.is_empty());
+    let free = cfg.harness("freepi").unwrap();
+    let cmd = free.build_command(&brief_vars(BRIEF));
+    assert!(!cmd.contains(BRIEF), "{cmd}");
+    assert!(!cmd.contains("TASK-SENTINEL"), "{cmd}");
+
+    // Custom fallback: the catch-all identity itself has no channel
+    // (empty spec, Argv delivery by driver default), so a configured
+    // custom harness receives the brief only when its config declares
+    // a `{brief}` template -- which `build_command` then expands like
+    // a built-in's `brief_args`.
+    let custom = from_name("company");
+    assert_eq!(custom.as_str(), "");
+    assert!(custom.spec.brief_args.is_empty() && custom.spec.args.is_empty());
+    let configured = crate::config::Harness {
+        name: "company".into(),
+        label: "Company".into(),
+        command: "company".into(),
+        args: vec![],
+        prompt: "{task}".into(),
+        brief_args: vec!["--append-system-prompt".into(), "{brief}".into()],
+        resume_args: vec![],
+        model_args: vec![],
+        models: vec![],
+        models_command: vec![],
+        models_json_key: String::new(),
+        models_column: 0,
+        models_skip_lines: 0,
+        enabled: true,
+    };
+    assert!(configured.build_command(&brief_vars(BRIEF)).contains(BRIEF));
+}
+
 #[test]
 fn the_free_harnesses_and_opencode_report_a_login_file() {
     assert!(freepi::BUILTIN.login_check().is_some());
