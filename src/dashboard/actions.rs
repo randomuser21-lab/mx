@@ -1,45 +1,93 @@
-//! The key-to-action bridge: turn one buffered read into a lifecycle call and
-//! report whether it replaced `app.workers` (whose generation then becomes
-//! unknown to the recycler).
+//! The key-to-action bridge: turn one buffered read into a lifecycle call
+//! without ever blocking the UI thread on tmux or the registry (DB-06).
+//!
+//! Lifecycle actions (spawn, restart, kill, delete, status, open-log) run
+//! on ONE dedicated worker thread fed by a bounded channel; keystrokes
+//! forwarded to a worker pane run on a second bounded input thread, so a
+//! slow spawn (the harness launch sleeps in `worker::session`) never stops
+//! the dashboard from drawing or reading the next key. Each job yields
+//! exactly one completion on a shared channel, which the UI thread drains
+//! in [`ActionJobs::poll`] and applies to `App` in memory only: the fresh
+//! worker list, pane activity and log text are all produced on the worker
+//! thread, so applying a completion touches no filesystem and forks
+//! nothing. The refresh thread and its channel (DB-01..05) are untouched:
+//! a separate completion channel is used because a refresh `Outcome`
+//! carries a pass generation for the recycler, semantics an action
+//! completion must not fake, and `refresh.rs` needs no additive hook for
+//! this change.
+//!
+//! Two things deliberately stay synchronous, and neither is a lifecycle
+//! filesystem/tmux job in disguise:
+//!
+//! - `Open` (attach): it suspends the dashboard terminal and hands the tty
+//!   to `tmux attach`. A worker thread cannot own the terminal while the
+//!   UI loop keeps drawing, and while attached the user is driving the
+//!   worker pane, not the dashboard, so no key processing is expected.
+//! - The confirm screens (`y` for kill/restart/delete) live in `tui` key
+//!   handling, which is pure in-memory state: the confirmation gate stays
+//!   synchronous, and only the confirmed lifecycle call goes async.
+//!
+//! Input coalescing: printable characters typed into a pane are buffered
+//! and sent as ONE `type_text` (one `send-keys -l`) per burst — a burst is
+//! one terminal read batch, flushed at batch end, before any non-character
+//! key, before leaving input mode, and before any lifecycle/attach/quit
+//! action. One tmux fork per typed character becomes one fork per burst.
 
 use super::refresh_statuses;
+use crate::config::Config;
 use crate::log;
-use crate::registry;
+use crate::registry::{self, Worker};
 use crate::term::{Key, Terminal};
 use crate::tmux::{self, Tmux};
 use crate::tui::{self, Action, App, Screen};
 use crate::util::{now_secs, sanitize_terminal_text};
 use crate::worker::{self, SpawnRequest};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
+use std::time::Duration;
+
+/// Outstanding lifecycle jobs (queued + running) are capped: the channel
+/// holds this many, plus the one running. Past the cap a new lifecycle
+/// action is refused with a toast instead of blocking or growing memory.
+const LIFECYCLE_QUEUE: usize = 4;
+/// Outstanding pane-input jobs are capped likewise. One coalesced burst is
+/// one job, so this is sixty-four bursts of slack behind a stuck tmux,
+/// not sixty-four characters.
+const INPUT_QUEUE: usize = 64;
+/// Characters buffered before a forced flush even mid-burst, so a paste
+/// with no following key still goes out in bounded-size sends.
+const INPUT_FLUSH_CHARS: usize = 1024;
+/// How often the loop wakes while a job is outstanding, so a completion
+/// (or the busy toast's re-stamp) is applied promptly instead of at the
+/// next refresh cadence. Aggregation only: the loop keeps handling keys
+/// between these wakes.
+const BUSY_POLL: Duration = Duration::from_millis(25);
 
 /// Turn one buffered read into actions. Returns whether the action replaced
-/// `app.workers`, which means the list's generation is unknown.
+/// `app.workers` *on this call*: with lifecycle jobs off-thread that is
+/// always `false` here — the list is replaced when the completion is
+/// applied in [`ActionJobs::poll`], which reports the replacement then.
 pub(super) fn dispatch_key(
     app: &mut App,
     root: &Path,
     tmux: &Tmux,
     terminal: &mut Terminal,
+    jobs: &mut ActionJobs,
     key: Key,
 ) -> bool {
     let Some(action) = tui::handle_key(app, key) else {
+        // No dashboard action (navigation, filter edit, or Esc leaving
+        // pane-input mode): a buffered input burst must still go out,
+        // intact and in order, before whatever the user does next.
+        jobs.flush_pending_input(app);
         return false;
     };
-    // Restart, kill, delete, status and spawn each assign a freshly read
-    // `app.workers`: that list's generation is unknown here, so it must not
-    // be recycled as if it came from a tagged pass.
-    let replaced = matches!(
-        &action,
-        Action::Spawn { .. }
-            | Action::Restart(_)
-            | Action::Kill(_)
-            | Action::Delete(_)
-            | Action::Status(..)
-    );
-    match handle_action(app, root, tmux, terminal, action) {
+    match handle_action(app, root, tmux, terminal, jobs, action) {
         ActionFlow::Continue => {}
         ActionFlow::Quit => app.quit = true,
     }
-    replaced
+    false
 }
 
 enum ActionFlow {
@@ -47,17 +95,558 @@ enum ActionFlow {
     Quit,
 }
 
+/// One unit of lifecycle work. The closure runs entirely on the lifecycle
+/// worker thread — tmux forks, registry locks, sleeps and reads included —
+/// and returns the outcome distilled to what the UI thread may apply.
+struct LifecycleJob {
+    run: Box<dyn FnOnce() -> LifecycleOutcome + Send + 'static>,
+}
+
+/// What a finished lifecycle job hands back. Every variant carries the
+/// same worker list the old synchronous handler read inline (spawn and
+/// restart/status from `registry::list`, kill/delete after a
+/// `refresh_statuses` sweep), produced off-thread so the UI apply is a
+/// plain assignment. Errors are the strings the old handler toasted or
+/// recorded, in the same order it applied them.
+enum LifecycleOutcome {
+    Spawn {
+        name: String,
+        outcome: Result<Vec<String>, String>,
+        /// `Some` exactly when the spawn itself succeeded: the list read
+        /// that followed it, as the old handler did inline.
+        list: Option<Result<Vec<Worker>, String>>,
+    },
+    Restart {
+        outcome: Result<String, String>,
+        list: Result<Vec<Worker>, String>,
+    },
+    Kill {
+        name: String,
+        outcome: Result<(), String>,
+        list: Result<RefreshedList, String>,
+    },
+    Delete {
+        name: String,
+        outcome: Result<(), String>,
+        list: Result<RefreshedList, String>,
+    },
+    Status {
+        name: String,
+        status: String,
+        outcome: Result<(), String>,
+        list: Result<Vec<Worker>, String>,
+    },
+    OpenLog {
+        lines: Vec<String>,
+    },
+}
+
+/// The post-kill/delete list as the old inline handler built it: registry
+/// list after a full `refresh_statuses` sweep, with its warning and the
+/// pane-activity map to install alongside.
+struct RefreshedList {
+    workers: Vec<Worker>,
+    warning: Option<String>,
+    activity: HashMap<String, u64>,
+}
+
+/// One coalesced unit of pane input: a burst of printable characters sent
+/// as a single `type_text`, or one non-character key sent as before.
+struct InputJob {
+    target: Tmux,
+    session: String,
+    payload: InputPayload,
+}
+
+enum InputPayload {
+    Text(String),
+    Key(Key),
+}
+
+/// What either worker thread sends back. The completion channel itself is
+/// unbounded but in-flight completions are bounded by the job queues:
+/// every admitted job yields exactly one completion, and admission is
+/// capped, so the channel can never grow past the outstanding count.
+enum Completion {
+    Lifecycle(LifecycleOutcome),
+    Input(Result<(), String>),
+}
+
+/// The outcome of one [`ActionJobs::poll`] on the UI thread.
+pub(super) struct PollOutcome {
+    /// A completion replaced `app.workers`: its generation is unknown to
+    /// the refresher's recycler, exactly as an inline replacement was.
+    pub replaced: bool,
+    /// Something visible changed (completion applied, busy toast shown or
+    /// re-stamped): the loop should repaint.
+    pub dirty: bool,
+}
+
+/// A printable burst typed into a pane but not yet sent. The target is
+/// snapshotted from the selected worker when the burst starts, so a list
+/// replacement landing mid-burst cannot retarget typed characters.
+struct PendingInput {
+    target: Tmux,
+    session: String,
+    text: String,
+}
+
+/// Owns the bounded job channels, the worker threads behind them and the
+/// UI-side bookkeeping (outstanding counts, the busy toast text, the
+/// unflushed input burst). Constructed once per dashboard run; dropping
+/// it closes both job channels and *detaches* the threads on purpose —
+/// joining a lifecycle thread could park `q` inside the very spawn sleeps
+/// this type exists to keep off the UI thread, and a process exit ends
+/// the detached threads anyway.
+pub(super) struct ActionJobs {
+    lifecycle_tx: Option<SyncSender<LifecycleJob>>,
+    input_tx: Option<SyncSender<InputJob>>,
+    completions: Receiver<Completion>,
+    lifecycle_outstanding: usize,
+    input_outstanding: usize,
+    /// Full text of the busy toast for the newest lifecycle job, kept so
+    /// the loop can re-stamp it past its 4 s TTL while the job runs
+    /// without clobbering an unrelated toast (a refresh warning wins).
+    busy_toast: Option<String>,
+    pending_input: Option<PendingInput>,
+}
+
+impl ActionJobs {
+    pub(super) fn new() -> Self {
+        // Before any worker thread exists, for the same reason the
+        // refresh thread does it (see `refresh::spawn_helper`).
+        crate::util::limit_malloc_arenas();
+        let (lifecycle_tx, lifecycle_rx) = std::sync::mpsc::sync_channel(LIFECYCLE_QUEUE);
+        let (input_tx, input_rx) = std::sync::mpsc::sync_channel(INPUT_QUEUE);
+        let (completion_tx, completions) = std::sync::mpsc::channel::<Completion>();
+        let lifecycle_completion_tx = completion_tx.clone();
+        let lifecycle_started = spawn_worker("mx-dashboard-actions", move || {
+            lifecycle_loop(lifecycle_rx, lifecycle_completion_tx);
+        })
+        .is_some();
+        let input_started = spawn_worker("mx-dashboard-input", move || {
+            input_loop(input_rx, completion_tx);
+        })
+        .is_some();
+        let lifecycle_tx = lifecycle_started.then_some(lifecycle_tx);
+        let input_tx = input_started.then_some(input_tx);
+        ActionJobs {
+            lifecycle_tx,
+            input_tx,
+            completions,
+            lifecycle_outstanding: 0,
+            input_outstanding: 0,
+            busy_toast: None,
+            pending_input: None,
+        }
+    }
+
+    /// How long the loop should cap its wait, if at all, while work is
+    /// outstanding. `None` keeps the loop's normal cadence (refresh due
+    /// time, toast deadline, 1 s resize cap).
+    pub(super) fn poll_wait(&self) -> Option<Duration> {
+        if self.lifecycle_outstanding > 0 || self.input_outstanding > 0 {
+            Some(BUSY_POLL)
+        } else {
+            None
+        }
+    }
+
+    /// Queue one lifecycle job without ever blocking: a full queue (or a
+    /// stopped worker) refuses the action with a toast and returns
+    /// `false`, so the key that asked for it is never paid for in latency.
+    /// On admission the busy toast becomes the visible state.
+    fn enqueue_lifecycle(
+        &mut self,
+        app: &mut App,
+        label: &str,
+        run: impl FnOnce() -> LifecycleOutcome + Send + 'static,
+    ) -> bool {
+        let Some(tx) = self.lifecycle_tx.as_ref() else {
+            app.toast = Some((format!("busy: {label} not started (action worker stopped)"), now_secs()));
+            return false;
+        };
+        let job = LifecycleJob { run: Box::new(run) };
+        match tx.try_send(job) {
+            Ok(()) => {
+                self.lifecycle_outstanding += 1;
+                let busy = format!("{label}...");
+                app.toast = Some((busy.clone(), now_secs()));
+                self.busy_toast = Some(busy);
+                true
+            }
+            Err(TrySendError::Full(_)) => {
+                app.toast = Some((
+                    format!("busy: {label} not started (action queue full)"),
+                    now_secs(),
+                ));
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                app.toast = Some((
+                    format!("busy: {label} not started (action worker stopped)"),
+                    now_secs(),
+                ));
+                false
+            }
+        }
+    }
+
+    /// Queue one coalesced input job without blocking. A full queue drops
+    /// the burst with the same visible failure the old per-character
+    /// `send_key` error produced (toast + leave input mode).
+    fn enqueue_input(&mut self, app: &mut App, job: InputJob) -> bool {
+        let Some(tx) = self.input_tx.as_ref() else {
+            log::error("dashboard input", "input worker stopped");
+            app.toast = Some(("input: worker stopped".to_string(), now_secs()));
+            app.input = false;
+            return false;
+        };
+        match tx.try_send(job) {
+            Ok(()) => {
+                self.input_outstanding += 1;
+                true
+            }
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                log::error("dashboard input", "input queue full; dropping buffered keys");
+                app.toast = Some(("input: queue full".to_string(), now_secs()));
+                app.input = false;
+                false
+            }
+        }
+    }
+
+    /// Fold one forwarded key into the pending burst. Printable
+    /// characters accumulate; any other key flushes the burst first and
+    /// then goes out itself, preserving the exact key order the pane
+    /// would have seen one character at a time.
+    fn buffer_input_key(&mut self, app: &mut App, target: Tmux, session: String, key: Key) {
+        match key {
+            Key::Char(ch) => {
+                let retarget = matches!(
+                    &self.pending_input,
+                    Some(p) if p.session != session
+                );
+                if retarget {
+                    self.flush_pending_input(app);
+                }
+                let full = {
+                    let pending = self.pending_input.get_or_insert_with(|| PendingInput {
+                        target,
+                        session,
+                        text: String::new(),
+                    });
+                    pending.text.push(ch);
+                    pending.text.len() >= INPUT_FLUSH_CHARS
+                };
+                if full {
+                    self.flush_pending_input(app);
+                }
+            }
+            other => {
+                self.flush_pending_input(app);
+                self.enqueue_input(
+                    app,
+                    InputJob {
+                        target,
+                        session,
+                        payload: InputPayload::Key(other),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Send the buffered burst, if any, as one input job. Called at every
+    /// point where ordering or visibility demands it: batch end, before a
+    /// non-character key, on leaving input mode, and before any
+    /// lifecycle, attach or quit action.
+    pub(super) fn flush_pending_input(&mut self, app: &mut App) {
+        let Some(pending) = self.pending_input.take() else {
+            return;
+        };
+        if pending.text.is_empty() {
+            return;
+        }
+        self.enqueue_input(
+            app,
+            InputJob {
+                target: pending.target,
+                session: pending.session,
+                payload: InputPayload::Text(pending.text),
+            },
+        );
+    }
+
+    /// Drain every completion waiting right now and apply it in memory.
+    /// Never blocks: an empty channel is the common case, and while a
+    /// lifecycle job is outstanding this also keeps its busy toast alive
+    /// (re-stamped when the stored busy text is showing or the toast slot
+    /// is empty; an unrelated toast is never clobbered).
+    pub(super) fn poll(&mut self, app: &mut App) -> PollOutcome {
+        let mut replaced = false;
+        let mut dirty = false;
+        while let Ok(completion) = self.completions.try_recv() {
+            dirty = true;
+            match completion {
+                Completion::Lifecycle(outcome) => {
+                    self.lifecycle_outstanding = self.lifecycle_outstanding.saturating_sub(1);
+                    // The busy toast belongs to the job that just ended.
+                    // Clearing it by text match (not blindly) keeps a
+                    // newer job's busy toast — enqueued after this one —
+                    // from being erased by an older completion; the
+                    // re-stamp below restores it if it was cleared.
+                    if matches!(&app.toast, Some((text, _)) if self.busy_toast.as_ref() == Some(text)) {
+                        app.toast = None;
+                    }
+                    replaced |= apply_lifecycle(app, outcome);
+                }
+                Completion::Input(result) => {
+                    self.input_outstanding = self.input_outstanding.saturating_sub(1);
+                    if let Err(e) = result {
+                        log::error("dashboard input", &e);
+                        app.toast = Some((format!("input: {e}"), now_secs()));
+                        app.input = false;
+                    }
+                }
+            }
+        }
+        if self.lifecycle_outstanding > 0 {
+            if let Some(busy) = self.busy_toast.clone() {
+                let now = now_secs();
+                let restamp = match &app.toast {
+                    None => true,
+                    Some((text, stamp)) => text == &busy && *stamp != now,
+                };
+                if restamp {
+                    app.toast = Some((busy, now));
+                    dirty = true;
+                }
+            }
+        }
+        PollOutcome { replaced, dirty }
+    }
+}
+
+/// Spawn a named worker thread, returning whether it started. A failed
+/// spawn degrades to a stopped worker (actions refuse with a toast)
+/// rather than panicking the dashboard. The handle is dropped: the
+/// thread is detached and ends when its job channel closes.
+fn spawn_worker(name: &str, f: impl FnOnce() + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+    match std::thread::Builder::new().name(name.to_string()).spawn(f) {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            log::error("dashboard actions", &format!("cannot start {name}: {e}"));
+            None
+        }
+    }
+}
+
+// The endpoints are owned, not borrowed: the thread must drop its
+// receiver/sender to close the channels when the UI side goes away.
+#[allow(clippy::needless_pass_by_value)]
+fn lifecycle_loop(rx: Receiver<LifecycleJob>, tx: Sender<Completion>) {
+    while let Ok(job) = rx.recv() {
+        let outcome = (job.run)();
+        if tx.send(Completion::Lifecycle(outcome)).is_err() {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn input_loop(rx: Receiver<InputJob>, tx: Sender<Completion>) {
+    while let Ok(job) = rx.recv() {
+        let result = match &job.payload {
+            InputPayload::Text(text) => job.target.type_text(&job.session, text),
+            InputPayload::Key(key) => job.target.send_key(&job.session, *key),
+        };
+        if tx.send(Completion::Input(result)).is_err() {
+            break;
+        }
+    }
+}
+
+/// Apply one lifecycle completion to `App`, in memory only, in the same
+/// order the old synchronous handler applied its inline result (result
+/// toast first, then the list read that followed it, then selection
+/// fixups). Returns whether `app.workers` was replaced.
+fn apply_lifecycle(app: &mut App, outcome: LifecycleOutcome) -> bool {
+    match outcome {
+        LifecycleOutcome::Spawn {
+            name,
+            outcome,
+            list,
+        } => match outcome {
+            Ok(warnings) => {
+                // The old handler landed on Browse from the New form. If
+                // the user already left the form while the spawn ran,
+                // closing the form now would still be right, but taking
+                // over an unrelated overlay they opened meanwhile would
+                // not: only the form itself is dismissed here.
+                if matches!(app.screen, Screen::New(_)) {
+                    app.screen = Screen::Browse;
+                }
+                let mut replaced = false;
+                if let Some(list) = list {
+                    match list {
+                        Ok(list) => {
+                            app.workers = list;
+                            replaced = true;
+                        }
+                        Err(e) => {
+                            // Already logged on the worker thread; the
+                            // started toast below overwrites this one,
+                            // exactly as the inline handler's did.
+                            app.toast = Some((e, now_secs()));
+                        }
+                    }
+                }
+                app.selected = app
+                    .workers
+                    .iter()
+                    .position(|a| a.name.as_ref() == name.as_str())
+                    .unwrap_or(0);
+                let message = if warnings.is_empty() {
+                    format!("{name} started")
+                } else {
+                    format!("{} started ({})", name, warnings.join("; "))
+                };
+                app.toast = Some((message, now_secs()));
+                replaced
+            }
+            Err(e) => {
+                // The form is where the error belongs while it is still
+                // up; if the user already cancelled out of it, the toast
+                // is the only place the failure can still be seen.
+                if let Screen::New(form) = &mut app.screen {
+                    form.error = Some(e);
+                } else {
+                    app.toast = Some((e, now_secs()));
+                }
+                false
+            }
+        },
+        LifecycleOutcome::Restart { outcome, list } => {
+            match outcome {
+                Ok(name) => app.toast = Some((format!("{name} restarted"), now_secs())),
+                Err(e) => app.toast = Some((e, now_secs())),
+            }
+            apply_plain_list(app, list)
+        }
+        LifecycleOutcome::Status {
+            name,
+            status,
+            outcome,
+            list,
+        } => {
+            match outcome {
+                Ok(()) => app.toast = Some((format!("{name} {status}"), now_secs())),
+                Err(e) => app.toast = Some((e, now_secs())),
+            }
+            apply_plain_list(app, list)
+        }
+        LifecycleOutcome::Kill {
+            name,
+            outcome,
+            list,
+        } => {
+            match outcome {
+                Ok(()) => app.toast = Some((format!("{name} killed"), now_secs())),
+                Err(e) => app.toast = Some((e, now_secs())),
+            }
+            apply_refreshed_list(app, list, false)
+        }
+        LifecycleOutcome::Delete {
+            name,
+            outcome,
+            list,
+        } => {
+            match outcome {
+                Ok(()) => app.toast = Some((format!("{name} deleted"), now_secs())),
+                Err(e) => app.toast = Some((e, now_secs())),
+            }
+            apply_refreshed_list(app, list, true)
+        }
+        LifecycleOutcome::OpenLog { lines } => {
+            app.log = lines;
+            app.log_scroll = 0;
+            // Open only over Browse: if the user navigated into another
+            // overlay or the New form while the read ran, hijacking the
+            // screen (and discarding the form) would lose their place.
+            // The text is stored either way; pressing `L` in Browse
+            // re-reads and opens it then.
+            if matches!(app.screen, Screen::Browse) {
+                app.screen = Screen::Log;
+            }
+            false
+        }
+    }
+}
+
+/// Restart/status list handling, as inline before: assign on success, or
+/// let the list read's error replace the result toast.
+fn apply_plain_list(app: &mut App, list: Result<Vec<Worker>, String>) -> bool {
+    match list {
+        Ok(list) => {
+            app.workers = list;
+            true
+        }
+        Err(e) => {
+            app.toast = Some((e, now_secs()));
+            false
+        }
+    }
+}
+
+/// Kill/delete list handling, as inline before: on a list error nothing
+/// is assigned; otherwise a sweep warning replaces the result toast, the
+/// activity map installs with the list, and delete clamps the selection.
+fn apply_refreshed_list(
+    app: &mut App,
+    list: Result<RefreshedList, String>,
+    clamp_selection: bool,
+) -> bool {
+    let refreshed = match list {
+        Ok(refreshed) => refreshed,
+        Err(e) => {
+            app.toast = Some((e, now_secs()));
+            return false;
+        }
+    };
+    if let Some(warning) = refreshed.warning {
+        app.toast = Some((warning, now_secs()));
+    }
+    app.pane_activity = refreshed.activity;
+    app.workers = refreshed.workers;
+    if clamp_selection && app.selected >= app.workers.len() && !app.workers.is_empty() {
+        app.selected = app.workers.len() - 1;
+    }
+    true
+}
+
 fn handle_action(
     app: &mut App,
     root: &Path,
     tmux: &Tmux,
     terminal: &mut Terminal,
+    jobs: &mut ActionJobs,
     action: Action,
 ) -> ActionFlow {
     match action {
-        Action::None => ActionFlow::Continue,
-        Action::Quit => ActionFlow::Quit,
+        Action::None => {
+            jobs.flush_pending_input(app);
+            ActionFlow::Continue
+        }
+        Action::Quit => {
+            jobs.flush_pending_input(app);
+            ActionFlow::Quit
+        }
         Action::Open(session) => {
+            // DB-06 boundary (see module doc): attach stays synchronous
+            // because it owns the terminal. Buffered input goes out
+            // first, on the input thread, before the tty is handed over.
+            jobs.flush_pending_input(app);
             // Resolve the worker's own socket: a session created before the
             // move to per-project servers lives on the shared one.
             let worker = app
@@ -110,180 +699,541 @@ fn handle_action(
             mx_tools,
             model,
         } => {
-            match worker::spawn(
-                root,
-                &app.cfg,
-                tmux,
-                &SpawnRequest {
-                    name: name.clone(),
-                    harness,
-                    task,
-                    dir: None,
-                    resume: false,
-                    fresh: false,
-                    created: None,
-                    orchestrator: None,
-                    parent: None,
-                    mx_tools,
-                    objective: String::new(),
-                    model,
-                    memory_mb: None,
-                    pending: false,
-                    approve_timeout_secs: 0,
-                },
-            ) {
-                Ok(spawned) => {
-                    let warnings = spawned.warnings;
-                    app.screen = Screen::Browse;
-                    match registry::list(root) {
-                        Ok(list) => app.workers = list,
-                        Err(e) => {
-                            log::error("dashboard list", &e);
-                            app.toast = Some((e, now_secs()));
+            jobs.flush_pending_input(app);
+            let job_root: PathBuf = root.to_path_buf();
+            let job_cfg: Config = app.cfg.clone();
+            let job_tmux = tmux.clone();
+            let outcome_name = name.clone();
+            let request = SpawnRequest {
+                name: name.clone(),
+                harness,
+                task,
+                dir: None,
+                resume: false,
+                fresh: false,
+                created: None,
+                orchestrator: None,
+                parent: None,
+                mx_tools,
+                objective: String::new(),
+                model,
+                memory_mb: None,
+                pending: false,
+                approve_timeout_secs: 0,
+            };
+            jobs.enqueue_lifecycle(app, &format!("spawning {name}"), move || {
+                match worker::spawn(&job_root, &job_cfg, &job_tmux, &request) {
+                    Ok(spawned) => {
+                        let warnings = spawned.warnings;
+                        let list = Some(match registry::list(&job_root) {
+                            Ok(list) => Ok(list),
+                            Err(e) => {
+                                log::error("dashboard list", &e);
+                                Err(e)
+                            }
+                        });
+                        LifecycleOutcome::Spawn {
+                            name: outcome_name,
+                            outcome: Ok(warnings),
+                            list,
                         }
                     }
-                    app.selected = app
-                        .workers
-                        .iter()
-                        .position(|a| a.name.as_ref() == name.as_str())
-                        .unwrap_or(0);
-                    let message = if warnings.is_empty() {
-                        format!("{name} started")
-                    } else {
-                        format!("{} started ({})", name, warnings.join("; "))
-                    };
-                    app.toast = Some((message, now_secs()));
-                }
-                Err(e) => {
-                    log::error("dashboard spawn", &e);
-                    if let Screen::New(form) = &mut app.screen {
-                        form.error = Some(e);
+                    Err(e) => {
+                        log::error("dashboard spawn", &e);
+                        LifecycleOutcome::Spawn {
+                            name: outcome_name,
+                            outcome: Err(e),
+                            list: None,
+                        }
                     }
                 }
-            }
+            });
             ActionFlow::Continue
         }
         Action::Restart(name) => {
-            match worker::restart(root, &app.cfg, &name, false) {
-                Ok(a) => app.toast = Some((format!("{} restarted", a.name), now_secs())),
-                Err(e) => {
-                    log::error("dashboard restart", &e);
-                    app.toast = Some((e, now_secs()));
-                }
-            }
-            match registry::list(root) {
-                Ok(list) => app.workers = list,
-                Err(e) => {
-                    log::error("dashboard list", &e);
-                    app.toast = Some((e, now_secs()));
-                }
-            }
+            jobs.flush_pending_input(app);
+            let job_root: PathBuf = root.to_path_buf();
+            let job_cfg: Config = app.cfg.clone();
+            // The confirm screen already gated this keypress
+            // synchronously in `tui`; the restart itself is a registry +
+            // tmux sequence (with launch sleeps) and goes async.
+            jobs.enqueue_lifecycle(app, &format!("restarting {name}"), move || {
+                let outcome = match worker::restart(&job_root, &job_cfg, &name, false) {
+                    Ok(a) => Ok(a.name.to_string()),
+                    Err(e) => {
+                        log::error("dashboard restart", &e);
+                        Err(e)
+                    }
+                };
+                let list = match registry::list(&job_root) {
+                    Ok(list) => Ok(list),
+                    Err(e) => {
+                        log::error("dashboard list", &e);
+                        Err(e)
+                    }
+                };
+                LifecycleOutcome::Restart { outcome, list }
+            });
             ActionFlow::Continue
         }
         Action::Kill(name) => {
-            match worker::kill(root, tmux, &name, false, false) {
-                Ok(()) => app.toast = Some((format!("{name} killed"), now_secs())),
-                Err(e) => {
-                    log::error("dashboard kill", &e);
-                    app.toast = Some((e, now_secs()));
+            jobs.flush_pending_input(app);
+            let job_root: PathBuf = root.to_path_buf();
+            let job_cfg: Config = app.cfg.clone();
+            let job_tmux = tmux.clone();
+            let outcome_name = name.clone();
+            jobs.enqueue_lifecycle(app, &format!("killing {name}"), move || {
+                let outcome = match worker::kill(&job_root, &job_tmux, &name, false, false) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        log::error("dashboard kill", &e);
+                        Err(e)
+                    }
+                };
+                LifecycleOutcome::Kill {
+                    name: outcome_name,
+                    outcome,
+                    list: refreshed_list(&job_root, &job_cfg),
                 }
-            }
-            let mut list = match registry::list(root) {
-                Ok(list) => list,
-                Err(e) => {
-                    log::error("dashboard list", &e);
-                    app.toast = Some((e, now_secs()));
-                    return ActionFlow::Continue;
-                }
-            };
-            let (warning, activity) = refresh_statuses(root, Some(&app.cfg), &mut list, true);
-            if let Some(warning) = warning {
-                app.toast = Some((warning, now_secs()));
-            }
-            app.pane_activity = activity;
-            app.workers = list;
+            });
             ActionFlow::Continue
         }
         Action::Delete(name) => {
-            match worker::kill(root, tmux, &name, true, false) {
-                Ok(()) => app.toast = Some((format!("{name} deleted"), now_secs())),
-                Err(e) => {
-                    log::error("dashboard delete", &e);
-                    app.toast = Some((e, now_secs()));
+            jobs.flush_pending_input(app);
+            // As restart: the delete confirmation already happened
+            // synchronously in `tui` key handling; the kill-with-forget
+            // plus registry re-read go async.
+            let job_root: PathBuf = root.to_path_buf();
+            let job_cfg: Config = app.cfg.clone();
+            let job_tmux = tmux.clone();
+            let outcome_name = name.clone();
+            jobs.enqueue_lifecycle(app, &format!("deleting {name}"), move || {
+                let outcome = match worker::kill(&job_root, &job_tmux, &name, true, false) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        log::error("dashboard delete", &e);
+                        Err(e)
+                    }
+                };
+                LifecycleOutcome::Delete {
+                    name: outcome_name,
+                    outcome,
+                    list: refreshed_list(&job_root, &job_cfg),
                 }
-            }
-            let mut list = match registry::list(root) {
-                Ok(list) => list,
-                Err(e) => {
-                    log::error("dashboard list", &e);
-                    app.toast = Some((e, now_secs()));
-                    return ActionFlow::Continue;
-                }
-            };
-            let (warning, activity) = refresh_statuses(root, Some(&app.cfg), &mut list, true);
-            if let Some(warning) = warning {
-                app.toast = Some((warning, now_secs()));
-            }
-            app.pane_activity = activity;
-            app.workers = list;
-            if app.selected >= app.workers.len() && !app.workers.is_empty() {
-                app.selected = app.workers.len() - 1;
-            }
+            });
             ActionFlow::Continue
         }
         Action::OpenLog => {
-            // Read the tail once, here, and hand the overlay text that is
-            // already sanitized: `draw_log` and the scroll keys work on a
-            // `Vec<String>` and never touch the file again.
-            let lines = match crate::log::candidate(root) {
-                Some(path) if path.exists() => {
-                    match crate::log::read_tail(&path, crate::tui::LOG_LINES) {
-                        Ok(lines) => lines
-                            .iter()
-                            .map(|line| sanitize_terminal_text(line))
-                            .collect(),
-                        Err(e) => vec![format!("cannot read {}: {}", path.display(), e)],
+            jobs.flush_pending_input(app);
+            // Read the tail once, off-thread, and hand the overlay text
+            // that is already sanitized: `draw_log` and the scroll keys
+            // work on a `Vec<String>` and never touch the file again.
+            let job_root: PathBuf = root.to_path_buf();
+            jobs.enqueue_lifecycle(app, "reading log", move || {
+                let lines = match crate::log::candidate(&job_root) {
+                    Some(path) if path.exists() => {
+                        match crate::log::read_tail(&path, crate::tui::LOG_LINES) {
+                            Ok(lines) => lines
+                                .iter()
+                                .map(|line| sanitize_terminal_text(line))
+                                .collect(),
+                            Err(e) => vec![format!("cannot read {}: {}", path.display(), e)],
+                        }
                     }
-                }
-                _ => Vec::new(),
-            };
-            app.log = lines;
-            app.log_scroll = 0;
-            app.screen = Screen::Log;
+                    _ => Vec::new(),
+                };
+                LifecycleOutcome::OpenLog { lines }
+            });
             ActionFlow::Continue
         }
         Action::Input(key) => {
+            // Coalesce, do not send: printable bursts accumulate here and
+            // leave as one `type_text`; see `buffer_input_key`. The
+            // target snapshot is the selected worker at burst start.
             let Some(worker) = app.workers.get(app.selected).cloned() else {
                 app.input = false;
                 return ActionFlow::Continue;
             };
             let target = crate::worker::tmux_for(&worker);
-            match target.send_key(&worker.session, key) {
-                Ok(()) => {}
-                Err(e) => {
-                    log::error("dashboard input", &e);
-                    app.toast = Some((format!("input: {e}"), now_secs()));
-                    app.input = false;
-                }
-            }
+            jobs.buffer_input_key(app, target, worker.session.to_string(), key);
             ActionFlow::Continue
         }
         Action::Status(name, status) => {
-            match worker::set_status(root, &name, &status) {
-                Ok(_) => app.toast = Some((format!("{name} {status}"), now_secs())),
-                Err(e) => {
-                    log::error("dashboard status", &e);
-                    app.toast = Some((e, now_secs()));
+            jobs.flush_pending_input(app);
+            let job_root: PathBuf = root.to_path_buf();
+            let outcome_name = name.clone();
+            let outcome_status = status.clone();
+            jobs.enqueue_lifecycle(app, &format!("setting {name} {status}"), move || {
+                let outcome = match worker::set_status(&job_root, &name, &status) {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        log::error("dashboard status", &e);
+                        Err(e)
+                    }
+                };
+                let list = match registry::list(&job_root) {
+                    Ok(list) => Ok(list),
+                    Err(e) => {
+                        log::error("dashboard list", &e);
+                        Err(e)
+                    }
+                };
+                LifecycleOutcome::Status {
+                    name: outcome_name,
+                    status: outcome_status,
+                    outcome,
+                    list,
                 }
-            }
-            match registry::list(root) {
-                Ok(list) => app.workers = list,
-                Err(e) => {
-                    log::error("dashboard list", &e);
-                    app.toast = Some((e, now_secs()));
-                }
-            }
+            });
             ActionFlow::Continue
         }
+    }
+}
+
+/// The kill/delete tail the old handler ran inline after the kill call:
+/// re-read the registry, and only on success sweep statuses into it.
+/// Shared by both actions because only the kill's `forget` flag and the
+/// log scope differ.
+fn refreshed_list(root: &Path, cfg: &Config) -> Result<RefreshedList, String> {
+    match registry::list(root) {
+        Ok(mut list) => {
+            let (warning, activity) = refresh_statuses(root, Some(cfg), &mut list, true);
+            Ok(RefreshedList {
+                workers: list,
+                warning,
+                activity,
+            })
+        }
+        Err(e) => {
+            log::error("dashboard list", &e);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn worker_named(name: &str) -> Worker {
+        Worker {
+            name: name.into(),
+            harness: "omp".into(),
+            task: "task".into(),
+            dir: std::path::PathBuf::from("/tmp/project").into(),
+            session: format!("mx-{name}").into(),
+            created: 0,
+            updated: 0,
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
+            depth: 0,
+            socket: "".into(),
+            mx_tools: None,
+            model: "".into(),
+            objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
+            idle: false,
+        }
+    }
+
+    fn test_app(workers: Vec<Worker>) -> App {
+        App {
+            root: std::path::PathBuf::from("/tmp/project"),
+            cfg: Config::default(),
+            workers,
+            selected: 0,
+            screen: Screen::Browse,
+            pane_activity: HashMap::new(),
+            toast: None,
+            orchestrator: String::new(),
+            quit: false,
+            size: (100, 30),
+            filter: crate::tui::Field::new(""),
+            filtering: false,
+            log: Vec::new(),
+            log_scroll: 0,
+            feed: HashMap::new(),
+            seen: HashMap::new(),
+            results: HashMap::new(),
+            input: false,
+            tree: crate::tui::TreeIndex::default(),
+            objective_count: 0,
+        }
+    }
+
+    /// Hand-built jobs on hand-held channels: no worker threads, so the
+    /// test observes exactly what the UI-side queueing produced.
+    fn test_jobs(
+        lifecycle_cap: usize,
+        input_cap: usize,
+    ) -> (
+        ActionJobs,
+        Receiver<LifecycleJob>,
+        Receiver<InputJob>,
+        Sender<Completion>,
+    ) {
+        let (lifecycle_tx, lifecycle_rx) = std::sync::mpsc::sync_channel(lifecycle_cap);
+        let (input_tx, input_rx) = std::sync::mpsc::sync_channel(input_cap);
+        let (completion_tx, completions) = std::sync::mpsc::channel::<Completion>();
+        (
+            ActionJobs {
+                lifecycle_tx: Some(lifecycle_tx),
+                input_tx: Some(input_tx),
+                completions,
+                lifecycle_outstanding: 0,
+                input_outstanding: 0,
+                busy_toast: None,
+                pending_input: None,
+            },
+            lifecycle_rx,
+            input_rx,
+            completion_tx,
+        )
+    }
+
+    fn dummy_status_outcome() -> LifecycleOutcome {
+        LifecycleOutcome::Status {
+            name: "w1".to_string(),
+            status: "done".to_string(),
+            outcome: Ok(()),
+            list: Ok(vec![worker_named("w1")]),
+        }
+    }
+
+    #[test]
+    fn slow_lifecycle_job_does_not_block_key_handling() {
+        // DB-06 core proof: a lifecycle job gated mid-flight (the thread
+        // HAS started it and will not finish until released) — enqueue
+        // and poll return at once, the busy toast is showing, and a
+        // navigation key is processed, all before the release. A
+        // synchronous regression would sit inside the gate (bounded by
+        // its 10 s recv_timeout, then fail these orderings).
+        let mut jobs = ActionJobs::new();
+        let mut app = test_app(vec![worker_named("w1"), worker_named("w2")]);
+        app.selected = 0;
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let began = Instant::now();
+        jobs.enqueue_lifecycle(&mut app, "setting w1 done", move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            LifecycleOutcome::Status {
+                name: "w1".to_string(),
+                status: "done".to_string(),
+                outcome: Ok(()),
+                list: Ok(vec![worker_named("w1")]),
+            }
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lifecycle worker must start the gated job");
+        assert_eq!(jobs.lifecycle_outstanding, 1, "job runs in the background");
+
+        jobs.poll(&mut app);
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("setting w1 done..."),
+            "busy state is visible while the job runs"
+        );
+        // The UI thread is free: a key navigates NOW, job still gated.
+        let action = tui::handle_key(&mut app, Key::Char('j'));
+        assert!(action.is_none(), "navigation key is handled in-memory");
+        assert_eq!(app.selected, 1, "selection moved during the slow action");
+        assert_eq!(jobs.lifecycle_outstanding, 1, "job still gated after the key");
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            jobs.poll(&mut app);
+            if app.toast.as_ref().map(|(text, _)| text.as_str()) == Some("w1 done") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "completion never applied");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(jobs.lifecycle_outstanding, 0, "busy clears on completion");
+        assert_eq!(app.workers.len(), 1, "completion list applied");
+        assert_eq!(&*app.workers[0].name, "w1");
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "enqueue+key both completed without waiting out the gate"
+        );
+    }
+
+    #[test]
+    fn input_chars_coalesce_into_one_text_job() {
+        let (mut jobs, _lifecycle_rx, input_rx, _completion_tx) = test_jobs(4, 64);
+        let mut app = test_app(vec![worker_named("w1")]);
+        let target = Tmux::new("default");
+        for ch in ['l', 's'] {
+            jobs.buffer_input_key(&mut app, target.clone(), "mx-w1".to_string(), Key::Char(ch));
+        }
+        assert!(
+            input_rx.try_recv().is_err(),
+            "nothing is sent per character"
+        );
+        jobs.flush_pending_input(&mut app);
+        let job = input_rx.try_recv().expect("one coalesced job on flush");
+        assert_eq!(job.session, "mx-w1");
+        match job.payload {
+            InputPayload::Text(text) => assert_eq!(text, "ls"),
+            InputPayload::Key(_) => panic!("burst must travel as one text job"),
+        }
+        assert_eq!(jobs.input_outstanding, 1);
+        assert!(
+            input_rx.try_recv().is_err(),
+            "exactly one tmux send for the whole burst"
+        );
+    }
+
+    #[test]
+    fn input_enter_flushes_burst_before_the_enter_key() {
+        let (mut jobs, _lifecycle_rx, input_rx, _completion_tx) = test_jobs(4, 64);
+        let mut app = test_app(vec![worker_named("w1")]);
+        let target = Tmux::new("default");
+        for ch in ['a', 'b'] {
+            jobs.buffer_input_key(&mut app, target.clone(), "mx-w1".to_string(), Key::Char(ch));
+        }
+        jobs.buffer_input_key(&mut app, target, "mx-w1".to_string(), Key::Enter);
+        let first = input_rx.try_recv().expect("burst first");
+        match first.payload {
+            InputPayload::Text(text) => assert_eq!(text, "ab"),
+            InputPayload::Key(_) => panic!("burst must flush before Enter"),
+        }
+        let second = input_rx.try_recv().expect("then the Enter key itself");
+        match second.payload {
+            InputPayload::Key(Key::Enter) => {}
+            _ => panic!("Enter must follow the flushed burst, in order"),
+        }
+        assert!(input_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn lifecycle_queue_is_bounded_and_rejects_with_a_toast() {
+        let (mut jobs, _lifecycle_rx, _input_rx, _completion_tx) = test_jobs(1, 64);
+        let mut app = test_app(Vec::new());
+        assert!(jobs.enqueue_lifecycle(&mut app, "first", dummy_status_outcome));
+        assert!(
+            !jobs.enqueue_lifecycle(&mut app, "second", dummy_status_outcome),
+            "a full bounded queue refuses instead of blocking"
+        );
+        assert_eq!(jobs.lifecycle_outstanding, 1);
+        let toast = app.toast.as_ref().map_or("", |(text, _)| text.as_str());
+        assert!(toast.contains("queue full"), "refusal is visible: {toast}");
+    }
+
+    #[test]
+    fn spawn_completion_applies_list_selection_and_toast() {
+        let (mut jobs, _lifecycle_rx, _input_rx, completion_tx) = test_jobs(4, 64);
+        jobs.lifecycle_outstanding = 1;
+        jobs.busy_toast = Some("spawning w2...".to_string());
+        let mut app = test_app(vec![worker_named("w1")]);
+        app.screen = Screen::New(crate::tui::NewAgentForm::new(&Config::default()));
+        app.toast = Some(("spawning w2...".to_string(), now_secs()));
+        completion_tx
+            .send(Completion::Lifecycle(LifecycleOutcome::Spawn {
+                name: "w2".to_string(),
+                outcome: Ok(vec!["note".to_string()]),
+                list: Some(Ok(vec![worker_named("w1"), worker_named("w2")])),
+            }))
+            .unwrap();
+        let polled = jobs.poll(&mut app);
+        assert!(polled.replaced && polled.dirty);
+        assert!(matches!(app.screen, Screen::Browse), "form dismissed on success");
+        assert_eq!(app.selected, 1, "new worker selected by name");
+        assert_eq!(app.workers.len(), 2);
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("w2 started (note)"),
+            "busy toast replaced by the result toast"
+        );
+        assert_eq!(jobs.lifecycle_outstanding, 0);
+    }
+
+    #[test]
+    fn spawn_error_goes_to_the_form_or_the_toast() {
+        let (mut jobs, _lifecycle_rx, _input_rx, completion_tx) = test_jobs(4, 64);
+        // Still on the New form: the error lands in the form, as inline.
+        jobs.lifecycle_outstanding = 1;
+        let mut app = test_app(Vec::new());
+        app.screen = Screen::New(crate::tui::NewAgentForm::new(&Config::default()));
+        completion_tx
+            .send(Completion::Lifecycle(LifecycleOutcome::Spawn {
+                name: "w1".to_string(),
+                outcome: Err("already exists".to_string()),
+                list: None,
+            }))
+            .unwrap();
+        jobs.poll(&mut app);
+        match &app.screen {
+            Screen::New(form) => {
+                assert_eq!(form.error.as_deref(), Some("already exists"));
+            }
+            _ => panic!("failed spawn must stay on the New form"),
+        }
+        // User already cancelled out of the form: the toast carries it.
+        app.screen = Screen::Browse;
+        app.toast = None;
+        jobs.lifecycle_outstanding = 1;
+        completion_tx
+            .send(Completion::Lifecycle(LifecycleOutcome::Spawn {
+                name: "w1".to_string(),
+                outcome: Err("already exists".to_string()),
+                list: None,
+            }))
+            .unwrap();
+        jobs.poll(&mut app);
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("already exists")
+        );
+    }
+
+    #[test]
+    fn busy_toast_restamps_without_clobbering_another_toast() {
+        let (mut jobs, _lifecycle_rx, _input_rx, _completion_tx) = test_jobs(4, 64);
+        jobs.lifecycle_outstanding = 1;
+        jobs.busy_toast = Some("spawning x...".to_string());
+        let mut app = test_app(Vec::new());
+        // Toast slot empty (e.g. the busy toast expired): show busy again.
+        jobs.poll(&mut app);
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("spawning x...")
+        );
+        // An unrelated toast (a refresh warning) is never overwritten.
+        app.toast = Some(("refresh warning".to_string(), now_secs()));
+        jobs.poll(&mut app);
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("refresh warning")
+        );
+        // The same busy text with an old stamp is re-stamped past its TTL.
+        app.toast = Some(("spawning x...".to_string(), 0));
+        jobs.poll(&mut app);
+        assert_ne!(app.toast.as_ref().unwrap().1, 0, "busy toast re-stamped");
+    }
+
+    #[test]
+    fn input_error_completion_toasts_and_leaves_input_mode() {
+        let (mut jobs, _lifecycle_rx, _input_rx, completion_tx) = test_jobs(4, 64);
+        jobs.input_outstanding = 1;
+        let mut app = test_app(vec![worker_named("w1")]);
+        app.input = true;
+        completion_tx
+            .send(Completion::Input(Err("no session".to_string())))
+            .unwrap();
+        jobs.poll(&mut app);
+        assert!(!app.input, "failed input leaves pane-input mode, as inline");
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("input: no session")
+        );
+        assert_eq!(jobs.input_outstanding, 0);
     }
 }

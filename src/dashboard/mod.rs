@@ -23,7 +23,7 @@ use crate::worker;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use actions::dispatch_key;
+use actions::{dispatch_key, ActionJobs};
 use draw::{draw, expire_toast, resize, wait_for_input};
 use refresh::RefreshThread;
 
@@ -55,6 +55,11 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
         app.toast = Some((warning, now_secs()));
     }
     let refresh = RefreshThread::start(root.to_path_buf(), app.cfg.clone());
+    // Lifecycle jobs (spawn/restart/kill/...) and coalesced pane input run
+    // on bounded worker threads owned by `ActionJobs` (DB-06): the loop
+    // below only enqueues and drains completions, so a slow harness
+    // launch never parks key handling or drawing.
+    let mut jobs = ActionJobs::new();
     let mut tick = LoopState::new(now_secs());
     // The body is a closure only so `?` still returns the loop's error to the
     // teardown below instead of skipping it.
@@ -68,11 +73,30 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
             resize(&mut terminal, &mut app, &mut tick)?;
             expire_toast(&mut app, &mut tick);
             refresh.drain(&mut app, &mut tick);
+            // Action completions land on the same tick cadence: apply
+            // them in memory, and a replaced worker list means its
+            // generation is unknown here, as with an inline replacement.
+            let polled = jobs.poll(&mut app);
+            if polled.replaced {
+                tick.held_pass = 0;
+            }
+            if polled.dirty {
+                tick.dirty = true;
+            }
             refresh.maybe_request(&mut tick);
             if tick.dirty {
                 draw(&mut terminal, &app, &mut tick)?;
             }
-            wait_for_input(&terminal, &app, &tick);
+            // While a lifecycle/input job is outstanding, wake on the
+            // short busy slice instead of the normal cadence so its
+            // completion (and busy-toast re-stamp) lands promptly; keys
+            // are still read and handled between those wakes.
+            match jobs.poll_wait() {
+                Some(slice) => {
+                    terminal.wait_readable(slice);
+                }
+                None => wait_for_input(&terminal, &app, &tick),
+            }
             let bytes = terminal.read_input();
             if !bytes.is_empty() {
                 // Ctrl-C is a normal key: the parser yields Key::CtrlC and
@@ -87,7 +111,8 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
                 // is reset so nothing it held can fire either. The loop's
                 // own `app.quit` check then leaves.
                 let quit = dispatch_batch(parser.push(&bytes), |key| {
-                    let replaced = dispatch_key(&mut app, &root, tmux, &mut terminal, key);
+                    let replaced =
+                        dispatch_key(&mut app, &root, tmux, &mut terminal, &mut jobs, key);
                     if replaced {
                         tick.held_pass = 0;
                     }
@@ -99,12 +124,22 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
                 });
                 if quit {
                     parser = KeyParser::default();
+                } else {
+                    // End of this read batch: a trailing input burst goes
+                    // out as one coalesced send instead of waiting for a
+                    // following key to flush it.
+                    jobs.flush_pending_input(&mut app);
                 }
             }
         }
     })();
     // Dropping the refresh handle ends its helper's `recv`, so the thread
-    // exits before the terminal is restored.
+    // exits before the terminal is restored. `ActionJobs` is dropped the
+    // same way but deliberately NOT joined: its threads are detached, so
+    // quitting during a slow spawn leaves at once instead of parking on
+    // the launch sleeps DB-06 moved off the UI thread (the process exit
+    // that follows ends the detached threads).
+    drop(jobs);
     drop(refresh);
     terminal.leave_raw();
     result
