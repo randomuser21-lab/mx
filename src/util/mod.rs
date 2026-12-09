@@ -24,7 +24,7 @@ pub(crate) use paths::{
     runtime_dir, shorten_path, socket_dir, state_home, uid, which,
 };
 pub(crate) use sanitize::{display_safe, sanitize_terminal_text};
-pub(crate) use shell::{first_token, shell_quote};
+pub(crate) use shell::shell_quote;
 pub(crate) use slug::{fnv1a, slugify, truncate_slug};
 pub(crate) use time::{human_age, now_secs, parse_rfc3339_secs};
 pub(crate) use version::{parse_version, version};

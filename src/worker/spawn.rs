@@ -1,4 +1,4 @@
-use super::{SpawnRequest, Spawned, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_tools, resolve_objective, build_brief, build_record, set_approval_deadline, build_envs, start_session, post_session_warnings};
+use super::{SpawnRequest, Spawned, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_tools, resolve_objective, build_brief, build_record, set_approval_deadline, build_envs, start_session, post_session_warnings, MachineVars};
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -191,6 +191,10 @@ pub(crate) fn spawn_with_existing(
         fresh: request.fresh,
     })?;
     let command_args = [mcp.args, plan.args].concat();
+    // The machine placeholders come from the one computation `harness_binary`
+    // shares with doctor/config/the missing-binary hint, so a prediction
+    // outside a spawn expands `{home}`/`{uid}`/`{runtime}` exactly as here.
+    let machine = MachineVars::new();
     let vars = Vars {
         name,
         task: &task,
@@ -204,10 +208,9 @@ pub(crate) fn spawn_with_existing(
         // Session options belong before the prompt: OMP stops parsing its
         // flags after the positional message.
         mcp_args: &command_args,
-        home: &crate::util::home_dir()
-            .map_or_default(|h| h.display().to_string()),
-        uid: &crate::util::uid().to_string(),
-        runtime: &crate::util::runtime_dir(),
+        home: &machine.home,
+        uid: &machine.uid,
+        runtime: &machine.runtime,
         objective: &objective_slug,
         objective_text: &objective_doc,
     };

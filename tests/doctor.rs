@@ -114,3 +114,80 @@ fn doctor_warns_on_a_pre_2_4_tmux() {
     assert!(ok, "{err}");
     assert!(!out.contains("older than 2.4"), "{out}");
 }
+
+/// Write an executable file (creating its parents) for a doctor fixture.
+fn write_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().expect("a parent directory")).unwrap();
+    fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+fn doctor_config(p: &Project, harness: &str, command: &str) {
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::write(
+        p.dir.join(".mx/config.toml"),
+        format!(
+            "[general]\ndefault_harness = \"{harness}\"\n\n[harnesses.{harness}]\ncommand = \"{command}\"\nprompt = \"{{task}}\"\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// CF-02: spawn runs the expanded command as ONE quoted executable, so
+/// doctor must resolve that whole string — a path with spaces is one binary,
+/// not its first token (`/opt/My` was the old false "missing").
+#[test]
+fn doctor_finds_a_harness_binary_whose_path_contains_spaces() {
+    let p = Project::new("doctor-spaces");
+    let agent = p.dir.join("My Tools").join("agent");
+    write_executable(&agent);
+    doctor_config(&p, "agent", &agent.display().to_string());
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "a spaced path is one executable: {err}\n{out}");
+    assert!(out.contains(&agent.display().to_string()), "{out}");
+}
+
+/// CF-02: `{home}` expands with the spawn's real home (the test harness
+/// sets `HOME` to `test-home`), so the literal `{home}/bin/agent` the old
+/// doctor looked for on PATH is found where spawn would run it.
+#[test]
+fn doctor_expands_the_home_placeholder_in_a_harness_command() {
+    let p = Project::new("doctor-home");
+    let agent = p.dir.join("test-home").join("bin").join("agent");
+    write_executable(&agent);
+    doctor_config(&p, "agent", "{home}/bin/agent");
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "{{home}} must expand as at spawn: {err}\n{out}");
+    assert!(out.contains(&agent.display().to_string()), "{out}");
+}
+
+/// CF-02: `{root}` expands with the project root, as at spawn.
+#[test]
+fn doctor_expands_the_root_placeholder_in_a_harness_command() {
+    let p = Project::new("doctor-root");
+    let agent = p.dir.join("agent");
+    write_executable(&agent);
+    doctor_config(&p, "agent", "{root}/agent");
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "{{root}} must expand as at spawn: {err}\n{out}");
+    // The root may be canonicalised, so pin the resolved suffix, not `p.dir`.
+    assert!(out.contains("/agent"), "{out}");
+}
+
+/// CF-02: `command = "echo --foo"` is ONE executable literally named
+/// `echo --foo` (spawn quotes it whole), not `echo` with an argument — even
+/// though `echo` is on PATH, doctor must report it missing and fail, where
+/// the old first-token reading was a false "ok".
+#[test]
+fn doctor_treats_a_command_with_embedded_args_as_one_missing_executable() {
+    let p = Project::new("doctor-embedded-args");
+    doctor_config(&p, "embedded", "echo --foo");
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(!ok, "the whole command is the executable: {out}");
+    assert!(out.contains("missing"), "{out}");
+    assert!(out.contains("echo --foo"), "{out}");
+    assert!(err.contains("problem"), "{err}");
+}
