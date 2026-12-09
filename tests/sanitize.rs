@@ -1,5 +1,4 @@
 #![warn(unfulfilled_lint_expectations)]
-
 // Long scenario functions are the shape of these suites: one test, one
 // documented story. The length is the documentation, not a smell.
 #![expect(clippy::too_many_lines)]
@@ -39,6 +38,35 @@ fn list_sanitizes_worker_task_text() {
         out.contains("\\u001b"),
         "json must keep the record intact: {out}"
     );
+}
+
+/// UT-03: bidi controls are format characters, not C0/C1 controls, so the
+/// ESC/control assertions in the tests above cannot see them — yet a
+/// terminal honours U+202E and reorders the tail of the string. A task
+/// carrying every named bidi control must come back with them stripped on
+/// the human paths (spawn echo and `worker list`), the visible text joined.
+#[test]
+fn bidi_controls_do_not_reach_human_output() {
+    let p = Project::new("sanitize-bidi");
+    write_config(&p.dir);
+    let bidi = "\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
+    let task = format!("safe{bidi}evil");
+    let (ok, out, err) = p.run(&["worker", "spawn", "--name", "evil", "--task", &task]);
+    assert!(ok, "{err}");
+    for ch in bidi.chars() {
+        assert!(!out.contains(ch), "spawn leaked bidi {ch:?}: {out:?}");
+    }
+    let (ok, out, err) = p.run(&["worker", "list"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("safeevil"),
+        "the visible text should survive, joined: {out:?}"
+    );
+    for ch in bidi.chars() {
+        assert!(!out.contains(ch), "list leaked bidi {ch:?}: {out:?}");
+    }
+    assert_no_escapes(&out, "list stdout");
+    assert_no_escapes(&err, "list stderr");
 }
 
 /// Every string field of a record — not just `task` — is untrusted display

@@ -30,7 +30,8 @@ pub(crate) fn parse_rfc3339_secs(text: &str) -> Option<u64> {
     if parts.next().is_some()
         || !(1970..=9999).contains(&year)
         || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || day < 1
+        || day > days_in_month(year, month)
     {
         return None;
     }
@@ -41,6 +42,32 @@ pub(crate) fn parse_rfc3339_secs(text: &str) -> Option<u64> {
     let seconds =
         days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset;
     u64::try_from(seconds).ok()
+}
+
+/// Gregorian leap year: divisible by 4, except century years, which are leap
+/// only when divisible by 400 (2000 was leap, 2100 is not).
+fn is_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// Days in `month` of `year`. The calendar bound matters, not just 1..=31:
+/// without it `2023-02-31` silently rolled into March in the Hinnant
+/// conversion below, shifting every `--before` filter by days, and
+/// `2023-02-29` was accepted in a non-leap year. An out-of-range month
+/// yields 0, so the day check above rejects it whatever the day.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// `HH:MM[:SS][.fraction][Z|±HH:MM]`, as `(hour, minute, second, seconds east
