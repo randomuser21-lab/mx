@@ -261,16 +261,17 @@ pub(crate) fn redact_argv(args: &[String]) -> String {
             _ => break,
         }
     }
-    let verb = args.get(cmd_at).map(String::as_str).unwrap_or("");
-    let sub = args.get(cmd_at + 1).map(String::as_str).unwrap_or("");
+    let verb = args.get(cmd_at).map_or("", String::as_str);
+    let sub = args.get(cmd_at + 1).map_or("", String::as_str);
     let mode = match (verb, sub) {
         ("send" | "message", _) | ("worker", "send" | "message") => PositionalMode::Send,
         ("worker", "broadcast") | ("broadcast", _) => PositionalMode::Broadcast,
         ("spawn" | "new" | "start", _) | ("worker", "spawn" | "new" | "start") => {
             PositionalMode::Spawn
         }
-        ("worker", "deny") | ("deny", _) => PositionalMode::NameThenFree,
-        ("objective", "write" | "new" | "set") => PositionalMode::NameThenFree,
+        ("worker", "deny") | ("deny", _) | ("objective", "write" | "new" | "set") => {
+            PositionalMode::NameThenFree
+        }
         _ => PositionalMode::Plain,
     };
     // How many leading tokens form the command path and are never treated

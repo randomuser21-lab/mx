@@ -208,12 +208,12 @@ fn validate_placeholder_templates(h: &Harness) -> Result<(), String> {
 /// hot paths (the dashboard re-checks the orchestrator config) where
 /// the same stderr line per load would flood the terminal and the log.
 pub(crate) fn warn_if_local_config_ignored(project_root: &Path) {
+    static WARNED: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
     let Some(ignored) = ignored_local_project_config_path(project_root) else {
         return;
     };
-    static WARNED: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
     {
-        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut warned = WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if warned.as_deref() == Some(ignored.as_path()) {
             return;
         }

@@ -105,7 +105,6 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
     // which is when the parent directory must be synced as well. An
     // existing regular file falls through to the `O_NOFOLLOW` append open.
     let (mut file, created) = match fs::OpenOptions::new()
-        .write(true)
         .append(true)
         .create_new(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -114,7 +113,6 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
         Ok(file) => (file, true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let file = fs::OpenOptions::new()
-                .write(true)
                 .append(true)
                 .custom_flags(O_NOFOLLOW | O_NONBLOCK)
                 .open(path)
@@ -137,11 +135,7 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
     };
     // Check the opened inode, not just the path: a swap between the
     // pre-check and the open must not stream an append into a device.
-    if !file
-        .metadata()
-        .map(|m| m.is_file())
-        .unwrap_or(false)
-    {
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(format!(
             "refusing to append to {}: not a regular file",
             display_safe(&path.display().to_string(), false)

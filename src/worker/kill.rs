@@ -177,7 +177,7 @@ fn kill_impl(
             crate::messages::forget(root, name)?;
             crate::harness::builtins::codex::purge_codex_profile(root, name)?;
             crate::harness::builtins::claude::purge_claude_mcp_config(root, name)?;
-            set_approval_deadline(root, name, None);
+            set_approval_deadline(root, name, None)?;
             crate::registry::remove(root, name)?;
             return Ok(());
         }
@@ -206,8 +206,20 @@ fn kill_impl(
             crate::registry::save(root, &worker)?;
             // The approval deadline only means anything while pending; a
             // killed record must not leave one for a later incarnation to
-            // be swept by (LC-08).
-            set_approval_deadline(root, &worker.name, None);
+            // be swept by (LC-08). The kill has landed (session closed,
+            // record saved), so a failed clear is logged — like the
+            // status channel above — instead of aborting the rest of the
+            // subtree, but it must not vanish either (LC-09).
+            if let Err(e) = set_approval_deadline(root, &worker.name, None) {
+                crate::log::warning(
+                    "kill",
+                    &format!(
+                        "worker `{}` is killed but its approval deadline could not be cleared: {}",
+                        display_safe(&worker.name, false),
+                        display_safe(&e, false)
+                    ),
+                );
+            }
         }
     }
     Ok(())
@@ -265,6 +277,11 @@ fn remove_status_channel(root: &Path, name: &str, forget: bool) -> Result<(), St
 fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
     Cursor::forget_incarnation(root, worker)?;
     purge_per_worker_mcp_files(root, worker)?;
+    // No record survives to be pending again, and a same-name successor
+    // must not inherit this incarnation's approval deadline (LC-08).
+    // Cleared before the record is removed so a failure propagates with
+    // the record still present to retry from (LC-09).
+    set_approval_deadline(root, &worker.name, None)?;
     crate::registry::remove(root, &worker.name)?;
     crate::messages::forget(root, &worker.name)?;
     let kind = crate::harness::from_name(&worker.harness);
@@ -274,9 +291,6 @@ fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
         // future worker that reuses the session name.
         let _ = std::fs::remove_dir_all(crate::harness::omp_session_dir(root, &worker.session));
     }
-    // No record survives to be pending again, and a same-name successor
-    // must not inherit this incarnation's approval deadline (LC-08).
-    set_approval_deadline(root, &worker.name, None);
     Ok(())
 }
 

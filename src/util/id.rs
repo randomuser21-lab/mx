@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Mix a `u64` that is neither random nor sequential, for the fallback when
-/// `/dev/urandom` cannot be read: a SplitMix64 step over pid, time and the
+/// `/dev/urandom` cannot be read: a `SplitMix64` step over pid, time and the
 /// call counter, so two calls in the same second take different values.
 fn fallback_mix(counter: u64) -> u64 {
     let mut z = (now_secs()).wrapping_mul(0x9e37_79b9_7f4a_7c15);

@@ -961,7 +961,9 @@ mod tests {
     fn watchdog_trips_at_the_bound_not_before() {
         let now = Instant::now();
         let at_bound = now.checked_sub(REFRESH_WATCHDOG).unwrap();
-        let inside = now.checked_sub(REFRESH_WATCHDOG - Duration::from_secs(1)).unwrap();
+        let inside = now
+            .checked_sub(REFRESH_WATCHDOG.checked_sub(Duration::from_secs(1)).unwrap())
+            .unwrap();
         assert!(watchdog_due(true, Some(at_bound), now), "equality trips (>=)");
         assert!(!watchdog_due(true, Some(inside), now));
         assert!(!watchdog_due(false, Some(at_bound), now), "no flight, no watchdog");

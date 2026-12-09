@@ -167,10 +167,11 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
     // what makes the read reachable from outside a worker at all. A pane
     // without a record (`caller_name` = "") is restricted to nothing.
     {
+        use std::fmt::Write as _;
+
         use super::policy::{caller_name, env_agent};
         let claim = caller_name(root).or_else(env_agent);
         let allowed: Option<Vec<String>> = match claim {
-            None => None,
             Some(claim) if claim.is_empty() => Some(Vec::new()),
             Some(claim) if all.iter().any(|w| *w.name == claim) => {
                 let mut names =
@@ -178,7 +179,7 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
                 names.push(claim);
                 Some(names)
             }
-            Some(_) => None,
+            None | Some(_) => None,
         };
         if let Some(mut allowed) = allowed {
             if !allowed.iter().any(|n| n == &parent) {
@@ -192,7 +193,7 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
                 let rest = allowed.len().saturating_sub(8);
                 let mut readable = shown.join(", ");
                 if rest > 0 {
-                    readable.push_str(&format!(", \u{2026}, {rest} more"));
+                    let _ = write!(readable, ", \u{2026}, {rest} more");
                 }
                 if readable.is_empty() {
                     readable = "nothing".to_string();

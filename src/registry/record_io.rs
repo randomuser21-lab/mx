@@ -112,7 +112,9 @@ const KNOWN_RECORD_KEYS: &[&str] = &[
 /// are only created for records that carry unknown fields, which ordinary
 /// records never do.
 type PreservedKey = (Box<str>, u64, Box<str>);
-static PRESERVED_UNKNOWN_FIELDS: LazyLock<Mutex<HashMap<PreservedKey, Arc<Vec<(String, Json)>>>>> =
+type PreservedFields = Arc<Vec<(String, Json)>>;
+type PreservedMap = HashMap<PreservedKey, PreservedFields>;
+static PRESERVED_UNKNOWN_FIELDS: LazyLock<Mutex<PreservedMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn preserved_key(worker: &Worker) -> PreservedKey {
@@ -134,7 +136,7 @@ fn remember_unknown_fields(worker: &Worker, unknown: Vec<(String, Json)>) {
 /// record this process parsed for it carried any. Used by the writer.
 pub(crate) fn preserved_unknown_fields(
     worker: &Worker,
-) -> Option<Arc<Vec<(String, Json)>>> {
+) -> Option<PreservedFields> {
     let map = PRESERVED_UNKNOWN_FIELDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

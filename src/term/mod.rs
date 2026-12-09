@@ -83,10 +83,10 @@ impl Terminal {
             register_restore_state(
                 input.as_raw_fd(),
                 saved_termios.as_ref(),
-                winch_write.as_ref().map(|f| f.as_raw_fd()),
+                winch_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
             );
             if !install_signal_handlers(
-                winch_write.as_ref().map(|f| f.as_raw_fd()),
+                winch_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
             ) {
                 crate::log::warning(
                     "term",
@@ -257,7 +257,7 @@ impl Terminal {
             register_restore_state(
                 self.input.as_raw_fd(),
                 self.saved_termios.as_ref(),
-                self.winch_write.as_ref().map(|f| f.as_raw_fd()),
+                self.winch_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
             );
         }
         #[cfg(not(target_os = "linux"))]

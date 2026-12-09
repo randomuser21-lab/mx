@@ -33,6 +33,7 @@ pub(crate) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
 pub(crate) fn atomic_write_durable(path: &Path, content: &str, durable: bool) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    const MAX_ATTEMPTS: usize = 16;
     // A unique temp name keeps concurrent mx processes from writing the same
     // file. sync_all means a crash leaves either the old or the new state.
     // The temp is created with `create_new` (O_EXCL): a symlink pre-planted
@@ -42,7 +43,6 @@ pub(crate) fn atomic_write_durable(path: &Path, content: &str, durable: bool) ->
     // per-process counter) retries with a fresh name; any other open error
     // is returned as before.
     let mode = fs::metadata(path).ok().map(|m| m.permissions());
-    const MAX_ATTEMPTS: usize = 16;
     let mut last_exists: Option<std::io::Error> = None;
     for _attempt in 0..MAX_ATTEMPTS {
         let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_id()));

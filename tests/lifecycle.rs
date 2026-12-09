@@ -2906,8 +2906,8 @@ fn tst02_listed_statuses(p: &Project, names: &[&str]) -> Vec<String> {
 
 /// TST-02b — a dead pane in the sweep reads `exited`, from both live
 /// sources (`running`, `waiting`): SPEC-01 Refresh column, refresh.rs:121-124.
-/// MX_FAKE_PANE_DEAD is honoured by the fake's `-a` sweep since TST-01
-/// (`dead_val` on the pane_current_command branch), so the sweep sees both
+/// `MX_FAKE_PANE_DEAD` is honoured by the fake's `-a` sweep since TST-01
+/// (`dead_val` on the `pane_current_command` branch), so the sweep sees both
 /// sessions present but dead: the `!pane_live` arm, not absent-session.
 #[test]
 fn tst02_refresh_dead_pane_in_sweep_reads_exited() {
@@ -2937,7 +2937,7 @@ fn tst02_refresh_dead_pane_in_sweep_reads_exited() {
 /// TST-02b — a persisted `exited` record whose pane is alive reads
 /// `waiting` (refresh.rs:125-127, SPEC-01 Refresh `exited → waiting`).
 /// `exited` is synthetic and never persisted by mx itself, so it is
-/// hand-edited onto the disk record (record_io accepts any status string).
+/// hand-edited onto the disk record (`record_io` accepts any status string).
 /// GREEN today.
 #[test]
 fn tst02_refresh_exited_record_with_live_pane_reads_waiting() {
@@ -3015,7 +3015,7 @@ fn tst02_refresh_terminal_statuses_survive_an_absent_session() {
 }
 
 /// TST-02b — sending to a `paused`/`error` worker whose pane is alive
-/// delivers the text but does not revive the record: send_as only poses
+/// delivers the text but does not revive the record: `send_as` only poses
 /// `running` from non-terminal statuses (worker/status.rs:143-149,
 /// SPEC-01 Send `id` for terminal rows). GREEN today.
 #[test]

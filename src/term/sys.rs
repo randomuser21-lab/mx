@@ -525,7 +525,7 @@ pub(super) fn install_signal_handlers(_winch_write_fd: Option<core::ffi::c_int>)
 #[cfg(target_os = "linux")]
 pub(super) fn winch_pipe() -> Option<(File, File)> {
     use std::os::unix::io::FromRawFd;
-    const O_CLOEXEC: core::ffi::c_int = 0o2000000;
+    const O_CLOEXEC: core::ffi::c_int = 0o2_000_000;
     const O_NONBLOCK: core::ffi::c_int = 0o4000;
     const F_GETFL: core::ffi::c_int = 3;
     const F_SETFL: core::ffi::c_int = 4;
@@ -550,8 +550,8 @@ pub(super) fn winch_pipe() -> Option<(File, File)> {
     None
 }
 
-static PANIC_PREV: OnceLock<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>> =
-    OnceLock::new();
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
+static PANIC_PREV: OnceLock<PanicHook> = OnceLock::new();
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 /// Install the panic hook exactly once: restore the terminal from the
@@ -702,8 +702,8 @@ mod tests {
         let mut slave = 0i32;
         let rc = unsafe {
             openpty(
-                &mut master,
-                &mut slave,
+                &raw mut master,
+                &raw mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
@@ -800,7 +800,7 @@ mod tests {
             close(write_fd);
         }
         let mut status = 0i32;
-        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(unsafe { waitpid(pid, &raw mut status, 0) }, pid);
         // WIFSIGNALED with SIGTERM in the low 7 bits.
         assert_eq!(status & 0x7f, SIGTERM, "child status {status:#x}");
         assert!(poll_readable(read_fd, std::time::Duration::from_secs(2)));

@@ -96,8 +96,7 @@ fn main() {
         // `GIT_INDEX_FILE`; fall back to `<git-dir>/index` if an older git
         // lacks `--path-format`.
         let index = git(&["rev-parse", "--path-format=absolute", "--git-path", "index"])
-            .map(PathBuf::from)
-            .unwrap_or_else(|| dir.join("index"));
+            .map_or_else(|| dir.join("index"), PathBuf::from);
         if index.exists() {
             println!("cargo:rerun-if-changed={}", index.display());
         }

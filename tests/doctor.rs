@@ -267,7 +267,7 @@ fn global_mode_warns_when_the_local_project_config_exists_but_is_ignored() {
     );
     let stored = fs::read_dir(state.join("projects"))
         .unwrap()
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .any(|e| e.path().join("config.toml").is_file());
     assert!(
         stored,
