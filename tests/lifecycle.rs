@@ -896,6 +896,129 @@ fn failed_restart_validates_before_stopping_and_keeps_the_record() {
     assert!(sessions.contains("mx-keep"), "{sessions}");
 }
 
+/// The on-disk record of a spawned worker (its file stem is a slug
+/// plus a hash, never just the worker name), located by content.
+fn spawned_record_text(dir: &Path, name: &str) -> String {
+    let needle = format!("\"name\": \"{name}\"");
+    for entry in fs::read_dir(dir.join(".mx/workers")).unwrap().flatten() {
+        let text = fs::read_to_string(entry.path()).unwrap_or_default();
+        if text.contains(&needle) {
+            return text;
+        }
+    }
+    panic!("no record file for `{name}` under {}", dir.display());
+}
+
+/// LC-03: a restart whose MCP wiring can no longer be written must
+/// fail during preflight, *before* the live session is stopped — the
+/// old harness stays alive and its record untouched. Claude's
+/// `setup_mcp` ensures `.mx/mcp/` and writes its per-worker JSON
+/// there; replacing that directory with a regular file makes the
+/// wiring fail deterministically.
+#[test]
+fn restart_mcp_setup_failure_leaves_the_live_harness_running() {
+    let p = Project::new("restart-preflight-mcp");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "keep", "--task", "x"]);
+    assert!(ok, "{err}");
+    let record_before = spawned_record_text(&p.dir, "keep");
+    let mcp_dir = p.dir.join(".mx/mcp");
+    fs::remove_dir_all(&mcp_dir).unwrap();
+    fs::write(&mcp_dir, "not a directory").unwrap();
+    let before = p.logged();
+
+    let (ok, _, err) = p.run(&["worker", "restart", "keep"]);
+    assert!(!ok, "restart over unwritable MCP wiring must fail");
+    assert!(err.contains("cannot create"), "{err}");
+    let after = p.logged();
+    let new_lines = &after[before.len()..];
+    assert!(
+        !new_lines.contains("kill-session"),
+        "a preflight failure stopped the live harness: {new_lines}"
+    );
+    assert!(
+        !new_lines.contains("new-session"),
+        "a preflight failure launched a replacement: {new_lines}"
+    );
+    let sessions = p.fake_sessions();
+    assert!(sessions.contains("mx-keep"), "{sessions}");
+    assert_eq!(
+        record_before,
+        spawned_record_text(&p.dir, "keep"),
+        "a preflight failure rewrote the record"
+    );
+}
+
+/// LC-03: the same preflight promise covers the driver's spawn plan.
+/// OMP's plan creates its per-session conversation directory; putting
+/// a regular file where that directory belongs makes `spawn_plan`
+/// fail, and the restart must stop there with the harness alive.
+#[test]
+fn restart_spawn_plan_failure_leaves_the_live_harness_running() {
+    let p = Project::new("restart-preflight-plan");
+    write_omp_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "keep", "--task", "x"]);
+    assert!(ok, "{err}");
+    let record_before = spawned_record_text(&p.dir, "keep");
+    let session_dir = p.dir.join(".mx/omp/sessions/mx-keep");
+    fs::remove_dir_all(&session_dir).unwrap();
+    fs::write(&session_dir, "not a directory").unwrap();
+    let before = p.logged();
+
+    let (ok, _, err) = p.run(&["worker", "restart", "keep"]);
+    assert!(!ok, "restart with an uncreatable spawn plan must fail");
+    assert!(err.contains("cannot create OMP session directory"), "{err}");
+    let after = p.logged();
+    let new_lines = &after[before.len()..];
+    assert!(
+        !new_lines.contains("kill-session"),
+        "a spawn-plan failure stopped the live harness: {new_lines}"
+    );
+    let sessions = p.fake_sessions();
+    assert!(sessions.contains("mx-keep"), "{sessions}");
+    assert_eq!(
+        record_before,
+        spawned_record_text(&p.dir, "keep"),
+        "a spawn-plan failure rewrote the record"
+    );
+}
+
+/// LC-03 residual: tmux itself refusing the new session is the one
+/// relaunch failure preflight cannot prevent — the old session is
+/// already stopped by then. That failure must say so (never "left
+/// running"), keep the tmux error as the primary message, and restore
+/// the previous record into the free slot.
+#[test]
+fn restart_new_session_failure_says_the_old_harness_was_stopped() {
+    let p = Project::new("restart-postkill");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "worker", "--task", "do it"]);
+    assert!(ok, "{err}");
+    let record_before = spawned_record_text(&p.dir, "worker");
+
+    let (ok, _, err) = p.run_env(
+        &["worker", "restart", "worker"],
+        &[("MX_FAKE_NEW_SESSION_FAIL", "1")],
+    );
+    assert!(!ok, "a refused new session must fail the restart");
+    assert!(err.contains("new-session failed"), "{err}");
+    assert!(
+        err.contains("already been stopped before the relaunch failed"),
+        "the error must say the old harness is not running: {err}"
+    );
+    assert!(
+        err.contains("old harness is not running"),
+        "the error must not claim the old harness survived: {err}"
+    );
+    let sessions = p.fake_sessions();
+    assert!(
+        !sessions.contains("mx-worker"),
+        "the stopped old session must stay stopped: {sessions}"
+    );
+    let restored = spawned_record_text(&p.dir, "worker");
+    assert_eq!(restored, record_before, "the previous record was not restored");
+}
+
 #[test]
 fn restore_skips_a_paused_worker() {
     let p = Project::new("restore-paused");
