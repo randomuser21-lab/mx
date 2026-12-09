@@ -159,6 +159,130 @@ pub(crate) fn command_help(path: &[&str]) -> Option<String> {
     Some(page.to_string())
 }
 
+/// Subcommands of the group commands, for strict help-path validation
+/// (CLI-02). Kept next to the lookup so a new subcommand is one line here.
+const OBJECTIVE_SUBS: &[&str] = &["list", "ls", "show", "cat", "write", "new", "set", "rm", "remove", "delete"];
+const FEEDBACK_SUBS: &[&str] = &["report", "submit", "list", "ls", "path", "prune"];
+const LOCK_SUBS: &[&str] = &["acquire", "release", "status", "ls"];
+
+/// The refusal for a help path mx does not know (CLI-02): `mx help typo` and
+/// `mx worker typo --help` used to print a general page with exit 0, which
+/// reads as success for a command that does not exist. Returns `None` for a
+/// known path — including the bare prefix (`mx help`, `mx worker --help`),
+/// which keeps the general overview — and `Some(error)` otherwise, with a
+/// did-you-mean suggestion when a candidate is close to the typo.
+pub(crate) fn unknown_help_error(path: &[&str]) -> Option<String> {
+    if path.is_empty() || path.iter().all(|p| matches!(*p, "--help" | "-h")) {
+        return None;
+    }
+    let first = path[0];
+    let second = path.get(1).copied();
+    let known = match first {
+        "worker" | "workers" => second
+            .map_or(true, |s| WORKER_SUBS.iter().any(|w| w.worker.contains(&s))),
+        "objective" | "objectives" => {
+            second.map_or(true, |s| OBJECTIVE_SUBS.contains(&s))
+        }
+        "feedback" | "feedbacks" => second.map_or(true, |s| FEEDBACK_SUBS.contains(&s)),
+        "lock" => second.map_or(true, |s| LOCK_SUBS.contains(&s)),
+        "init" | "log" | "logs" | "history" | "install" | "doctor" | "config" | "restore"
+        | "models" | "mcp" | "tui" | "dashboard" | "master" | "back" | "home"
+        | "orchestrator-prompt" | "prompt" | "orchestrator-skill" | "supervision" | "help" => {
+            true
+        }
+        _ => WORKER_SUBS.iter().any(|w| match &w.top {
+            TopAliases::No => false,
+            TopAliases::Same => w.worker.contains(&first),
+            TopAliases::Only(aliases) => aliases.contains(&first),
+        }),
+    };
+    if known {
+        return None;
+    }
+    // Suggest within the group the user was already addressing, else among
+    // the top-level commands (canonical names first, then worker aliases).
+    let (token, prefix, candidates): (&str, String, Vec<&'static str>) = match (first, second) {
+        ("worker" | "workers", Some(s)) => (
+            s,
+            "mx worker ".to_string(),
+            WORKER_SUBS.iter().flat_map(|w| w.worker.iter().copied()).collect(),
+        ),
+        ("objective" | "objectives", Some(s)) => {
+            (s, "mx objective ".to_string(), OBJECTIVE_SUBS.to_vec())
+        }
+        ("feedback" | "feedbacks", Some(s)) => {
+            (s, "mx feedback ".to_string(), FEEDBACK_SUBS.to_vec())
+        }
+        ("lock", Some(s)) => (s, "mx lock ".to_string(), LOCK_SUBS.to_vec()),
+        _ => {
+            let mut names: Vec<&'static str> = vec![
+                "worker", "objective", "feedback", "lock", "init", "log", "history", "install",
+                "doctor", "config", "restore", "models", "mcp", "tui", "dashboard", "master",
+                "back", "orchestrator-prompt", "orchestrator-skill", "help",
+            ];
+            for w in WORKER_SUBS {
+                match &w.top {
+                    TopAliases::Same => names.extend(w.worker.iter().copied()),
+                    TopAliases::Only(aliases) => names.extend(aliases.iter().copied()),
+                    TopAliases::No => {}
+                }
+            }
+            (first, "mx ".to_string(), names)
+        }
+    };
+    let suggestion = did_you_mean(token, &candidates)
+        .map_or_else(String::new, |best| format!("\n\n  did you mean `{prefix}{best}`?"));
+    Some(format!(
+        "unknown help topic `{}`{suggestion}\n\n  run `mx help` for the command list",
+        crate::util::display_safe(&path.join(" "), false)
+    ))
+}
+
+/// The closest candidate to `token`, by edit distance, when it is plausibly
+/// the word the user meant (distance at most 2, a prefix either way, or one
+/// is a prefix of the other).
+fn did_you_mean<'a>(token: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let mut best: Option<(&'a str, usize)> = None;
+    for &candidate in candidates {
+        let distance = edit_distance(token, candidate);
+        let plausible = distance <= 2
+            || (token.len() >= 2 && candidate.starts_with(token))
+            || token.starts_with(candidate);
+        if plausible && best.map_or(true, |(_, d)| distance < d) {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+/// Levenshtein distance over characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut next = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            next.push((next[j] + 1).min(row[j + 1] + 1).min(row[j] + if ca == cb { 0 } else { 1 }));
+        }
+        row = next;
+    }
+    row[b.len()]
+}
+
+/// `mx COMMAND --help` on an unknown path (CLI-02): the `--help`/`-h` sits
+/// directly after one or two command words, and that path is not a command
+/// mx knows. A flag at position 0 is the bare overview request, and past
+/// two words it is payload text (`mx worker send NAME --help` is a
+/// message), matching [`help_request`].
+pub(crate) fn help_flag_error(args: &[String]) -> Option<String> {
+    let flag = args.iter().position(|a| a == "--help" || a == "-h")?;
+    if flag == 0 || flag > 2 {
+        return None;
+    }
+    unknown_help_error(&command_path(&args[..flag]))
+}
+
 pub(crate) fn command_path(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
@@ -209,7 +333,7 @@ pub(crate) fn help_request(args: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::HELP;
+    use super::{help_flag_error, unknown_help_error, HELP};
 
     /// The index is the only discovery surface before config loads. A command
     /// that dispatch answers but the index omits is invisible to an agent, so
@@ -256,5 +380,41 @@ mod tests {
         ] {
             assert!(HELP.contains(needle), "HELP index lost `{needle}`");
         }
+    }
+
+    /// CLI-02: a bare prefix keeps the overview, a known path keeps its
+    /// page, and an unknown path is an error with a suggestion.
+    #[test]
+    fn unknown_help_paths_are_errors_with_suggestions() {
+        for known in [
+            &[][..],
+            &["worker"][..],
+            &["worker", "spawn"][..],
+            &["objective", "list"][..],
+            &["lock", "acquire"][..],
+            &["log"][..],
+            &["spawn"][..],
+            &["--help"][..],
+        ] {
+            assert!(
+                unknown_help_error(known).is_none(),
+                "`{known:?}` must stay a help page"
+            );
+        }
+        let err = unknown_help_error(&["worker", "spwan"]).expect("a typo must be refused");
+        assert!(err.contains("unknown help topic `worker spwan`"), "{err}");
+        assert!(err.contains("did you mean `mx worker spawn`"), "{err}");
+        let err = unknown_help_error(&["typo"]).expect("an unknown topic must be refused");
+        assert!(err.contains("unknown help topic `typo`"), "{err}");
+        assert!(err.contains("mx help"), "{err}");
+        // `mx worker typo --help`: the flag right after the path.
+        let args: Vec<String> = ["worker", "typo", "--help"].iter().map(|s| s.to_string()).collect();
+        assert!(help_flag_error(&args).is_some());
+        // Payload position is not a help request.
+        let args: Vec<String> = ["worker", "send", "name", "--help"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(help_flag_error(&args).is_none());
     }
 }

@@ -132,8 +132,7 @@ pub(crate) fn spawn_team(
                 i + 1,
                 display_safe(&name, false),
                 display_safe(&request.harness, false),
-                cfg.harnesses
-                    .iter()
+                cfg.enabled_harnesses()
                     .map(|h| display_safe(&h.name, false))
                     .collect::<Vec<_>>()
                     .join(", ")

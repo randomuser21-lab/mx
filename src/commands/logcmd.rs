@@ -10,37 +10,64 @@ use std::io::Write;
 use std::path::Path;
 /// `mx log` — the per-project diagnostic trail (`.mx/mx.log`).
 pub(crate) fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
+    // Validate the tail before the missing-log answer, so a malformed
+    // invocation (`mx log extra`, `--json --path`) is a usage error even
+    // in a project that was never initialised.
+    parse_dump_args(args, "mx log")?;
     let Some(path) = log::candidate(root) else {
         return Err(format!(
             "no log: {} does not exist (run mx init)",
             util::display_safe(&project_state_dir(root).display().to_string(), false)
         ));
     };
-    dump_log(&path, args)
+    dump_log(&path, args, "mx log")
+}
+
+/// The strict `mx log`/`mx history` tail: `(lines, json, only_path)`.
+/// Positionals and unknown options are refused, and `--json` with
+/// `--path` is an explicit conflict rather than `--path` winning silently.
+fn parse_dump_args(args: &[String], label: &str) -> Result<(usize, bool, bool), String> {
+    let mut lines = 40usize;
+    let mut json = false;
+    let mut only_path = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--path" => only_path = true,
+            "--lines" | "-n" => {
+                let raw = args.get(i + 1).ok_or("--lines needs a number")?;
+                lines = raw.parse().map_err(|_| "--lines needs a number".to_string())?;
+                i += 1;
+            }
+            s if s.starts_with('-') && s.len() > 1 => {
+                return Err(format!(
+                    "unknown option `{}`\n\n  usage: {label} [--lines N] [--json] [--path]",
+                    util::display_safe(s, false)
+                ))
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument `{}`\n\n  usage: {label} [--lines N] [--json] [--path]",
+                    util::display_safe(other, false)
+                ))
+            }
+        }
+        i += 1;
+    }
+    if json && only_path {
+        return Err(format!(
+            "{label} --json and --path are exclusive: --path prints only the location, --json prints the lines; pass one"
+        ));
+    }
+    Ok((lines, json, only_path))
 }
 
 /// Print a log file (`mx log` or `mx history`): `--lines`/`-n` tail length,
 /// `--json` as `{"path","lines":[...]}`, `--path` prints just the location.
 /// Both commands differ only in which path they resolve; this is the body.
-fn dump_log(path: &Path, args: &[String]) -> Result<i32, String> {
-    let mut lines = 40usize;
-    if let Some(pos) = args.iter().position(|a| a == "--lines" || a == "-n") {
-        lines = args
-            .get(pos + 1)
-            .and_then(|v| v.parse().ok())
-            .ok_or("--lines needs a number")?;
-    }
-    for a in args {
-        match a.as_str() {
-            "--json" | "--path" | "--lines" | "-n" => {}
-            s if s.starts_with('-') => {
-                return Err(format!("unknown option `{}`", util::display_safe(s, false)))
-            }
-            _ => {}
-        }
-    }
-    let json = args.iter().any(|a| a == "--json");
-    let only_path = args.iter().any(|a| a == "--path");
+fn dump_log(path: &Path, args: &[String], label: &str) -> Result<i32, String> {
+    let (lines, json, only_path) = parse_dump_args(args, label)?;
     if only_path {
         println!("{}", util::display_safe(&path.display().to_string(), false));
         return Ok(0);
@@ -84,5 +111,5 @@ fn dump_log(path: &Path, args: &[String]) -> Result<i32, String> {
 /// per-project `mx log`. Works with no project state and a broken config, so it
 /// sits next to `log` in the early dispatch.
 pub(crate) fn cmd_history(args: &[String]) -> Result<i32, String> {
-    dump_log(&log::history_path(), args)
+    dump_log(&log::history_path(), args, "mx history")
 }

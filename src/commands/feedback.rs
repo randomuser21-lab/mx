@@ -27,6 +27,16 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                 .to_string(),
         );
     }
+    // SEC-02: `list`/`path` read the same machine-wide box prune rewrites,
+    // so they carry the same gate. The box is human-only collection; a
+    // worker (restricted or not) reports into it and never reads it back.
+    // `report` above stays ungated on purpose.
+    if matches!(sub, "list" | "ls" | "path") && caller_name(root).is_some() {
+        return Err(
+            "only the orchestrator reads the feedback box; a worker reports with `mx feedback report`"
+                .to_string(),
+        );
+    }
     match sub {
         "report" | "submit" => {
             let mut feedback: Option<String> = None;
@@ -58,6 +68,15 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                         ));
                     }
                 }
+            }
+            // CLI-05: --stdin used to overwrite --feedback in silence.
+            // Two answers to "where is the text" is an explicit error,
+            // raised before stdin is consumed.
+            if from_stdin && feedback.is_some() {
+                return Err(
+                    "mx feedback report --stdin and --feedback are exclusive: pass the text with only one of them"
+                        .to_string(),
+                );
             }
             if from_stdin {
                 let mut text = String::new();
@@ -94,12 +113,20 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                         let value = tail
                             .get(i + 1)
                             .ok_or("mx feedback list --limit needs a number")?;
-                        limit = Some(value.parse().map_err(|_| {
+                        let parsed: usize = value.parse().map_err(|_| {
                             format!(
                                 "invalid --limit `{}`; expected a positive integer",
                                 util::display_safe(value, false)
                             )
-                        })?);
+                        })?;
+                        // CLI-05: 0 parses fine but is not positive.
+                        if parsed == 0 {
+                            return Err(format!(
+                                "invalid --limit `{}`; expected a positive integer",
+                                util::display_safe(value, false)
+                            ));
+                        }
+                        limit = Some(parsed);
                         i += 2;
                     }
                     other => {

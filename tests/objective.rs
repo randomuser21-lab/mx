@@ -160,3 +160,52 @@ fn a_restricted_worker_cannot_write_the_shared_objective() {
     assert!(ok, "{err}");
     assert!(shown.contains("the goal"), "{shown}");
 }
+
+/// CLI-02 strict tails: a surplus positional is refused *before* anything
+/// happens, so `objective rm a b` cannot silently delete `a`.
+#[test]
+fn objective_rm_show_and_list_refuse_surplus_arguments() {
+    let p = Project::new("objective-strict");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["objective", "write", "goal-a", "the goal"]);
+    assert!(ok, "{err}");
+
+    let (ok, _, err) = p.run(&["objective", "rm", "goal-a", "goal-b"]);
+    assert!(!ok, "rm with a surplus argument must be refused");
+    assert!(err.contains("unexpected argument `goal-b`"), "{err}");
+    assert!(err.contains("usage: mx objective rm NAME"), "{err}");
+    assert!(
+        p.dir.join(".mx/objectives/goal-a.md").is_file(),
+        "goal-a was deleted despite the refusal"
+    );
+
+    let (ok, _, err) = p.run(&["objective", "show", "goal-a", "extra"]);
+    assert!(!ok);
+    assert!(err.contains("unexpected argument `extra`"), "{err}");
+
+    let (ok, _, err) = p.run(&["objective", "list", "extra"]);
+    assert!(!ok);
+    assert!(err.contains("unexpected argument `extra`"), "{err}");
+
+    // A clean rm still works afterwards.
+    let (ok, _, err) = p.run(&["objective", "rm", "goal-a"]);
+    assert!(ok, "{err}");
+    assert!(!p.dir.join(".mx/objectives/goal-a.md").exists());
+}
+
+/// CLI-03: --root written *after* the command is a global option for
+/// objective (its tail holds no free queue), not part of the name.
+#[test]
+fn objective_accepts_root_after_the_command() {
+    let p = Project::new("objective-root-after");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["objective", "write", "goal-r", "rooted goal"]);
+    assert!(ok, "{err}");
+    let root = p.dir.to_str().unwrap();
+    let (ok, shown, err) = p.run(&["objective", "show", "--root", root, "goal-r"]);
+    assert!(ok, "{err}");
+    assert!(shown.contains("rooted goal"), "{shown}");
+    let (ok, listed, err) = p.run(&["objective", "list", "--root", root]);
+    assert!(ok, "{err}");
+    assert!(listed.contains("goal-r"), "{listed}");
+}

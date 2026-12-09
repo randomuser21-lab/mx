@@ -2,8 +2,10 @@
 //! holds the token until it is killed, its `--ttl` passes, or the command after
 //! `--` finishes, so a printed token is never free before the caller starts.
 
+use crate::help::LOCK_HELP;
 use crate::lock;
 use crate::util;
+use std::io::IsTerminal;
 use std::path::Path;
 /// `mx lock acquire|release|status`: the shared N-token semaphore.
 ///
@@ -13,9 +15,10 @@ use std::path::Path;
 /// before the caller starts working.
 pub(crate) fn cmd_lock(root: &Path, args: &[String]) -> Result<i32, String> {
     let Some(sub) = args.first() else {
-        return Err(
-            "usage: mx lock acquire|release|status NAME\n  run `mx lock --help`".to_string(),
-        );
+        // CLI-02: a bare group command prints its help at exit 0, like
+        // `mx objective` and `mx feedback`, instead of a usage error.
+        print!("{LOCK_HELP}");
+        return Ok(0);
     };
     let rest = &args[1..];
     match sub.as_str() {
@@ -98,17 +101,40 @@ fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
         }
     }
     let name = name.ok_or("lock acquire needs a name")?;
+    // CLI-05: in a non-interactive shell, acquiring without --ttl and
+    // without `-- CMD` would park for an hour at a time with no terminal
+    // to kill it from. Refuse before taking a token; a terminal holder
+    // (a human who can Ctrl-C) keeps the park-until-killed behaviour.
+    if command.is_empty() && ttl.is_none() && !std::io::stdout().is_terminal() {
+        return Err(
+            "mx lock acquire needs --ttl D or -- CMD in a non-interactive shell: without one it would park holding the token with no terminal to stop it from"
+                .to_string(),
+        );
+    }
     let token = lock::acquire(root, &name, slots, wait, &owner)?;
     let id = token.id();
-    if json {
-        println!(
-            "{{\"lock\":{},\"token\":{},\"slot\":{}}}",
-            crate::registry::json_string(&name),
-            crate::registry::json_string(&id),
-            token.slot
-        );
-    } else {
-        println!("{}  slot {}", id, token.slot);
+    // CLI-05: the token as JSON always goes to stderr. Stdout is the
+    // CMD's own output under `-- CMD`, so a token printed there polluted
+    // it before the command even started. Without a command the stdout
+    // token line is kept (plain, or JSON with --json) for the holder
+    // invocation itself.
+    eprintln!(
+        "{{\"lock\":{},\"token\":{},\"slot\":{}}}",
+        crate::registry::json_string(&name),
+        crate::registry::json_string(&id),
+        token.slot
+    );
+    if command.is_empty() {
+        if json {
+            println!(
+                "{{\"lock\":{},\"token\":{},\"slot\":{}}}",
+                crate::registry::json_string(&name),
+                crate::registry::json_string(&id),
+                token.slot
+            );
+        } else {
+            println!("{}  slot {}", id, token.slot);
+        }
     }
     if !command.is_empty() {
         let program = command.remove(0);

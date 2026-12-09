@@ -18,6 +18,20 @@ pub(super) const SAFE_COMMANDS: &[&str] = &[
     "init",
     "install",
     "mcp",
+    // CLI-03: tails with no free positional queue, so a post-command
+    // --root/--socket is still a global option. `lock acquire -- CMD`
+    // keeps its free tail behind `--` (see strip_root_socket); the free
+    // queues that must never be stripped are send/spawn/broadcast and
+    // their --task/message payloads, which stay off this list.
+    "objective",
+    "objectives",
+    "log",
+    "logs",
+    "feedback",
+    "feedbacks",
+    "lock",
+    "history",
+    "models",
     // spawn/new take free text via --task, so their tail may legitimately
     // contain --root/--socket/-C; the post-command strip must not touch them.
     "tui",
@@ -100,6 +114,12 @@ pub(super) fn strip_root_socket(rest: &[String]) -> (Option<String>, Option<Stri
     let mut kept = Vec::new();
     let mut i = 0;
     while i < rest.len() {
+        // `--` opens a free tail (e.g. `lock acquire NAME -- CMD --root X`
+        // runs CMD with its own --root): never strip past it.
+        if rest[i] == "--" {
+            kept.extend(rest[i..].iter().cloned());
+            break;
+        }
         match parse_global_flag(rest, i) {
             Ok(Some((GlobalFlag::Root(value), n))) => {
                 root = Some(value);

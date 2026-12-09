@@ -1869,3 +1869,44 @@ fn tst03_first_matching_tty_decides_between_distinct_pane_ttys() {
     assert!(combined.contains("child"), "{combined}");
     assert!(combined.contains("lead"), "{combined}");
 }
+
+/// CLI-02: an unknown help path is an error on stderr (exit 1), not the
+/// general overview at exit 0. The bare prefix keeps the overview.
+#[test]
+fn unknown_help_path_is_an_error_not_the_overview() {
+    let p = Project::new("help-typo");
+    // No config: help answers (or refuses) before anything loads.
+    let (ok, _, err) = p.run(&["help", "typo"]);
+    assert!(!ok, "`mx help typo` must fail");
+    assert!(err.contains("unknown help topic `typo`"), "{err}");
+    let (ok, _, err) = p.run(&["worker", "typo", "--help"]);
+    assert!(!ok, "`mx worker typo --help` must fail");
+    assert!(err.contains("unknown help topic"), "{err}");
+    let (ok, _, err) = p.run(&["worker", "spwan", "--help"]);
+    assert!(!ok);
+    assert!(err.contains("did you mean `mx worker spawn`"), "{err}");
+    // Bare prefix and known paths still print their page at exit 0.
+    let (ok, out, err) = p.run(&["help"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("mx worker list"), "{out}");
+    let (ok, out, err) = p.run(&["help", "worker"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("mx worker"), "{out}");
+}
+
+/// CLI-02: `mx log` refuses positionals, and --json with --path is an
+/// explicit conflict instead of --path winning in silence.
+#[test]
+fn log_positional_and_json_path_conflict_are_refused() {
+    let p = Project::new("log-strict");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["log", "extra"]);
+    assert!(!ok);
+    assert!(err.contains("unexpected argument `extra`"), "{err}");
+    let (ok, _, err) = p.run(&["log", "--json", "--path"]);
+    assert!(!ok);
+    assert!(err.contains("exclusive"), "{err}");
+    let (ok, _, err) = p.run(&["history", "extra"]);
+    assert!(!ok);
+    assert!(err.contains("unexpected argument `extra`"), "{err}");
+}
