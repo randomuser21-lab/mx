@@ -1040,13 +1040,8 @@ fn pane_caller_spawn_lineage_survives_scrubbed_identity_env() {
     // this env adds only the pane markers, as in
     // `the_tmux_pane_keeps_a_restricted_worker_identified`. The fake
     // `list-panes` reports this process's pty for the only session (`child`).
-    let socket = p
-        .socket_log()
-        .lines()
-        .find(|line| !line.is_empty())
-        .unwrap_or_default()
-        .to_string();
-    assert!(!socket.is_empty(), "spawn never named a tmux socket");
+    // The fake keeps state per socket (TST-01): ask on the spawn socket.
+    let socket = tst03_spawn_socket(&p);
     let env = [
         ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
@@ -1123,13 +1118,8 @@ fn pane_caller_with_deleted_record_stays_restricted() {
         "parent-only",
     ]);
     assert!(ok, "{err}");
-    let socket = p
-        .socket_log()
-        .lines()
-        .find(|line| !line.is_empty())
-        .unwrap_or_default()
-        .to_string();
-    assert!(!socket.is_empty(), "spawn never named a tmux socket");
+    // The fake keeps state per socket (TST-01): ask on the spawn socket.
+    let socket = tst03_spawn_socket(&p);
     let env = [
         ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
@@ -1412,13 +1402,8 @@ fn pane_caller_status_shorthand_writes_itself_not_the_env_name() {
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
-    let socket = p
-        .socket_log()
-        .lines()
-        .find(|line| !line.is_empty())
-        .unwrap_or_default()
-        .to_string();
-    assert!(!socket.is_empty(), "spawn never named a tmux socket");
+    // The fake keeps state per socket (TST-01): ask on the spawn socket.
+    let socket = tst03_spawn_socket(&p);
     let env = [
         ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
@@ -1522,13 +1507,8 @@ fn pane_caller_with_deleted_record_cannot_submit_or_prune_feedback() {
         "parent-only",
     ]);
     assert!(ok, "{err}");
-    let socket = p
-        .socket_log()
-        .lines()
-        .find(|line| !line.is_empty())
-        .unwrap_or_default()
-        .to_string();
-    assert!(!socket.is_empty(), "spawn never named a tmux socket");
+    // The fake keeps state per socket (TST-01): ask on the spawn socket.
+    let socket = tst03_spawn_socket(&p);
     let env = [
         ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
@@ -1563,4 +1543,329 @@ fn pane_caller_with_deleted_record_cannot_submit_or_prune_feedback() {
         combined.contains("only the orchestrator prunes"),
         "{combined}"
     );
+}
+
+/// TST-03 helpers (SPEC-02 §6 rows 4, 5, 8 and 16): the named socket a
+/// fixture spawn actually ran on, as in
+/// `the_tmux_pane_keeps_a_restricted_worker_identified`. The per-session
+/// `pane-ttys` map (`Project::set_pane_tty`) gives the *other* sessions a
+/// distinct tty; a session with no map entry falls back to
+/// `MX_FAKE_PANE_TTY=1`, i.e. the pty of the mx process under test.
+fn tst03_spawn_socket(p: &Project) -> String {
+    let socket = p
+        .socket_log()
+        .lines()
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    assert!(!socket.is_empty(), "spawn never named a tmux socket");
+    socket
+}
+
+/// Run `mx mcp` on a real pty with one request line on stdin. `run_pty_env`
+/// cannot feed stdin, so the request is redirected from a file inside the
+/// pty shell: the controlling tty is unchanged (identity reads
+/// `/proc/self/stat`, not fd 0), so pane resolution sees the real pty.
+fn tst03_run_pty_mcp(
+    p: &Project,
+    args: &[&str],
+    request: &str,
+    envs: &[(&str, &str)],
+) -> (bool, String, String) {
+    let request_file = p.dir.join("tst03-mcp-request.jsonl");
+    fs::write(&request_file, request).unwrap();
+    let path = format!(
+        "{}:{}",
+        p.dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut inner = shell_quote(&mx().display().to_string());
+    for a in args {
+        inner.push(' ');
+        inner.push_str(&shell_quote(a));
+    }
+    inner.push_str(&format!(" < {}", shell_quote(&request_file.display().to_string())));
+    let mut command = Command::new("script");
+    command
+        .args(["-qec", &inner, "/dev/null"])
+        .current_dir(&p.dir)
+        .env("PATH", path);
+    scrub_worker_env(&mut command);
+    command.env("MX_STATE_MODE", "local");
+    command.env("MX_STATE_HOME", p.dir.join("state-home"));
+    command.env("HOME", p.dir.join("test-home"));
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let out = command.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+/// TST-03 (SPEC-02 §6 row 4): a restricted child's pane tty beats
+/// `MX_AGENT=lead`. The per-session map pins `mx-lead` to a tty that is not
+/// the caller's, while `mx-child` has no entry and therefore reports the
+/// caller's own pty (`MX_FAKE_PANE_TTY=1`). Two lead-only actions must be
+/// refused with the child's restrictions, not the spoofed lead's: writing
+/// another worker's status (`set_worker_status:self`, row 4's status form)
+/// and spawning an unrestricted child (the widening check).
+#[test]
+fn tst03_child_pane_tty_beats_lead_env_on_lead_only_actions() {
+    let p = Project::new("policy-tst03-child-beats-lead-env");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "x",
+        "--mx-tools",
+        "spawn_worker,set_worker_status:self",
+    ]);
+    assert!(ok, "{err}");
+    let socket = tst03_spawn_socket(&p);
+    p.clear_pane_ttys();
+    p.set_pane_tty("mx-lead", "/dev/pts/9871");
+    let env = [
+        ("MX_TMUX_SOCKET", socket.as_str()),
+        ("TMUX_PANE", "%0"),
+        ("MX_FAKE_PANE_TTY", "1"),
+        ("MX_AGENT", "lead"),
+    ];
+    // Status of another worker: allowed for `lead`, self-only for `child`.
+    let (ok, out, err) = p.run_pty_env(&["worker", "status", "lead", "done"], &env);
+    let combined = format!("{out}{err}");
+    assert!(
+        !ok,
+        "the pane child must not write the spoofed lead's status: {combined}"
+    );
+    assert!(
+        combined.contains("does not allow setting another worker's status"),
+        "the refusal must be the self-only status gate: {combined}"
+    );
+    // Spawn with `all`: a root/lead caller may widen, the pane child may not.
+    let (ok, out, err) = p.run_pty_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "grand",
+            "--task",
+            "x",
+            "--mx-tools",
+            "all",
+        ],
+        &env,
+    );
+    let combined = format!("{out}{err}");
+    assert!(
+        !ok,
+        "the pane child must not spawn an unrestricted grandchild: {combined}"
+    );
+    assert!(
+        combined.contains("widens"),
+        "the refusal must name the widening: {combined}"
+    );
+    let (ok, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{json}");
+    assert!(
+        !json.contains("\"name\":\"grand\""),
+        "the widening spawn must leave no record: {json}"
+    );
+    let lead = json
+        .split("\"name\":\"lead\"")
+        .nth(1)
+        .expect("lead record")
+        .split("\"name\":")
+        .next()
+        .unwrap_or_default();
+    assert!(
+        !lead.contains("\"status\":\"done\""),
+        "the spoofed env name must not receive the status write: {lead}"
+    );
+}
+
+/// TST-03 (SPEC-02 §6 row 5): a present controlling tty that matches no
+/// pane, plus `MX_AGENT=<restricted worker>`, resolves to the orchestrator
+/// and the env is ignored. Pinned merged semantics, read in
+/// `src/worker/identity.rs` (`resolve_caller`: `PaneLookup::NoMatch` =>
+/// `Caller::Orchestrator`; `policy_for_caller`: orchestrator => `all()`)
+/// and `src/commands/policy.rs` (`warn_if_unresolved_no_tty` only fires for
+/// `NoTty { env_name: None }`): this is neither a mutation refusal nor the
+/// DEC-C no-tty warning - it is a *silent* orchestrator. That matches
+/// SPEC-02 §3 step 2 and §6 row 5, so this test pins it green rather than
+/// documenting a spec contradiction.
+#[test]
+fn tst03_unmatched_tty_ignores_worker_env_and_is_silent_orchestrator() {
+    let p = Project::new("policy-tst03-unmatched-tty-env");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "x",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let socket = tst03_spawn_socket(&p);
+    // Both panes report a tty, neither is the caller's real pty.
+    p.clear_pane_ttys();
+    p.set_pane_tty("mx-lead", "/dev/pts/9871");
+    p.set_pane_tty("mx-child", "/dev/pts/9872");
+    let env = [
+        ("MX_TMUX_SOCKET", socket.as_str()),
+        ("TMUX_PANE", "%0"),
+        ("MX_AGENT", "child"),
+    ];
+    // Read: a `parent-only` child would be refused `list_workers`.
+    let (ok, out, err) = p.run_pty_env(&["worker", "list"], &env);
+    let combined = format!("{out}{err}");
+    assert!(ok, "unmatched tty must ignore MX_AGENT=child: {combined}");
+    assert!(combined.contains("child"), "{combined}");
+    // Mutation: allowed as the orchestrator, silently (no DEC-C warning,
+    // which is reserved for a no-tty claim-less caller), and parented to
+    // the explicit root "" instead of the env-named child.
+    let (ok, out, err) = p.run_pty_env(
+        &["worker", "spawn", "--name", "root2", "--task", "x"],
+        &env,
+    );
+    let combined = format!("{out}{err}");
+    assert!(ok, "unmatched-tty orchestrator may spawn: {combined}");
+    assert!(
+        !combined.contains("identity unresolved"),
+        "an unmatched tty is Orchestrator, not the warned NoTty case: {combined}"
+    );
+    let (ok, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{json}");
+    let segment = json
+        .split("\"name\":\"root2\"")
+        .nth(1)
+        .expect("root2 record must exist");
+    let segment = segment.split("\"name\":").next().unwrap_or(segment);
+    assert!(
+        segment.contains("\"parent\":\"\""),
+        "root2 must be a root spawn, not a child of MX_AGENT: {segment}"
+    );
+}
+
+/// TST-03 (SPEC-02 §6 rows 8-9): under a real pty, `mx mcp --self <richer>`
+/// is cross-checked by `with_identity` against the pane-resolved caller
+/// (`src/mcp/mod.rs`). The pane resolves `child`; `--self lead` must be
+/// refused naming both, while the matching `--self child` control on the
+/// same pty plumbing is accepted and serves the child's tools.
+#[test]
+fn tst03_mcp_self_mismatch_under_real_pty_refused_match_accepted() {
+    let p = Project::new("policy-tst03-mcp-self-pty");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "x",
+        "--mx-tools",
+        "spawn_worker,message_parent",
+    ]);
+    assert!(ok, "{err}");
+    let socket = tst03_spawn_socket(&p);
+    p.clear_pane_ttys();
+    p.set_pane_tty("mx-lead", "/dev/pts/9871");
+    let env = [
+        ("MX_TMUX_SOCKET", socket.as_str()),
+        ("TMUX_PANE", "%0"),
+        ("MX_FAKE_PANE_TTY", "1"),
+    ];
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+    let (ok, out, err) =
+        tst03_run_pty_mcp(&p, &["mcp", "--self", "lead", "--parent", ""], request, &env);
+    let combined = format!("{out}{err}");
+    assert!(
+        !ok,
+        "a --self richer than the pane caller must be refused: {combined}"
+    );
+    assert!(
+        combined.contains("refusing `--self lead`"),
+        "the refusal must name the declared flag: {combined}"
+    );
+    assert!(
+        combined.contains("resolves to `child`"),
+        "the refusal must name the pane-resolved child: {combined}"
+    );
+    // Control: the same pty, the matching declaration, is accepted.
+    let (ok, out, err) = tst03_run_pty_mcp(
+        &p,
+        &["mcp", "--self", "child", "--parent", "lead"],
+        request,
+        &env,
+    );
+    let combined = format!("{out}{err}");
+    assert!(ok, "a --self matching the pane caller must be accepted: {combined}");
+    assert!(combined.contains("\"name\":\"spawn_worker\""), "{combined}");
+}
+
+/// TST-03 (SPEC-02 §6 row 16): with two sessions carrying distinct pane
+/// ttys in the fake's per-session map, the first (and only) tty match
+/// decides. Phase A pins `mx-lead` (created first) to a foreign tty and
+/// leaves `mx-child` on the caller's pty: the restricted child resolves
+/// and `list` is refused, even though `MX_AGENT=lead` and lead is listed
+/// first. Phase B flips the map - `mx-child` foreign, `mx-lead` on the
+/// caller's pty - and the same command now resolves the unrestricted
+/// lead and succeeds. Creation order alone therefore decides nothing;
+/// the matching tty does.
+#[test]
+fn tst03_first_matching_tty_decides_between_distinct_pane_ttys() {
+    let p = Project::new("policy-tst03-first-match-tty");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "x",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let socket = tst03_spawn_socket(&p);
+    let env = [
+        ("MX_TMUX_SOCKET", socket.as_str()),
+        ("TMUX_PANE", "%0"),
+        ("MX_FAKE_PANE_TTY", "1"),
+        ("MX_AGENT", "lead"),
+    ];
+    // Phase A: only mx-child reports the caller's tty.
+    p.clear_pane_ttys();
+    p.set_pane_tty("mx-lead", "/dev/pts/9871");
+    let (ok, out, err) = p.run_pty_env(&["worker", "list"], &env);
+    let combined = format!("{out}{err}");
+    assert!(
+        !ok,
+        "the child's matching tty must decide over first-listed lead: {combined}"
+    );
+    assert!(combined.contains("list_workers"), "{combined}");
+    // Phase B: only mx-lead reports the caller's tty.
+    p.clear_pane_ttys();
+    p.set_pane_tty("mx-child", "/dev/pts/9872");
+    let (ok, out, err) = p.run_pty_env(&["worker", "list"], &env);
+    let combined = format!("{out}{err}");
+    assert!(ok, "lead's matching tty must now decide: {combined}");
+    assert!(combined.contains("child"), "{combined}");
+    assert!(combined.contains("lead"), "{combined}");
 }
