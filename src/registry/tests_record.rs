@@ -503,3 +503,660 @@ fn an_oversized_or_non_regular_record_is_refused() {
     std::fs::create_dir(&dir).unwrap();
     assert!(read_worker(&dir).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// TST-02a (Phase 1): branches of the `record_io.rs` scanner not covered by
+// the RG-01/RG-02 tests above. These pin the behaviour of this branch as it
+// stands, including where today's semantics are only a fallback a later
+// hardening (RG-05) may replace. Production code is untouched by this task.
+
+/// A complete, valid raw record whose `(name, created, session)` is the
+/// incarnation identity the RG-01 preservation table keys on. Every case
+/// below gets its own identity so parallel tests cannot leak preserved
+/// unknown fields into one another.
+fn t02_record(name: &str, created: u64) -> String {
+    format!(
+        "{{\"name\":\"{name}\",\"harness\":\"claude\",\"task\":\"x\",\"dir\":\"/tmp\",\
+         \"session\":\"mx-{name}\",\"created\":{created},\"updated\":{created},\
+         \"status\":\"running\",\"orchestrator\":\"\",\"parent\":\"\",\"depth\":0,\
+         \"socket\":\"\",\"mx_tools\":null,\"objective\":\"\",\"model\":\"\"}}"
+    )
+}
+
+/// Append raw `extra` pairs (starting with a comma) before the closing brace.
+fn t02_with_extra(base: &str, extra: &str) -> String {
+    let stripped = base.strip_suffix('}').expect("a record ends in }");
+    format!("{stripped}{extra}}}")
+}
+
+fn t02_scan(root: &std::path::Path, file: &str, text: &str) -> Result<Worker, String> {
+    let path = workers_dir(root).join(file);
+    std::fs::write(&path, text).unwrap();
+    read_worker(&path)
+}
+
+fn t02_replaced(text: &str, from: &str, to: &str) -> String {
+    let replaced = text.replacen(from, to, 1);
+    assert_ne!(replaced, text, "pattern {from:?} must occur in {text}");
+    replaced
+}
+
+fn t02_nested_array(depth: usize, inner: &str) -> String {
+    format!("{}{inner}{}", "[".repeat(depth), "]".repeat(depth))
+}
+
+#[test]
+fn truncated_record_json_is_rejected() {
+    let root = TempRoot::new("t02trunc");
+    ensure_state(&root).unwrap();
+    let base = t02_record("t02truncvalid", 730_001);
+    // Contrast: the untruncated record parses.
+    assert!(t02_scan(&root, "ok.json", &base).is_ok());
+
+    let no_close = base.strip_suffix('}').unwrap();
+    let cases: Vec<(&str, String)> = vec![
+        ("empty", String::new()),
+        ("open", "{".to_string()),
+        ("half", base[..base.len() / 2].to_string()),
+        ("noclose", no_close.to_string()),
+        ("comma-eof", format!("{no_close},")),
+        (
+            "string-eof",
+            "{\"name\":\"t02unterminated".to_string(),
+        ),
+        ("escape-eof", "{\"name\":\"t02bad\\".to_string()),
+        (
+            "array-eof",
+            "{\"name\":\"t02array\",\"session\":\"mx-t02array\",\
+             \"mx_tools\":[\"list_workers\""
+                .to_string(),
+        ),
+    ];
+    for (label, text) in &cases {
+        let err = t02_scan(&root, &format!("{label}.json"), text).unwrap_err();
+        assert!(!err.is_empty(), "{label} must be rejected");
+    }
+    let err = t02_scan(&root, "noclose2.json", no_close).unwrap_err();
+    assert!(
+        err.contains("input ended") || err.contains("expected `,`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn trailing_input_after_the_record_is_rejected_but_whitespace_is_not() {
+    let root = TempRoot::new("t02trail");
+    ensure_state(&root).unwrap();
+    let base = t02_record("t02trailvalid", 730_002);
+
+    for (label, suffix) in [
+        ("garbage", " garbage"),
+        ("second", "{}"),
+        ("word", " x"),
+    ] {
+        let err = t02_scan(&root, &format!("{label}.json"), &format!("{base}{suffix}"))
+            .unwrap_err();
+        assert!(err.contains("unexpected trailing input"), "{label}: {err}");
+    }
+
+    let worker = t02_scan(&root, "ws.json", &format!(" \n{base}\n\t ")).unwrap();
+    assert_eq!(&*worker.name, "t02trailvalid");
+}
+
+#[test]
+fn a_record_missing_its_name_or_a_session_is_rejected() {
+    let root = TempRoot::new("t02missing");
+    ensure_state(&root).unwrap();
+    let base = t02_record("t02present", 730_003);
+
+    let err = t02_scan(
+        &root,
+        "noname.json",
+        &t02_replaced(&base, "\"name\":\"t02present\",", ""),
+    )
+    .unwrap_err();
+    assert!(err.contains("missing name"), "{err}");
+
+    let err = t02_scan(
+        &root,
+        "nosession.json",
+        &t02_replaced(&base, "\"session\":\"mx-t02present\",", ""),
+    )
+    .unwrap_err();
+    assert!(err.contains("missing session"), "{err}");
+
+    // `name` is checked first, so an empty object reports the name.
+    let err = t02_scan(&root, "emptyobj.json", "{}").unwrap_err();
+    assert!(err.contains("missing name"), "{err}");
+    let err = t02_scan(&root, "onlysession.json", "{\"session\":\"mx-only\"}").unwrap_err();
+    assert!(err.contains("missing name"), "{err}");
+    let err = t02_scan(&root, "onlyname.json", "{\"name\":\"t02only\"}").unwrap_err();
+    assert!(err.contains("missing session"), "{err}");
+
+    // Present-but-empty is not missing: the checks are `Option` checks,
+    // with no non-empty requirement today.
+    let empty_named = t02_replaced(
+        &t02_replaced(&base, "\"name\":\"t02present\"", "\"name\":\"\""),
+        "\"session\":\"mx-t02present\"",
+        "\"session\":\"\"",
+    );
+    let worker = t02_scan(&root, "emptyvalues.json", &empty_named).unwrap();
+    assert_eq!(&*worker.name, "");
+    assert_eq!(&*worker.session, "");
+}
+
+/// The current defaults of a bare record. This pins today's lax reading
+/// (RG-05's target); it is not a claim that a record with almost every
+/// field absent *should* load.
+#[test]
+fn a_record_with_only_a_name_and_a_session_gets_the_current_defaults() {
+    let root = TempRoot::new("t02bare");
+    ensure_state(&root).unwrap();
+    let before = crate::util::now_secs();
+    let worker = t02_scan(
+        &root,
+        "bare.json",
+        "{\"name\":\"t02bare\",\"session\":\"mx-t02bare\"}",
+    )
+    .unwrap();
+    let after = crate::util::now_secs();
+    assert_eq!(&*worker.harness, "claude");
+    assert_eq!(&*worker.task, "");
+    assert_eq!(&*worker.dir, std::path::Path::new("."));
+    assert_eq!(&*worker.status, "waiting");
+    assert_eq!(&*worker.orchestrator, "");
+    assert_eq!(&*worker.parent, "");
+    assert_eq!(worker.depth, 0);
+    assert_eq!(&*worker.socket, "");
+    assert_eq!(worker.mx_tools, None);
+    assert_eq!(&*worker.objective, "");
+    assert_eq!(&*worker.model, "");
+    assert!(
+        worker.created >= before.saturating_sub(2) && worker.created <= after + 2,
+        "created {} must be the scanner's now, inside {before}..={after}",
+        worker.created
+    );
+    assert_eq!(worker.updated, worker.created);
+}
+
+/// Duplicated keys: the first occurrence wins (`read_worker_text` match
+/// guards), later ones are skipped after validation, known or unknown.
+#[test]
+fn duplicate_keys_keep_the_first_occurrence() {
+    let root = TempRoot::new("t02dup");
+    ensure_state(&root).unwrap();
+
+    // String and numeric known keys.
+    let base = t02_record("t02dupfirst", 730_101);
+    let text = t02_with_extra(
+        &base,
+        ",\"name\":\"second\",\"session\":\"mx-second\",\"status\":\"done\",\
+         \"harness\":\"omp\",\"created\":999,\"depth\":9",
+    );
+    let worker = t02_scan(&root, "first.json", text.as_str()).unwrap();
+    assert_eq!(&*worker.name, "t02dupfirst");
+    assert_eq!(&*worker.session, "mx-t02dupfirst");
+    assert_eq!(&*worker.status, "running");
+    assert_eq!(&*worker.harness, "claude");
+    assert_eq!(worker.created, 730_101);
+    assert_eq!(worker.updated, 730_101);
+    assert_eq!(worker.depth, 0);
+
+    // A duplicated known key is discarded whatever its (valid JSON) shape:
+    // numbers, objects and arrays are skipped, not type-checked.
+    let base = t02_record("t02duptype", 730_102);
+    let text = t02_with_extra(
+        &base,
+        ",\"name\":123,\"status\":{\"bogus\":true},\"created\":\"nope\",\
+         \"mx_tools\":\"none\",\"session\":[1,2]",
+    );
+    let worker = t02_scan(&root, "wrongtype.json", text.as_str()).unwrap();
+    assert_eq!(&*worker.name, "t02duptype");
+    assert_eq!(&*worker.status, "running");
+    assert_eq!(worker.created, 730_102);
+    assert_eq!(worker.mx_tools, None);
+    assert_eq!(&*worker.session, "mx-t02duptype");
+
+    // `mx_tools` first wins in both directions, even when the first is
+    // `null` (seen flag, not the `Option` slot, decides).
+    let base = t02_replaced(
+        &t02_record("t02duptools", 730_103),
+        "\"mx_tools\":null",
+        "\"mx_tools\":[\"list_workers\"]",
+    );
+    let text = t02_with_extra(&base, ",\"mx_tools\":null,\"mx_tools\":[\"spawn_worker\"]");
+    let worker = t02_scan(&root, "toolsfirst.json", text.as_str()).unwrap();
+    assert_eq!(
+        worker.mx_tools,
+        Some(vec!["list_workers".to_string()]),
+        "a later null must not widen a restrictive first policy"
+    );
+
+    let base = t02_record("t02dupnull", 730_104);
+    let text = t02_with_extra(&base, ",\"mx_tools\":[\"spawn_worker\"]");
+    let worker = t02_scan(&root, "nullfirst.json", text.as_str()).unwrap();
+    assert_eq!(worker.mx_tools, None);
+
+    // An unknown key's first occurrence is the one preserved (RG-01).
+    let base = t02_record("t02dupunknown", 730_105);
+    let text = t02_with_extra(&base, ",\"future_x\":\"first\",\"future_x\":\"second\"");
+    let worker = t02_scan(&root, "unknown.json", text.as_str()).unwrap();
+    let written = to_json(&worker);
+    assert_eq!(written.matches("\"future_x\"").count(), 1, "{written}");
+    assert!(written.contains("\"future_x\": \"first\""), "{written}");
+    assert!(!written.contains("second"), "{written}");
+
+    // A repeated `version` is discarded; the rewrite emits exactly one.
+    let base = t02_record("t02dupversion", 730_106);
+    let text = t02_with_extra(&base, ",\"version\":2,\"version\":99");
+    let worker = t02_scan(&root, "version.json", text.as_str()).unwrap();
+    let written = to_json(&worker);
+    assert_eq!(written.matches("\"version\"").count(), 1, "{written}");
+    assert!(written.contains("\"version\": 1"), "{written}");
+
+    // But a malformed duplicate is still validated-and-rejected while
+    // being skipped.
+    let base = t02_record("t02dupbad", 730_107);
+    let text = t02_with_extra(&base, ",\"name\":tru");
+    assert!(t02_scan(&root, "bad.json", text.as_str()).is_err());
+}
+
+/// Nesting past the scanner cap (64) is rejected on every path that walks
+/// a value: capturing a first unknown field (`value_json`), and skipping
+/// a duplicate unknown or duplicate known one (`skip_value`).
+#[test]
+fn values_nested_past_the_scanner_limit_are_rejected() {
+    let root = TempRoot::new("t02deep");
+    ensure_state(&root).unwrap();
+
+    // Moderate nesting under an unknown key parses and is preserved raw.
+    let moderate = t02_nested_array(40, "1");
+    let base = t02_record("t02deepok", 730_201);
+    let text = t02_with_extra(&base, &format!(",\"future_deep\":{moderate}"));
+    let worker = t02_scan(&root, "moderate.json", text.as_str()).unwrap();
+    let written = to_json(&worker);
+    assert!(
+        written.contains(&format!("\"future_deep\": {moderate}")),
+        "{written}"
+    );
+
+    // Boundary, counting the scalar at the bottom: 64 arrays parse, 65 do not.
+    let at_limit = t02_nested_array(64, "1");
+    let base = t02_record("t02deep64", 730_202);
+    let text = t02_with_extra(&base, &format!(",\"future_deep\":{at_limit}"));
+    assert!(t02_scan(&root, "atlimit.json", text.as_str()).is_ok());
+
+    let past_limit = t02_nested_array(65, "1");
+    let base = t02_record("t02deep65", 730_203);
+    let text = t02_with_extra(&base, &format!(",\"future_deep\":{past_limit}"));
+    let err = t02_scan(&root, "pastlimit.json", text.as_str()).unwrap_err();
+    assert!(err.contains("nesting too deep"), "{err}");
+
+    // Far past the cap, as arrays and as objects.
+    let deep = t02_nested_array(80, "1");
+    let base = t02_record("t02deep80", 730_204);
+    let text = t02_with_extra(&base, &format!(",\"future_deep\":{deep}"));
+    let err = t02_scan(&root, "deep80.json", text.as_str()).unwrap_err();
+    assert!(err.contains("nesting too deep"), "{err}");
+
+    let deep_obj = format!("{}1{}", "{\"a\":".repeat(80), "}".repeat(80));
+    let base = t02_record("t02deepobj", 730_205);
+    let text = t02_with_extra(&base, &format!(",\"future_deep\":{deep_obj}"));
+    let err = t02_scan(&root, "deepobj.json", text.as_str()).unwrap_err();
+    assert!(err.contains("nesting too deep"), "{err}");
+
+    // The same cap on the skipping paths: a *duplicate* unknown key and a
+    // duplicate known key are walked by `skip_value`, not captured.
+    let base = t02_record("t02deepdupunknown", 730_206);
+    let text = t02_with_extra(&base, &format!(",\"future_d\":1,\"future_d\":{deep}"));
+    let err = t02_scan(&root, "dupunknown.json", text.as_str()).unwrap_err();
+    assert!(err.contains("nesting too deep"), "{err}");
+
+    let base = t02_record("t02deepdupknown", 730_207);
+    let text = t02_with_extra(&base, &format!(",\"status\":{deep}"));
+    let err = t02_scan(&root, "dupknown.json", text.as_str()).unwrap_err();
+    assert!(err.contains("nesting too deep"), "{err}");
+}
+
+/// `created`/`updated`/`depth` go through `Scan::u64`, which yields `None`
+/// for any valid JSON value that is not a `u64` (string, float, exponent,
+/// negative, bool, null, array, object). The record then falls back
+/// exactly as if the key were absent. This pins that current semantics;
+/// RG-05 intends to revisit the silent `created` default.
+#[test]
+fn numeric_record_fields_with_wrong_types_fall_back_like_missing_values() {
+    let root = TempRoot::new("t02num");
+    ensure_state(&root).unwrap();
+    let before = crate::util::now_secs();
+
+    let bad_values = [
+        "\"730999\"", "1.5", "1e3", "-7", "true", "null", "{\"x\":1}", "[1,2]",
+    ];
+    for (index, bad) in bad_values.iter().enumerate() {
+        let created = 730_300 + index as u64;
+        let name = format!("t02created{index}");
+        let base = t02_record(&name, created);
+        let text = t02_replaced(
+            &base,
+            &format!("\"created\":{created}"),
+            &format!("\"created\":{bad}"),
+        );
+        let worker = t02_scan(&root, &format!("created{index}.json"), text.as_str()).unwrap();
+        let after = crate::util::now_secs();
+        assert!(
+            worker.created >= before.saturating_sub(2) && worker.created <= after + 2,
+            "created:{bad} must fall back to now, got {}",
+            worker.created
+        );
+        assert_ne!(worker.created, 730_999, "a string created must not be parsed");
+        assert_eq!(worker.updated, created, "a valid updated is untouched");
+    }
+
+    // The same fallback for `updated` lands on the (valid) `created`.
+    for (index, bad) in bad_values.iter().enumerate() {
+        let created = 730_350 + index as u64;
+        let name = format!("t02updated{index}");
+        let base = t02_record(&name, created);
+        let text = t02_replaced(
+            &base,
+            &format!("\"updated\":{created}"),
+            &format!("\"updated\":{bad}"),
+        );
+        let worker = t02_scan(&root, &format!("updated{index}.json"), text.as_str()).unwrap();
+        assert_eq!(worker.created, created);
+        assert_eq!(worker.updated, created, "updated:{bad} must fall back to created");
+    }
+
+    // And for `depth` it lands on 0.
+    for (index, bad) in bad_values.iter().enumerate() {
+        let name = format!("t02depth{index}");
+        let base = t02_record(&name, 730_380 + index as u64);
+        let text = t02_replaced(&base, "\"depth\":0", &format!("\"depth\":{bad}"));
+        let worker = t02_scan(&root, &format!("depth{index}.json"), text.as_str()).unwrap();
+        assert_eq!(worker.depth, 0, "depth:{bad} must fall back to 0");
+    }
+
+    // Contrast: a valid depth is kept, and `created: 0` is a real value,
+    // not the missing-field fallback.
+    let base = t02_record("t02depthok", 730_390);
+    let worker = t02_scan(
+        &root,
+        "depthok.json",
+        t02_replaced(&base, "\"depth\":0", "\"depth\":3").as_str(),
+    )
+    .unwrap();
+    assert_eq!(worker.depth, 3);
+    let worker = t02_scan(
+        &root,
+        "created0.json",
+        t02_replaced(&base, "\"created\":730390", "\"created\":0").as_str(),
+    )
+    .unwrap();
+    assert_eq!(worker.created, 0);
+
+    // Because the fallback leaves the slot `None`, the duplicate guard
+    // (`created.is_none()`) is still open: a later valid `created` fills
+    // it. A valid first `created` keeps winning over a later bad one.
+    let bad_first = t02_replaced(
+        &t02_record("t02createddup", 730_391),
+        "\"created\":730391",
+        "\"created\":\"nope\"",
+    );
+    let text = t02_with_extra(&bad_first, ",\"created\":730392");
+    let worker = t02_scan(&root, "createddup.json", text.as_str()).unwrap();
+    assert_eq!(worker.created, 730_392);
+
+    let base = t02_record("t02createddup2", 730_393);
+    let text = t02_with_extra(&base, ",\"created\":\"nope\"");
+    let worker = t02_scan(&root, "createddup2.json", text.as_str()).unwrap();
+    assert_eq!(worker.created, 730_393);
+
+    // An *invalid* JSON number is not a fallback: the scanner rejects it.
+    let text = t02_replaced(&base, "\"created\":730393", "\"created\":01");
+    let err = t02_scan(&root, "created01.json", text.as_str()).unwrap_err();
+    assert!(err.contains("invalid number"), "{err}");
+}
+
+/// String fields are strict: anything but a JSON string is an error,
+/// including a numeric `name` (the case that must never be coerced).
+#[test]
+fn string_record_fields_with_a_wrong_type_are_rejected() {
+    let root = TempRoot::new("t02str");
+    ensure_state(&root).unwrap();
+    let name = "t02strvalid";
+    let base = t02_record(name, 730_401);
+    assert!(t02_scan(&root, "ok.json", &base).is_ok());
+
+    let cases: Vec<(&str, String, String)> = vec![
+        ("name-num", format!("\"name\":\"{name}\""), "\"name\":42".to_string()),
+        ("name-null", format!("\"name\":\"{name}\""), "\"name\":null".to_string()),
+        ("name-obj", format!("\"name\":\"{name}\""), "\"name\":{}".to_string()),
+        ("harness-num", "\"harness\":\"claude\"".to_string(), "\"harness\":42".to_string()),
+        ("task-bool", "\"task\":\"x\"".to_string(), "\"task\":true".to_string()),
+        ("dir-num", "\"dir\":\"/tmp\"".to_string(), "\"dir\":42".to_string()),
+        (
+            "session-num",
+            format!("\"session\":\"mx-{name}\""),
+            "\"session\":42".to_string(),
+        ),
+        ("session-arr", format!("\"session\":\"mx-{name}\""), "\"session\":[]".to_string()),
+        ("status-bool", "\"status\":\"running\"".to_string(), "\"status\":false".to_string()),
+        (
+            "orchestrator-num",
+            "\"orchestrator\":\"\"".to_string(),
+            "\"orchestrator\":42".to_string(),
+        ),
+        ("parent-obj", "\"parent\":\"\"".to_string(), "\"parent\":{\"x\":1}".to_string()),
+        ("socket-num", "\"socket\":\"\"".to_string(), "\"socket\":42".to_string()),
+        ("objective-arr", "\"objective\":\"\"".to_string(), "\"objective\":[1]".to_string()),
+        ("model-num", "\"model\":\"\"".to_string(), "\"model\":42".to_string()),
+    ];
+    for (label, from, to) in &cases {
+        let text = t02_replaced(&base, from, to);
+        let err = t02_scan(&root, &format!("{label}.json"), text.as_str()).unwrap_err();
+        assert!(err.contains("expected `\"`"), "{label}: {err}");
+    }
+}
+
+/// `mx_tools` present but neither an array nor `null` is a corrupt policy,
+/// not an absent one: the whole record is rejected (no file is too kind
+/// to a hand edit that widens or invents a policy).
+#[test]
+fn mx_tools_with_a_non_array_value_rejects_the_whole_record() {
+    let root = TempRoot::new("t02toolsbad");
+    ensure_state(&root).unwrap();
+    let bad_values = [
+        "\"none\"",
+        "\"all\"",
+        "\"null\"",
+        "42",
+        "1.5",
+        "true",
+        "false",
+        "{}",
+        "{\"spawn_worker\":true}",
+    ];
+    for (index, bad) in bad_values.iter().enumerate() {
+        let name = format!("t02badtools{index}");
+        let base = t02_record(&name, 730_501 + index as u64);
+        let text = t02_replaced(&base, "\"mx_tools\":null", &format!("\"mx_tools\":{bad}"));
+        let err = t02_scan(&root, &format!("bad{index}.json"), text.as_str()).unwrap_err();
+        assert!(
+            err.contains("mx_tools must be an array or null"),
+            "mx_tools:{bad}: {err}"
+        );
+    }
+
+    // A value starting with `n` takes the `null` branch of the array
+    // reader, so a near-miss literal is rejected there instead.
+    for (label, bad) in [("nul", "nul"), ("nope", "nope")] {
+        let base = t02_record("t02badnull", 730_520);
+        let text = t02_replaced(&base, "\"mx_tools\":null", &format!("\"mx_tools\":{bad}"));
+        assert!(
+            t02_scan(&root, &format!("{label}.json"), text.as_str()).is_err(),
+            "mx_tools:{bad} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn mx_tools_null_empty_and_mixed_arrays_keep_distinct_meanings() {
+    let root = TempRoot::new("t02toolsok");
+    ensure_state(&root).unwrap();
+
+    // `null` (what the writer emits for "no policy") parses to `None`.
+    let base = t02_record("t02toolsnull", 730_601);
+    let worker = t02_scan(&root, "null.json", base.as_str()).unwrap();
+    assert_eq!(worker.mx_tools, None);
+
+    // `[]` is a present, empty allowlist: `Some(vec![])`, not `None`.
+    // Downstream these differ (`all()` vs deny-everything); see the
+    // policy-chain test below.
+    let text = t02_replaced(&base, "\"mx_tools\":null", "\"mx_tools\":[]");
+    let text = t02_replaced(&text, "\"name\":\"t02toolsnull\"", "\"name\":\"t02toolsempty\"");
+    let text = t02_replaced(
+        &text,
+        "\"session\":\"mx-t02toolsnull\"",
+        "\"session\":\"mx-t02toolsempty\"",
+    );
+    let worker = t02_scan(&root, "empty.json", text.as_str()).unwrap();
+    assert_eq!(worker.mx_tools, Some(Vec::<String>::new()));
+
+    let text = t02_replaced(
+        &t02_record("t02toolslist", 730_602),
+        "\"mx_tools\":null",
+        "\"mx_tools\":[\"list_workers\",\"spawn_worker\"]",
+    );
+    let worker = t02_scan(&root, "list.json", text.as_str()).unwrap();
+    assert_eq!(
+        worker.mx_tools,
+        Some(vec![
+            "list_workers".to_string(),
+            "spawn_worker".to_string()
+        ])
+    );
+
+    // Non-string members are skipped (validated, then dropped), matching
+    // the documented `filter_map(as_str)` behaviour of the old reader.
+    let text = t02_replaced(
+        &t02_record("t02toolsmixed", 730_603),
+        "\"mx_tools\":null",
+        "\"mx_tools\":[\"list_workers\",1,true,null,[\"nested\"],{\"k\":1},\"spawn_worker\"]",
+    );
+    let worker = t02_scan(&root, "mixed.json", text.as_str()).unwrap();
+    assert_eq!(
+        worker.mx_tools,
+        Some(vec![
+            "list_workers".to_string(),
+            "spawn_worker".to_string()
+        ])
+    );
+}
+
+/// RG-01 follow-up: `version` is tolerated in any shape (the reader asks
+/// `Scan::u64` for it and discards the result) and is always rewritten as
+/// a single `version: 1`, never preserved as an unknown field.
+#[test]
+fn a_version_field_of_any_shape_is_tolerated_and_rewritten_once_as_1() {
+    let root = TempRoot::new("t02version");
+    ensure_state(&root).unwrap();
+    let shapes = ["2", "\"2\"", "2.5", "-1", "true", "null", "{\"future\":true}", "[2]"];
+    for (index, shape) in shapes.iter().enumerate() {
+        let name = format!("t02version{index}");
+        let base = t02_record(&name, 730_701 + index as u64);
+        let text = format!("{{\"version\":{shape},{}", &base[1..]);
+        let worker = t02_scan(&root, &format!("version{index}.json"), text.as_str()).unwrap();
+        assert_eq!(&*worker.name, name.as_str());
+        let written = to_json(&worker);
+        assert_eq!(written.matches("\"version\"").count(), 1, "{written}");
+        assert!(written.contains("\"version\": 1"), "{written}");
+    }
+
+    // Absent (legacy v0) tolerated too, upgraded on rewrite.
+    let base = t02_record("t02versionabsent", 730_720);
+    let worker = t02_scan(&root, "absent.json", base.as_str()).unwrap();
+    let written = to_json(&worker);
+    assert_eq!(written.matches("\"version\"").count(), 1, "{written}");
+}
+
+/// The critical fail-closed chain, pinned as far as the registry reaches:
+///
+/// `read_worker` rejects a corrupt `mx_tools` (string/number/object) →
+/// the listing pass skips the unreadable file (`snapshot.rs`) →
+/// `find` therefore returns `Ok(None)`, never a widened `Some` →
+/// `mcp/policy.rs:16-23` maps `Err(_) | Ok(None)` to an empty
+/// `ToolPolicy`, and `commands/policy.rs:80-84` does the same for the
+/// CLI verbs. `policy_for` itself is `pub(super)` inside `mcp`, so it
+/// cannot be called from this registry test; the last step is asserted
+/// here through the exact empty-policy value those lines construct,
+/// and recorded as a limit in the task report.
+#[test]
+fn a_corrupt_mx_tools_record_is_ignored_by_find_and_list_so_policy_lookup_denies() {
+    let root = TempRoot::new("t02corrupt");
+    ensure_state(&root).unwrap();
+
+    // A healthy sibling proves the corrupt files do not poison the listing.
+    write_raw_record(&root, "t02sibling", &raw_record("t02sibling", 730_801, ""));
+    // A legitimately empty allowlist parses to `Some(vec![])`.
+    let empty = t02_replaced(
+        &raw_record("t02emptytools", 730_802, ""),
+        "\"mx_tools\":null",
+        "\"mx_tools\":[]",
+    );
+    write_raw_record(&root, "t02emptytools", &empty);
+
+    let cases: [(&str, u64, &str); 4] = [
+        ("t02corruptstr", 730_803, "\"none\""),
+        ("t02corruptstr2", 730_804, "\"all\""),
+        ("t02corruptnum", 730_805, "42"),
+        ("t02corruptobj", 730_806, "{\"spawn_worker\":true}"),
+    ];
+    for (name, created, bad) in cases {
+        let raw = t02_replaced(
+            &raw_record(name, created, ""),
+            "\"mx_tools\":null",
+            &format!("\"mx_tools\":{bad}"),
+        );
+        let path = write_raw_record(&root, name, &raw);
+        let err = read_worker(&path).unwrap_err();
+        assert!(err.contains("mx_tools must be an array or null"), "{err}");
+        // Absent, not widened: `Ok(None)` is what both policy gates deny on.
+        assert!(
+            find(&root, name).unwrap().is_none(),
+            "{name} with mx_tools:{bad} must not resolve to a record"
+        );
+    }
+
+    let listed = list(&root).unwrap();
+    let names: Vec<&str> = listed.iter().map(|w| &*w.name).collect();
+    assert!(names.contains(&"t02sibling"), "{names:?}");
+    assert!(names.contains(&"t02emptytools"), "{names:?}");
+    for (name, _, _) in cases {
+        assert!(!names.contains(&name), "{name} must be skipped by list");
+    }
+
+    // Inputs to the policy gates stay distinct: sibling `None` (no policy
+    // -> `all()` by design, `mcp/policy.rs:17-20`), empty-tools
+    // `Some(empty)` (explicit deny-all), corrupt `Ok(None)` above
+    // (deny-all by the `Err(_) | Ok(None)` arm).
+    let sibling = find(&root, "t02sibling").unwrap().unwrap();
+    assert_eq!(sibling.mx_tools, None);
+    let empty_tools = find(&root, "t02emptytools").unwrap().unwrap();
+    assert_eq!(empty_tools.mx_tools, Some(Vec::<String>::new()));
+
+    // The exact value `mcp/policy.rs:23` builds for `Err(_) | Ok(None)`:
+    // restricted (not `all()`), allowing nothing.
+    let denied = crate::policy::ToolPolicy::from_names(Vec::<String>::new());
+    assert!(!denied.is_unrestricted());
+    for tool in [
+        "list_workers",
+        "spawn_worker",
+        "spawn_team",
+        "message_parent",
+        "set_worker_status",
+        "navigate",
+    ] {
+        assert!(!denied.allows(tool), "{tool} must be denied");
+    }
+    assert!(denied.names().is_empty());
+}
