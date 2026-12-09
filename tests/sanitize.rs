@@ -151,7 +151,7 @@ fn children_sanitize_record_fields() {
     );
     // Keep the session present so refresh_statuses does not rewrite the
     // poisoned status to the clean `exited`.
-    fs::write(p.dir.join("sessions"), format!("{child_session}\n")).unwrap();
+    p.set_fake_sessions(&format!("{child_session}\n"));
 
     let (ok, out, err) = p.run_env(&["worker", "children"], &[("MX_AGENT", "boss")]);
     assert!(ok, "{err}");

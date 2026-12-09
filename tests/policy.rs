@@ -454,6 +454,58 @@ fn failures_land_in_the_project_log_and_mx_log_reads_them() {
     assert!(err.contains("run mx init"), "{err}");
 }
 
+/// Decode one fake-tmux log segment into argv tokens: bare tokens as-is,
+/// single-quoted spans with `\\n`/`\\t`/`\\r`/`\\\\` escapes and embedded
+/// `'\\''` quotes. See `FAKE_TMUX_SCRIPT` in tests/common/mod.rs.
+fn unquote_tokens(segment: &str) -> Vec<String> {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let mut token = String::new();
+        while i < chars.len() && !chars[i].is_whitespace() {
+            if chars[i] == '\'' {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\''
+                        && chars.get(i + 1) == Some(&'\\')
+                        && chars.get(i + 2) == Some(&'\'')
+                        && chars.get(i + 3) == Some(&'\'')
+                    {
+                        token.push('\'');
+                        i += 4;
+                    } else if chars[i] == '\'' {
+                        i += 1;
+                        break;
+                    } else if chars[i] == '\\'
+                        && matches!(chars.get(i + 1), Some('n' | 't' | 'r' | '\\'))
+                    {
+                        token.push(match chars[i + 1] {
+                            'n' => '\n',
+                            't' => '\t',
+                            'r' => '\r',
+                            _ => '\\',
+                        });
+                        i += 2;
+                    } else {
+                        token.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            } else {
+                token.push(chars[i]);
+                i += 1;
+            }
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
 #[test]
 fn spawn_list_capture_and_kill() {
     let p = Project::new("lifecycle");
@@ -478,19 +530,33 @@ fn spawn_list_capture_and_kill() {
         .find("\nrespawn-pane")
         .map(|i| start + i)
         .expect("the environment chain ends where the pane is respawned");
-    let env: Vec<(&str, &str)> = log[start..end]
-        .split(marker)
-        .skip(1)
-        .map(|seg| {
-            // Each pair but the last is followed by the chained ` ; ` separator.
-            let seg = seg.trim();
-            let seg = seg.strip_suffix(';').unwrap_or(seg).trim_end();
-            // An empty value leaves the bare key after the separator trims.
-            let (key, value) = seg.split_once(' ').unwrap_or((seg, ""));
-            (key, value)
-        })
-        .collect();
-    let keys: Vec<&str> = env.iter().map(|(k, _)| *k).collect();
+    // The fake logs argv shell-quoted (see `FAKE_TMUX_SCRIPT`), so decode
+    // the chained invocation token by token instead of splitting on
+    // spaces: values such as the brief carry spaces, and an empty value
+    // is the token `''`. A token is bare, single-quoted, or a mix joined
+    // at an embedded `'\\''`; inside quotes `\\n`, `\\t`, `\\r` and
+    // `\\\\` are escapes.
+    let tokens = unquote_tokens(&log[start..end]);
+    assert!(
+        tokens.first().is_some_and(|token| token == "set-environment"),
+        "env chain must start at set-environment: {tokens:?}"
+    );
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "set-environment" {
+            // `set-environment -t =mx-reviewer KEY [VALUE]`; a missing
+            // value reads as the chained `;` separator (or end of line).
+            let key = tokens.get(i + 3).cloned().unwrap_or_default();
+            let value = match tokens.get(i + 4) {
+                Some(value) if value != ";" => value.clone(),
+                _ => String::new(),
+            };
+            env.push((key, value));
+        }
+        i += 1;
+    }
+    let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(
         keys,
         [
@@ -510,7 +576,7 @@ fn spawn_list_capture_and_kill() {
     );
     let value = |key: &str| -> &str {
         env.iter()
-            .find(|(k, _)| *k == key).map_or_else(|| panic!("missing {key}; log was:\n{log}"), |(_, v)| *v)
+            .find(|(k, _)| k == key).map_or_else(|| panic!("missing {key}; log was:\n{log}"), |(_, v)| v.as_str())
     };
     // A direct spawn from the orchestrator: the worker's own name, no parent,
     // depth 0, the unrestricted tool policy and the project it was started in.
@@ -527,7 +593,9 @@ fn spawn_list_capture_and_kill() {
     assert_eq!(value("MX_PROJECT"), p.dir.display().to_string());
     assert_eq!(value("MX_BIN"), mx().display().to_string());
     let socket = p.socket_log();
-    let socket = socket.lines().next().unwrap_or_default();
+    // `socket_log` is one entry per invocation now, and default-server
+    // calls are empty lines; the spawn ran on the first named socket.
+    let socket = socket.lines().find(|line| !line.is_empty()).unwrap_or_default();
     assert_eq!(value("MX_TMUX_SOCKET"), socket);
     // The brief is the worker's rendered instructions: it names this worker
     // and its directory, carries the result-reporting channel, and closes on
@@ -635,8 +703,18 @@ fn the_tmux_pane_keeps_a_restricted_worker_identified() {
     // The pane identifies the caller by its controlling tty: run on a real pty
     // and let the fake `list-panes` report that pty for the last created
     // session (`child`). No MX_AGENT or MX_WORKER is present in this env.
+    // The fake keeps state per socket now, so ask on the socket the spawn
+    // actually ran on (the first named entry in the socket log) instead of
+    // an arbitrary name the shared-state fake used to answer for.
+    let socket = p
+        .socket_log()
+        .lines()
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    assert!(!socket.is_empty(), "spawn never named a tmux socket");
     let env = [
-        ("MX_TMUX_SOCKET", "mx-test"),
+        ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
         ("MX_FAKE_PANE_TTY", "1"),
     ];

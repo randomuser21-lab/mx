@@ -15,7 +15,7 @@ fn spawn_never_records_a_worker_as_orchestrator() {
     let p = Project::new("orchestrator");
     write_config(&p.dir);
     // The user's own session, which mx does not manage.
-    fs::write(p.dir.join("sessions"), "work\n").unwrap();
+    p.set_fake_sessions("work\n");
     let tmux_env = [("TMUX", "/tmp/tmux-1000/default,1,0")];
     let (ok, _, err) = p.run_env(
         &["worker", "spawn", "--name", "lead", "--task", "x"],
@@ -370,7 +370,7 @@ fn restore_keeps_a_root_worker_rooted() {
     assert!(ok, "{err}");
     // Simulate a reboot, then restore while an unrelated worker identity is
     // present in the environment (as it would be inside a harness session).
-    fs::write(p.dir.join("sessions"), "").unwrap();
+    p.set_fake_sessions("");
     let (ok, out, err) = p.run_env(&["restore"], &[("MX_WORKER", "child")]);
     assert!(ok, "{err}\n{out}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
@@ -396,13 +396,13 @@ fn restore_recreates_only_missing_live_workers() {
     assert!(ok, "{err}");
 
     // Simulate a reboot: the tmux server lost every session except one.
-    fs::write(p.dir.join("sessions"), "mx-alive\n").unwrap();
+    p.set_fake_sessions("mx-alive\n");
     let (ok, out, err) = p.run(&["restore"]);
     assert!(ok, "{err}");
     assert!(out.contains("dead"), "{out}");
     assert!(!out.contains("alive"), "{out}");
     assert!(!out.contains("finished"), "{out}");
-    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    let sessions = p.fake_sessions();
     assert!(sessions.contains("mx-dead"));
     assert!(!sessions.contains("mx-finished"));
     let log = p.logged();
@@ -456,7 +456,7 @@ fn explicit_status_survives_a_stopped_session() {
     let (ok, _, err) = p.run(&["status", "finished", "done"]);
     assert!(ok, "{err}");
     // Simulate the session disappearing outside mx (crash, manual kill).
-    std::fs::write(p.dir.join("sessions"), "").unwrap();
+    p.set_fake_sessions("");
     let (_, out, _) = p.run(&["list", "--json"]);
     assert!(out.contains("\"status\":\"done\""), "{out}");
 }
@@ -678,8 +678,7 @@ fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
     let dir = p.dir.clone();
     let handle = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(UNKNOWN_NAME_GRACE_SECS) / 3);
-        let state = std::fs::read_to_string(dir.join("sessions")).unwrap_or_default();
-        std::fs::write(dir.join("sessions"), format!("{state}mx-late\n")).unwrap();
+        append_fake_session(&dir, "mx-late");
         let mut record = dir.join(".mx/workers/late-0000000000000000.json");
         if let Ok(entries) = dir.join(".mx/workers").read_dir() {
             for entry in entries.flatten() {
@@ -844,7 +843,7 @@ fn failed_restart_validates_before_stopping_and_keeps_the_record() {
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(json.contains("\"name\":\"keep\""), "{json}");
     assert!(!json.contains("bogus"), "{json}");
-    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    let sessions = p.fake_sessions();
     assert!(sessions.contains("mx-keep"), "{sessions}");
 }
 
@@ -856,11 +855,11 @@ fn restore_skips_a_paused_worker() {
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "status", "pausedw", "paused"]);
     assert!(ok, "{err}");
-    fs::write(p.dir.join("sessions"), "").unwrap();
+    p.set_fake_sessions("");
     let (ok, out, err) = p.run(&["restore"]);
     assert!(ok, "{err}\n{out}");
     assert!(!out.contains("pausedw"), "{out}");
-    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    let sessions = p.fake_sessions();
     assert!(!sessions.contains("mx-pausedw"), "{sessions}");
 }
 
@@ -893,7 +892,7 @@ fn restore_skips_error_and_denied_records() {
             "",
         );
     }
-    fs::write(p.dir.join("sessions"), "").unwrap();
+    p.set_fake_sessions("");
 
     let (ok, out, err) = p.run(&["restore"]);
     assert!(ok, "{err}\n{out}");
@@ -902,7 +901,7 @@ fn restore_skips_error_and_denied_records() {
     for name in ["err", "den", "kil", "don"] {
         assert!(!out.contains(name), "restore recreated {name}: {out}");
     }
-    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    let sessions = p.fake_sessions();
     for name in ["mx-err", "mx-den", "mx-kil", "mx-don"] {
         assert!(
             !sessions.contains(name),
@@ -915,7 +914,7 @@ fn restore_skips_error_and_denied_records() {
         out.contains("run"),
         "restore skipped the running worker: {out}"
     );
-    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    let sessions = p.fake_sessions();
     assert!(sessions.contains("mx-run"), "{sessions}");
 }
 
@@ -963,7 +962,7 @@ fn wait_reports_an_exited_worker_as_finished() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "gone", "--task", "x"]);
     assert!(ok, "{err}");
-    fs::write(p.dir.join("sessions"), "").unwrap();
+    p.set_fake_sessions("");
     let (ok, out, err) = p.run(&["worker", "wait", "gone", "--timeout", "2"]);
     assert!(ok, "{err}\n{out}");
     assert!(out.contains("gone=exited"), "{out}");
@@ -1084,7 +1083,7 @@ fn forget_closes_an_untracked_session_with_no_record() {
     }
     let (ok, _, err) = p.run(&["worker", "kill", "orphan", "--forget"]);
     assert!(ok, "{err}");
-    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    let sessions = p.fake_sessions();
     assert!(!sessions.contains("mx-orphan"), "{sessions}");
 }
 
@@ -1930,7 +1929,7 @@ prompt = "{task}"
     let (ok, _, err) = p.run(&["worker", "send", "main", "status?"]);
     assert!(ok, "{err}");
     assert!(
-        p.logged().contains("send-keys -t =mx-main: -l -- status?"),
+        p.logged().contains("send-keys -t =mx-main: -l -- 'status?'"),
         "{}",
         p.logged()
     );
@@ -1994,7 +1993,7 @@ prompt = "{task}"
     assert!(main.contains("\"status\":\"killed\""), "{main}");
 
     // --- restore: a reboot wiped every session; only the live ones return ---
-    fs::write(p.dir.join("sessions"), "").unwrap();
+    p.set_fake_sessions("");
     let (ok, out, err) = p.run(&["restore"]);
     assert!(ok, "{err}\n{out}");
     // Positive control: the running workers are recreated.
@@ -2009,7 +2008,7 @@ prompt = "{task}"
         !out.contains("donew"),
         "restore recreated the done worker: {out}"
     );
-    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    let sessions = p.fake_sessions();
     assert!(sessions.contains("mx-live"), "{sessions}");
     assert!(sessions.contains("mx-sender"), "{sessions}");
     assert!(!sessions.contains("mx-main"), "{sessions}");

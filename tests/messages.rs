@@ -106,7 +106,7 @@ fn broadcast_verb_reaches_live_members_of_an_objective() {
     let log = p.logged();
     for name in ["alpha", "beta", "gamma"] {
         assert!(
-            log.contains(&format!("send-keys -t =mx-{name}: -l -- fall in")),
+            log.contains(&format!("send-keys -t =mx-{name}: -l -- 'fall in'")),
             "{name} did not get the text: {log}"
         );
     }
@@ -271,7 +271,7 @@ fn a_broadcast_overlaps_its_sends_instead_of_serialising_the_gaps() {
     let stamps = fs::read_to_string(p.dir.join("stamps.log")).unwrap();
     let texts: Vec<&str> = stamps
         .lines()
-        .filter(|l| l.contains("-l -- sync now"))
+        .filter(|l| l.contains("-l -- 'sync now'"))
         .collect();
     let enters: Vec<&str> = stamps
         .lines()
