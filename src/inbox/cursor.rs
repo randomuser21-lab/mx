@@ -8,6 +8,7 @@
 use crate::registry::{self, Json};
 use crate::util::{atomic_write, display_safe};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -169,10 +170,107 @@ pub(crate) fn gc_cursors(root: &Path) {
     }
 }
 
+/// Most bytes a persisted cursor file may occupy. `save_cursor` writes a
+/// few dozen bytes; anything larger is a corrupt or hostile replacement
+/// and must fall back to the default cursor instead of being read whole
+/// on every inbox pass.
+pub(super) const MAX_CURSOR_FILE_BYTES: u64 = 64 * 1024;
+
 pub(super) fn load_cursor(cursor_file: &Path, label: &str) -> (Cursor, Option<String>) {
-    let text = match fs::read_to_string(cursor_file) {
+    let unreadable = |detail: String| {
+        format!(
+            "{}: unreadable {} cursor ({}), reading from the start",
+            display_safe(&cursor_file.display().to_string(), false),
+            label,
+            detail
+        )
+    };
+    let cannot_read = |e: &std::io::Error| {
+        format!(
+            "cannot read {}: {}",
+            display_safe(&cursor_file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    };
+    // Refuse a symlink or any other non-regular entry, and refuse a file
+    // past the cap before reading a byte of it: an unbounded
+    // `read_to_string` here turned a planted huge cursor into an OOM on
+    // every inbox read. A missing cursor is the normal first-read shape
+    // and stays silent.
+    let meta = match fs::symlink_metadata(cursor_file) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Cursor::default(), None)
+        }
+        Err(e) => return (Cursor::default(), Some(cannot_read(&e))),
+    };
+    if !meta.file_type().is_file() {
+        return (
+            Cursor::default(),
+            Some(unreadable("not a regular file".to_string())),
+        );
+    }
+    if meta.len() > MAX_CURSOR_FILE_BYTES {
+        return (
+            Cursor::default(),
+            Some(unreadable(format!(
+                "too large: {} bytes, cap {}",
+                meta.len(),
+                MAX_CURSOR_FILE_BYTES
+            ))),
+        );
+    }
+    let mut file = match fs::File::open(cursor_file) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Cursor::default(), None)
+        }
+        Err(e) => return (Cursor::default(), Some(cannot_read(&e))),
+    };
+    // Re-check the opened inode, so a swap between the stat above and the
+    // open (to a device or a huge file) cannot stream past the cap.
+    match file.metadata() {
+        Ok(opened) if !opened.file_type().is_file() => {
+            return (
+                Cursor::default(),
+                Some(unreadable("not a regular file".to_string())),
+            )
+        }
+        Ok(opened) if opened.len() > MAX_CURSOR_FILE_BYTES => {
+            return (
+                Cursor::default(),
+                Some(unreadable(format!(
+                    "too large: {} bytes, cap {}",
+                    opened.len(),
+                    MAX_CURSOR_FILE_BYTES
+                ))),
+            )
+        }
+        Ok(_) => {}
+        Err(e) => return (Cursor::default(), Some(cannot_read(&e))),
+    }
+    // The bounded read keeps the allocation capped even if the file
+    // grows between the checks above and this read; the extra byte is
+    // how an over-cap read is told apart from a file exactly at the cap.
+    let mut bytes = Vec::new();
+    if let Err(e) = (&mut file)
+        .take(MAX_CURSOR_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+    {
+        return (Cursor::default(), Some(cannot_read(&e)));
+    }
+    if bytes.len() as u64 > MAX_CURSOR_FILE_BYTES {
+        return (
+            Cursor::default(),
+            Some(unreadable(format!(
+                "too large: {} bytes, cap {}",
+                bytes.len(),
+                MAX_CURSOR_FILE_BYTES
+            ))),
+        );
+    }
+    let text = match String::from_utf8(bytes) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Cursor::default(), None),
         Err(e) => {
             return (
                 Cursor::default(),
@@ -239,16 +337,49 @@ fn parse_cursor_file(text: &str) -> Option<Cursor> {
 }
 
 pub(super) fn save_cursor(root: &Path, cursor_file: &Path, cursor: Cursor) -> Result<(), String> {
+    save_cursor_inner(root, cursor_file, cursor, false)
+}
+
+/// Save a cursor computed after the reader detected a generation reset:
+/// the channel was truncated or rotated (the stored offset sits past the
+/// fresh file's EOF, so `read_channel` restarted from zero) or the caller
+/// explicitly replayed the current file with `--reset`. The new cursor
+/// primes over the monotone guard in `save_cursor_inner`: the persisted
+/// offset belongs to the previous generation, and keeping
+/// `existing.max(cursor)` there would leave it past EOF forever,
+/// replaying the new file's lines on every read until it grew past the
+/// phantom offset again.
+pub(super) fn save_cursor_after_generation_reset(
+    root: &Path,
+    cursor_file: &Path,
+    cursor: Cursor,
+) -> Result<(), String> {
+    save_cursor_inner(root, cursor_file, cursor, true)
+}
+
+fn save_cursor_inner(
+    root: &Path,
+    cursor_file: &Path,
+    cursor: Cursor,
+    generation_reset: bool,
+) -> Result<(), String> {
     registry::ensure_state(root)?;
-    // Monotone: the persisted cursor never moves backward. The scan in
-    // `read_channel` runs lock-free, so a slow reader can load an old (smaller)
-    // cursor, finish after a faster one, and try to write its smaller offset -
+    // Monotone, unless `generation_reset`: the persisted cursor never
+    // moves backward within a generation. The scan in `read_channel`
+    // runs lock-free, so a slow reader can load an old (smaller) cursor,
+    // finish after a faster one, and try to write its smaller offset -
     // which would rewind the cursor and replay lines. Re-read the current
-    // cursor here, under the registry lock the caller holds, and keep whichever
-    // is further along (`Cursor` orders by `byte_offset` then `last_line`). This
-    // makes the save the second, still-serialized half of the RMW.
-    let (existing, _warning) = load_cursor(cursor_file, "");
-    let cursor = existing.max(cursor);
+    // cursor here, under the registry lock the caller holds, and keep
+    // whichever is further along (`Cursor` orders by `byte_offset` then
+    // `last_line`). This makes the save the second, still-serialized half
+    // of the RMW. A generation reset bypasses the guard entirely: see
+    // `save_cursor_after_generation_reset`.
+    let cursor = if generation_reset {
+        cursor
+    } else {
+        let (existing, _warning) = load_cursor(cursor_file, "");
+        existing.max(cursor)
+    };
     let text = format!(
         "{{\n  \"byte_offset\": {},\n  \"last_line\": {}\n}}\n",
         cursor.byte_offset, cursor.last_line
