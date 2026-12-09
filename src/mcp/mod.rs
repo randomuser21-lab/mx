@@ -59,12 +59,21 @@ pub(crate) struct Server {
     root: PathBuf,
     cfg: Config,
     tmux: Tmux,
-    /// Name of the worker owning this MCP server. `--self`, or `MX_AGENT`.
+    /// The resolved caller (SPEC-02): pane worker, orchestrator, pane
+    /// without a record, or a no-tty claim. Kept beside the legacy
+    /// `agent`/`parent` strings below, which the tool handlers still read;
+    /// policy and `--self` acceptance are decided from this, never from
+    /// the strings alone.
+    caller: crate::worker::Caller,
+    /// Name of the worker owning this MCP server: the resolved worker, a
+    /// `--self` declared name cross-checked against it, or a no-tty
+    /// claimed name. Empty for the orchestrator and for a pane without a
+    /// record.
     agent: String,
     /// Name of that worker's parent. `--parent`, or `MX_PARENT`.
     parent: String,
-    /// mx tools this worker may call. Loaded from its record, from `MX_TOOLS`
-    /// as a fallback, or unrestricted when neither is present.
+    /// mx tools this worker may call, resolved from the caller's record by
+    /// `policy_for_caller` - never from `MX_TOOLS`.
     policy: crate::policy::ToolPolicy,
 }
 
@@ -72,16 +81,33 @@ impl Server {
     pub(crate) fn new(root: PathBuf, cfg: Config, tmux: Tmux) -> Server {
         // The pane (or controlling pty) is the authority, not MX_AGENT: a
         // worker can unset the environment, and a blank identity used to mean
-        // "orchestrator" with every tool allowed. `caller_identity` reads the
+        // "orchestrator" with every tool allowed. `resolve_caller` reads the
         // tmux session first and only falls back to the environment when the
-        // process has no terminal at all.
-        let agent = crate::worker::caller_identity(&root).unwrap_or_default();
+        // process has no terminal at all; a pane with no record resolves to
+        // the sentinel and gets the empty policy, never `all()` (ID-03).
+        let caller = crate::worker::resolve_caller(&root);
+        // DEC-C (ID-04): a no-tty server with no identity claim is the
+        // orchestrator's own `mx mcp` and keeps every tool - but never
+        // silently. Warn once here, at startup; `initialize` repeats it.
+        if caller.is_unresolved_no_tty() {
+            crate::log::warning(
+                "mcp",
+                "mx mcp: caller identity unresolved (no controlling tty, no MX_AGENT/MX_WORKER); treated as the orchestrator with every tool allowed",
+            );
+        }
+        let agent = match &caller {
+            crate::worker::Caller::Worker { name, .. } => name.clone(),
+            crate::worker::Caller::NoTty { env_name } => env_name.clone().unwrap_or_default(),
+            crate::worker::Caller::Orchestrator
+            | crate::worker::Caller::PaneWithoutRecord { .. } => String::new(),
+        };
         let parent = std::env::var("MX_PARENT").unwrap_or_default();
-        let policy = policy::policy_for(&root, &agent);
+        let policy = policy::policy_for_caller(&root, &caller);
         Server {
             root,
             cfg,
             tmux,
+            caller,
             agent,
             parent,
             policy,
@@ -110,21 +136,53 @@ impl Server {
         parent_name: String,
     ) -> Result<Server, String> {
         let declared = self_name.trim();
-        let real = crate::worker::caller_identity(&root);
-        let mismatch = match &real {
-            Some(real) => real != declared,
-            None => true,
-        };
-        if mismatch {
-            let seen = real.as_deref().map_or_else(
-                || "this process has no worker identity (no pane tty, no MX_AGENT)".to_string(),
-                |r| {
+        let caller = crate::worker::resolve_caller(&root);
+        // Accepted only for a resolved worker matching the declaration:
+        // a pane worker (the Codex case - no env reaches the MCP child, but
+        // the pane tty survives), or a no-tty claimed name a record backs
+        // (the documented env fallback). Everything else refuses, keeping
+        // the bare `--self` refusal: a claimed name with no record, a pane
+        // without a record, the orchestrator, and no-tty with no claim.
+        let (mismatch, seen) = match &caller {
+            crate::worker::Caller::Worker { name, .. } => (
+                name != declared,
+                format!(
+                    "this process resolves to `{}`",
+                    crate::util::display_safe(name, false)
+                ),
+            ),
+            crate::worker::Caller::NoTty { env_name: Some(name) }
+                if caller.effective_worker_name(&root).is_some() =>
+            {
+                (
+                    name != declared,
                     format!(
                         "this process resolves to `{}`",
-                        crate::util::display_safe(r, false)
-                    )
-                },
-            );
+                        crate::util::display_safe(name, false)
+                    ),
+                )
+            }
+            crate::worker::Caller::NoTty { env_name: Some(name) } => (
+                true,
+                format!(
+                    "this process resolves to `{}` by MX_AGENT/MX_WORKER but that worker has no record",
+                    crate::util::display_safe(name, false)
+                ),
+            ),
+            crate::worker::Caller::PaneWithoutRecord { session, .. } => (
+                true,
+                format!(
+                    "this process runs on tmux pane `{}` but has no worker record for that session; it has no worker identity to declare",
+                    crate::util::display_safe(session, false)
+                ),
+            ),
+            crate::worker::Caller::Orchestrator
+            | crate::worker::Caller::NoTty { env_name: None } => (
+                true,
+                "this process has no worker identity (no pane tty, no MX_AGENT)".to_string(),
+            ),
+        };
+        if mismatch {
             return Err(format!(
                 "refusing `--self {}`: {} — the flag is only for the MCP child mx spawns inside that worker's session",
                 crate::util::display_safe(declared, false),
@@ -132,10 +190,11 @@ impl Server {
             ));
         }
         Ok(Server {
-            policy: policy::policy_for(&root, declared),
+            policy: policy::policy_for_caller(&root, &caller),
             root,
             cfg,
             tmux,
+            caller,
             agent: declared.to_string(),
             parent: parent_name,
         })
@@ -261,11 +320,16 @@ impl Server {
                     names.push(crate::mcpconfig::FEEDBACK_TOOL);
                 }
                 let available = names.join(", ");
-                let instructions = if self.policy.is_unrestricted() {
+                let mut instructions = if self.policy.is_unrestricted() {
                     format!("The mx worker tools are available in this session: {available}.")
                 } else {
                     format!("This worker may call only these mx tools: {available}.")
                 };
+                if self.caller.is_unresolved_no_tty() {
+                    instructions.push_str(
+                        " This process has no resolved worker identity (no controlling tty, no MX_AGENT/MX_WORKER); it is treated as the orchestrator and the startup was logged as identity-unresolved.",
+                    );
+                }
                 Some(success(
                     &id,
                     &format!(

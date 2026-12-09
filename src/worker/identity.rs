@@ -131,26 +131,194 @@ pub(crate) fn unknown_wait_error(unknown: &[String]) -> String {
     )
 }
 
-/// The worker driving this process, resolved without trusting its environment.
+/// How a [`Caller::Worker`] was resolved. `Pane` is the durable link (the
+/// controlling tty matched a tmux pane whose session has a record);
+/// `EnvFallback` is only constructed for a no-tty process whose claimed
+/// env name has a record (see [`Caller::effective_worker_name`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CallerVia {
+    Pane,
+    EnvFallback,
+}
+
+/// The caller driving this process, resolved without trusting its
+/// environment (SPEC-02, `docs/correction-spec-identity.md`).
 ///
 /// A worker can unset `MX_AGENT`, `MX_WORKER`, `TMUX_PANE` and
 /// `MX_TMUX_SOCKET`; an unset identity used to look like the orchestrator and
-/// lift every tool gate. The tmux pane is the durable link: the harness runs on
-/// a pty, and `/proc/self/stat` still names that pty after every variable is
-/// gone. So the controlling tty is looked up across the tmux servers of this
-/// user, then its session is matched against a record.
+/// lift every tool gate. The tmux pane is the durable link: the harness runs
+/// on a pty, and `/proc/self/stat` still names that pty after every variable
+/// is gone. So the controlling tty is looked up across the tmux servers of
+/// this user, then its session is matched against a record.
 ///
 /// The environment is only a fallback for a process with no controlling tty
-/// (a pipe, a non-Linux host): there the pane cannot be identified at all.
-/// `None` means "the orchestrator, or a plain terminal": not a worker.
+/// (a pipe, a non-Linux host): there the pane cannot be identified at all,
+/// and a claimed name only becomes a worker once a record backs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Caller {
+    /// Worker resolved by its pane, or (via `EnvFallback`) by a no-tty env
+    /// name that a record backs.
+    Worker { name: String, via: CallerVia },
+    /// Controlling tty present, no pane matches: a plain human terminal,
+    /// the dashboard. The environment is ignored even if it names a worker.
+    Orchestrator,
+    /// The controlling tty matches a tmux pane, but no record carries that
+    /// session (record deleted, registry unreadable). Positive proof of
+    /// belonging to a worker pane, with no invocable name: restricted to
+    /// nothing, never the orchestrator (ID-03).
+    PaneWithoutRecord { tty: String, session: String },
+    /// No controlling tty. `env_name` is a *claimed* name
+    /// (`MX_AGENT`, else `MX_WORKER`), not yet a resolved worker: it only
+    /// becomes effective after a record lookup.
+    NoTty { env_name: Option<String> },
+}
+
+impl Caller {
+    /// The name this caller claims, if any. A claimed name is not a resolved
+    /// worker: `NoTty { env_name: Some(..) }` still needs a record lookup
+    /// before it may act (see [`Caller::effective_worker_name`]).
+    pub(crate) fn claimed_name(&self) -> Option<&str> {
+        match self {
+            Caller::Worker { name, .. } => Some(name),
+            Caller::NoTty { env_name } => env_name.as_deref(),
+            Caller::Orchestrator | Caller::PaneWithoutRecord { .. } => None,
+        }
+    }
+
+    /// The worker this caller *is*, once a record backs the claim: a pane
+    /// worker, or a no-tty claimed name with a record (`EnvFallback`).
+    /// `None` for the orchestrator, a pane without a record, a claimed
+    /// name with no record, and a no-tty process with no claim.
+    pub(crate) fn effective_worker_name(&self, root: &Path) -> Option<String> {
+        match self.resolved_worker(root) {
+            Some(Caller::Worker { name, .. }) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The resolved worker form of this caller, applying the SPEC-02
+    /// conversion: a pane worker as-is, or a no-tty claimed name a record
+    /// backs as `Worker { via: EnvFallback }`. `resolve_caller` never
+    /// returns the `EnvFallback` form directly; this conversion is where
+    /// it is made (policy and spawn-parent resolution).
+    pub(crate) fn resolved_worker(&self, root: &Path) -> Option<Caller> {
+        match self {
+            Caller::Worker { .. } => Some(self.clone()),
+            Caller::NoTty { env_name: Some(name) } => {
+                match crate::registry::find(root, name) {
+                    Ok(Some(_)) => Some(Caller::Worker {
+                        name: name.clone(),
+                        via: CallerVia::EnvFallback,
+                    }),
+                    _ => None,
+                }
+            }
+            Caller::Orchestrator
+            | Caller::PaneWithoutRecord { .. }
+            | Caller::NoTty { env_name: None } => None,
+        }
+    }
+
+    /// True for the DEC-C unresolved case: no controlling tty and no env
+    /// claim. Such a caller is treated as the orchestrator, but never
+    /// silently (ID-04): mutations carry a warning.
+    pub(crate) fn is_unresolved_no_tty(&self) -> bool {
+        matches!(self, Caller::NoTty { env_name: None })
+    }
+
+    /// The parent to record for a worker this caller spawns (single or
+    /// team), as `SpawnRequest.parent`'s `Some(..)` value: the resolved
+    /// caller's own name, or `""` for an explicit root. The environment
+    /// decides the parent only in the no-tty fallback, and only when a
+    /// record backs the claimed name (ID-01/ID-02).
+    pub(crate) fn spawn_parent(&self, root: &Path) -> Result<String, String> {
+        if let Some(Caller::Worker { name, .. }) = self.resolved_worker(root) {
+            return Ok(name);
+        }
+        match self {
+            Caller::Worker { .. } => unreachable!("a pane worker always resolves to itself"),
+            Caller::Orchestrator | Caller::NoTty { env_name: None } => Ok(String::new()),
+            Caller::PaneWithoutRecord { tty, session } => Err(format!(
+                "cannot spawn: this process runs on tmux pane `{}` (tty `{}`) but no worker record exists for that session; it is restricted to no tools",
+                display_safe(session, false),
+                display_safe(tty, false)
+            )),
+            Caller::NoTty { env_name: Some(name) } => Err(format!(
+                "cannot spawn: worker `{}` named by the environment has no worker record; it is restricted to no tools",
+                display_safe(name, false)
+            )),
+        }
+    }
+}
+
+/// The single policy resolution shared by the CLI gate and the MCP server
+/// (SPEC-02 §4): a resolved worker (pane, or env fallback backed by a
+/// record) takes its record's policy (`mx_tools: None` keeps the historical
+/// unrestricted behaviour); a claimed name with no record and a pane
+/// without a record are restricted to *nothing*; the orchestrator and the
+/// warned no-tty unresolved caller are unrestricted.
+pub(crate) fn policy_for_caller(root: &Path, caller: &Caller) -> crate::policy::ToolPolicy {
+    let from_record = |name: &str| match crate::registry::find(root, name) {
+        Ok(Some(record)) => record.mx_tools.map_or_else(
+            crate::policy::ToolPolicy::all,
+            crate::policy::ToolPolicy::from_names,
+        ),
+        // A record that exists but cannot be read must not widen the
+        // policy, and a record deleted while the worker still runs denies
+        // everything.
+        _ => crate::policy::ToolPolicy::from_names(Vec::<String>::new()),
+    };
+    if let Some(Caller::Worker { name, .. }) = caller.resolved_worker(root) {
+        return from_record(&name);
+    }
+    match caller {
+        Caller::Worker { .. } => unreachable!("a pane worker always resolves to itself"),
+        // A claimed name no record backs: restricted to nothing.
+        Caller::NoTty { env_name: Some(name) } => from_record(name),
+        Caller::PaneWithoutRecord { .. } => {
+            crate::policy::ToolPolicy::from_names(Vec::<String>::new())
+        }
+        Caller::Orchestrator | Caller::NoTty { env_name: None } => {
+            crate::policy::ToolPolicy::all()
+        }
+    }
+}
+
+/// Resolve the caller of this process (SPEC-02 §3). The first pane whose
+/// tty matches the controlling tty decides: a record for its session makes
+/// a pane worker, no record makes [`Caller::PaneWithoutRecord`] and stops
+/// (never a fall-through to the environment or to the orchestrator), and
+/// no pane match at all makes the orchestrator. Only a process with no
+/// controlling tty consults the environment, and then only as a claim.
+pub(crate) fn resolve_caller(root: &Path) -> Caller {
+    if let Some(tty) = controlling_tty() {
+        return match caller_from_pane_tty(root, &tty) {
+            PaneLookup::Worker(name) => Caller::Worker {
+                name,
+                via: CallerVia::Pane,
+            },
+            PaneLookup::WithoutRecord(session) => {
+                Caller::PaneWithoutRecord { tty, session }
+            }
+            PaneLookup::NoMatch => Caller::Orchestrator,
+        };
+    }
+    Caller::NoTty {
+        env_name: env_nonempty("MX_AGENT").or_else(|| env_nonempty("MX_WORKER")),
+    }
+}
+
+/// Legacy claimed-name view of [`resolve_caller`], kept for consumers not
+/// yet migrated to `Caller` (the self-kill guard, message append): a pane
+/// worker or a no-tty claimed name, else `None`. New policy and lineage
+/// code must use `resolve_caller`: this wrapper cannot tell a pane without
+/// a record from the orchestrator.
 pub(crate) fn caller_identity(root: &Path) -> Option<String> {
-    if let Some(name) = caller_from_pane_or_tty(root) {
-        return Some(name);
+    match resolve_caller(root) {
+        Caller::Worker { name, .. } => Some(name),
+        Caller::NoTty { env_name } => env_name,
+        Caller::Orchestrator | Caller::PaneWithoutRecord { .. } => None,
     }
-    if controlling_tty().is_some() {
-        return None;
-    }
-    env_nonempty("MX_AGENT").or_else(|| env_nonempty("MX_WORKER"))
 }
 
 pub(crate) fn env_nonempty(key: &str) -> Option<String> {
@@ -160,28 +328,39 @@ pub(crate) fn env_nonempty(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-pub(crate) fn caller_from_pane_or_tty(root: &Path) -> Option<String> {
+/// Total pane resolution for one controlling tty: the first pane (on the
+/// `MX_TMUX_SOCKET` server first, then on every server in the socket dir)
+/// whose tty matches decides, record or no record.
+enum PaneLookup {
+    Worker(String),
+    WithoutRecord(String),
+    NoMatch,
+}
+
+fn caller_from_pane_tty(root: &Path, tty: &str) -> PaneLookup {
     // Fast path: `MX_TMUX_SOCKET` only picks which server to ask; the caller is
     // matched by its controlling tty, never by the `TMUX_PANE` it exports. A
     // restricted worker could otherwise read `list-panes -a`, point `TMUX_PANE`
     // at a sibling's pane and borrow that sibling's identity - and so its
     // policy. The controlling tty is the durable link a process cannot fake, so
     // a pane is trusted only when its tty is the caller's own. No match falls
-    // through to the slow path below.
+    // through to the slow path below, but a match without a record is final:
+    // the caller runs on a worker pane, so it is never the orchestrator.
     if let Some(socket) = env_nonempty("MX_TMUX_SOCKET") {
-        if let Some(tty) = controlling_tty() {
-            for (pane_tty, session) in Tmux::new(&socket).pane_ttys().unwrap_or_default() {
-                if pane_tty == tty {
-                    if let Some(name) = worker_for_session(root, &session) {
-                        return Some(name);
-                    }
-                }
+        for (pane_tty, session) in Tmux::new(&socket).pane_ttys().unwrap_or_default() {
+            if pane_tty == tty {
+                return match worker_for_session(root, &session) {
+                    Some(name) => PaneLookup::Worker(name),
+                    None => PaneLookup::WithoutRecord(session),
+                };
             }
         }
     }
-    let tty = controlling_tty()?;
     let dir = crate::util::socket_dir();
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return PaneLookup::NoMatch;
+    };
+    for entry in entries.flatten() {
         let Some(socket) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -190,13 +369,23 @@ pub(crate) fn caller_from_pane_or_tty(root: &Path) -> Option<String> {
         };
         for (pane_tty, session) in panes {
             if pane_tty == tty {
-                if let Some(name) = worker_for_session(root, &session) {
-                    return Some(name);
-                }
+                return match worker_for_session(root, &session) {
+                    Some(name) => PaneLookup::Worker(name),
+                    None => PaneLookup::WithoutRecord(session),
+                };
             }
         }
     }
-    None
+    PaneLookup::NoMatch
+}
+
+#[cfg(test)]
+pub(crate) fn caller_from_pane_or_tty(root: &Path) -> Option<String> {
+    controlling_tty()?;
+    match resolve_caller(root) {
+        Caller::Worker { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
 pub(crate) fn worker_for_session(root: &Path, session: &str) -> Option<String> {
@@ -235,7 +424,10 @@ pub(crate) fn controlling_tty() -> Option<String> {
 /// `Some("")` is an explicit root: restore and restart pass the saved parent
 /// verbatim, and falling back to the environment there turned a root record
 /// into a child of the restoring worker, creating a cycle. Only an absent
-/// parent means "infer it from the environment".
+/// parent means "infer it from the environment". That inference is legacy
+/// plumbing for the internal restart/restore paths: the spawn surfaces
+/// (CLI single/team, MCP) pass `Some(caller.spawn_parent(..))` instead, so
+/// the environment alone no longer decides a new worker's parent (ID-01/02).
 pub(crate) fn infer_parent(requested: Option<&str>) -> String {
     match requested {
         Some(p) => p.trim().to_string(),
@@ -396,6 +588,21 @@ mod tests {
 
         let got = caller_from_pane_or_tty(&root);
 
+        // Same pane, record deleted: the total resolution is the sentinel,
+        // not `None`/orchestrator and not a fall-through to the slow path
+        // or the environment (ID-03).
+        std::fs::remove_file(root.join(".mx/workers/lead.json")).unwrap();
+        let without = resolve_caller(&root);
+        assert!(
+            matches!(&without, Caller::PaneWithoutRecord { session, .. } if session == "mx-lead"),
+            "a matched pane with no record must resolve to PaneWithoutRecord: {without:?}"
+        );
+        assert_eq!(
+            without.claimed_name(),
+            None,
+            "the sentinel claims no invocable name"
+        );
+
         env::remove_var("MX_TMUX_SOCKET");
         match saved_path {
             Some(p) => env::set_var("PATH", p),
@@ -409,6 +616,67 @@ mod tests {
             Some("lead"),
             "the slow path resolves the caller by its controlling tty"
         );
+    }
+
+    /// SPEC-02 §4 as one table: the sentinel and the ghost claim are
+    /// restricted to nothing, the orchestrator and the warned no-tty
+    /// caller are unrestricted, and a resolved worker (pane or env
+    /// fallback backed by a record) takes its record's policy. This is
+    /// the resolution both the CLI gate and the MCP server share.
+    #[test]
+    fn policy_for_caller_keeps_the_sentinel_empty_and_the_orchestrator_unrestricted() {
+        let root = std::env::temp_dir().join(format!("mx-ident-policy-{}", random_id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
+        std::fs::write(
+            root.join(".mx/workers/child.json"),
+            r#"{"name":"child","harness":"omp","task":"x","dir":"/tmp","session":"mx-child","created":1,"updated":1,"status":"running","orchestrator":"","parent":"","depth":0,"socket":"","mx_tools":["message_parent"]}"#,
+        )
+        .unwrap();
+
+        let restricted = policy_for_caller(
+            &root,
+            &Caller::Worker {
+                name: "child".to_string(),
+                via: CallerVia::Pane,
+            },
+        );
+        assert!(restricted.allows("message_parent"));
+        assert!(!restricted.allows("list_workers"));
+        assert_eq!(
+            policy_for_caller(
+                &root,
+                &Caller::NoTty {
+                    env_name: Some("child".to_string())
+                },
+            ),
+            restricted,
+            "an env fallback backed by a record is the same worker"
+        );
+        for caller in [
+            Caller::PaneWithoutRecord {
+                tty: "/dev/pts/9".to_string(),
+                session: "mx-child".to_string(),
+            },
+            Caller::NoTty {
+                env_name: Some("ghost".to_string()),
+            },
+        ] {
+            let policy = policy_for_caller(&root, &caller);
+            assert!(!policy.is_unrestricted(), "{caller:?} must not widen");
+            assert!(!policy.allows("message_parent"), "{caller:?}");
+            assert!(!policy.allows("list_workers"), "{caller:?}");
+        }
+        for caller in [
+            Caller::Orchestrator,
+            Caller::NoTty { env_name: None },
+        ] {
+            assert!(
+                policy_for_caller(&root, &caller).is_unrestricted(),
+                "{caller:?} is the orchestrator"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A restricted worker must not borrow a sibling's identity (and so its

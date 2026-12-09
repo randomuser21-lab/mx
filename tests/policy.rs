@@ -193,16 +193,22 @@ fn restricted_worker_cannot_use_other_mx_commands() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "spawn",
-        "--name",
-        "child",
-        "--task",
-        "y",
-        "--mx-tools",
-        "parent-only",
-    ]);
+    // Spawned by `lead`, so the child's record parent is `lead`: the
+    // `send` classification below reads that record (ID-06), and the
+    // `MX_PARENT` in the env is no longer what makes `lead` the parent.
+    let (ok, _, err) = p.run_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "child",
+            "--task",
+            "y",
+            "--mx-tools",
+            "parent-only",
+        ],
+        &[("MX_AGENT", "lead")],
+    );
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
     let (ok, out, err) = p.run_env(&["worker", "send", "lead", "hi"], &env);
@@ -1249,5 +1255,203 @@ prompt = "{task}"
         !ok || payload_lines.is_empty(),
         "the orchestrator name reached @mx_return (and thus a run-shell) \
          unquoted: ok={ok} out={out} err={err} payload_lines={payload_lines:?}"
+    );
+}
+
+/// ID-06 / send: the `message_parent` vs `message_worker` class comes from
+/// the resolved caller's record parent, never from `MX_PARENT`. A
+/// parent-only child whose record parent is `lead` reaches `lead` even
+/// when the env claims `peer` as its parent, and the same spoof cannot
+/// reclassify a message to `peer` as a parent message.
+#[test]
+fn spoofed_mx_parent_does_not_reclassify_send() {
+    let p = Project::new("policy-send-spoof");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "peer", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "child",
+            "--task",
+            "x",
+            "--mx-tools",
+            "parent-only",
+        ],
+        &[("MX_AGENT", "lead")],
+    );
+    assert!(ok, "{err}");
+    // The record says the parent is `lead`; the env claims `peer`.
+    let spoof = [("MX_AGENT", "child"), ("MX_PARENT", "peer")];
+    let (ok, _, err) = p.run_env(&["worker", "send", "lead", "hi"], &spoof);
+    assert!(ok, "the record parent must win over MX_PARENT: {err}");
+    let (ok, _, err) = p.run_env(&["worker", "send", "peer", "hi"], &spoof);
+    assert!(!ok, "a spoofed MX_PARENT must not reclassify a peer send");
+    assert!(err.contains("message_worker"), "{err}");
+}
+
+/// ID-06 / status: the one-word shorthand writes the resolved pane caller,
+/// not the worker `MX_AGENT` names. The pane identifies `child`; the env
+/// spoofs `lead`; `status done` must land on `child` alone.
+#[test]
+fn pane_caller_status_shorthand_writes_itself_not_the_env_name() {
+    let p = Project::new("policy-status-spoof");
+    write_config(&p.dir);
+    // `child` is spawned first on purpose: the fake `list-panes` reports
+    // the caller's pty for every session in creation order and the first
+    // tty match decides, so the pane must resolve to `child` here.
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "x",
+        "--mx-tools",
+        "set_worker_status:self",
+    ]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let env = [
+        ("MX_TMUX_SOCKET", "mx-test"),
+        ("TMUX_PANE", "%0"),
+        ("MX_FAKE_PANE_TTY", "1"),
+        ("MX_AGENT", "lead"),
+    ];
+    let (ok, out, err) = p.run_pty_env(&["worker", "status", "done"], &env);
+    let combined = format!("{out}{err}");
+    assert!(ok, "the pane caller writes its own status: {combined}");
+    assert!(combined.contains("child done"), "{combined}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    let lead = json
+        .split("\"name\":\"lead\"")
+        .nth(1)
+        .expect("lead record")
+        .split("\"name\":")
+        .next()
+        .unwrap_or_default();
+    assert!(
+        !lead.contains("\"status\":\"done\""),
+        "the spoofed env name must not receive the write: {lead}"
+    );
+    // And the no-argument read defaults to the pane caller's own record.
+    let (ok, out, err) = p.run_pty_env(&["worker", "status"], &env);
+    let combined = format!("{out}{err}");
+    assert!(ok, "{combined}");
+    assert!(combined.contains("child"), "{combined}");
+}
+
+/// ID-04 / DEC-C: a no-tty caller with no env claim is treated as the
+/// orchestrator, but never silently on a mutation. The CLI warns on a
+/// spawn (and stays quiet on a read); a bare MCP server warns at startup
+/// and still serves every tool. `--self` refusal without a resolvable
+/// identity is pinned by `mcp_self_flag_needs_a_resolvable_identity`.
+#[test]
+fn no_tty_caller_is_a_warned_orchestrator_on_mutations() {
+    let p = Project::new("policy-notty-warn");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "orphan", "--task", "x"]);
+    assert!(ok, "{err}");
+    assert!(
+        err.contains("identity unresolved"),
+        "a no-tty spawn must warn: {err}"
+    );
+    let (ok, _, err) = p.run(&["worker", "list"]);
+    assert!(ok, "{err}");
+    assert!(
+        !err.contains("identity unresolved"),
+        "a read must stay quiet: {err}"
+    );
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+    let (ok, out, err) = p.run_stdin(&["mcp"], request, &[]);
+    assert!(ok, "{err}");
+    assert!(
+        err.contains("identity unresolved"),
+        "a bare MCP server must warn at startup: {err}"
+    );
+    assert!(out.contains("spawn_worker"), "{out}");
+}
+
+/// ID-03/04, no-tty claimed name with no record: the claim alone buys
+/// nothing on either surface - CLI `list` and MCP tools both stay empty.
+#[test]
+fn claimed_worker_without_a_record_stays_restricted_no_tty() {
+    let p = Project::new("policy-ghost-claim");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "ghost")];
+    let (ok, _, err) = p.run_env(&["worker", "list"], &env);
+    assert!(!ok, "a claimed name with no record must not read as orchestrator");
+    assert!(err.contains("list_workers"), "{err}");
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+    let (ok, out, err) = p.run_stdin(&["mcp"], request, &env);
+    assert!(ok, "{err}");
+    assert!(
+        !out.contains("\"name\":\"spawn_worker\""),
+        "a ghost claim must get no gated MCP tool: {out}"
+    );
+    assert!(out.contains("report_feedback"), "{out}");
+}
+
+/// ID-03 sentinel, remaining open-looking surfaces: `submit-result` is
+/// refused by the empty policy (its exemption needs a resolved worker)
+/// and `feedback prune` refuses a caller with no record, while the pane
+/// still matches a live session.
+#[test]
+fn pane_caller_with_deleted_record_cannot_submit_or_prune_feedback() {
+    let p = Project::new("policy-pane-deleted-submit-prune");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "x",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let env = [
+        ("MX_TMUX_SOCKET", "mx-test"),
+        ("TMUX_PANE", "%0"),
+        ("MX_FAKE_PANE_TTY", "1"),
+    ];
+    let record = fs::read_dir(p.dir.join(".mx/workers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .find(|path| {
+            fs::read_to_string(path).is_ok_and(|content| {
+                content.contains("\"name\": \"child\"")
+                    || content.contains("\"name\":\"child\"")
+            })
+        })
+        .expect("child record must exist before deletion");
+    fs::remove_file(&record).unwrap();
+    let (ok, out, err) = p.run_pty_env(
+        &["worker", "submit-result", "child", "--summary", "x"],
+        &env,
+    );
+    let combined = format!("{out}{err}");
+    assert!(
+        !ok,
+        "a record-less pane caller must not submit a result: {combined}"
+    );
+    let (ok, out, err) = p.run_pty_env(&["feedback", "prune"], &env);
+    let combined = format!("{out}{err}");
+    assert!(!ok, "a record-less pane caller must not prune feedback");
+    assert!(
+        combined.contains("only the orchestrator prunes"),
+        "{combined}"
     );
 }
