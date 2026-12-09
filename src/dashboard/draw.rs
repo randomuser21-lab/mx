@@ -4,7 +4,7 @@
 use super::LoopState;
 use crate::term::Terminal;
 use crate::tui::{self, App};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Poll the window size and repaint from scratch when it moved. A frame
 /// composed for the old geometry says nothing about the cells the terminal
@@ -29,11 +29,66 @@ pub(super) fn resize(
     Ok(())
 }
 
-/// Drop the toast once it is well past its deadline. It goes first because a
+/// How long a toast stays up, in seconds (its stamp is whole seconds, see
+/// `toast_deadline`).
+const TOAST_TTL_SECS: u64 = 4;
+
+/// The wall-clock deadline of a toast stamped at `stamp` whole seconds:
+/// exactly that many seconds past the Unix epoch. Reconstructing it as a
+/// `SystemTime` instant is what gives the expiry and the wait below
+/// sub-second resolution from a whole-seconds stamp, and keeps the two
+/// computations reading the SAME deadline. A monotonic `Instant` stamped
+/// when the toast is set would be finer still, but `App.toast` stores
+/// `(String, u64)` and every setter lives in `actions.rs`/`tui` — outside
+/// this change's perimeter — so the deadline is reconstructed here from
+/// the stamp instead (the stamp's set time was within the stamped second,
+/// so a toast lives between three and four seconds by this clock).
+fn toast_deadline(stamp: u64) -> Option<SystemTime> {
+    std::time::UNIX_EPOCH
+        .checked_add(Duration::from_secs(stamp.saturating_add(TOAST_TTL_SECS)))
+}
+
+/// Whether a toast stamped at `stamp` is due at `now_secs` (whole seconds)
+/// or at wall time `wall_now`. Both comparisons are `>=` the same deadline
+/// (DB-04): at equality the toast is expired, so the wait computation can
+/// never observe a live toast whose remaining time is exactly zero and
+/// skip its poll — the old `>` here vs. a saturating subtraction in the
+/// wait left that one-second equality window spinning with no poll.
+fn toast_expired(stamp: u64, now_secs: u64, wall_now: SystemTime) -> bool {
+    if now_secs >= stamp.saturating_add(TOAST_TTL_SECS) {
+        return true;
+    }
+    toast_deadline(stamp).is_some_and(|deadline| wall_now >= deadline)
+}
+
+/// Wall-clock time left before a toast stamped at `stamp` expires,
+/// sub-second precise: zero once `wall_now` reaches the deadline.
+fn toast_remaining(stamp: u64, wall_now: SystemTime) -> Duration {
+    toast_deadline(stamp)
+        .and_then(|deadline| deadline.duration_since(wall_now).ok())
+        .unwrap_or(Duration::ZERO)
+}
+
+/// The shortest wait the loop is ever willing to poll with. A computed
+/// zero (a deadline crossed between the expiry check and the wait) must
+/// still poll briefly instead of busy-spinning one tick at full speed;
+/// the next tick's expiry check removes the cause.
+const MIN_WAIT: Duration = Duration::from_millis(1);
+
+fn clamp_wait(wait: Duration) -> Duration {
+    if wait.is_zero() {
+        MIN_WAIT
+    } else {
+        wait
+    }
+}
+
+/// Drop the toast once it reaches its deadline. It goes first because a
 /// lingering toast keeps re-triggering the refresh path.
 pub(super) fn expire_toast(app: &mut App, tick: &mut LoopState) {
-    if let Some((_, until)) = app.toast.as_ref() {
-        if tick.now > *until + 4 {
+    if let Some((_, stamp)) = app.toast.as_ref() {
+        let stamp = *stamp;
+        if toast_expired(stamp, tick.now, SystemTime::now()) {
             app.toast = None;
             tick.dirty = true;
         }
@@ -101,11 +156,87 @@ pub(super) fn wait_for_input(terminal: &Terminal, app: &App, tick: &LoopState) {
         // A result may already be waiting on the channel.
         wait = wait.min(Duration::from_millis(25));
     }
-    if let Some((_, until)) = app.toast.as_ref() {
-        let toast_in = Duration::from_secs(until + 4).saturating_sub(Duration::from_secs(tick.now));
-        wait = wait.min(toast_in);
+    if let Some((_, stamp)) = app.toast.as_ref() {
+        // Sub-second remaining time to the same deadline `expire_toast`
+        // checks, so the loop wakes at the deadline instead of polling
+        // straight through it (DB-04).
+        wait = wait.min(toast_remaining(*stamp, SystemTime::now()));
     }
-    if !wait.is_zero() {
-        terminal.wait_readable(wait);
+    // Never a zero wait: `wait_readable` is the loop's only sleep, and a
+    // zero here (deadline crossed mid-tick) would spin until the next
+    // tick noticed.
+    terminal.wait_readable(clamp_wait(wait));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wall(secs: u64) -> SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn toast_expires_at_equality_not_after_it() {
+        // DB-04: stamped at 100 with a 4 s TTL, the deadline second itself
+        // (104) is already expired — the same `>=` the wait side assumed.
+        assert!(!toast_expired(100, 103, wall(103)));
+        assert!(toast_expired(100, 104, wall(104)), "equality expires");
+        assert!(toast_expired(100, 105, wall(105)));
+    }
+
+    #[test]
+    fn toast_expiry_is_subsecond_precise() {
+        // Within the deadline second, the wall clock decides: just before
+        // the deadline instant the toast lives, at it it is gone.
+        let just_before = wall(104) - Duration::from_millis(1);
+        assert!(!toast_expired(100, 103, just_before));
+        let remaining = toast_remaining(100, just_before);
+        assert_eq!(remaining, Duration::from_millis(1));
+        assert_eq!(toast_remaining(100, wall(104)), Duration::ZERO);
+        assert_eq!(
+            toast_remaining(100, wall(102) + Duration::from_millis(500)),
+            Duration::from_millis(1500),
+            "remaining keeps the fractional part the seconds stamp dropped"
+        );
+    }
+
+    #[test]
+    fn clamped_wait_never_polls_with_zero() {
+        assert_eq!(clamp_wait(Duration::ZERO), MIN_WAIT);
+        assert!(clamp_wait(Duration::ZERO) > Duration::ZERO);
+        assert_eq!(clamp_wait(Duration::from_millis(25)), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn expire_toast_clears_at_deadline_equality() {
+        // Built by hand: the `tui` test helper is private to that module.
+        let mut app = App {
+            root: std::path::PathBuf::from("/tmp/project"),
+            cfg: crate::config::Config::default(),
+            workers: Vec::new(),
+            selected: 0,
+            screen: crate::tui::Screen::Browse,
+            pane_activity: std::collections::HashMap::new(),
+            toast: None,
+            orchestrator: String::new(),
+            quit: false,
+            size: (100, 30),
+            filter: crate::tui::Field::new(""),
+            filtering: false,
+            log: Vec::new(),
+            log_scroll: 0,
+            feed: std::collections::HashMap::new(),
+            seen: std::collections::HashMap::new(),
+            results: std::collections::HashMap::new(),
+            input: false,
+            tree: crate::tui::TreeIndex::default(),
+            objective_count: 0,
+        };
+        app.toast = Some(("saved".to_string(), 100));
+        let mut tick = LoopState::new(104);
+        expire_toast(&mut app, &mut tick);
+        assert!(app.toast.is_none(), "deadline equality must expire in the loop too");
+        assert!(tick.dirty);
     }
 }
