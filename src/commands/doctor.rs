@@ -6,7 +6,7 @@ use crate::config::Config;
 use crate::registry;
 use crate::socket_for;
 use crate::tmux::Tmux;
-use crate::util::{self, first_token, project_config_path, project_state_dir, which};
+use crate::util::{self, project_config_path, project_state_dir, which};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 /// `MemAvailable` from `/proc/meminfo`, in MiB. This is the number a
@@ -81,8 +81,11 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
             .clone()
     };
     for h in cfg.enabled_harnesses() {
-        let bin = first_token(&h.command);
-        let bin = bin.trim().trim_matches('"').trim_matches('\'').to_string();
+        // The binary spawn would run: the whole command, placeholder-expanded
+        // with the spawn's machine Vars (`{home}`/`{uid}`/`{runtime}`/`{root}`),
+        // as one executable — a spaced path, a `{home}` path and embedded args
+        // are each a single name here, exactly as `build_command` quotes them.
+        let bin = crate::worker::harness_binary(h, root).unwrap_or_default();
         let required = h.name == cfg.general.default_harness;
         let installed = which_cached(&bin).is_some();
         if let Some(path) = which_cached(&bin) { println!(

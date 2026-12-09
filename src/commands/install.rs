@@ -4,7 +4,7 @@
 
 use crate::config::{self, Config};
 use crate::mcpconfig;
-use crate::util::{self, ensure_dir, first_token, project_config_path, project_state_dir, which};
+use crate::util::{self, ensure_dir, project_config_path, project_state_dir, which};
 use std::fs;
 use std::path::Path;
 pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
@@ -74,7 +74,7 @@ pub(crate) fn cmd_mcp_install(root: &Path, cfg: &Config) -> Result<i32, String> 
         // real files, so deciding
         // afterwards would still leave a user-level file behind for a harness
         // that cannot run.
-        let result = match harness_binary(h) {
+        let result = match crate::worker::harness_binary(h, root) {
             Some(bin) if util::which(&bin).is_none() => Err(format!(
                 "binary `{}` is not on PATH (skipped)",
                 util::display_safe(&bin, false)
@@ -120,34 +120,6 @@ pub(crate) fn cmd_mcp_install(root: &Path, cfg: &Config) -> Result<i32, String> 
         return Err(format!("{failed} harness(es) could not be configured"));
     }
     Ok(0)
-}
-
-/// The executable a configured harness launches. Every built-in command is a
-/// bare name; a configured one may carry a placeholder such as `{home}/bin/fx`,
-/// so the command is expanded with empty spawn variables (the way
-/// `Harness::build_command` does before a launch) and the first token is taken.
-/// `None` when nothing is left, which the caller reads as "not known to be
-/// missing" rather than a failure.
-fn harness_binary(h: &crate::config::Harness) -> Option<String> {
-    let vars = crate::config::Vars {
-        name: &h.name,
-        task: "",
-        dir: "",
-        session: "",
-        orchestrator: "",
-        parent: "",
-        root: "",
-        brief: "",
-        model: "",
-        mcp_args: &[],
-        home: "",
-        uid: "",
-        runtime: "",
-        objective: "",
-        objective_text: "",
-    };
-    let bin = util::first_token(&crate::config::expand(h.command.trim(), &vars));
-    (!bin.is_empty()).then_some(bin)
 }
 
 pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
@@ -245,7 +217,9 @@ pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> i32 {
     for h in &cfg.harnesses {
         let mark = if !h.enabled {
             "disabled"
-        } else if which(&first_token(&h.command)).is_some() {
+        // Same resolution as `doctor` and `mx mcp install`: the whole
+        // command, expanded with the spawn's machine Vars, as one executable.
+        } else if crate::worker::harness_binary(h, root).is_some_and(|bin| which(&bin).is_some()) {
             "ok"
         } else {
             "missing"

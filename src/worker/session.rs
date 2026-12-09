@@ -30,7 +30,7 @@ pub(crate) fn start_session(
         // which names neither the harness nor what is installed. Turn that one
         // case into the mx-level error `mx doctor` already knows how to state.
         let available: Vec<String> = cfg.enabled_harnesses().map(|h| h.name.clone()).collect();
-        let detail = missing_harness_hint(&e, harness, &available)
+        let detail = missing_harness_hint(&e, harness, root, &available)
             .unwrap_or_else(|| format!("cannot create tmux session: {}", display_safe(&e, false)));
         return Err(detail);
     }

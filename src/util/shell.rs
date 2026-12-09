@@ -1,4 +1,4 @@
-//! Shell-word helpers: quoting and first-token extraction.
+//! Shell-word helpers: quoting.
 
 pub(crate) fn shell_quote(s: &str) -> String {
     if s.is_empty() {
@@ -23,13 +23,4 @@ pub(crate) fn shell_quote(s: &str) -> String {
         out.push('\'');
         out
     }
-}
-
-pub(crate) fn first_token(command: &str) -> String {
-    command
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches(|c| c == '\'' || c == '"')
-        .to_string()
 }

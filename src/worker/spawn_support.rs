@@ -5,20 +5,78 @@ use crate::registry::Worker;
 use crate::util::display_safe;
 use std::path::{Path, PathBuf};
 
+/// The machine-wide placeholder values a spawn puts in `Vars`
+/// (`{home}`/`{uid}`/`{runtime}`), computed once here so a spawn and every
+/// surface that predicts one (`doctor`, `mx config`, `mx mcp install`, the
+/// missing-binary hint below) expand a harness command with the same values
+/// instead of copies that drift apart.
+pub(crate) struct MachineVars {
+    pub home: String,
+    pub uid: String,
+    pub runtime: String,
+}
+
+impl MachineVars {
+    pub(crate) fn new() -> Self {
+        Self {
+            home: crate::util::home_dir().map_or_default(|h| h.display().to_string()),
+            uid: crate::util::uid().to_string(),
+            runtime: crate::util::runtime_dir(),
+        }
+    }
+}
+
+/// The executable a configured harness launches: the whole `command`,
+/// placeholder-expanded exactly as a spawn expands it (`{home}`/`{uid}`/
+/// `{runtime}`/`{root}` real, the worker-scoped placeholders empty outside a
+/// spawn) and taken as ONE executable, never split at the first space. That
+/// is the `Harness::build_command` contract (`config/build.rs` quotes the
+/// expanded command as a single shell word), so a path with spaces
+/// (`/opt/My Tools/agent`), a `{home}` path and a command with embedded args
+/// (`claude --foo`, one executable literally named that) resolve the same
+/// here, in `doctor`, in `mx config`/`mx mcp install` and in the hint below.
+/// `None` when nothing is left, which callers read as "not known to be
+/// present" rather than a failure.
+pub(crate) fn harness_binary(harness: &crate::config::Harness, root: &Path) -> Option<String> {
+    let machine = MachineVars::new();
+    let vars = Vars {
+        name: &harness.name,
+        task: "",
+        dir: "",
+        session: "",
+        orchestrator: "",
+        parent: "",
+        root: root.to_str().unwrap_or(""),
+        brief: "",
+        model: "",
+        mcp_args: &[],
+        home: &machine.home,
+        uid: &machine.uid,
+        runtime: &machine.runtime,
+        objective: "",
+        objective_text: "",
+    };
+    let bin = crate::config::expand(harness.command.trim(), &vars);
+    (!bin.is_empty()).then_some(bin)
+}
+
 /// Turn a pane shell's "command not found" into the mx-level error a user can
 /// act on. The raw text names a shell and a line number; it does not name the
 /// harness that was resolved or the harnesses that are installed.
 pub(crate) fn missing_harness_hint(
     error: &str,
     harness: &crate::config::Harness,
+    root: &Path,
     available: &[String],
 ) -> Option<String> {
     if !error.contains("command not found") {
         return None;
     }
-    let binary = harness.command.split_whitespace().next()?;
-    let binary = binary.trim_matches('"').trim_matches('\'');
-    if binary.is_empty() || !error.contains(binary) {
+    // The shell names the expanded command spawn actually ran, as one word:
+    // match that whole string, so a spaced path or embedded args converge
+    // with `doctor` instead of matching on a first token spawn never runs.
+    let binary = harness_binary(harness, root)?;
+    if !error.contains(&binary) {
         return None;
     }
     let available = if available.is_empty() {
@@ -29,7 +87,7 @@ pub(crate) fn missing_harness_hint(
     Some(format!(
         "harness `{}` is not installed: `{}` was not found on PATH (available: {}); install it or pass --harness",
         display_safe(&harness.name, false),
-        display_safe(binary, false),
+        display_safe(&binary, false),
         display_safe(&available, false)
     ))
 }
@@ -321,16 +379,45 @@ mod tests {
         let cfg = Config::default();
         let harness = cfg.harness("claude").expect("claude is built in");
         let available: Vec<String> = cfg.harnesses.iter().map(|h| h.name.clone()).collect();
+        let root = Path::new("/tmp");
         let shell = "harness exited immediately in `mx-agent-1`: zsh:1: command not found: claude";
-        let hint = missing_harness_hint(shell, harness, &available).expect("a hint");
+        let hint = missing_harness_hint(shell, harness, root, &available).expect("a hint");
         assert!(hint.contains("harness `claude` is not installed"), "{hint}");
         assert!(hint.contains("available:"), "{hint}");
         assert!(hint.contains("omp"), "{hint}");
         // A different failure keeps its raw text: only the missing-binary case
         // is rewritten.
-        assert!(missing_harness_hint("pane died", harness, &available).is_none());
+        assert!(missing_harness_hint("pane died", harness, root, &available).is_none());
         // A shell that names another command is not this harness.
         let other = "zsh:1: command not found: codex";
-        assert!(missing_harness_hint(other, harness, &available).is_none());
+        assert!(missing_harness_hint(other, harness, root, &available).is_none());
+    }
+
+    /// The hint matches the expanded command as ONE executable, the way spawn
+    /// runs it: a first-token match would name `/opt/My` for a spaced path
+    /// and `claude` for `claude --foo`, neither of which is what the shell
+    /// ran — the same false readings `doctor` used to give.
+    #[test]
+    fn the_missing_hint_matches_the_whole_expanded_command() {
+        let cfg = Config::default();
+        let available = vec!["claude".to_string()];
+        let root = Path::new("/tmp");
+
+        let mut spaced = cfg.harness("claude").expect("claude is built in").clone();
+        spaced.command = "/opt/My Tools/agent".to_string();
+        let shell = "zsh:1: command not found: /opt/My Tools/agent";
+        let hint = missing_harness_hint(shell, &spaced, root, &available).expect("a hint");
+        assert!(hint.contains("`/opt/My Tools/agent`"), "{hint}");
+        // Naming only the first token of that path is not this harness.
+        let partial = "zsh:1: command not found: /opt/My";
+        assert!(missing_harness_hint(partial, &spaced, root, &available).is_none());
+
+        let mut embedded = spaced.clone();
+        embedded.command = "claude --foo".to_string();
+        let shell = "zsh:1: command not found: claude --foo";
+        let hint = missing_harness_hint(shell, &embedded, root, &available).expect("a hint");
+        assert!(hint.contains("`claude --foo`"), "{hint}");
+        let bare = "zsh:1: command not found: claude";
+        assert!(missing_harness_hint(bare, &embedded, root, &available).is_none());
     }
 }
