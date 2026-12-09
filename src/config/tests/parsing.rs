@@ -365,3 +365,99 @@ fn single_quoted_array_element_keeps_a_trailing_backslash() {
         Some(&["a\\".to_string(), "b".to_string()][..])
     );
 }
+
+#[test]
+fn duplicate_key_in_general_is_rejected_at_the_second_line() {
+    // TOML forbids a repeated key: the second assignment must not silently
+    // overwrite the first (last-wins).
+    let err = parse("[general]\ndefault_harness = \"codex\"\ndefault_harness = \"claude\"\n")
+        .unwrap_err();
+    assert!(err.starts_with("line 3:"), "got: {err}");
+    assert!(err.contains("duplicate key `default_harness`"), "got: {err}");
+    assert!(err.contains("[general]"), "got: {err}");
+    assert!(err.contains("first defined at line 2"), "got: {err}");
+}
+
+#[test]
+fn duplicate_key_in_a_harness_section_is_rejected_at_the_second_line() {
+    // Same rule inside a harness section, including when the repeat is a
+    // multi-line array (the error points at the line the value starts on)
+    // and when the repeated key is quoted (`"command"` == `command`).
+    let err = parse("[harnesses.claude]\ncommand = \"a\"\ncommand = \"b\"\n").unwrap_err();
+    assert!(err.starts_with("line 3:"), "got: {err}");
+    assert!(err.contains("duplicate key `command`"), "got: {err}");
+    assert!(err.contains("claude"), "got: {err}");
+    assert!(err.contains("first defined at line 2"), "got: {err}");
+
+    let err = parse("[harnesses.claude]\nargs = []\nargs = [\n  \"--model\",\n]\n").unwrap_err();
+    assert!(err.starts_with("line 3:"), "got: {err}");
+    assert!(err.contains("duplicate key `args`"), "got: {err}");
+
+    let err = parse("[harnesses.claude]\ncommand = \"a\"\n\"command\" = \"b\"\n").unwrap_err();
+    assert!(err.starts_with("line 3:"), "got: {err}");
+    assert!(err.contains("duplicate key `command`"), "got: {err}");
+
+    // The same key in two different harness sections is not a duplicate.
+    let layer = parse(
+        "[harnesses.claude]\ncommand = \"a\"\n\n[harnesses.codex]\ncommand = \"b\"\n",
+    )
+    .unwrap();
+    assert_eq!(layer.harnesses.len(), 2);
+}
+
+#[test]
+fn duplicate_general_section_is_rejected_at_the_second_header() {
+    let text = "[general]\ndefault_harness = \"codex\"\n\n[harnesses.claude]\ncommand = \"echo\"\n\n[general]\nstatus_hint = false\n";
+    let err = parse(text).unwrap_err();
+    assert!(err.starts_with("line 7:"), "got: {err}");
+    assert!(err.contains("duplicate section [general]"), "got: {err}");
+    assert!(err.contains("first defined at line 1"), "got: {err}");
+}
+
+#[test]
+fn duplicate_harness_section_is_rejected_at_the_second_header() {
+    let text = "[harnesses.claude]\ncommand = \"echo\"\n\n[harnesses.codex]\ncommand = \"echo\"\n\n[harnesses.claude]\nlabel = \"again\"\n";
+    let err = parse(text).unwrap_err();
+    assert!(err.starts_with("line 7:"), "got: {err}");
+    assert!(
+        err.contains("duplicate section [harnesses.claude]"),
+        "got: {err}"
+    );
+    assert!(err.contains("first defined at line 1"), "got: {err}");
+
+    // Quoting the name does not dodge the check: `[harnesses."claude"]`
+    // is the same section as `[harnesses.claude]`.
+    let err = parse("[harnesses.claude]\ncommand = \"echo\"\n[harnesses.\"claude\"]\nlabel = \"x\"\n")
+        .unwrap_err();
+    assert!(err.starts_with("line 3:"), "got: {err}");
+    assert!(
+        err.contains("duplicate section [harnesses.claude]"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn junk_after_a_section_header_is_rejected_with_its_line() {
+    // Text after the closing `]` used to be ignored; it is now rejected,
+    // like trailing text after a closing quote, for both section kinds.
+    for (text, header) in [
+        ("[general] junk\ndefault_harness = \"codex\"\n", "[general]"),
+        ("[harnesses.claude] extra\ncommand = \"echo\"\n", "[harnesses.claude]"),
+        ("[general]]\ndefault_harness = \"codex\"\n", "[general]"),
+    ] {
+        let err = parse(text).unwrap_err();
+        assert!(err.starts_with("line 1:"), "got: {err}");
+        assert!(
+            err.contains("unexpected text after section header"),
+            "got: {err}"
+        );
+        assert!(err.contains(header), "got: {err}");
+    }
+
+    // A trailing comment is still fine, as is trailing whitespace: neither
+    // is junk (`split_line` strips the comment before the header is read).
+    let layer = parse("[general] # a comment\ndefault_harness = \"codex\"\n").unwrap();
+    assert_eq!(layer.general.default_harness.as_deref(), Some("codex"));
+    let layer = parse("[harnesses.claude]   \ncommand = \"echo\"\n").unwrap();
+    assert_eq!(layer.harnesses[0].command.as_deref(), Some("echo"));
+}
