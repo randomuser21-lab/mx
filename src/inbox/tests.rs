@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 use super::base64::base64_encode;
-use super::cursor::{load_cursor, save_cursor};
+use super::cursor::{
+    load_cursor, save_cursor, save_cursor_after_generation_reset, MAX_CURSOR_FILE_BYTES,
+};
 use super::read::CHANNEL_READ_CAP;
 use super::*;
 use crate::registry::Worker;
@@ -140,6 +142,61 @@ fn truncation_resets_the_cursor_with_a_warning() {
             .any(|w| w.contains("truncated, cursor reset")),
         "{:?}",
         second.warnings
+    );
+    // The reset must reach the persisted cursor (prime over the monotone
+    // guard): a second read after the truncation delivers nothing instead
+    // of replaying the fresh line forever.
+    let third = read_now(&root, &w);
+    assert!(third.lines.is_empty(), "{:?}", third.lines);
+    assert!(
+        !third
+            .warnings
+            .iter()
+            .any(|w| w.contains("truncated, cursor reset")),
+        "{:?}",
+        third.warnings
+    );
+    let (persisted, warning) = load_cursor(&cursor_path(&root, "w"), "inbox");
+    assert!(warning.is_none(), "{warning:?}");
+    assert_eq!(Some(persisted.encode()), second.cursor);
+}
+
+#[test]
+fn rotation_resets_the_cursor_and_the_next_read_is_empty() {
+    let root = project("rotate");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n");
+    assert_eq!(read_now(&root, &w).lines.len(), 3);
+    // Rotation renames the consumed file aside (`<path>.1`); the next
+    // append creates a fresh, shorter channel below the stored offset.
+    rotate_past(&outbox_path(&w), 1);
+    assert!(!outbox_path(&w).exists());
+    append(&w, "{\"fresh\":true}\n");
+    let second = read_now(&root, &w);
+    assert_eq!(second.lines.len(), 1);
+    assert_eq!(second.lines[0].number, 1);
+    assert_eq!(
+        second.lines[0].json_text().as_deref(),
+        Some("{\"fresh\":true}")
+    );
+    assert!(
+        second
+            .warnings
+            .iter()
+            .any(|w| w.contains("truncated, cursor reset")),
+        "{:?}",
+        second.warnings
+    );
+    // No duplicate replay from the rotated generation.
+    let third = read_now(&root, &w);
+    assert!(third.lines.is_empty(), "{:?}", third.lines);
+    assert!(
+        !third
+            .warnings
+            .iter()
+            .any(|w| w.contains("truncated, cursor reset")),
+        "{:?}",
+        third.warnings
     );
 }
 
@@ -334,6 +391,68 @@ fn a_corrupt_cursor_file_starts_over_with_a_warning() {
 }
 
 #[test]
+fn an_oversized_cursor_file_falls_back_cleanly() {
+    let root = project("cursor-cap");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n{\"n\":2}\n");
+    let cursor_file = cursor_path(&root, "w");
+    fs::write(
+        &cursor_file,
+        "x".repeat(MAX_CURSOR_FILE_BYTES as usize + 1),
+    )
+    .unwrap();
+    // Direct load: default cursor plus a warning, without parsing the
+    // huge text into memory.
+    let (cursor, warning) = load_cursor(&cursor_file, "inbox");
+    assert_eq!(cursor, Cursor::default());
+    let warning = warning.expect("an oversized cursor must warn");
+    assert!(warning.contains("too large"), "{warning}");
+    assert!(warning.contains("reading from the start"), "{warning}");
+    // A consuming read degrades the same way: it delivers from the start
+    // and rewrites a bounded cursor the next read finds clean.
+    let outcome = read_now(&root, &w);
+    assert_eq!(outcome.lines.len(), 2);
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("too large")),
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(read_now(&root, &w).lines.is_empty());
+    let (persisted, warning) = load_cursor(&cursor_file, "inbox");
+    assert!(warning.is_none(), "{warning:?}");
+    assert_eq!(
+        persisted,
+        Cursor {
+            byte_offset: 16,
+            last_line: 2
+        }
+    );
+}
+
+#[test]
+fn a_symlinked_cursor_file_is_refused() {
+    let root = project("cursor-symlink");
+    let cursor_file = cursor_path(&root, "w");
+    let target = root.join("elsewhere.cursor");
+    // A perfectly valid cursor behind a symlink: following it would
+    // parse, so the refusal proves the regular-file check runs first.
+    fs::write(
+        &target,
+        "{\n  \"byte_offset\": 8,\n  \"last_line\": 1\n}\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&target, &cursor_file).unwrap();
+    let (cursor, warning) = load_cursor(&cursor_file, "inbox");
+    assert_eq!(cursor, Cursor::default());
+    let warning = warning.expect("a symlinked cursor must warn");
+    assert!(warning.contains("not a regular file"), "{warning}");
+    assert!(warning.contains("reading from the start"), "{warning}");
+}
+
+#[test]
 fn cursor_encodes_as_opaque_base64() {
     let cursor = Cursor {
         byte_offset: 4231,
@@ -426,6 +545,62 @@ fn save_cursor_never_moves_backward() {
         Cursor {
             byte_offset: 200,
             last_line: 20
+        }
+    );
+}
+
+/// A generation reset primes over the monotone guard, and the guard
+/// still applies within the new generation afterwards.
+#[test]
+fn save_cursor_after_generation_reset_primes_over_the_monotone_guard() {
+    let root = project("generation-reset");
+    let cursor_file = cursor_path(&root, "w");
+    save_cursor(
+        &root,
+        &cursor_file,
+        Cursor {
+            byte_offset: 100,
+            last_line: 10,
+        },
+    )
+    .unwrap();
+    // The channel was truncated/rotated to a 15-byte fresh file: the
+    // 100-byte phantom offset must not survive this save.
+    save_cursor_after_generation_reset(
+        &root,
+        &cursor_file,
+        Cursor {
+            byte_offset: 15,
+            last_line: 1,
+        },
+    )
+    .unwrap();
+    let (saved, warning) = load_cursor(&cursor_file, "inbox");
+    assert!(warning.is_none(), "{warning:?}");
+    assert_eq!(
+        saved,
+        Cursor {
+            byte_offset: 15,
+            last_line: 1
+        }
+    );
+    // Within the new generation the monotone guard resumes: a slow
+    // reader finishing late cannot rewind it.
+    save_cursor(
+        &root,
+        &cursor_file,
+        Cursor {
+            byte_offset: 8,
+            last_line: 1,
+        },
+    )
+    .unwrap();
+    let (saved, _) = load_cursor(&cursor_file, "inbox");
+    assert_eq!(
+        saved,
+        Cursor {
+            byte_offset: 15,
+            last_line: 1
         }
     );
 }

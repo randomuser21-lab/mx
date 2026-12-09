@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::cursor::{load_cursor, save_cursor};
+use super::cursor::{load_cursor, save_cursor, save_cursor_after_generation_reset};
 use super::{cursor_path, gc_cursors, outbox_path, Cursor, InboxLine, Options, Outcome};
 
 /// Most bytes one channel read will pull in: enough for thousands of result
@@ -40,7 +40,10 @@ pub(crate) fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Ou
 /// Delivery is at-least-once: only the cursor load and save are serialized by
 /// the project lock, while the scan runs lock-free, so concurrent consumers can
 /// both read the same lines. The save is monotone (see `save_cursor`), so the
-/// persisted cursor never rewinds and a slow reader cannot cause a replay.
+/// persisted cursor never rewinds and a slow reader cannot cause a replay —
+/// except after a detected truncation/rotation, where the generation reset
+/// primes over the monotone guard (see `save_cursor_after_generation_reset`),
+/// so the fresh file is not replayed forever.
 pub(crate) fn read_channel(
     root: &Path,
     read: &Path,
@@ -69,6 +72,9 @@ pub(crate) fn read_channel(
     // lock-free; only the cursor RMW stays serialized against the registry.
     let mut warnings = Vec::new();
     let mut persist = options.persist;
+    // A `--reset` replay scans the current file generation from zero, so
+    // its end cursor primes over any phantom offset from a previous one.
+    let mut generation_reset = options.reset && options.since.is_none();
     let (mut start, warning) = match options.since {
         Some(since) => (since, None),
         None if options.reset => (Cursor::default(), None),
@@ -128,12 +134,16 @@ pub(crate) fn read_channel(
     }
     let size = meta.len();
     if start.byte_offset > size {
-        // The file was replaced or truncated: the stored position no
-        // longer means anything, so restart from the beginning.
+        // The file was replaced, truncated or rotated: the stored
+        // position belongs to the previous generation and no longer
+        // means anything, so restart from the beginning and let this
+        // reset prime over the monotone save guard — otherwise the
+        // persisted phantom offset would replay the fresh file forever.
         warnings.push(format!(
             "{}: truncated, cursor reset",
             display_safe(&read.display().to_string(), false)
         ));
+        generation_reset = true;
         start = Cursor::default();
     }
     if 0 < start.byte_offset && start.byte_offset <= size {
@@ -271,6 +281,9 @@ pub(crate) fn read_channel(
         // Re-take the lock just for the cursor write, mirroring the load above:
         // the scan ran lock-free, so the save is the second half of the RMW.
         let saved = match registry::lock(root) {
+            Ok(_lock) if generation_reset => {
+                save_cursor_after_generation_reset(root, cursor_file, end)
+            }
             Ok(_lock) => save_cursor(root, cursor_file, end),
             Err(e) => Err(display_safe(&e, false)),
         };
