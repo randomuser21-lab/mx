@@ -363,7 +363,13 @@ fn feedback_cli_reports_and_reads_the_global_box() {
     assert!(ok, "{err}");
     assert!(out.contains(file_arg), "{out}");
 
-    let (ok, out, err) = p.run_env(&["feedback", "list", "--json"], &env);
+    // SEC-02: reading the box back is the orchestrator's side of the
+    // channel -- the writer who filed these reports is refused `list`.
+    let read_env = [("MX_FEEDBACK_FILE", file_arg)];
+    let (ok, _, err) = p.run_env(&["feedback", "list", "--json"], &env);
+    assert!(!ok, "the reporting worker read the box back");
+    assert!(err.contains("only the orchestrator"), "{err}");
+    let (ok, out, err) = p.run_env(&["feedback", "list", "--json"], &read_env);
     assert!(ok, "{err}");
     assert!(out.starts_with('['), "{out}");
     assert!(out.contains("line one\\nline two"), "{out}");
@@ -371,12 +377,12 @@ fn feedback_cli_reports_and_reads_the_global_box() {
     assert!(out.contains("\"worker\":\"writer\""), "{out}");
     assert!(out.contains("\"parent\":\"lead\""), "{out}");
 
-    let (ok, out, err) = p.run_env(&["feedback", "list"], &env);
+    let (ok, out, err) = p.run_env(&["feedback", "list"], &read_env);
     assert!(ok, "{err}");
     assert!(out.contains("worker=writer"), "{out}");
     assert!(out.contains("feedback: line one"), "{out}");
 
-    let (ok, out, err) = p.run_env(&["feedback", "path"], &env);
+    let (ok, out, err) = p.run_env(&["feedback", "path"], &read_env);
     assert!(ok, "{err}");
     assert_eq!(out.trim(), file_arg);
 
@@ -391,7 +397,7 @@ fn feedback_cli_reports_and_reads_the_global_box() {
     );
     let (ok, _, err) = p.run_env(&["feedback", "report", "--feedback", "second"], &env);
     assert!(ok, "{err}");
-    let (ok, out, err) = p.run_env(&["feedback", "list", "--json", "--limit", "1"], &env);
+    let (ok, out, err) = p.run_env(&["feedback", "list", "--json", "--limit", "1"], &read_env);
     assert!(ok, "{err}");
     assert!(out.contains("second"), "{out}");
     assert!(!out.contains("line one"), "{out}");
@@ -740,6 +746,60 @@ fn a_worker_cannot_prune_the_box() {
     assert!(err.contains("only the orchestrator prunes"), "{err}");
     assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 1);
 
+    // Reporting stays open to that same worker.
+    let (ok, _, err) = p.run_env(&["feedback", "report", "--feedback", "still a bug"], &env);
+    assert!(ok, "{err}");
+}
+
+/// CLI-05: --limit 0 parses but is not positive, and --stdin beside
+/// --feedback is an explicit conflict, never a silent overwrite.
+#[test]
+fn feedback_limit_zero_and_stdin_feedback_conflict_are_refused() {
+    let p = Project::new("feedback-strict");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+
+    let (ok, _, err) = p.run_env(&["feedback", "list", "--limit", "0"], &env);
+    assert!(!ok);
+    assert!(err.contains("invalid --limit `0`"), "{err}");
+    assert!(err.contains("positive integer"), "{err}");
+
+    let (ok, _, err) = p.run_stdin(
+        &["feedback", "report", "--feedback", "typed text", "--stdin"],
+        "stdin text\n",
+        &env,
+    );
+    assert!(!ok, "--stdin and --feedback together must be refused");
+    assert!(err.contains("exclusive"), "{err}");
+    assert!(!file.exists(), "a refused report wrote to the box");
+}
+
+/// SEC-02: `list` and `path` read the machine-wide box, so a worker --
+/// here a restricted one -- is refused exactly as for `prune`. Reporting
+/// stays open to it.
+#[test]
+fn a_restricted_worker_cannot_read_the_feedback_box() {
+    let p = Project::new("feedback-read-gate");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "quiet", "--task", "y",
+        "--mx-tools", "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let file = p.dir.join("feedback.jsonl");
+    let env = [
+        ("MX_FEEDBACK_FILE", file.to_str().unwrap()),
+        ("MX_AGENT", "quiet"),
+    ];
+    let line = feedback_line(NOV_22, "alice", "alice report");
+    fs::write(&file, format!("{line}\n")).unwrap();
+
+    for args in [&["feedback", "list"][..], &["feedback", "path"][..]] {
+        let (ok, _, err) = p.run_env(args, &env);
+        assert!(!ok, "a worker read the feedback box with {args:?}");
+        assert!(err.contains("only the orchestrator"), "{err}");
+    }
     // Reporting stays open to that same worker.
     let (ok, _, err) = p.run_env(&["feedback", "report", "--feedback", "still a bug"], &env);
     assert!(ok, "{err}");

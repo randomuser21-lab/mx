@@ -18,7 +18,20 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
     let rest = &args[1..];
     match sub {
         "list" | "ls" => {
-            let json = rest.iter().any(|a| a == "--json");
+            // Strict: `list` takes no name, so anything but --json is a
+            // mistake to name, not text to swallow.
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    other => {
+                        return Err(format!(
+                            "unexpected argument `{}`\n\n  usage: mx objective list [--json]",
+                            util::display_safe(other, false)
+                        ))
+                    }
+                }
+            }
             let workers = registry::list(root)?;
             let entries = crate::objective::list(root);
             // One pass over the workers to count each objective, instead of a
@@ -89,6 +102,20 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             let name = rest
                 .first()
                 .ok_or("mx objective show needs a name; see `mx objective list`")?;
+            // Strict: one name only. A second token used to be ignored, so
+            // `show a b` silently showed `a`.
+            if let Some(extra) = rest.get(1) {
+                return Err(format!(
+                    "unexpected argument `{}`\n\n  usage: mx objective show NAME",
+                    util::display_safe(extra, false)
+                ));
+            }
+            if name.starts_with('-') && name.len() > 1 {
+                return Err(format!(
+                    "unexpected argument `{}`\n\n  usage: mx objective show NAME",
+                    util::display_safe(name, false)
+                ));
+            }
             let slug = crate::objective::slug(name);
             match crate::objective::read(root, &slug) {
                 Some(text) if !text.is_empty() => {
@@ -171,6 +198,21 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             let name = rest
                 .first()
                 .ok_or("mx objective rm needs a name; see `mx objective list`")?;
+            // Strict (CLI-02): validate the whole tail *before* removing
+            // anything, so `objective rm a b` refuses instead of silently
+            // deleting `a`.
+            if let Some(extra) = rest.get(1) {
+                return Err(format!(
+                    "unexpected argument `{}`\n\n  usage: mx objective rm NAME",
+                    util::display_safe(extra, false)
+                ));
+            }
+            if name.starts_with('-') && name.len() > 1 {
+                return Err(format!(
+                    "unexpected argument `{}`\n\n  usage: mx objective rm NAME",
+                    util::display_safe(name, false)
+                ));
+            }
             let slug = crate::objective::slug(name);
             crate::objective::remove(root, &slug)?;
             println!("removed {}", util::display_safe(&slug, false));

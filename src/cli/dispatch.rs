@@ -16,8 +16,8 @@ use crate::commands::{
 use crate::config::{self, Config};
 use crate::dashboard::run_tui;
 use crate::help::{
-    command_help, command_path, help_request, unimplemented_worker_hint, unknown_mcp_arg, HELP,
-    MCP_HELP, ORCHESTRATOR_SKILL_HELP,
+    command_help, command_path, help_flag_error, help_request, unimplemented_worker_hint,
+    unknown_help_error, unknown_mcp_arg, HELP, MCP_HELP, ORCHESTRATOR_SKILL_HELP,
 };
 use crate::tmux::Tmux;
 use crate::{log, master, mcp, skill, util};
@@ -37,7 +37,14 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     // "mx help COMMAND" prints the same page a command prints for its own
     // --help; without a known command it falls back to the overview.
     if args[0] == "help" {
-        let page = command_help(&command_path(&args[1..])).unwrap_or_else(|| HELP.to_string());
+        // CLI-02: `mx help typo` is an error on stderr (exit 1 via main),
+        // not the overview at exit 0. The bare prefix (`mx help`) and known
+        // paths keep their page.
+        let path = command_path(&args[1..]);
+        if let Some(err) = unknown_help_error(&path) {
+            return Err(err);
+        }
+        let page = command_help(&path).unwrap_or_else(|| HELP.to_string());
         print!("{page}");
         return Ok(0);
     }
@@ -70,7 +77,11 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     // `mx --root DIR help [COMMAND]` is the help page, not a verb: the
     // catch-all below would read `help` as an external command.
     if rest.first().is_some_and(|a| a == "help") {
-        let page = command_help(&command_path(&rest[1..])).unwrap_or_else(|| HELP.to_string());
+        let path = command_path(&rest[1..]);
+        if let Some(err) = unknown_help_error(&path) {
+            return Err(err);
+        }
+        let page = command_help(&path).unwrap_or_else(|| HELP.to_string());
         print!("{page}");
         return Ok(0);
     }
@@ -97,6 +108,11 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     // Help is static text, so answer it before anything touches the
     // filesystem: a broken config or a missing directory must not hide the
     // documentation an agent is asking for.
+    // CLI-02: `mx worker typo --help` must not fall back to a general page
+    // at exit 0; it is the same unknown-path error as `mx help typo`.
+    if let Some(err) = help_flag_error(&rest) {
+        return Err(err);
+    }
     if let Some(page) = help_request(&rest) {
         print!("{page}");
         return Ok(0);

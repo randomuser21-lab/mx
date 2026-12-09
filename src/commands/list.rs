@@ -158,6 +158,52 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
             util::display_safe(&parent, false)
         ));
     }
+    // CLI-06: a named parent is scoped to the caller's own subtree, like
+    // the channel reads (`readable_workers_from`). The caller is the
+    // resolved worker when a record backs the claim, or the env-claimed
+    // name the channel surfaces use; a caller no record owns (the
+    // orchestrator at a human shell) keeps naming any parent, which is
+    // what makes the read reachable from outside a worker at all. A pane
+    // without a record (`caller_name` = "") is restricted to nothing.
+    {
+        use super::policy::{caller_name, env_agent};
+        let claim = caller_name(root).or_else(env_agent);
+        let allowed: Option<Vec<String>> = match claim {
+            None => None,
+            Some(claim) if claim.is_empty() => Some(Vec::new()),
+            Some(claim) if all.iter().any(|w| *w.name == claim) => {
+                let mut names =
+                    worker::subtree_names_from(&all, &claim, all.len() as u64);
+                names.push(claim);
+                Some(names)
+            }
+            Some(_) => None,
+        };
+        if let Some(mut allowed) = allowed {
+            if !allowed.iter().any(|n| n == &parent) {
+                allowed.sort_unstable();
+                allowed.dedup();
+                let shown: Vec<String> = allowed
+                    .iter()
+                    .take(8)
+                    .map(|n| util::display_safe(n, false))
+                    .collect();
+                let rest = allowed.len().saturating_sub(8);
+                let mut readable = shown.join(", ");
+                if rest > 0 {
+                    readable.push_str(&format!(", \u{2026}, {rest} more"));
+                }
+                if readable.is_empty() {
+                    readable = "nothing".to_string();
+                }
+                return Err(format!(
+                    "worker `{}` is outside your subtree; you may read: {}",
+                    util::display_safe(&parent, false),
+                    readable
+                ));
+            }
+        }
+    }
     let mut children = worker::subtree_from(&all, &parent, depth);
     // The same config `list` refreshes against: a Prime child's real state
     // lives in the daemon roster, so passing `None` here left `mx worker

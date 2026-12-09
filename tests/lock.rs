@@ -24,7 +24,10 @@ fn holding(project: &Project, args: &[&str]) -> (Child, String) {
         .env("MX_STATE_MODE", "local")
         .env("MX_STATE_HOME", project.dir.join("state-home"))
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // CLI-05: a non-TTY holder must bound itself with --ttl.
+        .arg("--ttl")
+        .arg("60s");
     scrub_worker_env(&mut command);
     let mut child = command.spawn().unwrap();
     let mut line = String::new();
@@ -66,7 +69,7 @@ fn a_second_holder_waits_for_a_free_slot_and_times_out() {
     let p = Project::new("lock-wait");
     write_config(&p.dir);
     let (mut child, _) = holding(&p, &["lock", "acquire", "build"]);
-    let (ok, _, err) = p.run(&["lock", "acquire", "build", "--wait", "1s"]);
+    let (ok, _, err) = p.run(&["lock", "acquire", "build", "--ttl", "5s", "--wait", "1s"]);
     assert!(!ok, "a full lock must fail, not hang");
     assert!(err.contains("timed out"), "{err}");
     child.kill().unwrap();
@@ -100,7 +103,8 @@ fn a_command_runs_under_the_lock_and_releases_it() {
         "lock", "acquire", "build", "--slots", "2", "--", "sh", "-c", "echo ran",
     ]);
     assert!(ok, "{err}");
-    assert!(out.contains("ran"), "{out}");
+    assert_eq!(out.trim(), "ran", "mx must not print its token line on the CMD stdout: {out:?}");
+    assert!(err.contains("\"token\":"), "token JSON must be on stderr: {err}");
     let (ok, out, err) = p.run(&["lock", "status", "build"]);
     assert!(ok, "{err}");
     assert!(out.contains("0 held"), "{out}");
@@ -170,4 +174,30 @@ fn a_ttl_past_u64_max_seconds_does_not_panic() {
     let (ok, out, err) = p.run(&["lock", "status", "big"]);
     assert!(ok, "{err}");
     assert!(out.contains("0 held"), "{out}");
+}
+
+/// CLI-05: without --ttl and without `-- CMD`, a non-interactive acquire
+/// would park forever holding the token. Refused before taking one.
+#[test]
+fn acquire_without_ttl_or_command_is_refused_in_a_non_tty() {
+    let p = Project::new("lock-notty");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["lock", "acquire", "build"]);
+    assert!(!ok, "an unbounded non-TTY acquire must be refused");
+    assert!(err.contains("--ttl"), "{err}");
+    assert!(err.contains("-- CMD"), "{err}");
+    let (ok, out, err) = p.run(&["lock", "status", "build"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("0 held"), "no token was taken: {out}");
+}
+
+/// CLI-02: a bare `mx lock` prints its help at exit 0, like objective and
+/// feedback, instead of a usage error.
+#[test]
+fn bare_lock_prints_help_at_exit_zero() {
+    let p = Project::new("lock-bare");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run(&["lock"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("mx lock acquire"), "{out}");
 }

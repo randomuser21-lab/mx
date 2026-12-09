@@ -1493,6 +1493,12 @@ fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
     ]);
     assert!(!ok, "a disabled harness must not spawn");
     assert!(err.contains("claude"), "{err}");
+    // CLI-05: the "(available: ...)" list names only enabled harnesses.
+    let available = err.split("(available:").nth(1).unwrap_or("");
+    assert!(
+        !available.contains("claude"),
+        "a disabled harness listed as available: {err}"
+    );
 }
 
 /// A harness that prints a table is read by column: the header row is dropped
@@ -3000,4 +3006,64 @@ fn tst02_wait_on_pending_blocks_until_mid_wait_approval() {
         out.contains("waitpending=running") || out.contains("waitpending=done"),
         "final report does not show the approved worker past pending: {out}"
     );
+}
+
+/// CLI-06: `mx worker children NAME` from inside a worker may only name
+/// itself or a descendant -- a parent, a sibling or any other subtree is
+/// outside its scope. The orchestrator (no caller identity) still names
+/// anyone.
+#[test]
+fn worker_children_named_parent_is_scoped_to_the_caller_subtree() {
+    let p = Project::new("children-scope");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let lead = [("MX_AGENT", "lead")];
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "child", "--task", "y"],
+        &lead,
+    );
+    assert!(ok, "{err}");
+
+    // The child naming its own parent is outside its subtree.
+    let (ok, _, err) = p.run_env(
+        &["worker", "children", "lead"],
+        &[("MX_AGENT", "child")],
+    );
+    assert!(!ok, "a worker listed a parent outside its subtree");
+    assert!(err.contains("outside your subtree"), "{err}");
+    assert!(err.contains("lead"), "{err}");
+
+    // The lead naming its descendant is in scope (an empty tree is fine).
+    let (ok, json, err) = p.run_env(
+        &["worker", "children", "child", "--json"],
+        &lead,
+    );
+    assert!(ok, "{err}");
+    assert!(json.contains("[]"), "{json}");
+
+    // The orchestrator names anyone, as before.
+    let (ok, json, err) = p.run(&["worker", "children", "lead", "--json"]);
+    assert!(ok, "{err}");
+    assert!(json.contains("\"name\":\"child\""), "{json}");
+}
+
+/// CLI-05: the invalid-status message lists only settable targets --
+/// `killed` is set by `mx worker kill`, never a status-write target.
+#[test]
+fn invalid_status_message_does_not_list_killed() {
+    let p = Project::new("status-invalid-list");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "w", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "status", "w", "bogus"]);
+    assert!(!ok);
+    assert!(
+        err.contains("(use running, waiting, done, error, paused)"),
+        "{err}"
+    );
+    assert!(!err.contains("killed"), "killed listed as a target: {err}");
+    let (ok, _, err) = p.run(&["worker", "status", "w", "killed"]);
+    assert!(!ok);
+    assert!(err.contains("mx worker kill"), "{err}");
 }
