@@ -1,7 +1,7 @@
 //! `mx objective list|show|write|rm`: the shared objective document a team of
 //! workers answers to, written by the orchestrator and read at spawn time.
 
-use super::write_json_array;
+use super::{unknown_option, write_json_array, ArgCursor};
 use crate::help::OBJECTIVE_HELP;
 use crate::registry;
 use crate::util::{self, shorten_path};
@@ -11,18 +11,20 @@ use std::path::Path;
 /// orchestrator, read at spawn time: `mx worker spawn --objective NAME` records
 /// the slug and folds the text into the brief of every worker that carries it.
 pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
+    let mut cursor = ArgCursor::new(args);
+    let Some(sub) = cursor.next() else {
         print!("{OBJECTIVE_HELP}");
         return Ok(0);
     };
-    let rest = &args[1..];
+    let rest = cursor.rest();
     match sub {
         "list" | "ls" => {
             // Strict: `list` takes no name, so anything but --json is a
             // mistake to name, not text to swallow.
             let mut json = false;
-            for arg in rest {
-                match arg.as_str() {
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(arg) = cursor.next() {
+                match arg {
                     "--json" => json = true,
                     other => {
                         return Err(format!(
@@ -99,18 +101,20 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             Ok(0)
         }
         "show" | "cat" => {
-            let name = rest
-                .first()
-                .ok_or("mx objective show needs a name; see `mx objective list`")?;
+            let mut cursor = ArgCursor::new(rest);
+            let Some(name) = cursor.next() else {
+                return Err("mx objective show needs a name; see `mx objective list`".to_string());
+            };
             // Strict: one name only. A second token used to be ignored, so
-            // `show a b` silently showed `a`.
-            if let Some(extra) = rest.get(1) {
+            // `show a b` silently showed `a`. `peek` names the extra before
+            // the dash check below, exactly as the indexed form did.
+            if let Some(extra) = cursor.peek() {
                 return Err(format!(
                     "unexpected argument `{}`\n\n  usage: mx objective show NAME",
                     util::display_safe(extra, false)
                 ));
             }
-            if name.starts_with('-') && name.len() > 1 {
+            if ArgCursor::looks_like_option(name) && name.len() > 1 {
                 return Err(format!(
                     "unexpected argument `{}`\n\n  usage: mx objective show NAME",
                     util::display_safe(name, false)
@@ -141,14 +145,16 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             let mut force = false;
             let mut name = None;
             let mut words = Vec::new();
-            for arg in rest {
-                match arg.as_str() {
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(arg) = cursor.next() {
+                match arg {
                     "--stdin" => stdin = true,
                     "--force" | "-f" => force = true,
-                    other if other.starts_with('-') => {
-                        return Err(format!(
-                            "unknown objective option `{}`\n\n  usage: mx objective write NAME [TEXT...] [--stdin] [--force]",
-                            util::display_safe(other, false)
+                    other if ArgCursor::looks_like_option(other) => {
+                        return Err(unknown_option(
+                            "objective",
+                            other,
+                            "usage: mx objective write NAME [TEXT...] [--stdin] [--force]",
                         ))
                     }
                     other => {
@@ -195,19 +201,21 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             Ok(0)
         }
         "rm" | "remove" | "delete" => {
-            let name = rest
-                .first()
-                .ok_or("mx objective rm needs a name; see `mx objective list`")?;
+            let mut cursor = ArgCursor::new(rest);
+            let Some(name) = cursor.next() else {
+                return Err("mx objective rm needs a name; see `mx objective list`".to_string());
+            };
             // Strict (CLI-02): validate the whole tail *before* removing
             // anything, so `objective rm a b` refuses instead of silently
-            // deleting `a`.
-            if let Some(extra) = rest.get(1) {
+            // deleting `a`. `peek` names the extra before the dash check,
+            // exactly as the indexed form did.
+            if let Some(extra) = cursor.peek() {
                 return Err(format!(
                     "unexpected argument `{}`\n\n  usage: mx objective rm NAME",
                     util::display_safe(extra, false)
                 ));
             }
-            if name.starts_with('-') && name.len() > 1 {
+            if ArgCursor::looks_like_option(name) && name.len() > 1 {
                 return Err(format!(
                     "unexpected argument `{}`\n\n  usage: mx objective rm NAME",
                     util::display_safe(name, false)

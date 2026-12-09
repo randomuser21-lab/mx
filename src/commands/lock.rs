@@ -2,6 +2,7 @@
 //! holds the token until it is killed, its `--ttl` passes, or the command after
 //! `--` finishes, so a printed token is never free before the caller starts.
 
+use super::{unknown_option, ArgCursor};
 use crate::help::LOCK_HELP;
 use crate::lock;
 use crate::util;
@@ -14,14 +15,15 @@ use std::path::Path;
 /// printed and then dropped by process exit would be a lock that is free
 /// before the caller starts working.
 pub(crate) fn cmd_lock(root: &Path, args: &[String]) -> Result<i32, String> {
-    let Some(sub) = args.first() else {
+    let mut cursor = ArgCursor::new(args);
+    let Some(sub) = cursor.next() else {
         // CLI-02: a bare group command prints its help at exit 0, like
         // `mx objective` and `mx feedback`, instead of a usage error.
         print!("{LOCK_HELP}");
         return Ok(0);
     };
-    let rest = &args[1..];
-    match sub.as_str() {
+    let rest = cursor.rest();
+    match sub {
         "acquire" => cmd_lock_acquire(root, rest),
         "release" => cmd_lock_release(root, rest),
         "status" | "ls" => cmd_lock_status(root, rest),
@@ -40,52 +42,50 @@ fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut owner = std::env::var("MX_WORKER").unwrap_or_else(|_| "cli".to_string());
     let mut json = false;
     let mut command: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--" => {
-                command = args[i + 1..].to_vec();
+                // Free tail by position: everything after `--` is the
+                // command, unscanned, exactly as the indexed slice was.
+                command = cursor.take_rest().to_vec();
                 if command.is_empty() && ttl.is_none() {
                     return Err("mx lock acquire NAME -- needs a command or --ttl".to_string());
                 }
                 break;
             }
             "--slots" => {
-                let raw = args.get(i + 1).ok_or("--slots needs a number")?;
+                let raw = cursor.flag_value("--slots needs a number")?;
                 slots = raw
                     .parse()
                     .map_err(|_| format!("invalid --slots `{}`", util::display_safe(raw, false)))?;
                 if slots == 0 {
                     return Err("invalid --slots `0` (must be at least 1)".to_string());
                 }
-                i += 2;
             }
             "--wait" => {
-                let raw = args.get(i + 1).ok_or("--wait needs a duration")?;
+                let raw = cursor.flag_value("--wait needs a duration")?;
                 wait = Some(lock::parse_duration(raw).ok_or_else(|| {
                     format!("invalid --wait `{}`", util::display_safe(raw, false))
                 })?);
-                i += 2;
             }
             "--ttl" => {
-                let raw = args.get(i + 1).ok_or("--ttl needs a duration")?;
+                let raw = cursor.flag_value("--ttl needs a duration")?;
                 ttl = Some(lock::parse_duration(raw).ok_or_else(|| {
                     format!("invalid --ttl `{}`", util::display_safe(raw, false))
                 })?);
-                i += 2;
             }
             "--owner" => {
-                owner.clone_from(args.get(i + 1).ok_or("--owner needs a name")?);
-                i += 2;
+                owner.clone_from(cursor.flag_value("--owner needs a name")?);
             }
             "--json" => {
                 json = true;
-                i += 1;
             }
-            other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown lock option `{}`\n\n  usage: mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME] [--json] [-- CMD]",
-                    util::display_safe(other, false)
+            other if ArgCursor::looks_like_option(other) => {
+                return Err(unknown_option(
+                    "lock",
+                    other,
+                    "usage: mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME] [--json] [-- CMD]",
                 ));
             }
             other => {
@@ -96,7 +96,6 @@ fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
                     ));
                 }
                 name = Some(other.to_string());
-                i += 1;
             }
         }
     }
@@ -167,17 +166,17 @@ fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
 fn cmd_lock_release(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut name = None;
     let mut token = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--token" => {
-                token = Some(args.get(i + 1).ok_or("--token needs an id")?.clone());
-                i += 2;
+                token = Some(cursor.flag_value("--token needs an id")?.clone());
             }
-            other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown lock option `{}`\n\n  usage: mx lock release NAME --token ID",
-                    util::display_safe(other, false)
+            other if ArgCursor::looks_like_option(other) => {
+                return Err(unknown_option(
+                    "lock",
+                    other,
+                    "usage: mx lock release NAME --token ID",
                 ));
             }
             other => {
@@ -188,7 +187,6 @@ fn cmd_lock_release(root: &Path, args: &[String]) -> Result<i32, String> {
                     ));
                 }
                 name = Some(other.to_string());
-                i += 1;
             }
         }
     }
@@ -201,13 +199,15 @@ fn cmd_lock_release(root: &Path, args: &[String]) -> Result<i32, String> {
 fn cmd_lock_status(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut name = None;
     let mut json = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--json" => json = true,
-            other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown lock option `{}`\n\n  usage: mx lock status NAME [--json]",
-                    util::display_safe(other, false)
+            other if ArgCursor::looks_like_option(other) => {
+                return Err(unknown_option(
+                    "lock",
+                    other,
+                    "usage: mx lock status NAME [--json]",
                 ));
             }
             other if name.is_none() => name = Some(other.to_string()),

@@ -3,6 +3,7 @@
 //! so a worker can always say its harness is broken.
 
 use super::policy::caller_name;
+use super::{unknown_option, ArgCursor};
 use super::write_json_array;
 use crate::help::FEEDBACK_HELP;
 use crate::registry;
@@ -12,11 +13,12 @@ use std::path::Path;
 /// The machine-wide feedback box. `report` is what agents and the OMP native
 /// tool call; `list` and `path` are for the human collecting the reports.
 pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
+    let mut cursor = ArgCursor::new(args);
+    let Some(sub) = cursor.next() else {
         print!("{FEEDBACK_HELP}");
         return Ok(0);
     };
-    let tail = &args[1..];
+    let tail = cursor.rest();
     // `report` stays ungated on purpose: a worker with no mx tools must still
     // be able to say that its harness is broken. Deleting from the same box is
     // the opposite: it is one machine-wide file shared by every project, so
@@ -42,29 +44,29 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
             let mut feedback: Option<String> = None;
             let mut context = String::new();
             let mut from_stdin = false;
-            let mut i = 0;
-            while i < tail.len() {
-                match tail[i].as_str() {
+            let mut cursor = ArgCursor::new(tail);
+            while let Some(arg) = cursor.next() {
+                match arg {
                     "--feedback" | "--message" => {
                         feedback = Some(
-                            tail.get(i + 1)
-                                .ok_or("mx feedback report --feedback needs text")?
+                            cursor
+                                .flag_value("mx feedback report --feedback needs text")?
                                 .clone(),
                         );
-                        i += 2;
                     }
                     "--context" => {
-                        context.clone_from(tail.get(i + 1).ok_or("mx feedback report --context needs text")?);
-                        i += 2;
+                        context.clone_from(
+                            cursor.flag_value("mx feedback report --context needs text")?,
+                        );
                     }
                     "--stdin" => {
                         from_stdin = true;
-                        i += 1;
                     }
                     other => {
-                        return Err(format!(
-                            "unknown feedback report option `{}`\n\n  mx feedback report --feedback TEXT [--context TEXT] [--stdin]",
-                            util::display_safe(other, false)
+                        return Err(unknown_option(
+                            "feedback report",
+                            other,
+                            "mx feedback report --feedback TEXT [--context TEXT] [--stdin]",
                         ));
                     }
                 }
@@ -102,17 +104,14 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
         "list" | "ls" => {
             let mut json = false;
             let mut limit: Option<usize> = None;
-            let mut i = 0;
-            while i < tail.len() {
-                match tail[i].as_str() {
+            let mut cursor = ArgCursor::new(tail);
+            while let Some(arg) = cursor.next() {
+                match arg {
                     "--json" => {
                         json = true;
-                        i += 1;
                     }
                     "--limit" => {
-                        let value = tail
-                            .get(i + 1)
-                            .ok_or("mx feedback list --limit needs a number")?;
+                        let value = cursor.flag_value("mx feedback list --limit needs a number")?;
                         let parsed: usize = value.parse().map_err(|_| {
                             format!(
                                 "invalid --limit `{}`; expected a positive integer",
@@ -127,12 +126,12 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                             ));
                         }
                         limit = Some(parsed);
-                        i += 2;
                     }
                     other => {
-                        return Err(format!(
-                            "unknown feedback list option `{}`\n\n  mx feedback list [--json] [--limit N]",
-                            util::display_safe(other, false)
+                        return Err(unknown_option(
+                            "feedback list",
+                            other,
+                            "mx feedback list [--json] [--limit N]",
                         ));
                     }
                 }
@@ -198,41 +197,36 @@ fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
     let mut worker: Option<String> = None;
     let mut dry_run = false;
     let mut json = false;
-    let mut i = 0;
-    while i < tail.len() {
-        match tail[i].as_str() {
+    let mut cursor = ArgCursor::new(tail);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--before" => {
-                let value = tail
-                    .get(i + 1)
-                    .ok_or("mx feedback prune --before needs a date")?;
+                let value = cursor.flag_value("mx feedback prune --before needs a date")?;
                 before = Some(crate::feedback::parse_timestamp(value).ok_or_else(|| {
                     format!(
                         "invalid --before `{}`; expected YYYY-MM-DD or an RFC 3339 stamp (2026-11-22T17:16:26Z)",
                         util::display_safe(value, false)
                     )
                 })?);
-                i += 2;
             }
             "--worker" => {
                 worker = Some(
-                    tail.get(i + 1)
-                        .ok_or("mx feedback prune --worker needs a name")?
+                    cursor
+                        .flag_value("mx feedback prune --worker needs a name")?
                         .clone(),
                 );
-                i += 2;
             }
             "--dry-run" => {
                 dry_run = true;
-                i += 1;
             }
             "--json" => {
                 json = true;
-                i += 1;
             }
             other => {
-                return Err(format!(
-                    "unknown feedback prune option `{}`\n\n  usage: mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]",
-                    util::display_safe(other, false)
+                return Err(unknown_option(
+                    "feedback prune",
+                    other,
+                    "usage: mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]",
                 ));
             }
         }

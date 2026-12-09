@@ -3,6 +3,7 @@
 //! inbox and messages surfaces share one body apart from their labels.
 
 use super::policy::{caller_name, env_agent};
+use super::ArgCursor;
 use crate::inbox;
 use crate::log;
 use crate::messages;
@@ -158,27 +159,26 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     let mut json = false;
     let mut since: Option<inbox::Cursor> = None;
     let mut reset = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--all" => {
                 all = true;
-                i += 1;
             }
             "--json" => {
                 json = true;
-                i += 1;
             }
             "--reset" => {
                 reset = true;
-                i += 1;
             }
             "--since" => {
-                let value = args.get(i + 1).ok_or("--since needs a cursor")?;
+                let value = cursor.flag_value("--since needs a cursor")?;
                 since = Some(inbox::Cursor::decode(value)?);
-                i += 2;
             }
-            other if other.starts_with('-') => {
+            other if ArgCursor::looks_like_option(other) => {
+                // `unknown_option` indents its hint by two spaces; this
+                // refusal has always printed its usage flush-left, so it
+                // keeps its exact format string.
                 return Err(format!(
                     "unknown {} option `{}`\n\nusage: mx worker {} [NAME] [--all] [--json] [--since CURSOR] [--reset]",
                     label,
@@ -191,7 +191,6 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
                     return Err(format!("mx worker {label} takes one worker name"));
                 }
                 name = Some(other.to_string());
-                i += 1;
             }
         }
     }
@@ -375,26 +374,29 @@ pub(crate) fn cmd_broadcast(root: &Path, args: &[String]) -> Result<i32, String>
     let mut objective: Option<String> = None;
     let mut parent: Option<String> = None;
     let mut message: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    // No `take_rest` free-tail shortcut here: as before, `--objective` /
+    // `--parent` are still recognised after the message has started, and
+    // only an unrecognised dash token is payload once `message` is
+    // non-empty. The guard below preserves exactly that.
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--objective" => {
-                let value = args.get(i + 1).ok_or("--objective needs a name")?;
+                let value = cursor.flag_value("--objective needs a name")?.clone();
                 if objective.is_some() {
                     return Err("--objective takes one objective".to_string());
                 }
-                objective = Some(value.clone());
-                i += 2;
+                objective = Some(value);
             }
             "--parent" => {
-                let value = args.get(i + 1).ok_or("--parent needs a name")?;
+                let value = cursor.flag_value("--parent needs a name")?.clone();
                 if parent.is_some() {
                     return Err("--parent takes one name".to_string());
                 }
-                parent = Some(value.clone());
-                i += 2;
+                parent = Some(value);
             }
-            other if other.starts_with('-') && message.is_empty() => {
+            other if ArgCursor::looks_like_option(other) && message.is_empty() => {
+                // Flush-left usage, as before (see `cmd_channel`).
                 return Err(format!(
                     "unknown broadcast option `{}`\n\nusage: mx worker broadcast --objective NAME|--parent NAME MESSAGE",
                     util::display_safe(other, false)
@@ -402,7 +404,6 @@ pub(crate) fn cmd_broadcast(root: &Path, args: &[String]) -> Result<i32, String>
             }
             other => {
                 message.push(other.to_string());
-                i += 1;
             }
         }
     }
