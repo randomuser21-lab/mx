@@ -46,12 +46,7 @@ struct Driver;
 impl HarnessDriver for Driver {
     fn setup_mcp(&self, ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
         let mx_s = HarnessCtx::mx();
-        let file = crate::util::project_state_dir(ctx.root)
-            .join("mcp")
-            .join(format!(
-                "claude-{}.json",
-                crate::util::slugify(&crate::mcpconfig::session_key(ctx.worker, ctx.root))
-            ));
+        let file = claude_mcp_file(ctx.root, ctx.worker);
         if let Some(parent_dir) = file.parent() {
             crate::util::ensure_dir(parent_dir).map_err(|e| {
                 format!(
@@ -120,6 +115,39 @@ impl HarnessDriver for Driver {
     }
 }
 
+/// The per-worker Claude Code MCP file for `worker` under `root`:
+/// `<state>/mcp/claude-<slug>.json`, the file `setup_mcp` hands to
+/// `--mcp-config`. One derivation for writer and purger (LC-10) so forget
+/// removes exactly the file spawn created, never a neighbour.
+fn claude_mcp_file(root: &Path, worker: &str) -> PathBuf {
+    crate::util::project_state_dir(root).join("mcp").join(format!(
+        "claude-{}.json",
+        crate::util::slugify(&crate::mcpconfig::session_key(worker, root))
+    ))
+}
+
+/// Remove the per-worker Claude MCP json that `setup_mcp` wrote for this
+/// worker under this root (LC-10).
+///
+/// Ownership is the derived filename alone: it embeds the worker/root session
+/// key, so it can only be the file mx wrote for this incarnation. Shared
+/// wiring is never touched: the project `.mcp.json` written by `mx install`
+/// stays byte for byte. A missing file is already the purged state; any
+/// other removal failure is propagated so a forget never reports success
+/// over a surviving file.
+pub(crate) fn purge_claude_mcp_config(root: &Path, worker: &str) -> Result<(), String> {
+    let file = claude_mcp_file(root, worker);
+    match std::fs::remove_file(&file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot remove {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )),
+    }
+}
+
 /// The per-worker Claude Code MCP file. `--strict-mcp-config` limits the
 /// session to this server, so each worker gets its own identity instead of
 /// inheriting whichever project `.mcp.json` happens to be checked in.
@@ -184,6 +212,7 @@ pub(crate) fn merge_mcp_servers_json(
 
 #[cfg(test)]
 mod tests {
+    use super::purge_claude_mcp_config;
     use crate::mcpconfig::capabilities::TOOL_TIMEOUT_SEC;
     use crate::mcpconfig::setup::setup_in;
     use crate::registry::Json;
@@ -234,6 +263,31 @@ mod tests {
                 .any(|(k, v)| k == "timeout" && v.as_u64() == Some(TOOL_TIMEOUT_SEC * 1000)),
             "{text}"
         );
+    }
+
+    #[test]
+    fn purge_claude_mcp_config_removes_only_the_per_worker_file() {
+        let root = crate::util::TempRoot::new("mcpcl-purge");
+        let setup = setup_in(
+            &root,
+            "claude",
+            "reviewer",
+            "parent",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
+        let file = setup.files[0].clone();
+        assert!(file.is_file(), "setup must write the per-worker file");
+        // Shared project wiring in the same root must survive the purge.
+        let shared = root.join(".mcp.json");
+        std::fs::write(&shared, "{\"mcpServers\":{}}").unwrap();
+        purge_claude_mcp_config(&root, "reviewer").unwrap();
+        assert!(!file.exists(), "the per-worker json survived the purge");
+        assert!(shared.is_file(), "shared .mcp.json was purged");
+        // Idempotent: a second forget of the same name is already clean.
+        purge_claude_mcp_config(&root, "reviewer").unwrap();
     }
 
     #[test]

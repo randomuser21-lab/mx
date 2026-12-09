@@ -48,6 +48,8 @@ fn submit_result_failure_is_recorded_as_error() {
     let p = Project::new("submit-fail");
     write_config(&p.dir);
     spawn_one(&p, "stuck");
+    // CLI-04: the failure is recorded (line + error status below) and the
+    // exit code reports the task outcome, so a `--fail` submit exits 1.
     let (ok, out, err) = p.run(&[
         "worker",
         "submit-result",
@@ -58,7 +60,7 @@ fn submit_result_failure_is_recorded_as_error() {
         "--blocked",
         "needs a decision on the schema",
     ]);
-    assert!(ok, "{err}");
+    assert!(!ok, "a --fail submit must exit non-zero: {out} {err}");
     assert!(out.contains("stuck error"), "{out}");
     let line = fs::read_to_string(p.dir.join("sandbox/stuck/OUTBOX.jsonl")).unwrap();
     assert!(line.contains("\"ok\":false"), "{line}");

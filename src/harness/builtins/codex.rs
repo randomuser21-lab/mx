@@ -141,12 +141,19 @@ impl HarnessDriver for Driver {
     }
 }
 
+/// `$CODEX_HOME`, or `~/.codex` when it is unset, without creating anything.
+///
+/// The purge path resolves the home this way: forgetting a worker must never
+/// create a `~/.codex` directory on a host where Codex was never launched.
+fn codex_home_path() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
+    })
+}
+
 /// `$CODEX_HOME`, or `~/.codex` when it is unset.
 pub(crate) fn codex_home() -> Result<PathBuf, String> {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
-        .ok_or("cannot locate CODEX_HOME or HOME")?;
+    let home = codex_home_path().ok_or("cannot locate CODEX_HOME or HOME")?;
     crate::util::ensure_dir(&home).map_err(|e| {
         format!(
             "cannot create {}: {}",
@@ -212,6 +219,40 @@ fn write_codex_profile_in(
         )
     })?;
     Ok(Some(file))
+}
+
+/// Remove the per-worker Codex profile layer (`mx-<slug>.config.toml`) that
+/// [`write_codex_profile`] created for this worker under this root (LC-10).
+///
+/// Ownership is the derived filename alone: it embeds the worker/root session
+/// key, so it can only be the file mx wrote for this incarnation. The shared
+/// wiring is never touched: `~/.codex/config.toml` (the `mx install` target)
+/// may hold other servers and other projects' entries. A missing file is
+/// already the purged state; any other removal failure is propagated so a
+/// forget never reports success over a surviving profile.
+pub(crate) fn purge_codex_profile(root: &Path, worker: &str) -> Result<(), String> {
+    let Some(home) = codex_home_path() else {
+        return Ok(());
+    };
+    purge_codex_profile_in(&home, root, worker)
+}
+
+/// [`purge_codex_profile`] with an explicit home, so tests never touch the
+/// real `$CODEX_HOME`.
+fn purge_codex_profile_in(home: &Path, root: &Path, worker: &str) -> Result<(), String> {
+    let Some(profile) = codex_profile_name(worker, root) else {
+        return Ok(());
+    };
+    let file = home.join(format!("{profile}.config.toml"));
+    match std::fs::remove_file(&file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot remove {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )),
+    }
 }
 
 /// True when a TOML table header names the mx server exactly, so a different
@@ -420,6 +461,24 @@ mod tests {
         assert!(write_codex_profile_in(&home, &root, "", &root)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn purge_codex_profile_removes_only_the_per_worker_file() {
+        let home = crate::util::TempRoot::new("prof-purge-home");
+        let root = crate::util::TempRoot::new("prof-purge-proj");
+        let file = write_codex_profile_in(&home, &root, "reviewer", &root)
+            .unwrap()
+            .expect("a worker must get a profile");
+        // Shared wiring in the same home must survive a per-worker purge.
+        let shared = home.join("config.toml");
+        std::fs::write(&shared, "[mcp_servers.mx]\ncommand = \"mx\"\n").unwrap();
+        purge_codex_profile_in(&home, &root, "reviewer").unwrap();
+        assert!(!file.exists(), "the per-worker profile survived the purge");
+        assert!(shared.is_file(), "shared codex config was purged");
+        // Idempotent: a second forget of the same name is already clean.
+        purge_codex_profile_in(&home, &root, "reviewer").unwrap();
+        purge_codex_profile_in(&home, &root, "").unwrap();
     }
 
     #[test]

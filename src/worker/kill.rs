@@ -1,9 +1,41 @@
 use crate::tmux::Tmux;
-use super::{caller_identity, session_name, session_slug, unknown_worker_error, descendants_from, tmux_for};
+use super::{
+    caller_identity, descendants_from, session_name, session_slug, set_approval_deadline,
+    tmux_for, unknown_worker_error,
+};
 use crate::config::Config;
-use crate::registry::Worker;
-use crate::util::display_safe;
+use crate::inbox::Cursor;
+use crate::registry::{file_stem, read_record, workers_dir, Worker};
+use crate::util::{display_safe, project_state_dir};
+use std::collections::HashSet;
 use std::path::Path;
+
+/// The refusal for a self-kill, `hit` being the worker in the closing set
+/// that is the caller itself (`hit == target`) or a descendant of the target
+/// the caller runs inside.
+fn self_kill_refusal(target: &str, hit: &str) -> String {
+    let hint = "finish with `mx worker submit-result` or `mx worker status done` and let \
+                your parent close the session"
+        .to_string();
+    if hit == target {
+        format!(
+            "refusing to close `{}`: this process runs inside that worker's session, so it \\
+             would die before reporting; {} (`mx worker kill {} --force` overrides)",
+            display_safe(target, false),
+            hint,
+            display_safe(target, false),
+        )
+    } else {
+        format!(
+            "refusing to close `{}`: this worker (`{}`) is inside its subtree, so the kill would \\
+             take this session with it; {} (`mx worker kill {} --force` overrides)",
+            display_safe(target, false),
+            display_safe(hit, false),
+            hint,
+            display_safe(target, false),
+        )
+    }
+}
 
 /// Refuse a kill that would close the session this process runs in.
 ///
@@ -27,26 +59,36 @@ pub(crate) fn check_self_kill(
     let Some(hit) = subtree.iter().find(|w| w.name.as_ref() == caller) else {
         return Ok(());
     };
-    let hint = "finish with `mx worker submit-result` or `mx worker status done` and let \
-                your parent close the session"
-        .to_string();
-    if hit.name.as_ref() == target {
-        return Err(format!(
-            "refusing to close `{}`: this process runs inside that worker's session, so it \\
-             would die before reporting; {} (`mx worker kill {} --force` overrides)",
-            display_safe(target, false),
-            hint,
-            display_safe(target, false),
-        ));
+    Err(self_kill_refusal(target, &hit.name))
+}
+
+/// [`check_self_kill`] for the forget path whose target has no record in the
+/// listing (LC-08): the caller may still *be* the target by name, or run
+/// inside a descendant that does have a record. Without this arm a worker
+/// whose record was deleted could close its own derived session and die
+/// before reporting, exactly what the guard exists to prevent.
+fn check_self_kill_without_record(
+    root: &Path,
+    all: &[Worker],
+    target: &str,
+    force: bool,
+) -> Result<(), String> {
+    if force {
+        return Ok(());
     }
-    Err(format!(
-        "refusing to close `{}`: this worker (`{}`) is inside its subtree, so the kill would \\
-         take this session with it; {} (`mx worker kill {} --force` overrides)",
-        display_safe(target, false),
-        display_safe(&hit.name, false),
-        hint,
-        display_safe(target, false),
-    ))
+    let Some(caller) = caller_identity(root) else {
+        return Ok(());
+    };
+    if caller == target {
+        return Err(self_kill_refusal(target, target));
+    }
+    if descendants_from(all, target)
+        .iter()
+        .any(|w| &*w.name == caller.as_str())
+    {
+        return Err(self_kill_refusal(target, &caller));
+    }
+    Ok(())
 }
 
 /// Close a worker's session, and its whole subtree with it.
@@ -54,9 +96,11 @@ pub(crate) fn check_self_kill(
 /// `force` overrides [`check_self_kill`]: a caller running inside the target's
 /// session (or inside one of its descendants) is refused by default.
 ///
-/// `all` is a pre-parsed registry snapshot for a caller that already holds one
-/// (a prune walking many workers); `None` reads the registry once here. Both
-/// paths share [`kill_impl`], so a Prime/forget fix lands in one place.
+/// The registry is re-listed under the lock here (LC-06): a snapshot taken
+/// before the lock -- a concurrent spawn, restart or status change -- must
+/// never decide which session is closed or which record is removed. There is
+/// deliberately no list-passing variant any more; prune revalidates through
+/// [`kill_for_prune`] instead.
 pub(crate) fn kill(
     root: &Path,
     tmux: &Tmux,
@@ -64,56 +108,77 @@ pub(crate) fn kill(
     forget: bool,
     force: bool,
 ) -> Result<(), String> {
-    kill_impl(root, tmux, name, forget, force, None)
+    kill_impl(root, tmux, name, forget, force)
 }
 
-pub(crate) fn kill_with_list(
-    all: &[Worker],
+fn kill_impl(
     root: &Path,
     tmux: &Tmux,
     name: &str,
     forget: bool,
     force: bool,
-) -> Result<(), String> {
-    kill_impl(root, tmux, name, forget, force, Some(all))
-}
-
-pub(crate) fn kill_impl(
-    root: &Path,
-    tmux: &Tmux,
-    name: &str,
-    forget: bool,
-    force: bool,
-    all: Option<&[Worker]>,
 ) -> Result<(), String> {
     // The read-check-write sequence must be atomic with respect to a spawn of
     // the same name (and with respect to another kill or status change).
     let _lock = crate::registry::lock(root)?;
-    // One snapshot for both the target lookup and the descendant walk: a caller
-    // that already parsed the registry (prune) passes it in, otherwise read it
-    // once here instead of once per phase.
-    let owned;
-    let all: &[Worker] = if let Some(slice) = all { slice } else {
-        owned = crate::registry::list(root)?;
-        &owned
-    };
+    // One fresh snapshot, taken under the lock, for both the target lookup
+    // and the descendant walk (LC-06): a descendant spawned after any
+    // caller-side snapshot is seen, and a target restarted since is closed
+    // as the record it now is, not as the snapshot remembered it.
+    let all = crate::registry::list(root)?;
     let target = match all.iter().find(|w| &*w.name == name).cloned() {
         Some(worker) => worker,
-        // A corrupt state file makes the worker invisible. `--forget` must
-        // still be able to clean it up by its derived filename.
+        // A crash can leave a tmux session without a record. `--forget`
+        // closes the session name spawn would have derived on this server,
+        // but only when there is genuinely no record file: a corrupt one is
+        // an error propagated *before* any removal (LC-08), so the session
+        // is never orphaned behind a lying `Ok` the operator cannot retry.
         None if forget => {
-            // A crash can leave a tmux session without a record. Close the
-            // session name spawn would have derived on this server.
-            if let Ok(cfg) = Config::load(root) {
-                let session = session_name(&cfg, &session_slug(name.trim(), 36));
-                if let Ok(true) = tmux.session_state(&session) {
-                    let _ = tmux.kill_session(&session);
+            if let Some(err) = corrupt_record_error(root, name) {
+                return Err(err);
+            }
+            check_self_kill_without_record(root, &all, name, force)?;
+            let session = {
+                let cfg = Config::load(root).map_err(|e| {
+                    format!(
+                        "cannot derive the session for `{}` without a readable config: {}",
+                        display_safe(name, false),
+                        display_safe(&e, false)
+                    )
+                })?;
+                session_name(&cfg, &session_slug(name.trim(), 36))
+            };
+            match tmux.session_state(&session) {
+                Ok(true) => tmux.kill_session(&session).map_err(|e| {
+                    format!(
+                        "cannot close derived tmux session `{}`: {}",
+                        display_safe(&session, false),
+                        display_safe(&e, false)
+                    )
+                })?,
+                Ok(false) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "cannot check derived tmux session `{}`: {}",
+                        display_safe(&session, false),
+                        display_safe(&e, false)
+                    ))
                 }
             }
-            crate::registry::remove(root, name)?;
-            // Also clean the cursors: the record this worker owned is gone.
+            remove_status_channel(root, name, true)?;
+            // No record means no worker directory and no harness: a
+            // custom-directory incarnation's outbox cannot be seeded at
+            // EOF here (the recorded path does exactly that), but the
+            // name-keyed channel state and both per-worker MCP files can
+            // still be purged by their derived names -- each is a no-op
+            // when absent and neither touches shared wiring (LC-07/LC-10
+            // limits).
             crate::inbox::remove_cursor(root, name)?;
             crate::messages::forget(root, name)?;
+            crate::harness::builtins::codex::purge_codex_profile(root, name)?;
+            crate::harness::builtins::claude::purge_claude_mcp_config(root, name)?;
+            set_approval_deadline(root, name, None);
+            crate::registry::remove(root, name)?;
             return Ok(());
         }
         None => return Err(unknown_worker_error(name)),
@@ -121,44 +186,227 @@ pub(crate) fn kill_impl(
     // Children are separate tmux sessions and separate records. Closing a
     // parent without them would leave orphans that keep running and keep
     // reporting to a worker that no longer exists.
-    let mut subtree = descendants_from(all, name);
+    let mut subtree = descendants_from(&all, name);
     subtree.push(target);
     check_self_kill(root, &subtree, name, force)?;
     for worker in subtree {
-        let handle = tmux_for(&worker);
-        match handle.session_state(&worker.session) {
-            Ok(true) => handle.kill_session(&worker.session)?,
-            Ok(false) => {}
-            Err(e) => {
-                return Err(format!(
-                    "cannot check tmux session `{}`: {}",
-                    display_safe(&worker.session, false),
-                    display_safe(&e, false)
-                ))
-            }
-        }
+        close_worker_session(&worker)?;
         // A status report that raced the kill must not resurrect a live
-        // status on the next refresh.
-        let _ = std::fs::remove_file(crate::registry::status_channel(root, &worker.name));
+        // status on the next refresh. On the forget path a channel that
+        // cannot be removed is an error (it would otherwise merge into a
+        // same-name successor); a plain kill keeps the record, so a stuck
+        // channel is logged and the kill still lands on the record.
+        remove_status_channel(root, &worker.name, forget)?;
         if forget {
-            crate::registry::remove(root, &worker.name)?;
-            // The record is gone, so its inbox cursor would be an orphan:
-            // a later worker reusing the name must start from a clean slate.
-            crate::inbox::remove_cursor(root, &worker.name)?;
-            crate::messages::forget(root, &worker.name)?;
-            if crate::harness::from_name(&worker.harness).is_omp() {
-                // Keep the transcript on plain kill so restart can resume it,
-                // but a forgotten worker must not leak a conversation into a
-                // future worker that reuses the session name.
-                let _ =
-                    std::fs::remove_dir_all(crate::harness::omp_session_dir(root, &worker.session));
-            }
+            forget_worker(root, &worker)?;
         } else {
             let mut worker = worker;
             worker.status = "killed".into();
             worker.updated = crate::util::now_secs();
             crate::registry::save(root, &worker)?;
+            // The approval deadline only means anything while pending; a
+            // killed record must not leave one for a later incarnation to
+            // be swept by (LC-08).
+            set_approval_deadline(root, &worker.name, None);
         }
     }
     Ok(())
+}
+
+/// Close one worker's tmux session through its own socket handle.
+fn close_worker_session(worker: &Worker) -> Result<(), String> {
+    let handle = tmux_for(worker);
+    match handle.session_state(&worker.session) {
+        Ok(true) => handle.kill_session(&worker.session),
+        Ok(false) => Ok(()),
+        Err(e) => Err(format!(
+            "cannot check tmux session `{}`: {}",
+            display_safe(&worker.session, false),
+            display_safe(&e, false)
+        )),
+    }
+}
+
+/// Remove the per-worker status channel file. See the caller for why a
+/// forget propagates a removal failure while a plain kill only logs it.
+fn remove_status_channel(root: &Path, name: &str, forget: bool) -> Result<(), String> {
+    let path = crate::registry::status_channel(root, name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if forget => Err(format!(
+            "cannot remove {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )),
+        Err(e) => {
+            crate::log::warning(
+                "kill",
+                &format!(
+                    "cannot remove status channel {}: {}",
+                    display_safe(&path.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                ),
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The forget half of a kill, for one worker whose session is already
+/// closed and whose status channel is already removed. The caller holds
+/// the registry lock.
+///
+/// Order is retry-shaped: the incarnation bound (cursor seeded at the
+/// outbox EOF, LC-07) and the per-worker MCP purge (LC-10) run *before*
+/// the record is removed,
+/// so a failure there propagates with the record still present to retry
+/// from instead of stranding a live session behind a removed record.
+fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
+    Cursor::forget_incarnation(root, worker)?;
+    purge_per_worker_mcp_files(root, worker)?;
+    crate::registry::remove(root, &worker.name)?;
+    crate::messages::forget(root, &worker.name)?;
+    let kind = crate::harness::from_name(&worker.harness);
+    if kind.is_omp() {
+        // Keep the transcript on plain kill so restart can resume it,
+        // but a forgotten worker must not leak a conversation into a
+        // future worker that reuses the session name.
+        let _ = std::fs::remove_dir_all(crate::harness::omp_session_dir(root, &worker.session));
+    }
+    // No record survives to be pending again, and a same-name successor
+    // must not inherit this incarnation's approval deadline (LC-08).
+    set_approval_deadline(root, &worker.name, None);
+    Ok(())
+}
+
+/// Purge exactly the MCP files created for this one worker (LC-10): the
+/// Codex profile layer and the Claude per-worker json, each derived from
+/// worker + root. Shared wiring (`~/.codex/config.toml`, project
+/// `.mcp.json`) is never named here, let alone removed.
+fn purge_per_worker_mcp_files(root: &Path, worker: &Worker) -> Result<(), String> {
+    let kind = crate::harness::from_name(&worker.harness);
+    if kind.is_codex() {
+        crate::harness::builtins::codex::purge_codex_profile(root, &worker.name)?;
+    } else if kind.as_str() == "claude" {
+        crate::harness::builtins::claude::purge_claude_mcp_config(root, &worker.name)?;
+    }
+    Ok(())
+}
+
+/// Why a record that is absent from the listing must still block a forget:
+/// its canonical file exists but does not parse (LC-08). `None` means there
+/// is no such file in either the current or the legacy workers directory,
+/// i.e. the record really is missing and the derived-session cleanup may
+/// proceed. A file that parses but names a different worker is refusal
+/// material too: removing it by stem would delete somebody else's record.
+fn corrupt_record_error(root: &Path, name: &str) -> Option<String> {
+    let file = format!("{}.json", file_stem(name));
+    for dir in [workers_dir(root), project_state_dir(root).join("agents")] {
+        let path = dir.join(&file);
+        if std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        return Some(match read_record(&path) {
+            Ok(parsed) if &*parsed.name == name => {
+                // Parseable and ours, yet absent from the listing (a
+                // duplicate superseded in the list pass): not corrupt, and
+                // `registry::remove` below resolves it by content.
+                return None;
+            }
+            Ok(parsed) => format!(
+                "record file {} names worker `{}` instead of `{}`; refusing to forget \
+                 either until it is fixed by hand",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&parsed.name, false),
+                display_safe(name, false),
+            ),
+            Err(e) => format!(
+                "worker record for `{}` is corrupt or unreadable ({}: {}); refusing to \
+                 forget it -- fix or remove the record by hand (its tmux session was \
+                 left untouched)",
+                display_safe(name, false),
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e, false),
+            ),
+        });
+    }
+    None
+}
+
+/// What one prune step actually did, so `mx worker prune` counts and
+/// reports only real effects (LC-06).
+#[derive(Debug, Default)]
+pub(crate) struct PruneOutcome {
+    /// The target record was removed by this call.
+    pub removed: bool,
+    /// Why the target was left alone (no longer eligible, or already
+    /// gone); `None` exactly when `removed` is true.
+    pub skip_reason: Option<String>,
+    /// Descendants left running by this prune -- `(name, status)` for every
+    /// descendant that is not itself in the prune's selected set. They are
+    /// excluded, never cascaded over silently.
+    pub excluded_descendants: Vec<(String, String)>,
+}
+
+/// Prune one worker: forget it only if, re-listed fresh under the lock, it
+/// still matches the prune scope (`want_done`/`want_failed` statuses and the
+/// optional direct-parent scope). Descendants are *not* cascaded: one that
+/// is itself selected is pruned by its own step, and any other descendant
+/// is reported in [`PruneOutcome::excluded_descendants`] and left alive.
+pub(crate) fn kill_for_prune(
+    root: &Path,
+    // Kept for symmetry with `kill`: the session handle is resolved from
+    // the record's own socket (`tmux_for`), never the caller's, exactly as
+    // the cascade path has always done.
+    _tmux: &Tmux,
+    name: &str,
+    want_done: bool,
+    want_failed: bool,
+    parent: Option<&str>,
+    selected: &HashSet<String>,
+) -> Result<PruneOutcome, String> {
+    let _lock = crate::registry::lock(root)?;
+    let all = crate::registry::list(root)?;
+    let Some(target) = all.iter().find(|w| &*w.name == name).cloned() else {
+        return Ok(PruneOutcome {
+            removed: false,
+            skip_reason: Some("already gone".to_string()),
+            excluded_descendants: Vec::new(),
+        });
+    };
+    let status_ok = (want_done && &*target.status == "done")
+        || (want_failed && &*target.status == "error");
+    let scope_ok = parent.is_none_or(|p| &*target.parent == p);
+    if !status_ok || !scope_ok {
+        return Ok(PruneOutcome {
+            removed: false,
+            skip_reason: Some(format!(
+                "no longer eligible (status {}, parent {})",
+                display_safe(&target.status, false),
+                if target.parent.is_empty() {
+                    "(root)".to_string()
+                } else {
+                    display_safe(&target.parent, false)
+                }
+            )),
+            excluded_descendants: Vec::new(),
+        });
+    }
+    let excluded_descendants = descendants_from(&all, name)
+        .iter()
+        .filter(|d| !selected.contains(&*d.name))
+        .map(|d| (d.name.to_string(), d.status.to_string()))
+        .collect();
+    // Only the target's own session closes in a prune step, so only the
+    // target itself is self-kill material here.
+    check_self_kill(root, std::slice::from_ref(&target), name, false)?;
+    close_worker_session(&target)?;
+    remove_status_channel(root, name, true)?;
+    forget_worker(root, &target)?;
+    Ok(PruneOutcome {
+        removed: true,
+        skip_reason: None,
+        excluded_descendants,
+    })
 }
