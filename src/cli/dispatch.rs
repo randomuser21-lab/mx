@@ -145,7 +145,8 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
                 if let Some(flag) = tail.iter().find(|a| a.starts_with('-')) {
                     if flag.as_str() != "--checklist" {
                         return Err(format!(
-                            "unknown option `{flag}`\n\n{ORCHESTRATOR_SKILL_HELP}"
+                            "unknown option `{}`\n\n{ORCHESTRATOR_SKILL_HELP}",
+                            util::display_safe(flag, false)
                         ));
                     }
                 }

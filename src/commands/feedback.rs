@@ -53,7 +53,8 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                     }
                     other => {
                         return Err(format!(
-                            "unknown feedback report option `{other}`\n\n  mx feedback report --feedback TEXT [--context TEXT] [--stdin]"
+                            "unknown feedback report option `{}`\n\n  mx feedback report --feedback TEXT [--context TEXT] [--stdin]",
+                            util::display_safe(other, false)
                         ));
                     }
                 }
@@ -75,7 +76,7 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
             crate::feedback::append(&file, &entry)?;
             println!(
                 "Feedback saved to {}. Thanks — it is kept on this machine, not in the project.",
-                file.display()
+                util::display_safe(&file.display().to_string(), false)
             );
             Ok(0)
         }
@@ -94,13 +95,17 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                             .get(i + 1)
                             .ok_or("mx feedback list --limit needs a number")?;
                         limit = Some(value.parse().map_err(|_| {
-                            format!("invalid --limit `{value}`; expected a positive integer")
+                            format!(
+                                "invalid --limit `{}`; expected a positive integer",
+                                util::display_safe(value, false)
+                            )
                         })?);
                         i += 2;
                     }
                     other => {
                         return Err(format!(
-                            "unknown feedback list option `{other}`\n\n  mx feedback list [--json] [--limit N]"
+                            "unknown feedback list option `{}`\n\n  mx feedback list [--json] [--limit N]",
+                            util::display_safe(other, false)
                         ));
                     }
                 }
@@ -134,12 +139,16 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
             Ok(0)
         }
         "path" => {
-            println!("{}", crate::feedback::path().display());
+            println!(
+                "{}",
+                util::display_safe(&crate::feedback::path().display().to_string(), false)
+            );
             Ok(0)
         }
         "prune" => cmd_feedback_prune(tail),
         other => Err(format!(
-            "unknown feedback subcommand `{other}`\n\n  mx feedback report|list|prune|path"
+            "unknown feedback subcommand `{}`\n\n  mx feedback report|list|prune|path",
+            util::display_safe(other, false)
         )),
     }
 }
@@ -195,7 +204,8 @@ fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
             }
             other => {
                 return Err(format!(
-                    "unknown feedback prune option `{other}`\n\n  usage: mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]"
+                    "unknown feedback prune option `{}`\n\n  usage: mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]",
+                    util::display_safe(other, false)
                 ));
             }
         }
@@ -240,7 +250,7 @@ fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
                 dropped.len(),
                 entries.len()
             );
-            println!("{}", file.display());
+            println!("{}", util::display_safe(&file.display().to_string(), false));
         }
         return Ok(0);
     }
@@ -253,7 +263,7 @@ fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
         );
     } else {
         println!("pruned {dropped} of {total} reports");
-        println!("{}", file.display());
+        println!("{}", util::display_safe(&file.display().to_string(), false));
     }
     Ok(0)
 }

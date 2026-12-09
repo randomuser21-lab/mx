@@ -72,7 +72,7 @@ pub(crate) fn resolve_harness<'a>(
             "no harness `{}` configured (known: {})",
             util::display_safe(name, false),
             cfg.enabled_harnesses()
-                .map(|h| h.name.as_str())
+                .map(|h| util::display_safe(&h.name, false))
                 .collect::<Vec<_>>()
                 .join(", ")
         )
