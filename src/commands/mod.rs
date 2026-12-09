@@ -62,20 +62,47 @@ where
     write!(out, "]")
 }
 
-/// Is `arg` the name of a worker in the registry?
+/// Is `arg` the name of a worker in the registry, reporting a registry
+/// listing failure instead of reading it as "no such worker" (TM-03)?
 ///
 /// `registry::find` answers this with one direct read and, on the common miss,
 /// a full listing, so a command that has to tell several option-looking
 /// arguments apart from worker names paid that per argument. The listing is
-/// taken once, on the first question, and kept for the rest of the command.
+/// taken once, on the first question, and kept for the rest of the command;
+/// a failed listing is *not* cached, so the next question retries it and a
+/// caller that propagates the error surfaces the registry problem instead
+/// of an option rejection built on an empty list.
 ///
 /// The derived file stem counts as a match, exactly as `find` tries
 /// `<file_stem(name)>.json` before it scans: a record stays reachable by the
 /// name its file carries as well as by the name inside it.
+fn named_in_result(
+    listed: &mut Option<Vec<Worker>>,
+    root: &Path,
+    arg: &str,
+) -> Result<bool, String> {
+    if listed.is_none() {
+        *listed = Some(crate::registry::list(root)?);
+    }
+    Ok(listed
+        .as_ref()
+        .expect("listing just populated")
+        .iter()
+        .any(|w| &*w.name == arg || crate::registry::file_stem(&w.name) == arg))
+}
+
+/// Boolean form retained (TM-03) for the existing callers in
+/// `commands/capture.rs`, `commands/lifecycle.rs` and
+/// `commands/status.rs`, which are outside this change's perimeter: they ask
+/// this question inside match guards and `find` closures where `?` cannot
+/// propagate, so migrating them means restructuring those parsers (their
+/// owners' follow-up, with `named_in_result` ready). Until then a listing
+/// failure reads as "unnamed" - the option-looking argument is rejected as
+/// an option, and the command's own registry lookup right after reports the
+/// real listing error. The refusal decision is unchanged; the diagnostic
+/// text is the part that waits for the migration.
 fn named_in(listed: &mut Option<Vec<Worker>>, root: &Path, arg: &str) -> bool {
-    let all = listed.get_or_insert_with(|| crate::registry::list(root).unwrap_or_default());
-    all.iter()
-        .any(|w| &*w.name == arg || crate::registry::file_stem(&w.name) == arg)
+    named_in_result(listed, root, arg).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -211,5 +238,64 @@ mod cli_tests {
             text,
             "worker `sibling` is outside your subtree; you may read: nothing"
         );
+    }
+
+    fn tm03_worker(name: &str) -> Worker {
+        Worker {
+            name: name.into(),
+            harness: "omp".into(),
+            task: "task".into(),
+            dir: std::path::PathBuf::from("/tmp/project").into(),
+            session: format!("mx-{name}").into(),
+            created: 0,
+            updated: 0,
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
+            depth: 0,
+            socket: "".into(),
+            mx_tools: None,
+            model: "".into(),
+            objective: "".into(),
+            health: crate::worker::Health::Unknown,
+            last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
+            idle: false,
+        }
+    }
+
+    /// TM-03: the cached-listing predicate still answers by record name and
+    /// by derived file stem, without touching the registry.
+    #[test]
+    fn named_in_result_matches_name_and_file_stem_in_the_cached_listing() {
+        let root = Path::new("/nonexistent-tm03-root");
+        let worker = tm03_worker("some worker");
+        let stem = crate::registry::file_stem(&worker.name);
+        let mut listed = Some(vec![worker]);
+        assert_eq!(named_in_result(&mut listed, root, "some worker"), Ok(true));
+        assert_eq!(named_in_result(&mut listed, root, &stem), Ok(true));
+        assert_eq!(named_in_result(&mut listed, root, "--json"), Ok(false));
+        assert!(named_in(&mut listed, root, "some worker"));
+        assert!(!named_in(&mut listed, root, "--json"));
+    }
+
+    /// TM-03: a registry listing failure is an error, not an empty
+    /// registry. The `Result` form propagates it and leaves the cache
+    /// empty for a retry; the retained boolean form reads it as "unnamed"
+    /// (see `named_in`) and also leaves the cache empty.
+    #[test]
+    fn named_in_result_propagates_a_listing_failure() {
+        let root = crate::util::TempRoot::new("tm03-named-in");
+        std::fs::create_dir_all(root.join(".mx")).unwrap();
+        // `workers` as a regular file: the primary registry directory
+        // cannot be read, so `registry::list` fails instead of listing.
+        std::fs::write(root.join(".mx/workers"), b"not a directory").unwrap();
+        let mut listed: Option<Vec<Worker>> = None;
+        let err = named_in_result(&mut listed, &root, "--weird").unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+        assert!(listed.is_none(), "a failed listing must not be cached");
+        assert!(!named_in(&mut listed, &root, "--weird"));
+        assert!(listed.is_none(), "the boolean form must not cache the failure either");
     }
 }
