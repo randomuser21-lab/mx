@@ -1,6 +1,7 @@
 use super::value::{parse_array, parse_bool, parse_string, unquote};
 use super::{HarnessLayer, Layer};
 use crate::util::display_safe;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -29,6 +30,12 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
     let mut layer = Layer::default();
     let mut section = Section::Root;
     let mut pending: Option<(usize, String)> = None;
+    // A repeated section or key is a config mistake, not last-wins: TOML
+    // forbids both, so remember where each was first defined to reject a
+    // repeat with its own line (and point back at the first definition).
+    let mut seen_general: Option<usize> = None;
+    let mut seen_harnesses: HashMap<String, usize> = HashMap::new();
+    let mut seen_keys: HashMap<String, usize> = HashMap::new();
     for (idx, raw) in content.lines().enumerate() {
         let line_no = idx + 1;
         // One pass over the line: strip a trailing comment and find the first
@@ -46,29 +53,51 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
                 let (_, assignment) = split_line(&joined);
                 let (key, value) = assignment
                     .ok_or_else(|| format!("line {start_line}: expected key = value"))?;
-                apply_value(&mut layer, &section, key, value, start_line)?;
+                apply_value(&mut layer, &section, &mut seen_keys, key, value, start_line)?;
             }
             continue;
         }
         if line.starts_with('[') {
-            // The header ends at the first `]` outside a quoted name; text after
-            // it is ignored, so `[general] junk` is a valid section header.
+            // The header ends at the first `]` outside a quoted name. Text
+            // after it used to be ignored (`[general] junk` parsed as
+            // `[general]`); reject it instead, like the parser already
+            // rejects trailing text after a closing quote. A trailing
+            // comment never reaches here: `split_line` already stripped it.
             let end = section_end(line)
                 .ok_or_else(|| format!("line {line_no}: unterminated section"))?;
             let inner = line[1..end].trim();
+            let trailing = line[end + 1..].trim();
+            if !trailing.is_empty() {
+                return Err(format!(
+                    "line {line_no}: unexpected text after section header [{}]: `{}`",
+                    display_safe(inner, false),
+                    display_safe(trailing, false)
+                ));
+            }
             if inner == "general" {
+                if let Some(first) = seen_general {
+                    return Err(format!(
+                        "line {line_no}: duplicate section [general] (first defined at line {first})"
+                    ));
+                }
+                seen_general = Some(line_no);
                 section = Section::General;
             } else if let Some(name) = inner.strip_prefix("harnesses.") {
                 let name = unquote(name.trim()).map_err(|e| format!("line {line_no}: {e}"))?;
                 if name.is_empty() {
                     return Err(format!("line {line_no}: empty harness name"));
                 }
-                if !layer.harnesses.iter().any(|h| h.name == name) {
-                    layer.harnesses.push(HarnessLayer {
-                        name: name.clone(),
-                        ..HarnessLayer::default()
-                    });
+                if let Some(first) = seen_harnesses.get(&name) {
+                    return Err(format!(
+                        "line {line_no}: duplicate section [harnesses.{}] (first defined at line {first})",
+                        display_safe(&name, false)
+                    ));
                 }
+                seen_harnesses.insert(name.clone(), line_no);
+                layer.harnesses.push(HarnessLayer {
+                    name: name.clone(),
+                    ..HarnessLayer::default()
+                });
                 section = Section::Harness(name);
             } else {
                 return Err(format!(
@@ -87,7 +116,7 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
             pending = Some((line_no, line.to_string()));
             continue;
         }
-        apply_value(&mut layer, &section, key, value, line_no)?;
+        apply_value(&mut layer, &section, &mut seen_keys, key, value, line_no)?;
     }
     if let Some((line_no, _)) = pending {
         return Err(format!("line {line_no}: unterminated array"));
@@ -97,7 +126,7 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
 
 /// Byte index of the `]` that closes a `[section]` header, ignoring a `]` that
 /// sits inside a quoted name. Text after the closing bracket is not part of the
-/// header.
+/// header; the caller rejects any non-blank trailing text.
 fn section_end(line: &str) -> Option<usize> {
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -132,11 +161,35 @@ fn number<T: std::str::FromStr>(value: &str, line_no: usize, what: &str) -> Resu
 fn apply_value(
     layer: &mut Layer,
     section: &Section,
+    seen_keys: &mut HashMap<String, usize>,
     raw_key: &str,
     value: &str,
     line_no: usize,
 ) -> Result<(), String> {
     let key = unquote(raw_key.trim()).map_err(|e| format!("line {line_no}: {e}"))?;
+    // Reject a repeated key in the same section instead of letting the
+    // second assignment silently overwrite the first (TOML forbids it).
+    // Comparing the unquoted key makes `"command"` and `command` collide,
+    // as they should. Root keys are exempt: the match below rejects every
+    // one of them with its own message, duplicate or not.
+    if !matches!(section, Section::Root) {
+        let (section_id, where_in) = match section {
+            Section::General => ("general".to_string(), "[general]".to_string()),
+            Section::Harness(name) => (
+                format!("harnesses.{name}"),
+                format!("harness `{}`", display_safe(name, false)),
+            ),
+            Section::Root => unreachable!("root keys are handled by the match below"),
+        };
+        let seen_key = format!("{section_id}\0{key}");
+        if let Some(first) = seen_keys.get(&seen_key) {
+            return Err(format!(
+                "line {line_no}: duplicate key `{}` in {where_in} (first defined at line {first})",
+                display_safe(&key, false)
+            ));
+        }
+        seen_keys.insert(seen_key, line_no);
+    }
     // Each helper parses `value` and tags any error with its line, so the match
     // arms below read as `field = Some(kind(value)?)` without repeating the
     // `map_err` boilerplate.
