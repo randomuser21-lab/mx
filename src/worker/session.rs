@@ -6,6 +6,28 @@ use crate::util::display_safe;
 use std::path::Path;
 use std::time::Duration;
 
+/// Combine a primary failure with a rollback that could not complete.
+///
+/// The primary error stays first and is what the caller returns — a
+/// failed rollback never replaces it — but the rollback outcome is
+/// appended to the message and logged, so a half-restored record or a
+/// session that could not be closed is visible instead of silent
+/// (LC-09). `rollback` is the outcome clause: `failed: <error>` when the
+/// restoring write itself errored, `skipped: <reason>` when a
+/// conditional write declined because the name now belongs to a newer
+/// record.
+pub(crate) fn combined_error(scope: &str, action: &str, primary: &str, rollback: &str) -> String {
+    let note = format!("rollback of {action} {rollback}");
+    crate::log::warning(
+        scope,
+        &format!(
+            "{note}; primary error: {}",
+            display_safe(primary, false)
+        ),
+    );
+    format!("{primary} ({note})")
+}
+
 /// Create the session for a record that is already saved.
 ///
 /// The caller must have written the record and released the registry lock: the
@@ -25,14 +47,31 @@ pub(crate) fn start_session(
     agent: &Worker,
 ) -> Result<(), String> {
     if let Err(e) = tmux.new_session(session, dir.to_str().unwrap_or(""), command, envs) {
-        let _ = crate::registry::remove(root, &agent.name);
         // A pane shell reports a missing binary as "command not found: claude",
         // which names neither the harness nor what is installed. Turn that one
         // case into the mx-level error `mx doctor` already knows how to state.
         let available: Vec<String> = cfg.enabled_harnesses().map(|h| h.name.clone()).collect();
         let detail = missing_harness_hint(&e, harness, root, &available)
             .unwrap_or_else(|| format!("cannot create tmux session: {}", display_safe(&e, false)));
-        return Err(detail);
+        // Remove only the record this launch wrote (LC-04): a concurrent
+        // forget + respawn under the same name in the gap must survive
+        // this launch's failure. A rollback that cannot run is reported
+        // alongside the launch error, never instead of it (LC-09).
+        return Err(match crate::registry::remove_if_identity(root, agent) {
+            Ok(true) => detail,
+            Ok(false) => combined_error(
+                "launch rollback",
+                "remove the failed launch record",
+                &detail,
+                "skipped: the record on disk is no longer the one this launch wrote",
+            ),
+            Err(rb) => combined_error(
+                "launch rollback",
+                "remove the failed launch record",
+                &detail,
+                &format!("failed: {}", display_safe(&rb, false)),
+            ),
+        });
     }
     // The record was written before the lock was released, so a concurrent
     // `kill` may have removed it while the session was starting. A session no
@@ -43,11 +82,22 @@ pub(crate) fn start_session(
         Ok(Some(current))
             if current.created == agent.created && current.session == agent.session => {}
         Ok(_) => {
-            let _ = tmux.kill_session(session);
-            return Err(format!(
+            let primary = format!(
                 "worker `{}` was removed while it was starting",
                 display_safe(&agent.name, false)
-            ));
+            );
+            // Closing the untracked session is part of the failure
+            // report: if tmux refuses, say so next to the primary error
+            // instead of dropping it (LC-09).
+            return Err(match tmux.kill_session(session) {
+                Ok(()) => primary,
+                Err(rb) => combined_error(
+                    "launch rollback",
+                    "close the untracked session",
+                    &primary,
+                    &format!("failed: {}", display_safe(&rb, false)),
+                ),
+            });
         }
     }
     Ok(())

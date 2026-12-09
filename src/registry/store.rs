@@ -159,6 +159,78 @@ pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
     })
 }
 
+
+/// Write `worker` only when no record carries its name, under the lock.
+///
+/// This is the rollback primitive for a path that removed its own record
+/// and then failed (approve relaunch, respawn): the slot is expected to be
+/// free, and a record another process created in the gap (a concurrent
+/// spawn under the same name) must never be overwritten by the stale
+/// snapshot. Returns `Ok(true)` when the record was written, `Ok(false)`
+/// when the name was already taken.
+pub(crate) fn save_if_absent(root: &Path, worker: &Worker) -> Result<bool, String> {
+    let _lock = lock(root)?;
+    if find(root, &worker.name)?.is_some() {
+        return Ok(false);
+    }
+    save(root, worker)?;
+    Ok(true)
+}
+
+/// Write `replacement` only when the record on disk is still the
+/// incarnation `expected` describes, under the lock.
+///
+/// Identity is `created` + `session` — the same match [`update`] has
+/// always made — so a kill followed by a respawn under the same name (a
+/// new `created`, and in practice a new session) is never overwritten by
+/// a stale snapshot, while a status-only change to the same incarnation
+/// does not block the write. Returns `Ok(false)` when the record is gone
+/// or belongs to a different incarnation. The two records must carry the
+/// same name; a mismatch is a caller bug and is reported, not written.
+pub(crate) fn save_if_identity(
+    root: &Path,
+    expected: &Worker,
+    replacement: &Worker,
+) -> Result<bool, String> {
+    if replacement.name != expected.name {
+        return Err(format!(
+            "cannot save {} over {}: record names differ",
+            display_safe(&replacement.name, false),
+            display_safe(&expected.name, false)
+        ));
+    }
+    let _lock = lock(root)?;
+    let Some(live) = find(root, &expected.name)? else {
+        return Ok(false);
+    };
+    if live.created != expected.created || live.session != expected.session {
+        return Ok(false);
+    }
+    save(root, replacement)?;
+    Ok(true)
+}
+
+/// Remove the record named by `expected` only when it is still that
+/// incarnation (`created` + `session`), under the lock.
+///
+/// The launch-failure path in `worker::session` removes the record it
+/// just wrote; between that write and the failure a concurrent
+/// forget + respawn may have put a *new* worker under the same name, and
+/// the blind [`remove`] would delete the new record. Returns `Ok(true)`
+/// when a record was removed, `Ok(false)` when there was nothing (left)
+/// of this incarnation to remove.
+pub(crate) fn remove_if_identity(root: &Path, expected: &Worker) -> Result<bool, String> {
+    let _lock = lock(root)?;
+    let Some(live) = find(root, &expected.name)? else {
+        return Ok(false);
+    };
+    if live.created != expected.created || live.session != expected.session {
+        return Ok(false);
+    }
+    remove(root, &expected.name)?;
+    Ok(true)
+}
+
 /// Locked read-modify-write of one record, by name.
 ///
 /// Takes the advisory lock, re-reads the live record (so a concurrent
@@ -185,7 +257,12 @@ where
     if !f(&mut live) {
         return Ok(None);
     }
-    save(root, &live)?;
+    // Persist through the conditional write: the identity is re-checked
+    // under this same lock, so the write below cannot land on a record
+    // that stopped being `snapshot`'s incarnation after the re-read.
+    if !save_if_identity(root, snapshot, &live)? {
+        return Ok(None);
+    }
     Ok(Some(live))
 }
 

@@ -1,4 +1,4 @@
-use super::{Spawned, SpawnRequest, spawn};
+use super::{Spawned, SpawnRequest, combined_error, spawn};
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -44,16 +44,79 @@ pub(crate) fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Res
         approve_timeout_secs: 0,
     };
     let deadline = approval_deadline(root, name);
-    crate::registry::remove(root, name)?;
-    set_approval_deadline(root, name, None);
+    // Remove only the pending incarnation just found (LC-04). The lock
+    // is held across the check and the removal, so this cannot race a
+    // deny or a second approve; the identity gate keeps the removal
+    // honest if that ever changes.
+    if !crate::registry::remove_if_identity(root, &pending)? {
+        return Err(format!(
+            "worker `{}` changed before it could be approved; left it alone",
+            display_safe(name, false)
+        ));
+    }
+    if let Err(rb) = set_approval_deadline(root, name, None) {
+        // The deadline could not be cleared, so the approval does not
+        // proceed. The pending record is put back while the lock is
+        // still held; a rollback failure is combined with (never
+        // replaces) this error and logged (LC-09).
+        let primary = format!(
+            "cannot clear the approval deadline for `{}`: {}",
+            display_safe(name, false),
+            display_safe(&rb, false)
+        );
+        return Err(match crate::registry::save_if_absent(root, &pending) {
+            Ok(_) => primary,
+            Err(e2) => combined_error(
+                "approve rollback",
+                "restore the pending record",
+                &primary,
+                &format!("failed: {}", display_safe(&e2, false)),
+            ),
+        });
+    }
     // The launch is slow and takes the lock itself; it must not run under ours.
     drop(lock);
     match spawn(root, cfg, tmux, &request) {
         Ok(spawned) => Ok(spawned),
         Err(e) => {
-            let _ = crate::registry::save(root, &pending);
-            set_approval_deadline(root, name, deadline);
-            Err(e)
+            // Restore the pending record only into the free slot
+            // (LC-04): a worker spawned under this name in the gap owns
+            // it now, and overwriting it with the stale pending record
+            // would lose the live worker. The deadline sidecar follows
+            // the record: restoring it over a name a new worker owns
+            // would rewrite that worker's deadline. Rollback failures
+            // are logged and combined with the launch error, which
+            // stays primary (LC-09).
+            let mut primary = e;
+            match crate::registry::save_if_absent(root, &pending) {
+                Ok(true) => {
+                    if let Err(rb) = set_approval_deadline(root, name, deadline) {
+                        primary = combined_error(
+                            "approve rollback",
+                            "restore the approval deadline",
+                            &primary,
+                            &format!("failed: {}", display_safe(&rb, false)),
+                        );
+                    }
+                }
+                Ok(false) => {
+                    primary = combined_error(
+                        "approve rollback",
+                        "restore the pending record",
+                        &primary,
+                        "skipped: a new record now owns the name",
+                    );
+                }
+                Err(rb) => {
+                    primary = combined_error(
+                        "approve rollback",
+                        "restore the pending record",
+                        &primary,
+                        &format!("failed: {}", display_safe(&rb, false)),
+                    );
+                }
+            }
+            Err(primary)
         }
     }
 }
@@ -62,27 +125,60 @@ pub(crate) fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Res
 /// marked `denied`, because the interesting question after the fact is who
 /// asked for what and why it was refused — not only what ran.
 pub(crate) fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, String> {
-    // Same lock as `approve`: the pending check and the write are one step, or
-    // an approve landing between them would launch a worker this call denies.
-    let lock = crate::registry::lock(root)?;
-    let mut worker = crate::registry::find(root, name)?
+    // Deny through a locked re-read, the same shape the approval sweep
+    // uses: an approve landing between this snapshot and the write
+    // must not be clobbered back to `denied` by a stale record,
+    // and `update` re-checks the pending status under the lock.
+    let snapshot = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", display_safe(name, false)))?;
-    if &*worker.status != "pending" {
+    if &*snapshot.status != "pending" {
         return Err(format!(
             "worker `{}` is `{}`; only a pending worker can be denied",
             display_safe(name, false),
-            display_safe(worker.status_label(), false)
+            display_safe(snapshot.status_label(), false)
         ));
     }
-    worker.status = "denied".into();
-    worker.updated = crate::util::now_secs();
+    let updated = crate::registry::update(root, &snapshot, |live| {
+        if &*live.status != "pending" {
+            return false;
+        }
+        live.status = "denied".into();
+        live.updated = crate::util::now_secs();
+        true
+    })?;
+    let Some(worker) = updated else {
+        // The record moved between the snapshot and the locked write
+        // (an approve, a second deny, a forget). Report the live
+        // status when there is one, in the same refusal wording.
+        return Err(match crate::registry::find(root, name)? {
+            Some(current) => format!(
+                "worker `{}` is `{}`; only a pending worker can be denied",
+                display_safe(name, false),
+                display_safe(current.status_label(), false)
+            ),
+            None => format!(
+                "worker `{}` changed before it could be denied; left it alone",
+                display_safe(name, false)
+            ),
+        });
+    };
     if !reason.trim().is_empty() {
         let note = format!("denied: {}", reason.trim());
         crate::log::warning("approve", &note);
     }
-    crate::registry::save(root, &worker)?;
-    set_approval_deadline(root, name, None);
-    drop(lock);
+    // The denial is already persisted; a deadline that cannot be
+    // cleared must not turn a recorded refusal into a reported failure,
+    // but it must not vanish either (LC-09).
+    if let Err(e) = set_approval_deadline(root, name, None) {
+        crate::log::warning(
+            "approve deny",
+            &format!(
+                "worker `{}` is denied but its approval deadline could not be cleared: {}",
+                display_safe(name, false),
+                display_safe(&e, false)
+            ),
+        );
+    }
     Ok(worker)
 }
 
@@ -95,18 +191,45 @@ pub(crate) fn approval_file(root: &Path, name: &str) -> PathBuf {
     project_state_dir(root).join("approvals").join(name)
 }
 
-pub(crate) fn set_approval_deadline(root: &Path, name: &str, deadline: Option<u64>) {
+/// Write or clear one deadline sidecar, reporting failure to the caller
+/// (LC-09). Clearing a sidecar that is already gone is success; every
+/// other failure — a directory that cannot be created, a write that
+/// fails, a file that cannot be removed — is an error the caller
+/// combines with its primary outcome instead of dropping silently.
+pub(crate) fn set_approval_deadline(
+    root: &Path,
+    name: &str,
+    deadline: Option<u64>,
+) -> Result<(), String> {
     let path = approval_file(root, name);
     match deadline {
         Some(deadline) => {
             if let Some(dir) = path.parent() {
-                let _ = crate::util::ensure_dir(dir);
+                crate::util::ensure_dir(dir).map_err(|e| {
+                    format!(
+                        "cannot create {}: {}",
+                        display_safe(&dir.display().to_string(), false),
+                        display_safe(&e.to_string(), false)
+                    )
+                })?;
             }
-            let _ = crate::util::atomic_write(&path, &deadline.to_string());
+            crate::util::atomic_write(&path, &deadline.to_string()).map_err(|e| {
+                format!(
+                    "cannot write {}: {}",
+                    display_safe(&path.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )
+            })
         }
-        None => {
-            let _ = std::fs::remove_file(path);
-        }
+        None => match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!(
+                "cannot remove {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )),
+        },
     }
 }
 
@@ -158,7 +281,16 @@ pub(crate) fn sweep_approvals(root: &Path, cfg: &Config, workers: &mut [Worker])
                         display_safe(&worker.name, false)
                     ),
                 );
-                set_approval_deadline(root, &worker.name, None);
+                if let Err(e) = set_approval_deadline(root, &worker.name, None) {
+                    crate::log::warning(
+                        "approve sweep deadline",
+                        &format!(
+                            "worker `{}` is denied but its approval deadline could not be cleared: {}",
+                            display_safe(&worker.name, false),
+                            display_safe(&e, false)
+                        ),
+                    );
+                }
                 denied.push(worker.name.to_string());
                 // Keep the caller's snapshot truthful about what was persisted.
                 *worker = fresh;

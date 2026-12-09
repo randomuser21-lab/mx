@@ -34,7 +34,14 @@ pub(crate) use record_io::{file_stem, file_stem_into, read_record};
 pub(crate) use record_io::{file_stem_derivations, reset_file_stem_derivations};
 pub(crate) use snapshot::{list, list_snapshot, Listing};
 pub(crate) use status::{merge_status_channels_into, status_channel, write_status_channel};
-pub(crate) use store::{find, find_with_listing, remove, save, update};
+pub(crate) use store::{find, find_with_listing, remove, remove_if_identity, save, save_if_absent, update};
+// `save_if_identity` has no caller outside the registry yet: `update`
+// is the conditional writer worker code uses, and it is built on this
+// primitive inside `store`. The registry unit tests exercise it
+// directly, so its re-export is test-only rather than a dead import
+// in the shipped binary.
+#[cfg(test)]
+pub(crate) use store::save_if_identity;
 pub(crate) use write::{to_json, to_json_line};
 
 #[cfg(test)]

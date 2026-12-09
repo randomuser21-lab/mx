@@ -137,13 +137,17 @@ pub(crate) fn spawn_with_existing(
         } else {
             request.approve_timeout_secs
         };
+        // LC-09: a pending record whose deadline could not be written
+        // must fail the spawn here, before the record exists, instead
+        // of leaving a pending worker the sweep can only expire by its
+        // fallback guess.
         set_approval_deadline(
             root,
             name,
                         // Saturating: `--approve-timeout 18446744073709551615` used to
             // panic on the add; past u64::MAX the deadline is "never".
             (timeout > 0).then(|| crate::util::now_secs().saturating_add(timeout)),
-        );
+        )?;
         agent.status = "pending".into();
         crate::registry::save(root, &agent)?;
         drop(lock);
