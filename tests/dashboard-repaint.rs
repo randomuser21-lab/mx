@@ -13,17 +13,13 @@ use std::process::Command;
 fn returning_from_a_worker_repaints_every_row() {
     let p = Project::new("dashboard-repaint");
     let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
-    fs::write(
-        p.dir.join("sessions"),
-        {
-            let mut sessions = String::new();
-            for n in names {
-                let _ = writeln!(sessions, "mx-{n}");
-            }
-            sessions
-        },
-    )
-    .unwrap();
+    p.set_fake_sessions(&{
+        let mut sessions = String::new();
+        for n in names {
+            let _ = writeln!(sessions, "mx-{n}");
+        }
+        sessions
+    });
 
     let workers = p.dir.join(".mx/workers");
     fs::create_dir_all(&workers).unwrap();

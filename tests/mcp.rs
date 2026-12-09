@@ -121,7 +121,7 @@ fn kill_reports_a_tmux_failure_instead_of_marking_the_worker_killed() {
     assert!(err.contains("cannot check tmux session"), "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(json.contains("\"status\":\"running\""), "{json}");
-    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    let sessions = p.fake_sessions();
     assert!(sessions.contains("mx-alive"), "{sessions}");
 }
 

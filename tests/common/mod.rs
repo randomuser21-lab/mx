@@ -41,6 +41,470 @@ pub(crate) fn scrub_worker_env(command: &mut Command) {
     }
 }
 
+/// Body of the fake `tmux` script `Project::new` installs; `__MX_FAKE_DIR__`
+/// is replaced with the shell-quoted project dir before it is written.
+///
+/// State is per tmux server, not one shared file: the default server (no
+/// `-L`, and `-L default` -- the same real server) keeps the legacy
+/// `sessions` file, every `-L <key>` server gets `sessions-<key>`.
+/// `Project::set_fake_sessions` also writes `sessions-seed`, which the fake
+/// copies into a named socket's state file the first time it sees that
+/// socket, so a fixture written before the first spawn is visible on
+/// whichever socket mx resolves. `sockets` holds one line per invocation,
+/// aligned with `tmux.log`; an empty line is a default-server call, so
+/// default calls are visible without changing the verb-first log shape.
+/// `tmux.log` is one line per invocation with argv shell-quoted (bare when
+/// every byte is in `[A-Za-z0-9_@%+=:,./-]`, else single-quoted with
+/// `'\''`, `\\`, `\n`, `\t`, `\r` escapes) and the `-L` global stripped;
+/// `timeline.log` reconstructs the `-L` form. `pane-ttys` holds
+/// `<session>\t<tty>` lines (see `Project::set_pane_tty`).
+///
+/// Failure knobs are env vars read by the fake: `MX_FAKE_<VERB>_FAIL=1`
+/// fails the verb with a default stderr line, `=text` fails it with `text`
+/// as stderr, and `MX_FAKE_<VERB>_EXIT=n` sets the exit code. Verbs:
+/// `HAS_SESSION`, `NEW_SESSION`, `RESPAWN_PANE`, `LIST_PANES`,
+/// `LIST_SESSIONS`, `CAPTURE_PLAIN`, `CAPTURE_ALT`, `SEND_KEYS`,
+/// `PASTE_BUFFER`, `LOAD_BUFFER`, `DELETE_BUFFER`, `KILL_SESSION`,
+/// `KILL_SERVER`, `SET_OPTION`, `SET_ENVIRONMENT`, `BIND_KEY`,
+/// `SWITCH_CLIENT`, `ATTACH_SESSION`, `DISPLAY_MESSAGE` (segment knobs also
+/// fire inside `;`-chained invocations). Older knobs keep their meaning:
+/// `MX_FAKE_TMUX_FAIL`, `MX_FAKE_TMUX_REBOOT`, `MX_FAKE_PANE_DEAD` (now also
+/// the `-a` sweep), `MX_FAKE_PANE_TTY` (`1` = caller's tty, a `/dev/pts/N`
+/// value = that tty for every session; the per-session map wins),
+/// `MX_FAKE_PANE`, `MX_FAKE_ALT`, `MX_FAKE_CMD`, `MX_FAKE_ACTIVITY`,
+/// `MX_FAKE_TMUX_VERSION`, `MX_FAKE_CLIENT_TTY`, and the new
+/// `MX_FAKE_LIST_PANES_TRUNCATED` (four-column sweep emits the session
+/// column only). Unknown verbs exit 1 like real tmux.
+const FAKE_TMUX_SCRIPT: &str = r#"#!/bin/sh
+# Byte-wise operations everywhere: pattern removals and printf precision
+# then agree on one byte per step, so multibyte argv survives quoting intact.
+LC_ALL=C
+export LC_ALL
+# Fake tmux: see tests/common/mod.rs for the knob table.
+fake_dir=__MX_FAKE_DIR__
+log_file="$fake_dir/tmux.log"
+timeline_file="$fake_dir/timeline.log"
+sockets_file="$fake_dir/sockets"
+stamps_file="$fake_dir/stamps.log"
+buffers_file="$fake_dir/buffers.log"
+tty_map_file="$fake_dir/pane-ttys"
+legacy_state="$fake_dir/sessions"
+
+socket=""
+while [ $# -ge 2 ]; do
+  case $1 in
+    -L|-S) socket=$2; shift 2 ;;
+    -f) shift 2 ;;
+    *) break ;;
+  esac
+done
+printf '%s\n' "$socket" >> "$sockets_file"
+
+key=$socket
+case $key in
+  ''|default) key=default ;;
+  */*) key=${key##*/} ;;
+esac
+case $key in
+  *[!A-Za-z0-9._-]*) key=$(printf '%s' "$key" | tr -c 'A-Za-z0-9._-' '_') ;;
+esac
+[ -n "$key" ] || key=default
+if [ "$key" = default ]; then
+  state=$legacy_state
+else
+  state="$fake_dir/sessions-$key"
+fi
+seed_state="$fake_dir/sessions-seed"
+if [ ! -f "$state" ]; then
+  if [ "$key" != default ] && [ -f "$seed_state" ]; then
+    cp "$seed_state" "$state"
+  else
+    : > "$state"
+  fi
+fi
+reboot_file="$fake_dir/reboot-socket-gone-$key"
+
+nl='
+'
+tab=$(printf '\t')
+cr=$(printf '\r')
+
+quote_arg() {
+  qa=$1
+  case $qa in
+    ''|*[!A-Za-z0-9_@%+=:,./-]*)
+      printf "'"
+      while [ -n "$qa" ]; do
+        case $qa in
+          \'*) printf '%s' "'\\''"; qa=${qa#?} ;;
+          '\'*) printf '\\\\'; qa=${qa#?} ;;
+          "$nl"*) printf '\\n'; qa=${qa#?} ;;
+          "$tab"*) printf '\\t'; qa=${qa#?} ;;
+          "$cr"*) printf '\\r'; qa=${qa#?} ;;
+          *)
+            qa_safe=${qa%%[!A-Za-z0-9_@%+=:,./-]*}
+            if [ -n "$qa_safe" ]; then
+              printf '%s' "$qa_safe"
+              qa=${qa#"$qa_safe"}
+            else
+              printf '%.1s' "$qa"
+              qa=${qa#?}
+            fi
+            ;;
+        esac
+      done
+      printf "'"
+      ;;
+    *) printf '%s' "$qa" ;;
+  esac
+}
+
+quoted_argv() {
+  first=1
+  for a in "$@"; do
+    [ "$first" = 1 ] || printf ' '
+    first=0
+    quote_arg "$a"
+  done
+}
+
+fake_fail() {
+  eval "ff_val=\${MX_FAKE_$1_FAIL-}"
+  case $ff_val in
+    ''|0) return 0 ;;
+  esac
+  if [ "$ff_val" != 1 ]; then
+    ff_msg=$ff_val
+  else
+    ff_msg=$2
+  fi
+  eval "ff_code=\${MX_FAKE_$1_EXIT-}"
+  case $ff_code in
+    ''|*[!0-9]*) ff_code=1 ;;
+  esac
+  printf '%s\n' "$ff_msg" >&2
+  exit "$ff_code"
+}
+
+check_segment_fails() {
+  expect_verb=1
+  for a in "$@"; do
+    if [ "$expect_verb" = 1 ]; then
+      case $a in
+        set-option) fake_fail SET_OPTION "fake tmux: set-option failed" ;;
+        set-environment) fake_fail SET_ENVIRONMENT "fake tmux: set-environment failed" ;;
+        bind-key) fake_fail BIND_KEY "fake tmux: bind-key failed" ;;
+        switch-client) fake_fail SWITCH_CLIENT "fake tmux: switch-client failed" ;;
+        attach-session) fake_fail ATTACH_SESSION "fake tmux: attach-session failed" ;;
+      esac
+      expect_verb=0
+    elif [ "$a" = ";" ]; then
+      expect_verb=1
+    fi
+  done
+}
+
+value_after() {
+  va_flag=$1
+  shift
+  va_prev=""
+  found_value=""
+  for va_a in "$@"; do
+    if [ "$va_prev" = "$va_flag" ]; then found_value=$va_a; fi
+    va_prev=$va_a
+  done
+}
+
+token_present() {
+  tp_want=$1
+  shift
+  for tp_a in "$@"; do
+    if [ "$tp_a" = "$tp_want" ]; then return 0; fi
+  done
+  return 1
+}
+
+target_session() {
+  ts_prev=""
+  found_target=""
+  for ts_a in "$@"; do
+    if [ "$ts_prev" = "-t" ]; then found_target=$ts_a; fi
+    ts_prev=$ts_a
+  done
+  found_target=${found_target#=}
+  found_target=${found_target%%:*}
+}
+
+session_exists() {
+  while IFS= read -r se_line; do
+    if [ "$se_line" = "$1" ]; then return 0; fi
+  done < "$state"
+  return 1
+}
+
+socket_gone() {
+  if [ -n "${MX_FAKE_TMUX_REBOOT:-}" ] && [ ! -f "$reboot_file" ]; then
+    printf 'error connecting to /tmp/tmux-1000/%s (No such file or directory)\n' "$key" >&2
+    return 0
+  fi
+  return 1
+}
+
+argv_quoted=$(quoted_argv "$@")
+printf '%s\n' "$argv_quoted" >> "$log_file"
+if [ -n "$socket" ]; then
+  printf 'tmux -L %s %s\n' "$(quote_arg "$socket")" "$argv_quoted" >> "$timeline_file"
+else
+  printf 'tmux %s\n' "$argv_quoted" >> "$timeline_file"
+fi
+check_segment_fails "$@"
+
+verb=${1:-}
+case $verb in
+  -V)
+    printf '%s\n' "${MX_FAKE_TMUX_VERSION:-tmux 3.8}"
+    exit 0
+    ;;
+  has-session)
+    if socket_gone; then exit 1; fi
+    fake_fail HAS_SESSION "error connecting to fake tmux server"
+    if [ -n "${MX_FAKE_TMUX_FAIL:-}" ]; then
+      printf 'error connecting to server\n' >&2
+      exit 1
+    fi
+    target_session "$@"
+    if session_exists "$found_target"; then
+      exit 0
+    fi
+    printf "can't find session: %s\n" "$found_target" >&2
+    exit 1
+    ;;
+  new-session)
+    fake_fail NEW_SESSION "fake tmux: new-session failed"
+    value_after -s "$@"
+    name=$found_value
+    if [ -z "$name" ]; then
+      printf 'fake tmux: new-session without -s\n' >&2
+      exit 1
+    fi
+    if [ -n "${MX_FAKE_TMUX_REBOOT:-}" ] && [ ! -f "$reboot_file" ]; then
+      : > "$state"
+    fi
+    if session_exists "$name"; then
+      printf 'duplicate session: %s\n' "$name" >&2
+      exit 1
+    fi
+    printf '%s\n' "$name" >> "$state"
+    if [ -n "${MX_FAKE_TMUX_REBOOT:-}" ]; then touch "$reboot_file"; fi
+    exit 0
+    ;;
+  list-sessions)
+    fake_fail LIST_SESSIONS "fake tmux: list-sessions failed"
+    cat "$state" 2>/dev/null
+    exit 0
+    ;;
+  list-panes)
+    if socket_gone; then exit 1; fi
+    fake_fail LIST_PANES "fake tmux: list-panes failed"
+    value_after -F "$@"
+    format=$found_value
+    target_session "$@"
+    list_target=$found_target
+    dead_val=0
+    case ${MX_FAKE_PANE_DEAD:-} in
+      ''|0) ;;
+      *) dead_val=1 ;;
+    esac
+    truncated=0
+    case ${MX_FAKE_LIST_PANES_TRUNCATED:-} in
+      ''|0) ;;
+      *) truncated=1 ;;
+    esac
+    case $format in
+      *pane_tty*)
+        if [ -n "$list_target" ]; then
+          printf '%s\n' "$list_target" > "$fake_dir/.pane-list-$$"
+          pane_list="$fake_dir/.pane-list-$$"
+        else
+          pane_list=$state
+        fi
+        while IFS= read -r s; do
+          [ -n "$s" ] || continue
+          tty=""
+          if [ -f "$tty_map_file" ]; then
+            tty=$(awk -F '\t' -v want="$s" '$1 == want { print $2; exit }' "$tty_map_file")
+          fi
+          if [ -z "$tty" ] && [ -n "${MX_FAKE_PANE_TTY:-}" ]; then
+            if [ "$MX_FAKE_PANE_TTY" != 1 ]; then
+              tty=$MX_FAKE_PANE_TTY
+            else
+              st=$(cat /proc/self/stat)
+              rest=${st##*) }
+              set -- $rest
+              tn=$5
+              if [ "$tn" != 0 ]; then
+                maj=$(( (tn >> 8) & 0xfff ))
+                min=$(( (tn & 0xff) | ((tn >> 12) & 0xfff00) ))
+                if [ "$maj" = 136 ]; then tty="/dev/pts/$min"; fi
+              fi
+            fi
+          fi
+          if [ -n "$tty" ]; then printf '%s %s\n' "$tty" "$s"; fi
+        done < "$pane_list"
+        if [ -n "$list_target" ]; then rm -f "$pane_list"; fi
+        ;;
+      *pane_current_command*)
+        cmd=${MX_FAKE_CMD:-omp}
+        act=${MX_FAKE_ACTIVITY:-$(date +%s)}
+        if [ -n "$list_target" ]; then
+          if [ "$truncated" = 1 ]; then
+            printf '%s\n' "$list_target"
+          elif session_exists "$list_target"; then
+            printf '%s\t%s\t%s\t%s\n' "$list_target" "$dead_val" "$cmd" "$act"
+          else
+            printf '%s\t1\t%s\t%s\n' "$list_target" "$cmd" "$act"
+          fi
+        else
+          while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            if [ "$truncated" = 1 ]; then
+              printf '%s\n' "$s"
+            else
+              printf '%s\t%s\t%s\t%s\n' "$s" "$dead_val" "$cmd" "$act"
+            fi
+          done < "$state"
+        fi
+        ;;
+      *pane_dead*)
+        if [ -n "$list_target" ]; then
+          if session_exists "$list_target"; then
+            printf '%s\n' "$dead_val"
+          else
+            printf '1\n'
+          fi
+        else
+          while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            printf '%s\t%s\n' "$s" "$dead_val"
+          done < "$state"
+        fi
+        ;;
+      *)
+        ;;
+    esac
+    exit 0
+    ;;
+  capture-pane)
+    if token_present -a "$@"; then
+      fake_fail CAPTURE_ALT "fake tmux: capture-pane -a failed"
+    else
+      fake_fail CAPTURE_PLAIN "fake tmux: capture-pane failed"
+    fi
+    target_session "$@"
+    if [ -n "$found_target" ] && ! session_exists "$found_target"; then
+      printf "can't find session: %s\n" "$found_target" >&2
+      exit 1
+    fi
+    if token_present -a "$@"; then
+      printf '%s\n' "${MX_FAKE_ALT-${MX_FAKE_PANE-hello from fake pane}}"
+    else
+      printf '%s\n' "${MX_FAKE_PANE-hello from fake pane}"
+    fi
+    exit 0
+    ;;
+  display-message)
+    fake_fail DISPLAY_MESSAGE "fake tmux: display-message failed"
+    for a in "$@"; do
+      case $a in
+        '#S'|'#{session_name}')
+          tail -n 1 "$state" 2>/dev/null
+          ;;
+        '#{client_tty}')
+          printf '%s\n' "${MX_FAKE_CLIENT_TTY:-}"
+          ;;
+      esac
+    done
+    exit 0
+    ;;
+  send-keys)
+    fake_fail SEND_KEYS "fake tmux: send-keys failed"
+    target_session "$@"
+    if [ -n "$found_target" ] && ! session_exists "$found_target"; then
+      printf "can't find session: %s\n" "$found_target" >&2
+      exit 1
+    fi
+    printf '%s %s\n' "$(date +%s%N)" "$argv_quoted" >> "$stamps_file"
+    exit 0
+    ;;
+  paste-buffer)
+    fake_fail PASTE_BUFFER "fake tmux: paste-buffer failed"
+    target_session "$@"
+    if [ -n "$found_target" ] && ! session_exists "$found_target"; then
+      printf "can't find session: %s\n" "$found_target" >&2
+      exit 1
+    fi
+    printf '%s %s\n' "$(date +%s%N)" "$argv_quoted" >> "$stamps_file"
+    exit 0
+    ;;
+  load-buffer)
+    lb_val=${MX_FAKE_LOAD_BUFFER_FAIL:-}
+    payload=$(cat)
+    case $lb_val in
+      ''|0) ;;
+      *)
+        if [ "$lb_val" != 1 ]; then lb_msg=$lb_val; else lb_msg="fake tmux: load-buffer failed"; fi
+        lb_code=${MX_FAKE_LOAD_BUFFER_EXIT:-}
+        case $lb_code in ''|*[!0-9]*) lb_code=1 ;; esac
+        printf '%s\n' "$lb_msg" >&2
+        exit "$lb_code"
+        ;;
+    esac
+    printf '%s\n' "$payload" >> "$buffers_file"
+    exit 0
+    ;;
+  delete-buffer)
+    fake_fail DELETE_BUFFER "fake tmux: delete-buffer failed"
+    exit 0
+    ;;
+  kill-session)
+    fake_fail KILL_SESSION "fake tmux: kill-session failed"
+    target_session "$@"
+    if ! session_exists "$found_target"; then
+      printf "can't find session: %s\n" "$found_target" >&2
+      exit 1
+    fi
+    grep -vxF -- "$found_target" "$state" > "$state.tmp.$$" 2>/dev/null || true
+    mv "$state.tmp.$$" "$state"
+    exit 0
+    ;;
+  kill-server)
+    fake_fail KILL_SERVER "fake tmux: kill-server failed"
+    : > "$state"
+    exit 0
+    ;;
+  respawn-pane)
+    fake_fail RESPAWN_PANE "fake tmux: respawn-pane failed"
+    target_session "$@"
+    if [ -n "$found_target" ] && ! session_exists "$found_target"; then
+      printf "can't find session: %s\n" "$found_target" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  set-option|set-environment|bind-key|switch-client|attach-session)
+    target_session "$@"
+    if [ -n "$found_target" ] && ! session_exists "$found_target"; then
+      printf "can't find session: %s\n" "$found_target" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  *)
+    printf 'unknown command: %s\n' "$verb" >&2
+    exit 1
+    ;;
+esac"#;
+
 pub(crate) struct Project {
     pub dir: PathBuf,
     pub logs: PathBuf,
@@ -54,73 +518,9 @@ impl Project {
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(dir.join(".git")).unwrap();
         let logs = dir.join("tmux.log");
-        let timeline = dir.join("timeline.log");
         let fake = dir.join("tmux");
-        let script = format!(
-            r#"#!/bin/sh
-if [ "$1" = "-L" ]; then echo "$2" >> {sockets}; shift 2; fi
-echo "$@" >> {log}
-echo "tmux $*" >> {timeline}
-case "$1" in
-  -V) echo "${{MX_FAKE_TMUX_VERSION:-tmux 3.8}}"; exit 0 ;;
-  has-session) if [ -n "$MX_FAKE_TMUX_REBOOT" ] && [ ! -f {reboot} ]; then echo "error connecting to /tmp/tmux-1000/mx-it (No such file or directory)" >&2; exit 1; fi; if [ -n "$MX_FAKE_TMUX_FAIL" ]; then echo "error connecting to server" >&2; exit 1; fi; target="${{3#=}}"; if grep -qx "$target" {state}; then exit 0; else echo "can't find session: $target" >&2; exit 1; fi ;;
-  new-session) name=""; prev=""; for a in "$@"; do if [ "$prev" = "-s" ]; then name="$a"; fi; prev="$a"; done; echo "$name" >> {state}; if [ -n "$MX_FAKE_TMUX_REBOOT" ]; then touch {reboot}; fi; exit 0 ;;
-  list-sessions) cat {state} 2>/dev/null; exit 0 ;;
-  list-panes) if [ -n "$MX_FAKE_TMUX_REBOOT" ] && [ ! -f {reboot} ]; then echo "error connecting to /tmp/tmux-1000/mx-it (No such file or directory)" >&2; exit 1; fi; case "$*" in
-    # The liveness snapshot asks for command and activity too: four columns,
-    # both for `-a` and for a single `-t <name>` target.
-    *pane_current_command*)
-      target=""; prev=""; for a in "$@"; do if [ "$prev" = "-t" ]; then target="${{a#=}}"; target="${{target%:}}"; fi; prev="$a"; done
-      cmd="${{MX_FAKE_CMD:-omp}}"; act="${{MX_FAKE_ACTIVITY:-$(date +%s)}}"
-      if [ -n "$target" ]; then
-        if grep -qx "$target" {state} 2>/dev/null; then printf '%s\t0\t%s\t%s\n' "$target" "$cmd" "$act"; else printf '%s\t1\t%s\t%s\n' "$target" "$cmd" "$act"; fi
-      else
-        while IFS= read -r s; do [ -z "$s" ] && continue; printf '%s\t0\t%s\t%s\n' "$s" "$cmd" "$act"; done < {state} 2>/dev/null
-      fi ;;
-    *pane_dead*) target=""; prev=""; for a in "$@"; do if [ "$prev" = "-t" ]; then target="${{a#=}}"; target="${{target%:}}"; fi; prev="$a"; done; if [ -n "$target" ]; then if grep -qx "$target" {state}; then if [ -n "$MX_FAKE_PANE_DEAD" ]; then printf '1
-'; else printf '0
-'; fi; else printf '1
-'; fi; else sed 's/$/\t0/' {state} 2>/dev/null; fi ;;
-    # Identity resolution asks for `#{{pane_tty}} #{{session_name}}`. A test that
-    # needs a pane to own the caller's tty sets MX_FAKE_PANE_TTY: the fake then
-    # reports this process's controlling pty (from /proc/self/stat, the same
-    # source mx reads) for every session. Unset keeps the old empty answer, so
-    # no other test's identity path changes.
-    *pane_tty*)
-      if [ -n "$MX_FAKE_PANE_TTY" ]; then
-        st=$(cat /proc/self/stat); rest=${{st##*) }}; set -- $rest; tn=$5
-        if [ "$tn" != "0" ]; then
-          maj=$(( (tn>>8)&0xfff )); min=$(( (tn&0xff)|((tn>>12)&0xfff00) ))
-          if [ "$maj" = "136" ]; then pty="/dev/pts/$min"; else pty=""; fi
-          if [ -n "$pty" ]; then while IFS= read -r s; do [ -z "$s" ] && continue; printf '%s %s\n' "$pty" "$s"; done < {state} 2>/dev/null; fi
-        fi
-      fi ;;
-    *) exit 0 ;;
-  esac ;;
-  # A test that needs a pane holding unsubmitted text sets MX_FAKE_PANE to
-  # that text; every other test keeps the fixed greeting.
-  # A test that needs the alternate screen to differ from the primary sets
-  # MX_FAKE_ALT; otherwise both return the same fixed text (the old behaviour).
-  capture-pane) case "$*" in *-a*) printf '%s\n' "${{MX_FAKE_ALT-${{MX_FAKE_PANE-hello from fake pane}}}}" ;; *) printf '%s\n' "${{MX_FAKE_PANE-hello from fake pane}}" ;; esac; exit 0 ;;
-  # No attached client: real tmux answers '#S' with the most recently created
-  # session, which is the previous worker from the second spawn on.
-  display-message) case "$*" in *#{{session_name}}*) tail -n 1 {state} 2>/dev/null ;; *#S*) tail -n 1 {state} 2>/dev/null ;; esac; exit 0 ;;
-  send-keys|paste-buffer) printf '%s %s\n' "$(date +%s%N)" "$*" >> {stamps}; exit 0 ;;
-  # The multiline path loads the text into a tmux buffer; record the payload so
-  # a test can assert what was typed, not just that a paste happened.
-  load-buffer) printf '%s\n' "$(cat)" >> {buffers}; exit 0 ;;
-  kill-session) name="${{3#=}}"; grep -v "^$name$" {state} > {state}.tmp 2>/dev/null; mv {state}.tmp {state} 2>/dev/null; exit 0 ;;
-  *) exit 0 ;;
-esac
-"#,
-            log = shell_quote(&logs.display().to_string()),
-            timeline = shell_quote(&timeline.display().to_string()),
-            sockets = shell_quote(&dir.join("sockets").display().to_string()),
-            state = shell_quote(&dir.join("sessions").display().to_string()),
-            stamps = shell_quote(&dir.join("stamps.log").display().to_string()),
-            buffers = shell_quote(&dir.join("buffers.log").display().to_string()),
-            reboot = shell_quote(&dir.join("reboot-socket-gone").display().to_string()),
-        );
+        let script =
+            FAKE_TMUX_SCRIPT.replace("__MX_FAKE_DIR__", &shell_quote(&dir.display().to_string()));
         fs::write(&fake, script).unwrap();
         let mut perms = fs::metadata(&fake).unwrap().permissions();
         perms.set_mode(0o755);
@@ -225,10 +625,48 @@ esac
         fs::read_to_string(&self.logs).unwrap_or_default()
     }
 
-    /// Socket names passed through `tmux -L`; empty entries mean the default
-    /// server. Lets tests prove which server a lifecycle command targeted.
+    /// Socket names passed through `tmux -L`, one entry per tmux
+    /// invocation and aligned with `logged()` line for line; empty entries
+    /// are calls to the default server (no `-L`). Lets tests prove which
+    /// server a lifecycle command targeted, default calls included.
     pub(crate) fn socket_log(&self) -> String {
         fs::read_to_string(self.dir.join("sockets")).unwrap_or_default()
+    }
+
+    /// Every session name the fake tmux currently holds, across the legacy
+    /// default-server file and every per-socket state file, deduplicated.
+    /// Tests assert on this instead of reading a state file directly: the
+    /// file a spawn wrote to depends on the socket mx resolved.
+    pub(crate) fn fake_sessions(&self) -> String {
+        fake_sessions_at(&self.dir)
+    }
+
+    /// Replace the fake tmux session state on every server: the legacy
+    /// default file, the seed copied into newly-seen named sockets, and
+    /// every per-socket file that already exists. Use this to simulate a
+    /// reboot (`""`) or a survivor (`"mx-alive\n"`).
+    pub(crate) fn set_fake_sessions(&self, contents: &str) {
+        set_fake_sessions_at(&self.dir, contents);
+    }
+
+    /// Record the tty `list-panes -a -F '#{pane_tty} ...'` reports for one
+    /// session, in the `pane-ttys` state file (`<session>\t<tty>` per
+    /// line). Per-session entries win over `MX_FAKE_PANE_TTY`.
+    pub(crate) fn set_pane_tty(&self, session: &str, tty: &str) {
+        let path = self.dir.join("pane-ttys");
+        let existing = fs::read_to_string(&path).unwrap_or_default();
+        let mut lines: Vec<String> = existing
+            .lines()
+            .filter(|line| line.split('\t').next() != Some(session))
+            .map(str::to_string)
+            .collect();
+        lines.push(format!("{session}\t{tty}"));
+        fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+
+    /// Forget every per-session tty mapping.
+    pub(crate) fn clear_pane_ttys(&self) {
+        let _ = fs::remove_file(self.dir.join("pane-ttys"));
     }
 
     /// Like `run_env`, for the tests that need a custom environment
@@ -308,6 +746,78 @@ esac
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Per-socket fake state files under `dir`: the legacy default-server
+/// `sessions` plus every `sessions-<key>`, excluding the seed fixture.
+fn fake_state_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![dir.join("sessions")];
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut named: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("sessions-"))
+                    && path.file_name().is_some_and(|name| name != "sessions-seed")
+            })
+            .collect();
+        named.sort();
+        files.extend(named);
+    }
+    files
+}
+
+/// Session names across every fake server state file, deduplicated in
+/// first-seen order. See `Project::fake_sessions`.
+pub(crate) fn fake_sessions_at(dir: &Path) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for file in fake_state_files(dir) {
+        if let Ok(contents) = fs::read_to_string(&file) {
+            for line in contents.lines().filter(|line| !line.is_empty()) {
+                if !seen.iter().any(|name| name == line) {
+                    seen.push(line.to_string());
+                }
+            }
+        }
+    }
+    if seen.is_empty() {
+        String::new()
+    } else {
+        seen.join("\n") + "\n"
+    }
+}
+
+/// Write `contents` to the legacy file, the seed, and every existing
+/// per-socket state file. See `Project::set_fake_sessions`.
+pub(crate) fn set_fake_sessions_at(dir: &Path, contents: &str) {
+    fs::write(dir.join("sessions"), contents).unwrap();
+    fs::write(dir.join("sessions-seed"), contents).unwrap();
+    for file in fake_state_files(dir).into_iter().skip(1) {
+        fs::write(file, contents).unwrap();
+    }
+}
+
+/// Append one session name to every fake server state file that exists
+/// (creating the legacy one), for a fixture that lands while mx is already
+/// running -- e.g. a late spawn appearing under `worker wait`.
+pub(crate) fn append_fake_session(dir: &Path, name: &str) {
+    use std::io::Write as _;
+    let line = if name.ends_with('\n') {
+        name.to_string()
+    } else {
+        format!("{name}\n")
+    };
+    for file in fake_state_files(dir) {
+        let mut handle = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .unwrap();
+        handle.write_all(line.as_bytes()).unwrap();
     }
 }
 
