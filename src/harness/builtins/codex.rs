@@ -44,8 +44,18 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &[],
     driver: &Driver,
-    wiring_path: None,
+    wiring_path: Some(wiring_path),
 };
+
+/// Codex's persistent wiring is the *global* `~/.codex/config.toml`
+/// `mx install codex` rewrites (HA-03). It used to be `None`, so doctor
+/// reported n/a while a stale mx binary in that shared file made every
+/// Codex session on the machine call a dead path. The scope is spelled
+/// `global`: the file is not project wiring, and doctor's stale-binary
+/// check keys off it.
+fn wiring_path(_root: &Path) -> (&'static str, PathBuf) {
+    ("global", codex_config_path())
+}
 
 struct Driver;
 
@@ -126,10 +136,30 @@ impl HarnessDriver for Driver {
         // Global Codex config shared by every session: global lock.
         let _lock = crate::mcpconfig::common::lock_config(&config, true)?;
         let existing = crate::mcpconfig::common::read_or_empty(&config)?;
+        let note = prompt_note();
+        // HA-04: the rewrite below substitutes the mx prompt note for any
+        // root `developer_instructions` the user already had in this
+        // *global* config. That value is the user's, shared by every
+        // Codex session on the machine, so replacing it must never be
+        // silent: back the whole file up first (aborting the install if
+        // the backup cannot be written) and warn through the log. A
+        // re-install whose note is already current replaces nothing and
+        // backs nothing up.
+        if root_developer_instructions(&existing).is_some_and(|old| old.as_str() != note.as_str()) {
+            let backup = backup_codex_config(&config, &existing)?;
+            crate::log::warning(
+                "install",
+                &format!(
+                    "replacing developer_instructions in {}: previous config backed up to {}",
+                    display_safe(&config.display().to_string(), false),
+                    display_safe(&backup.display().to_string(), false)
+                ),
+            );
+        }
         // `developer_instructions` is a ROOT key: it must appear before the
         // first [table], otherwise TOML binds it to that table and Codex
         // ignores it as mcp_servers.mx.developer_instructions.
-        let body = rewrite_codex_config(&existing, &block, &prompt_note());
+        let body = rewrite_codex_config(&existing, &block, &note);
         crate::util::atomic_write(&config, &body).map_err(|e| {
             format!(
                 "cannot write {}: {}",
@@ -139,6 +169,19 @@ impl HarnessDriver for Driver {
         })?;
         install_result(root, vec![config], "AGENTS.md")
     }
+}
+
+/// The global Codex config path, resolved read-only: `$CODEX_HOME` when
+/// set and non-empty, else `~/.codex/config.toml`. Unlike [`codex_home`]
+/// this creates nothing, so doctor can name the file (HA-03) without
+/// minting a `~/.codex` directory as a side effect of a probe.
+pub(crate) fn codex_config_path() -> PathBuf {
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::util::home_dir().map(|home| home.join(".codex")))
+        .unwrap_or_else(|| PathBuf::from(".codex"));
+    home.join("config.toml")
 }
 
 /// `$CODEX_HOME`, or `~/.codex` when it is unset.
@@ -229,6 +272,162 @@ fn is_mx_server_table(trimmed: &str) -> bool {
         .chars()
         .filter(|c| *c != '"')
         .eq("mcp_servers.mx".chars())
+}
+
+/// The string value of a TOML basic/literal entry on one line, for the
+/// comparisons above. `crate::config::unquote` would do, but it is
+/// test-only; this local walk honours the escapes `toml_string` emits
+/// (and the common \n/\t/\r) and stops at the closing quote, so a
+/// trailing comment does not corrupt the value. An unterminated value
+/// returns its fragment, which necessarily differs from any expected
+/// complete value.
+fn unquoted_toml_value(value: &str) -> String {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                },
+                other => out.push(other),
+            }
+        }
+        out
+    } else if let Some(rest) = value.strip_prefix('\'') {
+        rest.split('\'').next().unwrap_or(rest).to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// The root `developer_instructions` value in an existing Codex config,
+/// unquoted, or `None` when the root section (everything before the
+/// first table header) carries none. Multi-line values belonging to
+/// other keys are skipped whole, so a fake key inside one cannot be
+/// mistaken for the root instruction; a multi-line `developer_instructions`
+/// returns its first-line fragment, which necessarily differs from the
+/// one-line prompt note and so still triggers the backup (HA-04).
+fn root_developer_instructions(existing: &str) -> Option<String> {
+    let mut multiline: Option<&'static str> = None;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if let Some(delim) = multiline {
+            if trimmed.contains(delim) {
+                multiline = None;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            return None;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            if key.trim() == "developer_instructions" {
+                return Some(unquoted_toml_value(value));
+            }
+            let value = value.trim_start();
+            for delim in ["\"\"\"", "'''"] {
+                if value.starts_with(delim) && !(value.len() > 3 && value[3..].contains(delim)) {
+                    multiline = Some(delim);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Back up the current global Codex config next to itself under a
+/// timestamped name (`config.toml.bak-<secs>-<pid>`), before an install
+/// rewrites it (HA-04). A failed backup is an install failure: the
+/// caller aborts with the config untouched rather than overwriting the
+/// user's instructions after printing a backup path that does not exist
+/// (the `mx init` precedent).
+fn backup_codex_config(config: &Path, existing: &str) -> Result<PathBuf, String> {
+    let name = config
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let backup = config.with_file_name(format!(
+        "{name}.bak-{}-{}",
+        crate::util::now_secs(),
+        std::process::id()
+    ));
+    std::fs::write(&backup, existing).map_err(|e| {
+        format!(
+            "cannot back up {} to {}: {}; left the Codex config untouched",
+            display_safe(&config.display().to_string(), false),
+            display_safe(&backup.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(backup)
+}
+
+/// The `command` of the `[mcp_servers.mx]` table in a Codex config, or
+/// `None` when that table (or its command) is absent. Line-based like
+/// [`rewrite_codex_config`]: only the exact mx table counts
+/// (`mx-backup` is a different server), and multi-line strings are
+/// skipped so a fake table header inside one cannot shadow the real
+/// entry. Doctor compares the result against the running binary
+/// (HA-03).
+pub(crate) fn codex_mx_command(config_text: &str) -> Option<String> {
+    let mut in_mx = false;
+    let mut multiline: Option<&'static str> = None;
+    for line in config_text.lines() {
+        let trimmed = line.trim();
+        if let Some(delim) = multiline {
+            if trimmed.contains(delim) {
+                multiline = None;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_mx = is_mx_server_table(trimmed);
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let value = value.trim_start();
+            for delim in ["\"\"\"", "'''"] {
+                if value.starts_with(delim) && !(value.len() > 3 && value[3..].contains(delim)) {
+                    multiline = Some(delim);
+                }
+            }
+            if in_mx && key.trim() == "command" {
+                return Some(unquoted_toml_value(value));
+            }
+        }
+    }
+    None
+}
+
+/// Why doctor should warn about the global Codex wiring (HA-03): the
+/// `[mcp_servers.mx]` command in `~/.codex/config.toml` is absent or
+/// names a binary other than the one running. `None` when the config
+/// is current - or unreadable/absent, which doctor's plain unwired
+/// line already reports and a stale warning would only repeat.
+pub(crate) fn stale_codex_mx_binary() -> Option<String> {
+    let config = codex_config_path();
+    let text = std::fs::read_to_string(&config).ok()?;
+    let expected = crate::mcpconfig::mx_binary().display().to_string();
+    match codex_mx_command(&text) {
+        Some(command) if command == expected => None,
+        Some(command) => Some(format!(
+            "mx command {command:?} is not the current binary {expected:?}"
+        )),
+        None => Some("no [mcp_servers.mx] command".to_string()),
+    }
 }
 
 /// Rewrite a Codex config so the mx table is current and
@@ -458,6 +657,63 @@ mod tests {
         .unwrap();
         let joined = setup.args.join(" ");
         assert!(joined.contains("\"--socket\",\"mx-socket\""), "{joined}");
+    }
+
+    /// HA-04: only a root `developer_instructions` counts - one inside a
+    /// table belongs to that table, and one inside a multi-line string
+    /// or a comment is not a key at all.
+    #[test]
+    fn root_developer_instructions_only_reads_the_root_section() {
+        assert_eq!(
+            root_developer_instructions("developer_instructions = \"mine\"\n\n[features]\n"),
+            Some("mine".to_string())
+        );
+        assert_eq!(
+            root_developer_instructions("[features]\ndeveloper_instructions = \"x\"\n"),
+            None
+        );
+        let multiline = "prompt = \"\"\"\ndeveloper_instructions = \"fake\"\n\"\"\"\n";
+        assert_eq!(root_developer_instructions(multiline), None);
+        assert_eq!(
+            root_developer_instructions("# developer_instructions = \"x\"\nmodel = \"y\"\n"),
+            None
+        );
+        assert_eq!(root_developer_instructions("model = \"y\"\n"), None);
+    }
+
+    /// HA-04: the backup is a timestamped sibling holding the exact
+    /// previous bytes.
+    #[test]
+    fn backup_codex_config_writes_a_timestamped_copy() {
+        let dir = crate::util::TempRoot::new("cxbak");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        let original = "developer_instructions = \"mine\"\n";
+        let backup = backup_codex_config(&config, original).unwrap();
+        let name = backup.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.starts_with("config.toml.bak-"),
+            "backup must be timestamped: {name}"
+        );
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+    }
+
+    /// HA-03: doctor's stale-binary check reads only the exact
+    /// `[mcp_servers.mx]` table - a similarly named server, another
+    /// table's command, or a fake header inside a multi-line string do
+    /// not count.
+    #[test]
+    fn codex_mx_command_reads_only_the_exact_mx_table() {
+        let text = "[mcp_servers.mx-backup]\ncommand = \"backup\"\n\n[mcp_servers.mx]\ncommand = \"/old/mx\"\n";
+        assert_eq!(codex_mx_command(text), Some("/old/mx".to_string()));
+        assert_eq!(
+            codex_mx_command("[features]\ncommand = \"x\"\n"),
+            None,
+            "a command outside the mx table is not the mx binary"
+        );
+        let faked = "prompt = \"\"\"\n[mcp_servers.mx]\ncommand = \"fake\"\n\"\"\"\n[mcp_servers.mx]\ncommand = \"real\"\n";
+        assert_eq!(codex_mx_command(faked), Some("real".to_string()));
+        assert_eq!(codex_mx_command("model = \"x\"\n"), None);
     }
 
     #[test]

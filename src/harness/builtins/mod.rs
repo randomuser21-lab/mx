@@ -51,7 +51,11 @@ pub(crate) struct HarnessSpec {
 }
 
 /// The wiring-location fn pointer every built-in carries: `Some` for a
-/// harness with a project- or user-level wiring file, `None` otherwise.
+/// harness with a persistent wiring file `mx install` writes (project- or
+/// user-level), `None` only when the harness has no such file and is wired
+/// per-worker/launch-arg instead. `None` must not hide a real persistent
+/// file: doctor reports `None` as n/a, so a lying `None` makes a stale
+/// global entry invisible (HA-03).
 type WiringPath = fn(&Path) -> (&'static str, PathBuf);
 
 /// One built-in integration: its launch spec, its driver, any name aliases, and
@@ -63,7 +67,8 @@ pub(crate) struct Builtin {
     pub aliases: &'static [&'static str],
     pub driver: &'static dyn HarnessDriver,
     /// Where `mx install` writes the persistent wiring, as `(scope, path)`;
-    /// `None` means wiring is per-worker / launch-arg based. Read-only.
+    /// `None` means there is no persistent wiring file (per-worker /
+    /// launch-arg based only). Read-only.
     pub wiring_path: Option<WiringPath>,
 }
 
@@ -176,6 +181,12 @@ impl Builtin {
         self.spec.name == "codex"
     }
 
+    /// True for `OpenCode` only, alias included. Used by [`Self::wiring_paths`],
+    /// the one place doctor needs `OpenCode`'s two accepted wiring locations.
+    pub(crate) fn is_opencode(self) -> bool {
+        self.spec.name == "opencode"
+    }
+
     /// How a worker of this harness receives its task.
     pub(crate) fn task_delivery(self) -> super::ctx::TaskDelivery {
         self.driver.task_delivery()
@@ -210,6 +221,20 @@ impl Builtin {
     /// Where `mx install` writes the persistent wiring, as `(scope, path)`.
     pub(crate) fn wiring_path(self, root: &Path) -> Option<(&'static str, PathBuf)> {
         self.wiring_path.map(|path| path(root))
+    }
+
+    /// Every location doctor accepts as this harness's wiring, in display
+    /// order (the `mx install` target first, shown when none exists).
+    /// `OpenCode` is the one harness with two: `install` writes
+    /// `<root>/opencode.json` while a spawn's per-worker setup writes
+    /// `<root>/.opencode/opencode.json`, and both make the server load
+    /// (HA-02). Every other harness reduces to its single [`Self::wiring_path`].
+    pub(crate) fn wiring_paths(self, root: &Path) -> Option<(&'static str, Vec<PathBuf>)> {
+        if self.is_opencode() {
+            return Some(opencode::wiring_paths(root));
+        }
+        self.wiring_path(root)
+            .map(|(scope, path)| (scope, vec![path]))
     }
 }
 

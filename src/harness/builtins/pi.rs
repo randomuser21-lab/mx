@@ -117,6 +117,16 @@ pub(crate) fn write_pi_extension(path: &Path, mx: &str) -> Result<(), String> {
 /// The shared project entry. Pi expands `${VAR}` in `env` values, not in
 /// `args`, so identity stays implicit here: the stdio transport inherits the
 /// worker's environment, and `mx mcp` falls back to `MX_AGENT/MX_PARENT`.
+///
+/// The tmux socket is deliberately not baked into `args` either (HA-05,
+/// documented rather than aligned): this entry is the persistent project
+/// file, shared with Pi sessions launched outside mx, so a `--socket`
+/// written at install or spawn time would pin every later session to that
+/// one server. It does not need to be: every spawn's launch environment
+/// exports `MX_TMUX_SOCKET` (`worker::spawn_support::build_envs`), the
+/// stdio child inherits it with the rest of the worker environment, and
+/// mx's socket resolution falls back to that variable. free-pi reuses
+/// this entry, so the same reasoning covers it.
 fn pi_mcp_entry(mx: &str, root: &Path) -> Json {
     let root_s = root.display().to_string();
     Json::Object(vec![
