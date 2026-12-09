@@ -7,6 +7,13 @@ use std::collections::HashMap;
 /// iterative, so the cost is linear in the registry size instead of a scan per
 /// parent. A record whose `parent` names nobody is emitted at the root, which
 /// keeps orphans and older-version records visible.
+///
+/// RG-04: roots and siblings are emitted in a defined order —
+/// `(created, name, session)`, ties by input index — never in the order
+/// the directory enumeration happened to return files. The listing pass
+/// feeds this walk records in scan order, so without the sort the same
+/// registry could render roots in a different sequence after every pass
+/// that parsed a changed record.
 pub(crate) fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
     // Bucket 0 is the walk order: roots first, then every record, so an orphan
     // that hangs off a missing parent still shows up at the root. Every other
@@ -74,6 +81,21 @@ pub(crate) fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
         flat[cursor[0]] = i;
         cursor[0] += 1;
     }
+
+    // Sort every bucket by the defined sibling key. Bucket 0 is two
+    // segments — the roots, then every record as the orphan/cycle
+    // fallback — and each segment is sorted on its own so roots still
+    // lead the walk. The input index is the final tie-break, which makes
+    // the order a pure function of the record set plus the caller's list
+    // order for exact duplicates, never of enumeration order.
+    let sibling_key = |i: usize| (workers[i].created, &*workers[i].name, &*workers[i].session, i);
+    for bucket in 1..counts.len() {
+        let start = offsets[bucket];
+        flat[start..start + counts[bucket]]
+            .sort_unstable_by(|&a, &b| sibling_key(a).cmp(&sibling_key(b)));
+    }
+    flat[..roots].sort_unstable_by(|&a, &b| sibling_key(a).cmp(&sibling_key(b)));
+    flat[roots..roots + n].sort_unstable_by(|&a, &b| sibling_key(a).cmp(&sibling_key(b)));
 
     let mut seen = vec![false; n];
     let mut result = Vec::with_capacity(n);

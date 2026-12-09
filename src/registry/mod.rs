@@ -39,11 +39,15 @@ pub(crate) use write::{to_json, to_json_line};
 
 #[cfg(test)]
 pub(crate) use lock::legacy_agents_dir;
+#[cfg(test)]
+pub(crate) use lock::reset_temp_sweep_for_test;
 pub(crate) use lock::lock_file;
 #[cfg(test)]
 pub(crate) use record_io::read_worker;
 #[cfg(test)]
-pub(crate) use snapshot::{Remembered, RECORD_STAMPS};
+pub(crate) use snapshot::reset_corrupt_warning_count;
+#[cfg(test)]
+pub(crate) use snapshot::{corrupt_warning_count, Remembered, RECORD_STAMPS};
 #[cfg(test)]
 pub(crate) use tree::tree_order;
 

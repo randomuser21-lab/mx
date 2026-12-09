@@ -5,11 +5,62 @@
 //! the project lock no other drainer is live, so a claim whose owner is gone (or
 //! too old to trust a recycled pid) is folded back into the queue path.
 
+use crate::util::display_safe;
+use std::cell::RefCell;
+#[cfg(test)]
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
 /// Bytes one queue may hold before a drain refuses to touch it.
 pub(crate) const MAILDROP_MAX: u64 = 64 << 20;
+
+// MSG-01: warn once per (path, cause) about a message loss or a stranded
+// batch. A persistent cause (a read-only directory refusing every
+// rename-back, a claim that will not fold into its queue) recurs on
+// every drain pass; the per-path set keeps it to one warning per cause
+// per thread instead of one per pass, while a *new* cause on the same
+// path still warns. The set clears wholesale past the cap, so a repeat
+// warning can reappear rarely rather than the set growing for the life
+// of a long-lived dashboard.
+thread_local! {
+    static LOSS_WARNED: RefCell<HashSet<(std::path::PathBuf, &'static str)>> =
+        RefCell::new(HashSet::new());
+    #[cfg(test)]
+    static LOSS_WARNINGS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Emit `message` the first time this thread sees `(path, cause)`.
+pub(crate) fn warn_once_loss(path: &Path, cause: &'static str, message: &str) {
+    const WARNED_MAX: usize = 256;
+    let first = LOSS_WARNED.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.len() >= WARNED_MAX {
+            seen.clear();
+        }
+        seen.insert((path.to_path_buf(), cause))
+    });
+    if first {
+        #[cfg(test)]
+        LOSS_WARNINGS.with(|count| count.set(count.get() + 1));
+        crate::log::warning("messages", message);
+    }
+}
+
+/// How many loss warnings this thread has emitted (test counter).
+#[cfg(test)]
+pub(crate) fn loss_warning_count() -> u64 {
+    LOSS_WARNINGS.with(Cell::get)
+}
+
+/// Reset this thread's loss-warning counter and seen set, so a test
+/// measures only its own drains. No production caller.
+#[cfg(test)]
+pub(crate) fn reset_loss_warnings() {
+    LOSS_WARNINGS.with(|count| count.set(0));
+    LOSS_WARNED.with(|seen| seen.borrow_mut().clear());
+}
 
 /// True when a process with this id is running. Linux exposes `/proc/<pid>`;
 /// a missing entry means the owner is gone.
@@ -77,13 +128,35 @@ pub(crate) fn reclaim_stale_draining(dir: &Path) {
         }
         let target = dir.join(base);
         if fs::symlink_metadata(&target).is_err() {
-            // No live queue: the claim becomes the queue, as before.
-            let _ = fs::rename(&claimed, &target);
+            // No live queue: the claim becomes the queue, as before. A
+            // failed rename strands the batch under its claim name
+            // (MSG-01): say so once per claim, not silently every pass.
+            if fs::rename(&claimed, &target).is_err() {
+                warn_once_loss(
+                    &claimed,
+                    "reclaim-rename",
+                    &format!(
+                        "could not reclaim stale claim {}; its messages stay stranded in the claim file",
+                        display_safe(&claimed.display().to_string(), false)
+                    ),
+                );
+            }
         } else {
             // A queue appeared after the crash. A rename would overwrite the
             // messages queued since, so fold the stale claim's lines in
-            // instead; on failure the claim stays on disk for a later pass.
-            merge_claim(&claimed, &target);
+            // instead; on failure the claim stays on disk for a later pass
+            // (MSG-01: warn once per claim instead of dropping the failure).
+            if !merge_claim(&claimed, &target) {
+                warn_once_loss(
+                    &claimed,
+                    "reclaim-merge",
+                    &format!(
+                        "could not fold stale claim {} into {}; its messages stay in the claim file",
+                        display_safe(&claimed.display().to_string(), false),
+                        display_safe(&target.display().to_string(), false)
+                    ),
+                );
+            }
         }
     }
 }
@@ -203,5 +276,39 @@ mod tests {
         assert!(log.contains("\"after the crash\""), "{log}");
         assert!(log.contains("\"from the crash\""), "{log}");
         assert_eq!(log.lines().count(), 2, "no line lost or duplicated: {log}");
+    }
+
+    /// MSG-01 warn-once counter: a claim whose rename-back fails on every
+    /// pass (read-only directory) warns exactly once per (path, cause),
+    /// instead of spamming every pass or staying silent forever.
+    #[test]
+    fn a_stranded_claim_warns_once_per_cause() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("maildrop-reclaim-warn");
+        let child = worker_in(&root, "child");
+        let path = maildrop_path(&child);
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir).unwrap();
+        let claimed = dir.join(format!(
+            ".{}.draining-{}-0",
+            path.file_name().unwrap().to_string_lossy(),
+            999_999_999u32
+        ));
+        fs::write(&claimed, format!("{}\n", line("lead", "child", "stranded"))).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        reset_loss_warnings();
+        reclaim_stale_draining(dir);
+        reclaim_stale_draining(dir);
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(claimed.exists(), "the claim is stranded, not dropped");
+        assert!(!path.exists(), "the rename-back really did fail");
+        assert_eq!(
+            loss_warning_count(),
+            1,
+            "one warning per persistent cause, not one per pass"
+        );
+        // Once writable again the same claim reclaims normally.
+        reclaim_stale_draining(dir);
+        assert!(path.exists(), "the stranded claim folds back when it can");
     }
 }
