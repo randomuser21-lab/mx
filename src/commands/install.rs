@@ -55,7 +55,8 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
                     "  restart unharnessed in this project, then check with `unharnessed mcp list`"
                 ),
                 _ => println!(
-                    "  restart {harness} in this project, then check its MCP server list"
+                    "  restart {} in this project, then check its MCP server list",
+                    util::display_safe(harness, false)
                 ),
             }
             Ok(0)

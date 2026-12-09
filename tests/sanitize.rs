@@ -562,3 +562,260 @@ fn argv_and_root_paths_cannot_forge_or_leak() {
         );
     }
 }
+
+/// SEC-01: the remaining argv interpolations — `mx master`, the
+/// orchestrator-skill flag in dispatch and every feedback parse error — used
+/// to splice the raw token into the error. The central sink keeps newlines
+/// (so usage blocks can break lines), so a token carrying `\nmx: FORGED LINE`
+/// printed a second line that looked like mx's own. Each site must flatten
+/// the token with `display_safe` while keeping the branch marker and the
+/// (sanitized) token readable.
+#[test]
+fn master_dispatch_and_feedback_argv_cannot_forge_or_leak() {
+    let forged = "mx: FORGED LINE";
+    let p = Project::new("sanitize-sec01-argv");
+    write_config(&p.dir);
+
+    // (args, branch marker, token as it must render after `display_safe`).
+    let mut cases: Vec<(Vec<String>, &str, String)> = vec![
+        (
+            vec!["master".to_string(), format!("--bad\n{forged}")],
+            "unknown option",
+            format!("--bad {forged}"),
+        ),
+        (
+            vec!["orchestrator-skill".to_string(), format!("--bad\n{forged}")],
+            "unknown option",
+            format!("--bad {forged}"),
+        ),
+        (
+            vec![
+                "feedback".to_string(),
+                "report".to_string(),
+                format!("--bad\n{forged}"),
+            ],
+            "unknown feedback report option",
+            format!("--bad {forged}"),
+        ),
+        (
+            vec![
+                "feedback".to_string(),
+                "list".to_string(),
+                "--limit".to_string(),
+                format!("x\n{forged}"),
+            ],
+            "invalid --limit",
+            format!("x {forged}"),
+        ),
+        (
+            vec![
+                "feedback".to_string(),
+                "list".to_string(),
+                format!("--bad\n{forged}"),
+            ],
+            "unknown feedback list option",
+            format!("--bad {forged}"),
+        ),
+        (
+            vec!["feedback".to_string(), format!("bad\n{forged}")],
+            "unknown feedback subcommand",
+            format!("bad {forged}"),
+        ),
+        (
+            vec![
+                "feedback".to_string(),
+                "prune".to_string(),
+                format!("--bad\n{forged}"),
+            ],
+            "unknown feedback prune option",
+            format!("--bad {forged}"),
+        ),
+    ];
+    // The same sites with a raw escape in the token: the OSC payload must be
+    // gone from both streams and the visible text must survive.
+    cases.push((
+        vec!["master".to_string(), "--bad\x1b]0;owned\x07".to_string()],
+        "unknown option",
+        "--bad".to_string(),
+    ));
+    cases.push((
+        vec![
+            "orchestrator-skill".to_string(),
+            "--bad\x1b]0;owned\x07".to_string(),
+        ],
+        "unknown option",
+        "--bad".to_string(),
+    ));
+    cases.push((
+        vec![
+            "feedback".to_string(),
+            "list".to_string(),
+            "--limit".to_string(),
+            "x\x1b]0;owned\x07".to_string(),
+        ],
+        "invalid --limit",
+        "`x`".to_string(),
+    ));
+
+    for (args, branch, rendered) in cases {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (ok, out, err) = p.run(&refs);
+        assert!(!ok, "{args:?} must fail");
+        assert!(
+            err.contains(branch),
+            "{args:?} must report `{branch}`: {err:?}"
+        );
+        assert!(
+            err.contains(&rendered),
+            "{args:?} must still render the argument sanitized: {err:?}"
+        );
+        assert!(
+            !err.lines().any(|l| l.starts_with(forged)),
+            "{args:?} forged an mx line: {err:?}"
+        );
+        assert_eq!(
+            err.lines().filter(|l| l.starts_with("mx: ")).count(),
+            1,
+            "{args:?} must report exactly once: {err:?}"
+        );
+        assert_no_escapes(&out, "sec01 argv stdout");
+        assert_no_escapes(&err, "sec01 argv stderr");
+    }
+}
+
+/// SEC-01: the feedback box path comes from `MX_FEEDBACK_FILE`, so a poisoned
+/// environment could put a raw ESC or a newline on stdout (the one stream the
+/// central error sink never sanitizes) through `report`, `path` and both
+/// prune endings. The `mx install` fallback printed its harness the same
+/// way, and `mx models` joined the configured harness names raw into its
+/// `known:` list — reachable with a quoted TOML key whose `\n` (or raw ESC)
+/// decodes into the name. The JSON endings stay byte-exact (`json_string`).
+#[test]
+fn feedback_stdout_install_fallback_and_models_names_cannot_leak() {
+    let forged = "mx: FORGED LINE";
+
+    // (a) Feedback stdout paths, via MX_FEEDBACK_FILE.
+    for (tag, segment, rendered, json_probe) in [
+        (
+            "sanitize-sec01-fb-esc",
+            "we\x1b]0;owned\x07red".to_string(),
+            "wered".to_string(),
+            "\\u001b",
+        ),
+        (
+            "sanitize-sec01-fb-nl",
+            format!("we\n{forged}\nred"),
+            format!("we {forged} red"),
+            "\\n",
+        ),
+    ] {
+        let p = Project::new(tag);
+        let file = p.dir.join(&segment).join("feedback.jsonl");
+        let file_arg = file.display().to_string();
+        let env = [("MX_FEEDBACK_FILE", file_arg.as_str())];
+
+        let (ok, out, err) = p.run_env(&["feedback", "path"], &env);
+        assert!(ok, "feedback path: {err}");
+        assert!(out.contains(&rendered), "feedback path renders: {out:?}");
+        assert_no_escapes(&out, "feedback path stdout");
+        assert!(!out.lines().any(|l| l.starts_with(forged)), "{out:?}");
+
+        let (ok, out, err) = p.run_env(&["feedback", "report", "--feedback", "hi"], &env);
+        assert!(ok, "feedback report: {err}");
+        assert!(
+            out.contains("Feedback saved to"),
+            "feedback report: {out:?}"
+        );
+        assert!(out.contains(&rendered), "feedback report renders: {out:?}");
+        assert_no_escapes(&out, "feedback report stdout");
+        assert!(!out.lines().any(|l| l.starts_with(forged)), "{out:?}");
+
+        for args in [
+            vec!["feedback", "prune", "--worker", "nobody", "--dry-run"],
+            vec!["feedback", "prune", "--worker", "nobody"],
+        ] {
+            let (ok, out, err) = p.run_env(&args, &env);
+            assert!(ok, "{args:?}: {err}");
+            assert!(out.contains(&rendered), "{args:?} renders: {out:?}");
+            assert_no_escapes(&out, "feedback prune stdout");
+            assert!(!out.lines().any(|l| l.starts_with(forged)), "{out:?}");
+        }
+
+        // The JSON ending is a machine interface: the path stays escaped,
+        // byte-exact, never display-sanitized.
+        let (ok, out, err) =
+            p.run_env(&["feedback", "prune", "--worker", "nobody", "--json"], &env);
+        assert!(ok, "feedback prune --json: {err}");
+        assert!(
+            out.contains(json_probe),
+            "json must keep the path intact: {out:?}"
+        );
+        assert_no_escapes(&out, "feedback prune --json stdout");
+    }
+
+    // (b) `mx install` fallback: a name that resolves to the omp driver by
+    // the alias convention (`omp-...`) succeeds, `as_str()` is `omp`, and no
+    // match arm names it, so the fallback prints the raw harness argument.
+    let p = Project::new("sanitize-sec01-install");
+    write_config(&p.dir);
+    for (token, rendered) in [
+        (format!("omp-\n{forged}"), format!("omp- {forged}")),
+        (
+            "omp-\x1b]0;owned\x07evil".to_string(),
+            "omp-evil".to_string(),
+        ),
+    ] {
+        let (ok, out, err) = p.run(&["install", &token]);
+        assert!(ok, "install {token:?}: {err:?} {out:?}");
+        assert!(
+            out.contains("integration installed for"),
+            "install {token:?}: {out:?}"
+        );
+        assert!(
+            out.contains(&format!("restart {rendered} in this project")),
+            "install fallback renders sanitized: {out:?}"
+        );
+        assert_no_escapes(&out, "install fallback stdout");
+        assert_no_escapes(&err, "install fallback stderr");
+        assert!(!out.lines().any(|l| l.starts_with(forged)), "{out:?}");
+    }
+
+    // (c) `mx models` known-harness list: the poisoned name arrives through
+    // a quoted TOML section key, so the config file stays one line per entry
+    // while the parsed name holds a real LF (or a raw ESC, which the parser
+    // passes through inside the quotes).
+    let p = Project::new("sanitize-sec01-models");
+    for (evil, rendered) in [
+        (format!("ev\n{forged}\nil"), format!("ev {forged} il")),
+        ("ev\x1b]0;owned\x07il".to_string(), "evil".to_string()),
+    ] {
+        fs::create_dir_all(p.dir.join(".mx")).unwrap();
+        fs::write(
+            p.dir.join(".mx/config.toml"),
+            format!(
+                "[general]\ndefault_harness = \"claude\"\nstatus_hint = false\n[harnesses.claude]\ncommand = \"echo\"\nargs = []\nprompt = \"{{task}}\"\n\n[harnesses.{}]\ncommand = \"echo\"\nargs = []\nprompt = \"{{task}}\"\n",
+                toml_escape_lit(&evil)
+            ),
+        )
+        .unwrap();
+        let (ok, out, err) = p.run(&["models", "nope"]);
+        assert!(!ok, "mx models must refuse an unknown harness: {out:?}");
+        assert!(err.contains("no harness `nope`"), "{err:?}");
+        assert!(err.contains("known:"), "{err:?}");
+        assert!(
+            err.contains(&rendered),
+            "the known list must render the name sanitized: {err:?}"
+        );
+        assert!(
+            !err.lines().any(|l| l.starts_with(forged)),
+            "the known list forged an mx line: {err:?}"
+        );
+        assert_eq!(
+            err.lines().filter(|l| l.starts_with("mx: ")).count(),
+            1,
+            "mx models must report exactly once: {err:?}"
+        );
+        assert_no_escapes(&out, "models stdout");
+        assert_no_escapes(&err, "models stderr");
+    }
+}

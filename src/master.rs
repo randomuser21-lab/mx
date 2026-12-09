@@ -174,7 +174,8 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     for arg in args {
         if arg.starts_with('-') && arg != "--json" && arg != "--list" && arg != "-l" {
             return Err(format!(
-                "unknown option `{arg}`\n\n  usage: mx master [--list] [--json]\n  run `mx master --help` for the options mx accepts"
+                "unknown option `{}`\n\n  usage: mx master [--list] [--json]\n  run `mx master --help` for the options mx accepts",
+                display_safe(arg, false)
             ));
         }
     }
