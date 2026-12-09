@@ -80,14 +80,23 @@ handed to a worker unchanged:
     "objective": "de-risk-mx",
     "directory": "/path/to/tree",
     "mx_tools": "parent-only",
+    "harness": "omp",
+    "max_in_flight": 4,
+    "memory_budget_mb": 15800,
+    "stream_timeout_secs": 600,
     "workers": [
       {"name": "spawn-audit", "task": "Audit the spawn path", "harness": "omp", "model": "opus"},
       {"name": "protocol", "task": "Check the report channel", "mx_tools": "none"}
     ]
   }
 
-Only "workers" is required; each member needs a "name" and a "task". A member
-that names no harness gets general.default_harness. A member may set its own
+Only "workers" is required; each member needs a "name" and a "task". A team
+is at most 12 members: a larger spec is refused before anything starts. A
+top-level "harness" is the default for every member that names none (a
+member's own "harness" wins; with neither, general.default_harness). The
+top-level budget keys are "max_in_flight", "memory_budget_mb" and
+"stream_timeout_secs"; the --max-in-flight, --memory-budget and
+--stream-timeout flags override the spec. A member may set its own
 "mx_tools", which must be narrower than the team's, and its own "model" (pinned
 on that member's harness command line, refused when the harness config has no
 model_args). A member may also declare "memory_mb", the memory it expects to
@@ -95,8 +104,9 @@ use; the streaming budget reads it.
 
 Streaming
 ---------
-By default every member starts at once. --max-in-flight N and --memory-budget
-MB turn the batch into a stream: members start in spec order, at most N at a
+By default every member starts at once. --max-in-flight N (spec key
+"max_in_flight") and --memory-budget MB (spec key "memory_budget_mb") turn
+the batch into a stream: members start in spec order, at most N at a
 time, and only while the memory the running members declare adds up to MB. As
 a member finishes (or its session dies) the next one takes its place. A member
 that declares no memory_mb is assumed to cost an even share of the budget, so
@@ -108,6 +118,12 @@ caller's point of view. The price is --stream-timeout SECS (default 3600): a
 member that has not settled by then stops the stream, and the members that
 never started are listed in "deferred" instead of blocking forever. A team that
 was never fully started exits 1.
+
+Budget values are positive integers. The CLI flags refuse a non-number
+outright, and through MCP a non-null "max_in_flight"/"memory_budget_mb" that
+is not a positive integer is rejected; in a spec file an absent, null, zero
+or otherwise non-positive-integer budget field is treated as unset for that
+field.
 
 Every member is checked before the first tmux session starts, so a bad name, a
 repeated name, two names that map to the same session, an unknown harness fails
@@ -122,8 +138,9 @@ The report is one JSON object on stdout:
    "warnings":[{"name":…,"warning":…}],
    "deferred":["name",…]}       only when a stream stopped early
 
-Exit status is 0 when the whole team started, 1 when none did or when a stream
-stopped early and left members deferred.
+Exit status is 0 only when the whole team started. It is 1 when none did,
+when any member failed after preflight (even if the others started), or when
+a stream stopped early and left members deferred.
 
 Options:
   --file, -f PATH      path to the JSON spec
