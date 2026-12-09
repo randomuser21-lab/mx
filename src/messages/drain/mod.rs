@@ -7,7 +7,9 @@
 
 use crate::messages::append::append_to;
 use crate::messages::paths::maildrop_path_into;
-use crate::messages::reclaim::{reclaim_stale_draining, skip_to_newline, MAILDROP_MAX};
+use crate::messages::reclaim::{
+    reclaim_stale_draining, skip_to_newline, warn_once_loss, MAILDROP_MAX,
+};
 use crate::messages::route::{route, warn_once, Routed};
 use crate::registry::{self, Worker};
 use crate::util::display_safe;
@@ -85,6 +87,17 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         // comes first: `reclaim_stale_draining` walks the whole directory, and
         // one walk per worker per 2 s refresh is what this pass must not cost.
         if !meta.file_type().is_file() {
+            // MSG-01: a persistent non-regular queue (a planted symlink, a
+            // directory) would otherwise be skipped on every pass with no
+            // trace. The queue is left exactly as found; warn once.
+            warn_once_loss(
+                &path,
+                "queue-not-regular",
+                &format!(
+                    "queue {} is not a regular file; it is left in place undelivered",
+                    display_safe(&path.display().to_string(), false)
+                ),
+            );
             continue;
         }
         // A crash mid-drain leaves the claimed `.<queue>.draining-<pid>-<idx>`
@@ -154,7 +167,17 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             continue;
         };
         if !claimed_meta.file_type().is_file() {
+            // MSG-01: put the claim back, but say so once — the batch
+            // cannot be delivered in this shape.
             let _ = fs::rename(&claimed, &path);
+            warn_once_loss(
+                &path,
+                "claim-not-regular",
+                &format!(
+                    "claimed queue for `{}` is not a regular file; it stays queued undelivered",
+                    display_safe(&worker.name, false)
+                ),
+            );
             continue;
         }
         let size = claimed_meta.len();
@@ -192,11 +215,36 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         let mut oversized = 0usize;
         let mut read_tail = true;
         loop {
+            // MSG-01: a seek/read failure mid-batch used to break the loop
+            // with `requeued` still true, so the empty requeue published
+            // and the whole claim was deleted — undelivered lines lost
+            // silently. Mark the batch unrequeued instead: the recovery
+            // below either puts the claim back whole (nothing delivered
+            // yet) or publishes only the undelivered subset already
+            // streamed, and the loss (if any) is warned about once here.
             if file.seek(std::io::SeekFrom::Start(offset)).is_err() {
+                warn_once_loss(
+                    &path,
+                    "seek",
+                    &format!(
+                        "could not seek the claimed queue for `{}`; recovery keeps only confirmed-undelivered lines",
+                        display_safe(&worker.name, false)
+                    ),
+                );
+                requeued = false;
                 break;
             }
             buffer.clear();
             if (&mut file).take(cap).read_to_end(&mut buffer).is_err() {
+                warn_once_loss(
+                    &path,
+                    "read",
+                    &format!(
+                        "could not read the claimed queue for `{}`; recovery keeps only confirmed-undelivered lines",
+                        display_safe(&worker.name, false)
+                    ),
+                );
+                requeued = false;
                 break;
             }
             if buffer.is_empty() {
@@ -368,8 +416,9 @@ fn recover_after_failed_publish(
     if delivered == 0 {
         let _ = fs::remove_file(requeue_tmp);
         if !keep_undelivered(claimed, path) {
-            warn_once(
+            warn_once_loss(
                 claimed,
+                "requeue-keep-failed",
                 &format!(
                     "could not requeue `{}`; it was kept as {}",
                     display_safe(name, false),
@@ -387,8 +436,9 @@ fn recover_after_failed_publish(
     } else {
         let _ = fs::remove_file(requeue_tmp);
         let _ = fs::remove_file(claimed);
-        warn_once(
+        warn_once_loss(
             claimed,
+            "requeue-dropped",
             &format!(
                 "could not requeue `{}`; undelivered lines were dropped to avoid re-delivering lines already sent",
                 display_safe(name, false)

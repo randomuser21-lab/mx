@@ -3,7 +3,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::ThreadId;
 
 #[cfg(test)]
 thread_local! {
@@ -42,17 +44,34 @@ pub(crate) fn legacy_agents_dir(root: &Path) -> PathBuf {
 /// to sweep; a live write finishes in milliseconds, so an hour never races one.
 const TMP_STALE_SECS: u64 = 3600;
 
-/// Run the orphaned-temp sweep at most once per process: `ensure_state` is on
-/// every save and lock path, and the dashboard is long-lived.
-static TMP_SWEPT: AtomicBool = AtomicBool::new(false);
+/// Re-run the orphaned-temp sweep at most once per interval: `ensure_state`
+/// is on every save and lock path, and a long-lived dashboard otherwise
+/// accumulates temps from writers that crashed after its one startup sweep
+/// (RG-06). The interval matches the staleness bar, so a sweep can only
+/// ever find files at least one more interval older than a live write.
+const TMP_SWEEP_INTERVAL_SECS: u64 = TMP_STALE_SECS;
+static LAST_TMP_SWEEP: AtomicU64 = AtomicU64::new(0);
+
+/// Test hook: forget the last sweep time so the next `ensure_state` sweeps
+/// regardless of when the previous one ran in this process.
+#[cfg(test)]
+pub(crate) fn reset_temp_sweep_for_test() {
+    LAST_TMP_SWEEP.store(0, Ordering::Relaxed);
+}
 
 pub(crate) fn ensure_state(root: &Path) -> Result<(), String> {
     let dir = workers_dir(root);
     ensure_dir(&dir).map_err(|e| format!("cannot create state directory: {e}"))?;
-    // Startup hygiene: reap temp files a crashed writer left behind. The swap
-    // keeps all but the first caller on a thread from rescanning the directory.
-    if !TMP_SWEPT.swap(true, Ordering::Relaxed) {
+    // Hygiene: reap temp files a crashed writer left behind — in the
+    // workers directory and in the legacy `agents/` directory alike
+    // (RG-06), periodically rather than only once per process, so a
+    // long-lived dashboard does not accumulate them until restart. A
+    // racing second sweeper is harmless: removals are idempotent.
+    let now = crate::util::now_secs();
+    if now >= LAST_TMP_SWEEP.load(Ordering::Relaxed) + TMP_SWEEP_INTERVAL_SECS {
+        LAST_TMP_SWEEP.store(now, Ordering::Relaxed);
         sweep_temp_files(&dir);
+        sweep_temp_files(&legacy_agents_dir(root));
     }
     Ok(())
 }
@@ -99,6 +118,15 @@ pub(crate) struct RegistryLock {
     _file: Option<fs::File>,
     /// Which depth entry this guard owns, so drop releases exactly that one.
     key: Option<PathBuf>,
+    /// RG-06: the thread that acquired the lock. The depth table is
+    /// thread-local, so a guard dropped on another thread would decrement
+    /// the wrong thread's count — leaking its depth and silently
+    /// disabling the flock for the owner. The guard is therefore `!Send`
+    /// (see `_not_send`): safe code cannot move it across threads at all,
+    /// and this id is the belt to that compile-time brace in `Drop`.
+    owner: ThreadId,
+    /// Makes `RegistryLock` `!Send`/`!Sync`: a `*mut ()` is neither.
+    _not_send: PhantomData<*mut ()>,
 }
 
 // The same lock is taken by `save`, by `worker::spawn`, and by callers that
@@ -138,6 +166,8 @@ pub(crate) fn lock(root: &Path) -> Result<RegistryLock, String> {
         return Ok(RegistryLock {
             _file: None,
             key: Some(key),
+            owner: std::thread::current().id(),
+            _not_send: PhantomData,
         });
     }
     lock_file(&file).map_err(|e| {
@@ -153,11 +183,14 @@ pub(crate) fn lock(root: &Path) -> Result<RegistryLock, String> {
     Ok(RegistryLock {
         _file: Some(file),
         key: Some(key),
+        owner: std::thread::current().id(),
+        _not_send: PhantomData,
     })
 }
 
 impl Drop for RegistryLock {
     fn drop(&mut self) {
+        debug_assert_eq!(self.owner, std::thread::current().id());
         // Decrement the depth even for reentrant guards. Only the guard that
         // takes the count to zero releases the file lock, so dropping an inner
         // guard cannot unlock the registry while the outer scope still works.
@@ -217,5 +250,10 @@ pub(crate) fn lock_file(file: &fs::File) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 pub(crate) fn lock_file(_file: &fs::File) -> std::io::Result<()> {
-    Ok(())
+    // RG-06: failing loudly beats locking silently not at all. A no-op
+    // here would let every read-modify-write race while looking locked.
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "registry lock is not available on non-unix platforms",
+    ))
 }

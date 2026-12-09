@@ -226,3 +226,60 @@ fn a_filtered_merge_leaves_other_workers_channels_alone() {
     merge_status_channels_into(&root, &mut only_alpha, true);
     assert!(!status_channel(&root, "beta").exists());
 }
+
+
+// ---- RG-06: the memo stamp carries the inode ----
+
+#[test]
+fn a_record_replaced_under_the_same_stamp_is_reread() {
+    let root = TempRoot::new("rg06inode");
+    ensure_state(&root).unwrap();
+    save(&root, &sample("alpha", 1)).unwrap();
+    let before = list_snapshot(&root, None).unwrap();
+
+    let path = workers_dir(&root).join(format!("{}.json", file_stem("alpha")));
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let original = std::fs::read_to_string(&path).unwrap();
+    // Same length, same mtime, different inode and different task: only
+    // the inode in the stamp tells this apart from the untouched record.
+    let swapped = original.replacen("task for alpha", "zzzz for alpha", 1);
+    assert_eq!(swapped.len(), original.len());
+    let tmp = workers_dir(&root).join("alpha-swap.tmp");
+    std::fs::write(&tmp, &swapped).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(mtime))
+        .unwrap();
+
+    let after = list_snapshot(&root, Some(before)).unwrap();
+    let alpha = after.workers.iter().find(|w| &*w.name == "alpha").unwrap();
+    assert_eq!(&*alpha.task, "zzzz for alpha");
+}
+
+// ---- RG-05: corrupt-record warnings are once per (path, stamp) ----
+
+#[test]
+fn a_corrupt_record_warns_once_per_stamp() {
+    let root = TempRoot::new("rg05warnonce");
+    ensure_state(&root).unwrap();
+    reset_corrupt_warning_count();
+    let bad = workers_dir(&root).join("bad.json");
+    std::fs::write(&bad, "not json at all").unwrap();
+
+    let first = list_snapshot(&root, None).unwrap();
+    assert!(first.workers.is_empty());
+    let second = list_snapshot(&root, Some(first)).unwrap();
+    assert_eq!(
+        corrupt_warning_count(),
+        1,
+        "the same corrupt stamp warns once, not once per pass"
+    );
+
+    // A rewritten corrupt file is a new stamp: warn again.
+    std::fs::write(&bad, "different garbage, longer").unwrap();
+    let _third = list_snapshot(&root, Some(second)).unwrap();
+    assert_eq!(corrupt_warning_count(), 2, "a new stamp re-warns");
+}

@@ -4,8 +4,12 @@ use super::record_io::{file_stem, read_worker};
 use super::snapshot::list;
 use super::write::to_json;
 use crate::util::{atomic_write, display_safe};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub(crate) fn find(root: &Path, name: &str) -> Result<Option<Worker>, String> {
     Ok(find_with_listing(root, name)?.0)
@@ -31,6 +35,104 @@ pub(crate) fn find_with_listing(
     Ok((found, Some(known)))
 }
 
+/// RG-04: where a record for `name` must be written so a rewrite can
+/// never fork it. The canonical path wins when it already holds this
+/// worker — it is also the copy the listing ranks first. When it does
+/// not, the record may live at its real legacy/renamed path (found by
+/// content, the way `remove` and the status merge resolve it): writing
+/// the canonical path then would create a second copy, and the listing
+/// would resurrect whichever copy ranked higher on a later pass. Only a
+/// name with no file anywhere gets the canonical path.
+///
+/// Resolving by content costs a scan, so the scan result is memoised per
+/// root in `DIR_INDEX`, keyed to the identity stamp of both record
+/// directories: a create/delete/rename in either directory changes the
+/// stamp and forces one rebuild, while a content rewrite (which cannot
+/// move a record) leaves the index valid. `save` refreshes the stamp
+/// after writing a canonical record, so a bulk creation costs one scan
+/// total instead of one per record.
+fn save_path(root: &Path, name: &str) -> PathBuf {
+    let canonical = workers_dir(root).join(format!("{}.json", file_stem(name)));
+    if read_worker(&canonical).is_ok_and(|live| &*live.name == name) {
+        return canonical;
+    }
+    match indexed_record_path(root, name) {
+        Some(path) => path,
+        None => canonical,
+    }
+}
+
+/// Identity stamp of one record directory: inode, length and mtime, or
+/// zeroes when the directory does not exist.
+fn dir_stamp(dir: &Path) -> (u64, u64, SystemTime) {
+    match fs::metadata(dir) {
+        Ok(meta) => (meta.ino(), meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)),
+        Err(_) => (0, 0, SystemTime::UNIX_EPOCH),
+    }
+}
+
+fn dirs_stamp(root: &Path) -> ((u64, u64, SystemTime), (u64, u64, SystemTime)) {
+    (
+        dir_stamp(&workers_dir(root)),
+        dir_stamp(&legacy_agents_dir(root)),
+    )
+}
+
+struct DirIndex {
+    stamp: ((u64, u64, SystemTime), (u64, u64, SystemTime)),
+    paths: HashMap<String, PathBuf>,
+}
+
+thread_local! {
+    static DIR_INDEX: RefCell<HashMap<PathBuf, DirIndex>> = RefCell::new(HashMap::new());
+}
+
+/// The indexed real path of `name` under `root`, building the index by
+/// one content scan when the directory stamp moved since the last build.
+fn indexed_record_path(root: &Path, name: &str) -> Option<PathBuf> {
+    let stamp = dirs_stamp(root);
+    DIR_INDEX.with(|index| {
+        let mut index = index.borrow_mut();
+        let stale = index.get(root).is_none_or(|entry| entry.stamp != stamp);
+        if stale {
+            let paths = match record_paths(root) {
+                Ok(found) => found
+                    .into_iter()
+                    .fold(HashMap::new(), |mut map, (n, p)| {
+                        map.entry(n).or_insert(p);
+                        map
+                    }),
+                Err(_) => HashMap::new(),
+            };
+            index.insert(
+                root.to_path_buf(),
+                DirIndex {
+                    stamp: dirs_stamp(root),
+                    paths,
+                },
+            );
+        }
+        index
+            .get(root)
+            .and_then(|entry| entry.paths.get(name).cloned())
+    })
+}
+
+/// Record a canonical write in the index and refresh its stamp, so the
+/// next save in this process resolves from memory. Best-effort: a failed
+/// write leaves the index for the scan on the next miss to rebuild.
+fn index_canonical_write(root: &Path, name: &str, path: &Path) {
+    DIR_INDEX.with(|index| {
+        let mut index = index.borrow_mut();
+        let entry = index.entry(root.to_path_buf()).or_insert_with(|| DirIndex {
+            stamp: dirs_stamp(root),
+            paths: HashMap::new(),
+        });
+        entry.paths.insert(name.to_string(), path.to_path_buf());
+        entry.stamp = dirs_stamp(root);
+    });
+}
+
 pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
     // This lock covers the write only, not the read-modify-write around it:
     // two callers that each `find` a record, mutate their own snapshot and
@@ -39,9 +141,16 @@ pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
     // [`lock`] across the `find`+`save`, or use [`update`], which does.
     let _lock = lock(root)?;
     ensure_state(root)?;
-    let path = workers_dir(root).join(format!("{}.json", file_stem(&worker.name)));
+    // RG-04: a legacy/renamed record is rewritten at its real path, not
+    // forked onto the canonical one (see `save_path`).
+    let canonical = workers_dir(root).join(format!("{}.json", file_stem(&worker.name)));
+    let path = save_path(root, &worker.name);
     let text = to_json(worker);
-    atomic_write(&path, &text).map_err(|e| {
+    let written = atomic_write(&path, &text);
+    if written.is_ok() && path == canonical {
+        index_canonical_write(root, &worker.name, &path);
+    }
+    written.map_err(|e| {
         format!(
             "cannot write {}: {}",
             display_safe(&path.display().to_string(), false),

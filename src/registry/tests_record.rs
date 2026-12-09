@@ -1160,3 +1160,144 @@ fn a_corrupt_mx_tools_record_is_ignored_by_find_and_list_so_policy_lookup_denies
     }
     assert!(denied.names().is_empty());
 }
+
+
+// ---------------------------------------------------------------------------
+// RG-04/RG-05/RG-06 (Phases 4): deterministic order, real-path writes,
+// required identity fields, periodic temp sweep.
+
+// ---- RG-04: deterministic (created, name, session) order ----
+
+#[test]
+fn tree_order_is_deterministic_for_a_shuffled_listing() {
+    let make = |name: &str, created: u64, parent: &str| {
+        let mut w = sample(name, 1);
+        w.created = created;
+        w.parent = parent.into();
+        w
+    };
+    // Roots by (created,name,session): mid(1) < a-root(2) < b-root(2);
+    // a-root's children by created: kid-a(3) < kid-z(5); kid-z's child last.
+    let shuffled = vec![
+        make("kid-z", 5, "a-root"),
+        make("b-root", 2, ""),
+        make("grandkid", 9, "kid-z"),
+        make("mid", 1, ""),
+        make("kid-a", 3, "a-root"),
+        make("a-root", 2, ""),
+    ];
+    let order = tree_order(&shuffled);
+    let names: Vec<&str> = order.iter().map(|(i, _)| &*shuffled[*i].name).collect();
+    assert_eq!(
+        names,
+        vec!["mid", "a-root", "kid-a", "kid-z", "grandkid", "b-root"]
+    );
+    // The same records in a different input order yield the same names.
+    let mut reversed = shuffled.clone();
+    reversed.reverse();
+    let again: Vec<&str> = tree_order(&reversed)
+        .iter()
+        .map(|(i, _)| &*reversed[*i].name)
+        .collect();
+    assert_eq!(again, names);
+}
+
+/// RG-04: a renamed/legacy record is rewritten at its real path. Saving
+/// it must not fork a canonical copy beside the legacy file (the listing
+/// would then carry both and resurrect the stale one).
+#[test]
+fn save_rewrites_a_renamed_record_at_its_real_path() {
+    let root = TempRoot::new("rg04realpath");
+    ensure_state(&root).unwrap();
+    let dir = workers_dir(&root);
+    let legacy = dir.join("old-copy.json");
+    std::fs::write(&legacy, to_json(&sample("alpha", 1))).unwrap();
+
+    let mut loaded = find(&root, "alpha").unwrap().unwrap();
+    loaded.status = "done".into();
+    loaded.task = "changed".into();
+    save(&root, &loaded).unwrap();
+
+    let canonical = dir.join(format!("{}.json", file_stem("alpha")));
+    assert!(!canonical.exists(), "no canonical fork was created");
+    let reread = read_worker(&legacy).unwrap();
+    assert_eq!(&*reread.status, "done");
+    assert_eq!(&*reread.task, "changed");
+    assert_eq!(list(&root).unwrap().len(), 1, "one record, not a fork pair");
+}
+
+// ---- RG-05: identity fields required outside the legacy form ----
+
+#[test]
+fn a_versioned_record_missing_an_identity_field_is_refused() {
+    let root = TempRoot::new("rg05identity");
+    ensure_state(&root).unwrap();
+    let base = t02_record("rg05v1", 740_001)
+        .replacen("{\"name\"", "{\"version\":1,\"name\"", 1);
+    assert!(t02_scan(&root, "rg05ok.json", &base).is_ok(), "complete v1 parses");
+
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("created", t02_replaced(&base, "\"created\":740001,", ""), "missing created"),
+        ("updated", t02_replaced(&base, "\"updated\":740001,", ""), "missing updated"),
+        ("harness", t02_replaced(&base, "\"harness\":\"claude\",", ""), "missing harness"),
+        ("status", t02_replaced(&base, "\"status\":\"running\",", ""), "missing status"),
+        // A wrong-typed numeric identity field reads as missing on a v1
+        // record and refuses the same way, instead of defaulting created.
+        (
+            "created-type",
+            t02_replaced(&base, "\"created\":740001", "\"created\":\"nope\""),
+            "missing created",
+        ),
+    ];
+    for (label, text, needle) in &cases {
+        let err = t02_scan(&root, &format!("{label}.json"), text).unwrap_err();
+        assert!(err.contains(needle), "{label}: expected {needle:?}, got {err}");
+    }
+
+    // The version-less legacy form keeps the historical defaults (the
+    // warning is the RG-05 change there, asserted by the bare-record
+    // behaviour pinned in TST-02a, which still parses).
+    let legacy = t02_replaced(&t02_record("rg05legacy", 740_002), "\"created\":740002,", "");
+    let worker = t02_scan(&root, "rg05legacy.json", &legacy).unwrap();
+    assert!(worker.created >= 1, "legacy default still applied, got {}", worker.created);
+}
+
+// ---- RG-06: periodic orphan sweep, workers/ and legacy agents/ ----
+
+#[test]
+fn the_temp_sweep_repeats_and_covers_the_legacy_agents_dir() {
+    let root = TempRoot::new("rg06sweep");
+    reset_temp_sweep_for_test();
+    ensure_state(&root).unwrap();
+    let backdate = |path: &std::path::Path| {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    };
+    let stale_workers = workers_dir(&root).join("alpha.tmp.4242.abcdef");
+    std::fs::write(&stale_workers, "orphan").unwrap();
+    backdate(&stale_workers);
+    let agents = legacy_agents_dir(&root);
+    std::fs::create_dir_all(&agents).unwrap();
+    let stale_agents = agents.join("beta.tmp.4242.abcdef");
+    std::fs::write(&stale_agents, "orphan").unwrap();
+    backdate(&stale_agents);
+    let fresh = workers_dir(&root).join("gamma.tmp.4242.abcdef");
+    std::fs::write(&fresh, "live writer").unwrap();
+
+    // Without the interval elapsing a second ensure_state sweeps nothing;
+    // with the clock reset (interval elapsed) both stale orphans go, in
+    // workers/ and in the legacy agents/ directory alike, and the fresh
+    // temp of a live writer survives.
+    ensure_state(&root).unwrap();
+    assert!(stale_workers.exists(), "no sweep before the interval elapses");
+    reset_temp_sweep_for_test();
+    ensure_state(&root).unwrap();
+    assert!(!stale_workers.exists(), "stale workers/ temp swept");
+    assert!(!stale_agents.exists(), "stale agents/ temp swept");
+    assert!(fresh.exists(), "a fresh temp is never swept");
+}

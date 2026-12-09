@@ -173,7 +173,7 @@ pub(crate) fn read_worker(path: &Path) -> Result<Worker, String> {
             text.len()
         ));
     }
-    read_worker_text(&text).map_err(|e| {
+    read_worker_text(&text, path).map_err(|e| {
         format!(
             "{}: {}",
             display_safe(&path.display().to_string(), false),
@@ -193,7 +193,7 @@ pub(crate) fn read_worker(path: &Path) -> Result<Worker, String> {
 /// skips the rest without materialising them, removes that churn. It validates as it
 /// goes (the same escapes, numbers and nesting rules as `Json::parse`) so a
 /// truncated or corrupt record is still rejected instead of half-read.
-fn read_worker_text(text: &str) -> Result<Worker, String> {
+fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     use super::record::intern;
     let mut scan = Scan::new(text.as_bytes());
     scan.ws();
@@ -263,8 +263,10 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
             "model" if model.is_none() => model = Some(scan.string()?),
             "version" if !version_seen => {
                 version_seen = true;
-                // Tolerate any shape (number, string, ...): a non-v1 or
-                // missing version never refuses the record.
+                // Tolerate any version value (number, string, ...): the
+                // version never refuses the record by itself. Its
+                // *presence* still marks the record as non-legacy for the
+                // identity-field requirement below (RG-05).
                 let _ = scan.u64()?;
             }
             _ => {
@@ -291,6 +293,44 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
     }
     let name = name.ok_or("missing name")?;
     let session = session.ok_or("missing session")?;
+    // RG-05: `created`/`updated`/`harness`/`status` are identity-bearing
+    // fields a current writer always emits, so their absence means the
+    // record was truncated or hand-corrupted — and the defaults below
+    // would mask it (a defaulted `created` of "now" never matches
+    // `update()`'s identity check, silently orphaning the worker). A
+    // record carrying a `version` key (every writer since RG-01) is
+    // therefore *required* to carry them all. A version-less legacy
+    // record keeps the historical defaults, but the defaulting is now
+    // warned about instead of silent. Presence is the `Option` check:
+    // a present-but-wrong-typed numeric field reads as missing, exactly
+    // as before, and now refuses (or warns) instead of falling back
+    // invisibly.
+    let mut missing_identity: Vec<&str> = Vec::new();
+    if created.is_none() {
+        missing_identity.push("created");
+    }
+    if updated.is_none() {
+        missing_identity.push("updated");
+    }
+    if harness.is_none() {
+        missing_identity.push("harness");
+    }
+    if status.is_none() {
+        missing_identity.push("status");
+    }
+    if !missing_identity.is_empty() {
+        if version_seen {
+            return Err(format!("missing {}", missing_identity[0]));
+        }
+        crate::log::warning(
+            "registry",
+            &format!(
+                "record {} is a legacy version-less record missing identity field(s) {}: defaults applied instead of refusing the record",
+                display_safe(&path.display().to_string(), false),
+                missing_identity.join(",")
+            ),
+        );
+    }
     let created = created.unwrap_or_else(now_secs);
     let worker = Worker {
         name: name.into(),

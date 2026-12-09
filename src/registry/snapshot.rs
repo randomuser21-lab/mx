@@ -20,9 +20,22 @@ struct RecordStamp {
     /// alignment it forces on `Remembered`) bought nothing.
     modified: u64,
     len: u64,
+    /// RG-06: the file's inode. mtime+len alone cannot tell a replaced
+    /// record from an untouched one when a rewrite lands in the same
+    /// nanosecond with the same length (temp+rename always swaps the
+    /// inode); the inode makes the stamp an identity, not a hint.
+    /// Zero on platforms that do not report one.
+    inode: u64,
 }
 
 fn record_stamp(meta: &fs::Metadata) -> RecordStamp {
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0;
     RecordStamp {
         modified: meta
             .modified()
@@ -30,6 +43,89 @@ fn record_stamp(meta: &fs::Metadata) -> RecordStamp {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
         len: meta.len(),
+        inode,
+    }
+}
+
+// RG-06/05 watch-points: which roots this thread has listed (id + index
+// into the memo key) and which corrupt-record stamps it has already
+// warned about. Both are thread-local like the memo itself: the
+// dashboard's refresh thread is the long-lived reader.
+thread_local! {
+    static ROOT_IDS: RefCell<HashMap<std::path::PathBuf, u32>> = RefCell::new(HashMap::new());
+    static CORRUPT_WARNED: RefCell<HashMap<std::path::PathBuf, RecordStamp>> =
+        RefCell::new(HashMap::new());
+    #[cfg(test)]
+    static CORRUPT_WARNINGS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The stable per-thread id of one registry root, assigned on first sight.
+/// The memo key carries it (RG-06): keying only by directory rank + file
+/// name let two projects whose record files share a name, length, mtime
+/// and inode collide in one memo. The id is only ever compared for
+/// equality within this thread, so a sequential assignment is the whole
+/// hash the key needs.
+fn root_id(root: &Path) -> u32 {
+    ROOT_IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        let next = ids.len() as u32;
+        *ids.entry(root.to_path_buf()).or_insert(next)
+    })
+}
+
+#[cfg(test)]
+fn note_corrupt_warning() {
+    CORRUPT_WARNINGS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_corrupt_warning() {}
+
+/// How many corrupt-record warnings this thread has emitted (test counter).
+#[cfg(test)]
+pub(crate) fn corrupt_warning_count() -> u64 {
+    CORRUPT_WARNINGS.with(Cell::get)
+}
+
+/// Reset this thread's corrupt-warning counter and warned-stamp cache, so
+/// a test measures only its own passes. No production caller: the cache
+/// itself is the warn-once mechanism.
+#[cfg(test)]
+pub(crate) fn reset_corrupt_warning_count() {
+    CORRUPT_WARNINGS.with(|count| count.set(0));
+    CORRUPT_WARNED.with(|warned| warned.borrow_mut().clear());
+}
+
+/// RG-05: warn about one unreadable record file once per (path, stamp).
+/// The listing passes every two seconds would otherwise re-warn about the
+/// same corrupt file forever, growing `mx.log` with one line per pass;
+/// a changed stamp (the file was rewritten) warns again, because that is
+/// a new corruption, not the persistent condition already reported. The
+/// cache is capped like the messages warn-once set: past the cap it
+/// clears wholesale and a persistent repeat may warn one extra time.
+fn warn_corrupt_once(path: &Path, stamp: RecordStamp) {
+    let first = CORRUPT_WARNED.with(|warned| {
+        let mut warned = warned.borrow_mut();
+        if warned.len() >= 256 && !warned.contains_key(path) {
+            warned.clear();
+        }
+        match warned.get(path) {
+            Some(seen) if *seen == stamp => false,
+            _ => {
+                warned.insert(path.to_path_buf(), stamp);
+                true
+            }
+        }
+    });
+    if first {
+        note_corrupt_warning();
+        crate::log::warning(
+            "registry",
+            &format!(
+                "skipping unreadable record {}",
+                display_safe(&path.display().to_string(), false)
+            ),
+        );
     }
 }
 
@@ -71,6 +167,10 @@ thread_local! {
 /// prefix, so keying on the path pays for the same 60-odd bytes twice per
 /// record, once in the key and once in its heap string.
 pub(crate) struct Remembered {
+    /// RG-06: which registry root this entry was parsed under (see
+    /// `root_id`). A file name + directory rank is unique only inside one
+    /// root; without this the memo could move a record across projects.
+    root: u32,
     /// 0 for `workers/`, 1 for the legacy `agents/` directory. A file name is
     /// only unique within one directory, and the directory is a constant per
     /// file, so a byte is the whole rule.
@@ -97,9 +197,9 @@ pub(crate) struct Remembered {
 }
 
 impl Remembered {
-    /// Order within the memo: directory, then file name.
-    fn key(&self) -> (u8, &str) {
-        (self.dir, &self.file)
+    /// Order within the memo: root, then directory, then file name.
+    fn key(&self) -> (u32, u8, &str) {
+        (self.root, self.dir, &self.file)
     }
 }
 
@@ -119,9 +219,9 @@ pub(crate) struct Memo {
 }
 
 impl Memo {
-    fn find(&self, dir: u8, file: &str) -> Option<usize> {
+    fn find(&self, root: u32, dir: u8, file: &str) -> Option<usize> {
         self.entries
-            .binary_search_by(|e| e.key().cmp(&(dir, file)))
+            .binary_search_by(|e| e.key().cmp(&(root, dir, file)))
             .ok()
     }
 
@@ -207,6 +307,7 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
         .filter_map(|(i, slot)| slot.as_ref().map(|w| (&*w.name, i)))
         .collect();
     let mut parsed_new: Vec<Option<Worker>> = Vec::new();
+    let root_id = root_id(root);
     let pass = PASS_GEN.with(|p| {
         let next = p.get().wrapping_add(1);
         p.set(next);
@@ -274,7 +375,7 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
             let mut canonical = false;
             RECORD_STAMPS.with(|memo| {
                 let mut memo = memo.borrow_mut();
-                let Some(at) = memo.find(disk, file) else {
+                let Some(at) = memo.find(root_id, disk, file) else {
                     return;
                 };
                 let entry = &mut memo.entries[at];
@@ -296,16 +397,12 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
                     // in place below. Skip it, but say so: a corrupt, oversized
                     // or non-regular record silently vanishing from the
                     // registry is otherwise impossible to diagnose.
-                    crate::log::warning(
-                        "registry",
-                        &format!(
-                            "skipping unreadable record {}",
-                            display_safe(&path.display().to_string(), false)
-                        ),
-                    );
+                    // RG-05: once per (path, stamp) — the same corrupt
+                    // file must not warn on every 2 s pass.
+                    warn_corrupt_once(&path, stamp);
                     RECORD_STAMPS.with(|memo| {
                         let mut memo = memo.borrow_mut();
-                        if let Some(at) = memo.find(disk, file) {
+                        if let Some(at) = memo.find(root_id, disk, file) {
                             memo.entries.remove(at);
                         }
                     });
@@ -313,6 +410,7 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
                 };
                 canonical = file_stem_text == file_stem(&parsed.name);
                 let fresh = Remembered {
+                    root: root_id,
                     dir: disk,
                     file: file.into(),
                     stamp,
@@ -323,7 +421,7 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
                 };
                 RECORD_STAMPS.with(|memo| {
                     let mut memo = memo.borrow_mut();
-                    match memo.find(disk, file) {
+                    match memo.find(root_id, disk, file) {
                         // The key did not move, so overwriting in place keeps
                         // the table sorted.
                         Some(at) => memo.entries[at] = fresh,
