@@ -4,6 +4,7 @@
 
 use super::lifecycle::find_agent;
 use super::named_in;
+use super::{unknown_option, ArgCursor};
 use crate::config::Config;
 use crate::dashboard::refresh_statuses;
 use crate::registry::{self, Worker};
@@ -21,33 +22,34 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
     let mut listed: Option<Vec<Worker>> = None;
     let mut lines = 80usize;
     let mut json = false;
-    let mut name: Option<&String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" if !named_in(&mut listed, root, &args[i]) => {
+    let mut name: Option<&str> = None;
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
+            "--json" if !named_in(&mut listed, root, arg) => {
                 json = true;
-                i += 1;
             }
-            "--lines" | "-n" if !named_in(&mut listed, root, &args[i]) => {
-                lines = args
-                    .get(i + 1)
-                    .and_then(|v| v.parse().ok())
+            "--lines" | "-n" if !named_in(&mut listed, root, arg) => {
+                lines = cursor
+                    .flag_value("--lines needs a number")?
+                    .parse()
+                    .ok()
                     .ok_or("--lines needs a number")?;
-                i += 2;
             }
-            other if other.starts_with('-') && !named_in(&mut listed, root, &args[i]) => {
-                return Err(format!(
-                    "unknown capture option `{}`\n\n  usage: mx worker capture NAME [--lines N] [--json]",
-                    util::display_safe(other, false)
+            other if ArgCursor::looks_like_option(other)
+                && !named_in(&mut listed, root, other) =>
+            {
+                return Err(unknown_option(
+                    "capture",
+                    other,
+                    "usage: mx worker capture NAME [--lines N] [--json]",
                 ));
             }
             _ => {
                 if name.is_some() {
                     return Err("mx capture takes one worker name".to_string());
                 }
-                name = Some(&args[i]);
-                i += 1;
+                name = Some(arg);
             }
         }
     }

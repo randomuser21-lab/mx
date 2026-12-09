@@ -2,7 +2,7 @@
 //! refresh statuses against the config the caller already loaded and stream
 //! their JSON array straight to stdout.
 
-use super::write_json_array;
+use super::{unknown_option, write_json_array, ArgCursor};
 use crate::config::Config;
 use crate::dashboard::refresh_statuses;
 use crate::log;
@@ -12,21 +12,24 @@ use crate::worker;
 use std::io::Write;
 use std::path::Path;
 pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
-    let json = args.iter().any(|a| a == "--json");
+    // CLI-01b: `--json` is set in-loop, not by an `any()` pre-scan, so a
+    // `--json` consumed as the value of `--objective` is payload verbatim
+    // (the `ArgCursor` payload rule), not also the json flag.
+    let mut json = false;
     let mut objective = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => i += 1,
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
+            "--json" => json = true,
             "--objective" | "-O" => {
-                objective = Some(args.get(i + 1).ok_or("--objective needs a name")?.clone());
-                i += 2;
+                objective = Some(cursor.flag_value("--objective needs a name")?.clone());
             }
             other => {
-                return Err(format!(
-                "unknown list option `{}`\n\n  usage: mx worker list [--json] [--objective NAME]",
-                util::display_safe(other, false)
-            ))
+                return Err(unknown_option(
+                    "list",
+                    other,
+                    "usage: mx worker list [--json] [--objective NAME]",
+                ))
             }
         }
     }
@@ -96,15 +99,14 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
     let mut json = false;
     let mut depth: u64 = 1;
     let mut name: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--json" => {
                 json = true;
-                i += 1;
             }
             "--depth" | "-D" => {
-                let raw = args.get(i + 1).ok_or("--depth needs a number")?;
+                let raw = cursor.flag_value("--depth needs a number")?;
                 depth = raw.parse().map_err(|_| {
                     format!(
                         "invalid depth `{}`\n\n  usage: mx worker children [NAME] [--json] [--depth N]",
@@ -114,12 +116,12 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
                 if depth == 0 {
                     return Err("--depth must be at least 1".to_string());
                 }
-                i += 2;
             }
-            other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown children option `{}`\n\n  usage: mx worker children [NAME] [--json] [--depth N]",
-                    util::display_safe(other, false)
+            other if ArgCursor::looks_like_option(other) => {
+                return Err(unknown_option(
+                    "children",
+                    other,
+                    "usage: mx worker children [NAME] [--json] [--depth N]",
                 ))
             }
             other => {
@@ -133,7 +135,6 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
                 // human shell: the default stays the caller, the only parent
                 // an mx process can infer.
                 name = Some(other.to_string());
-                i += 1;
             }
         }
     }

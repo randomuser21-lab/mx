@@ -63,7 +63,8 @@ where
 }
 
 /// A cursor over one command's arguments, shared by the hand-written
-/// parsers in this module (pilot: `spawn`, CLI-01a).
+/// parsers in this module (pilot: `spawn`, CLI-01a; the remaining families
+/// in CLI-01b/c: capture/list/status/channel/objective/log/feedback/lock).
 ///
 /// The cursor owns no parsing policy of its own: callers still match the
 /// exact flag spellings they accept, in the order they accepted them
@@ -111,11 +112,9 @@ impl<'a> ArgCursor<'a> {
         Some(arg.as_str())
     }
 
-    /// The next token without consuming it.
-    // Exercised by unit tests and by the free-tail parsers of the
-    // following sub-waves (CLI-01b/c), which peek before deciding
-    // payload vs option; the spawn pilot only consumes.
-    #[allow(dead_code)]
+    /// The next token without consuming it. Used by parsers that must
+    /// name a second positional before deciding anything about the
+    /// first (`objective show`/`rm` peek for the extra argument).
     pub(crate) fn peek(&self) -> Option<&'a str> {
         self.args.get(self.pos).map(String::as_str)
     }
@@ -130,15 +129,16 @@ impl<'a> ArgCursor<'a> {
         Ok(value)
     }
 
-    /// Every token not yet consumed, verbatim and unscanned.
-    #[allow(dead_code)] // free-tail parsers in CLI-01b/c take this instead of scanning next()
+    /// Every token not yet consumed, verbatim and unscanned. Group
+    /// commands (`objective`/`feedback`/`lock`) take this as their tail
+    /// after consuming the subcommand, and hand it to the sub-parser.
     pub(crate) fn rest(&self) -> &'a [String] {
         &self.args[self.pos..]
     }
 
     /// [`Self::rest`], consuming the remainder so a later `next`
-    /// answers `None`.
-    #[allow(dead_code)] // the same future free-tail callers as rest()
+    /// answers `None`. `lock acquire` takes the command after `--`
+    /// this way.
     pub(crate) fn take_rest(&mut self) -> &'a [String] {
         let rest = self.rest();
         self.pos = self.args.len();
@@ -198,14 +198,15 @@ fn named_in_result(
 
 /// Boolean form retained (TM-03) for the existing callers in
 /// `commands/capture.rs`, `commands/lifecycle.rs` and
-/// `commands/status.rs`, which are outside this change's perimeter: they ask
-/// this question inside match guards and `find` closures where `?` cannot
-/// propagate, so migrating them means restructuring those parsers (their
-/// owners' follow-up, with `named_in_result` ready). Until then a listing
-/// failure reads as "unnamed" - the option-looking argument is rejected as
-/// an option, and the command's own registry lookup right after reports the
-/// real listing error. The refusal decision is unchanged; the diagnostic
-/// text is the part that waits for the migration.
+/// `commands/status.rs`: capture and status ask this question inside
+/// match guards / the positional scan, where `?` cannot propagate
+/// without changing the refusal text. CLI-01b/c migrated those parsers
+/// to `ArgCursor` but deliberately kept this boolean form, so a listing
+/// failure still reads as "unnamed" - the option-looking argument is
+/// rejected as an option, and the command's own registry lookup right
+/// after reports the real listing error. The refusal decision is
+/// unchanged; switching these callers to `named_in_result` would be a
+/// diagnostic change, not a migration.
 fn named_in(listed: &mut Option<Vec<Worker>>, root: &Path, arg: &str) -> bool {
     named_in_result(listed, root, arg).unwrap_or(false)
 }

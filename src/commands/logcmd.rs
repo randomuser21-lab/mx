@@ -2,7 +2,7 @@
 //! `--json` as `{"path","lines":[...]}`, `--path` prints just the location.
 //! Both commands differ only in which path they resolve; this is the body.
 
-use super::write_json_array;
+use super::{write_json_array, ArgCursor};
 use crate::log;
 use crate::registry;
 use crate::util::{self, project_state_dir};
@@ -30,17 +30,19 @@ fn parse_dump_args(args: &[String], label: &str) -> Result<(usize, bool, bool), 
     let mut lines = 40usize;
     let mut json = false;
     let mut only_path = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    // Kept custom, not `unknown_option`: this refusal has no command word
+    // (`unknown option`, not `unknown log option`), and a bare `-` is an
+    // unexpected argument rather than an option.
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--json" => json = true,
             "--path" => only_path = true,
             "--lines" | "-n" => {
-                let raw = args.get(i + 1).ok_or("--lines needs a number")?;
+                let raw = cursor.flag_value("--lines needs a number")?;
                 lines = raw.parse().map_err(|_| "--lines needs a number".to_string())?;
-                i += 1;
             }
-            s if s.starts_with('-') && s.len() > 1 => {
+            s if ArgCursor::looks_like_option(s) && s.len() > 1 => {
                 return Err(format!(
                     "unknown option `{}`\n\n  usage: {label} [--lines N] [--json] [--path]",
                     util::display_safe(s, false)
@@ -53,7 +55,6 @@ fn parse_dump_args(args: &[String], label: &str) -> Result<(usize, bool, bool), 
                 ))
             }
         }
-        i += 1;
     }
     if json && only_path {
         return Err(format!(

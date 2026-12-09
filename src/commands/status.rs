@@ -4,6 +4,7 @@
 
 use std::fmt::Write as _;
 use super::named_in;
+use super::ArgCursor;
 use crate::config::Config;
 use crate::dashboard::refresh_statuses;
 use crate::inbox;
@@ -79,14 +80,20 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     // The listing behind `named_in` is taken only when an option-looking
     // argument actually appears, so the common `status NAME` reads it once.
     let mut listed: Option<Vec<Worker>> = None;
-    if let Some(flag) = args.iter().find(|arg| {
-        arg.starts_with('-') && arg.len() > 1 && !named_in(&mut listed, root, arg.as_str())
-    }) {
-        return Err(format!(
-            "`{}` is an option, not a worker name or a status\n\n{}",
-            util::display_safe(flag, false),
-            STATUS_USAGE
-        ));
+    let mut positionals: Vec<String> = Vec::new();
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        if ArgCursor::looks_like_option(arg)
+            && arg.len() > 1
+            && !named_in(&mut listed, root, arg)
+        {
+            return Err(format!(
+                "`{}` is an option, not a worker name or a status\n\n{}",
+                util::display_safe(arg, false),
+                STATUS_USAGE
+            ));
+        }
+        positionals.push(arg.to_string());
     }
     // The self-write shorthand and the no-argument read name the resolved
     // caller (pane first, SPEC-02), never `MX_AGENT`/`MX_WORKER` from the
@@ -94,22 +101,26 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     // worker's status (ID-06).
     let caller = worker::resolve_caller(root);
     let resolved_agent = caller.effective_worker_name(root);
-    let write = match (args.first(), args.get(1), resolved_agent.as_deref()) {
-        (Some(a), Some(s), _) if args.len() == 2 => Some((a.clone(), s.clone())),
+    let write = match (
+        positionals.first(),
+        positionals.get(1),
+        resolved_agent.as_deref(),
+    ) {
+        (Some(a), Some(s), _) if positionals.len() == 2 => Some((a.clone(), s.clone())),
         (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => {
             Some((a.to_string(), s.clone()))
         }
         _ => None,
     };
     let Some((name, status)) = write else {
-        match args.len() {
+        match positionals.len() {
             // Inside a worker the natural default is its own record, the same
             // way `inbox` defaults to its own outbox.
             0 => match resolved_agent.as_deref() {
                 Some(agent) => return print_status(root, agent),
                 None => return Err(STATUS_USAGE.to_string()),
             },
-            1 => return print_status(root, &args[0]),
+            1 => return print_status(root, &positionals[0]),
             _ => return Err(STATUS_USAGE.to_string()),
         }
     };
@@ -185,60 +196,53 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     let mut from_stdin = false;
     let caller = worker::resolve_caller(root);
     let resolved_agent = caller.effective_worker_name(root);
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--ok" => {
                 ok = true;
-                i += 1;
             }
             "--fail" | "--error" => {
                 ok = false;
-                i += 1;
             }
             // The boolean form: a harness that always passes the flag spells
             // "this went fine" as `--fail=false`. Rejecting it as an unknown
             // option blamed the flag for a value it never saw.
             other if other.starts_with("--fail=") => {
                 ok = submit_ok_value(other, "--fail")?;
-                i += 1;
             }
             other if other.starts_with("--ok=") => {
                 ok = submit_ok_value(other, "--ok")?;
-                i += 1;
             }
             "--stdin" => {
                 from_stdin = true;
-                i += 1;
             }
             "--summary" => {
-                summary = Some(args.get(i + 1).ok_or("--summary needs text")?.clone());
-                i += 2;
+                summary = Some(cursor.flag_value("--summary needs text")?.clone());
             }
             "--files" => {
-                let value = args.get(i + 1).ok_or("--files needs a list")?;
+                let value = cursor.flag_value("--files needs a list")?;
                 files = value
                     .split(',')
                     .map(str::trim)
                     .filter(|f| !f.is_empty())
                     .map(std::string::ToString::to_string)
                     .collect();
-                i += 2;
             }
             "--blocked" => {
-                blocked = Some(args.get(i + 1).ok_or("--blocked needs text")?.clone());
-                i += 2;
+                blocked = Some(cursor.flag_value("--blocked needs text")?.clone());
             }
             "--artifact" => {
-                let value = args.get(i + 1).ok_or("--artifact needs a path")?;
+                let value = cursor.flag_value("--artifact needs a path")?;
                 artifact.push(check_artifact(value)?);
-                i += 2;
             }
             other if other.starts_with("--artifact=") => {
                 artifact.push(check_artifact(&other["--artifact=".len()..])?);
-                i += 1;
             }
-            other if other.starts_with('-') => {
+            other if ArgCursor::looks_like_option(other) => {
+                // `unknown_option` indents its hint by two spaces; this
+                // refusal prints `USAGE` flush-left, as before, so it
+                // keeps its exact format string.
                 return Err(format!(
                     "unknown submit-result option `{}`\n\n{}",
                     util::display_safe(other, false),
@@ -255,7 +259,6 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
                     ));
                 }
                 name = Some(other.to_string());
-                i += 1;
             }
         }
     }
