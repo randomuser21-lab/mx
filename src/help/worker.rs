@@ -20,7 +20,7 @@ Usage:
                                              one message to a whole scope
   mx worker status NAME                        read status, harness and health
   mx worker status NAME STATE                  running|waiting|done|error|paused
-  mx worker submit-result [--ok|--fail] ...  record a result and set the status
+  mx worker submit-result [--ok|--fail|--error] ...  record a result and set the status
   mx worker wait [NAME...] [--objective NAME] [--parent NAME]
                                              wait for workers to finish
   mx worker restart NAME [--fresh] [--mx-tools ...]
@@ -152,9 +152,13 @@ Usage:
   mx worker broadcast --parent NAME MESSAGE
 
 --objective addresses every live worker spawned for that objective;
---parent addresses every live direct child of that worker. The caller and
-its ancestors are never targets (run from a worker, the caller is excluded
-by name; the orchestrator's plain CLI has no exclusion). A scope that
+--parent addresses every live direct child of that worker. Give one scope:
+on this CLI, if both are given --objective wins; the MCP `message_objective`
+tool instead refuses `objective` and `parent` together. There is no `-O`
+alias on this verb (unlike `wait`, `list` and `spawn`): `-O` in option
+position is refused as an unknown option. The caller and its ancestors are never targets (run
+from a worker, its whole caller chain is excluded; the orchestrator's
+plain CLI, with no resolved caller name, excludes nothing). A scope that
 matches nothing is an error, matching wait_workers. Dead workers are
 reported as "NAME: not running" in the Failed list instead of being
 skipped. The per-worker sends run concurrently (at most 8 at a time), so a
@@ -194,13 +198,15 @@ literally named `done` cannot be read as `mx worker status done`: use
 const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — report a result to your parent
 
 Usage:
-  mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B]
+  mx worker submit-result [--ok|--fail|--error] [--summary TEXT] [--files A,B]
                           [--blocked TEXT] [--artifact PATH] [--stdin]
+  mx worker submit_result ...             alias of submit-result
+  mx worker submit ...                    alias of submit-result
   mx worker submit-result NAME ...        report about another worker (orchestrator)
 
 Appends one line to the worker's outbox
 (<dir>/sandbox/<name>/OUTBOX.jsonl) and sets the status: `--ok` (the default)
-sets `done`, `--fail` sets `error`. The parent reads it with
+sets `done`, `--fail` (or its alias `--error`) sets `error`. The parent reads it with
 `mx worker inbox NAME` (or the `read_worker` tool with `inbox: true`), which
 returns each line exactly once.
 
@@ -208,13 +214,18 @@ A long write-up belongs in a file: pass its path with --artifact (repeatable) so
 line stays a short record your parent can read in one go.
 
 Options:
-  --ok, --fail         whether the work succeeded (default: --ok)
+  --ok, --fail, --error
+                       whether the work succeeded (default: --ok); --error is
+                       an alias of --fail. The boolean forms --ok=true|false
+                       and --fail=true|false are accepted too (only true or
+                       false, any case; --fail=false means the work succeeded)
   --summary TEXT       what you did, in one line
   --files A,B          files you changed, comma separated
   --blocked TEXT       what stopped you, if anything
-  --artifact PATH      pass the path of the long report here (repeatable); the
-                       line stays one short record. The path is recorded as
-                       given and not checked for existence
+  --artifact PATH      pass the path of the long report here (repeatable), or
+                       --artifact=PATH; the line stays one short record. The
+                       path is trimmed, must not be empty or longer than 512
+                       bytes, and is recorded as given (not checked to exist)
   --stdin              read --summary from standard input (multiline allowed)
 
 The line is JSON: {"kind":"result","ok":true,"status":"done","summary":...,
@@ -223,11 +234,21 @@ summary or blocked text is folded to a space, so --stdin collapses line breaks;
 a newline inside an --artifact path is escaped, keeping the line single-line.
 "artifact" is absent unless --artifact was given.
 
-From inside a worker the name is optional: MX_AGENT (or MX_WORKER) is used.
+From inside a worker the name is optional: the resolved caller is used
+(pane tty first; MX_AGENT/MX_WORKER only for a process with no controlling
+tty whose claimed name a record backs).
 
 This is the completion channel: every tool policy may run it, even
-`--mx-tools none`, and it only writes the caller's own record. A worker that
-cannot report can never settle, so a wait on it would block forever.
+`--mx-tools none`, provided the caller resolves to a record-backed worker,
+and it only writes that worker's own record (the orchestrator may name a
+worker). A pane, or an env claim, with no record behind it is refused. A
+worker that cannot report can never settle, so a wait on it would block
+forever.
+
+Exit code: 0 when the recorded result is --ok (the default), 1 when it is
+--fail/--error. The line is written and the status set either way; the exit
+code reports the task outcome, so a caller branching on $? never reads a
+failed task as a success.
 "#;
 
 const WORKER_WAIT_HELP: &str = r#"mx worker wait [NAME...] [--objective NAME] [--parent NAME]
@@ -240,7 +261,8 @@ Waits for the named workers (all workers when none are named). A worker counts
 as finished when its status is done/error/killed. With --idle, six seconds of
 unchanged terminal output also ends the wait early, but an idle worker is still
 reported as pending, never as finished: its status is still running. SEC
-defaults to 45 and is capped at 120.
+is a whole number of seconds (no suffixes), defaults to 45, and is clamped
+to 1..120.
 
   --objective, -O NAME   wait for every worker of that objective, resolved on
                          each check, so a member spawned while you wait joins
@@ -260,6 +282,12 @@ names a cause that will not recover, ends the wait and is reported under
 errors: with its reason. It is never counted as finished, because its harness
 is still running. The report line is
 "finished: ... . pending: ... . errors: ... . statuses: ...".
+
+Exit code: 0 when the wait completed -- every selected worker finished, or
+it ended early under your own rule (--idle settle, or a wedged pane under
+errors:). 1 when the timeout was reached with work still unfinished
+(pending or pending_approval is not none), and 1 on an error such as an
+unknown name or an empty scope.
 "#;
 
 const WORKER_RESTART_HELP: &str = r"mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]

@@ -25,7 +25,9 @@ pub(crate) const FEEDBACK_HELP: &str = r#"mx feedback — the machine-wide probl
 
 Usage:
   mx feedback report --feedback TEXT [--context TEXT] [--stdin]
+  mx feedback submit ...          alias of report
   mx feedback list [--json] [--limit N]
+  mx feedback ls ...              alias of list
   mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]
   mx feedback path
 
@@ -36,9 +38,11 @@ went wrong, the context the worker supplied, and the worker, parent, project,
 session and harness mx already knows.
 
 Options for report:
-  --feedback TEXT   what went wrong (required unless --stdin)
+  --feedback TEXT   what went wrong (required unless --stdin); --message TEXT
+                    is an alias for the same value
   --context TEXT    what the worker had at the time: task, files, error, attempt
-  --stdin           read --feedback from standard input (multiline allowed)
+  --stdin           read --feedback from standard input (multiline allowed);
+                    exclusive with --feedback/--message (giving both is an error)
 
 Both values are opaque: text beginning with `--` inside them is stored as-is.
 Quote a value with spaces or a whole command line, e.g.
@@ -59,8 +63,9 @@ Options for prune:
 box. The two filters narrow each other, so `--before 2026-11-22 --worker alice`
 drops alice's reports from before the 22nd and keeps everyone else's. The
 rewrite is atomic (the file keeps its mode) and the rotation file
-feedback.jsonl.1 is never touched. Only the orchestrator prunes: a worker may
-report, never erase what other projects filed.
+feedback.jsonl.1 is never touched. Only the orchestrator prunes or reads the
+box back: `list`/`ls` and `path` carry the same gate, so a worker may
+report, never read or erase what other projects filed.
 
 The file is $XDG_DATA_HOME/mx/feedback.jsonl, or
 ~/.local/share/mx/feedback.jsonl. `mx feedback path` prints the exact
@@ -74,6 +79,7 @@ Usage:
   mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME] [--json]
                        [-- CMD ...]
   mx lock status NAME [--json]
+  mx lock ls NAME ...             alias of status
   mx lock release NAME --token ID
 
 Acquire takes one of N tokens and holds it. The token is a flock on
@@ -82,13 +88,19 @@ there is no stale lock to break and no reaper to run.
 
   --slots N     how many tokens the lock has (default 1). Two compilations,
                 two GPUs, N concurrent requests: the rest wait.
-  --wait D      give up after D (30s, 15m, 500ms; a bare number is seconds)
-                instead of waiting forever.
-  --ttl D       hold for at most D, then leave on its own. This is the only
-                way a holder that is wedged but alive stops blocking.
+  --wait D      give up after D instead of waiting forever. A duration is
+                a bare number (seconds) or a number with a suffix: s, sec,
+                secs, second, seconds; m, min, mins, minute, minutes; h,
+                hour, hours; or ms, milli, millis, millisecond,
+                milliseconds (e.g. 30, 30s, 15m, 2h, 500ms). Anything else
+                is refused as an invalid duration.
+  --ttl D       hold for at most D (same duration forms), then leave on its
+                own. This is the only way a holder that is wedged but alive
+                stops blocking.
   --owner NAME  who holds it, for `status`. Defaults to $MX_WORKER, then cli.
   -- CMD ...    run CMD with the token held and release it when CMD exits;
-                the exit code is mx's.
+                mx exits with CMD's exit code (1 if CMD is killed before it
+                can exit with one, or cannot be run at all).
 
 Without --ttl and without -- CMD, acquire parks until the process is killed.
 That is the point: a token printed and dropped at exit would be free before
@@ -123,6 +135,13 @@ for Codex, .pi/ for Pi, .pi/mcp.json plus a free-pi trust entry for free-pi,
 ";
 
 pub(crate) const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login state, host memory and worker state
+
+Usage:
+  mx doctor
+
+Prints the checks, then exits 0 when everything is ready. When it found
+problems it still prints the report, then fails: exit code 1 with
+N problem(s) found.
 ";
 
 pub(crate) const LOG_HELP: &str = r#"mx log — read the project diagnostics log
@@ -217,7 +236,9 @@ even under a restricted tool policy.
 spawn_worker accepts name, task, harness, model, directory, mx_tools
 and objective; list_models returns the model names a harness offers, so an
 worker can pick one before spawning. spawn_team accepts the same spec-level
-arguments plus a workers array and starts the whole team in one call;
+arguments (including a top-level harness, the default for members that name
+none) plus a workers array, at most 12 members, and starts the whole team in
+one call;
 max_in_flight and memory_budget_mb stream it instead of starting everyone at
 once, and a member may declare its own memory_mb.
 read_worker takes inbox: true to read a worker's reports instead of its

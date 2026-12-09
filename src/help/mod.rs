@@ -43,8 +43,8 @@ Usage:
                              one message to every live worker of a scope
   mx worker status NAME       read one worker's status, harness and health
   mx worker status NAME STATE  running|waiting|done|error|paused
-  mx worker status done     (from a worker: uses MX_AGENT)
-  mx worker submit-result [--ok|--fail] [--summary TEXT]
+  mx worker status done     (from a worker: writes its own status)
+  mx worker submit-result [--ok|--fail|--error] [--summary TEXT]
                              record a result and set the status
   mx objective list|show|write|rm  the shared goal a team answers to
   mx feedback report --feedback TEXT [--context TEXT]
@@ -63,7 +63,7 @@ Usage:
   mx worker deny NAME [REASON] refuse one; the record stays as `denied`
   mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME]
                              hold one of N tokens; -- CMD runs under it
-  mx lock status NAME [--json]  who holds the tokens, who waits
+  mx lock status NAME [--json]  who holds the tokens, who waits (alias: ls)
   mx lock release NAME --token ID  release a token this process holds
   mx back                    return to the orchestrator session
   mx doctor                  check tmux, harness commands and config
@@ -79,6 +79,21 @@ Usage:
   mx orchestrator-prompt     print notes meant for the orchestrator
   mx orchestrator-skill      print the supervision playbook; --checklist
                               prints the full reference
+
+Exit codes:
+  0  success. An error prints "mx: ..." on stderr and exits 1. Some commands
+     also exit 1 after producing their report, when the work the report
+     describes did not complete:
+  mx worker wait          1 when the timeout is reached with workers still
+                             pending (0 on finish, an --idle settle, or a
+                             wedged worker reported under errors:)
+  mx worker broadcast     1 when nothing was delivered
+  mx worker spawn-team    1 when no member started, any member failed, or a
+                             stream stopped early (members deferred)
+  mx worker submit-result 1 when the recorded result is --fail/--error
+                             (the line is still written; --ok exits 0)
+  mx doctor               1 when it found problems ("N problem(s) found")
+  mx lock acquire -- CMD  mx exits with CMD's own exit code
 
 Global options:
   --root DIR                 project root (default: current directory)

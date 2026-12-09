@@ -1,6 +1,6 @@
 # Architecture
 
-mx is a dependency-free Rust binary (~36.8k lines across `src/`, plus an ~8.4k-line
+mx is a dependency-free Rust binary (~48.2k lines across `src/`, plus an ~12.3k-line
 integration suite) that starts and supervises coding harnesses in tmux and
 renders a dashboard above them. This page is the map: read the flow, then only
 the module your task names. You should not need to read a source file end to
@@ -15,8 +15,8 @@ end to find where a change belongs.
   git worktree is its own root and therefore its own dashboard world.
 - **CLI text is the interface.** The static help pages in `src/help/` are
   authoritative and answer before config loading.
-- **Tests pin the wire format.** `tests/` drives a fake tmux script and
-  asserts on the argv log. Changing a command line is changing a contract.
+- **Tests pin the wire format.** `tests/` drives a per-socket fake tmux script
+  and asserts on the argv log. Changing a command line is changing a contract.
 
 ```text
 argv
@@ -55,38 +55,41 @@ around the function, not the file.
 
 A module that grew past ~500 lines is a directory: `module/mod.rs` declares the
 submodules and re-exports the public surface (`pub use`), so `crate::module::X`
-paths are unchanged. Each non-test submodule stays under ~500 lines (a few builtins
-grow past it). The map below names
+paths are unchanged. Most non-test submodules stay under ~500 lines, but a few
+now grow past it (`dashboard/actions`, `dashboard/refresh`, some builtins).
+Counts below are real `wc -l` totals over each module's `.rs` files, tests
+included. The map below names
 the directory; read `mod.rs` first, then the submodule the task names.
 
 | Module | ~Lines | Owns | Read when |
 |---|---:|---|---|
-| `src/main.rs` | 104 | crate root: `mod` declarations + `main`; all CLI logic lives in `cli/` | adding a module, or the top-level entry |
-| `src/cli/` | 629 | argv, global options, dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
-| `src/commands/` | 3782 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
-| `src/help/` | 1148 | the static help pages and `command_help` path map; they answer before config loads | adding a command's `--help`, or fixing what an option list promises |
+| `src/main.rs` | 109 | crate root: `mod` declarations + `main`; all CLI logic lives in `cli/` | adding a module, or the top-level entry |
+| `src/cli/` | 674 | argv, global options, dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
+| `src/commands/` | 4466 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
+| `src/help/` | 1389 | the static help pages and `command_help` path map; they answer before config loads | adding a command's `--help`, or fixing what an option list promises |
 | `src/skill.rs` | 52 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
-| `src/dashboard/` | 1052 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw | changing what a tick does or how the list is refreshed |
-| `src/tui/` | 3894 | dashboard `App` state, `handle_key` (`keys`), filter/tree/state, and `tui/paint/` (compose/paint, rows, overlays) | changing keys, state, screen flow, layout or styling |
-| `src/term/` | 890 | raw `/dev/tty`: ioctl size, `poll` wait, key parser, ANSI/width handling | changing terminal input and output |
-| `src/worker/` | 4593 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; lock-free send for a read-only caller; caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
-| `src/registry/` | 3270 | `Worker` record, JSON store, flock, tree order, legacy records, status channels, snapshot memo | changing the record shape, listing, ordering, persistence, or self-reports |
-| `src/tmux/` | 1062 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint | changing how mx talks to tmux; never call tmux elsewhere |
-| `src/config/` | 1953 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, built-in harnesses | adding an arg, placeholder, or config key |
-| `src/harness/` | 2679 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, MCP wiring, `mx install`, login marker) + the `BUILTINS` registry; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
-| `src/mcp/` | 2150 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
+| `src/dashboard/` | 3075 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw | changing what a tick does or how the list is refreshed |
+| `src/tui/` | 4536 | dashboard `App` state, `handle_key` (`keys`), filter/tree/state, and `tui/paint/` (compose/paint, rows, overlays) | changing keys, state, screen flow, layout or styling |
+| `src/term/` | 1853 | raw `/dev/tty`: ioctl size, `poll` wait, key parser, ANSI/width handling | changing terminal input and output |
+| `src/worker/` | 5929 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; lock-free send for a read-only caller; caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
+| `src/registry/` | 5525 | `Worker` record, JSON store, flock, tree order, legacy records, status channels, snapshot memo | changing the record shape, listing, ordering, persistence, or self-reports |
+| `src/tmux/` | 1586 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint | changing how mx talks to tmux; never call tmux elsewhere |
+| `src/config/` | 2375 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, built-in harnesses | adding an arg, placeholder, or config key |
+| `src/harness/` | 3405 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, MCP wiring, `mx install`, login marker) + the `BUILTINS` registry; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
+| `src/mcp/` | 2216 | `mx mcp` stdio JSON-RPC server, the eleven gated worker tools and the always-on `report_feedback` | changing a tool's schema, result shape, or dispatch |
 | `src/feedback/` | 468 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record | changing what a problem report stores or where it lands |
 | `src/mcpconfig/` | 1015 | the per-harness wiring bodies (`*_setup`, `install_for_kind`) the drivers call, the `capabilities/` submodule (tool inventory, brief, the instructions block in `AGENTS.md`/`CLAUDE.md`), extension rendering, `init`/`install` commands | changing how a harness receives mx tools or project notes |
-| `src/policy/` | 542 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
+| `src/policy/` | 578 | `--mx-tools` allowlist and its enforcement surfaces | changing which tools a worker may call |
 | `src/lock/` | 698 | `mx lock`: a named, N-token advisory lock with a FIFO wait queue over `flock`ed slots under `.mx/locks/` | changing lock acquisition, release, or the `mx lock` surface |
-| `src/inbox/` | 1515 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor, path-safe channel names | changing worker reporting or cursor semantics |
-| `src/messages/` | 1522 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a read-only sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
+| `src/inbox/` | 2089 | worker `OUTBOX.jsonl` reader, result-line writer, persisted cursor, path-safe channel names | changing worker reporting or cursor semantics |
+| `src/messages/` | 1690 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a read-only sender's line in its own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
 | `src/feed/` | 799 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |
 | `src/objective.rs` | 220 | shared objective document: slug, `.mx/objectives/<slug>.md`, bounded brief text | changing how a team shares one goal |
-| `src/util/` | 1524 | slug, fnv1a, atomic write (mode-preserving), shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
-| `src/master.rs` | 435 | `mx master`: cross-project browser over the global store (`state_home()/projects`), grouped by the store key of each record's project root (resolved from its `dir`, so a `--directory` worker lands under its own project); `--list`/`--json` and a re-exec selector | adding or changing the master view |
-| `src/log.rs` | 339 | the project diagnostics log: `.mx/mx.log`, one line per event, 1 MiB rotation, `mx log` reader | adding a failure path that must survive the session, or changing the log format |
-| `tests/` | 8493 | fake tmux `PATH` shim (`common/mod.rs`), argv/JSON contract, end-to-end command tests (`lifecycle`, `team`, `policy`, `inbox`, `sanitize`, `install`, `mcp`, ...) | changing any argv, env var, launch flag, or JSON shape |
+| `src/util/` | 1914 | slug, fnv1a, atomic write (mode-preserving), shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
+| `src/master.rs` | 515 | `mx master`: cross-project browser over the global store (`state_home()/projects`), grouped by the store key of each record's project root (resolved from its `dir`, so a `--directory` worker lands under its own project); `--list`/`--json` and a re-exec selector | adding or changing the master view |
+| `src/log.rs` | 755 | the project diagnostics log: `.mx/mx.log`, one line per event, 1 MiB rotation, `mx log` reader | adding a failure path that must survive the session, or changing the log format |
+| `src/robustness.rs` | 305 | test-only robustness pass (`#![cfg(test)]`): worker-controlled channels fed malformed/oversized data must return without panicking or unbounded reads | changing hostile-input handling; exact error text is pinned by per-module tests |
+| `tests/` | 12259 | fake tmux `PATH` shim (`common/mod.rs`), argv/JSON contract, end-to-end command tests (`lifecycle`, `team`, `policy`, `inbox`, `sanitize`, `install`, `mcp`, ...) | changing any argv, env var, launch flag, or JSON shape |
 | `tools/mx-omp.ts`, `tools/mx-pi.ts` | - | extension templates embedded with `include_str!` | changing native OMP/Pi tools; keep `__MX_BIN__` semantics |
 
 Dependency shape: `util` and `term` are leaves; `help` and `skill` are leaves
@@ -212,7 +215,11 @@ repaint what did not change.
   a bounded recycle channel, and the next pass moves every record whose file is
   unchanged (stat-keyed: mtime nanos plus length) into the new list instead of
   re-reading and re-parsing it. A steady-state refresh over 1000 idle records
-  parses zero files; only touched or unknown files cost a parse. The price is
+  parses zero files; only touched or unknown files cost a parse. The helper is
+  supervised: a pass in flight past 10 s is declared wedged, logged, and
+  relaunched at once, and a dead helper is respawned at most once every 5 s
+  (logged once per incident), so a stuck scan degrades to a stale list rather
+  than a frozen dashboard. The price is
   retained memory: the stat memo keys on directory plus file name and costs 96
   bytes per record (192 kB at 2000 workers), and two record lists are resident
   between refreshes. Both are kept small on purpose — a `Worker` is 336 bytes
@@ -294,9 +301,15 @@ the previous dashboard produced no frame at all within 6 s.
   `MX_FEEDBACK_FILE`), never inside a project's `.mx`.
 - **Static help is the interface.** A missing flag is answered by `src/help/`
   help text, not by guessing from the parser. Update both together.
-- **Status transitions live only in `src/worker/`.** Persistable statuses:
-  `running`, `waiting`, `done`, `error`, `paused`, `killed`; `exited` is
-  synthesized by refresh when the session is gone or every pane is dead.
+- **Status transitions live only in `src/worker/`.** Persisted statuses:
+  `pending`, `running`, `waiting`, `done`, `error`, `paused`, `denied`,
+  `killed`; `exited` is synthesized by refresh when the session is gone or
+  every pane is dead, and is never persisted. Writes are judged by the frozen
+  SPEC-01 matrix (`registry::can_transition`): a status write may set only
+  `running`, `waiting`, `done`, `error`, `paused`, and may change the status
+  only from a live (`running`/`waiting`) worker — an identity write to a
+  settable target is a no-op; `pending` leaves only by approve/deny/sweep,
+  and `denied`/`killed` are absorbing for status writes.
 - **Every tmux call goes through `src/tmux/`**, and targets use exact matching
   (`=name`, `=name:`). `has_session` is true for a dead pane; `session_live`
   means a live harness.
@@ -366,7 +379,9 @@ the previous dashboard produced no frame at all within 6 s.
 - Socket resolution: `--socket` > `general.socket` > `MX_TMUX_SOCKET` >
   `mx-<dir>-<hash8>`. By default, one tmux server per project root.
 - Session names: `session_prefix` plus the first 36 slug characters, with a
-  `-<4 hex>` suffix when the slug was truncated or slugify fell back to `agent`.
+  `-<4 hex>` suffix when the slug was truncated or slugify fell back to `worker`
+  (a name that cannot be represented in ASCII; literally naming a worker
+  `worker` is not degenerate and gets no suffix).
 - Workers receive `MX_AGENT`, `MX_WORKER`, `MX_AGENT_SESSION`, `MX_ORCHESTRATOR`,
   `MX_PROJECT`, `MX_PARENT`, `MX_DEPTH`, `MX_BRIEF`, `MX_BIN`,
   `MX_TMUX_SOCKET` and `MX_TOOLS`. The environment is informational for the
@@ -393,8 +408,10 @@ Workers live in the tmux server, not in the `mx` process:
 | close the terminal | keeps running | yes |
 | reboot | gone | yes |
 
-`mx restore` recreates workers whose session vanished, parents first; it skips
-`done`/`killed`/`paused` records and leaves live sessions alone.
+`mx restore` recreates workers whose session vanished, parents first; only
+`running`/`waiting`/`exited` records may be auto-respawned (SPEC-01's Restore
+column) — `pending` waits for approve/deny/sweep and terminals stay skipped —
+and it leaves live sessions alone.
 `general.restore_on_start` runs it with the dashboard. Every lifecycle verb
 resolves the tmux socket recorded on the worker (`socket` empty means the
 pre-migration shared server), so older sessions stay killable and restartable
@@ -415,7 +432,13 @@ real harness.
 - `tests/` (one crate per file, shared `tests/common/mod.rs`) prepends a fake
   `tmux` script to PATH and asserts on the argv it logged. That log is the
   contract for spawn/restart/kill/send, MCP wiring, installs
-  and JSON output.
+  and JSON output. The fake's state is per tmux socket, not one shared file:
+  each `-L` socket gets its own session state file (seeded from the fixture on
+  first sight, with the legacy default-server file kept for socket-less
+  calls), `sockets`/`timeline.log` record which server each invocation
+  addressed, and per-verb failure knobs (`MX_FAKE_<VERB>_FAIL`,
+  `MX_FAKE_<VERB>_EXIT`, pane/tty/activity knobs) drive the error paths a
+  single happy-path script could not reach.
 - Dashboard tests include a terminal-injection test and a paint-diff test; keep
   both green when touching `src/tui/`, `src/term/` or
   `util::sanitize_terminal_text`. `paint` must emit nothing for an unchanged

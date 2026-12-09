@@ -10,8 +10,14 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - Global `--root`/`--socket` are parsed before the command; after a safe-listed command
   they are stripped from the tail. `--root=/dir` and `--socket=name` are accepted, and
   `mx tui` is on the safe list. A `--root=/x` inside a `--task` stays payload.
-- Exit codes: 0 on success; errors print `mx: ...` on stderr and exit 1. `mx worker
-  rm --purge` exits 1 with guidance.
+- Exit codes: 0 on success; errors print `mx: ...` on stderr and exit 1.
+  `mx worker rm --purge` exits 1 with guidance. Several commands also exit 1 after
+  producing their report, when the work it describes did not complete (the `mx
+  --help` index carries the table): `mx worker wait` on a timeout with workers
+  still pending, `mx worker broadcast` when nothing was delivered,
+  `mx worker spawn-team` on any partial team, `mx worker submit-result --fail`
+  once the failure is recorded, and `mx doctor` when it found problems.
+  `mx lock acquire NAME -- CMD` instead propagates CMD's own exit code.
 - The status channel `.mx/status/<stem>.status` is how a worker that cannot write
   its own record reports a status. `spawn` clears a leftover channel first, so a
   stale report is never merged into the new record. `mx worker list` and
@@ -20,8 +26,9 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   is no longer read as the name).
 - The legacy aliases (`mx list/open/send/capture/status/kill`) go through the same
   mx-tools gate as `mx worker ...`; `mx back` is gated as `navigate`. The caller is
-  identified by its tmux pane (`MX_TMUX_SOCKET` plus `TMUX_PANE`) before the
-  environment, so unsetting MX_AGENT/MX_WORKER does not lift the gate.
+  resolved by its controlling tty matched against tmux pane sessions (never by an
+  exported `TMUX_PANE`), before the environment, so unsetting
+  MX_AGENT/MX_WORKER does not lift the gate.
 - `MX_TOOLS` is not authoritative: the MCP server and the CLI gate read the policy
   from the host-side worker record.
 - `mx worker status NAME killed` is refused: `killed` is the record of a closed
@@ -33,8 +40,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   never writes `status`, and `mx worker wait` reports such a worker under
   `errors:` rather than blocking until the timeout.
 - The feedback box is one machine-wide file outside the mx-tools policy, so a
-  `--mx-tools none` worker can still `mx feedback report`. `mx feedback prune` is
-  the exception: it rewrites that file, so it is the orchestrator's alone.
+  `--mx-tools none` worker can still `mx feedback report`. Reading it back carries
+  the opposite gate (SEC-02): `mx feedback list`/`ls`, `path` and `prune` refuse a
+  caller resolved as a worker, so a worker may report into the box but never read
+  or erase what other projects filed.
 
 ## tmux and sessions
 
@@ -43,16 +52,28 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - `has_session` is true for a dead pane (`remain-on-exit` keeps output readable);
   `session_live` means a live harness. Every message path and the CLI `send` require
   `session_live`.
-- `window_activity` (the dashboard's preview clock) has one-second resolution and is
-  absent for a gone session; the preview re-reads on a one-in-four resync cadence so a
-  pane that wrote twice inside one second cannot stay stale.
+- There is no dashboard preview any more: attaching to a worker is the moment it
+  counts as read (`dashboard/actions.rs`: "The preview is gone"). The
+  `pane_activity` map (`#{window_activity}` per session) is still built by every
+  refresh pass from the same `list-panes -a` sweep and stored on `App`, but nothing
+  draws it: its one live use is a term of the dashboard's "unchanged" predicate
+  (feed, records and result heads are the others), so a changed stamp alone keeps
+  the refresh cadence fast. Health and idle derive from the `Pane.activity` of
+  that same sweep directly, not from this map. A session absent from the sweep
+  simply has no entry.
 - A record's on-disk name can differ from its filename, so the reuse memo keys on the
   directory and the file name and remembers the name it parsed, rather than assuming the
   filename is the worker name.
 - The unread badge costs one `stat` per channel per worker per refresh pass even when
-  nothing changed — 4000 `stat` calls, ~13 ms of the refresh thread, at 2000 workers.
-  That is the price of not reading every outbox on the 2 s path; it does not open a file
-  until the size changes.
+  nothing changed — 4000 `stat` calls at 2000 workers (measured ~13 ms when that
+  figure was taken; not re-measured on the current tree). That is the price of not
+  reading every outbox on the refresh path; it does not open a file until the size
+  changes.
+- The dashboard refresh thread is watched: a pass still in flight after 10 s is
+  declared wedged, logged, and relaunched at once instead of freezing the list, and
+  a dead helper thread is respawned at most once every 5 s, logged once per incident
+  (`dashboard/refresh.rs`). A slow pass therefore degrades to a stale list plus a
+  log line, never to a silently stuck dashboard.
 - `mx worker kill` closes the whole descendant subtree, deepest first; records stay as
   killed until `--forget`.
 - `mx worker kill` refuses a target whose subtree contains the caller: a worker that
@@ -79,21 +100,27 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 
 ## Boundaries and privileges
 
-- Caller identity is the tmux pane, not the environment. `worker::caller_identity`
-  reads the controlling pty from `/proc/self/stat`, maps it to a session with
+- Caller identity is the tmux pane, not the environment (SPEC-02:
+  `worker::resolve_caller` returns a `Caller`, never a bare `Option`).
+  It reads the controlling pty from `/proc/self/stat`, maps it to a session with
   `list-panes -a`, and only then matches a record. A worker that unsets
   `MX_AGENT`, `MX_WORKER`, `TMUX_PANE` and `MX_TMUX_SOCKET` therefore keeps its
   `--mx-tools` policy; the environment is consulted only for a process with no
-  controlling tty (pipes, non-Linux). Both the CLI gate and `mx mcp` use this
-  resolver. `MX_TMUX_SOCKET` only picks which server to ask: a pane is trusted
-  only when its tty is the caller's own, so exporting a sibling's `TMUX_PANE`
-  cannot borrow its identity. Residual: a process that fully detaches from its
-  pty (`setsid`) is indistinguishable from an orchestrator.
+  controlling tty (pipes, non-Linux), and a name claimed there counts only when a
+  record backs it. Both the CLI gate and `mx mcp` use this resolver.
+  `MX_TMUX_SOCKET` only picks which server to ask first: a pane is trusted only
+  when its tty is the caller's own, so exporting a sibling's `TMUX_PANE` cannot
+  borrow its identity. A pane whose record was deleted resolves to
+  `PaneWithoutRecord` and is restricted to no gated tools (never the
+  orchestrator). Residual, assumed by DEC-C: a process that fully detaches from
+  its pty (`setsid`) *and* drops the env claim is indistinguishable from an
+  orchestrator and is treated as one — but warned, never silently (see the trust
+  model in `docs/agent-tools.md`).
 - `restore`, `init`, `install` and `mcp install` have no MCP tool, so the
   policy map denies them to a restricted worker. `restore` is a spawn under
   another name and is gated as `spawn_worker`.
-- `util::atomic_write` keeps the target's mode. Nine provider-key files are the
-  reason: a rewrite must not turn a 0600 file into 0644.
+- `util::atomic_write` keeps the target's mode. Harness config files mx rewrites
+  can hold provider keys at 0600: a rewrite must not turn one into 0644.
 - `tmux::set_status_hint` assigns `status-right` (never `-a`, which grew it by
   one fragment per restart) and runs its text through `escape_status_text`: tmux
   expands `#(...)` in an option value, and the hint embeds a config-supplied
@@ -140,8 +167,14 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   under a worker's `sandbox/` tree: a worker could otherwise point
   `<dir>/sandbox` at another worker's channel. Host-owned paths are not
   checked, so relocating `.mx` with a symlink still works.
-  A cursor is an offset into an append-only file: a rewrite that keeps the
-  same length cannot be told apart and is out of contract.
+  A cursor is an offset into an append-only file, monotone within one
+  generation. A file replaced or truncated shorter than the stored offset is a
+  new generation: the read restarts at zero with a warning and the new cursor
+  primes over the monotone guard, instead of replaying the fresh file forever
+  (`--reset` takes the same generation-reset path). At `kill --forget` the
+  outbox cursor is seeded at EOF, so a respawn under the same name and directory
+  never replays its predecessor's lines. What still cannot be told apart is a
+  rewrite that keeps the same length: that stays out of contract.
 - The dashboard header appends the orchestrator name after its width
   accounting, so it is sanitized explicitly; every other row goes through
   `Line::push_data`. `wrap` measures indentation in characters, not bytes: a
@@ -149,13 +182,16 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 
 ## Text, slugs, records
 
-- `util::slugify` is ASCII-only (`日本語` becomes `agent`), so worker and tmux names must
-  stay Latin; filename and session-name derivation both rely on it.
+- `util::slugify` is ASCII-only (`日本語` becomes `worker`, the fallback), so worker
+  and tmux names must stay Latin; filename and session-name derivation both rely
+  on it, and a name that cannot be represented (it slugifies to the fallback
+  without being literally `worker`, or it truncates) gets a `-<4 hex>` session
+  suffix so two such names cannot share one session.
 - Anything rendered from a record or config passes through
   `util::sanitize_terminal_text` / `display_safe`; `clip` and `display_width` share one
   cluster walk (emoji, ZWJ, flags).
 - Placeholders: `{name} {task} {dir} {root} {session} {orchestrator} {parent} {brief}
-  {home} {uid} {runtime} {objective} {model}`.
+  {home} {uid} {runtime} {objective} {objective_text} {model}`.
   `{model}` is expanded only in `model_args`; elsewhere it stays literal so a task
   text cannot leak it. `{uid}` is the effective uid and `{runtime}` is
   `XDG_RUNTIME_DIR`. `{objective}` is the shared objective slug, empty for a worker
