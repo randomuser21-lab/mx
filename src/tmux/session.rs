@@ -242,6 +242,35 @@ impl Tmux {
         ]);
     }
 
+    /// Escape a return key for tmux's command parser. A bare `;` in the
+    /// `bind-key` argv is read as a command separator, not as the key: on
+    /// tmux 3.8 `bind-key -T prefix ';' run-shell ...` fails with "too few
+    /// arguments" and binds nothing, and even `C-;` is split into the
+    /// unknown key `C-`. `\;` is the literal key in both shapes. Config
+    /// loading refuses `;` outright; this keeps any other caller (the
+    /// dashboard binds through the same helper) from ever handing tmux a
+    /// separator as a key.
+    fn escape_return_key(key: &str) -> String {
+        key.replace(';', "\\;")
+    }
+
+    /// The value to store in `@mx_return`. The binding fires
+    /// `run-shell "tmux switch-client -t =#{@mx_return}"`: tmux expands the
+    /// option into that string and hands it to `/bin/sh -c`, so a stored
+    /// `evil;touch pwned;#` used to become two shell commands (probed on
+    /// tmux 3.8: the marker file was created). Storing the shell-quoted
+    /// name makes the expansion a single literal shell word whatever the
+    /// name carries (`;`, `#`, spaces, quotes, `$(...)`); a plain safe
+    /// name such as `work` quotes to itself, so ordinary sessions are
+    /// untouched.
+    fn return_target_value(orchestrator: &str) -> String {
+        if orchestrator.is_empty() {
+            String::new()
+        } else {
+            crate::util::shell_quote(orchestrator)
+        }
+    }
+
     /// The `bind-key` argv that makes the prefix key jump to the pressing
     /// session's own `@mx_return` target. `run-shell` expands `#{@mx_return}`
     /// at press time (a `switch-client -t` argument does not), and the child
@@ -251,7 +280,7 @@ impl Tmux {
             "bind-key".to_string(),
             "-T".to_string(),
             "prefix".to_string(),
-            key.to_string(),
+            Self::escape_return_key(key),
             "run-shell".to_string(),
             "tmux switch-client -t =#{@mx_return}".to_string(),
         ]
@@ -260,7 +289,8 @@ impl Tmux {
     /// Record one session's return target (best effort).
     fn set_return_target(&self, session: &str, orchestrator: &str) {
         let target = format!("={session}:");
-        let _ = self.run(["set-option", "-t", &target, "@mx_return", orchestrator]);
+        let value = Self::return_target_value(orchestrator);
+        let _ = self.run(["set-option", "-t", &target, "@mx_return", &value]);
     }
 
     pub(crate) fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
@@ -373,7 +403,7 @@ impl Tmux {
                 "-t".to_string(),
                 target.clone(),
                 "@mx_return".to_string(),
-                orchestrator.to_string(),
+                Self::return_target_value(orchestrator),
             ]);
             commands.push(Self::return_key_argv(key));
         }
@@ -421,5 +451,62 @@ impl Tmux {
         } else {
             Err(stderr_of(&out))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tmux;
+
+    #[test]
+    fn return_key_argv_leaves_an_ordinary_key_untouched() {
+        assert_eq!(
+            Tmux::return_key_argv("O"),
+            [
+                "bind-key",
+                "-T",
+                "prefix",
+                "O",
+                "run-shell",
+                "tmux switch-client -t =#{@mx_return}",
+            ]
+        );
+        assert_eq!(Tmux::escape_return_key("C-o"), "C-o");
+    }
+
+    /// TM-01 (BASE-02 probe, tmux 3.8): a bare `;` key token is a tmux
+    /// command separator, so it must reach `bind-key` escaped as `\;`
+    /// (and as `C-\;` inside a modified key), never as a bare `;` element.
+    #[test]
+    fn return_key_argv_escapes_the_tmux_command_separator() {
+        assert_eq!(Tmux::escape_return_key(";"), "\\;");
+        assert_eq!(Tmux::escape_return_key("C-;"), "C-\\;");
+        let argv = Tmux::return_key_argv(";");
+        assert_eq!(argv[3], "\\;");
+        assert!(
+            !argv.iter().any(|arg| arg == ";"),
+            "a bare separator survived: {argv:?}"
+        );
+    }
+
+    /// TM-01 (BASE-02 probe): the orchestrator name is expanded into a
+    /// `run-shell` `/bin/sh -c` string at press time, so `@mx_return` must
+    /// hold the shell-quoted name. A safe name stays verbatim (the argv
+    /// contract other tests pin), a payload becomes one literal word, and
+    /// embedded single quotes are re-escaped the POSIX way.
+    #[test]
+    fn return_target_value_shell_quotes_the_orchestrator_name() {
+        assert_eq!(Tmux::return_target_value("work"), "work");
+        assert_eq!(Tmux::return_target_value(""), "");
+        assert_eq!(
+            Tmux::return_target_value("evil;touch pwned;#"),
+            "'evil;touch pwned;#'".to_string()
+        );
+        assert_eq!(Tmux::return_target_value("my work"), "'my work'");
+        assert_eq!(
+            Tmux::return_target_value("it's;touch pwned;#"),
+            "'it'\\''s;touch pwned;#'"
+        );
+        assert_eq!(Tmux::return_target_value(";"), "';'");
     }
 }

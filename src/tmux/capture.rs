@@ -1,5 +1,6 @@
 use super::PaneInfo;
 use super::Tmux;
+use super::run::stderr_of;
 
 impl Tmux {
     pub(crate) fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
@@ -9,20 +10,54 @@ impl Tmux {
         // The primary screen and the alternate screen each hold content the
         // other may lack: a full-screen harness paints the alternate while the
         // primary is blank, and tmux 3.8 returns an empty grid for `-a` on some
-        // harnesses while the primary still has the visible text. Probe both and
-        // keep the one with more content, so the choice no longer hinges on a
-        // version guess (the old code only skipped `-a` on exactly 3.8).
-        let plain = self.run(["capture-pane", "-p", "-J", "-t", &target, "-S", &start])?;
-        let plain_text = String::from_utf8_lossy(&plain.stdout).to_string();
-        let alternate = self.run(["capture-pane", "-p", "-J", "-t", &target, "-a"])?;
-        let alternate_text = String::from_utf8_lossy(&alternate.stdout).to_string();
-        // Prefer the primary visible screen (the final output read_worker/capture
-        // exist to surface); only fall back to the alternate screen when the
-        // primary is empty.
-        if plain_text.trim().is_empty() {
-            Ok(alternate_text)
+        // harnesses while the primary still has the visible text. Probe both
+        // regardless of version (the old code only skipped `-a` on exactly
+        // 3.8), then let `choose_capture` decide: non-empty plain content
+        // wins, the alternate is only the fallback for a blank primary, and
+        // an error surfaces only when both probes fail.
+        let plain =
+            self.capture_probe(vec!["capture-pane", "-p", "-J", "-t", &target, "-S", &start]);
+        let alternate = self.capture_probe(vec!["capture-pane", "-p", "-J", "-t", &target, "-a"]);
+        Self::choose_capture(plain, alternate)
+    }
+
+    /// One `capture-pane` probe as text-or-error: a spawn failure and a
+    /// non-zero exit (no such session, no alternate screen) are both errors
+    /// for this probe, so the caller can fall back to the other screen
+    /// instead of mistaking a failed capture for an empty pane.
+    fn capture_probe(&self, args: Vec<&str>) -> Result<String, String> {
+        let out = self.run(args)?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
         } else {
-            Ok(plain_text)
+            let err = stderr_of(&out);
+            Err(if err.is_empty() {
+                "capture-pane failed".to_string()
+            } else {
+                err
+            })
+        }
+    }
+
+    /// TM-02: pick between the two probes. Non-empty plain content always
+    /// wins, even when the alternate probe failed. A blank (but successful)
+    /// plain capture falls back to the alternate, and its error only
+    /// surfaces when the plain probe failed too, in which case the first
+    /// (plain) error is propagated.
+    fn choose_capture(
+        plain: Result<String, String>,
+        alternate: Result<String, String>,
+    ) -> Result<String, String> {
+        match plain {
+            Ok(text) if !text.trim().is_empty() => Ok(text),
+            Ok(text) => match alternate {
+                Ok(alternate_text) => Ok(alternate_text),
+                Err(_) => Ok(text),
+            },
+            Err(first) => match alternate {
+                Ok(alternate_text) => Ok(alternate_text),
+                Err(_) => Err(first),
+            },
         }
     }
 
@@ -138,5 +173,58 @@ impl Tmux {
                 })
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tmux;
+
+    /// TM-02: plain content wins over a different alternate, and a failed
+    /// alternate probe must not discard a good plain capture.
+    #[test]
+    fn capture_choice_prefers_non_empty_plain() {
+        assert_eq!(
+            Tmux::choose_capture(Ok("plain".to_string()), Ok("alternate".to_string())),
+            Ok("plain".to_string())
+        );
+        assert_eq!(
+            Tmux::choose_capture(Ok("plain".to_string()), Err("no alternate".to_string())),
+            Ok("plain".to_string())
+        );
+    }
+
+    /// TM-02: a blank plain capture falls back to the alternate, and a
+    /// failed plain probe is rescued by a good alternate.
+    #[test]
+    fn capture_choice_falls_back_to_the_alternate_screen() {
+        assert_eq!(
+            Tmux::choose_capture(Ok("  \n".to_string()), Ok("alternate".to_string())),
+            Ok("alternate".to_string())
+        );
+        assert_eq!(
+            Tmux::choose_capture(Err("plain boom".to_string()), Ok("alternate".to_string())),
+            Ok("alternate".to_string())
+        );
+        // A successful blank plain capture stays a successful empty
+        // capture even when `-a` is unsupported on this pane.
+        assert_eq!(
+            Tmux::choose_capture(Ok(String::new()), Err("no alternate screen".to_string())),
+            Ok(String::new())
+        );
+    }
+
+    /// TM-02: only when both probes fail is there an error, and it is the
+    /// first (plain) one.
+    #[test]
+    fn capture_choice_errors_only_when_both_probes_fail() {
+        assert_eq!(
+            Tmux::choose_capture(Err("plain boom".to_string()), Err("alternate boom".to_string())),
+            Err("plain boom".to_string())
+        );
+        assert_eq!(
+            Tmux::choose_capture(Err("plain boom".to_string()), Ok(String::new())),
+            Ok(String::new())
+        );
     }
 }
