@@ -267,7 +267,7 @@ fn list_json_reports_has_outbox() {
 /// A killed worker keeps its record, so a late collection still works — the
 /// scenario the cursor exists for.
 #[test]
-fn inbox_reads_a_killed_worker_and_forget_drops_the_cursor() {
+fn inbox_reads_a_killed_worker_and_forget_seeds_the_cursor_at_eof() {
     let p = Project::new("inbox-killed");
     write_config(&p.dir);
     spawn_one(&p, "gone");
@@ -288,8 +288,10 @@ fn inbox_reads_a_killed_worker_and_forget_drops_the_cursor() {
     assert_eq!(cursors(&p), 1);
     let (ok, _, err) = p.run(&["worker", "kill", "gone", "--forget"]);
     assert!(ok, "{err}");
-    // The record and its cursor are both gone; the outbox file is untouched.
-    assert_eq!(cursors(&p), 0);
+    // LC-07: the record is gone, the outbox file is kept untouched in the
+    // user-visible sandbox, and the cursor is seeded at its EOF (one cursor
+    // file remains) so a same-name successor cannot replay these lines.
+    assert_eq!(cursors(&p), 1);
     assert!(p.dir.join("sandbox/gone/OUTBOX.jsonl").is_file());
     let (ok, _, err) = p.run(&["worker", "inbox", "gone"]);
     assert!(!ok);

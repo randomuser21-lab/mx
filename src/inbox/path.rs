@@ -5,8 +5,20 @@
 //! safe component is replaced by the registry's derived file stem: unique per
 //! name and free of separators, so the inbox and `submit-result` cannot read or
 //! write outside the worker's directory.
+//!
+//! Incarnation policy (LC-07): `sandbox/` is the worker's user-visible
+//! workspace, so mx never truncates, moves or deletes this file -- it stays
+//! on disk for inspection after a forget, predecessor results and all. The
+//! incarnation bound is the persisted cursor instead: at forget time it is
+//! seeded at this file's EOF (`Cursor::forget_incarnation` in `cursor.rs`,
+//! fed by [`outbox_eof`]), so a respawn under the same name and directory
+//! reads an empty inbox and only ever returns lines its own incarnation
+//! appended. The bound is per name+directory: the cursor is keyed by name
+//! under the project root, and a successor in a different directory simply
+//! generation-resets past a stale offset against its own (shorter) file.
 
 use crate::registry::Worker;
+use crate::util::display_safe;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -58,4 +70,55 @@ pub(crate) fn has_outbox(worker: &Worker) -> bool {
         Ok(meta) => meta.file_type().is_file(),
         Err(_) => false,
     }
+}
+
+/// `(byte_offset, complete lines)` at this outbox's EOF, for seeding the
+/// incarnation cursor at forget time (LC-07; policy in the module doc).
+/// `None` means there is no outbox file to bound. A non-regular entry --
+/// the symlink `has_outbox` also refuses -- is an error rather than a seed
+/// through a link, and the line count streams in fixed chunks so a large
+/// outbox is never loaded whole to count it.
+pub(super) fn outbox_eof(worker: &Worker) -> Result<Option<(u64, u64)>, String> {
+    use std::io::Read as _;
+    let path = outbox_path(worker);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot stat {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            ))
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to seed an inbox cursor from the non-regular outbox {}",
+            display_safe(&path.display().to_string(), false)
+        ));
+    }
+    let mut file = fs::File::open(&path).map_err(|e| {
+        format!(
+            "cannot read {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    let mut lines: u64 = 0;
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = file.read(&mut buf).map_err(|e| {
+            format!(
+                "cannot read {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        lines += buf[..read].iter().filter(|b| **b == b'\n').count() as u64;
+    }
+    Ok(Some((meta.len(), lines)))
 }

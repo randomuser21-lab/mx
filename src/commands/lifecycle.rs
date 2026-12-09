@@ -9,6 +9,7 @@ use crate::registry::{self, Worker};
 use crate::tmux::{self, Tmux};
 use crate::util;
 use crate::worker;
+use std::collections::HashSet;
 use std::env;
 use std::path::Path;
 pub(crate) fn cmd_restore(root: &Path, cfg: &Config) -> Result<i32, String> {
@@ -145,6 +146,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     // as finished while its status is still running.
     let scoped = names.is_some() || !objective.trim().is_empty() || parent.is_some();
     let idle_settle = idle_settle.unwrap_or(!scoped);
+    let started = std::time::Instant::now();
     let report = worker::wait(
         root,
         &worker::WaitRequest {
@@ -157,7 +159,49 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     )?;
     // The report names workers and their statuses, both read from records.
     println!("{}", util::display_safe(&report, false));
+    // CLI-04 exit codes for `wait`: 0 when the wait completed -- every
+    // selected worker finished, or the wait ended early under the caller's
+    // own completion rule (an `--idle` settle, or a wedged pane reported
+    // under `errors:`). 1 when the deadline was reached with work still
+    // unfinished: the report's `pending:` or `pending_approval:` section
+    // is non-`none` at timeout. A wait that ends early can only carry a
+    // non-`none` pending section for idle-settled workers, which the
+    // caller opted into, so elapsed-vs-deadline is what separates
+    // "settled early" from "timed out still working". Errors from `wait`
+    // itself (unknown name, empty scope, tmux unavailable) exit 1 via
+    // `main`'s `Err` arm. There is no `--json` form to carry a completion
+    // field: `worker::wait` returns one text report shared with the MCP
+    // `wait_workers` tool, so a structured field needs that shared shape
+    // changed first (and its help page is the DOC wave's, not this code
+    // wave's). Sibling exits this aligns with, for the one code-side
+    // table: `broadcast` exits 1 when nothing was delivered, `spawn-team`
+    // exits 1 on any partial team, `submit-result --fail` exits 1 once
+    // the failure is recorded, and `doctor` exits 1 (via `Err`) when it
+    // found problems -- in every case a produced report must not read as
+    // success when the work it describes did not complete.
+    let timed_out = started.elapsed() >= std::time::Duration::from_secs(timeout.clamp(1, 120));
+    if timed_out && wait_report_unfinished(&report) {
+        return Ok(1);
+    }
     Ok(0)
+}
+
+/// Whether a `worker::wait` report still lists unfinished work: its
+/// `pending:` section (live or approval-pending workers) or its dedicated
+/// `pending_approval:` section is anything but `none`. The report format
+/// is `finished: .. . pending: .. . errors: .. . pending_approval: .. .
+/// statuses: ..`, owned by `worker::wait` in this crate; a section that
+/// does not parse reads as finished so an unknown future shape keeps the
+/// old exit code instead of inventing a failure.
+fn wait_report_unfinished(report: &str) -> bool {
+    let section = |key: &str, next: &str| -> Option<&str> {
+        let rest = report.split_once(key)?.1;
+        let end = rest.find(next).unwrap_or(rest.len());
+        Some(rest[..end].trim())
+    };
+    let unfinished = |value: Option<&str>| value.is_some_and(|v| !v.is_empty() && v != "none");
+    unfinished(section("pending: ", ". errors:"))
+        || unfinished(section("pending_approval: ", ". statuses:"))
 }
 
 pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
@@ -272,13 +316,6 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
 /// full of done sessions was a `kill --forget` loop, one process per worker;
 /// prune does the same kill+forget for every selected record in a single pass.
 ///
-/// It reuses [`worker::kill`] with `forget = true`, so the tmux argv, the
-/// descendant cascade and the Prime stop are byte for
-/// byte what `mx worker kill NAME --forget` already does - the fake-tmux log
-/// contract is unchanged. A worker already taken by an earlier cascade (a
-/// selected child of a selected parent) is a harmless no-op inside
-/// `worker::kill`.
-///
 /// Scope is the safe default: with no selector, only `done` workers are
 /// touched. `--failed` widens the set to the `error` workers (the status the
 /// registry stores for a failed run); `--done` makes the default explicit and
@@ -288,6 +325,17 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
 /// list, not just close panes. `--forget` is accepted so `prune --done
 /// --forget` reads the same as `kill NAME --forget`, but it changes nothing.
 /// `--dry-run` lists the set and removes nothing.
+///
+/// Revalidation (LC-06): the listing that selects the set is only a
+/// candidate list. Each removal goes through
+/// [`worker::kill_for_prune`], which re-lists the registry under the lock
+/// and re-checks status and `--parent` scope at kill time, so a worker
+/// restarted out of `done` since the listing is skipped, not pruned. There
+/// is no silent cascade: a descendant that is not itself in the selected
+/// set -- still living, or outside the `--parent` scope -- is excluded and
+/// named in the output (in the dry-run preview too, under its own heading),
+/// while a selected descendant is removed by its own step. The final
+/// counter is the number of records actually removed.
 pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     let mut done = false;
     let mut failed = false;
@@ -321,32 +369,94 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     }
     // Default scope is done only; --failed widens it to the error workers.
     let want_done = done || !failed;
-    // One snapshot for the whole prune: the same records feed the dry-run
-    // listing, the per-worker kill and the descendant walk inside it, so a
-    // large prune does not re-parse the registry once per removed worker.
+    let eligible = |w: &Worker| {
+        parent.as_ref().is_none_or(|p| &*w.parent == p.as_str())
+            && ((want_done && &*w.status == "done") || (failed && &*w.status == "error"))
+    };
+    // The candidate listing. It decides who prune *attempts*; each attempt
+    // revalidates under the lock (see `kill_for_prune`), so a stale entry
+    // here can only cost a skipped line, never a wrongful removal.
     let all = registry::list(root)?;
-    let selected: Vec<&str> = all
+    let selected: Vec<String> = all
         .iter()
-        .filter(|w| parent.as_ref().is_none_or(|p| &*w.parent == p.as_str()))
-        .filter(|w| (want_done && &*w.status == "done") || (failed && &*w.status == "error"))
-        .map(|w| &*w.name)
+        .filter(|w| eligible(w))
+        .map(|w| w.name.to_string())
         .collect();
     if selected.is_empty() {
         println!("no matching workers to prune");
         return Ok(0);
     }
+    let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
+    // Descendants a cascade would have taken but this prune will not: every
+    // descendant of a selected worker that is not itself selected. Computed
+    // once for the dry-run preview; the real run recomputes per worker at
+    // kill time and reports the same shape.
+    let skipped_descendants = |all: &[Worker]| -> Vec<(String, String)> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut skipped = Vec::new();
+        for name in &selected {
+            for descendant in worker::descendants_from(all, name) {
+                if !selected_set.contains(&*descendant.name) && seen.insert(descendant.name.to_string()) {
+                    skipped.push((descendant.name.to_string(), descendant.status.to_string()));
+                }
+            }
+        }
+        skipped
+    };
     if dry_run {
         println!("would prune {} worker(s):", selected.len());
         for name in &selected {
             println!("  {}", util::display_safe(name, false));
         }
+        let skipped = skipped_descendants(&all);
+        if !skipped.is_empty() {
+            println!("would skip {} descendant(s) not in the prune set:", skipped.len());
+            for (name, status) in &skipped {
+                println!(
+                    "  {} ({})",
+                    util::display_safe(name, false),
+                    util::display_safe(status, false)
+                );
+            }
+        }
         return Ok(0);
     }
     let mut removed = 0;
+    let mut skipped_seen: HashSet<String> = HashSet::new();
+    let mut skipped_report: Vec<(String, String)> = Vec::new();
+    let selected_names: HashSet<String> = selected.iter().cloned().collect();
     for name in &selected {
-        worker::kill_with_list(&all, root, tmux, name, true, false)?;
-        removed += 1;
-        println!("{} pruned", util::display_safe(name, false));
+        let outcome = worker::kill_for_prune(
+            root,
+            tmux,
+            name,
+            want_done,
+            failed,
+            parent.as_deref(),
+            &selected_names,
+        )?;
+        for (dname, dstatus) in outcome.excluded_descendants {
+            if skipped_seen.insert(dname.clone()) {
+                skipped_report.push((dname, dstatus));
+            }
+        }
+        if outcome.removed {
+            removed += 1;
+            println!("{} pruned", util::display_safe(name, false));
+        } else if let Some(reason) = outcome.skip_reason {
+            println!(
+                "skipped {}: {}",
+                util::display_safe(name, false),
+                util::display_safe(&reason, false)
+            );
+        }
+    }
+    for (name, status) in &skipped_report {
+        println!(
+            "skipped descendant {} ({}) -- not pruned",
+            util::display_safe(name, false),
+            util::display_safe(status, false)
+        );
     }
     println!("pruned {removed} worker(s)");
     Ok(0)

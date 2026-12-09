@@ -5,7 +5,7 @@
 //! the project state dir, and the opaque base64 value `--since` / `--json`
 //! exchange. `gc_cursors` reaps cursor files whose worker record is gone.
 
-use crate::registry::{self, Json};
+use crate::registry::{self, Json, Worker};
 use crate::util::{atomic_write, display_safe};
 use std::fs;
 use std::io::Read;
@@ -91,6 +91,33 @@ impl Cursor {
             byte_offset: field("offset").ok_or_else(|| failed("missing `offset`".to_string()))?,
             last_line: field("line").ok_or_else(|| failed("missing `line`".to_string()))?,
         })
+    }
+}
+
+impl Cursor {
+    /// Bound this incarnation at forget time (LC-07): seed the persisted
+    /// cursor at the outbox's EOF, so a successor spawned under the same
+    /// name and directory starts from an empty inbox instead of replaying
+    /// this incarnation's result lines. The outbox file itself is kept --
+    /// `sandbox/` is user-visible workspace mx does not truncate or delete
+    /// (policy in `path.rs`). With no outbox there is nothing to seed past,
+    /// so the cursor is dropped as before. A failure here aborts the forget
+    /// before the record is removed. Exposed as a `Cursor` associated
+    /// function because the cursor and the outbox are the two halves of one
+    /// channel incarnation, and the inbox module surface
+    /// (`crate::inbox::Cursor`) is already re-exported.
+    pub(crate) fn forget_incarnation(root: &Path, worker: &Worker) -> Result<(), String> {
+        match super::path::outbox_eof(worker)? {
+            Some((byte_offset, last_line)) => save_cursor_after_generation_reset(
+                root,
+                &cursor_path(root, &worker.name),
+                Cursor {
+                    byte_offset,
+                    last_line,
+                },
+            ),
+            None => remove_cursor(root, &worker.name),
+        }
     }
 }
 

@@ -352,7 +352,8 @@ fn a_scoped_wait_settles_on_idle_output_only_when_asked() {
     // Scoped by default means: only a reported status ends the wait. Both
     // panes are alive and quiet, which must not read as "finished".
     let (ok, out, err) = p.run(&["worker", "wait", "--objective", "wave", "--timeout", "1"]);
-    assert!(ok, "{err}");
+    // CLI-04: the deadline passed with both workers still running.
+    assert!(!ok, "a timed-out wait must exit non-zero: {err}\n{out}");
     assert!(pending_is(&out, &["one", "two"]), "{out}");
     assert!(!out.contains("(idle)"), "{out}");
 
@@ -384,7 +385,8 @@ fn a_named_wait_does_not_settle_on_idle_output_by_default() {
     // running must stay pending: reporting them finished invites an
     // orchestrator to launch the next wave on top of live workers.
     let (ok, out, err) = p.run(&["worker", "wait", "one", "two", "--timeout", "1"]);
-    assert!(ok, "{err}");
+    // CLI-04: the deadline passed with both workers still running.
+    assert!(!ok, "a timed-out wait must exit non-zero: {err}\n{out}");
     assert!(out.contains("finished: none"), "{out}");
     assert!(pending_is(&out, &["one", "two"]), "{out}");
     assert!(!out.contains("(idle)"), "{out}");

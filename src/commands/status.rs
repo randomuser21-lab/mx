@@ -166,6 +166,15 @@ fn check_artifact(value: &str) -> Result<String, String> {
 /// Two writes, in this order: the outbox line first, then the status. A
 /// status without a line would make `wait_workers` return a worker whose
 /// result a parent can never read.
+///
+/// Exit code (CLI-04): 0 when the recorded result is `--ok`, 1 when it is
+/// `--fail`/`--error`. The command itself succeeded in both cases -- the
+/// line is written and the status set before returning -- but the exit
+/// code reports the *task* outcome, aligned with the sibling commands:
+/// `broadcast` exits 1 when nothing was delivered, `spawn-team` exits 1
+/// on a partial team, `worker wait` exits 1 on timeout/incomplete, and
+/// `doctor` exits 1 (via `Err`) when it found problems. A caller that
+/// only checks `$?` must never read a failed task as a success.
 pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut name: Option<String> = None;
     let mut ok = true;
@@ -319,7 +328,9 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
         util::display_safe(&agent.status, false),
         util::display_safe(&path.display().to_string(), false)
     );
-    Ok(0)
+    // CLI-04: a recorded failure is a non-zero exit (see the fn doc), so
+    // the caller can branch on `$?` without parsing the line just printed.
+    Ok(i32::from(!ok))
 }
 /// Anything that has to fit on one JSONL line cannot carry a line break.
 fn fold_lines(text: &str) -> String {

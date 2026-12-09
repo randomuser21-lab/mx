@@ -620,6 +620,281 @@ fn prune_bulk_removes_done_and_failed_and_dry_run_removes_nothing() {
     );
 }
 
+/// LC-06: a done parent with a still-running child -- the dry-run lists
+/// only the workers the prune will really take (the done parent and the
+/// done child, each selected in its own right) and names the living
+/// descendant as skipped; the real run leaves that descendant alive and
+/// counts only the records actually removed.
+#[test]
+fn prune_excludes_and_names_a_living_descendant_of_a_done_parent() {
+    let p = Project::new("prune-tree");
+    write_config(&p.dir);
+    // A real parent with two children: one still running, one done. The
+    // parent itself reports done, so the default prune scope selects the
+    // done pair and must leave the running child (and its session) alone.
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "parent", "--task", "x"]);
+    assert!(ok, "{err}");
+    for name in ["child", "donekid"] {
+        let (ok, _, err) = p.run_env(
+            &["worker", "spawn", "--name", name, "--task", "x"],
+            &[("MX_AGENT", "parent")],
+        );
+        assert!(ok, "{err}");
+    }
+    for name in ["parent", "donekid"] {
+        let (ok, _, err) = p.run(&["worker", "status", name, "done"]);
+        assert!(ok, "{err}");
+    }
+    // Parent linkage by hand: a test runner under a real tty resolves the
+    // spawner by pane (SPEC-02) and ignores `MX_AGENT`, so the env-spawned
+    // children would be roots. The on-disk records are the fixture here.
+    for name in ["child", "donekid"] {
+        let record = fs::read_dir(p.dir.join(".mx/workers"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                fs::read_to_string(path).is_ok_and(|text| text.contains(&format!("\"name\": \"{name}\"")))
+            })
+            .expect("child record must exist");
+        let text = fs::read_to_string(&record).unwrap();
+        let text = text.replacen("\"parent\": \"\"", "\"parent\": \"parent\"", 1);
+        assert!(text.contains("\"parent\": \"parent\""), "{text}");
+        fs::write(&record, text).unwrap();
+    }
+
+    let (ok, out, err) = p.run(&["worker", "prune", "--dry-run"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("would prune 2 worker(s):"), "{out}");
+    // The would-prune list (before the skip heading) must not contain the
+    // living child; the skip section names it with its status.
+    let (affected, skipped) = out
+        .split_once("would skip")
+        .unwrap_or_else(|| panic!("dry-run must name skipped descendants: {out}"));
+    assert!(affected.contains("parent"), "{out}");
+    assert!(affected.contains("donekid"), "{out}");
+    assert!(!affected.contains("child"), "dry-run listed the living child as affected: {out}");
+    assert!(skipped.contains("child (running)"), "{out}");
+    // Nothing was removed by the preview.
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    for name in ["parent", "child", "donekid"] {
+        assert!(json.contains(&format!("\"name\":\"{name}\"")), "dry-run removed {name}: {json}");
+    }
+
+    let (ok, out, err) = p.run(&["worker", "prune"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("parent pruned"), "{out}");
+    assert!(out.contains("donekid pruned"), "{out}");
+    assert!(
+        out.contains("skipped descendant child (running)"),
+        "the living descendant was cascaded over silently: {out}"
+    );
+    // The counter is the real removal count: parent + donekid, no
+    // double-count of the selected descendant, no credit for `child`.
+    assert!(out.contains("pruned 2 worker(s)"), "{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"parent\""), "{json}");
+    assert!(!json.contains("\"name\":\"donekid\""), "{json}");
+    assert!(json.contains("\"name\":\"child\""), "prune took the living child: {json}");
+    // The living descendant's session was never closed.
+    let sessions = p.fake_sessions();
+    assert!(sessions.contains("mx-child"), "living descendant session closed: {sessions}");
+    assert!(!sessions.contains("mx-parent"), "{sessions}");
+}
+
+/// LC-08: forgetting a worker whose record file is corrupt must fail
+/// *before* anything is removed -- no lying `Ok`, the corrupt record stays
+/// for a human to fix, and the tmux session is still there.
+#[test]
+fn forget_on_a_corrupt_record_errors_before_removing_anything() {
+    let p = Project::new("forget-corrupt");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "broken", "--task", "x"]);
+    assert!(ok, "{err}");
+    let record = fs::read_dir(p.dir.join(".mx/workers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .expect("spawn must write a record");
+    fs::write(&record, "{not json").unwrap();
+
+    let (ok, out, err) = p.run(&["worker", "kill", "broken", "--forget"]);
+    assert!(!ok, "forget over a corrupt record must fail: {out} {err}");
+    assert!(err.contains("corrupt"), "{err}");
+    assert!(!out.contains("removed"), "a lying success was printed: {out}");
+    // Neither the record nor the session was touched.
+    assert_eq!(fs::read_to_string(&record).unwrap(), "{not json");
+    assert!(
+        p.fake_sessions().contains("mx-broken"),
+        "session orphaned behind a removed record: {}",
+        p.fake_sessions()
+    );
+}
+
+/// LC-08: the self-kill guard also covers the missing-record forget path
+/// (derived session, no record in the listing). A caller inside the
+/// missing target's subtree is refused there too, and `--force` overrides.
+/// (The caller==target shape never reaches `kill` from the CLI -- the
+/// policy gate already refuses a claimed identity with no record -- so
+/// this exercises the guard through a recorded descendant, the shape a
+/// dashboard or other direct caller of `worker::kill` can hit.)
+#[test]
+fn forget_without_a_record_still_refuses_the_callers_own_session() {
+    let p = Project::new("forget-self");
+    write_config(&p.dir);
+    for name in ["lead", "kid"] {
+        let (ok, _, err) = p.run(&["worker", "spawn", "--name", name, "--task", "x"]);
+        assert!(ok, "{err}");
+    }
+    // Link kid under lead on disk first (see the prune-tree test for why
+    // the env spawn cannot be relied on here), then delete lead's record
+    // so only the derived-session forget path remains for it.
+    let record_of = |name: &str| {
+        fs::read_dir(p.dir.join(".mx/workers"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                fs::read_to_string(path)
+                    .is_ok_and(|text| text.contains(&format!("\"name\": \"{name}\"")))
+            })
+            .unwrap_or_else(|| panic!("{name} record must exist"))
+    };
+    let kid = record_of("kid");
+    let text = fs::read_to_string(&kid).unwrap();
+    let text = text.replacen("\"parent\": \"\"", "\"parent\": \"lead\"", 1);
+    assert!(text.contains("\"parent\": \"lead\""), "{text}");
+    fs::write(&kid, text).unwrap();
+    fs::remove_file(record_of("lead")).unwrap();
+
+    let before = p.logged();
+    let (ok, _, err) = p.run_env(
+        &["worker", "kill", "lead", "--forget"],
+        &[("MX_WORKER", "kid")],
+    );
+    assert!(!ok, "a descendant must not forget its ancestor's derived session");
+    assert!(err.contains("refusing to close `lead`"), "{err}");
+    assert!(err.contains("kid"), "{err}");
+    assert_eq!(p.logged(), before, "{}", p.logged());
+    assert!(p.fake_sessions().contains("mx-lead"), "{}", p.fake_sessions());
+
+    let (ok, out, err) = p.run_env(
+        &["worker", "kill", "lead", "--forget", "--force"],
+        &[("MX_WORKER", "kid")],
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("lead removed"), "{out}");
+    assert!(!p.fake_sessions().contains("mx-lead"), "{}", p.fake_sessions());
+    assert!(p.fake_sessions().contains("mx-kid"), "{}", p.fake_sessions());
+}
+
+/// LC-07: submit, forget, respawn under the same name and directory -- the
+/// successor's inbox is empty (no replay of the predecessor), the kept
+/// outbox in `sandbox/` still holds the first life's line for inspection,
+/// and only the successor's own new line comes back.
+#[test]
+fn submit_forget_respawn_same_name_starts_with_an_empty_inbox() {
+    let p = Project::new("incarnation");
+    write_config(&p.dir);
+    spawn_one(&p, "phoenix");
+    let (ok, out, err) = p.run(&[
+        "worker", "submit-result", "phoenix", "--summary", "first life",
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("phoenix done"), "{out}");
+    let outbox = p.dir.join("sandbox/phoenix/OUTBOX.jsonl");
+    assert!(fs::read_to_string(&outbox).unwrap().contains("first life"));
+
+    let (ok, _, err) = p.run(&["worker", "kill", "phoenix", "--forget"]);
+    assert!(ok, "{err}");
+    // The forget bound the incarnation without deleting the sandbox file.
+    assert!(outbox.is_file(), "forget deleted the user-visible outbox");
+
+    spawn_one(&p, "phoenix");
+    let (ok, out, err) = p.run(&["worker", "inbox", "phoenix", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "successor replayed its predecessor: {out}");
+    assert!(!out.contains("first life"), "{out}");
+
+    let (ok, _, err) = p.run(&[
+        "worker", "submit-result", "phoenix", "--summary", "second life",
+    ]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["worker", "inbox", "phoenix", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+    assert!(out.contains("second life"), "{out}");
+    assert!(!out.contains("first life"), "{out}");
+}
+
+/// LC-08: kill clears the approval-deadline sidecar on both the plain and
+/// the forget path (a stale sidecar would sweep a later same-name pending
+/// incarnation by the dead one's deadline), and forget purges the status
+/// channel so no report can merge into a successor.
+#[test]
+fn kill_clears_the_approval_deadline_and_forget_purges_the_status_channel() {
+    let p = Project::new("kill-sidecars");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "pendingone", "--approve", "--approve-timeout", "60",
+        "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    let sidecar = tst02_sidecar(&p, "pendingone");
+    assert!(sidecar.is_file(), "pending spawn must write its deadline sidecar");
+    let record = fs::read_dir(p.dir.join(".mx/workers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .expect("pending spawn must write a record");
+    let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
+    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
+    fs::create_dir_all(channel.parent().unwrap()).unwrap();
+    fs::write(&channel, "done\n9999999999\n").unwrap();
+
+    let (ok, _, err) = p.run(&["worker", "kill", "pendingone", "--forget"]);
+    assert!(ok, "{err}");
+    assert!(!sidecar.exists(), "deadline sidecar survived --forget");
+    assert!(!channel.exists(), "status channel survived --forget");
+
+    // Plain kill (record kept, status `killed`) clears the sidecar too.
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "pendingtwo", "--approve", "--approve-timeout", "60",
+        "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let sidecar = tst02_sidecar(&p, "pendingtwo");
+    assert!(sidecar.is_file());
+    let (ok, _, err) = p.run(&["worker", "kill", "pendingtwo"]);
+    assert!(ok, "{err}");
+    assert!(!sidecar.exists(), "deadline sidecar survived a plain kill");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"name\":\"pendingtwo\""), "{json}");
+    assert!(json.contains("\"status\":\"killed\""), "{json}");
+}
+
+/// CLI-04: `mx worker wait` exits non-zero when it times out with a worker
+/// still running, and zero once that worker has actually finished.
+#[test]
+fn wait_timeout_exits_nonzero_and_a_finished_wait_exits_zero() {
+    let p = Project::new("wait-exit");
+    write_config(&p.dir);
+    spawn_one(&p, "slow");
+    let (ok, out, err) = p.run(&["worker", "wait", "slow", "--timeout", "1"]);
+    assert!(!ok, "a timed-out wait must exit non-zero: {err}\\n{out}");
+    assert!(out.contains("pending: slow"), "{out}");
+    assert!(out.contains("slow=running"), "{out}");
+
+    let (ok, _, err) = p.run(&["worker", "status", "slow", "done"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["worker", "wait", "slow", "--timeout", "5"]);
+    assert!(ok, "{err}\\n{out}");
+    assert!(out.contains("finished: slow"), "{out}");
+}
+
 /// The legacy spellings used to dispatch straight to `cmd_list/cmd_kill`, so a
 /// restricted worker could read and kill through them.
 /// `--root=/dir` was treated as an unknown command.
@@ -744,7 +1019,10 @@ fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
     });
     let (ok, out, err) = p.run(&["worker", "wait", "late", "--timeout", "20"]);
     handle.join().unwrap();
-    assert!(ok, "{err}");
+    // CLI-04: the late worker is still `waiting` at the deadline, so the
+    // wait now exits non-zero -- but the pin of this test is unchanged:
+    // the name appeared in time, so the error must not blame it unknown.
+    assert!(!ok, "a timed-out wait must exit non-zero: {err}\n{out}");
     assert!(!err.contains("unknown worker"), "{err}");
     assert!(out.contains("late"), "{out}");
 }
@@ -1206,7 +1484,9 @@ fn wait_reports_a_pending_worker_as_pending_approval_not_finished() {
     let started = std::time::Instant::now();
     let (ok, out, err) = p.run(&["worker", "wait", "migrate", "--timeout", "2"]);
     let elapsed = started.elapsed();
-    assert!(ok, "{err}\n{out}");
+    // CLI-04: the wait reached its deadline over an undecided worker, so
+    // the exit code is non-zero even though the report was produced.
+    assert!(!ok, "a timed-out wait must exit non-zero: {err}\n{out}");
     assert!(out.contains("finished: none"), "{out}");
     assert!(out.contains("pending: migrate"), "{out}");
     assert!(out.contains("pending_approval: migrate"), "{out}");
@@ -2638,7 +2918,11 @@ fn tst02_refresh_dead_pane_in_sweep_reads_exited() {
     let (ok, _, err) = p.run(&["worker", "status", "deadwait", "waiting"]);
     assert!(ok, "{err}");
     // Precondition: both sessions exist, so the sweep sees them present
-    // but dead — the `!pane_live` arm, not the absent-session arm.
+    // but dead — the `!pane_live` arm, not the absent-session arm. Written
+    // as a fixture instead of read back from the legacy `sessions` file:
+    // that file only exists when some earlier call in this process used
+    // the default tmux server, which a no-tty runner never does.
+    p.set_fake_sessions("mx-deadpane\nmx-deadwait\n");
     let sessions = p.fake_sessions();
     assert!(sessions.contains("mx-deadpane"), "{sessions}");
     assert!(sessions.contains("mx-deadwait"), "{sessions}");
