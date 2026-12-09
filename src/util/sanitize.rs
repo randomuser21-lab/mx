@@ -18,6 +18,20 @@ pub(crate) fn sanitize_terminal_text(input: &str) -> String {
     out
 }
 
+/// Bidirectional control characters: the embedding/override controls
+/// U+202A..=U+202E and the isolates U+2066..=U+2069. They are format
+/// characters (Cf), not C0/C1 controls, so `char::is_control` misses them,
+/// yet a terminal honours them: a U+202E in untrusted text reorders what
+/// follows on screen and can make one string look like another. Both
+/// sanitizer implementations (`sanitize_into` here and `SanitizedChars` in
+/// `width.rs`, the streaming twin behind `push_display`) route through this
+/// one predicate, so the "keep" test for a character cannot drift between
+/// the buffered and streaming walks. The legitimate directional marks
+/// U+200E/U+200F are not in these ranges and are kept.
+pub(super) fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Skip the body of an escape sequence whose leading `ESC` the caller already
 /// consumed. CSI (`ESC [`) runs to a final byte in `@..=~`; OSC (`ESC ]`) and
 /// DCS/SOS/PM/APC (`ESC P/^/_/X`) run to BEL or ST (`ESC \`). This is the one
@@ -76,8 +90,11 @@ fn sanitize_into(out: &mut String, input: &str, flatten_newlines: bool) {
             '\t' => out.push_str("    "),
             '\r' => {}
             // C1 controls (U+0080..U+009F) include the 8-bit CSI and are just
-            // as dangerous as their ESC equivalents.
-            c if !c.is_control() => out.push(c),
+            // as dangerous as their ESC equivalents. Bidi controls are not
+            // `is_control`, so they need their own exclusion (see
+            // `is_bidi_control`); the fast path above cannot leak them
+            // because they are non-ASCII and always take this slow walk.
+            c if !c.is_control() && !is_bidi_control(c) => out.push(c),
             _ => {}
         }
     }

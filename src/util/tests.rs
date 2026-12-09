@@ -108,6 +108,143 @@ fn sanitize_leaves_nothing_that_moves_the_cursor() {
     }
 }
 
+/// UT-01: the RFC 3339 parser validates the calendar, not just 1..=31.
+/// Expected seconds are frozen UTC values (computed independently of the
+/// Hinnant conversion under test), so a roll-over bug cannot pass by
+/// agreeing with itself.
+#[test]
+fn parse_rfc3339_validates_calendar_dates() {
+    let valid: &[(&str, u64)] = &[
+        ("2024-02-29", 1_709_164_800),
+        ("2000-02-29", 951_782_400),
+        ("2023-02-28", 1_677_542_400),
+        ("2023-04-30", 1_682_812_800),
+        ("2023-01-31", 1_675_123_200),
+        ("2023-12-31", 1_703_980_800),
+        ("2024-02-29T12:00:00Z", 1_709_208_000),
+        ("2023-02-28T00:00:00+01:00", 1_677_538_800),
+    ];
+    for (input, expected) in valid {
+        assert_eq!(
+            parse_rfc3339_secs(input),
+            Some(*expected),
+            "valid date {input:?}"
+        );
+    }
+    // Leap rule edges: divisible-by-400 leap, divisible-by-100 not leap,
+    // and every month's real length (30-day months reject the 31st).
+    let invalid: &[&str] = &[
+        "2023-02-29",
+        "2100-02-29",
+        "2023-02-31",
+        "2023-04-31",
+        "2023-06-31",
+        "2023-09-31",
+        "2023-11-31",
+        "2023-02-29T00:00:00Z",
+        "2023-04-31T23:59:59Z",
+        "2023-01-00",
+        "2023-01-32",
+    ];
+    for input in invalid {
+        assert_eq!(parse_rfc3339_secs(input), None, "impossible date {input:?}");
+    }
+}
+
+/// UT-03: bidi controls (U+202A..=U+202E, U+2066..=U+2069) are format
+/// characters, not `is_control`, so they used to survive both sanitizers
+/// and could visually reorder untrusted text. They must now be stripped
+/// by the buffered sanitizer and by the streaming `SanitizedChars` walk
+/// behind `push_display` alike.
+#[test]
+fn sanitize_strips_bidi_controls_everywhere() {
+    let bidi: Vec<char> = ('\u{202a}'..='\u{202e}')
+        .chain('\u{2066}'..='\u{2069}')
+        .collect();
+    assert_eq!(bidi.len(), 9);
+    for ch in &bidi {
+        let input = ch.to_string();
+        assert_eq!(sanitize_terminal_text(&input), "", "buffered kept {ch:?}");
+        assert_eq!(display_safe(&input, false), "", "display_safe kept {ch:?}");
+        assert_eq!(display_safe(&input, true), "", "keep-newlines kept {ch:?}");
+        let mut out = String::new();
+        let used = push_display(&mut out, &input, 100);
+        assert_eq!(out, "", "push_display kept {ch:?}");
+        assert_eq!(used, 0, "push_display charged width for {ch:?}");
+        assert_eq!(char_width(*ch), 0, "raw width charged for {ch:?}");
+    }
+    // The spoof shape: an override inside a word must not survive to
+    // reorder its tail on screen.
+    let hostile = "user\u{202e}txt\u{2066}safe";
+    assert_eq!(sanitize_terminal_text(hostile), "usertxtsafe");
+    assert_eq!(display_safe(hostile, false), "usertxtsafe");
+    let mut out = String::new();
+    push_display(&mut out, hostile, 100);
+    assert_eq!(out, "usertxtsafe");
+    // Scope pin: this strips the named bidi controls, not every format
+    // character — a ZWJ inside a word is legitimate cluster content and
+    // the buffered sanitizer keeps it (width handling folds it later).
+    assert_eq!(sanitize_terminal_text("a\u{200d}b"), "a\u{200d}b");
+}
+
+/// UT-02: frozen width fixtures for combining marks outside the old
+/// 0300..=036F / FE00..=FE0F list. Expectations are literal, wcwidth-style
+/// values (wcwidth/glibc `wcwidth` measure Mn/Me at 0, so base+mark is one
+/// column); they are deliberately NOT derived from the table under test,
+/// which is what stops this test from merely agreeing with itself.
+#[test]
+fn combining_marks_beyond_the_old_ranges_are_zero_width() {
+    let fixtures: &[(&str, usize)] = &[
+        ("e\u{0301}", 1),
+        ("a\u{20d0}", 1),
+        ("a\u{1dc0}", 1),
+        ("a\u{0483}", 1),
+        ("\u{05d0}\u{05b0}", 1),
+        ("\u{0627}\u{064b}", 1),
+        ("\u{0915}\u{094d}", 1),
+        ("\u{0e01}\u{0e31}", 1),
+        ("o\u{fe20}", 1),
+        ("a\u{e0100}", 1),
+        ("1\u{20e3}", 1),
+        ("a\u{0301}\u{20d0}b", 2),
+    ];
+    for (input, expected) in fixtures {
+        assert_eq!(display_width(input), *expected, "display_width({input:?})");
+    }
+    // VS16 still widens its base to emoji width, and an enclosing mark
+    // after it adds nothing: total 2, not 1 (sum of code points) or 3.
+    assert_eq!(display_width("#\u{fe0f}\u{20e3}"), 2);
+    assert_eq!(display_width("1\u{fe0f}\u{20e3}"), 2);
+    // Lone marks from the widened ranges measure 0, like U+0301 always did.
+    for ch in [
+        '\u{20d0}',
+        '\u{1dc0}',
+        '\u{0483}',
+        '\u{094d}',
+        '\u{fe20}',
+        '\u{e0100}',
+    ] {
+        assert_eq!(char_width(ch), 0, "char_width({ch:?})");
+    }
+    // Accepted residual, pinned so it is a decision and not an accident:
+    // Mc spacing marks (Devanagari vowel sign AA, U+093E) stay width 1 as
+    // their own cluster, matching glibc `wcwidth` for the lone code point.
+    assert_eq!(char_width('\u{093e}'), 1);
+    assert_eq!(display_width("\u{0915}\u{093e}"), 2);
+}
+
+/// UT-02 cluster consequence: a base and its marks clip together. At a
+/// 1-column budget the mark stays with its base instead of being left for
+/// the next row (or measured as a second column and dropped).
+#[test]
+fn combining_marks_clip_with_their_base() {
+    assert_eq!(clip("a\u{20d0}b", 1), "a\u{20d0}");
+    assert_eq!(clip("a\u{20d0}b", 2), "a\u{20d0}b");
+    assert_eq!(clip("e\u{0301}\u{1dc0}x", 1), "e\u{0301}\u{1dc0}");
+    assert_eq!(cluster_len("a\u{20d0}b"), "a\u{20d0}".len());
+    assert_eq!(cluster_len("e\u{0301}\u{1dc0}x"), "e\u{0301}\u{1dc0}".len());
+}
+
 #[test]
 fn shell_quote_escapes_single_quotes() {
     assert_eq!(shell_quote("it's"), "'it'\\''s'");
@@ -149,6 +286,11 @@ const TRICKY: &[&str] = &[
     "界",
     "🏳\u{fe0f}\u{200d}🌈",
     "👁\u{200d}🗨",
+    "a\u{20d0}b",
+    "e\u{0301}\u{1dc0}x",
+    "\u{0915}\u{094d}\u{0937}",
+    "1\u{fe0f}\u{20e3}",
+    "\u{0e01}\u{0e31}x",
 ];
 
 /// Slow reference: the original `Vec<char>` cluster walk, kept here so the
@@ -170,7 +312,10 @@ fn reference_cluster(chars: &[char], i: usize) -> (usize, usize) {
                 w = 2;
             }
             j += 1;
-        } else if next == 0xfe0e || (0x1f3fb..=0x1f3ff).contains(&next) {
+        } else if next == 0xfe0e
+            || (0x1f3fb..=0x1f3ff).contains(&next)
+            || super::width::is_combining_mark(next)
+        {
             j += 1;
         } else if next == 0x200d && j + 1 < chars.len() {
             let after = chars[j + 1];
