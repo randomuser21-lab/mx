@@ -341,18 +341,25 @@ fn opencode_spawn_writes_a_per_worker_config_and_passes_the_task_in_argv() {
     // `--prompt` prefix), and `Your first task:` exists only in this
     // template, never in the bare brief.
     let logged = p.logged();
+    // Since TST-01 the fake tmux logs argv shell-quoted (the whole launch
+    // command is one quoted chunk: embedded quotes become `'\''` and
+    // newlines become `\n`). Undo that quoting before matching the brief
+    // spans, or every assertion below looks for the pre-TST-01 raw format.
+    let normalized = logged
+        .replace("'\\''", "'")
+        .replace("\\n", "\n");
     let command = respawn_commands(&logged).pop().unwrap();
     assert!(command.contains("--prompt"), "{command}");
     assert!(!command.contains(" --model "), "{command}");
-    let brief_at = logged
+    let brief_at = normalized
         .find(&format!("--prompt 'You are mx worker oc working in {}.", p.dir.display()))
         .unwrap_or_else(|| panic!("brief not in --prompt argv: {logged}"));
-    let task_at = logged
+    let task_at = normalized
         .find(&format!("Your first task:\n{task}"))
         .unwrap_or_else(|| panic!("task not after the brief label: {logged}"));
     assert!(brief_at < task_at, "{logged}");
     assert!(
-        logged.contains(&format!("{task}' --session ses_mx-oc")),
+        normalized.contains(&format!("{task}' --session ses_mx-oc")),
         "{logged}"
     );
 
