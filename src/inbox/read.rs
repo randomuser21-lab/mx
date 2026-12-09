@@ -3,8 +3,28 @@
 //! Shared by the outbox (`read`) and the message log (`read_channel`): complete
 //! lines only, a malformed line survives as `"json":null`, an absent file is an
 //! empty read rather than an error, and `persist` moves the cursor file under
-//! the project lock. Delivery is at-least-once: only the cursor load and save
-//! are serialized, the scan itself runs lock-free.
+//! the project lock.
+//!
+//! Delivery contract (IN-02, assumed and documented - not exactly-once, and
+//! no ack-after-delivery protocol is layered on top):
+//!
+//! - Sequential consuming reads do not replay: a read that loads its cursor
+//!   after the previous read saved one sees only newer lines.
+//! - Concurrent consumers can both be handed the same lines. Only the cursor
+//!   load and save are serialized by the project lock; the scan itself runs
+//!   lock-free, so two readers that load the same cursor before either saves
+//!   both deliver the same lines. Consumers must tolerate duplicates - this
+//!   duplicate window is the at-least-once side of the contract.
+//! - The save-before-return window can lose lines. A persisting read saves
+//!   the advanced cursor *before* returning its `Outcome` to the caller, so
+//!   a process killed (or a caller that dies) between that save and the
+//!   caller acting on the lines has already moved the cursor past lines
+//!   nobody saw: the next read will not replay them. That is the price of
+//!   never replaying after a crash that happens *after* the caller did act,
+//!   and it is documented here rather than hidden behind an exactly-once
+//!   claim. Closing either window needs an ack-after-delivery protocol
+//!   (advance the cursor only once the caller confirms receipt), which the
+//!   pull-only inbox deliberately does not have.
 
 use crate::registry::{self, Json, Worker};
 use crate::util::display_safe;
@@ -37,13 +57,18 @@ pub(crate) fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Ou
 /// file under the project lock. `label` names the channel in the
 /// unreadable-cursor warning.
 ///
-/// Delivery is at-least-once: only the cursor load and save are serialized by
-/// the project lock, while the scan runs lock-free, so concurrent consumers can
-/// both read the same lines. The save is monotone (see `save_cursor`), so the
-/// persisted cursor never rewinds and a slow reader cannot cause a replay —
-/// except after a detected truncation/rotation, where the generation reset
-/// primes over the monotone guard (see `save_cursor_after_generation_reset`),
-/// so the fresh file is not replayed forever.
+/// Delivery is at-least-once for concurrent consumers and is *not*
+/// exactly-once: only the cursor load and save are serialized by the project
+/// lock, while the scan runs lock-free, so concurrent consumers can both
+/// load the same cursor and both read the same lines (see the module
+/// comment). The save is monotone (see `save_cursor`), so the persisted
+/// cursor never rewinds and a slow reader cannot cause a replay — except
+/// after a detected truncation/rotation, where the generation reset primes
+/// over the monotone guard (see `save_cursor_after_generation_reset`), so
+/// the fresh file is not replayed forever. When `persist` is set, that save
+/// happens before the `Outcome` is returned (the save-before-return window
+/// in the module comment): lines in a returned-but-never-acted-on outcome
+/// are not replayed by the next read.
 pub(crate) fn read_channel(
     root: &Path,
     read: &Path,

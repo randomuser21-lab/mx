@@ -468,10 +468,19 @@ fn cursor_encodes_as_opaque_base64() {
     assert!(Cursor::decode("").is_err());
 }
 
-/// The project lock serialises the read-modify-write of the cursor, so one
-/// of the two calls returns everything and the other returns nothing.
+/// Sequential (serialised) reads do not double-deliver: the first read
+/// saves its advanced cursor before returning, so a second read that loads
+/// after that save sees nothing new. This pins only the sequential half of
+/// the delivery contract (see the module comment in `read.rs`): it is NOT
+/// an exactly-once guarantee for concurrent consumers. The scan runs
+/// lock-free and only the cursor load/save are serialized, so two genuinely
+/// concurrent reads can both load the same cursor and both deliver the
+/// same lines (the documented at-least-once duplicate window), and the
+/// save-before-return window means a caller killed between the save and
+/// acting on the outcome loses those lines unseen. This test serialises
+/// the reads precisely so the sequential assertion stays deterministic.
 #[test]
-fn concurrent_reads_do_not_double_deliver() {
+fn sequential_reads_do_not_double_deliver() {
     let root = project("race");
     let w = worker(&root, "w");
     let mut expected = String::new();
@@ -479,18 +488,42 @@ fn concurrent_reads_do_not_double_deliver() {
         let _ = writeln!(expected, "{{\"n\":{n}}}");
     }
     append(&w, &expected);
-    // The scan is lock-free by design (only the cursor RMW is serialized),
-    // so two genuinely concurrent reads can both load the same cursor and
-    // both deliver the same lines. Serialise the two reads to make the
-    // exactly-once cursor advance deterministic: the second read must
-    // observe the cursor the first one saved and deliver nothing.
     let first = read_now(&root, &w).lines.len();
     let second = read_now(&root, &w).lines.len();
+    assert_eq!(first, 40, "the first sequential read delivers every line");
     assert_eq!(
-        first + second,
-        40,
-        "each line must be delivered exactly once ({first} + {second})"
+        second, 0,
+        "a sequential read after the cursor save must not replay"
     );
+    assert!(read_now(&root, &w).lines.is_empty());
+}
+
+/// The other half of the contract: reads that do not persist a cursor
+/// between them both deliver the same lines. Two concurrent consuming
+/// readers sit in exactly this shape for the duration of their lock-free
+/// scans - neither has saved yet - so duplicate delivery is possible by
+/// design and consumers must tolerate it (at-least-once, not exactly-once).
+#[test]
+fn reads_without_a_persisted_cursor_between_them_both_deliver() {
+    let root = project("dup-window");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n{\"n\":2}\n");
+    let peek = Options {
+        since: None,
+        reset: false,
+        persist: false,
+    };
+    let first = read(&root, &w, &peek).unwrap();
+    let second = read(&root, &w, &peek).unwrap();
+    assert_eq!(first.lines.len(), 2);
+    assert_eq!(second.lines.len(), 2, "the same lines are delivered twice");
+    assert_eq!(
+        first.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>(),
+        second.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+    );
+    // A peek never moved the stored cursor, so a consuming read still
+    // delivers the lines once, and only then is the cursor advanced.
+    assert_eq!(read_now(&root, &w).lines.len(), 2);
     assert!(read_now(&root, &w).lines.is_empty());
 }
 
@@ -671,4 +704,31 @@ fn append_refuses_a_symlinked_parent_directory() {
         .expect_err("a symlinked directory must not be appended through");
     assert!(err.contains("symlinked directory"), "{err}");
     assert!(!elsewhere.join("OUTBOX.jsonl").exists());
+}
+
+#[test]
+fn append_refuses_a_dangling_symlink_and_creates_nothing() {
+    let root = project("append-dangling");
+    let target = root.join("no-such-dir").join("target");
+    let link = root.join("OUTBOX.jsonl");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    // A `create(true)` open would follow the dangling link and create the
+    // target; `create_new`/`O_NOFOLLOW` must refuse and create nothing.
+    let err = append_line_path(&link, "{}").expect_err("a dangling symlink must not be appended to");
+    assert!(err.contains("not a regular file"), "{err}");
+    assert!(!target.exists(), "the link target must not be created");
+}
+
+#[test]
+fn append_creates_a_channel_then_appends_to_the_existing_file() {
+    let root = project("append-create");
+    let path = root.join("sub").join("OUTBOX.jsonl");
+    // First append creates the parent and the file (`create_new` path);
+    // second append reopens the existing regular file (`O_NOFOLLOW` path).
+    append_line_path(&path, "{\"n\":1}").unwrap();
+    append_line_path(&path, "{\"n\":2}").unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "{\"n\":1}\n{\"n\":2}\n"
+    );
 }

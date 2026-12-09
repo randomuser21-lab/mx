@@ -35,45 +35,71 @@ pub(crate) fn atomic_write_durable(path: &Path, content: &str, durable: bool) ->
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     // A unique temp name keeps concurrent mx processes from writing the same
     // file. sync_all means a crash leaves either the old or the new state.
-    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_id()));
+    // The temp is created with `create_new` (O_EXCL): a symlink pre-planted
+    // at the guessed temp name is refused instead of followed and truncated
+    // by the old `create(true).truncate(true)`. A name collision (planted or
+    // merely unlucky, now that `random_id` carries 64 random bits plus a
+    // per-process counter) retries with a fresh name; any other open error
+    // is returned as before.
     let mode = fs::metadata(path).ok().map(|m| m.permissions());
-    let result = (|| -> std::io::Result<()> {
+    const MAX_ATTEMPTS: usize = 16;
+    let mut last_exists: Option<std::io::Error> = None;
+    for _attempt in 0..MAX_ATTEMPTS {
+        let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_id()));
         // Create the temp with the target's mode up front, so the common case
         // needs no follow-up `set_permissions` (the umask can still clear bits,
         // handled below only when the result actually differs).
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         if let Some(mode) = &mode {
             opts.mode(mode.mode());
         }
-        let mut file = opts.open(&tmp)?;
-        if let Some(mode) = &mode {
-            // A 0600 file (provider keys live in some of these) must not widen
-            // to 0644 just because mx rewrote it. Only correct the mode when the
-            // created file (after umask) actually differs from the target's.
-            let created = fs::metadata(&tmp)
-                .map_or(0, |m| m.permissions().mode());
-            if created & 0o7777 != mode.mode() & 0o7777 {
-                fs::set_permissions(&tmp, mode.clone())?;
+        let mut file = match opts.open(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_exists = Some(e);
+                continue;
             }
+            Err(e) => return Err(e),
+        };
+        let result = (|| -> std::io::Result<()> {
+            if let Some(mode) = &mode {
+                // A 0600 file (provider keys live in some of these) must not widen
+                // to 0644 just because mx rewrote it. Only correct the mode when the
+                // created file (after umask) actually differs from the target's.
+                let created = fs::metadata(&tmp)
+                    .map_or(0, |m| m.permissions().mode());
+                if created & 0o7777 != mode.mode() & 0o7777 {
+                    fs::set_permissions(&tmp, mode.clone())?;
+                }
+            }
+            file.write_all(content.as_bytes())?;
+            if durable {
+                file.sync_all()?;
+            }
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        file.write_all(content.as_bytes())?;
+        result?;
         if durable {
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result?;
-    if durable {
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
+            if let Some(parent) = path.parent() {
+                if let Ok(dir) = fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
             }
         }
+        return Ok(());
     }
-    Ok(())
+    Err(last_exists.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "cannot create a unique temp file next to {}",
+                display_safe(&path.display().to_string(), false)
+            ),
+        )
+    }))
 }
