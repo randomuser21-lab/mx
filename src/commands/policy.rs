@@ -145,8 +145,13 @@ pub(crate) fn enforce_worker_policy_for(
     // without a record and a claimed name with no record fall through to
     // the empty policy and are refused (SPEC-02 §4).
     if matches!(sub, "submit-result" | "submit_result" | "submit") {
+        // `effective` also covers a no-tty env claim a record backs
+        // (resolved as Worker via EnvFallback): a `none` worker reached
+        // that way must still be able to end (see the module comment).
+        if effective.is_some() {
+            return Ok(());
+        }
         match caller {
-            Caller::Worker { .. } if effective.is_some() => return Ok(()),
             Caller::Orchestrator | Caller::NoTty { env_name: None } => return Ok(()),
             _ => {}
         }
