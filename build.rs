@@ -4,6 +4,14 @@
 //! script composes from the Cargo version plus the commit count and short
 //! hash, so the number changes with every commit. Without git (an exported
 //! tarball or a vendored build) the Cargo version is used unchanged.
+//!
+//! The `.dirty` suffix marks a non-pristine worktree (`git status
+//! --porcelain`, untracked files included). Under the reproducible-builds
+//! convention, a valid `SOURCE_DATE_EPOCH` (a non-negative integer) drops
+//! that suffix: the version then depends only on the committed tree
+//! (base, count, hash), never on worktree state, so the same tree stamps
+//! the same version whenever and wherever it is built. The variable is
+//! declared with `rerun-if-env-changed` so toggling it restamps.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,20 +28,28 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let reproducible = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .is_some_and(|epoch| epoch >= 0);
     let base = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let version = match (
         git(&["rev-list", "--count", "HEAD"]),
         git(&["rev-parse", "--short=8", "HEAD"]),
     ) {
         (Some(count), Some(hash)) => {
-            let dirty = Command::new("git")
-                .args(["status", "--porcelain"])
-                .output()
-                .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
-            // `git status` is only consulted when this script runs, and it
-            // runs on HEAD/ref/index changes. The worktree index file is
-            // what `git add`/`commit`/`checkout` rewrite, so watching it (and
-            // declaring the source tree itself) keeps `.dirty` honest enough
+            // Untracked files count: `--porcelain` lists them, so any
+            // non-pristine tree is `.dirty` -- unless a valid
+            // SOURCE_DATE_EPOCH asks for a reproducible stamp (module docs).
+            let dirty = !reproducible
+                && Command::new("git")
+                    .args(["status", "--porcelain"])
+                    .output()
+                    .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
+            // `.dirty` is only recomputed when this script reruns. The
+            // watches below -- the source tree, HEAD and its ref, and the
+            // git index that `git add` rewrites -- keep the marker honest
             // for the common edit-build-review cycle.
             format!(
                 "{}+{}.{}{}",
@@ -71,6 +87,19 @@ fn main() {
             if candidate.exists() {
                 println!("cargo:rerun-if-changed={}", candidate.display());
             }
+        }
+        // `git add` (and `git rm`/`checkout`) rewrites the index, which is
+        // what flips this worktree between staged-clean and dirty without
+        // touching HEAD or any source file. `--git-path index` resolves
+        // it worktree-aware -- a linked worktree's index lives under
+        // `.git/worktrees/<name>/`, not in the main `.git/` -- and honours
+        // `GIT_INDEX_FILE`; fall back to `<git-dir>/index` if an older git
+        // lacks `--path-format`.
+        let index = git(&["rev-parse", "--path-format=absolute", "--git-path", "index"])
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("index"));
+        if index.exists() {
+            println!("cargo:rerun-if-changed={}", index.display());
         }
         // A commit moves the branch ref, not HEAD itself.
         if let Ok(head) = std::fs::read_to_string(dir.join("HEAD")) {
