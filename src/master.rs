@@ -287,9 +287,10 @@ fn interactive() -> Result<i32, String> {
     rebuild(&groups, &mut rows);
 
     let mut term = Terminal::new()?;
-    // Input is parsed incrementally: a key sequence split across two reads
-    // (ESC then `[A`) is buffered and reassembled instead of the lone ESC
-    // being taken for a bare-ESC quit.
+    // Input is parsed incrementally: a key sequence split across two
+    // reads (ESC then `[A`) is buffered and reassembled instead of the
+    // lone ESC being taken for a bare-ESC quit (TUI-03). A genuine lone
+    // Esc resolves through the parser's timeout flush on a wait tick.
     let mut parser = KeyParser::default();
     // Selection is tracked by identity, not index, so a rescan that reorders
     // rows keeps the cursor on the same project or worker.
@@ -363,14 +364,20 @@ fn interactive() -> Result<i32, String> {
             }
             painted = Some(frame);
 
-            if !term.wait_readable(std::time::Duration::from_millis(500)) {
-                continue;
+            // TUI-03/TUI-04 (minimal hook, see submit-result): a wait
+            // timeout still ticks the parser so a held lone ESC
+            // resolves, and a hung-up tty exits cleanly below instead
+            // of redrawing an empty diff forever.
+            let ready = term.wait_readable(std::time::Duration::from_millis(500));
+            let bytes = if ready { term.read_input() } else { Vec::new() };
+            if term.input_closed() {
+                return Ok(0);
             }
-            let bytes = term.read_input();
-            if bytes.is_empty() {
-                continue;
+            let mut keys = parser.push(&bytes);
+            if keys.is_empty() {
+                keys = parser.flush_expired();
             }
-            for k in parser.push(&bytes) {
+            for k in keys {
                 match k {
                     Key::Char('q') | Key::Esc => return Ok(0),
                     Key::Char('r') => {

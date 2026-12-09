@@ -7,7 +7,7 @@
 //! the crate reaches through `paint::*` is re-exported here.
 
 use super::{Frame, App, NewAgentForm, FORM_MIN_SIZE, BG_DIM, YELLOW, FAINT, RED, ACCENT, BOLD, MUTED, FG, Field, GREEN, LOG_LINES, tree_rows_filtered, objective_count, TreeRow, SEL_BG, unread_for, tree_rows, build_tree_index, Screen, shown_indices, BG_BAR, RESET, log_scrollable, BG_TOAST, BG_BOX, BLUE};
-pub(super) use crate::util::{display_width, human_age, shorten_path};
+pub(super) use crate::util::{cluster_len, display_width, human_age, shorten_path};
 use std::fmt::Write as _;
 
 mod forms;
@@ -301,13 +301,69 @@ impl Line {
         self.used += n;
     }
 
-    /// Move another row's content into this one. Used where a field is built
-    /// on its own budget and then positioned inside a wider row: handing over
-    /// the text and the column count keeps the accounting exact (re-parsing
+    /// Move another row's content into this one, clipped to this row's
+    /// remaining width (TUI-02). Used where a field is built on its own
+    /// budget and then positioned inside a wider row: handing over the
+    /// text and the column count keeps the accounting exact (re-parsing
     /// the styled text would miscount the escape bytes).
+    ///
+    /// The clip is the last line of defence for rows whose *prefix* can
+    /// eat the whole frame — a deep tree row at 48 columns, where the
+    /// guides alone exceed the width and the status word appended
+    /// afterwards used to push the row past the frame so the terminal
+    /// wrapped it. Whole `other` fits: handed over verbatim. Otherwise
+    /// the styled text is walked escape-by-escape and cluster-by-
+    /// cluster: an SGR sequence is only committed once the visible
+    /// cluster after it fits, so the clip never leaks a style whose
+    /// text was cut, and never splits a cluster (a VS16, a ZWJ join, a
+    /// flag pair) the way `push_display` itself would not.
     pub(super) fn append(&mut self, other: &Line) {
-        self.text.push_str(&other.text);
-        self.used += other.used;
+        let remaining = self.width.saturating_sub(self.used);
+        if remaining == 0 || other.used == 0 {
+            return;
+        }
+        if other.used <= remaining {
+            self.text.push_str(&other.text);
+            self.used += other.used;
+            return;
+        }
+        let mut used = 0usize;
+        let mut pending_escapes = String::new();
+        let mut rest = other.text.as_str();
+        while !rest.is_empty() && used < remaining {
+            if let Some(after) = rest.strip_prefix('\x1b') {
+                // Copy one escape sequence whole into the pending styles:
+                // CSI runs to its final byte (0x40..=0x7e); anything else
+                // is taken as a two-byte sequence. `Line` text only ever
+                // carries SGR CSI sequences, but the walk stays total.
+                let end = if let Some(csi) = after.strip_prefix('[') {
+                    let final_at = csi
+                        .find(|c: char| ('\x40'..='\x7e').contains(&c))
+                        .map_or(csi.len(), |i| i + csi[i..].chars().next().map_or(1, char::len_utf8));
+                    2 + final_at
+                } else {
+                    1 + after.chars().next().map_or(0, char::len_utf8)
+                };
+                pending_escapes.push_str(&rest[..end.min(rest.len())]);
+                rest = &rest[end.min(rest.len())..];
+                continue;
+            }
+            let cluster_len = cluster_len(rest);
+            if cluster_len == 0 {
+                break;
+            }
+            let cluster = &rest[..cluster_len];
+            let w = display_width(cluster);
+            if used + w > remaining {
+                break;
+            }
+            self.text.push_str(&pending_escapes);
+            pending_escapes.clear();
+            self.text.push_str(cluster);
+            used += w;
+            rest = &rest[cluster_len..];
+        }
+        self.used += used;
     }
 
     /// Fill the remaining columns with `bg`. A row handed to a wider one with

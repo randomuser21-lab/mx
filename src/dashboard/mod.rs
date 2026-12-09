@@ -74,7 +74,20 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
             }
             wait_for_input(&terminal, &app, &tick);
             let bytes = terminal.read_input();
-            if !bytes.is_empty() {
+            // TUI-04 (minimal hook, see submit-result): a hung-up tty
+            // leaves cleanly here (teardown below + `Drop` restore the
+            // terminal) instead of spinning on empty reads forever.
+            if terminal.input_closed() {
+                break Ok(0);
+            }
+            // TUI-03: a lone ESC held by the parser resolves on this
+            // tick once its timeout passes, even when the read itself
+            // was empty — `flush_expired` is a no-op otherwise.
+            let mut keys = parser.push(&bytes);
+            if keys.is_empty() {
+                keys = parser.flush_expired();
+            }
+            if !keys.is_empty() {
                 // Ctrl-C is a normal key: the parser yields Key::CtrlC and
                 // dispatch_key routes it per screen (quit in Browse, interrupt
                 // in a session, close an overlay). Intercepting it here would
@@ -86,7 +99,7 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
                 // spawn, or mutate anything on the way out, and the parser
                 // is reset so nothing it held can fire either. The loop's
                 // own `app.quit` check then leaves.
-                let quit = dispatch_batch(parser.push(&bytes), |key| {
+                let quit = dispatch_batch(keys, |key| {
                     let replaced = dispatch_key(&mut app, &root, tmux, &mut terminal, key);
                     if replaced {
                         tick.held_pass = 0;
@@ -282,8 +295,9 @@ mod tests {
         let quit = dispatch_batch(
             vec![Key::Char('q'), Key::Char('x'), Key::Char('j')],
             |key| {
+                let quit = key == Key::Char('q');
                 dispatched.push(key);
-                key == Key::Char('q')
+                quit
             },
         );
         assert!(quit);

@@ -101,6 +101,16 @@ impl Field {
         self.cursor += 1;
     }
 
+    /// Insert a whole pasted string at the cursor (TUI-03). The caller
+    /// has already sanitized it for this field (no control characters,
+    /// newlines only where the field is multi-line); this just keeps
+    /// `cursor` counting characters like every other edit.
+    fn insert_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.insert(ch);
+        }
+    }
+
     fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
@@ -317,6 +327,11 @@ pub(crate) enum Action {
     /// Forward this key to the selected worker's pane. Only produced while
     /// `App::input` is set; the dashboard owns the tmux call.
     Input(Key),
+    /// Forward a whole bracketed paste to the selected worker's pane as
+    /// text (never key-by-key, so a pasted newline stays one paste in
+    /// the pane instead of submitted fragments). Only produced while
+    /// `App::input` is set; the dashboard owns the tmux call.
+    InputPaste(String),
 }
 
 mod filter;

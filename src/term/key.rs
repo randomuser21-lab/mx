@@ -2,7 +2,7 @@
 //! split escape sequences, UTF-8 code points or bracketed-paste markers across
 //! reads) into [`Key`] events.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
     Char(char),
     Enter,
@@ -28,18 +28,50 @@ pub(crate) enum Key {
     /// Any other control byte: the preview forwards it as `C-x`, so a
     /// session can receive the keys a terminal would send.
     Ctrl(char),
+    /// A whole bracketed paste (`ESC[200~` … `ESC[201~`) as one event
+    /// (TUI-03). The bytes are data, never commands: routing it by mode
+    /// is the key handler's job — inserted into a text field, forwarded
+    /// to a typed-into session, or dropped on the browse screen so a
+    /// pasted `x`/`q`/`r` cannot fire. Invalid UTF-8 is lossy-decoded.
+    /// This variant is why `Key` is no longer `Copy`.
+    Paste(String),
     Unknown,
 }
+
+/// How long a lone `ESC` at the end of a read is held before
+/// [`KeyParser::flush_expired`] resolves it as the `Esc` key (TUI-03).
+/// A terminal sends a whole escape sequence in one write almost
+/// always, so a following read either completes the sequence within
+/// milliseconds or the `ESC` really was the key. The dashboard loop
+/// re-checks on every tick; the tick's own wait (≤1 s) bounds the
+/// worst-case `Esc` latency when nothing else arrives.
+pub(crate) const ESC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Default)]
 pub(crate) struct KeyParser {
     buf: Vec<u8>,
-    /// Inside a bracketed paste: drop every byte until ESC[201~. Bounded by
-    /// [`PASTE_MAX`], because a start marker whose end never arrives (a paste
-    /// cut by a suspend/resume) would otherwise mute the keyboard for good.
+    /// Inside a bracketed paste: gather every byte until ESC[201~ and
+    /// emit them as one [`Key::Paste`]. Bounded by [`PASTE_MAX`],
+    /// because a start marker whose end never arrives (a paste cut by
+    /// a suspend/resume) would otherwise mute the keyboard for good.
     pasting: bool,
-    /// Bytes dropped since the paste started, for that bound.
-    pasted: usize,
+    /// Bytes of the paste accumulated so far, emitted as one
+    /// [`Key::Paste`] at the end marker. Bounded with the in-flight
+    /// buffer by [`PASTE_MAX`].
+    paste_buf: Vec<u8>,
+    /// A bare `ESC O` held over from the previous read, with the same
+    /// one-read abandonment as the CSI guard (`held_csi`): a third
+    /// byte arriving in the next read completes the SS3 sequence, and
+    /// one that maps to nothing degrades to the literal bytes instead
+    /// of eating a user key as `Unknown` (TUI-03).
+    held_ss3: bool,
+    /// A lone `ESC` at the very end of the previous read, held until
+    /// the next read completes a split sequence or the shape of the
+    /// next byte proves it was the `Esc` key (or
+    /// [`KeyParser::flush_expired`] times it out). See [`ESC_TIMEOUT`].
+    held_esc: bool,
+    /// When the held lone `ESC` arrived, for the timeout.
+    esc_since: Option<std::time::Instant>,
     /// A bare `ESC[` held over from the previous read, waiting to see whether
     /// the next read completes a sequence split across reads (`ESC[` then `A`
     /// reassembling into `Up`). One read only: a stray introducer falls back
@@ -67,6 +99,31 @@ impl KeyParser {
         keys
     }
 
+    /// Resolve a held lone `ESC` whose timeout has elapsed into
+    /// [`Key::Esc`]. Loops call this on every tick where the read
+    /// produced nothing (the parser cannot wake itself — it only sees
+    /// bytes when the loop hands them over). CSI/SS3 introducers are
+    /// not flushed here: they carry the one-read abandonment instead,
+    /// because an `ESC[` with no following byte ever is not a complete
+    /// key the way a bare `ESC` is.
+    pub(crate) fn flush_expired(&mut self) -> Vec<Key> {
+        self.flush_expired_at(std::time::Instant::now())
+    }
+
+    fn flush_expired_at(&mut self, now: std::time::Instant) -> Vec<Key> {
+        if self.held_esc && self.buf.as_slice() == [0x1b] {
+            if let Some(since) = self.esc_since {
+                if now.duration_since(since) >= ESC_TIMEOUT {
+                    self.buf.clear();
+                    self.held_esc = false;
+                    self.esc_since = None;
+                    return vec![Key::Esc];
+                }
+            }
+        }
+        Vec::new()
+    }
+
     fn next_key(&mut self) -> Option<Result<Key, ()>> {
         if self.buf.is_empty() {
             return None;
@@ -88,12 +145,39 @@ impl KeyParser {
         if self.buf.starts_with(PASTE_START) {
             self.buf.drain(..PASTE_START.len());
             self.pasting = true;
+            self.paste_buf.clear();
             self.held_csi = false;
+            self.held_ss3 = false;
+            self.held_esc = false;
+            self.esc_since = None;
             return self.consume_paste();
         }
         let b = self.buf[0];
         if b == 0x1b {
             if self.buf.len() == 1 {
+                // A lone ESC at the end of a read (TUI-03): hold it
+                // rather than emitting `Esc` at once. The next read
+                // either completes a split sequence (`ESC` then `[A`
+                // is `Up`), proves the ESC was the key (any other byte
+                // degrades to `Esc` + that byte below), or the loop's
+                // timeout flush resolves it. Emitting at once made a
+                // split arrow read as `Esc`, `[`, `A` — in master that
+                // lone ESC was even documented as a quit.
+                if !self.held_esc {
+                    self.held_esc = true;
+                    self.esc_since = Some(std::time::Instant::now());
+                }
+                return None;
+            }
+            // A second byte arrived: the held ESC resolves by shape.
+            // `[`/`O` continue into their branches below; anything
+            // else was a bare Esc followed by a key (an Alt-modified
+            // key reaches the dashboard the same way it always has:
+            // `Esc` first, then the character).
+            let was_held = self.held_esc;
+            self.held_esc = false;
+            self.esc_since = None;
+            if was_held && self.buf[1] != b'[' && self.buf[1] != b'O' {
                 self.buf.remove(0);
                 return Some(Ok(Key::Esc));
             }
@@ -154,8 +238,12 @@ impl KeyParser {
             }
             if self.buf[1] == b'O' {
                 if self.buf.len() < 3 {
+                    // Hold for one read, like the CSI guard below: a
+                    // split `ESC O` + `A` reassembles into `Up`.
+                    self.held_ss3 = true;
                     return None;
                 }
+                let held = self.held_ss3;
                 let key = match self.buf[2] {
                     b'A' => Key::Up,
                     b'B' => Key::Down,
@@ -165,9 +253,20 @@ impl KeyParser {
                     b'F' => Key::End,
                     _ => Key::Unknown,
                 };
+                self.held_ss3 = false;
+                // A held sequence completing to nothing was a stray
+                // introducer, not a key: drop the ESC and re-parse the
+                // rest as literal bytes, so the byte that arrived in
+                // the next read (`q`) reaches the dashboard instead of
+                // being eaten as the sequence's terminator (TUI-03).
+                if held && matches!(key, Key::Unknown) {
+                    self.buf.remove(0);
+                    return self.next_key();
+                }
                 self.buf.drain(..3);
                 return Some(Ok(key));
             }
+            self.held_ss3 = false;
             self.buf.remove(0);
             return Some(Ok(Key::Esc));
         }
@@ -218,27 +317,39 @@ impl KeyParser {
         }
     }
 
-    /// Discard pasted bytes, keeping only a possible partial end marker so a
-    /// paste split across two reads is still recognised.
+    /// Accumulate pasted bytes until `ESC[201~`, then emit them as one
+    /// [`Key::Paste`]. Only a possible partial end marker is kept in
+    /// the buffer between reads, so a paste split across reads (marker
+    /// included) still terminates correctly. A paste that passes
+    /// [`PASTE_MAX`] with no end marker is abandoned whole — nothing is
+    /// emitted — so a paste cut by a suspend/resume cannot mute the
+    /// keyboard for good.
     fn consume_paste(&mut self) -> Option<Result<Key, ()>> {
         if let Some(pos) = find_bytes(&self.buf, PASTE_END) {
+            self.paste_buf.extend_from_slice(&self.buf[..pos]);
+            let content = std::mem::take(&mut self.paste_buf);
             self.buf.drain(..pos + PASTE_END.len());
             self.pasting = false;
-            self.pasted = 0;
-            return Some(Err(()));
-        }
-        self.pasted += self.buf.len();
-        if self.pasted >= PASTE_MAX {
-            self.buf.clear();
-            self.pasting = false;
-            self.pasted = 0;
-            return Some(Err(()));
+            if content.is_empty() {
+                return Some(Err(()));
+            }
+            return Some(Ok(Key::Paste(
+                String::from_utf8_lossy(&content).into_owned(),
+            )));
         }
         let keep = (1..PASTE_END.len())
             .rev()
             .find(|n| self.buf.len() >= *n && self.buf.ends_with(&PASTE_END[..*n]))
             .unwrap_or(0);
-        self.buf.drain(..self.buf.len() - keep);
+        let take = self.buf.len() - keep;
+        if self.paste_buf.len() + take >= PASTE_MAX {
+            self.buf.clear();
+            self.paste_buf.clear();
+            self.pasting = false;
+            return Some(Err(()));
+        }
+        self.paste_buf.extend_from_slice(&self.buf[..take]);
+        self.buf.drain(..take);
         None
     }
 }
@@ -306,11 +417,17 @@ mod tests {
     }
 
     #[test]
-    fn bracketed_paste_is_ignored_as_a_whole() {
+    fn bracketed_paste_is_one_event_as_a_whole() {
+        // TUI-03: the paste is emitted whole, as data. Routing (insert,
+        // forward, or drop on the browse screen) is the caller's job —
+        // what matters here is that its bytes never surface as keys.
         let mut p = KeyParser::default();
         assert!(p.push(b"\x1b[200~").is_empty());
         assert!(p.push(b"delete xXr q\nsecond line").is_empty());
-        assert!(p.push(b"\x1b[201~").is_empty());
+        assert_eq!(
+            p.push(b"\x1b[201~"),
+            vec![Key::Paste("delete xXr q\nsecond line".to_string())]
+        );
         // Normal keys after the paste still work.
         assert_eq!(p.push(b"j"), vec![Key::Char('j')]);
     }
@@ -320,7 +437,11 @@ mod tests {
         let mut p = KeyParser::default();
         assert!(p.push(b"\x1b[20").is_empty());
         assert!(p.push(b"0~rest\x1b[2").is_empty());
-        assert!(p.push(b"01~").is_empty());
+        // The content before the split end marker survives intact.
+        assert_eq!(
+            p.push(b"01~"),
+            vec![Key::Paste("rest".to_string())]
+        );
         assert_eq!(p.push(b"k"), vec![Key::Char('k')]);
     }
 
@@ -328,7 +449,9 @@ mod tests {
     fn paste_bytes_do_not_become_commands() {
         let mut p = KeyParser::default();
         let keys = p.push(b"\x1b[200~x X r d q\x1b[201~");
-        assert!(keys.is_empty());
+        assert_eq!(keys, vec![Key::Paste("x X r d q".to_string())]);
+        // An empty paste emits nothing at all.
+        assert!(p.push(b"\x1b[200~\x1b[201~").is_empty());
     }
 
     #[test]
@@ -391,5 +514,75 @@ mod tests {
         // the bound the parser gives up instead of dropping every keystroke.
         assert!(p.push(&vec![b'x'; PASTE_MAX]).is_empty());
         assert_eq!(p.push(b"q"), vec![Key::Char('q')]);
+    }
+
+    #[test]
+    fn a_ss3_split_across_reads_reassembles() {
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1bO").is_empty());
+        assert_eq!(p.push(b"A"), vec![Key::Up]);
+        // In one read it still parses as before.
+        assert_eq!(p.push(b"\x1bOH"), vec![Key::Home]);
+    }
+
+    #[test]
+    fn a_stray_ss3_introducer_does_not_swallow_the_next_key() {
+        // TUI-03, the SS3 twin of the CSI freeze: `ESC O` held from one
+        // read met the user's `q` in the next, and the old parser ate
+        // `q` as an unmapped SS3 terminator. One-read abandonment
+        // degrades it to the literal bytes instead.
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1bO").is_empty());
+        assert_eq!(p.push(b"q"), vec![Key::Char('O'), Key::Char('q')]);
+        // The same unknown SS3 in a *single* read keeps the old
+        // behaviour (one `Unknown`), exactly like a fresh CSI.
+        assert_eq!(p.push(b"\x1bOq"), vec![Key::Unknown]);
+        assert_eq!(p.push(b"q"), vec![Key::Char('q')]);
+    }
+
+    #[test]
+    fn a_lone_esc_at_the_end_of_a_read_is_held_not_emitted() {
+        // TUI-03: `ESC` ending a read may be the first byte of a
+        // sequence whose rest is in the next read.
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1b").is_empty());
+        assert_eq!(p.push(b"[A"), vec![Key::Up]);
+        assert!(p.push(b"\x1b").is_empty());
+        assert_eq!(p.push(b"OA"), vec![Key::Up]);
+        // A following ordinary byte proves the ESC was the key.
+        assert!(p.push(b"\x1b").is_empty());
+        assert_eq!(p.push(b"q"), vec![Key::Esc, Key::Char('q')]);
+    }
+
+    #[test]
+    fn a_held_lone_esc_times_out_into_esc() {
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1b").is_empty());
+        let since = p.esc_since.expect("held ESC carries a timestamp");
+        // Before the timeout the loop's tick must not flush it.
+        assert!(p.flush_expired_at(since).is_empty());
+        assert_eq!(
+            p.flush_expired_at(since + ESC_TIMEOUT),
+            vec![Key::Esc],
+            "at the timeout the held ESC resolves as Key::Esc"
+        );
+        // And it resolves once only.
+        assert!(p
+            .flush_expired_at(since + ESC_TIMEOUT * 4)
+            .is_empty());
+        // After the flush, a following `[A` is literal, not a sequence:
+        // that is the escape-time tradeoff, documented on ESC_TIMEOUT.
+        assert_eq!(p.push(b"[A"), vec![Key::Char('['), Key::Char('A')]);
+    }
+
+    #[test]
+    fn a_second_lone_esc_resolves_the_first() {
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1b").is_empty());
+        // The next byte is another ESC: the first resolves as Esc, the
+        // second is now the held one.
+        assert_eq!(p.push(b"\x1b"), vec![Key::Esc]);
+        let since = p.esc_since.expect("second ESC held afresh");
+        assert_eq!(p.flush_expired_at(since + ESC_TIMEOUT), vec![Key::Esc]);
     }
 }

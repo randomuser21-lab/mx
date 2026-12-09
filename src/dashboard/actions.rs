@@ -252,6 +252,25 @@ fn handle_action(
             app.screen = Screen::Log;
             ActionFlow::Continue
         }
+        Action::InputPaste(text) => {
+            // TUI-03 (minimal hook, see submit-result): one paste goes
+            // to the pane as text via `type_text` — multiline pastes
+            // travel as a single bracketed block, nothing is submitted.
+            let Some(worker) = app.workers.get(app.selected).cloned() else {
+                app.input = false;
+                return ActionFlow::Continue;
+            };
+            let target = crate::worker::tmux_for(&worker);
+            match target.type_text(&worker.session, &text) {
+                Ok(()) => {}
+                Err(e) => {
+                    log::error("dashboard input paste", &e);
+                    app.toast = Some((format!("paste: {e}"), now_secs()));
+                    app.input = false;
+                }
+            }
+            ActionFlow::Continue
+        }
         Action::Input(key) => {
             let Some(worker) = app.workers.get(app.selected).cloned() else {
                 app.input = false;

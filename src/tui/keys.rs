@@ -10,6 +10,37 @@ use crate::term::Key;
 /// notice would let Ctrl-S or Enter spawn from a prompt nobody can see.
 pub(crate) const FORM_MIN_SIZE: (usize, usize) = (50, 23);
 
+/// Longest paste a text field accepts, in characters (TUI-03). Fields
+/// are single-line prompts rendered clipped to the pane; the parser's
+/// 1 MiB paste bound is for forwarding whole pastes to a worker pane,
+/// not for a filter string. Truncating here also keeps `Field::insert`
+/// (one byte-index walk per character) bounded.
+const PASTE_FIELD_MAX_CHARS: usize = 4096;
+
+/// Sanitize a paste for insertion into a text field: control
+/// characters are dropped, a tab becomes one space, carriage
+/// returns are dropped
+/// (a CRLF paste reads as one line break, not two invisible moves),
+/// and a newline either survives (`allow_newline`, the multi-line
+/// task field) or becomes a space so single-line fields stay one
+/// line. The field's own rendering sanitizes again on the way out.
+fn paste_for_field(text: &str, allow_newline: bool) -> String {
+    text.chars()
+        .filter_map(|ch| {
+            if ch == '\n' {
+                Some(if allow_newline { '\n' } else { ' ' })
+            } else if ch == '\t' {
+                Some(' ')
+            } else if ch.is_control() {
+                None
+            } else {
+                Some(ch)
+            }
+        })
+        .take(PASTE_FIELD_MAX_CHARS)
+        .collect()
+}
+
 pub(crate) fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     let visible = app.size.0 >= 48 && app.size.1 >= 12;
     // The form is only drawn at or above `FORM_MIN_SIZE`; below it the painter
@@ -33,11 +64,18 @@ pub(crate) fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     // the dashboard keeps, so there is always a way out; CtrlC goes to the
     // session, where it usually interrupts the running job.
     if app.input {
-        if matches!(key, Key::Esc) {
-            app.input = false;
-            return None;
-        }
-        return Some(Action::Input(key));
+        // Typing mode (TUI-03): a paste is forwarded whole as text, so
+        // its newlines and command-looking bytes reach the session as
+        // one paste instead of being executed by the dashboard between
+        // characters. Esc still leaves typing mode and never forwards.
+        return match key {
+            Key::Esc => {
+                app.input = false;
+                None
+            }
+            Key::Paste(text) => Some(Action::InputPaste(text)),
+            other => Some(Action::Input(other)),
+        };
     }
     match app.screen {
         Screen::Browse => handle_browse_key(app, key),
@@ -63,6 +101,11 @@ pub(crate) fn handle_key(app: &mut App, key: Key) -> Option<Action> {
 /// live. The filter prompt must still be escapable on a tiny screen; q stays a
 /// quit so a wedged dashboard can always be left.
 fn handle_key_tiny(app: &mut App, key: Key) -> Option<Action> {
+    // A paste on a tiny screen inserts nowhere (the prompt it would
+    // edit is not drawn) and must not quit via a pasted `q` (TUI-03).
+    if matches!(key, Key::Paste(_)) {
+        return None;
+    }
     if app.filtering && matches!(key, Key::Esc | Key::CtrlC) {
         app.filtering = false;
         app.filter.clear_line();
@@ -90,6 +133,11 @@ fn handle_filter_key(app: &mut App, key: Key) {
             app.filter.clear_line();
         }
         Key::Char(ch) => app.filter.insert(ch),
+        // Pasting into the filter inserts as literal text (TUI-03):
+        // the old parser dropped the whole paste, so a pasted search
+        // term did nothing; a pasted `/` or `x` must never be re-read
+        // as a command either.
+        Key::Paste(text) => app.filter.insert_str(&paste_for_field(&text, false)),
         Key::Backspace => app.filter.backspace(),
         Key::Delete => app.filter.delete(),
         Key::Left => app.filter.left(),
@@ -107,6 +155,10 @@ fn handle_filter_key(app: &mut App, key: Key) {
 /// and the transitions into the overlays.
 fn handle_browse_key(app: &mut App, key: Key) -> Option<Action> {
     match key {
+        // On the browse screen a paste is dropped whole (TUI-03): its
+        // bytes are data for a field or a session, never commands —
+        // a pasted `x`, `r` or `q` must not kill, restart or quit.
+        Key::Paste(_) => None,
         Key::Char('q') | Key::CtrlC => Some(Action::Quit),
         Key::Char('i') => {
             if app.workers.get(app.selected).is_some() {
@@ -186,6 +238,9 @@ fn handle_confirm_key(
     action: fn(String) -> Action,
     enter_confirms: bool,
 ) -> Option<Action> {
+    // A paste never confirms (TUI-03): it reaches neither branch below
+    // (`Key::Paste` is neither `y` nor a dismiss key), so a pasted `y`
+    // cannot confirm a kill/restart/delete.
     let confirms =
         matches!(key, Key::Char('y' | 'Y')) || (enter_confirms && key == Key::Enter);
     if confirms {
@@ -275,8 +330,14 @@ fn new_form_key(
                 _ => return (None, true),
             };
             form.error = None;
+            let allow_newline = form.focus == 3;
             match key {
                 Key::Char(ch) => field.insert(ch),
+                // Pasting into the focused field inserts as literal
+                // text (TUI-03); the harness selector (focus 1) never
+                // reaches this arm — the field match above returns
+                // early for it — so a paste there is simply dropped.
+                Key::Paste(text) => field.insert_str(&paste_for_field(&text, allow_newline)),
                 Key::Backspace => field.backspace(),
                 Key::Delete => field.delete(),
                 Key::Left => field.left(),

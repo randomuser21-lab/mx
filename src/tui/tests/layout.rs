@@ -182,3 +182,37 @@ fn a_long_name_cannot_erase_the_status_word() {
         "a 60-character name pushed `running` off a 48-wide row"
     );
 }
+
+/// TUI-02: a deep tree chain at the minimum 48x12 size. The guides
+/// alone (`1 + 3*depth + …`) fill the frame from depth ~14, leaving no
+/// room for the name or the status word appended after them; the row
+/// must clip at the frame width instead of wrapping past it. Depth 0
+/// was the only shape the older tests exercised.
+#[test]
+fn a_deep_chain_at_48_cols_never_exceeds_the_frame() {
+    for depth in 0..=20usize {
+        let mut workers = Vec::new();
+        for i in 0..=depth {
+            let mut w = worker_named(&format!("w{i}"), "running");
+            w.parent = if i == 0 {
+                "".into()
+            } else {
+                format!("w{}", i - 1).into()
+            };
+            workers.push(w);
+        }
+        let mut app = filter_app(workers);
+        // Select the deepest worker so its row is in the visible window.
+        app.selected = depth;
+        let frame = compose(&app, 48, 12);
+        for row in 0..12 {
+            let plain = strip_escapes(frame.row(row));
+            let got = display_width(&plain);
+            assert!(
+                got <= 48,
+                "depth {depth} row {row} is {got} wide at 48 cols: {plain:?}"
+            );
+        }
+        assert_rows_exact(&app, &format!("deep chain depth {depth}"), 48, 12);
+    }
+}

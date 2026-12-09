@@ -29,7 +29,9 @@ fn key_name(key: crate::term::Key) -> Option<String> {
         Key::CtrlU => "C-u",
         Key::CtrlW => "C-w",
         Key::Ctrl(ch) => return Some(format!("C-{ch}")),
-        Key::Char(_) | Key::Unknown => return None,
+        // A paste travels as literal text (`type_text`), never as a
+        // key name.
+        Key::Char(_) | Key::Unknown | Key::Paste(_) => return None,
     };
     Some(name.to_string())
 }
@@ -136,6 +138,7 @@ impl Tmux {
         use crate::term::Key;
         let target = format!("={session}:");
         match key {
+            Key::Paste(text) => self.type_text(session, &text),
             Key::Char(ch) => {
                 let mut buf = [0u8; 4];
                 let text = ch.encode_utf8(&mut buf);
@@ -177,5 +180,6 @@ mod tests {
         // Printable characters travel as literal text, not as a key name.
         assert_eq!(key_name(Key::Char('a')), None);
         assert_eq!(key_name(Key::Unknown), None);
+        assert_eq!(key_name(Key::Paste("hello".to_string())), None);
     }
 }

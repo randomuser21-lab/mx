@@ -44,7 +44,7 @@ fn the_log_overlay_dismisses_without_quitting() {
     for key in [Key::Char('L'), Key::Esc, Key::Char('q'), Key::CtrlC] {
         let mut app = log_app(20, (80, 24));
         app.quit = false;
-        let action = handle_key(&mut app, key);
+        let action = handle_key(&mut app, key.clone());
         assert!(action.is_none(), "{key:?} returned an action");
         assert!(
             matches!(app.screen, Screen::Browse),
