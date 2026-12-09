@@ -29,10 +29,26 @@ const SPEC: HarnessSpec = HarnessSpec {
     // first launch and continues it on a restart: the id is stable per
     // worker, so a restart resumes the same conversation and re-sends the
     // task from these args (resume_args stays empty).
-    args: &["--prompt", "{task}", "--session", "ses_{session}"],
+    //
+    // The TUI has no system-prompt flag, so the brief rides in the same
+    // `--prompt` value, ahead of the task -- the free-pi precedent
+    // (brief + task as user text, `worker/session.rs`) without typing
+    // anything. It stays strictly per-worker (this session's argv, no
+    // shared instructions file) and, with `resume_args` empty, a restart
+    // re-sends brief + task together. When the brief is disabled it
+    // expands empty and only the `Your first task:` label remains ahead
+    // of the task (pinned in `harness::tests`).
+    args: &[
+        "--prompt",
+        "{brief}\n\nYour first task:\n{task}",
+        "--session",
+        "ses_{session}",
+    ],
     prompt: "",
-    // The TUI has no system-prompt flag, so the brief reaches the model
-    // through the project AGENTS.md that the spawn writes.
+    // No system-prompt flag to fill: the brief is delivered through the
+    // `{brief}` placeholder in `args` above, never through a file the
+    // spawn writes (`brief_args` would also be skipped for an empty brief,
+    // which the `--prompt` template cannot conditionalize away).
     brief_args: &[],
     resume_args: &[],
     // The bare `opencode` TUI has no --model flag; only `opencode run`

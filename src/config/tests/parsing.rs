@@ -154,14 +154,21 @@ fn generated_config_round_trips_through_the_parser() {
     assert!(unharnessed.models.is_empty());
     // OpenCode takes its task through `--prompt` and pins a stable
     // `--session` (the first free argument is the directory to start in, so
-    // there is no positional prompt and no resume flag). It has no --model
+    // there is no positional prompt and no resume flag). The brief rides
+    // in that same `--prompt` value ahead of the task: there is no
+    // system-prompt flag, so `brief_args` stays empty. It has no --model
     // flag: the bare TUI rejects it (only `opencode run` has it), so a model
     // pin is refused instead of killing the pane.
     let opencode = cfg.harness("opencode").unwrap();
     assert_eq!(opencode.prompt, "");
     assert_eq!(
         opencode.args,
-        vec!["--prompt", "{task}", "--session", "ses_{session}"]
+        vec![
+            "--prompt",
+            "{brief}\n\nYour first task:\n{task}",
+            "--session",
+            "ses_{session}"
+        ]
     );
     assert!(opencode.resume_args.is_empty());
     assert!(opencode.brief_args.is_empty());
@@ -189,6 +196,16 @@ fn generated_config_round_trips_through_the_parser() {
 #[test]
 fn toml_arrays_escape_quotes_and_backslashes() {
     let values = ["a\\b".to_string(), "say \"hi\"".to_string()];
+    let text = format!("[harnesses.x]\nargs = {}\n", toml_string_array(&values));
+    let layer = parse(&text).unwrap();
+    assert_eq!(layer.harnesses[0].args.as_deref(), Some(&values[..]));
+}
+
+#[test]
+fn toml_arrays_escape_newlines_so_templates_round_trip() {
+    // The OpenCode `--prompt` template carries real newlines; written raw
+    // into a generated config they folded into spaces on re-parse.
+    let values = ["{brief}\n\nYour first task:\n{task}".to_string()];
     let text = format!("[harnesses.x]\nargs = {}\n", toml_string_array(&values));
     let layer = parse(&text).unwrap();
     assert_eq!(layer.harnesses[0].args.as_deref(), Some(&values[..]));

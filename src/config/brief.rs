@@ -86,7 +86,18 @@ pub(super) fn toml_string_array(values: &[String]) -> String {
 /// Quote and escape one TOML string. Backslashes are escaped first, or the
 /// backslash a `\"` just produced would be doubled.
 fn toml_string(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    // Backslashes are escaped first, or the backslash a `\"` just produced
+    // would be doubled. Newlines/tabs/CRs are escaped too: written raw, the
+    // line-based parser folds them into spaces on re-parse, so a generated
+    // config would not round-trip (the OpenCode `--prompt` brief template
+    // relies on `\n`). The parser's `unescape` already reverses all of these.
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
+    format!("\"{escaped}\"")
 }
 
 pub(crate) fn orchestrator_instructions() -> String {
