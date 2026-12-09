@@ -173,3 +173,88 @@ fn help_overlay_opens_and_dismisses_without_quitting() {
         assert!(!app.quit);
     }
 }
+
+#[test]
+fn paste_on_the_browse_screen_is_dropped_whole() {
+    // TUI-03: pasted command bytes are data, never commands.
+    let mut app = app_with(Screen::Browse);
+    one_worker(&mut app);
+    assert_eq!(
+        handle_key(&mut app, Key::Paste("x r q d \n y".to_string())),
+        None
+    );
+    assert!(matches!(app.screen, Screen::Browse));
+    assert!(!app.quit && !app.input);
+}
+
+#[test]
+fn paste_into_the_filter_inserts_literal_text() {
+    let mut app = app_with(Screen::Browse);
+    app.filtering = true;
+    assert_eq!(
+        handle_key(&mut app, Key::Paste("alp\nha\t/x\u{7}".to_string())),
+        None
+    );
+    // Newline/tabs flatten to single spaces, other controls drop, and
+    // the pasted `/` is text — it must not re-open anything.
+    assert_eq!(app.filter.text, "alp ha /x");
+    assert!(app.filtering, "a paste must not apply or cancel the filter");
+}
+
+#[test]
+fn paste_in_typing_mode_is_forwarded_whole() {
+    let mut app = app_with(Screen::Browse);
+    one_worker(&mut app);
+    assert_eq!(handle_key(&mut app, Key::Char('i')), None);
+    assert!(app.input);
+    assert_eq!(
+        handle_key(&mut app, Key::Paste("do x\nthen q".to_string())),
+        Some(Action::InputPaste("do x\nthen q".to_string()))
+    );
+    assert!(app.input, "a paste must not leave typing mode");
+    assert_eq!(handle_key(&mut app, Key::Esc), None);
+    assert!(!app.input);
+}
+
+#[test]
+fn a_pasted_y_does_not_confirm_a_kill() {
+    let mut app = app_with(Screen::ConfirmKill("old".to_string()));
+    assert!(handle_key(&mut app, Key::Paste("y".to_string())).is_none());
+    assert!(matches!(app.screen, Screen::ConfirmKill(ref n) if n == "old"));
+    let mut app = app_with(Screen::ConfirmDelete("old".to_string()));
+    assert!(handle_key(&mut app, Key::Paste("y\ny".to_string())).is_none());
+    assert!(matches!(app.screen, Screen::ConfirmDelete(_)));
+}
+
+#[test]
+fn paste_into_the_new_worker_form_fields() {
+    let mut app = app_with(Screen::New(NewAgentForm::new(&Config::default())));
+    // Name (focus 0, single-line): a pasted newline flattens.
+    assert!(handle_key(&mut app, Key::Paste("agent-1\n-x".to_string())).is_none());
+    // Task (focus 3, multi-line): CRLF is one line break.
+    if let Screen::New(form) = &mut app.screen {
+        form.focus = 3;
+    }
+    assert!(handle_key(&mut app, Key::Paste("line1\r\nline2".to_string())).is_none());
+    // Harness selector (focus 1): a paste is dropped, not cycled.
+    if let Screen::New(form) = &mut app.screen {
+        form.focus = 1;
+    }
+    assert!(handle_key(&mut app, Key::Paste("claude".to_string())).is_none());
+    if let Screen::New(form) = &app.screen {
+        assert_eq!(form.name.text, "agent-1 -x");
+        assert_eq!(form.task.text, "line1\nline2");
+        assert_eq!(form.harness_idx, NewAgentForm::new(&Config::default()).harness_idx);
+    } else {
+        panic!("form must stay open");
+    }
+}
+
+#[test]
+fn paste_on_a_tiny_screen_is_ignored() {
+    let mut app = app_with(Screen::Browse);
+    app.size = (40, 10);
+    app.filtering = true;
+    assert!(handle_key(&mut app, Key::Paste("q\nalp".to_string())).is_none());
+    assert!(app.filtering && app.filter.text.is_empty() && !app.quit);
+}

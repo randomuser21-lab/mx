@@ -147,6 +147,13 @@ pub(super) fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> 
 /// is a second rather than a quarter of one: four wake-ups a second bought a
 /// resize that lands instantly instead of within a second, and the loop pays for
 /// them on every idle tick.
+///
+/// TUI-04: on Linux that 1 s cap is now only the safety net, not the
+/// resize latency. `Terminal::wait_readable` polls the `SIGWINCH`
+/// self-pipe beside the tty, so a resize wakes this wait at once (a
+/// signal landing while drawing latches the pending flag the wait
+/// checks first). Off Linux there is no self-pipe and the cap is the
+/// documented worst case, as it was before.
 pub(super) fn wait_for_input(terminal: &Terminal, app: &App, tick: &LoopState) {
     let refresh_in = tick
         .refresh_period()

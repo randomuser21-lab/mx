@@ -271,7 +271,10 @@ fn draw_workers_row(
     // Show the status word, not just the dot, so a stuck or failed worker
     // is legible even without colour; error and exited rows use the
     // existing attribute constants — no new palette. It gets its own
-    // budget: the name shrinks to nothing before this word is cut.
+    // budget: the name shrinks to nothing before this word is cut. At a
+    // depth whose guides alone fill the frame even that budget is gone,
+    // and `Line::append` clips the word to the frame width instead of
+    // letting the row wrap (TUI-02).
     let mut state = Line::new(status_w);
     state.push_data(&[bg, color], &format!(" {status}"));
     line.append(&state);
