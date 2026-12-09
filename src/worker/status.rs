@@ -1,12 +1,43 @@
-use super::{unknown_worker_error, tmux_for, confirm_submitted, is_terminal_status};
-use crate::registry::Worker;
+use super::{unknown_worker_error, tmux_for, confirm_submitted};
+use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
 
+/// Why a Direct/Channel write `from -> to` was refused, naming the legal
+/// exit from `from` (SPEC-01 §8): `pending` leaves by approve/deny/sweep,
+/// settled workers revive only by an explicit restart, and
+/// `denied`/`killed` leave by no status write at all.
+fn transition_refusal(from: &str, to: &str, via: TransitionVia) -> String {
+    let legal_exit = match from {
+        "pending" => {
+            "only approve, deny or the approval sweep can move a pending worker"
+        }
+        "done" | "error" | "paused" => {
+            "only an explicit restart can revive a done/error/paused worker"
+        }
+        "denied" | "killed" => "denied/killed are absorbing; no status write can move them",
+        _ => "only a running/waiting worker may change status this way",
+    };
+    format!(
+        "status transition `{}` -> `{}` refused via {via:?}: {legal_exit}",
+        display_safe(from, false),
+        display_safe(to, false)
+    )
+}
+
 pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker, String> {
-    // One vocabulary, defined in `registry::record`.
-    const ALLOWED: &[&str] = crate::registry::RECORD_STATUSES;
+    // One vocabulary, defined in `registry::record`: Direct/Channel writes
+    // carry only the settable statuses (SPEC-01 §3.1). `killed` keeps its
+    // dedicated message - it is the record of a closed session, and only
+    // `mx worker kill` may write it.
+    const ALLOWED: &[&str] = crate::registry::SETTABLE_STATUSES;
+    if status == "killed" {
+        return Err(
+            "status `killed` is set by `mx worker kill NAME`; a status write cannot close the session"
+                .to_string(),
+        );
+    }
     if !ALLOWED.contains(&status) {
         return Err(format!(
             "invalid status `{}` (use {})",
@@ -14,19 +45,15 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
             ALLOWED.join(", ")
         ));
     }
-    // `killed` is not a label: it is the record of a closed tmux session. A
-    // status write that only renamed the worker left a live harness that the
-    // dashboard still showed as a session.
-    if status == "killed" {
-        return Err(
-            "status `killed` is set by `mx worker kill NAME`; a status write cannot close the session"
-                .to_string(),
-        );
-    }
     let outcome = (|| -> Result<Worker, String> {
         let _lock = crate::registry::lock(root)?;
         let mut agent = crate::registry::find(root, name)?
             .ok_or_else(|| format!("agent `{}` does not exist", display_safe(name, false)))?;
+        // Judge on the record re-read under the lock (SPEC-01 §3.5): a
+        // terminal or pending worker must not be rewritten to `running`.
+        if !can_transition(&agent.status, status, TransitionVia::Direct) {
+            return Err(transition_refusal(&agent.status, status, TransitionVia::Direct));
+        }
         agent.status = status.into();
         agent.updated = crate::util::now_secs();
         crate::registry::save(root, &agent)?;
@@ -47,6 +74,28 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
             // the host merges it on the next refresh. Only the caller's own
             // status can be reported this way: no other channel file is
             // writable.
+            //
+            // A refusal judged under the lock is final: never re-queue it
+            // through the channel (the merge would refuse it again, but the
+            // caller must hear the refusal now, not a queued success).
+            if first.starts_with("status transition") {
+                return Err(first);
+            }
+            // Judge the channel write before queueing it, on a fresh re-read
+            // (SPEC-01 §8): a refused report must neither be queued nor
+            // asserted in memory. The host merge re-judges on the record it
+            // holds under lock, so a race here can only queue a report the
+            // merge then refuses - never apply an illegal one.
+            let current = crate::registry::find(root, name).ok().flatten();
+            if let Some(current) = &current {
+                if !can_transition(&current.status, status, TransitionVia::Channel) {
+                    return Err(transition_refusal(
+                        &current.status,
+                        status,
+                        TransitionVia::Channel,
+                    ));
+                }
+            }
             crate::registry::write_status_channel(root, name, status).map_err(|e| {
                 format!("{e} (the shared record could not be updated: {first})")
             })?;
@@ -144,7 +193,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     // are terminal, and marking one running on delivery made a broadcast to a
     // finished team un-finish every member and hang every wait. The worker may
     // do the work; it is still the one that reports the new status.
-    if !is_terminal_status(&agent.status) {
+    if can_transition(&agent.status, "running", TransitionVia::Send) {
         agent.status = "running".into();
     }
     agent.updated = crate::util::now_secs();

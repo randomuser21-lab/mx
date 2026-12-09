@@ -1,6 +1,6 @@
 use super::{unknown_worker_error, inherited_tools, policy_for_record, tmux_for, spawn, SpawnRequest, is_terminal_status};
 use crate::config::Config;
-use crate::registry::Worker;
+use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
@@ -36,6 +36,27 @@ pub(crate) fn restart_with(
     } = options;
     let lock = crate::registry::lock(root)?;
     let original = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
+    // SPEC-01 Restart column, judged BEFORE any session is killed (LC-02):
+    // a `pending` worker leaves only by approve/deny/sweep, a `denied` or
+    // `killed` worker by nothing - respawning either here would resurrect
+    // a refusal or a closed session. Settled `done`/`error`/`paused`
+    // workers remain restartable: that revival is the legitimate one.
+    if !can_transition(&original.status, "running", TransitionVia::Restart) {
+        let legal_exit = match &*original.status {
+            "pending" => {
+                "approve, deny or let the approval sweep expire it, then start it from there"
+            }
+            "denied" => "a denied request cannot be restarted",
+            "killed" => "a killed worker cannot be restarted; spawn a new one under a free name",
+            _ => "only a running/waiting/done/error/paused/exited worker can be restarted",
+        };
+        return Err(format!(
+            "worker `{}` is `{}`; it cannot be restarted: {}",
+            display_safe(&original.name, false),
+            display_safe(&original.status, false),
+            legal_exit
+        ));
+    }
     let mut candidate = original.clone();
     if let Some(spec) = mx_tools {
         let policy = crate::policy::ToolPolicy::parse(&spec)?;
@@ -243,7 +264,14 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
     let workers = crate::registry::list(root)?;
     let mut out = Vec::new();
     for worker in workers {
-        if is_terminal_status(&worker.status) {
+        // SPEC-01 Restore column (LC-02): only `running`/`waiting`/`exited`
+        // may be auto-respawned. `pending` is skipped (postponed, not
+        // launched) until approve/deny/sweep decides it - filtering here
+        // makes the dashboard sweep->restore order safe either way, since
+        // an expired pending is denied by the sweep and a live one is
+        // never respawned behind the approver's back. Terminals stay
+        // skipped, exactly as `is_terminal_status` already classified them.
+        if !can_transition(&worker.status, "running", TransitionVia::Restore) {
             continue;
         }
         let handle = tmux_for(&worker);
@@ -275,7 +303,9 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
                 _ => continue,
             }
         };
-        if is_terminal_status(&current.status) {
+        // Re-judge on the record just re-read under lock: it may have
+        // become pending/terminal since the listing was taken.
+        if !can_transition(&current.status, "running", TransitionVia::Restore) {
             continue;
         }
         let result =

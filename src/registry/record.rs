@@ -13,6 +13,94 @@ pub(crate) const RECORD_STATUSES: &[&str] =
 /// MCP `set_worker_status` schema enumerates exactly this list.
 pub(crate) const SETTABLE_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
 
+/// How a status write reaches a record. Frozen by SPEC-01
+/// (`docs/correction-spec-transitions.md` §6): a new write path adds a
+/// variant here *and* a column to the spec §4 matrix in the same commit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// SPEC-01 freezes the full via set; Refresh/Approve/Deny/Sweep/Kill are
+// exercised by unit tests and wired by their owning waves, not yet by
+// production callers in this one.
+#[allow(dead_code)]
+pub(crate) enum TransitionVia {
+    /// `set_status` (CLI / MCP / dashboard / submit-result).
+    Direct,
+    /// Merge of the per-worker status channel (`registry::status`).
+    Channel,
+    /// Refresh synthesis (`exited`, `exited -> waiting`, bounded turn failure).
+    Refresh,
+    /// Explicit `restart_with`.
+    Restart,
+    /// Automatic restore after a reboot / dashboard start.
+    Restore,
+    /// `approve` of a pending request.
+    Approve,
+    /// Explicit `deny` of a pending request.
+    Deny,
+    /// Approval-deadline sweep during refresh.
+    Sweep,
+    /// `kill` without `--forget` (target `killed`).
+    Kill,
+    /// `send_as` marking the recipient running.
+    Send,
+}
+
+/// Whether `from -> to` may be written `via` (SPEC-01 §4/§6).
+///
+/// Terminals are absorbing for status writes: `killed`/`denied` never leave
+/// (and `killed` is never a Direct/Channel target), `done`/`error`/`paused`
+/// revive only through an explicit restart, and `pending` leaves only via
+/// approve/deny/sweep. Birth (a fresh spawn), record removal and rollbacks
+/// are not transitions and never call this helper. The classification
+/// predicates in `worker::identity` (`is_terminal_status` /
+/// `is_finished_status`) are deliberately not this function: they classify
+/// for refresh/restore/wait, they do not authorize a write.
+pub(crate) fn can_transition(from: &str, to: &str, via: TransitionVia) -> bool {
+    // Every status the system knows (SPEC-01 §1), and the persisted subset:
+    // `exited` is a refresh synthesis that never reaches disk.
+    const KNOWN: &[&str] = &[
+        "pending", "running", "waiting", "done", "error", "paused", "denied", "killed", "exited",
+    ];
+    const PERSISTED: &[&str] = &[
+        "pending", "running", "waiting", "done", "error", "paused", "denied", "killed",
+    ];
+    match via {
+        TransitionVia::Direct | TransitionVia::Channel => {
+            SETTABLE_STATUSES.contains(&to)
+                && (from == to || matches!(from, "running" | "waiting"))
+        }
+        TransitionVia::Refresh => {
+            (from == to && KNOWN.contains(&from))
+                || (to == "exited" && matches!(from, "running" | "waiting"))
+                || (to == "waiting" && from == "exited")
+                || (to == "error" && matches!(from, "running" | "waiting"))
+        }
+        TransitionVia::Send => {
+            (from == to && PERSISTED.contains(&from))
+                || (to == "running" && matches!(from, "running" | "waiting"))
+        }
+        TransitionVia::Restart => {
+            matches!(to, "running" | "waiting")
+                && matches!(
+                    from,
+                    "running" | "waiting" | "done" | "error" | "paused" | "exited"
+                )
+        }
+        TransitionVia::Restore => {
+            matches!(to, "running" | "waiting")
+                && matches!(from, "running" | "waiting" | "exited")
+        }
+        TransitionVia::Approve => from == "pending" && matches!(to, "running" | "waiting"),
+        TransitionVia::Deny | TransitionVia::Sweep => from == "pending" && to == "denied",
+        TransitionVia::Kill => {
+            to == "killed"
+                && matches!(
+                    from,
+                    "running" | "waiting" | "done" | "error" | "paused"
+                )
+        }
+    }
+}
+
 /// A record's text fields are boxed strings rather than `String`s: the
 /// dashboard keeps two of these lists alive between refreshes, so eight bytes
 /// per field is 112 bytes per record, and at 2000 workers that is most of a
@@ -113,5 +201,74 @@ impl Worker {
             "exited" => "exited",
             other => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::{can_transition, TransitionVia};
+
+    /// SPEC-01 §4 rows that LC-01 pins: Direct and Channel share one rule.
+    #[test]
+    fn direct_and_channel_refuse_every_terminal_or_pending_revival() {
+        for via in [TransitionVia::Direct, TransitionVia::Channel] {
+            for from in ["pending", "done", "error", "paused", "denied", "killed", "exited"] {
+                assert!(
+                    !can_transition(from, "running", via),
+                    "{from} -> running via {via:?} must be refused"
+                );
+            }
+            // `killed` is never a Direct/Channel target nor source, and
+            // `pending`/`denied`/`exited` are not settable either.
+            for to in ["killed", "pending", "denied", "exited"] {
+                assert!(!can_transition("running", to, via), "running -> {to}");
+                assert!(!can_transition(to, to, via), "{to} -> {to} (identity)");
+            }
+            // Living workers move freely inside the settable vocabulary, and
+            // an identity no-op on a settable terminal (repeated
+            // `submit-result` on `done`) stays legal (SPEC-01 D4).
+            assert!(can_transition("running", "done", via));
+            assert!(can_transition("waiting", "running", via));
+            assert!(can_transition("done", "done", via));
+            assert!(can_transition("paused", "paused", via));
+        }
+    }
+
+    #[test]
+    fn restart_revives_settled_workers_but_never_pending_denied_or_killed() {
+        for from in ["running", "waiting", "done", "error", "paused", "exited"] {
+            assert!(can_transition(from, "running", TransitionVia::Restart), "{from}");
+            assert!(can_transition(from, "waiting", TransitionVia::Restart), "{from}");
+        }
+        for from in ["pending", "denied", "killed"] {
+            assert!(!can_transition(from, "running", TransitionVia::Restart), "{from}");
+        }
+        // Restore is narrower still: only living (or synthesized-exited)
+        // workers automatic respawn, never a pending request (LC-02).
+        for from in ["running", "waiting", "exited"] {
+            assert!(can_transition(from, "running", TransitionVia::Restore), "{from}");
+        }
+        for from in ["pending", "done", "error", "paused", "denied", "killed"] {
+            assert!(!can_transition(from, "running", TransitionVia::Restore), "{from}");
+        }
+    }
+
+    #[test]
+    fn pending_leaves_only_via_approve_deny_or_sweep() {
+        assert!(can_transition("pending", "running", TransitionVia::Approve));
+        assert!(can_transition("pending", "denied", TransitionVia::Deny));
+        assert!(can_transition("pending", "denied", TransitionVia::Sweep));
+        assert!(!can_transition("pending", "killed", TransitionVia::Kill));
+        assert!(!can_transition("running", "denied", TransitionVia::Deny));
+        // Refresh synthesis: living -> exited, exited -> waiting, never
+        // out of pending (only approve/deny/sweep move it).
+        assert!(can_transition("running", "exited", TransitionVia::Refresh));
+        assert!(can_transition("exited", "waiting", TransitionVia::Refresh));
+        assert!(!can_transition("pending", "exited", TransitionVia::Refresh));
+        assert!(!can_transition("done", "exited", TransitionVia::Refresh));
+        // Send may mark a living worker running, never revive pending/exited.
+        assert!(can_transition("waiting", "running", TransitionVia::Send));
+        assert!(!can_transition("pending", "running", TransitionVia::Send));
+        assert!(!can_transition("done", "running", TransitionVia::Send));
     }
 }

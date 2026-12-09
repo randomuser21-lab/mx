@@ -853,10 +853,13 @@ fn set_worker_status_self_is_enforced_on_both_surfaces() {
         "tools/list must expose the allowed tool plus the always-on feedback box: {listed}"
     );
     assert!(listed.contains("report_feedback"), "{listed}");
+    // LC-01 (SPEC-01): the child already reported `done` above, and a
+    // settled worker cannot move again (`done -> waiting` is refused) -
+    // the self-service probe is the legal identity write `done -> done`.
     let self_ok = mcp_call(
         &p,
         &env,
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"child\",\"status\":\"waiting\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"child\",\"status\":\"done\"}}}\n",
     );
     assert!(self_ok.contains("\"isError\":false"), "{self_ok}");
     let refused = mcp_call(

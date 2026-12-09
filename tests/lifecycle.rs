@@ -150,6 +150,55 @@ fn spawn_is_idempotent_and_validates_names() {
     assert!(err.contains("invalid status"));
 }
 
+/// LC-02: `restart` refuses a `pending` or `denied` worker *before* any
+/// session is touched - no `kill-session` reaches tmux, the live session
+/// survives and the record is untouched. (Settled `done` workers stay
+/// restartable; see `restart_recreates_the_same_agent`.)
+#[test]
+fn restart_refuses_pending_and_denied_before_any_kill() {
+    let p = Project::new("restart-refused");
+    write_config(&p.dir);
+    for (name, status) in [("denw", "denied"), ("penw", "pending")] {
+        write_record(
+            &p.dir,
+            &format!("{name}.json"),
+            name,
+            &format!("mx-{name}"),
+            "claude",
+            status,
+            "x",
+            "",
+        );
+    }
+    // Both sessions are live: a restart that killed before refusing
+    // would show up in the tmux log and the sessions file.
+    fs::write(p.dir.join("sessions"), "mx-denw\nmx-penw\n").unwrap();
+
+    for (name, status) in [("denw", "denied"), ("penw", "pending")] {
+        let (ok, _out, err) = p.run(&["worker", "restart", name]);
+        assert!(!ok, "restarting a {status} worker must be refused");
+        assert!(err.contains(status), "{err}");
+        assert!(err.contains("cannot be restarted"), "{err}");
+    }
+    let log = p.logged();
+    assert!(
+        !log.contains("kill-session"),
+        "a refused restart killed a session: {log}"
+    );
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(sessions.contains("mx-denw"), "{sessions}");
+    assert!(sessions.contains("mx-penw"), "{sessions}");
+    for (name, status) in [("denw", "denied"), ("penw", "pending")] {
+        let on_disk =
+            fs::read_to_string(p.dir.join(".mx/workers").join(format!("{name}.json")))
+                .unwrap();
+        assert!(
+            on_disk.contains(&format!("\"status\":\"{status}\"")),
+            "{name} record moved: {on_disk}"
+        );
+    }
+}
+
 #[test]
 fn restart_recreates_the_same_agent() {
     let p = Project::new("restart");
@@ -918,6 +967,54 @@ fn restore_skips_error_and_denied_records() {
     assert!(sessions.contains("mx-run"), "{sessions}");
 }
 
+/// LC-02 (SPEC-01 Restore column): restore respawns only
+/// `running`/`waiting`/`exited`. A `pending` record with no session is
+/// postponed - it must not be launched behind the approver's back - while
+/// the running control beside it is still recreated.
+#[test]
+fn restore_skips_a_pending_worker_and_spawns_nothing_for_it() {
+    let p = Project::new("restore-pending");
+    write_config(&p.dir);
+    write_record(
+        &p.dir,
+        "pendw.json",
+        "pendw",
+        "mx-pendw",
+        "claude",
+        "pending",
+        "x",
+        "",
+    );
+    write_record(
+        &p.dir,
+        "runw.json",
+        "runw",
+        "mx-runw",
+        "claude",
+        "running",
+        "x",
+        "",
+    );
+    fs::write(p.dir.join("sessions"), "").unwrap();
+
+    let (ok, out, err) = p.run(&["restore"]);
+    assert!(ok, "{err}\n{out}");
+    assert!(!out.contains("pendw"), "restore reported the pending worker: {out}");
+    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    assert!(
+        !sessions.contains("mx-pendw"),
+        "restore created a session for a pending worker: {sessions}"
+    );
+    assert!(out.contains("runw"), "restore skipped the running control: {out}");
+    assert!(sessions.contains("mx-runw"), "{sessions}");
+    let on_disk =
+        fs::read_to_string(p.dir.join(".mx/workers/pendw.json")).unwrap();
+    assert!(
+        on_disk.contains("\"status\":\"pending\""),
+        "pending record moved: {on_disk}"
+    );
+}
+
 /// `wait --idle` is a quiet period that starts when the wait starts, not a
 /// report on how quiet the pane already was. A pane whose activity stamp is
 /// older than the settle window (so its quiet began before the wait) must
@@ -968,6 +1065,159 @@ fn wait_reports_an_exited_worker_as_finished() {
     assert!(out.contains("gone=exited"), "{out}");
     assert!(out.contains("finished: gone"), "{out}");
     assert!(!out.contains("gone=running"), "{out}");
+}
+
+/// LC-05: a `pending` worker has no session, and `wait` used to exclude
+/// it for exactly that reason - reporting "finished: none. pending: none"
+/// over `statuses: name=pending`. It must now block until its timeout (or
+/// a decision) and report the worker in a dedicated pending-approval
+/// section, never as finished.
+#[test]
+fn wait_reports_a_pending_worker_as_pending_approval_not_finished() {
+    let p = Project::new("wait-pending");
+    write_config(&p.dir);
+    let (ok, _out, err) = p.run(&[
+        "worker", "spawn", "--name", "migrate", "--approve", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let started = std::time::Instant::now();
+    let (ok, out, err) = p.run(&["worker", "wait", "migrate", "--timeout", "2"]);
+    let elapsed = started.elapsed();
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("finished: none"), "{out}");
+    assert!(out.contains("pending: migrate"), "{out}");
+    assert!(out.contains("pending_approval: migrate"), "{out}");
+    assert!(out.contains("migrate=pending"), "{out}");
+    assert!(!out.contains("finished: migrate"), "{out}");
+    assert!(
+        elapsed >= std::time::Duration::from_secs(2),
+        "wait returned before its timeout over an undecided worker: {elapsed:?}"
+    );
+    assert!(elapsed < std::time::Duration::from_secs(15), "{elapsed:?}");
+}
+
+/// LC-05 sweep path: `wait` loads the config, so an expired approval is
+/// swept to `denied` during the wait and reported finished - instead of
+/// the old `cfg = None` pass that never swept and misreported the worker.
+#[test]
+fn wait_sweeps_an_expired_pending_worker_to_denied() {
+    let p = Project::new("wait-pending-sweep");
+    write_config(&p.dir);
+    let (ok, _out, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "laterx",
+        "--approve",
+        "--approve-timeout",
+        "1",
+        "--task",
+        "y",
+    ]);
+    assert!(ok, "{err}");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let started = std::time::Instant::now();
+    let (ok, out, err) = p.run(&["worker", "wait", "laterx", "--timeout", "10"]);
+    let elapsed = started.elapsed();
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("finished: laterx"), "{out}");
+    assert!(out.contains("pending_approval: none"), "{out}");
+    assert!(!out.contains("laterx=pending"), "{out}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the sweep should end the wait on the first pass: {elapsed:?}"
+    );
+}
+
+/// LC-05 decision path: a wait blocked on a pending worker unblocks when
+/// the worker is denied - the denial lands as `finished`, the
+/// pending-approval section empties, and the wait returns long before
+/// its timeout instead of sitting out the whole deadline.
+#[test]
+fn wait_unblocks_when_a_pending_worker_is_denied() {
+    let p = Project::new("wait-pending-deny");
+    write_config(&p.dir);
+    let (ok, _out, err) = p.run(&[
+        "worker", "spawn", "--name", "migrate", "--approve", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let dir = p.dir.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+        let mut command = Command::new(mx());
+        command
+            .args(["worker", "deny", "migrate"])
+            .current_dir(&dir)
+            .env("PATH", &path);
+        scrub_worker_env(&mut command);
+        command.env("MX_STATE_MODE", "local");
+        command.env("MX_STATE_HOME", dir.join("state-home"));
+        command.env("HOME", dir.join("test-home"));
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "deny failed in helper thread");
+    });
+    let started = std::time::Instant::now();
+    let (ok, out, err) = p.run(&["worker", "wait", "migrate", "--timeout", "30"]);
+    let elapsed = started.elapsed();
+    handle.join().unwrap();
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("finished: migrate"), "{out}");
+    assert!(out.contains("pending_approval: none"), "{out}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "wait did not unblock at deny: {elapsed:?}"
+    );
+}
+
+/// LC-05 decision path, approve side: approval launches the worker
+/// (`pending -> running` by birth), and once it reports `done` the wait
+/// that was blocked on the pending record joins it as finished.
+#[test]
+fn wait_unblocks_when_a_pending_worker_is_approved_and_finishes() {
+    let p = Project::new("wait-pending-approve");
+    write_config(&p.dir);
+    let (ok, _out, err) = p.run(&[
+        "worker", "spawn", "--name", "migrate", "--approve", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let dir = p.dir.clone();
+    let handle = std::thread::spawn(move || {
+        let run_mx = |args: &[&str]| {
+            let path = format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let mut command = Command::new(mx());
+            command.args(args).current_dir(&dir).env("PATH", &path);
+            scrub_worker_env(&mut command);
+            command.env("MX_STATE_MODE", "local");
+            command.env("MX_STATE_HOME", dir.join("state-home"));
+            command.env("HOME", dir.join("test-home"));
+            let out = command.output().unwrap();
+            assert!(
+                out.status.success(),
+                "helper {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        run_mx(&["worker", "approve", "migrate"]);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        run_mx(&["worker", "status", "migrate", "done"]);
+    });
+    let started = std::time::Instant::now();
+    let (ok, out, err) = p.run(&["worker", "wait", "migrate", "--timeout", "30"]);
+    let elapsed = started.elapsed();
+    handle.join().unwrap();
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("finished: migrate"), "{out}");
+    assert!(out.contains("pending_approval: none"), "{out}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "wait did not unblock at approve+done: {elapsed:?}"
+    );
 }
 
 /// A wedged harness keeps its pane alive and its status `running`, so `wait`
@@ -1356,6 +1606,116 @@ fn a_status_write_cannot_set_killed() {
     // ...and the command that owns the state still works.
     let (ok, _, err) = p.run(&["worker", "kill", "kid"]);
     assert!(ok, "{err}");
+}
+
+/// LC-01 (SPEC-01 §4 Channel column): the per-worker status channel gets
+/// exactly the Direct rule, judged on the fresh record at merge time. A
+/// `running` report for a `done` worker is consumed and logged, never
+/// applied; a `killed` report is not even channel vocabulary (only
+/// `mx worker kill` writes `killed`).
+#[test]
+fn status_channel_cannot_revive_a_terminal_worker_or_set_killed() {
+    let p = Project::new("lc01-channel");
+    write_config(&p.dir);
+    spawn_one(&p, "chan");
+    let (ok, _, err) = p.run(&["worker", "status", "chan", "done"]);
+    assert!(ok, "{err}");
+    let record = fs::read_dir(p.dir.join(".mx/workers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .unwrap();
+    let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
+    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
+    fs::create_dir_all(channel.parent().unwrap()).unwrap();
+    fs::write(&channel, "running\n9999999999\n").unwrap();
+
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    let chan = json.split("\"name\":\"chan\"").nth(1).unwrap();
+    assert!(
+        chan.contains("\"status\":\"done\""),
+        "channel revived a done worker: {chan}"
+    );
+    assert!(!channel.exists(), "refused channel report was not consumed");
+
+    // `killed` through the channel: consumed, never applied.
+    spawn_one(&p, "chank");
+    let record = fs::read_dir(p.dir.join(".mx/workers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            fs::read_to_string(path).is_ok_and(|text| text.contains("\"chank\""))
+        })
+        .unwrap();
+    let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
+    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
+    fs::write(&channel, "killed\n9999999999\n").unwrap();
+    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    let chank = json.split("\"name\":\"chank\"").nth(1).unwrap();
+    assert!(
+        chank.contains("\"status\":\"running\""),
+        "channel set killed: {chank}"
+    );
+    assert!(!channel.exists(), "killed channel report was not consumed");
+}
+
+/// LC-01 (SPEC-01 §4 Direct column): a status write may not revive a
+/// settled/absorbing worker or move a `pending` one. `done`/`error`/
+/// `paused` revive only through an explicit restart, `denied`/`killed`
+/// through nothing, and `pending` only through approve/deny/sweep - the
+/// CLI `worker status` surface must refuse `-> running` from every one of
+/// those sources and leave the record untouched. An identity write on a
+/// settable terminal (`done -> done`, a repeated `submit-result`) is a
+/// no-op, not a revival, and stays legal (SPEC-01 D4).
+#[test]
+fn status_writes_cannot_revive_terminal_or_pending_workers() {
+    let p = Project::new("lc01-direct");
+    write_config(&p.dir);
+    let records = [
+        ("donw", "done"),
+        ("errw", "error"),
+        ("pauw", "paused"),
+        ("kilw", "killed"),
+        ("denw", "denied"),
+        ("penw", "pending"),
+    ];
+    for (name, status) in records {
+        write_record(
+            &p.dir,
+            &format!("{name}.json"),
+            name,
+            &format!("mx-{name}"),
+            "claude",
+            status,
+            "x",
+            "",
+        );
+    }
+    for (name, status) in records {
+        let (ok, _out, err) = p.run(&["worker", "status", name, "running"]);
+        assert!(!ok, "{name} ({status}) -> running must be refused");
+        assert!(
+            err.contains("refused"),
+            "{name} -> running refusal must name the transition: {err}"
+        );
+        let on_disk = fs::read_to_string(p.dir.join(".mx/workers").join(format!("{name}.json")))
+            .unwrap();
+        assert!(
+            on_disk.contains(&format!("\"status\":\"{status}\"")),
+            "{name} record moved to {on_disk}"
+        );
+    }
+    // Identity on a settable status is a legal no-op (SPEC-01 D4)...
+    let (ok, _out, err) = p.run(&["worker", "status", "donw", "done"]);
+    assert!(ok, "done -> done must stay legal: {err}");
+    // ...but non-settable targets stay refused however they are reached.
+    let (ok, _out, err) = p.run(&["worker", "status", "donw", "pending"]);
+    assert!(!ok, "pending is not a settable target: {err}");
+    assert!(err.contains("invalid status"), "{err}");
 }
 
 /// `mx worker children` took no name, so the only parent it could ever list
