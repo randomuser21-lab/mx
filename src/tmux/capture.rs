@@ -61,21 +61,53 @@ impl Tmux {
         }
     }
 
-    pub(crate) fn sessions(&self) -> Vec<String> {
+    /// Every session name on this server, with transport failures reported
+    /// (TM-03). A server that is not running - or whose socket file a reboot
+    /// removed - is a real empty listing, exactly as `panes_state` treats
+    /// it; any other failure is an `Err`, never an empty list a caller can
+    /// mistake for "no sessions exist".
+    pub(crate) fn sessions_state(&self) -> Result<Vec<String>, String> {
         let format = "#{session_name}";
-        let out = match self.run(["list-sessions", "-F", format]) {
-            Ok(o) if o.status.success() => o,
-            _ => return Vec::new(),
-        };
-        let mut sessions = Vec::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let name = line.trim().to_string();
-            if name.is_empty() {
-                continue;
-            }
-            sessions.push(name);
+        let out = self.run(["list-sessions", "-F", format])?;
+        Self::classify_sessions_probe(
+            out.status.success(),
+            &String::from_utf8_lossy(&out.stdout),
+            &stderr_of(&out),
+        )
+    }
+
+    /// Classify one `list-sessions` result: success lists the names, a
+    /// recognized absent server is an empty listing, anything else is an
+    /// `Err` carrying the sanitized stderr.
+    fn classify_sessions_probe(
+        success: bool,
+        stdout: &str,
+        err: &str,
+    ) -> Result<Vec<String>, String> {
+        if success {
+            return Ok(stdout
+                .lines()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(ToString::to_string)
+                .collect());
         }
-        sessions
+        if Self::server_absent_text(&err.to_lowercase()) {
+            Ok(Vec::new())
+        } else {
+            Err(err.to_string())
+        }
+    }
+
+    /// Boolean-listing form retained (TM-03) for the two callers outside
+    /// this module whose semantics are "error = no sessions": `doctor`'s
+    /// live-worker count (a diagnostic listing - its owner can switch it to
+    /// `sessions_state` and warn, not yet migrated) and identity's
+    /// unmanaged-session heuristic (`worker/identity.rs`), where a listing
+    /// failure must fall through to "unknown orchestrator", never guess.
+    /// Listing decisions that change outcomes use `sessions_state`.
+    pub(crate) fn sessions(&self) -> Vec<String> {
+        self.sessions_state().unwrap_or_default()
     }
 
     /// Pane snapshot with transport failures preserved. Collapsing a missing
@@ -93,10 +125,7 @@ impl Tmux {
             // A server that is not running has no sessions; that is a real
             // empty snapshot. A socket file a reboot removed is the same
             // thing. Any other failure is an unknown state.
-            if lower.contains("no server running")
-                || lower.contains("no sessions")
-                || Self::socket_is_gone(&out)
-            {
+            if Self::server_absent_text(&lower) {
                 return Ok(Vec::new());
             }
             return Err(crate::util::display_safe(err.trim(), false));
@@ -125,6 +154,11 @@ impl Tmux {
         Ok(panes)
     }
 
+    /// Best-effort probe: a transport failure reads as "no current session"
+    /// on purpose. Its callers only record a return target on the pressing
+    /// session (`bind_return_key`) or feed the orchestrator-name heuristic
+    /// (`worker/identity.rs`); both degrade safely to no recording / the
+    /// next fallback when tmux cannot answer, so no `Result` variant here.
     pub(crate) fn current_session(&self) -> Option<String> {
         let out = self.run(["display-message", "-p", "#S"]).ok()?;
         if !out.status.success() {
@@ -138,6 +172,9 @@ impl Tmux {
         }
     }
 
+    /// Best-effort probe like `current_session`: `switch_client` falls
+    /// back to switching the server's current client when this cannot be
+    /// determined, so a transport failure is "absent", not an error.
     pub(crate) fn current_client_tty(&self) -> Option<String> {
         let out = self.run(["display-message", "-p", "#{client_tty}"]).ok()?;
         if !out.status.success() {
@@ -157,22 +194,51 @@ impl Tmux {
     /// unset `TMUX_PANE` and `MX_AGENT`, but `/proc/self/stat` still names the
     /// tty its harness was started on, and this query maps that tty back to
     /// the session (and so to the worker record).
-    pub(crate) fn pane_ttys(&self) -> Option<Vec<(String, String)>> {
-        let out = self
-            .run(["list-panes", "-a", "-F", "#{pane_tty} #{session_name}"])
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(
-            String::from_utf8_lossy(&out.stdout)
+    /// `pane_ttys` with transport failures reported (TM-03): identity
+    /// resolution maps a controlling tty to a session through this listing,
+    /// and a dead server must not be indistinguishable from "no pane owns
+    /// that tty" for a caller that decides on the difference. A recognized
+    /// absent server is a real empty listing, as in `panes_state`.
+    pub(crate) fn pane_ttys_state(&self) -> Result<Vec<(String, String)>, String> {
+        let out = self.run(["list-panes", "-a", "-F", "#{pane_tty} #{session_name}"])?;
+        Self::classify_pane_ttys_probe(
+            out.status.success(),
+            &String::from_utf8_lossy(&out.stdout),
+            &stderr_of(&out),
+        )
+    }
+
+    /// Classify one `list-panes -a` tty listing: success parses the
+    /// `(tty, session)` pairs, a recognized absent server is an empty
+    /// listing, anything else is an `Err`.
+    fn classify_pane_ttys_probe(
+        success: bool,
+        stdout: &str,
+        err: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        if success {
+            return Ok(stdout
                 .lines()
                 .filter_map(|line| {
                     let (tty, session) = line.split_once(' ')?;
                     Some((tty.trim().to_string(), session.trim().to_string()))
                 })
-                .collect(),
-        )
+                .collect());
+        }
+        if Self::server_absent_text(&err.to_lowercase()) {
+            Ok(Vec::new())
+        } else {
+            Err(err.to_string())
+        }
+    }
+
+    /// `Option` form retained for identity resolution's multi-socket probe
+    /// (`worker/identity.rs`): a failure on one socket means "no match
+    /// there, try the next", which is the semantics that caller wants. A
+    /// caller whose decision changes on a transport failure should use
+    /// `pane_ttys_state` (not yet migrated - outside this perimeter).
+    pub(crate) fn pane_ttys(&self) -> Option<Vec<(String, String)>> {
+        self.pane_ttys_state().ok()
     }
 }
 
@@ -226,5 +292,55 @@ mod tests {
             Tmux::choose_capture(Err("plain boom".to_string()), Ok(String::new())),
             Ok(String::new())
         );
+    }
+
+    /// TM-03: `list-sessions` classification distinguishes a dead server
+    /// (transport failure) from a server with no sessions (a real empty
+    /// listing after a reboot removed the socket).
+    #[test]
+    fn sessions_probe_distinguishes_a_dead_server_from_no_sessions() {
+        assert_eq!(
+            Tmux::classify_sessions_probe(true, "mx-a\n\nmx-b\n", ""),
+            Ok(vec!["mx-a".to_string(), "mx-b".to_string()])
+        );
+        assert_eq!(
+            Tmux::classify_sessions_probe(false, "", "no server running on /tmp/tmux-1000/mx"),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            Tmux::classify_sessions_probe(
+                false,
+                "",
+                "error connecting to /tmp/tmux-1000/mx (No such file or directory)"
+            ),
+            Ok(Vec::new())
+        );
+        let err = Tmux::classify_sessions_probe(false, "", "error connecting to server")
+            .expect_err("a wedged server must not read as an empty listing");
+        assert_eq!(err, "error connecting to server");
+    }
+
+    /// TM-03: the pane-tty listing makes the same distinction - a transport
+    /// failure is an error, only a recognized absent server is empty.
+    #[test]
+    fn pane_ttys_probe_distinguishes_a_dead_server_from_no_panes() {
+        assert_eq!(
+            Tmux::classify_pane_ttys_probe(
+                true,
+                "/dev/pts/1 mx-a\nno-space-here\n/dev/pts/2 mx-b\n",
+                ""
+            ),
+            Ok(vec![
+                ("/dev/pts/1".to_string(), "mx-a".to_string()),
+                ("/dev/pts/2".to_string(), "mx-b".to_string()),
+            ])
+        );
+        assert_eq!(
+            Tmux::classify_pane_ttys_probe(false, "", "no server running on /tmp/tmux-1000/mx"),
+            Ok(Vec::new())
+        );
+        let err = Tmux::classify_pane_ttys_probe(false, "", "error connecting to server")
+            .expect_err("a wedged server must not read as no panes");
+        assert_eq!(err, "error connecting to server");
     }
 }
