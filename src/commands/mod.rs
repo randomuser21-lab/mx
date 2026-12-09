@@ -62,6 +62,111 @@ where
     write!(out, "]")
 }
 
+/// A cursor over one command's arguments, shared by the hand-written
+/// parsers in this module (pilot: `spawn`, CLI-01a).
+///
+/// The cursor owns no parsing policy of its own: callers still match the
+/// exact flag spellings they accept, in the order they accepted them
+/// before. It centralises only what every loop repeated:
+///
+/// - advancing by one token (`next`), or by flag-plus-value
+///   (`flag_value`) with the caller's exact `needs ...` message when the
+///   value is missing;
+/// - rejecting an option the caller does not implement
+///   (`unknown_option`), with the offending token display-sanitised;
+/// - telling an option-looking token (`looks_like_option`) from a
+///   positional.
+///
+/// Two payload rules are load-bearing and preserved here:
+///
+/// - `flag_value` consumes the very next token verbatim, even when it
+///   starts with `-`: `--task --socket` and `--task --help` keep their
+///   payload (the `lifecycle` tests pin `--root`/`--socket` inside a
+///   task). A value is never re-scanned for flags or globals.
+/// - `rest`/`take_rest` hand back the remainder verbatim, with no
+///   option scanning at all, for the free-tail commands (`send`,
+///   `broadcast` and friends) whose tail is payload by position. A
+///   caller that wants that semantics stops calling `next` and takes
+///   the rest instead; it must not scan past the payload boundary.
+///
+/// `--flag=value` is deliberately not split: `next` returns the token
+/// verbatim, `looks_like_option` sees the leading `-`, and a caller
+/// matching exact flag names rejects it through `unknown_option`
+/// exactly as the pre-helper `spawn` loops did. Splitting `=` forms
+/// is CLI-03's decision, not this pilot's.
+pub(crate) struct ArgCursor<'a> {
+    args: &'a [String],
+    pos: usize,
+}
+
+impl<'a> ArgCursor<'a> {
+    pub(crate) fn new(args: &'a [String]) -> Self {
+        Self { args, pos: 0 }
+    }
+
+    /// The next token, consuming it. `None` at the end of the arguments.
+    pub(crate) fn next(&mut self) -> Option<&'a str> {
+        let arg = self.args.get(self.pos)?;
+        self.pos += 1;
+        Some(arg.as_str())
+    }
+
+    /// The next token without consuming it.
+    // Exercised by unit tests and by the free-tail parsers of the
+    // following sub-waves (CLI-01b/c), which peek before deciding
+    // payload vs option; the spawn pilot only consumes.
+    #[allow(dead_code)]
+    pub(crate) fn peek(&self) -> Option<&'a str> {
+        self.args.get(self.pos).map(String::as_str)
+    }
+
+    /// The value of the flag just consumed by `next`: the following
+    /// token, verbatim (see the type docs on payload values). `needs`
+    /// is the caller's exact missing-value message, returned unchanged
+    /// when there is no following token.
+    pub(crate) fn flag_value(&mut self, needs: &str) -> Result<&'a String, String> {
+        let value = self.args.get(self.pos).ok_or_else(|| needs.to_string())?;
+        self.pos += 1;
+        Ok(value)
+    }
+
+    /// Every token not yet consumed, verbatim and unscanned.
+    #[allow(dead_code)] // free-tail parsers in CLI-01b/c take this instead of scanning next()
+    pub(crate) fn rest(&self) -> &'a [String] {
+        &self.args[self.pos..]
+    }
+
+    /// [`Self::rest`], consuming the remainder so a later `next`
+    /// answers `None`.
+    #[allow(dead_code)] // the same future free-tail callers as rest()
+    pub(crate) fn take_rest(&mut self) -> &'a [String] {
+        let rest = self.rest();
+        self.pos = self.args.len();
+        rest
+    }
+
+    /// Whether `arg` reads as an option rather than a positional: the
+    /// historical spawn-loop test, a leading `-` (so a bare `-` and
+    /// `--flag=value` count too, and exact-match callers reject the
+    /// latter as unknown).
+    pub(crate) fn looks_like_option(arg: &str) -> bool {
+        arg.starts_with('-')
+    }
+}
+
+/// The shared unknown-option refusal: the `unknown <command> option`
+/// line naming `arg`, followed by `hint` (the usage or `--help` pointer the
+/// command already printed), with `arg` display-sanitised so a crafted
+/// flag cannot forge terminal lines. Callers whose rejection carries
+/// more than the generic refusal (spawn's not-yet-implemented flags)
+/// keep their exact strings and do not route through here.
+pub(crate) fn unknown_option(command: &str, arg: &str, hint: &str) -> String {
+    format!(
+        "unknown {command} option `{}`\n\n  {hint}",
+        crate::util::display_safe(arg, false)
+    )
+}
+
 /// Is `arg` the name of a worker in the registry, reporting a registry
 /// listing failure instead of reading it as "no such worker" (TM-03)?
 ///
@@ -297,5 +402,117 @@ mod cli_tests {
         assert!(listed.is_none(), "a failed listing must not be cached");
         assert!(!named_in(&mut listed, &root, "--weird"));
         assert!(listed.is_none(), "the boolean form must not cache the failure either");
+    }
+
+    /// CLI-01a: a missing flag value surfaces the caller's exact
+    /// `needs ...` wording, unchanged - the cursor invents no message
+    /// of its own, so each spawn flag keeps the text it printed before.
+    #[test]
+    fn arg_cursor_returns_the_callers_missing_value_message() {
+        let args = strings(&["--name"]);
+        let mut cursor = ArgCursor::new(&args);
+        assert_eq!(cursor.next(), Some("--name"));
+        assert_eq!(cursor.peek(), None);
+        let err = cursor.flag_value("--name needs a value").unwrap_err();
+        assert_eq!(err, "--name needs a value");
+
+        let args = strings(&["--mx-tools"]);
+        let mut cursor = ArgCursor::new(&args);
+        assert_eq!(cursor.next(), Some("--mx-tools"));
+        let err = cursor
+            .flag_value("--mx-tools needs `all`, `parent-only`, `none` or a list")
+            .unwrap_err();
+        assert_eq!(err, "--mx-tools needs `all`, `parent-only`, `none` or a list");
+    }
+
+    /// CLI-01a: the token after a value flag is its value verbatim, even
+    /// when it looks like a flag or a `--help` query - payload positions
+    /// are never re-scanned (the lifecycle tests pin `--root`/`--socket`
+    /// inside a spawn task at the command level).
+    #[test]
+    fn arg_cursor_takes_a_flag_shaped_value_verbatim() {
+        let args = strings(&["--task", "--socket", "--approve"]);
+        let mut cursor = ArgCursor::new(&args);
+        assert_eq!(cursor.next(), Some("--task"));
+        assert_eq!(
+            cursor.flag_value("--task needs a value").unwrap().as_str(),
+            "--socket"
+        );
+        // Consumption resumes after the value: `--approve` is the next
+        // token the caller matches, not part of the payload.
+        assert_eq!(cursor.next(), Some("--approve"));
+        assert_eq!(cursor.next(), None);
+
+        let args = strings(&["--task", "--help"]);
+        let mut cursor = ArgCursor::new(&args);
+        assert_eq!(cursor.next(), Some("--task"));
+        assert_eq!(
+            cursor.flag_value("--task needs a value").unwrap().as_str(),
+            "--help"
+        );
+        assert_eq!(cursor.next(), None);
+    }
+
+    /// CLI-01a: `rest`/`take_rest` are the free tail - every remaining
+    /// token verbatim, unscanned - and `--flag=value` is not split
+    /// anywhere in the cursor: the token stays whole (and option-like),
+    /// so exact-match callers reject it as unknown as they did before.
+    #[test]
+    fn arg_cursor_rest_is_the_unscanned_tail_and_eq_forms_stay_whole() {
+        let args = strings(&["send", "--help", "--name=x", "fix --help"]);
+        let mut cursor = ArgCursor::new(&args);
+        assert_eq!(cursor.next(), Some("send"));
+        assert_eq!(cursor.peek(), Some("--help"));
+        let tail = strings(&["--help", "--name=x", "fix --help"]);
+        assert_eq!(cursor.rest(), tail.as_slice());
+        assert_eq!(cursor.take_rest(), tail.as_slice());
+        assert_eq!(cursor.next(), None);
+        assert!(cursor.rest().is_empty());
+
+        assert!(ArgCursor::looks_like_option("--name=x"));
+        assert!(ArgCursor::looks_like_option("--help"));
+        assert!(ArgCursor::looks_like_option("-"));
+        assert!(!ArgCursor::looks_like_option("fix --help"));
+        assert!(!ArgCursor::looks_like_option(""));
+    }
+
+    /// CLI-01a: the shared unknown-option refusal reproduces each spawn
+    /// family's generic wording byte for byte, and sanitises the token
+    /// it names. The not-yet-implemented spawn flags (`--brief` and
+    /// friends) keep their own strings in `spawn.rs` and are covered by
+    /// the command-level suites, not by this helper.
+    #[test]
+    fn unknown_option_keeps_each_callers_wording_and_sanitises() {
+        assert_eq!(
+            unknown_option(
+                "spawn",
+                "--wat",
+                "run `mx worker spawn --help` for the options mx accepts",
+            ),
+            "unknown spawn option `--wat`\n\n  run `mx worker spawn --help` for the options mx accepts"
+        );
+        assert_eq!(
+            unknown_option("approve", "--wat", "usage: mx worker approve NAME"),
+            "unknown approve option `--wat`\n\n  usage: mx worker approve NAME"
+        );
+        assert_eq!(
+            unknown_option("deny", "--wat", "usage: mx worker deny NAME [REASON]"),
+            "unknown deny option `--wat`\n\n  usage: mx worker deny NAME [REASON]"
+        );
+        assert_eq!(
+            unknown_option(
+                "spawn-team",
+                "--wat",
+                "usage: mx worker spawn-team --file SPEC.json [--open] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS]\n  run `mx worker spawn-team --help` for the spec shape",
+            ),
+            "unknown spawn-team option `--wat`\n\n  usage: mx worker spawn-team --file SPEC.json [--open] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS]\n  run `mx worker spawn-team --help` for the spec shape"
+        );
+        // A crafted flag cannot forge a second terminal line: the
+        // newline is flattened by display_safe, exactly as the
+        // pre-helper format! calls rendered it.
+        assert_eq!(
+            unknown_option("spawn", "--wat\nforged", "hint"),
+            "unknown spawn option `--wat forged`\n\n  hint"
+        );
     }
 }

@@ -3,6 +3,7 @@
 
 use super::lifecycle::enter_agent;
 use super::policy::{caller_parent, enforce_worker_policy_for};
+use super::{unknown_option, ArgCursor};
 use crate::config::Config;
 use crate::log;
 use crate::registry;
@@ -37,72 +38,57 @@ pub(crate) fn cmd_spawn(
     // flag nor its negation is given.
     let mut approve: Option<bool> = None;
     let mut approve_timeout: Option<u64> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--name" | "-n" => {
-                name = Some(args.get(i + 1).ok_or("--name needs a value")?.clone());
-                i += 2;
+                name = Some(cursor.flag_value("--name needs a value")?.clone());
             }
             "--harness" | "-H" => {
-                harness = Some(args.get(i + 1).ok_or("--harness needs a value")?.clone());
-                i += 2;
+                harness = Some(cursor.flag_value("--harness needs a value")?.clone());
             }
             "--task" | "-t" => {
-                task = Some(args.get(i + 1).ok_or("--task needs a value")?.clone());
-                i += 2;
+                task = Some(cursor.flag_value("--task needs a value")?.clone());
             }
             "--dir" | "-d" => {
-                dir = Some(args.get(i + 1).ok_or("--dir needs a value")?.clone());
-                i += 2;
+                dir = Some(cursor.flag_value("--dir needs a value")?.clone());
             }
             "--mx-tools" => {
                 mx_tools = Some(
-                    args.get(i + 1)
-                        .ok_or("--mx-tools needs `all`, `parent-only`, `none` or a list")?
+                    cursor
+                        .flag_value("--mx-tools needs `all`, `parent-only`, `none` or a list")?
                         .clone(),
                 );
-                i += 2;
             }
             "--objective" | "-O" => {
                 objective.clone_from(
-                    args
-                        .get(i + 1)
-                        .ok_or("--objective needs a name; see `mx objective list`")?,
+                    cursor.flag_value("--objective needs a name; see `mx objective list`")?,
                 );
-                i += 2;
             }
             "--model" | "-m" => {
                 model.clone_from(
-                    args
-                        .get(i + 1)
-                        .ok_or("--model needs a model name; see `mx models`")?,
+                    cursor.flag_value("--model needs a model name; see `mx models`")?,
                 );
-                i += 2;
             }
             "--approve" => {
                 approve = Some(true);
-                i += 1;
             }
             "--no-approve" => {
                 approve = Some(false);
-                i += 1;
             }
             "--approve-timeout" => {
-                let raw = args.get(i + 1).ok_or("--approve-timeout needs seconds")?;
+                let raw = cursor.flag_value("--approve-timeout needs seconds")?;
                 approve_timeout = Some(raw.parse::<u64>().map_err(|_| {
                     format!(
                         "invalid --approve-timeout `{}`: use a whole number of seconds",
                         util::display_safe(raw, false)
                     )
                 })?);
-                i += 2;
             }
             "--open" => {
                 open = true;
-                i += 1;
             }
-            other if other.starts_with('-') => {
+            other if ArgCursor::looks_like_option(other) => {
                 // Name the flags agents ask about by name: half of the
                 // preflight in the wild is checking whether they exist.
                 if other == "--brief" {
@@ -121,9 +107,10 @@ pub(crate) fn cmd_spawn(
                         "unknown spawn option `--label`: not implemented yet; --name is the only\n  identifier, and it is shown verbatim in the dashboard".to_string(),
                     );
                 }
-                return Err(format!(
-                    "unknown spawn option `{}`\n\n  run `mx worker spawn --help` for the options mx accepts",
-                    util::display_safe(other, false)
+                return Err(unknown_option(
+                    "spawn",
+                    other,
+                    "run `mx worker spawn --help` for the options mx accepts",
                 ));
             }
             other => {
@@ -135,7 +122,6 @@ pub(crate) fn cmd_spawn(
                         util::display_safe(other, false)
                     ));
                 }
-                i += 1;
             }
         }
     }
@@ -202,17 +188,17 @@ pub(crate) fn cmd_approve(
     args: &[String],
 ) -> Result<i32, String> {
     let mut name = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--name" | "-n" => {
-                name = Some(args.get(i + 1).ok_or("--name needs a value")?.clone());
-                i += 2;
+                name = Some(cursor.flag_value("--name needs a value")?.clone());
             }
-            other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown approve option `{}`\n\n  usage: mx worker approve NAME",
-                    util::display_safe(other, false)
+            other if ArgCursor::looks_like_option(other) => {
+                return Err(unknown_option(
+                    "approve",
+                    other,
+                    "usage: mx worker approve NAME",
                 ));
             }
             other => {
@@ -223,7 +209,6 @@ pub(crate) fn cmd_approve(
                     ));
                 }
                 name = Some(other.to_string());
-                i += 1;
             }
         }
     }
@@ -246,21 +231,20 @@ pub(crate) fn cmd_approve(
 pub(crate) fn cmd_deny(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut name = None;
     let mut reason = String::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--name" | "-n" => {
-                name = Some(args.get(i + 1).ok_or("--name needs a value")?.clone());
-                i += 2;
+                name = Some(cursor.flag_value("--name needs a value")?.clone());
             }
             "--reason" => {
-                reason.clone_from(args.get(i + 1).ok_or("--reason needs text")?);
-                i += 2;
+                reason.clone_from(cursor.flag_value("--reason needs text")?);
             }
-            other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown deny option `{}`\n\n  usage: mx worker deny NAME [REASON]",
-                    util::display_safe(other, false)
+            other if ArgCursor::looks_like_option(other) => {
+                return Err(unknown_option(
+                    "deny",
+                    other,
+                    "usage: mx worker deny NAME [REASON]",
                 ));
             }
             other => {
@@ -274,7 +258,6 @@ pub(crate) fn cmd_deny(root: &Path, args: &[String]) -> Result<i32, String> {
                         util::display_safe(other, false)
                     ));
                 }
-                i += 1;
             }
         }
     }
@@ -314,64 +297,54 @@ pub(crate) fn cmd_spawn_team(
     let mut max_in_flight: Option<usize> = None;
     let mut memory_budget: Option<u64> = None;
     let mut settle_secs: Option<u64> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
             "--open" => {
                 open = true;
-                i += 1;
             }
             // `--max-in-flight N` and `--memory-budget MB` are the two knobs
             // the wave script had and mx lacked: at most N members at once,
             // and only while their declared memory fits in MB.
             "--max-in-flight" => {
-                let raw = args
-                    .get(i + 1)
-                    .ok_or("--max-in-flight needs a number of members")?;
+                let raw = cursor.flag_value("--max-in-flight needs a number of members")?;
                 max_in_flight = Some(raw.parse::<usize>().map_err(|_| {
                     format!(
                         "invalid --max-in-flight `{}`: use a whole number of members",
                         util::display_safe(raw, false)
                     )
                 })?);
-                i += 2;
             }
             "--memory-budget" => {
-                let raw = args
-                    .get(i + 1)
-                    .ok_or("--memory-budget needs a number of megabytes")?;
+                let raw = cursor.flag_value("--memory-budget needs a number of megabytes")?;
                 memory_budget = Some(raw.parse::<u64>().map_err(|_| {
                     format!(
                         "invalid --memory-budget `{}`: use a whole number of megabytes",
                         util::display_safe(raw, false)
                     )
                 })?);
-                i += 2;
             }
             "--stream-timeout" => {
-                let raw = args
-                    .get(i + 1)
-                    .ok_or("--stream-timeout needs a number of seconds")?;
+                let raw = cursor.flag_value("--stream-timeout needs a number of seconds")?;
                 settle_secs = Some(raw.parse::<u64>().map_err(|_| {
                     format!(
                         "invalid --stream-timeout `{}`: use a whole number of seconds",
                         util::display_safe(raw, false)
                     )
                 })?);
-                i += 2;
             }
             "--file" | "-f" => {
                 file = Some(
-                    args.get(i + 1)
-                        .ok_or("--file needs a path to a JSON team spec")?
+                    cursor
+                        .flag_value("--file needs a path to a JSON team spec")?
                         .clone(),
                 );
-                i += 2;
             }
-            other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown spawn-team option `{}`\n\n  usage: mx worker spawn-team --file SPEC.json [--open] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS]\n  run `mx worker spawn-team --help` for the spec shape",
-                    util::display_safe(other, false)
+            other if ArgCursor::looks_like_option(other) => {
+                return Err(unknown_option(
+                    "spawn-team",
+                    other,
+                    "usage: mx worker spawn-team --file SPEC.json [--open] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS]\n  run `mx worker spawn-team --help` for the spec shape",
                 ))
             }
             other => {
@@ -379,7 +352,6 @@ pub(crate) fn cmd_spawn_team(
                     return Err("mx worker spawn-team takes one spec file".to_string());
                 }
                 file = Some(other.to_string());
-                i += 1;
             }
         }
     }
