@@ -47,7 +47,7 @@ pub(crate) fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     // shows a notice instead, so no key may reach the form.
     let form_visible = app.size.0 >= FORM_MIN_SIZE.0 && app.size.1 >= FORM_MIN_SIZE.1;
     if !visible {
-        return handle_key_tiny(app, key);
+        return handle_key_tiny(app, &key);
     }
     // Keystrokes edit the filter while the prompt is open; everything else in
     // Browse waits until the prompt is closed.
@@ -78,29 +78,29 @@ pub(crate) fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         };
     }
     match app.screen {
-        Screen::Browse => handle_browse_key(app, key),
+        Screen::Browse => handle_browse_key(app, &key),
         Screen::ConfirmKill(ref name) => {
             let name = name.clone();
-            handle_confirm_key(app, &name, key, Action::Kill, true)
+            handle_confirm_key(app, &name, &key, Action::Kill, true)
         }
         Screen::ConfirmRestart(ref name) => {
             let name = name.clone();
-            handle_confirm_key(app, &name, key, Action::Restart, true)
+            handle_confirm_key(app, &name, &key, Action::Restart, true)
         }
         Screen::ConfirmDelete(ref name) => {
             let name = name.clone();
-            handle_confirm_key(app, &name, key, Action::Delete, false)
+            handle_confirm_key(app, &name, &key, Action::Delete, false)
         }
         Screen::New(_) => handle_new_form_key(app, key, form_visible),
-        Screen::Log => handle_log_key(app, key),
-        Screen::Help => handle_help_key(app, key),
+        Screen::Log => handle_log_key(app, &key),
+        Screen::Help => handle_help_key(app, &key),
     }
 }
 
 /// Keys while the dashboard is too small to draw: only the escape hatch is
 /// live. The filter prompt must still be escapable on a tiny screen; q stays a
 /// quit so a wedged dashboard can always be left.
-fn handle_key_tiny(app: &mut App, key: Key) -> Option<Action> {
+fn handle_key_tiny(app: &mut App, key: &Key) -> Option<Action> {
     // A paste on a tiny screen inserts nowhere (the prompt it would
     // edit is not drawn) and must not quit via a pasted `q` (TUI-03).
     if matches!(key, Key::Paste(_)) {
@@ -153,12 +153,8 @@ fn handle_filter_key(app: &mut App, key: Key) {
 
 /// Keys on the main Browse screen: navigation, view scrolling, worker actions
 /// and the transitions into the overlays.
-fn handle_browse_key(app: &mut App, key: Key) -> Option<Action> {
+fn handle_browse_key(app: &mut App, key: &Key) -> Option<Action> {
     match key {
-        // On the browse screen a paste is dropped whole (TUI-03): its
-        // bytes are data for a field or a session, never commands —
-        // a pasted `x`, `r` or `q` must not kill, restart or quit.
-        Key::Paste(_) => None,
         Key::Char('q') | Key::CtrlC => Some(Action::Quit),
         Key::Char('i') => {
             if app.workers.get(app.selected).is_some() {
@@ -224,6 +220,10 @@ fn handle_browse_key(app: &mut App, key: Key) -> Option<Action> {
         // The overlay's text is read by the caller: key handling never
         // touches the disk. `Action::OpenLog` comes back already filled.
         Key::Char('L') => Some(Action::OpenLog),
+        // Paste falls through to this wildcard with every other unbound
+        // key: on the browse screen a paste is dropped whole (TUI-03) —
+        // its bytes are data for a field or a session, never commands, so
+        // a pasted `x`, `r` or `q` must not kill, restart or quit.
         _ => None,
     }
 }
@@ -234,7 +234,7 @@ fn handle_browse_key(app: &mut App, key: Key) -> Option<Action> {
 fn handle_confirm_key(
     app: &mut App,
     name: &str,
-    key: Key,
+    key: &Key,
     action: fn(String) -> Action,
     enter_confirms: bool,
 ) -> Option<Action> {
@@ -242,7 +242,7 @@ fn handle_confirm_key(
     // (`Key::Paste` is neither `y` nor a dismiss key), so a pasted `y`
     // cannot confirm a kill/restart/delete.
     let confirms =
-        matches!(key, Key::Char('y' | 'Y')) || (enter_confirms && key == Key::Enter);
+        matches!(key, Key::Char('y' | 'Y')) || (enter_confirms && *key == Key::Enter);
     if confirms {
         let n = name.to_string();
         app.screen = Screen::Browse;
@@ -409,7 +409,7 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
 }
 
 /// Keys on the log overlay: scrolling plus the dismiss keys.
-fn handle_log_key(app: &mut App, key: Key) -> Option<Action> {
+fn handle_log_key(app: &mut App, key: &Key) -> Option<Action> {
     match key {
         // The same dismiss keys as the help box: none of them may quit.
         Key::Char('L' | 'q') | Key::Esc | Key::CtrlC => {
@@ -437,7 +437,7 @@ fn handle_log_key(app: &mut App, key: Key) -> Option<Action> {
 }
 
 /// Keys on the help overlay: any dismiss key closes it, none may quit.
-fn handle_help_key(app: &mut App, key: Key) -> Option<Action> {
+fn handle_help_key(app: &mut App, key: &Key) -> Option<Action> {
     match key {
         Key::Char('?' | 'q') | Key::Esc | Key::CtrlC => {
             app.screen = Screen::Browse;

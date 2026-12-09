@@ -5,7 +5,7 @@ use super::Tmux;
 
 /// The tmux `send-keys` name for a non-character key, `None` for a key a
 /// terminal cannot express.
-fn key_name(key: crate::term::Key) -> Option<String> {
+fn key_name(key: &crate::term::Key) -> Option<String> {
     use crate::term::Key;
     let name = match key {
         Key::Enter => "Enter",
@@ -150,7 +150,7 @@ impl Tmux {
             }
             Key::Unknown => Ok(()),
             other => {
-                let Some(name) = key_name(other) else {
+                let Some(name) = key_name(&other) else {
                     return Ok(());
                 };
                 let out = self.run(["send-keys", "-t", &target, &name])?;
@@ -170,16 +170,16 @@ mod tests {
 
     #[test]
     fn keys_map_to_the_tmux_names_a_terminal_sends() {
-        assert_eq!(key_name(Key::Enter).as_deref(), Some("Enter"));
-        assert_eq!(key_name(Key::PageUp).as_deref(), Some("PPage"));
-        assert_eq!(key_name(Key::PageDown).as_deref(), Some("NPage"));
-        assert_eq!(key_name(Key::Backspace).as_deref(), Some("BSpace"));
-        assert_eq!(key_name(Key::BackTab).as_deref(), Some("BTab"));
-        assert_eq!(key_name(Key::CtrlC).as_deref(), Some("C-c"));
-        assert_eq!(key_name(Key::Ctrl('x')).as_deref(), Some("C-x"));
+        assert_eq!(key_name(&Key::Enter).as_deref(), Some("Enter"));
+        assert_eq!(key_name(&Key::PageUp).as_deref(), Some("PPage"));
+        assert_eq!(key_name(&Key::PageDown).as_deref(), Some("NPage"));
+        assert_eq!(key_name(&Key::Backspace).as_deref(), Some("BSpace"));
+        assert_eq!(key_name(&Key::BackTab).as_deref(), Some("BTab"));
+        assert_eq!(key_name(&Key::CtrlC).as_deref(), Some("C-c"));
+        assert_eq!(key_name(&Key::Ctrl('x')).as_deref(), Some("C-x"));
         // Printable characters travel as literal text, not as a key name.
-        assert_eq!(key_name(Key::Char('a')), None);
-        assert_eq!(key_name(Key::Unknown), None);
-        assert_eq!(key_name(Key::Paste("hello".to_string())), None);
+        assert_eq!(key_name(&Key::Char('a')), None);
+        assert_eq!(key_name(&Key::Unknown), None);
+        assert_eq!(key_name(&Key::Paste("hello".to_string())), None);
     }
 }

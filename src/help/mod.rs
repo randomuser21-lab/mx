@@ -179,12 +179,12 @@ pub(crate) fn unknown_help_error(path: &[&str]) -> Option<String> {
     let second = path.get(1).copied();
     let known = match first {
         "worker" | "workers" => second
-            .map_or(true, |s| WORKER_SUBS.iter().any(|w| w.worker.contains(&s))),
+            .is_none_or(|s| WORKER_SUBS.iter().any(|w| w.worker.contains(&s))),
         "objective" | "objectives" => {
-            second.map_or(true, |s| OBJECTIVE_SUBS.contains(&s))
+            second.is_none_or(|s| OBJECTIVE_SUBS.contains(&s))
         }
-        "feedback" | "feedbacks" => second.map_or(true, |s| FEEDBACK_SUBS.contains(&s)),
-        "lock" => second.map_or(true, |s| LOCK_SUBS.contains(&s)),
+        "feedback" | "feedbacks" => second.is_none_or(|s| FEEDBACK_SUBS.contains(&s)),
+        "lock" => second.is_none_or(|s| LOCK_SUBS.contains(&s)),
         "init" | "log" | "logs" | "history" | "install" | "doctor" | "config" | "restore"
         | "models" | "mcp" | "tui" | "dashboard" | "master" | "back" | "home"
         | "orchestrator-prompt" | "prompt" | "orchestrator-skill" | "supervision" | "help" => {
@@ -248,7 +248,7 @@ fn did_you_mean<'a>(token: &str, candidates: &[&'a str]) -> Option<&'a str> {
         let plausible = distance <= 2
             || (token.len() >= 2 && candidate.starts_with(token))
             || token.starts_with(candidate);
-        if plausible && best.map_or(true, |(_, d)| distance < d) {
+        if plausible && best.is_none_or(|(_, d)| distance < d) {
             best = Some((candidate, distance));
         }
     }
@@ -263,7 +263,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
     for (i, ca) in a.iter().enumerate() {
         let mut next = vec![i + 1];
         for (j, cb) in b.iter().enumerate() {
-            next.push((next[j] + 1).min(row[j + 1] + 1).min(row[j] + if ca == cb { 0 } else { 1 }));
+            next.push((next[j] + 1).min(row[j + 1] + 1).min(row[j] + usize::from(ca != cb)));
         }
         row = next;
     }
@@ -408,12 +408,15 @@ mod tests {
         assert!(err.contains("unknown help topic `typo`"), "{err}");
         assert!(err.contains("mx help"), "{err}");
         // `mx worker typo --help`: the flag right after the path.
-        let args: Vec<String> = ["worker", "typo", "--help"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["worker", "typo", "--help"]
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         assert!(help_flag_error(&args).is_some());
         // Payload position is not a help request.
         let args: Vec<String> = ["worker", "send", "name", "--help"]
             .iter()
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .collect();
         assert!(help_flag_error(&args).is_none());
     }

@@ -46,7 +46,7 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
         // record's unknown fields raw below instead of refusing it. The
         // presentation (`--json`) view has its own documented key set and
         // does not carry the version or the preserved fields.
-        field!("version", "1".to_string());
+        field!("version", "1");
     }
     field!("name", json_string(&w.name));
     field!("harness", json_string(&w.harness));

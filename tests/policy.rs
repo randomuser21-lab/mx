@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
 #[test]
@@ -1584,7 +1585,7 @@ fn tst03_run_pty_mcp(
         inner.push(' ');
         inner.push_str(&shell_quote(a));
     }
-    inner.push_str(&format!(" < {}", shell_quote(&request_file.display().to_string())));
+    let _ = write!(inner, " < {}", shell_quote(&request_file.display().to_string()));
     let mut command = Command::new("script");
     command
         .args(["-qec", &inner, "/dev/null"])

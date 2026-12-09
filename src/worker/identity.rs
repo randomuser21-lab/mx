@@ -473,21 +473,21 @@ fn config_or_last_good(result: Result<Config, String>) -> Config {
         Ok(cfg) => {
             *LAST_GOOD_CONFIG
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cfg.clone());
             *LAST_CONFIG_ERROR
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             cfg
         }
         Err(e) => {
             let last_good = LAST_GOOD_CONFIG
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             let fresh_error = {
                 let mut warned = LAST_CONFIG_ERROR
                     .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let fresh = warned.as_deref() != Some(e.as_str());
                 if fresh {
                     *warned = Some(e.clone());
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn tui_config_lookup_keeps_the_last_valid_config_on_a_broken_load() {
         static ENV: Mutex<()> = Mutex::new(());
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut good = Config::default();
         good.general.orchestrator_session = "main-orch".to_string();
         assert_eq!(
