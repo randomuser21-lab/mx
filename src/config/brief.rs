@@ -1,11 +1,18 @@
 use super::Vars;
 use std::fmt::Write as _;
+use std::path::Path;
 
 pub(crate) fn default_config_text() -> String {
     let cfg = super::Config::default();
     let mut out = String::new();
     out.push_str("# Multiplexeur — mx workers, each in its own harness session\n");
-    out.push_str("# This file is safe to commit with your project.\n\n");
+    out.push_str(
+        "# Layered over the global config. In the default global state mode this file lives in\n",
+    );
+    out.push_str(
+        "# the global per-project store (see `mx config` for the path in effect); with\n",
+    );
+    out.push_str("# MX_STATE_MODE=local it is <root>/.mx/config.toml and safe to commit.\n\n");
     out.push_str("[general]\n");
     let _ = writeln!(out, 
         "default_harness = \"{}\"",
@@ -144,7 +151,10 @@ with `mx worker status done` from inside their session. Inspect them with `mx wo
 
 Native tools: {}.
 
-Configuration: .mx/config.toml
+Configuration: run `mx config` for the project file in effect. By default
+(global state mode) that is the global per-project store, not
+<root>/.mx/config.toml; the local path applies only with
+MX_STATE_MODE=local.
 "#,
         crate::mcpconfig::TOOL_NAMES
             .iter()
@@ -162,20 +172,26 @@ fn objective_block(vars: &Vars<'_>) -> String {
     if vars.objective.is_empty() {
         return String::new();
     }
+    // Objectives live in the project state directory: the global store
+    // by default, `<root>/.mx` only in local mode. Naming the real
+    // directory keeps the brief true in both modes (CF-01).
+    let objective_path = crate::objective::dir(Path::new(vars.root))
+        .join(format!("{}.md", crate::objective::slug(vars.objective)));
     let mut out = format!(
         "- You share the objective `{}` with every other worker spawned for it.",
         vars.objective
     );
     if vars.objective_text.is_empty() {
         let _ = write!(out, 
-            "\n  Its document is {}/.mx/objectives/{}.md (not written yet).",
-            vars.root, vars.objective
+            "\n  Its document is {} (not written yet).",
+            objective_path.display()
         );
         return out;
     }
     let _ = write!(out, 
-        "\n  Objective `{}` ({}/.mx/objectives/{}.md):",
-        vars.objective, vars.root, vars.objective
+        "\n  Objective `{}` ({}):",
+        vars.objective,
+        objective_path.display()
     );
     for line in vars.objective_text.lines() {
         out.push_str("\n  | ");
@@ -244,8 +260,9 @@ pub(crate) fn brief(vars: &Vars<'_>, policy: &crate::policy::ToolPolicy) -> Stri
     line!("- When your own task is finished, set your status to done and stop.");
     line!("");
     line!(format!(
-        "Project root: {}. mx state: {}/.mx",
-        vars.root, vars.root
+        "Project root: {}. mx state: {}",
+        vars.root,
+        crate::util::project_state_dir(Path::new(vars.root)).display()
     ));
     line!(format!("Working directory: {}.", vars.dir));
     line!(format!(

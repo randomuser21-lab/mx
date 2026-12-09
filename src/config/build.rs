@@ -36,6 +36,7 @@ fn expand_inner(template: &str, vars: &Vars<'_>, with_model: bool) -> String {
             "uid" => Some(vars.uid),
             "runtime" => Some(vars.runtime),
             "objective" => Some(vars.objective),
+            "objective_text" => Some(vars.objective_text),
             _ => None,
         };
         match value {
@@ -46,6 +47,69 @@ fn expand_inner(template: &str, vars: &Vars<'_>, with_model: bool) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Placeholder names a harness template may use (the allowlist in
+/// `docs/architecture.md`). `{model}` is a known name: it expands only
+/// inside `model_args` and stays literal elsewhere, by design, so a
+/// task text can never leak the model name.
+const KNOWN_PLACEHOLDERS: &[&str] = &[
+    "name",
+    "task",
+    "dir",
+    "root",
+    "session",
+    "orchestrator",
+    "parent",
+    "brief",
+    "model",
+    "home",
+    "uid",
+    "runtime",
+    "objective",
+    "objective_text",
+];
+
+/// Reject an unknown placeholder in a harness template at load time.
+///
+/// A typo such as `{hom}` used to stay literal and fail late (and
+/// confusingly) at spawn; `normalize` rejects it here instead, naming
+/// the harness, the field and the offending placeholder. Only
+/// identifier-like keys (`[A-Za-z0-9_-]+`, no spaces or punctuation)
+/// count as placeholder attempts: literal brace text such as
+/// `{{task}}` or `{"a": 1}` is not a placeholder and stays allowed,
+/// exactly as `expand` leaves it alone.
+pub(super) fn validate_template_placeholders(
+    template: &str,
+    harness_name: &str,
+    field: &str,
+) -> Result<(), String> {
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let key = &after[..end];
+        let is_placeholder_attempt = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if is_placeholder_attempt && !KNOWN_PLACEHOLDERS.contains(&key) {
+            return Err(format!(
+                "harness `{}` {} uses unknown placeholder {{{key}}}; known placeholders are {} (fix the typo: unknown placeholders are rejected at load instead of failing late at spawn)",
+                crate::util::display_safe(harness_name, false),
+                field,
+                KNOWN_PLACEHOLDERS
+                    .iter()
+                    .map(|name| format!("{{{name}}}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ));
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
 }
 
 impl Harness {

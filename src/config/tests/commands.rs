@@ -101,6 +101,32 @@ fn model_is_only_a_model_args_placeholder() {
 }
 
 #[test]
+fn objective_text_placeholder_expands_once() {
+    let vars = Vars {
+        name: "r",
+        task: "",
+        dir: "/tmp",
+        session: "s",
+        orchestrator: "m",
+        parent: "",
+        root: "/tmp",
+        brief: "",
+        mcp_args: &[],
+        home: "",
+        uid: "",
+        runtime: "",
+        objective: "ship-it",
+        objective_text: "the goal mentions {name} literally",
+        model: "",
+    };
+    assert_eq!(
+        expand("[{objective_text}]", &vars),
+        "[the goal mentions {name} literally]",
+        "the objective document is a value: single pass, never rescanned"
+    );
+}
+
+#[test]
 fn unknown_placeholder_is_literal() {
     let vars = Vars {
         name: "r",

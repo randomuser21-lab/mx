@@ -306,9 +306,16 @@ the previous dashboard produced no frame at all within 6 s.
   `util::sanitize_terminal_text` / `display_safe`.
 - **Placeholders are single-pass**: `{name} {task} {dir} {root} {session}
   {orchestrator} {parent} {brief} {home}
-  {uid} {runtime} {objective}`, plus `{model}` which is expanded only inside
-  `model_args` and stays literal everywhere else. Unknown placeholders stay
-  literal.
+  {uid} {runtime} {objective} {objective_text}`, plus `{model}` which is
+  expanded only inside
+  `model_args` and stays literal everywhere else. Values are never rescanned, so
+  a task or objective document mentioning `{dir}` stays literal. At load,
+  `normalize` rejects identifiers outside this allowlist in harness templates
+  (`command`, `args`, `prompt`, `brief_args`, `resume_args`, `model_args`) with
+  the harness and field named, instead of leaving a typo such as `{hom}` to
+  fail late at spawn; non-identifier brace text (`{{task}}`, JSON) is literal
+  and allowed. An empty `session_prefix` is likewise a load error, not a
+  silent reset to `mx-`.
 - **A built-in harness is one file** (`src/harness/builtins/<name>.rs`) holding
   a `Builtin`: its `HarnessSpec` (launch command line), its `HarnessDriver`
   (`spawn_plan`, `setup_mcp`, `install`, `task_delivery`, login check) and its
@@ -326,11 +333,13 @@ the previous dashboard produced no frame at all within 6 s.
 
 ## State, config, identity
 
-- Worker records: `<root>/.mx/workers/<slug>-<16hex-fnv1a>.json`, one
+- Worker records live in the project state directory (see the config
+  bullet below for the global-vs-local rule):
+  `workers/<slug>-<16hex-fnv1a>.json`, one
   JSON object each, written atomically under an flock on
-  `.mx/workers.lock`. The filename is derived but not authoritative:
+  `workers.lock`. The filename is derived but not authoritative:
   listing also matches by content, and legacy records under
-  `.mx/agents/` are still read.
+  `.mx/agents/` (local mode) are still read.
 - Worker records are local runtime state, not source. `.gitignore` ignores the
   whole `/.mx/` tree (records, `workers.lock`, generated `agents/`, `mcp/`,
   `omp/`, `ORCHESTRATOR.md`), so worker state never appears in `git status`. This
@@ -339,11 +348,21 @@ the previous dashboard produced no frame at all within 6 s.
 - `mx worker list --json` and MCP `list_workers` share one record shape. Change
   both surfaces together.
 - Config layering is per key: compiled defaults < global
-  `$XDG_CONFIG_HOME/mx/config.toml` < project
-  `<root>/.mx/config.toml`. `args = []` in a project file overrides
-  non-empty built-in args.
+  `$XDG_CONFIG_HOME/mx/config.toml` < project file in effect. The
+  project file is **not** always `<root>/.mx/config.toml`: the shipped
+  default is the global per-project store
+  (`~/.mx/projects/<key>/config.toml`, or `$MX_STATE_HOME/projects/<key>/…`),
+  and `<root>/.mx/config.toml` is loaded only with
+  `MX_STATE_MODE=local`. `mx config`, `mx doctor`, `mx init` and every
+  error message print the path in effect via `project_config_path`;
+  when a `<root>/.mx/config.toml` exists in global mode, loading warns
+  explicitly that it is ignored. `args = []` in a project file overrides
+  non-empty built-in args. The dashboard orchestrator lookup keeps the
+  last valid config (with a warning) when a reload fails, instead of
+  silently falling back to defaults.
 - Root resolution: `--root` > `MX_PROJECT` > walk up to the nearest
-  `.mx/config.toml`, `.git` or `.mx`.
+  `.mx/config.toml`, `.git` or `.mx`. That marker identifies the root
+  only: in global mode it does not imply the local config is loaded.
 - Socket resolution: `--socket` > `general.socket` > `MX_TMUX_SOCKET` >
   `mx-<dir>-<hash8>`. By default, one tmux server per project root.
 - Session names: `session_prefix` plus the first 36 slug characters, with a

@@ -1,5 +1,11 @@
 //! Turn an optional explicit root into a resolved project root: explicit path,
 //! `MX_PROJECT`, then a walk up to the nearest project marker.
+//!
+//! A marker identifies the *root*; it does not say which config file
+//! is in effect. In the shipped global state mode the project config
+//! lives in the global per-project store, so a `<root>/.mx` (or its
+//! `config.toml`) found here is only a marker — `Config::load` warns
+//! when such a local file exists but will be ignored (CF-01).
 
 use crate::util;
 use std::env;
@@ -35,6 +41,9 @@ pub(super) fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
         }
     }
     // Walk up to the nearest project marker when no explicit root is given.
+    // `.mx/config.toml` is listed explicitly for readability even
+    // though `.mx` alone already matches it: both are root markers,
+    // not (in global mode) the loaded config path.
     if explicit.is_none() {
         let mut cur = Some(start.as_path());
         while let Some(dir) = cur {

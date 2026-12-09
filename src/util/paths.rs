@@ -66,21 +66,30 @@ fn project_key(root: &Path) -> String {
     }
 }
 
+/// Whether the per-project store is the historical local layout
+/// (`root/.mx`) instead of the shipped global default.
+///
+/// The default delivered by the binary is global; only an explicit
+/// `MX_STATE_MODE=local` opts into the local layout. Unit tests compiled
+/// with `cfg(test)` default to local so they never touch the real
+/// `~/.mx`; the shipped binary (and the integration tests that run it)
+/// default to the global store. This is the one place that decision
+/// lives: config paths, `mx config`/`mx doctor` output and the
+/// "local config ignored" warning all read it from here.
+pub(crate) fn state_mode_is_local() -> bool {
+    match env::var_os("MX_STATE_MODE") {
+        Some(v) => v.to_string_lossy() == "local",
+        None => cfg!(test),
+    }
+}
+
 /// The per-project state directory, global unless `MX_STATE_MODE=local`.
 ///
 /// In local mode the store is `root/.mx` (the historical layout, kept
 /// for the test suite and for anyone who wants the data to live with the
 /// project). The default is global: `state_home()/projects/<key>`.
 pub(crate) fn project_state_dir(root: &Path) -> PathBuf {
-    let local = match env::var_os("MX_STATE_MODE") {
-        Some(v) => v.to_string_lossy() == "local",
-        // Unit tests compile this crate with `cfg(test)` and call this directly
-        // with temp roots: keep them on the historical local layout so they
-        // never touch the real `~/.mx`. The shipped binary (and the
-        // integration tests that run it) default to the global store.
-        None => cfg!(test),
-    };
-    if local {
+    if state_mode_is_local() {
         return root.join(".mx");
     }
     project_store_dir(root)
@@ -94,8 +103,38 @@ pub(crate) fn project_store_dir(root: &Path) -> PathBuf {
     state_home().join("projects").join(project_key(root))
 }
 
+/// The project config file actually in effect for `root`.
+///
+/// In the shipped global default this is
+/// `state_home()/projects/<key>/config.toml`, *not*
+/// `<root>/.mx/config.toml`; the local path is used only with
+/// `MX_STATE_MODE=local`. Every message that points the user at the
+/// project config must print this path, never a hardcoded `.mx/...`.
 pub(crate) fn project_config_path(root: &Path) -> PathBuf {
     project_state_dir(root).join("config.toml")
+}
+
+/// The historical local project config location, `<root>/.mx/config.toml`.
+/// In global mode this file is only a project-root marker for
+/// `resolve_root`; it is not loaded.
+pub(crate) fn local_project_config_path(root: &Path) -> PathBuf {
+    root.join(".mx").join("config.toml")
+}
+
+/// The local project config file when it exists but will *not* be
+/// loaded: global mode (the shipped default) with a
+/// `<root>/.mx/config.toml` on disk. `None` in local mode (where the
+/// file is the config in effect), when no such file exists, or when
+/// the path in effect happens to be the local file anyway.
+pub(crate) fn ignored_local_project_config_path(root: &Path) -> Option<PathBuf> {
+    if state_mode_is_local() {
+        return None;
+    }
+    let local = local_project_config_path(root);
+    if local == project_config_path(root) || !local.is_file() {
+        return None;
+    }
+    Some(local)
 }
 
 pub(crate) fn shorten_path(path: &str, max: usize) -> String {

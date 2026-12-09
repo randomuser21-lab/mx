@@ -454,8 +454,67 @@ pub(crate) fn orchestrator_session_among(
     orchestrator_from_env_or_tmux(cfg, tmux, known)
 }
 
+/// The last config the dashboard lookup loaded successfully. A config
+/// edited into an invalid state mid-session must not silently revert
+/// the orchestrator session (and every worker's parentage) to the
+/// compiled default: the dashboard keeps serving the last valid
+/// config and warns instead (CF-04).
+static LAST_GOOD_CONFIG: std::sync::Mutex<Option<Config>> = std::sync::Mutex::new(None);
+/// The load error last warned about, so a broken config warns once per
+/// distinct error rather than once per dashboard refresh.
+static LAST_CONFIG_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The config for the dashboard lookup: the freshly loaded one on
+/// success (remembered as the new last-good), the last valid config
+/// — or, before any load succeeded, the default made loud — on
+/// failure. Never a silent `unwrap_or_default`.
+fn config_or_last_good(result: Result<Config, String>) -> Config {
+    match result {
+        Ok(cfg) => {
+            *LAST_GOOD_CONFIG
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
+            *LAST_CONFIG_ERROR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            cfg
+        }
+        Err(e) => {
+            let last_good = LAST_GOOD_CONFIG
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let fresh_error = {
+                let mut warned = LAST_CONFIG_ERROR
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let fresh = warned.as_deref() != Some(e.as_str());
+                if fresh {
+                    *warned = Some(e.clone());
+                }
+                fresh
+            };
+            if fresh_error {
+                crate::log::warning(
+                    "config",
+                    &format!(
+                        "cannot load config for the dashboard orchestrator lookup: {}; {}",
+                        display_safe(&e, false),
+                        if last_good.is_some() {
+                            "keeping the last valid config"
+                        } else {
+                            "falling back to the default config until a valid load succeeds"
+                        }
+                    ),
+                );
+            }
+            last_good.unwrap_or_default()
+        }
+    }
+}
+
 pub(crate) fn orchestrator_session_for_tui(tmux: &Tmux, root: &Path) -> String {
-    let cfg = Config::load(root).unwrap_or_default();
+    let cfg = config_or_last_good(Config::load(root));
     let listed = crate::registry::list(root).unwrap_or_default();
     orchestrator_session_among(&cfg, tmux, &listed)
 }
@@ -514,6 +573,26 @@ pub(crate) fn unmanaged_session(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// CF-04: a config that breaks mid-session must neither silently
+    /// reset the configured orchestrator session to the default nor
+    /// lose the last valid config the dashboard was using.
+    #[test]
+    fn tui_config_lookup_keeps_the_last_valid_config_on_a_broken_load() {
+        static ENV: Mutex<()> = Mutex::new(());
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let mut good = Config::default();
+        good.general.orchestrator_session = "main-orch".to_string();
+        assert_eq!(
+            config_or_last_good(Ok(good)).general.orchestrator_session,
+            "main-orch"
+        );
+        let kept = config_or_last_good(Err("broken config (test)".to_string()));
+        assert_eq!(
+            kept.general.orchestrator_session, "main-orch",
+            "a broken reload must keep the last valid config, not the default"
+        );
+    }
 
     #[test]
     fn session_slug_folds_accents_without_hashing() {
