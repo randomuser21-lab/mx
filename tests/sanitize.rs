@@ -111,9 +111,13 @@ fn record_fields_are_sanitized_across_human_commands() {
     assert_no_escapes(&err, "capture stderr");
     assert_no_escapes(&out, "capture stdout");
 
-    // status echoes the record's name after writing it.
+    // Since LC-01 the transition table refuses a Direct write from an
+    // unknown status (the poisoned `running<ESC>…` above is not the known
+    // `running`), so the status verb now errors instead of echoing a
+    // successful write — the refusal still carries record fields, and
+    // they still reach the terminal sanitized.
     let (ok, out, err) = p.run(&["worker", "status", &name, "running"]);
-    assert!(ok, "{err}");
+    assert!(!ok, "unknown poisoned status must refuse the Direct write: {out}");
     assert_no_escapes(&out, "status stdout");
     assert_no_escapes(&err, "status stderr");
 }
