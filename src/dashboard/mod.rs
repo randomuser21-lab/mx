@@ -15,7 +15,7 @@ pub(crate) use refresh::ResultHead;
 
 use crate::config::Config;
 use crate::registry::{self, Worker};
-use crate::term::{KeyParser, Terminal};
+use crate::term::{Key, KeyParser, Terminal};
 use crate::tmux::{self, Tmux};
 use crate::tui::{self, App, Screen};
 use crate::util::now_secs;
@@ -80,7 +80,13 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
                 // in a session, close an overlay). Intercepting it here would
                 // quit from inside a session or an overlay, which the key
                 // handlers document against.
-                for key in parser.push(&bytes) {
+                // One read can carry a whole batch ("q" followed by more
+                // keys typed or pasted behind it). Dispatch stops at quit
+                // (DB-05): keys after the quitting one must not attach,
+                // spawn, or mutate anything on the way out, and the parser
+                // is reset so nothing it held can fire either. The loop's
+                // own `app.quit` check then leaves.
+                let quit = dispatch_batch(parser.push(&bytes), |key| {
                     let replaced = dispatch_key(&mut app, &root, tmux, &mut terminal, key);
                     if replaced {
                         tick.held_pass = 0;
@@ -89,6 +95,10 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
                     // idle.
                     tick.idle_passes = 0;
                     tick.dirty = true;
+                    app.quit
+                });
+                if quit {
+                    parser = KeyParser::default();
                 }
             }
         }
@@ -242,5 +252,52 @@ fn bind_return_key(app: &mut App, tmux: &Tmux) {
     }
     if let Err(e) = tmux.bind_return_key(&return_key, &app.orchestrator) {
         app.toast = Some((format!("return key not bound: {e}"), now_secs()));
+    }
+}
+
+/// Dispatch one read's keys in order, stopping as soon as the action for a
+/// key reports quit (DB-05). Remaining keys of the batch are dropped with
+/// the batch vector, un-dispatched. Returns whether quit stopped the batch.
+fn dispatch_batch<F>(keys: Vec<Key>, mut dispatch: F) -> bool
+where
+    F: FnMut(Key) -> bool,
+{
+    for key in keys {
+        if dispatch(key) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_in_a_batch_stops_dispatch_of_the_rest() {
+        // DB-05: batch [q, x] — `x` would attach/spawn if dispatched after
+        // `q`; it must never reach the handler.
+        let mut dispatched = Vec::new();
+        let quit = dispatch_batch(
+            vec![Key::Char('q'), Key::Char('x'), Key::Char('j')],
+            |key| {
+                dispatched.push(key);
+                key == Key::Char('q')
+            },
+        );
+        assert!(quit);
+        assert_eq!(dispatched, vec![Key::Char('q')]);
+    }
+
+    #[test]
+    fn batch_without_quit_dispatches_every_key() {
+        let mut count = 0;
+        let quit = dispatch_batch(vec![Key::Char('j'), Key::Char('k')], |_key| {
+            count += 1;
+            false
+        });
+        assert!(!quit);
+        assert_eq!(count, 2);
     }
 }
