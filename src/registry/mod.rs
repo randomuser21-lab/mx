@@ -28,7 +28,7 @@ pub(crate) use json::{json_string, json_string_into, Json};
 pub(crate) use lock::{ensure_state, lock, workers_dir, RegistryLock};
 #[cfg(test)]
 pub(crate) use lock::{reset_workers_dir_calls, workers_dir_calls};
-pub(crate) use record::{Worker, RECORD_STATUSES, SETTABLE_STATUSES};
+pub(crate) use record::{can_transition, TransitionVia, Worker, RECORD_STATUSES, SETTABLE_STATUSES};
 pub(crate) use record_io::{file_stem, file_stem_into, read_record};
 #[cfg(test)]
 pub(crate) use record_io::{file_stem_derivations, reset_file_stem_derivations};

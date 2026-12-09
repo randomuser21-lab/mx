@@ -101,6 +101,13 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
     // The listing the previous pass produced. Handing it back lets the next
     // pass move unchanged records across instead of re-reading and re-parsing
     // every file; a record touched since is read again.
+    // LC-05: load the config once so each refresh tick can sweep expired
+    // approvals (a pending worker whose deadline passes is denied during
+    // the wait instead of waiting forever) - `cfg = None` skipped the
+    // sweep entirely. A config that fails to load falls back to the old
+    // no-sweep pass; the pending-aware accounting below still reports
+    // approval-pending workers truthfully in that case.
+    let cfg = crate::config::Config::load(root).ok();
     let mut prev: Option<crate::registry::Listing> = None;
     loop {
         let crate::registry::Listing {
@@ -112,7 +119,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
         // dashboard and `list` show; a dead pane must not read "running". The
         // pane snapshot comes back too, so the liveness pass below does not
         // fork a second `list-panes -a` per socket.
-        let (_, _, panes) = refresh_statuses_full(root, None, &mut workers, true);
+        let (_, _, panes) = refresh_statuses_full(root, cfg.as_ref(), &mut workers, true);
         // Everything this loop's next decision depends on, fingerprinted: two
         // ticks with the same digest cannot change the answer, so the sleep
         // between them may grow. Taken here, before any of the early returns,
@@ -150,8 +157,16 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
         // A socket the status pass could not reach is a transport failure, not
         // an empty world: `refresh_statuses_full` leaves an unreachable socket
         // out of `panes`, so a selected worker on it must fail the wait rather
-        // than read as finished.
+        // than read as finished. Workers whose classification needs no pane
+        // are exempt (LC-05): a `pending` worker has no session yet - its
+        // socket may have no tmux server at all - and a finished
+        // (record-terminal) worker is finished by its record, not by a
+        // pane snapshot. A still-running worker on a dead socket keeps
+        // failing the wait exactly as before.
         for w in workers.iter().filter(|w| selected(w)) {
+            if &*w.status == "pending" || is_finished_status(&w.status) {
+                continue;
+            }
             let socket = tmux_for(w).socket;
             if !panes.contains_key(&socket) {
                 return Err(format!(
@@ -166,6 +181,14 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
             .filter(|w| {
                 if is_finished_status(&w.status) {
                     return false;
+                }
+                // LC-05: a pending worker has no session yet, so the
+                // pane-alive test below excluded it - `wait` then reported
+                // "finished: none. pending: none" for a worker still
+                // awaiting approval. It is pending work until
+                // approve/deny/sweep moves it, never finished.
+                if &*w.status == "pending" {
+                    return true;
                 }
                 // A pane whose tail names a cause will not recover on its own.
                 // Counting it as pending is what made `wait` block for the
@@ -184,6 +207,12 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
         // every worker, which is O(N^2) string compares on a wide wait.
         let pending_set: HashSet<&str> = pending.iter().map(std::string::String::as_str).collect();
         for w in workers.iter().filter(|w| pending_set.contains(&*w.name)) {
+            // A pending worker has no pane to settle: it awaits a human
+            // decision, not a quiet period. Skipping it here keeps the
+            // idle rule from ending the wait over an undecided request.
+            if &*w.status == "pending" {
+                continue;
+            }
             let key = (tmux_for(w).socket, w.session.to_string());
             let handle = handles.get(&key.0).cloned().unwrap_or_else(|| tmux_for(w));
             // A scoped wait (`idle_settle` false) never settles on a quiet
@@ -277,6 +306,15 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
                 .filter(|name| !finished_set.contains(name.as_str()))
                 .cloned()
                 .collect();
+            // LC-05 dedicated section: workers still awaiting an approval
+            // decision (or its deadline). They appear in `pending` above
+            // too - they are unfinished work - but this section says *why*.
+            let pending_approval: Vec<String> = workers
+                .iter()
+                .filter(|w| selected(w))
+                .filter(|w| &*w.status == "pending")
+                .map(|w| w.name.to_string())
+                .collect();
             // An errored pane is reported with its reason and never as
             // finished: the harness is still running, and a false join is what
             // this clause exists to prevent.
@@ -308,8 +346,10 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
                     scope_label(objective.as_deref(), parent.as_deref())
                 ));
             }
+            // `pending_approval` sits after `errors` so the long-standing
+            // "finished: ... pending: ... errors: ..." prefix stays intact.
             return Ok(format!(
-                "finished: {}. pending: {}. errors: {}. statuses: {}",
+                "finished: {}. pending: {}. errors: {}. pending_approval: {}. statuses: {}",
                 if finished.is_empty() {
                     "none".to_string()
                 } else {
@@ -324,6 +364,11 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
                     "none".to_string()
                 } else {
                     errors.join(", ")
+                },
+                if pending_approval.is_empty() {
+                    "none".to_string()
+                } else {
+                    pending_approval.join(", ")
                 },
                 summary.join(", ")
             ));

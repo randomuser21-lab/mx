@@ -1,6 +1,6 @@
 use std::io::Write as _;
 use super::lock::{lock, workers_dir};
-use super::record::Worker;
+use super::record::{can_transition, TransitionVia, Worker, SETTABLE_STATUSES};
 use super::record_io::{file_stem, file_stem_into, read_worker};
 use super::write::to_json;
 use crate::util::{atomic_write_durable, display_safe, ensure_dir, now_secs, project_state_dir};
@@ -142,10 +142,18 @@ pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], co
         let Some(status) = lines.next().map(str::trim) else {
             continue;
         };
-        if !matches!(
-            status,
-            "running" | "waiting" | "done" | "error" | "paused" | "killed"
-        ) {
+        // Channel vocabulary is the settable one (SPEC-01 §3.1): `killed`
+        // in particular is never a channel target - only `mx worker kill`
+        // writes it. A refused report is consumed and logged once (D5),
+        // never retried and never applied.
+        if !SETTABLE_STATUSES.contains(&status) {
+            crate::log::warning(
+                "status channel",
+                &format!(
+                    "status report `{}` refused via Channel: not a settable status",
+                    display_safe(status, false)
+                ),
+            );
             let _ = fs::remove_file(&path);
             continue;
         }
@@ -235,6 +243,24 @@ pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], co
             // already be newer than this report: writing it would be the same
             // regression the snapshot check above just ruled out.
             if updated < live.updated {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            // Judge the transition on the FRESH record (SPEC-01 §3.5/§6):
+            // a report that would revive a terminal or move a `pending`
+            // worker is refused - consumed and logged once (D5), the
+            // record is left untouched. Judging the snapshot instead
+            // would let a concurrent settle slip a revival through.
+            if !can_transition(&live.status, status, TransitionVia::Channel) {
+                crate::log::warning(
+                    "status channel",
+                    &format!(
+                        "status transition `{}` -> `{}` refused via Channel for worker `{}`: report consumed, record unchanged",
+                        display_safe(&live.status, false),
+                        display_safe(status, false),
+                        display_safe(&live.name, false)
+                    ),
+                );
                 let _ = fs::remove_file(&path);
                 continue;
             }
