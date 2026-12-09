@@ -1,8 +1,13 @@
+use super::json::Json;
 use super::record::Worker;
 use super::scan::{scan_literal, scan_number, scan_slice, scan_string, scan_string_into};
 use crate::util::{display_safe, now_secs};
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Derived file name (without extension) for a worker record. Also used for
 /// the inbox cursor file so both share the same name mapping.
@@ -56,18 +61,118 @@ pub(crate) fn read_record(path: &Path) -> Result<Worker, String> {
     read_worker(path)
 }
 
+/// Largest record accepted on read, in bytes: records are written by mx
+/// and are a few hundred bytes, so anything larger is hostile or corrupt.
+const MAX_RECORD_BYTES: u64 = 1 << 20;
+
+/// `O_NOFOLLOW` (asm-generic value, `00400000`) and `O_NONBLOCK`
+/// (`00004000`), as in the status-channel reader: spelled here because the
+/// crate stays zero-dependency (no `libc`). `O_NONBLOCK` only keeps the
+/// open of something like a FIFO from blocking before the `fstat` below can
+/// refuse it; it has no effect on reads from a regular file.
+const O_NOFOLLOW: i32 = 0o400_000;
+const O_NONBLOCK: i32 = 0o4_000;
+
+/// Keys this build understands, including the schema `version`. A repeated
+/// known key falls through the parser's match arms and is discarded there;
+/// it must never be captured as an unknown field (RG-01).
+const KNOWN_RECORD_KEYS: &[&str] = &[
+    "name",
+    "harness",
+    "task",
+    "dir",
+    "session",
+    "created",
+    "updated",
+    "status",
+    "orchestrator",
+    "parent",
+    "depth",
+    "socket",
+    "mx_tools",
+    "objective",
+    "model",
+    "version",
+];
+
+/// Unknown `(key, value)` pairs of records parsed in this process, keyed by
+/// incarnation identity (`name`, `created`, `session` — the identity
+/// `store::update` and the status merge already match on). RG-01: a record
+/// written by a newer mx may carry a field this build does not know, and a
+/// rewrite by this build must not silently drop it (it might be a future
+/// restrictive field, e.g. a tighter tool policy, and dropping it would
+/// widen the worker). The parser remembers the raw pairs here and the
+/// writer re-emits them, so every rewrite path that works from a parsed
+/// record — `save` after `find`/`list`, the status-channel merge — preserves
+/// them without carrying them on the hot-path `Worker` struct. They are
+/// recorded only for records this process actually parsed: a freshly
+/// constructed worker has no entry and gains no spurious fields, and every
+/// parse of an identity replaces its entry (an empty set removes it), so a
+/// field deleted on disk does not resurrect on the next rewrite. Entries
+/// are only created for records that carry unknown fields, which ordinary
+/// records never do.
+type PreservedKey = (Box<str>, u64, Box<str>);
+static PRESERVED_UNKNOWN_FIELDS: LazyLock<Mutex<HashMap<PreservedKey, Arc<Vec<(String, Json)>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn preserved_key(worker: &Worker) -> PreservedKey {
+    (worker.name.clone(), worker.created, worker.session.clone())
+}
+
+fn remember_unknown_fields(worker: &Worker, unknown: Vec<(String, Json)>) {
+    let mut map = PRESERVED_UNKNOWN_FIELDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if unknown.is_empty() {
+        map.remove(&preserved_key(worker));
+    } else {
+        map.insert(preserved_key(worker), Arc::new(unknown));
+    }
+}
+
+/// The unknown fields remembered for this worker's incarnation, if the
+/// record this process parsed for it carried any. Used by the writer.
+pub(crate) fn preserved_unknown_fields(
+    worker: &Worker,
+) -> Option<Arc<Vec<(String, Json)>>> {
+    let map = PRESERVED_UNKNOWN_FIELDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get(&preserved_key(worker)).cloned()
+}
+
 pub(crate) fn read_worker(path: &Path) -> Result<Worker, String> {
     // Records are written by mx and are a few hundred bytes. Refuse a symlink
     // or an oversized file: a hostile checkout could otherwise point a record
     // at /dev/zero or a multi-GB file and hang the 2 s dashboard refresh.
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !meta.file_type().is_file() {
+    //
+    // Open once with `O_NOFOLLOW`, `fstat` the descriptor and read through
+    // it bounded (the status-channel model): there is no check-then-open
+    // window in which a swapped-in symlink could be followed, and
+    // `take(MAX + 1)` bounds the read on the very same descriptor even if
+    // the file grows after the `fstat`.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
         return Err("not a regular file".to_string());
     }
-    if meta.len() > 1 << 20 {
+    if meta.len() > MAX_RECORD_BYTES {
         return Err(format!("record is too large ({} bytes)", meta.len()));
     }
-    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    file.take(MAX_RECORD_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_RECORD_BYTES {
+        return Err(format!(
+            "record is too large ({} bytes)",
+            text.len()
+        ));
+    }
     read_worker_text(&text).map_err(|e| {
         format!(
             "{}: {}",
@@ -83,8 +188,9 @@ pub(crate) fn read_worker(path: &Path) -> Result<Worker, String> {
 /// `Json` document per record was the largest allocation source in the
 /// program: an `Object` vec, a `String` per key and a `String` per value, all
 /// dropped two seconds later. Records are written by mx and carry seventeen
-/// known keys; a scanner that copies only the values it keeps, and skips the
-/// rest without materialising them, removes that churn. It validates as it
+/// known keys; a scanner that copies only the values it keeps (plus, since
+/// RG-01, the raw pairs of any unknown key, remembered for the writer) and
+/// skips the rest without materialising them, removes that churn. It validates as it
 /// goes (the same escapes, numbers and nesting rules as `Json::parse`) so a
 /// truncated or corrupt record is still rejected instead of half-read.
 fn read_worker_text(text: &str) -> Result<Worker, String> {
@@ -108,6 +214,16 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
     let mut mx_tools_seen = false;
     let mut objective = None;
     let mut model = None;
+    // Schema version: absent means a legacy v0 record, which is tolerated
+    // and upgraded to version 1 on rewrite. The value is not kept: this
+    // build only ever writes version 1, and a higher version's unknown
+    // fields are preserved raw instead (see `PRESERVED_UNKNOWN_FIELDS`).
+    let mut version_seen = false;
+    // Unknown pairs (RG-01), first occurrence wins like every other key.
+    // The set only allocates once a first unknown key is captured, and it
+    // keeps the duplicate check linear on a record full of unknown keys.
+    let mut unknown: Vec<(String, Json)> = Vec::new();
+    let mut unknown_seen: HashSet<String> = HashSet::new();
     let mut first = true;
     loop {
         scan.ws();
@@ -145,7 +261,28 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
             }
             "objective" if objective.is_none() => objective = Some(scan.string()?),
             "model" if model.is_none() => model = Some(scan.string()?),
-            _ => scan.skip_value(0)?,
+            "version" if !version_seen => {
+                version_seen = true;
+                // Tolerate any shape (number, string, ...): a non-v1 or
+                // missing version never refuses the record.
+                let _ = scan.u64()?;
+            }
+            _ => {
+                if KNOWN_RECORD_KEYS.contains(&key.as_str())
+                    || unknown_seen.contains(&key)
+                {
+                    // A duplicated known key, or a repeated unknown one:
+                    // the first occurrence already won, discard this one.
+                    scan.skip_value(0)?;
+                } else {
+                    // RG-01: keep the raw pair so a rewrite by this build
+                    // re-emits it instead of silently dropping a field a
+                    // newer mx wrote (possibly a restrictive one).
+                    let value = scan.value_json(0)?;
+                    unknown_seen.insert(key.clone());
+                    unknown.push((key, value));
+                }
+            }
         }
     }
     scan.ws();
@@ -155,7 +292,7 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
     let name = name.ok_or("missing name")?;
     let session = session.ok_or("missing session")?;
     let created = created.unwrap_or_else(now_secs);
-    Ok(Worker {
+    let worker = Worker {
         name: name.into(),
         harness: intern(&harness.unwrap_or_else(|| "claude".to_string())),
         task: task.unwrap_or_default().into(),
@@ -177,7 +314,9 @@ fn read_worker_text(text: &str) -> Result<Worker, String> {
         turn_failures: 0,
         turn_retry_at: None,
         idle: false,
-    })
+    };
+    remember_unknown_fields(&worker, unknown);
+    Ok(worker)
 }
 
 /// Byte cursor over one record. See `read_worker_text`.
@@ -292,6 +431,88 @@ impl<'a> Scan<'a> {
 
     fn literal(&mut self, word: &[u8]) -> Result<(), String> {
         scan_literal(self.b, &mut self.pos, word)
+    }
+
+    /// Materialise one value as a raw [`Json`], with exactly the validation
+    /// `skip_value` applies (escapes, numbers, literals, the depth cap), so
+    /// capturing an unknown field cannot accept bytes the skipping path
+    /// would have rejected. Only unknown record fields take this path.
+    fn value_json(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > 64 {
+            return Err("JSON nesting too deep".to_string());
+        }
+        self.ws();
+        match self.peek() {
+            None => Err("unexpected end of input".to_string()),
+            Some(b'"') => Ok(Json::String(self.string()?)),
+            Some(b'{') => {
+                self.pos += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(Json::Object(Vec::new()));
+                }
+                let mut items = Vec::new();
+                loop {
+                    self.ws();
+                    let key = self.string()?;
+                    self.ws();
+                    self.expect(b':')?;
+                    let value = self.value_json(depth + 1)?;
+                    items.push((key, value));
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(Json::Object(items));
+                        }
+                        _ => return Err("expected `,` or `}` in object".to_string()),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(Json::Array(Vec::new()));
+                }
+                let mut items = Vec::new();
+                loop {
+                    items.push(self.value_json(depth + 1)?);
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(Json::Array(items));
+                        }
+                        _ => return Err("expected `,` or `]` in array".to_string()),
+                    }
+                }
+            }
+            Some(b't') => {
+                self.literal(b"true")?;
+                Ok(Json::Bool(true))
+            }
+            Some(b'f') => {
+                self.literal(b"false")?;
+                Ok(Json::Bool(false))
+            }
+            Some(b'n') => {
+                self.literal(b"null")?;
+                Ok(Json::Null)
+            }
+            Some(byte) if byte == b'-' || byte.is_ascii_digit() => {
+                Ok(Json::Number(scan_number(self.b, &mut self.pos)?.to_string()))
+            }
+            Some(byte) => Err(format!(
+                "unexpected `{}` at char {}",
+                char::from(byte),
+                self.pos
+            )),
+        }
     }
 
     /// Validate and step over one value without building it.

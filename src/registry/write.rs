@@ -1,5 +1,6 @@
 use super::json::json_string;
 use super::record::Worker;
+use super::record_io::preserved_unknown_fields;
 
 /// The record's JSON fields in a fixed order, written straight into `out` and
 /// shared by the on-disk format and the `--json` line output so a new field
@@ -39,6 +40,14 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
         }};
     }
     out.push('{');
+    if !presentation {
+        // RG-01: the on-disk schema version. Absent on read is a tolerated
+        // legacy v0; this build always writes v1 and preserves any newer
+        // record's unknown fields raw below instead of refusing it. The
+        // presentation (`--json`) view has its own documented key set and
+        // does not carry the version or the preserved fields.
+        field!("version", "1".to_string());
+    }
     field!("name", json_string(&w.name));
     field!("harness", json_string(&w.harness));
     field!("task", json_string(&w.task));
@@ -66,6 +75,23 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
     }
     field!("objective", json_string(&w.objective));
     field!("model", json_string(&w.model));
+    if !presentation {
+        // RG-01: re-emit the unknown pairs this process parsed off this
+        // record, in the order it read them, so a downgrade rewrite cannot
+        // silently drop a field a newer mx wrote.
+        if let Some(unknown) = preserved_unknown_fields(w) {
+            for (key, value) in unknown.iter() {
+                let mut raw = String::new();
+                value.write_into(&mut raw);
+                // The macro writes the key between quotes verbatim, so hand
+                // it the escaped interior of the quoted key: a decoded key
+                // may contain a quote or a control character.
+                let quoted = json_string(key);
+                let key_inner = &quoted[1..quoted.len() - 1];
+                field!(key_inner, raw);
+            }
+        }
+    }
     if presentation {
         // Liveness comes from the last `refresh_statuses` pass, not from the
         // record: a wedged harness keeps `status: "running"`, and `wait` must
