@@ -713,3 +713,26 @@ Harness : unharnessed, modèle meta/muse-ember-1.1:free, --mx-tools parent-only 
 - [ ] `forge test --fast` + clippy verts sur `main` après merge d'intégration (INT-02), repros INT-03 fermées.
 - [ ] `docs/help` resynchronisés (DOC-01/02), trust model écrit (DEC-01), compte de tests consigné.
 - [ ] Aucun worktree/worker de flotte résiduel, `git status` propre, ce plan annoté des commits correspondants.
+
+
+---
+
+## Statut final d'exécution (INT)
+
+Exécution par flotte (vagues 0→4, unharnessed / meta/muse-ember-1.1:free) terminée sur
+la branche d'intégration `integ/correction`, poussée sur `origin/integ/correction`.
+
+- Baseline `84e9b23` : 584/584 tests, clippy propre (`mx doctor` exit 0).
+- Gates intégrateur successives : 625 → 659 → 726 → 786 → 790 → 798 tests verts ;
+  gate finale : **798/798** + `forge clippy -p mx --all-targets -- -D warnings` EXIT 0.
+- Décisions appliquées : DEC-C (NoTty averti sur mutantes, `--self` refusé si irrésolu,
+  `submit-result` toujours possible pour un caller adossé à un record) ; SPEC-01 table de
+  transitions gelée (`can_transition`) ; SPEC-02 `Caller` pane-first ; CF-01 défaut global
+  conservé avec warning si un `.mx/config.toml` local est ignoré.
+- Écart accepté documenté : `mx worker list --objective --json` traite `--json` comme
+  valeur payload de `--objective` (fin du pré-scan `any(--json)`), aucun test ne pinnait
+  l'ancien double emploi.
+- Reporté sans regret : REF-01 (génération des schémas MCP depuis la spec typée, optionnel).
+- Reste à la charge de l'humain : merge `integ/correction` → `main`, installation depuis le
+  checkout principal seulement, sur demande explicite. Aucun merge ni installation globale
+  n'a été fait par la flotte.
