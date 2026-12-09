@@ -151,7 +151,18 @@ fn harness_binary(h: &crate::config::Harness) -> Option<String> {
 }
 
 pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
-    ensure_dir(&project_state_dir(root)).map_err(|e| format!("cannot create .mx: {e}"))?;
+    // In global mode a leftover `<root>/.mx/config.toml` is not the
+    // file this command writes: say so before writing the store copy
+    // (deduped against any `Config::load` warning in this process).
+    config::warn_if_local_config_ignored(root);
+    let state_dir = project_state_dir(root);
+    ensure_dir(&state_dir).map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            util::display_safe(&state_dir.display().to_string(), false),
+            util::display_safe(&e.to_string(), false)
+        )
+    })?;
     let path = project_config_path(root);
     if path.exists() {
         // If the file does not parse, `init` is the repair command: keep the
@@ -231,6 +242,20 @@ pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> i32 {
         "global file   {}",
         util::display_safe(&util::global_config_path().display().to_string(), false)
     );
+    println!(
+        "state mode    {}",
+        if util::state_mode_is_local() {
+            "local (MX_STATE_MODE=local)"
+        } else {
+            "global (default)"
+        }
+    );
+    if let Some(ignored) = util::ignored_local_project_config_path(root) {
+        println!(
+            "ignored       {} (exists but ignored in global mode; set MX_STATE_MODE=local to use it)",
+            util::display_safe(&ignored.display().to_string(), false)
+        );
+    }
     // Harness names, labels and commands come from config, so a file with
     // escapes must not reach the terminal verbatim.
     println!(

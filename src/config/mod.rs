@@ -11,7 +11,9 @@ pub(crate) use value::unquote;
 
 use self::parse::parse_file;
 use self::spec::builtin_harnesses;
-use crate::util::{display_safe, global_config_path, project_config_path};
+use crate::util::{
+    display_safe, global_config_path, ignored_local_project_config_path, project_config_path,
+};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -177,8 +179,62 @@ fn overlay<T>(target: &mut T, layer: Option<T>) {
     }
 }
 
+/// Validate the placeholders of every template `expand` runs over one
+/// harness: `command`, `args`, `prompt`, `brief_args`, `resume_args`
+/// and `model_args`. `models_command` is an argv array executed
+/// directly (never expanded) and `brief_extra` is appended to the
+/// brief verbatim, so neither is a template and neither is checked.
+fn validate_placeholder_templates(h: &Harness) -> Result<(), String> {
+    build::validate_template_placeholders(&h.command, &h.name, "command")?;
+    for template in h.args.iter().chain(h.brief_args.iter()).chain(h.resume_args.iter()) {
+        // The field name in the error is informational only; naming the
+        // exact list would need three near-identical loops for no extra
+        // diagnostic value beyond the harness and placeholder.
+        build::validate_template_placeholders(template, &h.name, "args/brief_args/resume_args")?;
+    }
+    build::validate_template_placeholders(&h.prompt, &h.name, "prompt")?;
+    for template in &h.model_args {
+        build::validate_template_placeholders(template, &h.name, "model_args")?;
+    }
+    Ok(())
+}
+
+/// Warn (once per process and path) when `<root>/.mx/config.toml`
+/// exists but the shipped global default means it will not be loaded.
+///
+/// The warning is the visible half of CF-01: the paths are aligned on
+/// the global store, and a leftover local file must never be mistaken
+/// for the config in effect. Deduped because `Config::load` runs on
+/// hot paths (the dashboard re-checks the orchestrator config) where
+/// the same stderr line per load would flood the terminal and the log.
+pub(crate) fn warn_if_local_config_ignored(project_root: &Path) {
+    let Some(ignored) = ignored_local_project_config_path(project_root) else {
+        return;
+    };
+    static WARNED: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+    {
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.as_deref() == Some(ignored.as_path()) {
+            return;
+        }
+        *warned = Some(ignored.clone());
+    }
+    crate::log::warning(
+        "config",
+        &format!(
+            "{} exists but is ignored in global state mode (the shipped default): the project config in effect is {}; set MX_STATE_MODE=local to load the local file instead",
+            display_safe(&ignored.display().to_string(), false),
+            display_safe(
+                &project_config_path(project_root).display().to_string(),
+                false
+            ),
+        ),
+    );
+}
+
 impl Config {
     pub fn load(project_root: &Path) -> Result<Config, String> {
+        warn_if_local_config_ignored(project_root);
         let mut cfg = Config::default();
         let global = global_config_path();
         if global.exists() {
@@ -281,6 +337,10 @@ impl Config {
                     display_safe(&h.name, false)
                 ));
             }
+            // Validate every template `expand` will run over this
+            // harness: an unknown placeholder is a typo that would
+            // otherwise stay literal and fail late at spawn (CF-05).
+            validate_placeholder_templates(h)?;
             // Older mx versions passed the brief to OMP through
             // --append-system-prompt, which masked .omp/APPEND_SYSTEM.md.
             // Migrate only that exact historical value; a custom vector stays.
@@ -310,7 +370,10 @@ impl Config {
             ));
         }
         if self.general.session_prefix.trim().is_empty() {
-            self.general.session_prefix = "mx-".to_string();
+            return Err(
+                "session_prefix must not be empty: delete the key to use the default \"mx-\", or set a non-empty prefix using letters, digits, - and _"
+                    .to_string(),
+            );
         }
         self.general.session_prefix = self.general.session_prefix.trim().to_string();
         if !self
@@ -384,6 +447,8 @@ pub struct Vars<'a> {
     /// two halves are passed in here.
     pub objective: &'a str,
     /// The objective document, already truncated. Empty when absent.
+    /// Expanded by the `{objective_text}` placeholder in harness
+    /// templates (single pass: braces inside the document stay literal).
     pub objective_text: &'a str,
 }
 

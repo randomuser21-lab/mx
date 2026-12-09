@@ -114,3 +114,86 @@ fn doctor_warns_on_a_pre_2_4_tmux() {
     assert!(ok, "{err}");
     assert!(!out.contains("older than 2.4"), "{out}");
 }
+
+/// CF-01 (shipped default is the global store): a leftover
+/// `<root>/.mx/config.toml` must be warned about as ignored, never
+/// silently loaded nor silently skipped, and `mx config`/`doctor`/
+/// `init` must name the store path in effect. `run_global` never sets
+/// `MX_STATE_MODE=local`; passing `""` pins that even if the ambient
+/// test environment sets it.
+#[test]
+fn global_mode_warns_when_the_local_project_config_exists_but_is_ignored() {
+    let p = Project::new("doctor-global-ignored-config");
+    let local = p.dir.join(".mx/config.toml");
+    fs::create_dir_all(local.parent().unwrap()).unwrap();
+    let local_text = "[general]\ndefault_harness = \"claude\"\nsession_prefix = \"local-\"\n\n[harnesses.claude]\ncommand = \"echo\"\nprompt = \"{task}\"\n";
+    fs::write(&local, local_text).unwrap();
+    let state = p.dir.join("state-home");
+    let home = p.dir.join("test-home");
+    let xdg = p.dir.join("xdg");
+    let envs: &[(&str, &str)] = &[
+        ("MX_STATE_MODE", ""),
+        ("HOME", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+    ];
+
+    // `mx config`: stdout names the global store path in effect and
+    // the ignored local file; stderr carries the load warning; the
+    // local `session_prefix` must not be in effect.
+    let (ok, out, err) = p.run_global(&["config"], &state, envs);
+    assert!(ok, "mx config must succeed in global mode: {err}");
+    assert!(
+        out.contains("state mode") && out.contains("global"),
+        "config must name the mode in effect: {out}"
+    );
+    assert!(
+        out.contains(&state.join("projects").display().to_string()),
+        "project file in effect is the global store, not <root>/.mx: {out}"
+    );
+    assert!(
+        out.contains("ignored") && out.contains(&local.display().to_string()),
+        "config must call out the ignored local file: {out}"
+    );
+    assert!(
+        err.contains("ignored")
+            && err.contains(".mx/config.toml")
+            && err.contains("MX_STATE_MODE=local"),
+        "loading in global mode must warn on stderr: {err}"
+    );
+    assert!(
+        out.contains("session prefix mx-") && !out.contains("session prefix local-"),
+        "the local config must not be loaded in global mode: {out}"
+    );
+
+    // `mx doctor` goes through the same load: the warning shows there
+    // too (its exit status also depends on the default harness binary
+    // being installed, so only the warning is asserted).
+    let (_ok, out, err) = p.run_global(&["doctor"], &state, envs);
+    assert!(
+        err.contains("ignored") || out.contains("ignored"),
+        "doctor must surface the ignored local config: out={out} err={err}"
+    );
+
+    // `mx init` writes the store copy and warns, leaving the local
+    // file byte-identical instead of pretending it is the config.
+    let (ok, out, err) = p.run_global(&["init"], &state, envs);
+    assert!(ok, "init must succeed in global mode: {err}");
+    assert!(err.contains("ignored"), "init must warn on stderr: {err}");
+    assert!(
+        out.contains(&state.join("projects").display().to_string()),
+        "init must name the store path it wrote: {out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&local).unwrap(),
+        local_text,
+        "global init must not touch the local file it does not load"
+    );
+    let stored = fs::read_dir(state.join("projects"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.path().join("config.toml").is_file());
+    assert!(
+        stored,
+        "init must create the project config in the global store"
+    );
+}

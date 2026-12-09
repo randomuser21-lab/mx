@@ -76,8 +76,12 @@ pub(crate) fn restart_with(
     }
     if cfg.harness(&candidate.harness).is_none() {
         return Err(format!(
-            "harness `{}` is no longer configured; edit .mx/config.toml",
-            display_safe(&candidate.harness, false)
+            "harness `{}` is no longer configured; add it to {}",
+            display_safe(&candidate.harness, false),
+            display_safe(
+                &crate::util::project_config_path(root).display().to_string(),
+                false
+            )
         ));
     }
     if let Some(model) = model {
@@ -167,8 +171,12 @@ pub(crate) fn respawn_record(
     }
     let harness = cfg.harness(&old.harness).ok_or_else(|| {
         format!(
-            "harness `{}` is no longer configured; edit .mx/config.toml",
-            display_safe(&old.harness, false)
+            "harness `{}` is no longer configured; add it to {}",
+            display_safe(&old.harness, false),
+            display_safe(
+                &crate::util::project_config_path(root).display().to_string(),
+                false
+            )
         )
     })?;
     let kind = crate::harness::from_name(&harness.name);

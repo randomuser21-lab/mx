@@ -19,6 +19,71 @@ fn omp_brief_args_migrate_the_legacy_vector_only() {
 }
 
 #[test]
+fn unknown_placeholders_are_rejected_at_normalize() {
+    // A typo'd placeholder used to stay literal and fail late at spawn;
+    // load must now name the harness, the field still carries the
+    // placeholder, and the known list.
+    for (field, break_it) in [
+        ("prompt", 0usize),
+        ("command", 1),
+        ("args", 2),
+        ("brief_args", 3),
+        ("resume_args", 4),
+        ("model_args", 5),
+    ] {
+        let mut cfg = Config::default();
+        let h = cfg.harnesses.iter_mut().find(|h| h.name == "claude").unwrap();
+        match break_it {
+            0 => h.prompt = "{hom}".to_string(),
+            1 => h.command = "{hom}/bin/claude".to_string(),
+            2 => h.args = vec!["{unknown_thing}".to_string()],
+            3 => h.brief_args = vec!["{unknown_thing}".to_string()],
+            4 => h.resume_args = vec!["{unknown_thing}".to_string()],
+            _ => h.model_args = vec!["--model={model}".to_string(), "--label={bogus}".to_string()],
+        }
+        let err = cfg.normalize().expect_err(field);
+        assert!(err.contains("claude"), "{field}: {err}");
+        assert!(err.contains("unknown placeholder"), "{field}: {err}");
+        assert!(
+            err.contains("{hom}") || err.contains("{unknown_thing}") || err.contains("{bogus}"),
+            "{field}: {err}"
+        );
+        assert!(err.contains("{objective_text}"), "{field}: {err}");
+    }
+}
+
+#[test]
+fn known_placeholders_pass_normalize() {
+    let mut cfg = Config::default();
+    let h = cfg.harnesses.iter_mut().find(|h| h.name == "claude").unwrap();
+    h.command = "{home}/bin/claude".to_string();
+    h.args = vec!["{name}".to_string(), "{dir}".to_string()];
+    h.prompt = "{task} {objective_text} {objective} {session} {orchestrator} {parent} {root} {runtime} {uid}".to_string();
+    h.brief_args = vec!["--append-system-prompt".to_string(), "{brief}".to_string()];
+    h.resume_args = vec!["--resume".to_string(), "{session}".to_string()];
+    h.model_args = vec!["--model".to_string(), "{model}".to_string()];
+    cfg.normalize().unwrap();
+
+    // Non-identifier brace text is literal, not a placeholder attempt:
+    // `{{task}}` (used by test fixtures) and JSON-ish text stay allowed.
+    let mut cfg = Config::default();
+    let h = cfg.harnesses.iter_mut().find(|h| h.name == "claude").unwrap();
+    h.prompt = "{{task}} {\"a\": 1}".to_string();
+    cfg.normalize().unwrap();
+}
+
+#[test]
+fn empty_session_prefix_is_an_explicit_error() {
+    for bad in ["", "   "] {
+        let mut cfg = Config::default();
+        cfg.general.session_prefix = bad.to_string();
+        let err = cfg.normalize().expect_err("empty prefix must fail");
+        assert!(err.contains("session_prefix"), "{err}");
+        assert!(err.contains("must not be empty"), "{err}");
+    }
+}
+
+#[test]
 fn generated_config_does_not_append_the_brief_to_omp() {
     let text = default_config_text();
     let omp = text.split("[harnesses.omp]").nth(1).unwrap();
