@@ -2,6 +2,7 @@
 name = "mx"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100.1"
 description = "A tiny tmux-native home for coding harnesses"
 repository = "https://github.com/randomuser21-lab/mx"
 readme = "README.md"

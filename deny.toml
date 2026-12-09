@@ -2,7 +2,10 @@
 #
 # mx is zero-dependency by design (G1): the graph is the root crate alone, so
 # these checks mostly guard against a dependency sneaking in and against a
-# license or source that does not match the project's MIT stance.
+# license or source that does not match the project's MIT stance. CI also
+# asserts the invariant directly (exactly one [[package]] in Cargo.lock,
+# the zero-deps job in .github/workflows/ci.yml); this file is the second
+# line of defence.
 [graph]
 all-features = true
 
@@ -23,6 +26,23 @@ allow = [
 
 [advisories]
 version = 2
+# Every advisory class is a hard error, spelled in the schema of the
+# cargo-deny version pinned in CI (cargo-deny@0.19.0):
+#
+# - vulnerability / notice: those keys were removed in cargo-deny 0.19.0
+#   (https://github.com/EmbarkStudios/cargo-deny/pull/611) because
+#   vulnerability and notice advisories now always emit errors. Spelling
+#   `vulnerability = "deny"` / `notice = "deny"` fails config validation
+#   (`error[deprecated]: this key has been removed`, verified against the
+#   0.19.0 binary), so the deny intent for these two classes holds by
+#   construction, not by a key.
+# - unmaintained / unsound: `"deny"` is not a valid value in this schema
+#   (`error[unexpected-value]`, likewise verified); `"all"` -- any crate
+#   in the graph fails -- is the equivalent spelling. It is also stronger
+#   than the defaults for `unsound` (`"workspace"`).
+# - yanked: still a lint level; spelled as before.
+unmaintained = "all"
+unsound = "all"
 # A yanked or vulnerable crate in the graph is a hard error.
 yanked = "deny"
 
