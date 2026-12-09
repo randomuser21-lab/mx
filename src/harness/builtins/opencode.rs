@@ -70,9 +70,25 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     wiring_path: Some(wiring_path),
 };
 
-/// `OpenCode`'s persistent wiring is the project `opencode.json`.
+/// `OpenCode`'s persistent wiring is the project `opencode.json`: the file
+/// `mx install opencode` writes.
 fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
     ("project", root.join("opencode.json"))
+}
+
+/// Both project locations `OpenCode` loads its MCP servers from: the install
+/// target above and the `.opencode/opencode.json` a spawn's setup writes
+/// (the higher-precedence file, see the module doc). Doctor accepts either
+/// (HA-02); the install target stays first because it is the path shown
+/// when neither exists yet.
+pub(crate) fn wiring_paths(root: &Path) -> (&'static str, Vec<PathBuf>) {
+    (
+        "project",
+        vec![
+            root.join("opencode.json"),
+            root.join(OPENCODE_PROJECT_CONFIG),
+        ],
+    )
 }
 
 struct Driver;

@@ -594,3 +594,79 @@ fn init_backs_up_invalid_config_on_copy_success() {
     assert!(out.contains("backup: "), "{out}");
     assert_ne!(fs::read_to_string(&config).unwrap(), broken);
 }
+
+/// HA-02: `mx mcp install` (install-all) for OMP must have `install`
+/// semantics: the discoverable `.omp/extensions` copy doctor checks,
+/// not the private `.mx/omp` copy only a spawn falls back to.
+#[test]
+fn mcp_install_omp_writes_project_extension_not_private_copy() {
+    let p = Project::new("inst-all-omp");
+    write_omp_config(&p.dir);
+    let (ok, out, err) = p.run(&["mcp", "install"]);
+    assert!(ok, "{err}: {out}");
+    assert!(
+        p.dir.join(".omp/extensions/mx-omp.ts").exists(),
+        "install-all wrote the project extension: {out}"
+    );
+    assert!(
+        !p.dir.join(".mx/omp/mx-omp.ts").exists(),
+        "install-all must not write the private spawn fallback: {out}"
+    );
+}
+
+/// HA-04: installing over a global Codex config whose root
+/// `developer_instructions` is the user's own must back the file up
+/// (timestamped, byte-identical) and warn, before replacing it; a
+/// re-install over the now-current note backs nothing else up.
+#[test]
+fn install_codex_backs_up_replaced_developer_instructions() {
+    let p = Project::new("inst-codex-bak");
+    write_config(&p.dir);
+    let home = p.dir.join("codex-home");
+    fs::create_dir_all(&home).unwrap();
+    let original = "developer_instructions = \"my own instructions\"\n\n[features]\nhooks = true\n";
+    fs::write(home.join("config.toml"), original).unwrap();
+    let env = [("CODEX_HOME", home.to_str().unwrap())];
+    let backups = |home: &Path| -> Vec<std::path::PathBuf> {
+        let mut found: Vec<_> = fs::read_dir(home)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .starts_with("config.toml.bak-")
+            })
+            .collect();
+        found.sort();
+        found
+    };
+
+    let (ok, out, err) = p.run_extra(&["install", "codex"], &env);
+    assert!(ok, "{err}: {out}");
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(
+        !config.contains("my own instructions"),
+        "the note replaced the user's instructions:\n{config}"
+    );
+    assert!(config.contains("[features]"), "{config}");
+    let found = backups(&home);
+    assert_eq!(found.len(), 1, "exactly one backup: {found:?}");
+    assert_eq!(
+        fs::read_to_string(&found[0]).unwrap(),
+        original,
+        "the backup holds the previous bytes"
+    );
+    assert!(
+        err.contains("backed up") || out.contains("backed up"),
+        "the replacement must warn where the backup went: out={out:?} err={err:?}"
+    );
+
+    let (ok, _out, err) = p.run_extra(&["install", "codex"], &env);
+    assert!(ok, "{err}");
+    assert_eq!(
+        backups(&home).len(),
+        1,
+        "a re-install over the current note replaces nothing"
+    );
+}

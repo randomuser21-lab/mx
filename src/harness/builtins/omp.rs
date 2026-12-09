@@ -7,6 +7,17 @@
 //! Everything OMP-specific lives here: the launch spec, the driver (spawn plan,
 //! MCP wiring, `mx install`), the per-worker session directory and the doctor
 //! wiring path.
+//!
+//! Policy fallback, documented rather than aligned (HA-05): the extension
+//! template treats an unset `MX_TOOLS` as unrestricted registration (a
+//! standalone install with no mx policy) and empty/`none` as deny-all. A
+//! spawned worker always receives `MX_TOOLS` from the launch environment
+//! (`worker::spawn_support::build_envs`), so the fallback only applies to a
+//! non-mx launch; and registration is not enforcement: `mx mcp` re-checks
+//! the worker record's policy on every call, so the worst case of a missing
+//! `MX_TOOLS` is a tool visible to the model whose calls the server refuses.
+//! Do not "fix" the fallback to deny-all: a standalone OMP install has no
+//! record to fall back to and would lose its tools.
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -86,6 +97,20 @@ impl HarnessDriver for Driver {
     }
 
     fn setup_mcp(&self, ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
+        // `mx mcp install` (install-all) reaches setup with no worker
+        // identity: there is no session to wire, only the persistent
+        // project integration to describe. That call must have `install`
+        // semantics - write the discoverable tracked extension under
+        // `.omp/extensions` and let project discovery load it (no `-e`) -
+        // not the private per-worker copy below, which doctor rightly
+        // reports as unwired (HA-02). A real spawn always names its worker.
+        if ctx.worker.trim().is_empty() {
+            let file = write_installed_omp_extension(ctx.root)?;
+            return Ok(McpSetup {
+                args: vec![],
+                files: vec![file],
+            });
+        }
         let mx_s = HarnessCtx::mx();
         let installed = ctx.root.join(".omp").join("extensions").join("mx-omp.ts");
         // A copy written by an older mx keeps advertising the tool schema of that
@@ -131,27 +156,35 @@ impl HarnessDriver for Driver {
     }
 
     fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        let dir = root.join(".omp").join("extensions");
-        crate::util::ensure_dir(&dir).map_err(|e| {
-            format!(
-                "cannot create {}: {}",
-                display_safe(&dir.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-        let file = dir.join("mx-omp.ts");
-        // The tracked copy keeps the sentinel, never this machine's binary path:
-        // a repository-tracked file must not bake an absolute path, and the template
-        // resolves `mx` on PATH. This is the same body a spawn writes (see omp_setup).
-        atomic_write(&file, &omp_extension_tracked_body()).map_err(|e| {
-            format!(
-                "cannot write {}: {}",
-                display_safe(&file.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
+        let file = write_installed_omp_extension(root)?;
         install_result(root, vec![file], "AGENTS.md")
     }
+}
+
+/// Write the persistent OMP extension `mx install omp` installs, so an
+/// install-all setup and an explicit install cannot disagree (HA-02): the
+/// tracked sentinel body under `.omp/extensions`, never this machine's
+/// binary path (a repository-tracked file must not bake an absolute path,
+/// and the template resolves `mx` on PATH). This is the same body a spawn
+/// writes into the tracked copy (see `setup_mcp`).
+fn write_installed_omp_extension(root: &Path) -> Result<PathBuf, String> {
+    let dir = root.join(".omp").join("extensions");
+    crate::util::ensure_dir(&dir).map_err(|e| {
+        format!(
+            "cannot create {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    let file = dir.join("mx-omp.ts");
+    atomic_write(&file, &omp_extension_tracked_body()).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(file)
 }
 
 /// The declaration `omp_extension_body` rewrites. A file still carrying it was
@@ -252,7 +285,7 @@ mod tests {
         let setup = setup_in(
             &root,
             "omp",
-            "",
+            "reviewer",
             "",
             &root,
             "",
@@ -265,6 +298,35 @@ mod tests {
         let text = std::fs::read_to_string(&setup.files[0]).unwrap();
         assert!(text.contains("registerTool"));
         assert!(text.contains("spawn_worker"));
+    }
+
+    /// HA-02: the install-all setup (no worker identity, as `mx mcp
+    /// install` calls it) writes the same tracked extension `install`
+    /// writes under `.omp/extensions` - discoverable, no `-e` needed -
+    /// and never the private `.mx/omp` copy a spawn falls back to.
+    #[test]
+    fn omp_install_all_setup_uses_install_semantics() {
+        let root = crate::util::TempRoot::new("mcpompall");
+        std::fs::create_dir_all(&root).unwrap();
+        let setup = setup_in(
+            &root,
+            "omp",
+            "",
+            "",
+            &root,
+            "",
+            &crate::policy::ToolPolicy::all(),
+        )
+        .unwrap();
+        assert!(setup.args.is_empty(), "{:?}", setup.args);
+        let expected = root.join(".omp").join("extensions").join("mx-omp.ts");
+        assert_eq!(setup.files, vec![expected.clone()]);
+        assert!(
+            !root.join(".mx").join("omp").join("mx-omp.ts").exists(),
+            "install-all must not fall back to the private .mx/omp copy"
+        );
+        let text = std::fs::read_to_string(&expected).unwrap();
+        assert_eq!(text, omp_extension_tracked_body());
     }
 
     #[test]

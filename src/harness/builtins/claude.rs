@@ -38,8 +38,18 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &[],
     driver: &Driver,
-    wiring_path: None,
+    wiring_path: Some(wiring_path),
 };
+
+/// Claude's persistent wiring is the project `.mcp.json` `mx install
+/// claude` writes (HA-03). It used to be `None`, so doctor reported n/a
+/// for a file that really persists - and a stale mx binary inside it
+/// stayed invisible. A spawned worker still gets its own strict
+/// per-worker `--mcp-config` (see `setup_mcp`); this path is the
+/// standalone-launch integration.
+fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
+    ("project", root.join(".mcp.json"))
+}
 
 struct Driver;
 
@@ -99,7 +109,12 @@ impl HarnessDriver for Driver {
                 root.display().to_string(),
             ],
             root,
-            None,
+            // Explicit, and the same ceiling the per-worker file carries
+            // (HA-05): without it the installed entry silently inherits
+            // Claude's own default timeout, which need not outlive the
+            // longest `wait_workers` request the way
+            // `TOOL_TIMEOUT_SEC` is sized to (capabilities).
+            Some(TOOL_TIMEOUT_SEC * 1000),
         )
         .map_err(|e| {
             format!(
@@ -187,6 +202,34 @@ mod tests {
     use crate::mcpconfig::capabilities::TOOL_TIMEOUT_SEC;
     use crate::mcpconfig::setup::setup_in;
     use crate::registry::Json;
+
+    /// HA-05: the installed project `.mcp.json` must carry the same
+    /// explicit timeout as the per-worker file, not Claude's default.
+    #[test]
+    fn claude_install_mcp_json_carries_the_explicit_timeout() {
+        use super::HarnessDriver as _;
+        let root = crate::util::TempRoot::new("instclaude");
+        std::fs::create_dir_all(&root).unwrap();
+        super::Driver.install("claude", &root).unwrap();
+        let text = std::fs::read_to_string(root.join(".mcp.json")).unwrap();
+        let parsed = Json::parse(&text).unwrap();
+        let mx = parsed
+            .as_object()
+            .and_then(|o| o.iter().find(|(k, _)| k == "mcpServers"))
+            .and_then(|(_, v)| v.as_object())
+            .and_then(|o| o.iter().find(|(k, _)| k == "mx"))
+            .map(|(_, v)| v.as_object().expect("mx entry is an object"))
+            .expect("mx server missing");
+        let timeout = mx
+            .iter()
+            .find(|(k, _)| k == "timeout")
+            .and_then(|(_, v)| v.as_u64());
+        assert_eq!(
+            timeout,
+            Some(TOOL_TIMEOUT_SEC * 1000),
+            "installed .mcp.json must set the timeout explicitly: {text}"
+        );
+    }
 
     #[test]
     fn claude_gets_a_per_worker_config_and_strict_tools() {

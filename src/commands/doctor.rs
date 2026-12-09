@@ -125,16 +125,40 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         // Keep the mcp diagnostic in step with `mx mcp install`, so the two agree.
         if installed {
             let kind = crate::harness::from_name(&h.name);
-            match kind.wiring_path(root) {
-                Some((scope, path)) => {
-                    let status = if path.is_file() { "ok" } else { "unwired" };
+            match kind.wiring_paths(root) {
+                Some((scope, paths)) => {
+                    // Any accepted location counts as wired (OpenCode has
+                    // two, HA-02); the first existing one is shown, else
+                    // the install target doctor used to name.
+                    let shown = paths
+                        .iter()
+                        .find(|path| path.is_file())
+                        .cloned()
+                        .unwrap_or_else(|| paths[0].clone());
+                    let status = if shown.is_file() { "ok" } else { "unwired" };
                     println!(
                         "mcp         {:<8} {:<7} {} {}",
                         util::display_safe(&h.name, false),
                         status,
                         scope,
-                        util::display_safe(&path.display().to_string(), false),
+                        util::display_safe(&shown.display().to_string(), false),
                     );
+                    // HA-03: the Codex wiring file is global and shared,
+                    // so an mx binary that has since moved stays wrong
+                    // for every session on the machine while this line
+                    // still says ok. Warn (never fail: a deliberate pin
+                    // is the operator's call), naming the remedy.
+                    if kind.is_codex() {
+                        if let Some(detail) =
+                            crate::harness::builtins::codex::stale_codex_mx_binary()
+                        {
+                            println!(
+                                "warning     codex    stale mx binary in {}: {}; rerun `mx install codex`",
+                                util::display_safe(&shown.display().to_string(), false),
+                                util::display_safe(&detail, false),
+                            );
+                        }
+                    }
                 }
                 None => println!(
                     "mcp         {:<8} n/a     (per-worker/launch-arg wiring)",

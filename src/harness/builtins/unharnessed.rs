@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::harness::ctx::{HarnessCtx, HarnessDriver, LoginCheck, SpawnPlan};
+use crate::mcpconfig::capabilities::TOOL_TIMEOUT_SEC;
 use crate::mcpconfig::common::{identity_args, merge_mcp_server};
 use crate::mcpconfig::install::install_result;
 use crate::mcpconfig::setup::McpSetup;
@@ -128,6 +129,14 @@ pub(crate) fn unharnessed_agent_dir() -> PathBuf {
 
 /// Unharnessed's `mx` entry. Identity is baked into argv (`--self`,
 /// `--parent`, `--socket`), exactly as Claude does.
+///
+/// The timeout is explicit (HA-05): Unharnessed's stdio server shape
+/// carries an optional `callTimeoutMs` (milliseconds), and leaving it
+/// out - as this entry used to - abandons the bound to the harness's
+/// own default, which need not outlive the longest `wait_workers`
+/// request `TOOL_TIMEOUT_SEC` is sized for, as Claude's per-worker
+/// file sets explicitly. Unknown fields are ignored by its settings
+/// parser, so the explicit value is safe on a version without the field.
 pub(crate) fn unharnessed_mcp_entry(mx: &str, args: &[String]) -> Json {
     Json::Object(vec![
         ("type".into(), Json::String("stdio".into())),
@@ -136,5 +145,31 @@ pub(crate) fn unharnessed_mcp_entry(mx: &str, args: &[String]) -> Json {
             "args".into(),
             Json::Array(args.iter().map(|a| Json::String(a.clone())).collect()),
         ),
+        (
+            "callTimeoutMs".into(),
+            Json::Number((TOOL_TIMEOUT_SEC * 1000).to_string()),
+        ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unharnessed_entry_carries_an_explicit_call_timeout() {
+        let entry = unharnessed_mcp_entry(
+            "/opt/mx",
+            &["mcp".to_string(), "--root".to_string(), "/proj".to_string()],
+        );
+        let fields = entry.as_object().expect("entry is an object");
+        let get = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+        assert_eq!(get("type").and_then(Json::as_str), Some("stdio"));
+        assert_eq!(get("command").and_then(Json::as_str), Some("/opt/mx"));
+        assert_eq!(
+            get("callTimeoutMs").and_then(Json::as_u64),
+            Some(TOOL_TIMEOUT_SEC * 1000),
+            "the entry must bound calls explicitly, not inherit a default: {fields:?}"
+        );
+    }
 }
