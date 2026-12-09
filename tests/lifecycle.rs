@@ -2412,13 +2412,11 @@ fn an_approve_timeout_past_u64_max_does_not_panic() {
 //   RED today    — the cell is the *target*: it fails until the named fix
 //                  lands, for the reason stated on the test. A red here is
 //                  the acceptance signal, not a broken test.
-// Missing-knob note (TST-01 not merged when these were written): the fake
-// tmux in tests/common/mod.rs honours MX_FAKE_PANE_DEAD only on the
-// single-target `list-panes -F #{pane_dead}` query (common/mod.rs:80-83);
-// the `-a` sweep branch behind `panes_state` (common/mod.rs:72-79) always
-// reports dead=0. tst02_refresh_dead_pane_in_sweep_reads_exited therefore
-// uses MX_FAKE_PANE_DEAD, the closest existing mechanism, and stays red
-// until TST-01 extends that knob to the sweep branch.
+// Missing-knob note resolved by TST-01 (now merged): the fake tmux in
+// tests/common/mod.rs honours MX_FAKE_PANE_DEAD on the `-a` sweep branch
+// too (`dead_val` on the pane_current_command query), and per-socket
+// session state is read back through `Project::fake_sessions`, not by
+// opening a state file directly.
 
 /// Locate the on-disk record for `name` (mx saves with a space after the
 /// colon, `write_record` fixtures without; compare space-free).
@@ -2499,10 +2497,9 @@ fn tst02_listed_statuses(p: &Project, names: &[&str]) -> Vec<String> {
 
 /// TST-02b — a dead pane in the sweep reads `exited`, from both live
 /// sources (`running`, `waiting`): SPEC-01 Refresh column, refresh.rs:121-124.
-/// RED today (missing knob, not an LC deviation): MX_FAKE_PANE_DEAD is not
-/// honoured by the fake's `-a` sweep (dead hardcoded 0), so the sweep still
-/// sees a live pane. Turns green when TST-01 extends the knob to the sweep
-/// branch; no LC change is needed for this cell.
+/// MX_FAKE_PANE_DEAD is honoured by the fake's `-a` sweep since TST-01
+/// (`dead_val` on the pane_current_command branch), so the sweep sees both
+/// sessions present but dead: the `!pane_live` arm, not absent-session.
 #[test]
 fn tst02_refresh_dead_pane_in_sweep_reads_exited() {
     let p = Project::new("tst02-refresh-deadpane");
@@ -2513,7 +2510,7 @@ fn tst02_refresh_dead_pane_in_sweep_reads_exited() {
     assert!(ok, "{err}");
     // Precondition: both sessions exist, so the sweep sees them present
     // but dead — the `!pane_live` arm, not the absent-session arm.
-    let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
+    let sessions = p.fake_sessions();
     assert!(sessions.contains("mx-deadpane"), "{sessions}");
     assert!(sessions.contains("mx-deadwait"), "{sessions}");
 
