@@ -164,7 +164,7 @@ mod tests {
         let named_cursor = crate::messages::paths::cursor_path_for_reader(
             &root,
             "kid",
-            &crate::inbox::ReaderKey::named("alice"),
+            &crate::inbox::ReaderKey::resolved(Some("alice")),
         );
         fs::write(&named_cursor, "{}\n").unwrap();
         forget(&root, "kid").unwrap();

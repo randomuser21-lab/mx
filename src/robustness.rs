@@ -57,16 +57,31 @@ fn append_outbox(w: &Worker, bytes: &[u8]) {
     f.write_all(bytes).unwrap();
 }
 
+/// Commit a pending read as the former commit-before-return wrappers
+/// did: a failed save degrades to a `cursor not saved` warning.
+fn commit_pending(mut pending: inbox::PendingRead) -> Outcome {
+    if let Err(e) = pending.commit() {
+        pending
+            .outcome
+            .warnings
+            .push(format!("cursor not saved: {e}"));
+    }
+    pending.outcome
+}
+
 fn read_now(root: &Path, w: &Worker) -> Outcome {
-    inbox::read(
-        root,
-        w,
-        &Options {
-            persist: true,
-            ..Default::default()
-        },
+    commit_pending(
+        inbox::read_pending_for_reader(
+            root,
+            w,
+            &Options {
+                persist: true,
+                ..Default::default()
+            },
+            &inbox::ReaderKey::legacy(),
+        )
+        .unwrap(),
     )
-    .unwrap()
 }
 
 // ---- Record parsing -------------------------------------------------------
@@ -191,8 +206,8 @@ fn inbox_misaligned_cursor_resets_with_warning() {
     let w = worker(&root, "kid");
     append_outbox(&w, b"abc\ndef\n");
     // Persist a cursor that lands mid-line (offset 1 is inside "abc").
-    inbox::cursor_path(&root, &w.name);
-    let cursor_file = inbox::cursor_path(&root, "kid");
+    inbox::cursor_path_for_reader(&root, &w.name, &inbox::ReaderKey::legacy());
+    let cursor_file = inbox::cursor_path_for_reader(&root, "kid", &inbox::ReaderKey::legacy());
     fs::write(
         &cursor_file,
         "{\n  \"byte_offset\": 1,\n  \"last_line\": 0\n}\n",
@@ -231,15 +246,18 @@ fn messages_malformed_line_reads_as_null() {
     writeln!(f, "not json at all").unwrap();
     writeln!(f, "{{\"to\":\"kid\",\"text\":\"ok\"}}").unwrap();
     drop(f);
-    let out = crate::messages::read(
-        &root,
-        &w,
-        &Options {
-            persist: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let out = commit_pending(
+        crate::messages::read_pending_for_reader(
+            &root,
+            &w,
+            &Options {
+                persist: true,
+                ..Default::default()
+            },
+            &inbox::ReaderKey::legacy(),
+        )
+        .unwrap(),
+    );
     assert_eq!(out.lines.len(), 2);
     assert_eq!(out.skipped, 1);
     assert!(out.lines[0].parsed.is_none());
