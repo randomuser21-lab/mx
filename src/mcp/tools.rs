@@ -57,7 +57,10 @@ impl Server {
                 objective,
                 model,
                 memory_mb: None,
-                pending: false,
+                // Parity with CLI `spawn`: the config default decides, not
+                // a hard-coded launch. A 0 timeout lets the worker resolve
+                // `general.approve_timeout_secs`, as the CLI path does.
+                pending: self.cfg.general.default_approve,
                 approve_timeout_secs: 0,
             },
         )?;
@@ -66,6 +69,18 @@ impl Server {
         } else {
             crate::util::display_safe(&self.agent, false)
         };
+        // A pending worker has no session yet: naming one would promise a
+        // launch the config explicitly deferred (CLI `spawn` prints the
+        // same pending line).
+        if &*spawned.agent.status == "pending" {
+            return Ok(format!(
+                "Recorded `{}` as pending approval using {}. It appears under {} in the dashboard; approve with: mx worker approve {}",
+                crate::util::display_safe(&spawned.agent.name, false),
+                spawned.agent.harness,
+                parent_label,
+                crate::util::display_safe(&spawned.agent.name, false)
+            ));
+        }
         Ok(format!(
             "Started `{}` in session {} using {}. It appears under {} in the dashboard.",
             crate::util::display_safe(&spawned.agent.name, false),
@@ -118,7 +133,23 @@ impl Server {
         };
         // Copy the budget out before `requests` consumes the spec.
         let budget = spec.budget;
-        let requests = spec.requests(parent.as_deref(), &self.cfg.general.default_harness);
+        let mut requests = spec.requests(parent.as_deref(), &self.cfg.general.default_harness);
+        // Parity with CLI `spawn`/`spawn-team`: `TeamSpec::requests` leaves
+        // `pending` at the `SpawnRequest` default (`false`), so apply the
+        // config default on this surface too instead of launching members
+        // a `default_approve` project meant to hold.
+        for request in &mut requests {
+            request.pending = self.cfg.general.default_approve;
+        }
+        // Streaming orders running members by slot and settle; pending
+        // records hold neither and never settle, so a streamed pending
+        // team would stall on the settle wait and defer its tail. With
+        // approval pending, recording every member at once is the spawn.
+        let budget = if self.cfg.general.default_approve {
+            worker::StreamBudget::default()
+        } else {
+            budget
+        };
         let team = worker::spawn_team(&self.root, &self.cfg, &self.tmux, requests, budget)?;
         Ok(team.to_json())
     }

@@ -646,3 +646,123 @@ fn spawn_team_reapplies_the_scrollback_cap_per_session() {
         p.logged()
     );
 }
+
+/// Turn on `general.default_approve` in the fixture config: every spawn
+/// must then be recorded `pending` instead of launching its harness.
+fn enable_default_approve(p: &Project) {
+    let config = p.dir.join(".mx/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace(
+            "status_hint = false",
+            "status_hint = false\ndefault_approve = true",
+        ),
+    )
+    .unwrap();
+}
+
+/// The JSON object of one worker in a `worker list --json` line: from its
+/// opening brace to the first closing brace (no field before `status`
+/// carries one), so a status assertion names exactly that worker.
+fn record_segment<'a>(json: &'a str, name: &str) -> &'a str {
+    json.split(&format!("{{\"name\":\"{name}\""))
+        .nth(1)
+        .unwrap_or_else(|| panic!("{name} missing: {json}"))
+        .split('}')
+        .next()
+        .unwrap()
+}
+
+/// T3 parity: a team is a spawn like any other, on both surfaces.
+/// `TeamSpec::requests` leaves `pending` at the `SpawnRequest` default
+/// (`false`), so CLI `spawn-team` and MCP `spawn_team` both launched every
+/// member even under `general.default_approve = true`. Both surfaces must
+/// now record the members as `pending`, with no session created.
+#[test]
+fn spawn_team_honours_default_approve_on_cli_and_mcp() {
+    let p = Project::new("team-default-approve");
+    write_config(&p.dir);
+    enable_default_approve(&p);
+
+    // CLI path.
+    let spec = p.dir.join("team.json");
+    fs::write(
+        &spec,
+        r#"{"workers": [{"name": "cli-one", "task": "a"}, {"name": "cli-two", "task": "b"}]}"#,
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("\"name\":\"cli-one\""), "{out}");
+    assert!(out.contains("\"name\":\"cli-two\""), "{out}");
+
+    // MCP path: same config, same outcome.
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_team\",\"arguments\":{\"workers\":[{\"name\":\"mcp-one\",\"task\":\"a\"},{\"name\":\"mcp-two\",\"task\":\"b\"}]}}}\n";
+    let out = mcp_call(&p, &[], request);
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains(r#"\"name\":\"mcp-one\""#), "{out}");
+    assert!(out.contains(r#"\"name\":\"mcp-two\""#), "{out}");
+
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    for name in ["cli-one", "cli-two", "mcp-one", "mcp-two"] {
+        assert!(
+            record_segment(&json, name).contains("\"status\":\"pending\""),
+            "{name} must stay pending under default_approve: {json}"
+        );
+    }
+    let sessions = p.fake_sessions();
+    for name in ["cli-one", "cli-two", "mcp-one", "mcp-two"] {
+        assert!(!sessions.contains(&format!("mx-{name}")), "{sessions}");
+    }
+}
+
+/// A streaming budget orders *running* members: pending members hold no
+/// session, no slot and never settle, so under `default_approve` a team
+/// must record every member at once on both surfaces instead of stalling
+/// on the settle wait and deferring the rest of the team.
+#[test]
+fn streaming_spawn_team_under_default_approve_records_every_member() {
+    let p = Project::new("team-approve-stream");
+    write_config(&p.dir);
+    enable_default_approve(&p);
+
+    // CLI path, budget of one in flight and a one-second settle.
+    let spec = p.dir.join("stream-team.json");
+    fs::write(
+        &spec,
+        r#"{"workers": [{"name": "cli-stream-one", "task": "a"}, {"name": "cli-stream-two", "task": "b"}]}"#,
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "spawn-team",
+        "--file",
+        spec.to_str().unwrap(),
+        "--max-in-flight",
+        "1",
+        "--stream-timeout",
+        "1",
+    ]);
+    assert!(ok, "{err}\n{out}");
+    assert!(!out.contains("deferred"), "{out}");
+
+    // MCP path, same budget shape.
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_team\",\"arguments\":{\"max_in_flight\":1,\"stream_timeout_secs\":1,\"workers\":[{\"name\":\"mcp-stream-one\",\"task\":\"a\"},{\"name\":\"mcp-stream-two\",\"task\":\"b\"}]}}}\n";
+    let out = mcp_call(&p, &[], request);
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(!out.contains("deferred"), "{out}");
+
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    for name in [
+        "cli-stream-one",
+        "cli-stream-two",
+        "mcp-stream-one",
+        "mcp-stream-two",
+    ] {
+        assert!(
+            record_segment(&json, name).contains("\"status\":\"pending\""),
+            "{name} must be recorded pending, not deferred: {json}"
+        );
+    }
+}

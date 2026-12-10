@@ -383,3 +383,66 @@ fn mcp_parent_flag_without_self_is_cross_checked() {
     assert!(!sent_any(&delta, "victim"), "forged send went out: {delta}");
     assert!(!sent_any(&delta, "lead"), "divergent send went out: {delta}");
 }
+
+/// Turn on `general.default_approve` in the fixture config: every spawn
+/// must then be recorded `pending` instead of launching its harness.
+fn enable_default_approve(p: &Project) {
+    let config = p.dir.join(".mx/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace(
+            "status_hint = false",
+            "status_hint = false\ndefault_approve = true",
+        ),
+    )
+    .unwrap();
+}
+
+/// The JSON object of one worker in a `worker list --json` line: from its
+/// opening brace to the first closing brace (no field before `status`
+/// carries one), so a status assertion names exactly that worker.
+fn record_segment<'a>(json: &'a str, name: &str) -> &'a str {
+    json.split(&format!("{{\"name\":\"{name}\""))
+        .nth(1)
+        .unwrap_or_else(|| panic!("{name} missing: {json}"))
+        .split('}')
+        .next()
+        .unwrap()
+}
+
+/// T3 parity: `general.default_approve` is a project promise, so the MCP
+/// `spawn_worker` tool must keep it exactly like CLI `spawn` does. The MCP
+/// handler used to hard-code `pending: false`, launching a harness the
+/// config said had to wait for a human.
+#[test]
+fn mcp_spawn_worker_honours_default_approve_like_cli_spawn() {
+    let p = Project::new("mcp-default-approve");
+    write_config(&p.dir);
+    enable_default_approve(&p);
+
+    // CLI baseline (already honoured the config).
+    let (ok, out, err) = p.run(&["worker", "spawn", "--name", "cli-kid", "--task", "x"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("pending approval"), "{out}");
+
+    // MCP path: same config, same outcome.
+    let request = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
+        "\"name\":\"spawn_worker\",\"arguments\":{\"name\":\"mcp-kid\",\"task\":\"x\"}}}\n"
+    );
+    let out = mcp_call(&p, &[], request);
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("pending approval"), "{out}");
+
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    for name in ["cli-kid", "mcp-kid"] {
+        assert!(
+            record_segment(&json, name).contains("\"status\":\"pending\""),
+            "{name} must stay pending under default_approve: {json}"
+        );
+    }
+    let sessions = p.fake_sessions();
+    assert!(!sessions.contains("mx-cli-kid"), "{sessions}");
+    assert!(!sessions.contains("mx-mcp-kid"), "{sessions}");
+}

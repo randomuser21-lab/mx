@@ -2015,3 +2015,100 @@ fn log_positional_and_json_path_conflict_are_refused() {
     assert!(!ok);
     assert!(err.contains("unexpected argument `extra`"), "{err}");
 }
+
+/// Turn on `general.default_approve` in the fixture config: every spawn
+/// must then be recorded `pending` instead of launching its harness.
+fn enable_default_approve(p: &Project) {
+    let config = p.dir.join(".mx/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace(
+            "status_hint = false",
+            "status_hint = false\ndefault_approve = true",
+        ),
+    )
+    .unwrap();
+}
+
+/// The JSON object of one worker in a `worker list --json` line: from its
+/// opening brace to the first closing brace (no field before `status`
+/// carries one), so a status assertion names exactly that worker.
+fn record_segment<'a>(json: &'a str, name: &str) -> &'a str {
+    json.split(&format!("{{\"name\":\"{name}\""))
+        .nth(1)
+        .unwrap_or_else(|| panic!("{name} missing: {json}"))
+        .split('}')
+        .next()
+        .unwrap()
+}
+
+/// T3 (--no-approve vector): `general.default_approve = true` promises a
+/// human decision before any harness starts. A restricted spawn-only
+/// caller holds `spawn_worker` but not approve powers, so its CLI
+/// `--no-approve` must be filtered (ignored, with a warning naming it):
+/// the spawn still happens, recorded `pending` exactly as the MCP tool
+/// would record it. The orchestrator's `--no-approve` keeps its effect.
+#[test]
+fn no_approve_is_filtered_for_a_spawn_only_caller_under_default_approve() {
+    let p = Project::new("policy-no-approve-filter");
+    write_config(&p.dir);
+    // The spawn-only caller itself starts normally, before the flip.
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "boss",
+        "--task",
+        "x",
+        "--mx-tools",
+        "spawn_worker",
+    ]);
+    assert!(ok, "{err}");
+    enable_default_approve(&p);
+
+    let env = [("MX_AGENT", "boss")];
+    let (ok, out, err) = p.run_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "kid",
+            "--task",
+            "x",
+            "--no-approve",
+        ],
+        &env,
+    );
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("pending approval"), "{out}");
+    assert!(
+        err.contains("--no-approve") && err.contains("restricted"),
+        "the filtered flag must be named on stderr: {err}"
+    );
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(
+        record_segment(&json, "kid").contains("\"status\":\"pending\""),
+        "kid must stay pending despite --no-approve: {json}"
+    );
+    assert!(!p.fake_sessions().contains("mx-kid"), "{json}");
+
+    // The orchestrator (no resolved worker caller) keeps `--no-approve`.
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "free",
+        "--task",
+        "x",
+        "--no-approve",
+    ]);
+    assert!(ok, "{err}");
+    assert!(!out.contains("pending approval"), "{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(
+        !record_segment(&json, "free").contains("\"status\":\"pending\""),
+        "the orchestrator --no-approve must launch: {json}"
+    );
+    assert!(p.fake_sessions().contains("mx-free"), "{json}");
+}
