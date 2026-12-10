@@ -40,8 +40,8 @@ request is a JSON-RPC `-32602` instead.
 | `wait_workers` | `names` (string array, optional), `objective`, `parent`, `idle_settle` (optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
 | `list_workers` | `objective`, `parent`, `limit` (optional) | Every worker in the project as JSON, with refreshed statuses. Either filter narrows the list before the status probe, so a big team does not pay for the members you did not ask about. `limit` caps the returned workers (default 200); `count` is the total and `truncated` is true when more exist. |
 | `list_models` | `harness` (optional) | The model names a harness offers, from its `models_command` or static list. Omit `harness` for `general.default_harness`. |
-| `read_worker` | `name` (required); `inbox`, `messages`, `since`, `response_format` (optional) | The last 80 lines of a worker's terminal, sanitized (`response_format: concise` returns the last 20). With `inbox: true`, the result lines it appended to its outbox since the stored cursor - each returned once. With `messages: true`, the messages delivered to it since that cursor, from the log `send` appends to. |
-| `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. A settled worker (`done`, `error`, `paused`, `killed`) stays settled: the text is delivered, the record is not revived, so a broadcast to a finished team does not hang every wait. |
+| `read_worker` | `name` (required); `inbox`, `messages`, `since`, `response_format` (optional) | The last 80 lines of a worker's terminal, sanitized (`response_format: concise` returns the last 20). With `inbox: true`, the result lines it appended to its outbox since this reader's stored cursor - per-reader, at-least-once (a crash between delivery and commit replays the lines for the same reader; never exactly-once). With `messages: true`, the messages delivered to it since that reader's cursor, from the log `send` appends to. |
+| `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. Sends to one pane are serialised by a per-pane lock and verified against the located pane incarnation; a lock failure, an incarnation change, or a text still parked in the composer after re-submit is an error, not a delivered message. A settled worker (`done`, `error`, `paused`, `killed`) stays settled: a confirmed delivery does not revive the record, so a broadcast to a finished team does not hang every wait. |
 | `message_parent` | `message` | Message the worker that spawned this session, without knowing its name. |
 | `message_children` | `message`, `depth` (optional, default 1) | One message to the children of this session: its direct children, or with `depth` N every worker N parent hops below it. The log line names the caller (`from`), so a parent can tell its children apart. |
 | `message_objective` | `message` (required); `objective` or `parent` (one required) | One message to every live worker of a scope: an objective's workers, or the direct children of one worker. The caller and its ancestors are never targets. Runs the sends concurrently (at most 8 at once). |
@@ -179,9 +179,16 @@ With `inbox: true` it reads the worker's report channel instead: the header is
 array of `{"line":N,"json":VALUE}` entries. Only complete new lines come back
 (no half-written line while a worker is mid-append), malformed lines are
 reported with `"json":null` rather than dropped, and a worker with no outbox is
-an empty array with a null cursor, not an error. The stored cursor advances, so
-a second read returns only what is new; the optional `since` argument replays
-from an explicit cursor without moving the stored position. Gated as
+an empty array with a null cursor, not an error. The cursor is per reader:
+each named (resolved-caller) reader has its own persisted cursor file and
+lock, and the legacy/orchestrator reader keeps the historical per-worker
+file, so two parents reading the same worker advance independently.
+Delivery is at-least-once, never exactly-once: the cursor is committed only
+after the lines are handed back, so a crash between delivery and commit
+replays those lines on the next read by the same reader; once committed, a
+second read by the same reader returns only what is new. The optional
+`since` argument replays from an explicit cursor without moving the stored
+position. Gated as
 `read_worker`, same as the terminal read and the `mx worker inbox` CLI verb.
 Channel reads are scoped to the caller's subtree: `read_worker` with `inbox:` or
 `messages: true`, `mx worker inbox` and `mx worker messages` (with or without
@@ -193,10 +200,20 @@ worker both verbs default to the caller's own log.
 ### message_worker / message_parent / message_children / message_objective
 
 The first three go through `worker::send_as` with the caller's name in `from`;
-`message_objective` fans one message out through `worker::broadcast`. A send types the text and Enter as
-one locked find+send+save sequence, so a concurrent kill cannot resurrect the
-record; the tmux round-trip itself runs outside the registry lock, which is
-what lets a broadcast send to many workers at once (see `message_objective`).
+`message_objective` fans one message out through `worker::broadcast`. A send
+probes the registry lock first - a lock failure is an error with nothing
+typed, there is no lock-free fallback - then holds a per-pane flock across
+locate, type+Enter, the composer confirm and the final save, so two senders
+to the same pane cannot merge their texts and a concurrent kill cannot
+resurrect the record. The pane is located by its immutable `pane_id` and
+re-verified before typing and after the confirm: an incarnation change is
+an error with no keystroke to the successor pane, no status save and no
+message-log line. The registry lock itself is not held across typing, which
+is what lets a broadcast send to many different panes at once (see
+`message_objective`). If the text is still parked in the composer after the
+re-submit Enter, the send errors as not confirmed delivered (the text may
+still be sitting there) before any status save or log append, instead of
+reporting a parked message as sent.
 Empty messages are rejected. A target whose session is not live
 (`session_live`, not the weaker `has_session`) is refused. `message_parent`
 errors with "this worker has no parent" for a worker spawned by the
@@ -210,10 +227,14 @@ worker's message log (`.mx/workers/<stem>.messages.jsonl`), shaped
 `{"ts", "from", "to", "text", "kind"}` with newlines escaped so a message is
 always one line. A failed send writes nothing. `read_worker` with
 `messages: true` (and `mx worker messages NAME`, same flags as `inbox`)
-reads that log with the same cursor discipline as the inbox: a consuming
-read advances a stored cursor, `since` replays without moving it, a
+reads that log with the same cursor discipline as the inbox: per reader
+and at-least-once, a consuming read advances this reader's stored cursor
+only after delivery (a crash between delivery and commit replays the lines
+for the same reader), `since` replays without moving it, a
 malformed line survives as `"json":null`. The cursor lives in its own file
-(`<stem>.messages.cursor`); `mx worker kill --forget` removes it with the
+(`<stem>.messages.cursor` for the legacy reader,
+`<stem>.messages.<reader-stem>.cursor` for a named one);
+`mx worker kill --forget` removes it with the
 record. The log is append-only for the same reason the outbox is: a stored
 cursor points into it by byte offset.
 
@@ -229,9 +250,11 @@ orchestrator messaging its own team does not message itself, and the sends
 run concurrently - bounded at 8 threads, never more than the target count -
 because every `send_text` waits out a measured 100 ms gap before Enter.
 A dead target is reported as `name: not running` in the `Failed:` list
-rather than skipped; a scope whose every live worker is dead, or that
-matches nobody but the caller and its ancestors, is an error
-("no worker matches objective `X`"), the `wait_workers` precedent: a
+rather than skipped. A per-target lock failure, incarnation change, or
+text still parked in the composer after re-submit likewise lands in
+`Failed:` with its reason, never in `Delivered:`; a scope whose every live
+worker is dead, or that matches nobody but the caller and its ancestors, is
+an error ("no worker matches objective `X`"), the `wait_workers` precedent: a
 broadcast to nobody must not read as success.
 
 ### set_worker_status
@@ -244,7 +267,11 @@ is nothing to report, `mx worker status done`; both take the caller's name
 from the resolved caller (pane first; a no-tty env claim only when a record
 backs it). On the host side a successful write
 also deletes the worker's status channel, so a self-report that was
-never merged cannot overwrite the newer record. `set_worker_status` keeps the
+never merged cannot overwrite the newer record. The new status is affirmed
+(`is now X` on this tool, `NAME X` on the CLI) only once the persisted
+record carries it: when `set_status` could only queue the report in the
+status channel, the reply says "queued" until the host merge lands (and
+that merge may still refuse it). `set_worker_status` keeps the
 historical any-target behaviour; the
 policy value `set_worker_status:self` narrows it so the caller may only change
 its own record. Both the MCP tool and the CLI refuse another target with
@@ -570,10 +597,13 @@ A worker finishes by reporting a result, not just by stopping:
   [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]` (aliases
   `submit_result`, `submit`; `--ok=true|false` / `--fail=true|false` and
   `--artifact=PATH` are accepted too) - the one command that leaves a report
-  behind. It appends a single JSON line to the worker's outbox and then sets
+  behind. It gates the transition before any append - a refused submit
+  leaves no orphan outbox line - then appends a single JSON line to the
+  worker's outbox and sets
   the status: `--ok` (the default) means `done`, `--fail`/`--error` means
   `error`, and the CLI exits 1 for a recorded failure (the line is written
-  either way). The
+  either way). The status is affirmed only once the persisted record carries
+  it; a channel-queued report is printed as "queued". The
   line is
   `{"kind":"result","ok":true,"status":"done","summary":…,"files":[…],"blocked":…,"at":<epoch>}`.
   A newline inside a line would split one report into two, so `--stdin` folds
@@ -598,8 +628,13 @@ Two channels read a report back, and one reads what was said:
 - `read_worker` with `inbox: true`, or `mx worker inbox [NAME]` - the outbox.
   A worker appends one JSON value per line to
   `<dir>/sandbox/<name>/OUTBOX.jsonl`; the inbox returns complete new lines and
-  stores its cursor in `.mx/workers/<stem>.inbox.cursor`, so the same
-  line is returned exactly once. `--all`, `--json`, `--since` and `--reset` are
+  stores its cursor per reader in `.mx/workers/<stem>.inbox.cursor` (legacy
+  reader) or `.mx/workers/<stem>.inbox.<reader-stem>.cursor` (named reader).
+  Delivery is at-least-once, never exactly-once: the cursor is committed
+  only after the lines are delivered, so a crash between delivery and
+  commit replays them on the next read by the same reader (two parents
+  reading the same worker advance independently). `--all`, `--json`,
+  `--since` and `--reset` are
   available on the CLI, and `since` on the MCP argument replays without moving
   the stored position. Both are gated as `read_worker`, and `has_outbox` in the
   list JSON says whether a worker has one at all.
@@ -607,8 +642,10 @@ Two channels read a report back, and one reads what was said:
   message log. Every successful send (`message_worker`, `message_parent`,
   `broadcast`, `mx worker send`) appends the delivered text to
   `.mx/workers/<stem>.messages.jsonl`; this reads it back with the
-  same flags and the same cursor discipline as the inbox, cursor held in
-  `<stem>.messages.cursor`. Gated as `read_worker`.
+  same flags and the same per-reader, at-least-once cursor discipline as
+  the inbox, cursor held in `<stem>.messages.cursor` (legacy reader) or
+  `<stem>.messages.<reader-stem>.cursor` (named reader). Gated as
+  `read_worker`.
 
 The brief tells every worker to finish with `mx worker submit-result`, which is
 what makes `wait_workers` return without waiting for the idle timeout. It is the
