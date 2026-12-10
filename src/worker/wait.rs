@@ -385,7 +385,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                     .collect();
                 let mut gone: Vec<String> = first_seen
                     .iter()
-                    .filter(|(name, first)| current.get(name.as_str()).is_none_or(|now| now != first))
+                    .filter(|(name, first)| current.get(name.as_str()).is_none_or(|now| now != *first))
                     .map(|(name, _)| name.clone())
                     .collect();
                 gone.sort();
