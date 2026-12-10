@@ -177,7 +177,7 @@ fn a_respawn_between_pane_locate_and_typing_is_refused_without_typing() {
     fs::write(&real, &original).unwrap();
     let mut perms = fs::metadata(&real).unwrap().permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(&real, &perms).unwrap();
+    fs::set_permissions(&real, perms).unwrap();
     let counter = p.dir.join("pane-locate-count");
     let wrapper = format!(
         r#"#!/usr/bin/env python3
@@ -210,7 +210,7 @@ sys.exit(done.returncode)
     fs::write(&tmux_path, wrapper).unwrap();
     let mut perms = fs::metadata(&tmux_path).unwrap().permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(&tmux_path, &perms).unwrap();
+    fs::set_permissions(&tmux_path, perms).unwrap();
 
     let (ok, _, err) = p.run(&["worker", "send", "lead", "ping-after-respawn"]);
     assert!(

@@ -296,8 +296,8 @@ fn mcp_message_parent_rejects_a_forged_mx_parent_env() {
     assert!(out.contains("`victim`"), "{out}");
     assert!(out.contains("`lead`"), "{out}");
     let delta = logged_since(&p, &before);
-    assert!(!sent_any_to(p, &delta, "victim"), "forged send went out: {delta}");
-    assert!(!sent_any_to(p, &delta, "lead"), "divergent send went out: {delta}");
+    assert!(!sent_any_to(&p, &delta, "victim"), "forged send went out: {delta}");
+    assert!(!sent_any_to(&p, &delta, "lead"), "divergent send went out: {delta}");
 }
 
 /// T2 (CLI argv, with `--self`): the same forgery through
@@ -326,8 +326,8 @@ fn mcp_message_parent_rejects_a_forged_parent_flag() {
     assert!(out.contains("`victim`"), "{out}");
     assert!(out.contains("`lead`"), "{out}");
     let delta = logged_since(&p, &before);
-    assert!(!sent_any_to(p, &delta, "victim"), "forged send went out: {delta}");
-    assert!(!sent_any_to(p, &delta, "lead"), "divergent send went out: {delta}");
+    assert!(!sent_any_to(&p, &delta, "victim"), "forged send went out: {delta}");
+    assert!(!sent_any_to(&p, &delta, "lead"), "divergent send went out: {delta}");
 
     // Control: claim and record agree, the record parent gets the message.
     let before = p.logged();
@@ -340,8 +340,8 @@ fn mcp_message_parent_rejects_a_forged_parent_flag() {
     assert!(out.contains("\"isError\":false"), "{out}");
     assert!(out.contains("Message sent to parent `lead`"), "{out}");
     let delta = logged_since(&p, &before);
-    assert!(sent_any_to(p, &delta, "lead"), "no send to the record parent: {delta}");
-    assert!(!sent_any_to(p, &delta, "victim"), "{delta}");
+    assert!(sent_any_to(&p, &delta, "lead"), "no send to the record parent: {delta}");
+    assert!(!sent_any_to(&p, &delta, "victim"), "{delta}");
 
     // No claim at all: nothing contradicts the record, which is the target.
     let before = p.logged();
@@ -354,7 +354,7 @@ fn mcp_message_parent_rejects_a_forged_parent_flag() {
     assert!(out.contains("\"isError\":false"), "{out}");
     assert!(out.contains("Message sent to parent `lead`"), "{out}");
     let delta = logged_since(&p, &before);
-    assert!(sent_any_to(p, &delta, "lead"), "no send to the record parent: {delta}");
+    assert!(sent_any_to(&p, &delta, "lead"), "no send to the record parent: {delta}");
 }
 
 /// T2 (CLI argv, without `--self`): `mx mcp --parent victim` inside the
@@ -380,8 +380,8 @@ fn mcp_parent_flag_without_self_is_cross_checked() {
     assert!(out.contains("`victim`"), "{out}");
     assert!(out.contains("`lead`"), "{out}");
     let delta = logged_since(&p, &before);
-    assert!(!sent_any_to(p, &delta, "victim"), "forged send went out: {delta}");
-    assert!(!sent_any_to(p, &delta, "lead"), "divergent send went out: {delta}");
+    assert!(!sent_any_to(&p, &delta, "victim"), "forged send went out: {delta}");
+    assert!(!sent_any_to(&p, &delta, "lead"), "divergent send went out: {delta}");
 }
 
 /// Turn on `general.default_approve` in the fixture config: every spawn
