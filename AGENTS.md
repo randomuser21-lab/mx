@@ -23,7 +23,7 @@ harness.
   - `wait_workers(names?, objective?, parent?, idle_settle?, timeout_seconds?)` — block, server-side, until the workers finish. Use it instead of polling `list_workers` in a loop.
   - `list_workers(objective?, parent?, limit?)` — list the workers with their status, harness, session and parent, as JSON.
   - `list_models(harness?)` — the model names a harness offers, so a model pinned at spawn is one the harness actually has.
-  - `read_worker(name, inbox?, since?, messages?, response_format?)` — a worker's current terminal output, or with `inbox:true` the result lines it reported (each line returned once), or with `messages:true` what you sent it.
+  - `read_worker(name, inbox?, since?, messages?, response_format?)` — a worker's current terminal output, or with `inbox:true` the result lines it reported (each line returned to a given reader at-least-once), or with `messages:true` what you sent it.
   - `message_worker(name, message)` — send a message into a running worker's session.
   - `message_parent(message)` — message the worker that spawned this session, without knowing its name.
   - `message_children(message, depth?)` — message your direct children, or your whole subtree with `depth`.
