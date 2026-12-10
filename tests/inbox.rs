@@ -444,3 +444,123 @@ fn messages_reads_are_scoped_to_the_callers_subtree() {
     assert!(out.contains("\"other\":{"), "{out}");
     assert!(out.contains("\"kid\":{"), "{out}");
 }
+/// root -> kid -> grand: two distinct ancestors can both read `grand`.
+fn spawn_reader_tree(p: &Project) {
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "root", "--task", "x"]);
+    assert!(ok, "{err}");
+    for (name, parent) in [("kid", "root"), ("grand", "kid")] {
+        let (ok, _, err) = p.run_env(
+            &["worker", "spawn", "--name", name, "--task", "x"],
+            &[("MX_AGENT", parent)],
+        );
+        assert!(ok, "{err}");
+    }
+}
+
+/// S4/T6: two parents reading the same worker advance independently. On the
+/// old shared per-worker cursor the first reader consumed the line for
+/// everyone, so the second parent got `lines: []` as if nothing was new.
+/// Delivery is at-least-once per reader: each reader gets the line once
+/// across its own committed reads, with no duplicate for that same reader.
+#[test]
+fn inbox_two_parents_read_the_same_worker_independently() {
+    let p = Project::new("inbox-two-readers");
+    write_config(&p.dir);
+    spawn_reader_tree(&p);
+    outbox_append(&p, "grand", "{\"who\":\"grand\",\"n\":1}\n");
+    let root = [("MX_AGENT", "root")];
+    let kid = [("MX_AGENT", "kid")];
+
+    let (ok, out, err) = p.run_env(&["worker", "inbox", "grand", "--json"], &root);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("\"json\":{\"who\":\"grand\",\"n\":1}"),
+        "{out}"
+    );
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+
+    // The second parent still gets the report the first one committed.
+    let (ok, out, err) = p.run_env(&["worker", "inbox", "grand", "--json"], &kid);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("\"json\":{\"who\":\"grand\",\"n\":1}"),
+        "{out}"
+    );
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+
+    // Neither reader is handed the same line twice after committing.
+    for env in [&root, &kid] {
+        let (ok, out, err) = p.run_env(&["worker", "inbox", "grand", "--json"], env);
+        assert!(ok, "{err}");
+        assert!(out.contains("\"lines\":[]"), "{out}");
+    }
+
+    // A later line reaches each reader once, independently.
+    outbox_append(&p, "grand", "{\"who\":\"grand\",\"n\":2}\n");
+    for env in [&root, &kid] {
+        let (ok, out, err) = p.run_env(&["worker", "inbox", "grand", "--json"], env);
+        assert!(ok, "{err}");
+        assert!(
+            out.contains("\"json\":{\"who\":\"grand\",\"n\":2}"),
+            "{out}"
+        );
+        assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+    }
+
+    // The streaming `--all` surface keeps the same per-reader positions:
+    // kid drains grand's next line, root still gets it from `--all`, and a
+    // repeat `--all` by kid has nothing new for grand.
+    outbox_append(&p, "grand", "{\"who\":\"grand\",\"n\":3}\n");
+    let (ok, out, err) = p.run_env(&["worker", "inbox", "--all", "--json"], &kid);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"who\":\"grand\",\"n\":3"), "{out}");
+    let (ok, out, err) = p.run_env(&["worker", "inbox", "--all", "--json"], &root);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"who\":\"grand\",\"n\":3"), "{out}");
+    let (ok, out, err) = p.run_env(&["worker", "inbox", "--all", "--json"], &kid);
+    assert!(ok, "{err}");
+    assert!(!out.contains("\"n\":3"), "{out}");
+}
+
+/// S4/T6, messages twin of the inbox case above: the message log gets the
+/// same per-reader cursor discipline, so one parent's committed read does
+/// not consume the log for the other parent.
+#[test]
+fn messages_two_parents_read_the_same_worker_independently() {
+    let p = Project::new("messages-two-readers");
+    write_config(&p.dir);
+    spawn_reader_tree(&p);
+    for text in ["first note", "second note"] {
+        let (ok, _, err) = p.run(&["worker", "send", "grand", text]);
+        assert!(ok, "{err}");
+    }
+    let root = [("MX_AGENT", "root")];
+    let kid = [("MX_AGENT", "kid")];
+
+    let (ok, out, err) = p.run_env(&["worker", "messages", "grand", "--json"], &root);
+    assert!(ok, "{err}");
+    assert!(out.contains("first note"), "{out}");
+    assert!(out.contains("second note"), "{out}");
+
+    // On the old shared cursor this second read returned nothing.
+    let (ok, out, err) = p.run_env(&["worker", "messages", "grand", "--json"], &kid);
+    assert!(ok, "{err}");
+    assert!(out.contains("first note"), "{out}");
+    assert!(out.contains("second note"), "{out}");
+
+    // A committed reader is not handed the same lines again.
+    let (ok, out, err) = p.run_env(&["worker", "messages", "grand", "--json"], &kid);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+
+    // A later message reaches each reader once, independently.
+    let (ok, _, err) = p.run(&["worker", "send", "grand", "third note"]);
+    assert!(ok, "{err}");
+    for env in [&kid, &root] {
+        let (ok, out, err) = p.run_env(&["worker", "messages", "grand", "--json"], env);
+        assert!(ok, "{err}");
+        assert!(out.contains("third note"), "{out}");
+        assert!(!out.contains("first note"), "{out}");
+        assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+    }
+}
