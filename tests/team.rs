@@ -716,3 +716,53 @@ fn spawn_team_honours_default_approve_on_cli_and_mcp() {
         assert!(!sessions.contains(&format!("mx-{name}")), "{sessions}");
     }
 }
+
+/// A streaming budget orders *running* members: pending members hold no
+/// session, no slot and never settle, so under `default_approve` a team
+/// must record every member at once on both surfaces instead of stalling
+/// on the settle wait and deferring the rest of the team.
+#[test]
+fn streaming_spawn_team_under_default_approve_records_every_member() {
+    let p = Project::new("team-approve-stream");
+    write_config(&p.dir);
+    enable_default_approve(&p);
+
+    // CLI path, budget of one in flight and a one-second settle.
+    let spec = p.dir.join("stream-team.json");
+    fs::write(
+        &spec,
+        r#"{"workers": [{"name": "cli-stream-one", "task": "a"}, {"name": "cli-stream-two", "task": "b"}]}"#,
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "spawn-team",
+        "--file",
+        spec.to_str().unwrap(),
+        "--max-in-flight",
+        "1",
+        "--stream-timeout",
+        "1",
+    ]);
+    assert!(ok, "{err}\n{out}");
+    assert!(!out.contains("deferred"), "{out}");
+
+    // MCP path, same budget shape.
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_team\",\"arguments\":{\"max_in_flight\":1,\"stream_timeout_secs\":1,\"workers\":[{\"name\":\"mcp-stream-one\",\"task\":\"a\"},{\"name\":\"mcp-stream-two\",\"task\":\"b\"}]}}}\n";
+    let out = mcp_call(&p, &[], request);
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(!out.contains("deferred"), "{out}");
+
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    for name in [
+        "cli-stream-one",
+        "cli-stream-two",
+        "mcp-stream-one",
+        "mcp-stream-two",
+    ] {
+        assert!(
+            record_segment(&json, name).contains("\"status\":\"pending\""),
+            "{name} must be recorded pending, not deferred: {json}"
+        );
+    }
+}
