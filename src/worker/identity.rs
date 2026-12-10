@@ -697,6 +697,78 @@ mod tests {
         );
     }
 
+    /// T1 fail-open regression: a failed tmux enumeration is not "no pane
+    /// matches". Red on the base by code reading: `caller_from_pane_tty`
+    /// returned `PaneLookup::NoMatch` when the socket dir could not be read
+    /// (absent, or under a trapped `TMPDIR` that is a plain file) and when
+    /// every `pane_ttys()` probe failed (no `tmux` on `PATH`), and
+    /// `NoMatch` becomes `Caller::Orchestrator` (`all()`). The lookup takes
+    /// the tty as a parameter, so no controlling tty is needed here.
+    #[test]
+    fn enumeration_failure_is_not_a_no_match_pane_lookup() {
+        static ENV: Mutex<()> = Mutex::new(());
+        let _guard = ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let root = std::env::temp_dir().join(format!("mx-ident-enum-{}", random_id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
+        let tty = "/dev/pts/424242";
+        let saved_tmpdir = env::var_os("TMPDIR");
+        let saved_path = env::var_os("PATH");
+        let saved_socket = env::var_os("MX_TMUX_SOCKET");
+
+        // (a) Socket dir absent: TMPDIR points at a missing directory.
+        env::set_var("TMPDIR", root.join("missing-tmpdir"));
+        env::remove_var("MX_TMUX_SOCKET");
+        let absent = caller_from_pane_tty(&root, tty);
+
+        // (b) Trapped TMPDIR: the socket dir path is a plain file.
+        let file_tmp = root.join("tmpdir-file");
+        std::fs::write(&file_tmp, "x").unwrap();
+        env::set_var("TMPDIR", &file_tmp);
+        let file_dir = caller_from_pane_tty(&root, tty);
+
+        // (c) PATH without tmux: a socket dir with one entry whose probe
+        // cannot even spawn `tmux`.
+        let empty_bin = root.join("empty-bin");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        let real_tmp = root.join("real-tmp");
+        std::fs::create_dir_all(&real_tmp).unwrap();
+        env::set_var("TMPDIR", &real_tmp);
+        let sock_dir = crate::util::socket_dir();
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        std::fs::write(sock_dir.join("fake-sock"), "").unwrap();
+        env::set_var("PATH", &empty_bin);
+        let no_tmux = caller_from_pane_tty(&root, tty);
+
+        match saved_tmpdir {
+            Some(v) => env::set_var("TMPDIR", v),
+            None => env::remove_var("TMPDIR"),
+        }
+        match saved_path {
+            Some(v) => env::set_var("PATH", v),
+            None => env::remove_var("PATH"),
+        }
+        match saved_socket {
+            Some(v) => env::set_var("MX_TMUX_SOCKET", v),
+            None => env::remove_var("MX_TMUX_SOCKET"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            !matches!(absent, PaneLookup::NoMatch),
+            "an absent socket dir must not read as no pane match"
+        );
+        assert!(
+            !matches!(file_dir, PaneLookup::NoMatch),
+            "a trapped socket dir must not read as no pane match"
+        );
+        assert!(
+            !matches!(no_tmux, PaneLookup::NoMatch),
+            "a PATH without tmux must not read as no pane match"
+        );
+    }
+
     /// SPEC-02 §4 as one table: the sentinel and the ghost claim are
     /// restricted to nothing, the orchestrator and the warned no-tty
     /// caller are unrestricted, and a resolved worker (pane or env
