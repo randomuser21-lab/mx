@@ -1,6 +1,6 @@
 //! The channel scan: read the complete lines appended since the cursor.
 //!
-//! Shared by the outbox (`read`) and the message log (`read_channel`): complete
+//! Shared by the outbox and the message log (pending forms below): complete
 //! lines only, a malformed line survives as `"json":null`, an absent file is an
 //! empty read rather than an error, and a consuming read is keyed by
 //! (emitting worker, reader) -- see [`ReaderKey`](super::ReaderKey).
@@ -32,12 +32,10 @@
 //!   state dir, lock timeout) the read degrades to an unlocked peek with a
 //!   `cursor not saved` warning, and duplicates are again possible -- the
 //!   old soft-degrade shape, kept deliberately.
-//! - The compatibility wrappers (`read`, `read_for_reader`, `read_channel`)
-//!   keep their historical signatures and therefore commit before they
-//!   return their `Outcome` (legacy reader = `ReaderKey::legacy()`): a
-//!   caller killed between that save and acting on the lines loses them
-//!   for the default reader. Surfaces that need ack-after-delivery must
-//!   move to the pending API (the channel/MCP wave does this next).
+//! - There is no commit-before-return convenience wrapper: every surface
+//!   goes through the pending API and commits only after delivery, so a
+//!   caller killed between delivery and commit replays the lines for its
+//!   reader instead of losing them.
 //! - Rotation: a persisted cursor also records the channel file's
 //!   generation fingerprint (device+inode hash, `cursor.rs`). If the file
 //!   was rotated to `<path>.1` and replaced since the reader last read --
@@ -108,24 +106,6 @@ impl PendingRead {
         };
         save_pending(commit)
     }
-
-    /// Abandon this pending read without saving, returning its outcome.
-    /// Equivalent to dropping it, for callers that need the owned value.
-    pub(crate) fn into_outcome(self) -> Outcome {
-        self.outcome
-    }
-
-    /// Compatibility finish: commit immediately, degrading a save failure
-    /// to a `cursor not saved` warning on the outcome (the historical
-    /// shape), and return the outcome.
-    pub(crate) fn finish(mut self) -> Outcome {
-        if let Err(e) = self.commit() {
-            self.outcome
-                .warnings
-                .push(format!("cursor not saved: {}", display_safe(&e, false)));
-        }
-        self.into_outcome()
-    }
 }
 
 fn save_pending(commit: PendingCommit) -> Result<(), String> {
@@ -163,26 +143,6 @@ fn save_pending(commit: PendingCommit) -> Result<(), String> {
     }
 }
 
-/// Read the complete lines this worker appended since the legacy reader's
-/// cursor. Compatibility wrapper over [`read_for_reader`] with
-/// `ReaderKey::legacy()`; it commits before returning (see the module
-/// comment), so new surfaces should prefer the pending per-reader API.
-pub(crate) fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
-    read_for_reader(root, worker, options, &ReaderKey::legacy())
-}
-
-/// Read since one named reader's own cursor, committing before returning.
-/// Two readers are independent; concurrent reads by the same reader are
-/// serialized by that pair's lock and do not duplicate.
-pub(crate) fn read_for_reader(
-    root: &Path,
-    worker: &Worker,
-    options: &Options,
-    reader: &ReaderKey,
-) -> Result<Outcome, String> {
-    Ok(read_pending_for_reader(root, worker, options, reader)?.finish())
-}
-
 /// Scan since one named reader's cursor without saving anything. The
 /// returned [`PendingRead`] holds the pair lock until committed or
 /// dropped; deliver its outcome first, then commit (see module comment).
@@ -202,29 +162,10 @@ pub(crate) fn read_pending_for_reader(
     )
 }
 
-/// The channel scan shared by the outbox and the message log, compatibility
-/// form: `cursor_file` is the caller's already-resolved cursor file for
-/// the reader it means (legacy surfaces pass the historical per-worker
-/// path), and the scan commits before returning. See the module comment
-/// for the delivery contract.
-#[expect(
-    dead_code,
-    reason = "compatibility surface for legacy channel callers; the pending API supersedes it internally and the channel wave migrates its callers"
-)]
-pub(crate) fn read_channel(
-    root: &Path,
-    read_path: &Path,
-    cursor_file: &Path,
-    label: &str,
-    options: &Options,
-) -> Result<Outcome, String> {
-    Ok(read_channel_pending(root, read_path, cursor_file, label, options)?.finish())
-}
-
-/// Pending form of [`read_channel`]: scan complete lines since the cursor
-/// in `cursor_file` (or since `options.since` / from zero on `--reset`),
-/// save nothing yet, and hold that cursor file's pair lock -- derived from
-/// `cursor_file` itself, so the lock is per (channel file, reader) by
+/// Scan complete lines since the cursor in `cursor_file` (or since
+/// `options.since` / from zero on `--reset`), save nothing yet, and hold
+/// that cursor file's pair lock -- derived from `cursor_file` itself, so
+/// the lock is per (channel file, reader) by
 /// construction -- until the caller commits or drops the result.
 pub(crate) fn read_channel_pending(
     root: &Path,
@@ -315,6 +256,9 @@ pub(crate) fn read_channel_pending(
         ));
     }
     let size = meta.len();
+    #[cfg(unix)]
+    let fresh_generation = Some(generation_fingerprint(&meta));
+    #[cfg(not(unix))]
     let fresh_generation = generation_fingerprint(&meta);
     let generation_mismatch = from_stored
         && stored_generation.is_some()
@@ -436,6 +380,9 @@ fn drain_rotated_tail(
     if !meta.file_type().is_file() {
         return Vec::new();
     }
+    #[cfg(unix)]
+    let rotated_generation = Some(generation_fingerprint(&meta));
+    #[cfg(not(unix))]
     let rotated_generation = generation_fingerprint(&meta);
     let eligible = if generation_mismatch {
         stored_generation.is_some() && rotated_generation == stored_generation

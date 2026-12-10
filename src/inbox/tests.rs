@@ -1,7 +1,8 @@
 use std::fmt::Write as _;
 use super::base64::base64_encode;
 use super::cursor::{
-    load_cursor, save_cursor, save_cursor_after_generation_reset, MAX_CURSOR_FILE_BYTES,
+    cursor_path, load_cursor, save_cursor, save_cursor_after_generation_reset,
+    MAX_CURSOR_FILE_BYTES,
 };
 use super::read::CHANNEL_READ_CAP;
 use super::*;
@@ -50,30 +51,55 @@ fn append(worker: &Worker, text: &str) {
         .unwrap();
     file.write_all(text.as_bytes()).unwrap();
 }
+/// Commit a pending read as the former commit-before-return wrappers did:
+/// a failed save degrades to a `cursor not saved` warning on the outcome
+/// instead of failing the read.
+fn commit_pending(mut pending: PendingRead) -> Outcome {
+    if let Err(e) = pending.commit() {
+        pending
+            .outcome
+            .warnings
+            .push(format!("cursor not saved: {e}"));
+    }
+    pending.outcome
+}
 fn read_now(root: &Path, worker: &Worker) -> Outcome {
-    read(
+    commit_pending(
+        read_pending_for_reader(
+            root,
+            worker,
+            &Options {
+                since: None,
+                reset: false,
+                persist: true,
+            },
+            &ReaderKey::legacy(),
+        )
+        .unwrap(),
+    )
+}
+fn read_legacy(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
+    Ok(commit_pending(read_pending_for_reader(
         root,
         worker,
-        &Options {
-            since: None,
-            reset: false,
-            persist: true,
-        },
-    )
-    .unwrap()
+        options,
+        &ReaderKey::legacy(),
+    )?))
 }
 fn read_for_reader_named(root: &Path, worker: &Worker, reader: &str) -> Outcome {
-    read_for_reader(
-        root,
-        worker,
-        &Options {
-            since: None,
-            reset: false,
-            persist: true,
-        },
-        &ReaderKey::named(reader),
+    commit_pending(
+        read_pending_for_reader(
+            root,
+            worker,
+            &Options {
+                since: None,
+                reset: false,
+                persist: true,
+            },
+            &ReaderKey::resolved(Some(reader)),
+        )
+        .unwrap(),
     )
-    .unwrap()
 }
 fn pending_for_reader_named(root: &Path, worker: &Worker, reader: &str) -> PendingRead {
     read_pending_for_reader(
@@ -84,7 +110,7 @@ fn pending_for_reader_named(root: &Path, worker: &Worker, reader: &str) -> Pendi
             reset: false,
             persist: true,
         },
-        &ReaderKey::named(reader),
+        &ReaderKey::resolved(Some(reader)),
     )
     .unwrap()
 }
@@ -251,7 +277,7 @@ fn since_reads_from_a_given_cursor_without_persisting_it() {
     let saved = first.cursor.unwrap();
     append(&w, "{\"n\":2}\n{\"n\":3}\n");
     // A targeted re-read from zero is non-destructive.
-    let replay = read(
+    let replay = read_legacy(
         &root,
         &w,
         &Options {
@@ -276,7 +302,7 @@ fn reset_replays_the_whole_file() {
     append(&w, "{\"n\":1}\n{\"n\":2}\n");
     assert_eq!(read_now(&root, &w).lines.len(), 2);
     assert!(read_now(&root, &w).lines.is_empty());
-    let replay = read(
+    let replay = read_legacy(
         &root,
         &w,
         &Options {
@@ -355,7 +381,7 @@ fn a_cursor_inside_a_line_restarts_from_zero() {
     append(&w, "{\"n\":1}\n{\"n\":2}\n");
     // Offset 2 lands inside the first record: a hand-edited or foreign
     // cursor. Reading from there would fabricate a partial line.
-    let outcome = read(
+    let outcome = read_legacy(
         &root,
         &w,
         &Options {
@@ -540,8 +566,8 @@ fn reads_without_a_persisted_cursor_between_them_both_deliver() {
         reset: false,
         persist: false,
     };
-    let first = read(&root, &w, &peek).unwrap();
-    let second = read(&root, &w, &peek).unwrap();
+    let first = read_legacy(&root, &w, &peek).unwrap();
+    let second = read_legacy(&root, &w, &peek).unwrap();
     assert_eq!(first.lines.len(), 2);
     assert_eq!(second.lines.len(), 2, "the same lines are delivered twice");
     assert_eq!(
@@ -692,7 +718,7 @@ fn a_symlinked_outbox_is_refused() {
     let secret = root.join("secret");
     fs::write(&secret, "{\"kind\":\"note\",\"text\":\"host file\"}\n").unwrap();
     std::os::unix::fs::symlink(&secret, &path).unwrap();
-    let err = read(
+    let err = read_legacy(
         &root,
         &w,
         &Options {
@@ -776,11 +802,11 @@ fn legacy_and_resolved_readers_map_to_the_historical_cursor_path() {
         historical
     );
     assert_eq!(
-        cursor_path_for_reader(&root, "w", &ReaderKey::named("")),
+        cursor_path_for_reader(&root, "w", &ReaderKey::resolved(Some(""))),
         historical
     );
-    let alice = cursor_path_for_reader(&root, "w", &ReaderKey::named("alice"));
-    let bob = cursor_path_for_reader(&root, "w", &ReaderKey::named("bob"));
+    let alice = cursor_path_for_reader(&root, "w", &ReaderKey::resolved(Some("alice")));
+    let bob = cursor_path_for_reader(&root, "w", &ReaderKey::resolved(Some("bob")));
     assert_ne!(alice, bob);
     assert_ne!(alice, historical);
     assert_eq!(
@@ -814,8 +840,8 @@ fn two_named_readers_each_receive_every_line_independently() {
     // The legacy default reader kept its own historical cursor and has
     // therefore seen nothing yet.
     assert_eq!(read_now(&root, &w).lines.len(), 4);
-    assert!(cursor_path_for_reader(&root, "w", &ReaderKey::named("alice")).exists());
-    assert!(cursor_path_for_reader(&root, "w", &ReaderKey::named("bob")).exists());
+    assert!(cursor_path_for_reader(&root, "w", &ReaderKey::resolved(Some("alice"))).exists());
+    assert!(cursor_path_for_reader(&root, "w", &ReaderKey::resolved(Some("bob"))).exists());
 }
 
 /// Concurrent reads by the *same* reader are serialized by the
@@ -923,7 +949,7 @@ fn a_pending_read_saves_nothing_until_commit_and_replays_when_abandoned() {
                 reset: false,
                 persist: false,
             },
-            &ReaderKey::named("alice"),
+            &ReaderKey::resolved(Some("alice")),
         )
         .unwrap();
         assert_eq!(peek.outcome.lines.len(), 1);
@@ -1008,8 +1034,8 @@ fn remove_cursor_removes_every_reader_cursor_and_lock() {
     };
     let files = [
         cursor_path(&root, "w"),
-        cursor_path_for_reader(&root, "w", &ReaderKey::named("alice")),
-        cursor_path_for_reader(&root, "w", &ReaderKey::named("bob")),
+        cursor_path_for_reader(&root, "w", &ReaderKey::resolved(Some("alice"))),
+        cursor_path_for_reader(&root, "w", &ReaderKey::resolved(Some("bob"))),
     ];
     for file in &files {
         assert!(file.exists(), "{} must exist before removal", file.display());

@@ -1,9 +1,9 @@
 //! Shared fixtures for the `messages` submodule tests.
 
-use crate::inbox::{InboxLine, Options, Outcome};
+use crate::inbox::{InboxLine, Options, Outcome, ReaderKey};
 use crate::messages::append::append;
 use crate::messages::paths::log_path;
-use crate::messages::read;
+use crate::messages::read_pending_for_reader;
 use crate::registry::{self, Json, Worker};
 use crate::util::TempRoot;
 use crate::worker::Health;
@@ -74,7 +74,7 @@ pub(crate) fn append_two(root: &Path, name: &str) {
 /// A consuming read: advance the stored cursor, as the CLI and MCP
 /// surfaces do for a plain read with no `--since`.
 pub(crate) fn read_now(root: &Path, worker: &Worker) -> Outcome {
-    read(
+    let mut pending = read_pending_for_reader(
         root,
         worker,
         &Options {
@@ -82,6 +82,16 @@ pub(crate) fn read_now(root: &Path, worker: &Worker) -> Outcome {
             reset: false,
             persist: true,
         },
+        &ReaderKey::legacy(),
     )
-    .unwrap()
+    .unwrap();
+    // As the former commit-before-return wrapper: a failed save
+    // degrades to a `cursor not saved` warning instead of failing.
+    if let Err(e) = pending.commit() {
+        pending
+            .outcome
+            .warnings
+            .push(format!("cursor not saved: {e}"));
+    }
+    pending.outcome
 }

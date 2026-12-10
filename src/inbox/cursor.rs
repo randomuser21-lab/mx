@@ -53,11 +53,6 @@ impl ReaderKey {
         Self::resolved(None)
     }
 
-    /// A named reader; an empty name is the legacy reader.
-    pub(crate) fn named(name: &str) -> Self {
-        Self::resolved(Some(name))
-    }
-
     /// Resolve a caller identity: `Some(worker)` reads as that worker,
     /// `None` (the orchestrator, or a caller no record owns) reads as the
     /// legacy default reader.
@@ -171,9 +166,16 @@ impl Cursor {
                 // Seed with the outbox's generation fingerprint too, so the
                 // successor's first read matches generations instead of
                 // falling back to the legacy offset-only checks.
-                let generation = fs::metadata(super::path::outbox_path(worker))
-                    .ok()
-                    .and_then(|meta| generation_fingerprint(&meta));
+                let generation = match fs::metadata(super::path::outbox_path(worker)) {
+                    Ok(meta) => {
+                        #[cfg(unix)]
+                        let generation = Some(generation_fingerprint(&meta));
+                        #[cfg(not(unix))]
+                        let generation = generation_fingerprint(&meta);
+                        generation
+                    }
+                    Err(_) => None,
+                };
                 save_cursor_after_generation_reset_with_generation(
                     root,
                     &cursor_path(root, &worker.name),
@@ -213,7 +215,7 @@ impl Cursor {
 
 /// `<stem>.inbox.cursor` under the project state dir: the legacy reader's
 /// file, kept byte-for-byte so existing positions survive the upgrade.
-pub(crate) fn cursor_path(root: &Path, name: &str) -> PathBuf {
+pub(super) fn cursor_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.inbox.cursor", registry::file_stem(name)))
 }
 
@@ -261,6 +263,7 @@ pub(super) fn lock_cursor(root: &Path, cursor_file: &Path) -> Result<CursorLockG
     let path = cursor_lock_path(cursor_file);
     let file = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(&path)
         .map_err(|e| {
@@ -285,17 +288,20 @@ pub(super) fn lock_cursor(root: &Path, cursor_file: &Path) -> Result<CursorLockG
 /// moves it to `<path>.1` while the fresh file gets a new one, and a
 /// replacement-by-rename likewise lands on a new inode (created while the
 /// old file still existed, so the number cannot be a reuse of the old one).
-/// `None` on platforms without inode numbers, where generation detection
-/// falls back to the legacy offset-past-EOF check.
+/// On unix the hash itself; on platforms without inode numbers there is
+/// no fingerprint (`None`), where generation detection falls back to the
+/// legacy offset-past-EOF check. Callers holding an `Option<u64>`
+/// generation wrap the unix hash in `Some` under `#[cfg(unix)]`, so the
+/// `Option` handling at those call sites is unchanged.
 #[cfg(unix)]
-pub(super) fn generation_fingerprint(meta: &fs::Metadata) -> Option<u64> {
+pub(super) fn generation_fingerprint(meta: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt as _;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for value in [meta.dev(), meta.ino()] {
         hash ^= value;
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
-    Some(hash)
+    hash
 }
 
 #[cfg(not(unix))]
@@ -316,11 +322,7 @@ fn remove_cursor_file(path: &Path) -> Result<(), String> {
 }
 
 /// Drop one reader's persisted cursor (and its lock file).
-pub(crate) fn remove_cursor_for_reader(
-    root: &Path,
-    name: &str,
-    reader: &ReaderKey,
-) -> Result<(), String> {
+fn remove_cursor_for_reader(root: &Path, name: &str, reader: &ReaderKey) -> Result<(), String> {
     let path = cursor_path_for_reader(root, name, reader);
     remove_cursor_file(&path)?;
     remove_cursor_file(&cursor_lock_path(&path))
@@ -638,7 +640,7 @@ pub(super) fn save_cursor_with_generation(
 
 /// Save a cursor computed after the reader detected a generation reset:
 /// the channel was truncated or rotated (the stored offset sits past the
-/// fresh file's EOF, so `read_channel` restarted from zero) or the caller
+/// fresh file's EOF, so `read_channel_pending` restarted from zero) or the caller
 /// explicitly replayed the current file with `--reset`. The new cursor
 /// primes over the monotone guard in `save_cursor_inner`: the persisted
 /// offset belongs to the previous generation, and keeping
@@ -674,7 +676,7 @@ fn save_cursor_inner(
 ) -> Result<(), String> {
     registry::ensure_state(root)?;
     // Monotone, unless `generation_reset`: the persisted cursor never
-    // moves backward within a generation. The scan in `read_channel`
+    // moves backward within a generation. The scan in `read_channel_pending`
     // runs under the per-(emitter, reader) lock (see `lock_cursor`), so
     // the only writers racing this save are legacy/direct saves; the
     // re-read here keeps whichever is further along (`Cursor` orders by

@@ -33,34 +33,12 @@ mod test_support;
 pub(crate) use append::{append, forget, has_log};
 pub(crate) use drain::drain_maildrops;
 pub(crate) use line::line;
-pub(crate) use paths::{cursor_path, cursor_path_for_reader, log_path, maildrop_path};
+pub(crate) use paths::{cursor_path_for_reader, log_path, maildrop_path};
 pub(crate) use paths::{log_component, log_path_into_component};
 
-use crate::inbox::{Options, Outcome, PendingRead, ReaderKey};
+use crate::inbox::{Options, PendingRead, ReaderKey};
 use crate::registry::Worker;
 use std::path::Path;
-
-/// Read the messages delivered to this worker since the legacy reader's
-/// cursor. Compatibility wrapper over [`read_for_reader`] with
-/// `ReaderKey::legacy()` (the historical `<stem>.messages.cursor` file);
-/// same contract as [`crate::inbox::read`] over the message log: complete
-/// lines only, a malformed line survives as `"json":null`, an absent file
-/// is an empty read rather than an error, and it commits before returning.
-pub(crate) fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
-    read_for_reader(root, worker, options, &ReaderKey::legacy())
-}
-
-/// Read since one named reader's own message-log cursor, committing
-/// before returning. Readers are independent of each other and of the
-/// inbox cursors; concurrent reads by the same reader do not duplicate.
-pub(crate) fn read_for_reader(
-    root: &Path,
-    worker: &Worker,
-    options: &Options,
-    reader: &ReaderKey,
-) -> Result<Outcome, String> {
-    Ok(read_pending_for_reader(root, worker, options, reader)?.finish())
-}
 
 /// Scan since one named reader's cursor without saving: deliver the
 /// outcome first, then `commit()` the returned pending read (the
@@ -84,9 +62,31 @@ pub(crate) fn read_pending_for_reader(
 mod tests {
     use super::*;
     use crate::inbox::Cursor;
+    use crate::inbox::Outcome;
     use crate::messages::test_support::{append_two, fields, read_now, sample, temp_root};
+    use crate::registry::Worker;
     use std::fs;
     use std::io::Write;
+    use std::path::Path;
+
+    /// Scan since `reader`'s cursor via the pending API and commit at
+    /// once (a failed save degrades to a `cursor not saved` warning),
+    /// as the former commit-before-return wrappers did.
+    fn read_with_reader(
+        root: &Path,
+        worker: &Worker,
+        options: &Options,
+        reader: &crate::inbox::ReaderKey,
+    ) -> Outcome {
+        let mut pending = read_pending_for_reader(root, worker, options, reader).unwrap();
+        if let Err(e) = pending.commit() {
+            pending
+                .outcome
+                .warnings
+                .push(format!("cursor not saved: {e}"));
+        }
+        pending.outcome
+    }
 
     #[test]
     fn append_then_read_walks_all_lines_and_advances_the_cursor() {
@@ -119,30 +119,30 @@ mod tests {
         // does not move the stored position: nothing new arrived, so the
         // replay is empty but still yields a cursor.
         let since = Cursor::decode(&cursor).expect("valid cursor");
-        let replay = read(
+        let replay = read_with_reader(
             &root,
             &w,
             &Options {
                 since: Some(since),
                 ..Default::default()
             },
-        )
-        .unwrap();
+            &crate::inbox::ReaderKey::legacy(),
+        );
         assert!(replay.lines.is_empty());
         assert_eq!(replay.cursor.as_deref(), Some(cursor.as_str()));
 
         // A message lands. The replay still sees it, and the stored
         // position still does not: the consuming read owns it.
         append(&root, "kid", "lead", "third").unwrap();
-        let replay = read(
+        let replay = read_with_reader(
             &root,
             &w,
             &Options {
                 since: Some(since),
                 ..Default::default()
             },
-        )
-        .unwrap();
+            &crate::inbox::ReaderKey::legacy(),
+        );
         assert_eq!(replay.lines.len(), 1);
         assert_eq!(fields(&replay.lines[0])["text"], "\"third\"");
         // The replay cursor advanced past the new line, but only in its
@@ -153,15 +153,15 @@ mod tests {
         assert_eq!(fields(&after.lines[0])["text"], "\"third\"");
 
         // A replay from zero rereads the whole log without consuming it.
-        let all = read(
+        let all = read_with_reader(
             &root,
             &w,
             &Options {
                 since: Some(Cursor::default()),
                 ..Default::default()
             },
-        )
-        .unwrap();
+            &crate::inbox::ReaderKey::legacy(),
+        );
         assert_eq!(all.lines.len(), 3);
         // Still nothing new for a consuming read: the log did not grow.
         assert!(read_now(&root, &w).lines.is_empty());
@@ -184,7 +184,12 @@ mod tests {
     fn no_log_at_all_is_an_empty_read_not_an_error() {
         let root = temp_root("absent");
         let w = sample("ghost");
-        let outcome = read(&root, &w, &Options::default()).unwrap();
+        let outcome = read_with_reader(
+            &root,
+            &w,
+            &Options::default(),
+            &crate::inbox::ReaderKey::legacy(),
+        );
         assert!(!outcome.present);
         assert!(outcome.lines.is_empty());
         assert!(outcome.cursor.is_none());
@@ -217,17 +222,17 @@ mod tests {
         let root = temp_root("noreplay");
         let w = sample("kid");
         append_two(&root, "kid");
-        let replay = read(
+        let replay = read_with_reader(
             &root,
             &w,
             &Options {
                 persist: false,
                 ..Default::default()
             },
-        )
-        .unwrap();
+            &crate::inbox::ReaderKey::legacy(),
+        );
         assert_eq!(replay.lines.len(), 2);
-        assert!(!cursor_path(&root, "kid").exists());
+        assert!(!cursor_path_for_reader(&root, "kid", &crate::inbox::ReaderKey::legacy()).exists());
         // The lines are still unread by any later consuming pass.
         let plain = read_now(&root, &w);
         assert_eq!(plain.lines.len(), 2);
@@ -267,18 +272,30 @@ mod tests {
             reset: false,
             persist: true,
         };
-        let alice = read_for_reader(&root, &w, &options, &crate::inbox::ReaderKey::named("alice"))
-            .unwrap();
+        let alice = read_with_reader(
+            &root,
+            &w,
+            &options,
+            &crate::inbox::ReaderKey::resolved(Some("alice")),
+        );
         assert_eq!(alice.lines.len(), 2);
-        let bob = read_for_reader(&root, &w, &options, &crate::inbox::ReaderKey::named("bob"))
-            .unwrap();
+        let bob = read_with_reader(
+            &root,
+            &w,
+            &options,
+            &crate::inbox::ReaderKey::resolved(Some("bob")),
+        );
         assert_eq!(
             bob.lines.len(),
             2,
             "the second named reader must not be starved by the first reader's cursor"
         );
-        let again = read_for_reader(&root, &w, &options, &crate::inbox::ReaderKey::named("alice"))
-            .unwrap();
+        let again = read_with_reader(
+            &root,
+            &w,
+            &options,
+            &crate::inbox::ReaderKey::resolved(Some("alice")),
+        );
         assert!(again.lines.is_empty());
     }
 
@@ -292,8 +309,8 @@ mod tests {
             reset: false,
             persist: true,
         };
-        let reader = crate::inbox::ReaderKey::named("alice");
-        let first = read_for_reader(&root, &w, &options, &reader).unwrap();
+        let reader = crate::inbox::ReaderKey::resolved(Some("alice"));
+        let first = read_with_reader(&root, &w, &options, &reader);
         assert_eq!(first.lines.len(), 2);
         append(&root, "kid", "lead", "third").unwrap();
         // Rotate exactly as `rotate_past` does between this reader's polls.
@@ -304,7 +321,7 @@ mod tests {
         append(&root, "kid", "lead", "fourth").unwrap();
         append(&root, "kid", "lead", "fifth").unwrap();
         append(&root, "kid", "lead", "sixth").unwrap();
-        let outcome = read_for_reader(&root, &w, &options, &reader).unwrap();
+        let outcome = read_with_reader(&root, &w, &options, &reader);
         let texts: Vec<String> = outcome
             .lines
             .iter()
@@ -321,7 +338,7 @@ mod tests {
             "{:?}",
             outcome.warnings
         );
-        let again = read_for_reader(&root, &w, &options, &reader).unwrap();
+        let again = read_with_reader(&root, &w, &options, &reader);
         assert!(again.lines.is_empty(), "{:?}", again.lines);
     }
 }
