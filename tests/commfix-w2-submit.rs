@@ -21,8 +21,25 @@ fn fixture_record(p: &Project, name: &str) -> String {
     fs::read_to_string(p.dir.join(".mx/workers").join(format!("{name}.json"))).unwrap()
 }
 
+/// Whether an on-disk record text carries `status`.
+///
+/// On-disk records are pretty-printed (`"status": "done"`, the shape
+/// `registry::write::to_json` writes), while a `write_record` fixture
+/// starts compact (`"status":"done"`) and only turns pretty once mx
+/// rewrites it. Accepting either spelling asserts the same persisted
+/// value; it is not a format check. This mirrors the name lookup in
+/// `tests/policy.rs`, which accepts both spellings for the same reason.
+/// Searches over outbox lines and `list --json` output stay compact-only:
+/// those producers (`inbox::result_line`, `to_json_line`) are compact.
+fn record_has_status(text: &str, status: &str) -> bool {
+    text.contains(&format!("\"status\":\"{status}\""))
+        || text.contains(&format!("\"status\": \"{status}\""))
+}
+
 /// The record path of a spawned worker, found by content as the lifecycle
 /// suites do (the file name is a derived stem, not the worker name).
+/// Spawned records are pretty-printed on disk (`"name": "queuew"`), so the
+/// compact spelling alone never matches them (see `record_has_status`).
 fn spawned_record(p: &Project, name: &str) -> PathBuf {
     fs::read_dir(p.dir.join(".mx/workers"))
         .unwrap()
@@ -30,8 +47,10 @@ fn spawned_record(p: &Project, name: &str) -> PathBuf {
         .map(|entry| entry.path())
         .find(|path| {
             path.extension().and_then(|ext| ext.to_str()) == Some("json")
-                && fs::read_to_string(path)
-                    .is_ok_and(|text| text.contains(&format!("\"name\":\"{name}\"")))
+                && fs::read_to_string(path).is_ok_and(|text| {
+                    text.contains(&format!("\"name\":\"{name}\""))
+                        || text.contains(&format!("\"name\": \"{name}\""))
+                })
         })
         .unwrap()
 }
@@ -47,6 +66,11 @@ fn break_registry_lock(p: &Project) -> PathBuf {
     lock
 }
 
+/// Only valid for a spawned record: its file stem is the canonical
+/// `file_stem(name)` the registry derives the channel name from
+/// (`registry::status_channel`). A `write_record` fixture such as
+/// `queuew.json` keeps that stem as its channel name in this helper but
+/// mx queues to `queuew-<hash>.status`, so a fixture would look unqueued.
 fn status_channel(p: &Project, record: &PathBuf) -> PathBuf {
     let stem = record.file_stem().unwrap().to_str().unwrap();
     p.dir.join(".mx/status").join(format!("{stem}.status"))
@@ -99,7 +123,7 @@ fn submit_result_refused_transition_appends_no_outbox_line() {
             "{name} refusal must name the transition: {err}"
         );
         assert!(
-            fixture_record(&p, name).contains(&format!("\"status\":\"{status}\"")),
+            record_has_status(&fixture_record(&p, name), status),
             "{name} record moved on a refused submit"
         );
         let outbox = p.dir.join("sandbox").join(name).join("OUTBOX.jsonl");
@@ -144,9 +168,10 @@ fn submit_result_accepted_transition_is_unchanged() {
     assert!(text.contains("\"files\":[\"src/a.rs\"]"), "{text}");
 
     assert!(
-        fs::read_to_string(spawned_record(&p, "reporter"))
-            .unwrap()
-            .contains("\"status\":\"done\""),
+        record_has_status(
+            &fs::read_to_string(spawned_record(&p, "reporter")).unwrap(),
+            "done"
+        ),
         "accepted submit did not persist the status"
     );
 
@@ -200,7 +225,7 @@ fn mcp_set_worker_status_matches_the_cli_gate() {
     assert!(refused.contains("refused"), "{refused}");
     assert!(!refused.contains("is now"), "{refused}");
     assert!(
-        fixture_record(&p, "donw").contains("\"status\":\"done\""),
+        record_has_status(&fixture_record(&p, "donw"), "done"),
         "refused MCP write moved the record"
     );
 
@@ -212,7 +237,7 @@ fn mcp_set_worker_status_matches_the_cli_gate() {
     assert!(accepted.contains("\"isError\":false"), "{accepted}");
     assert!(accepted.contains("runw is now done"), "{accepted}");
     assert!(
-        fixture_record(&p, "runw").contains("\"status\":\"done\""),
+        record_has_status(&fixture_record(&p, "runw"), "done"),
         "accepted MCP write did not persist"
     );
 }
@@ -235,9 +260,7 @@ fn queued_status_fallback_is_not_affirmed_until_the_merge() {
     assert!(out.contains("queued"), "{out}");
     assert_ne!(out.trim(), "queuew done", "{out}");
     assert!(
-        fs::read_to_string(&record)
-            .unwrap()
-            .contains("\"status\":\"running\""),
+        record_has_status(&fs::read_to_string(&record).unwrap(), "running"),
         "record already moved before any merge"
     );
     let queued = fs::read_to_string(&channel).unwrap();
@@ -278,9 +301,7 @@ fn queued_submit_fallback_is_not_affirmed_until_the_merge() {
     assert_eq!(text.lines().count(), 1, "{text}");
     assert!(text.contains("\"status\":\"done\""), "{text}");
     assert!(
-        fs::read_to_string(&record)
-            .unwrap()
-            .contains("\"status\":\"running\""),
+        record_has_status(&fs::read_to_string(&record).unwrap(), "running"),
         "record already moved before any merge"
     );
     assert!(channel.is_file(), "status report was not queued");
@@ -298,17 +319,13 @@ fn queued_submit_fallback_is_not_affirmed_until_the_merge() {
 fn queued_mcp_status_fallback_is_not_affirmed_until_the_merge() {
     let p = Project::new("w2-submit-queued-mcp");
     write_config(&p.dir);
-    write_record(
-        &p.dir,
-        "queuew.json",
-        "queuew",
-        "mx-queuew",
-        "claude",
-        "running",
-        "x",
-        "",
-    );
-    let record = p.dir.join(".mx/workers/queuew.json");
+    // Spawn, not a `write_record` fixture: the status channel is named
+    // after the canonical `file_stem(name)`, which only a spawned record's
+    // file name carries. With `queuew.json` the queued report would land
+    // in `queuew-<hash>.status` while `status_channel` looked for
+    // `queuew.status`, and the merge below would still find it by name.
+    spawn_one(&p, "queuew");
+    let record = spawned_record(&p, "queuew");
     let channel = status_channel(&p, &record);
     let lock = break_registry_lock(&p);
 
@@ -322,7 +339,7 @@ fn queued_mcp_status_fallback_is_not_affirmed_until_the_merge() {
     assert!(out.contains("queued"), "{out}");
     assert!(!out.contains("is now done"), "{out}");
     assert!(
-        fixture_record(&p, "queuew").contains("\"status\":\"running\""),
+        record_has_status(&fs::read_to_string(&record).unwrap(), "running"),
         "record already moved before any merge"
     );
     assert!(channel.is_file(), "status report was not queued");
@@ -331,4 +348,5 @@ fn queued_mcp_status_fallback_is_not_affirmed_until_the_merge() {
     assert!(ok, "{err}");
     let queuew = json.split("\"name\":\"queuew\"").nth(1).unwrap();
     assert!(queuew.contains("\"status\":\"done\""), "{queuew}");
+    assert!(!channel.exists(), "merged channel was left behind");
 }
