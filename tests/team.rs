@@ -766,6 +766,7 @@ fn streaming_spawn_team_under_default_approve_records_every_member() {
         );
     }
 }
+
 /// T9: `team_spec_from_json` is shared by the CLI `--file` surface and the
 /// MCP `spawn_team` tool, so an unknown field at either level is rejected
 /// there — naming the field (and `workers[i].field` for a member) — before
