@@ -766,3 +766,44 @@ fn streaming_spawn_team_under_default_approve_records_every_member() {
         );
     }
 }
+
+/// T9: `team_spec_from_json` is shared by the CLI `--file` surface and the
+/// MCP `spawn_team` tool, so an unknown field at either level is rejected
+/// there — naming the field (and `workers[i].field` for a member) — before
+/// anyone is started.
+#[test]
+fn spawn_team_rejects_unknown_top_and_member_fields_without_starting_anyone() {
+    let p = Project::new("team-strict-fields");
+    write_config(&p.dir);
+    let spec = p.dir.join("strict.json");
+
+    fs::write(
+        &spec,
+        r#"{"workers":[{"name":"one","task":"a"}],"objctive":"x"}"#,
+    )
+    .unwrap();
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
+    assert!(!ok, "an unknown top-level field was accepted");
+    assert!(err.contains("objctive"), "{err}");
+    assert!(err.contains("did you mean `objective`"), "{err}");
+    assert!(
+        !p.logged().contains("new-session"),
+        "a rejected spec started a session:\n{}",
+        p.logged()
+    );
+
+    fs::write(
+        &spec,
+        r#"{"workers":[{"name":"one","task":"a"},{"name":"two","task":"b","harnes":"codex"}]}"#,
+    )
+    .unwrap();
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
+    assert!(!ok, "an unknown member field was accepted");
+    assert!(err.contains("workers[1].harnes"), "{err}");
+    assert!(err.contains("workers[1].harness"), "{err}");
+    assert!(
+        !p.logged().contains("new-session"),
+        "a rejected spec started a session:\n{}",
+        p.logged()
+    );
+}

@@ -1,4 +1,5 @@
 use super::{Spawned, SpawnRequest};
+use crate::mcp::args::{allowed_args, check_unknown_fields, SPAWN_TEAM_MEMBER_ARGS};
 use std::path::PathBuf;
 
 /// One team spawn: the workers created, the ones that failed, and — when a
@@ -260,10 +261,23 @@ impl TeamSpec {
 /// Read a team specification from the JSON shape both surfaces accept:
 /// `{"objective":…,"directory":…,"mx_tools":…,"workers":[…]}`
 /// where each worker is `{"name":…,"task":…,"harness":…,"mx_tools":…}`.
+/// Unknown fields are refused at both levels — a member error names
+/// `workers[i].field` — because this parser is shared with the CLI
+/// `spawn-team --file` surface, where a typo would otherwise vanish.
 pub(crate) fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSpec, String> {
     let object = spec
         .as_object()
         .ok_or("the team spec must be a JSON object")?;
+    // Strict top level, against the same table the MCP gate enforces for
+    // `spawn_team` (its schema properties, budget keys included).
+    if let Some(allowed) = allowed_args("spawn_team") {
+        check_unknown_fields(
+            object.iter().map(|(key, _)| key.as_str()),
+            allowed,
+            "in the team spec",
+            |field| field.to_string(),
+        )?;
+    }
     let field = |key: &str| object.iter().find(|(k, _)| k == key).map(|(_, v)| v);
     let text = |key: &str| match field(key) {
         None | Some(crate::registry::Json::Null) => Ok(None),
@@ -283,6 +297,12 @@ pub(crate) fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSp
         let member = item
             .as_object()
             .ok_or_else(|| format!("`workers[{i}]` must be an object"))?;
+        check_unknown_fields(
+            member.iter().map(|(key, _)| key.as_str()),
+            SPAWN_TEAM_MEMBER_ARGS,
+            "in the team spec",
+            |field| format!("workers[{i}].{field}"),
+        )?;
         let pick = |key: &str| member.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         let name = pick("name")
             .and_then(|v| v.as_str())

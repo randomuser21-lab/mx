@@ -228,6 +228,59 @@ fn tool_schemas_match_the_arguments_they_accept() {
             "read_worker schema lacks `{key}`"
         );
     }
+    // Strict equality (T9): for every served tool the schema's properties
+    // are exactly the allowed-args table the runtime gate enforces — no
+    // advertised property the gate would reject, no gate entry the schema
+    // hides — and `spawn_team`'s member items obey the same rule.
+    for name in [
+        "spawn_worker",
+        "spawn_team",
+        "wait_workers",
+        "list_workers",
+        "list_models",
+        "read_worker",
+        "message_worker",
+        "message_parent",
+        "message_children",
+        "message_objective",
+        "set_worker_status",
+        "report_feedback",
+    ] {
+        let props = obj_get(schema(&list, name).as_object().unwrap(), "properties")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("{name} schema has no properties object"));
+        let mut prop_names: Vec<&str> = props.iter().map(|(key, _)| key.as_str()).collect();
+        prop_names.sort_unstable();
+        let mut allowed_names: Vec<&str> = super::args::allowed_args(name)
+            .unwrap_or_else(|| panic!("{name} has no allowed-args entry"))
+            .to_vec();
+        allowed_names.sort_unstable();
+        assert_eq!(
+            prop_names, allowed_names,
+            "{name} schema properties drifted from the allowed-args table"
+        );
+    }
+    let workers_prop = obj_get(
+        schema(&list, "spawn_team").as_object().unwrap(),
+        "properties",
+    )
+    .and_then(Value::as_object)
+    .and_then(|props| obj_get(props, "workers"))
+    .and_then(Value::as_object)
+    .unwrap();
+    let member_props = obj_get(workers_prop, "items")
+        .and_then(Value::as_object)
+        .and_then(|items| obj_get(items, "properties"))
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("spawn_team workers items have no properties object"));
+    let mut member_names: Vec<&str> = member_props.iter().map(|(key, _)| key.as_str()).collect();
+    member_names.sort_unstable();
+    let mut member_allowed: Vec<&str> = super::args::SPAWN_TEAM_MEMBER_ARGS.to_vec();
+    member_allowed.sort_unstable();
+    assert_eq!(
+        member_names, member_allowed,
+        "spawn_team member schema drifted from the allowed-args table"
+    );
 }
 
 #[test]
@@ -643,4 +696,127 @@ fn message_children_counts_dead_children_as_failures() {
             .unwrap();
     assert!(response.contains("\"isError\":true"), "{response}");
     assert!(response.contains("child: not running"), "{response}");
+}
+
+#[test]
+fn unknown_tool_argument_is_rejected_with_suggestion_and_without_side_effect() {
+    // T9: `additionalProperties:false` is served, so the runtime must reject
+    // a field outside the schema instead of silently ignoring the typo.
+    let root = crate::util::TempRoot::new("mcpstrict");
+    std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
+    let mut server = Server::new(root.clone(), Config::default(), Tmux::default());
+    server.policy = crate::policy::ToolPolicy::all();
+
+    // A close typo is named, with the intended field as the suggestion.
+    let response = server
+        .handle_line(Value::parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_workers","arguments":{"limt":5}}}"#).ok())
+        .unwrap();
+    assert!(response.contains(r#""isError":true"#), "{response}");
+    assert!(response.contains("limt"), "{response}");
+    assert!(response.contains("did you mean `limit`"), "{response}");
+
+    // A far-off field is named without inventing a suggestion.
+    let response = server
+        .handle_line(Value::parse(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_workers","arguments":{"bogus":1}}}"#).ok())
+        .unwrap();
+    assert!(response.contains(r#""isError":true"#), "{response}");
+    assert!(response.contains("bogus"), "{response}");
+    assert!(!response.contains("did you mean"), "{response}");
+
+    // An otherwise valid spawn carrying an extra field must not start
+    // anyone: the gate runs before the handler, so no record is written.
+    let response = server
+        .handle_line(Value::parse(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"spawn_worker","arguments":{"name":"strictprobe","task":"do the thing","taks":"typo"}}}"#).ok())
+        .unwrap();
+    assert!(response.contains(r#""isError":true"#), "{response}");
+    assert!(response.contains("taks"), "{response}");
+    assert!(response.contains("did you mean `task`"), "{response}");
+    assert!(
+        std::fs::read_dir(root.join(".mx/workers"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "a rejected spawn_worker left a worker record behind"
+    );
+
+    // `spawn_team`'s top level is gated on the way in, budget keys and all:
+    // a typo there never reaches the handler.
+    let response = server
+        .handle_line(Value::parse(r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"spawn_team","arguments":{"workers":[{"name":"strictone","task":"a"}],"objctive":"x"}}}"#).ok())
+        .unwrap();
+    assert!(response.contains(r#""isError":true"#), "{response}");
+    assert!(response.contains("objctive"), "{response}");
+    assert!(response.contains("did you mean `objective`"), "{response}");
+    assert!(response.contains("spawn_team"), "{response}");
+
+    // A bad member field is refused by the shared team parser before any
+    // member starts, naming `workers[0].harnes`.
+    let response = server
+        .handle_line(Value::parse(r#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"spawn_team","arguments":{"workers":[{"name":"stricttwo","task":"a","harnes":"claude"}]}}}"#).ok())
+        .unwrap();
+    assert!(response.contains(r#""isError":true"#), "{response}");
+    assert!(response.contains("workers[0].harnes"), "{response}");
+    assert!(response.contains("workers[0].harness"), "{response}");
+    assert!(
+        std::fs::read_dir(root.join(".mx/workers"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "a rejected spawn_team left a worker record behind"
+    );
+
+    // An explicit null on a known key is an absent optional, not an error:
+    // every handler already reads it that way.
+    let response = server
+        .handle_line(Value::parse(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_workers","arguments":{"limit":null,"objective":null}}}"#).ok())
+        .unwrap();
+    assert!(response.contains(r#""isError":false"#), "{response}");
+}
+
+#[test]
+fn strict_gate_keeps_policy_unknown_tool_and_feedback_paths() {
+    // T9 ordering: the policy denial wins over the strict gate for ordinary
+    // tools, an unknown tool keeps its own error, and report_feedback
+    // (served before the policy) is gated on that path instead.
+    let root = crate::util::TempRoot::new("mcpstrictorder");
+    std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
+    let mut server = Server::new(root.clone(), Config::default(), Tmux::default());
+
+    server.policy = crate::policy::ToolPolicy::parse("parent-only").unwrap();
+    let response = server
+        .handle_line(Value::parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_workers","arguments":{"bogus":1}}}"#).ok())
+        .unwrap();
+    assert!(
+        response.contains("not available to this worker"),
+        "{response}"
+    );
+    assert!(!response.contains("unknown argument"), "{response}");
+
+    server.policy = crate::policy::ToolPolicy::all();
+    let response = server
+        .handle_line(Value::parse(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"no_such_tool","arguments":{"bogus":1}}}"#).ok())
+        .unwrap();
+    assert!(
+        response.contains("unknown tool `no_such_tool`"),
+        "{response}"
+    );
+    assert!(!response.contains("unknown argument"), "{response}");
+
+    // report_feedback stays reachable under `none`, but an unknown field
+    // there is still refused before the feedback handler runs.
+    server.policy = crate::policy::ToolPolicy::parse("none").unwrap();
+    let response = server
+        .handle_line(Value::parse(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"report_feedback","arguments":{"feedback":"x","bogus":1}}}"#).ok())
+        .unwrap();
+    assert!(response.contains(r#""isError":true"#), "{response}");
+    assert!(response.contains("unknown argument `bogus`"), "{response}");
+    assert!(response.contains("report_feedback"), "{response}");
+    // A known-only call still reaches the feedback handler's own errors.
+    let response = server
+        .handle_line(Value::parse(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"report_feedback","arguments":{"context":"x"}}}"#).ok())
+        .unwrap();
+    assert!(
+        response.contains("missing string argument `feedback`"),
+        "{response}"
+    );
 }

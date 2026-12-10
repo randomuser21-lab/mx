@@ -8,7 +8,7 @@
 //! [`jsonrpc`], the stdio transport in [`io`], the `tools/list` schemas in
 //! [`schema`], argument extraction in [`args`], report formatting in
 //! [`format`], and policy resolution in [`policy`].
-mod args;
+pub(crate) mod args;
 mod format;
 mod io;
 mod jsonrpc;
@@ -433,6 +433,10 @@ impl Server {
         // to say that something is broken. It is served before the allowlist,
         // and `tools/list` advertises it for every policy for the same reason.
         if name == crate::mcpconfig::FEEDBACK_TOOL {
+            // The feedback box keeps its pre-policy path, but not a free
+            // pass on field names: the gate the other tools meet after the
+            // policy check runs here instead, before the handler.
+            args::validate_tool_args(name, args)?;
             return self.report_feedback(args).map(|t| (t, None));
         }
         // The allowlist is enforced here, not only in `tools/list`: a harness
@@ -449,6 +453,12 @@ impl Server {
                 None => format!("tool {name} is not available to this worker"),
             });
         }
+        // Strict fields (T9): after the policy check, reject any argument
+        // the served `additionalProperties:false` schema does not declare,
+        // so a typo'd optional fails by name instead of being silently
+        // ignored. An unknown tool has no table entry and keeps the
+        // `unknown tool` error from the dispatch below.
+        args::validate_tool_args(name, args)?;
         // One thin arm per tool: each handler is the verbatim body of the old
         // match arm, so the JSON, error codes and side effects are unchanged.
         // The three data tools already return JSON text; serve it as
