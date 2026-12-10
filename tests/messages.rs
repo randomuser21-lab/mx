@@ -512,3 +512,231 @@ fn a_message_still_parked_in_the_composer_is_not_a_success() {
     );
     assert!(out.contains("parked"), "{out}");
 }
+
+/// Locate one worker's on-disk record file (<stem>.json under the local
+/// workers dir), by content rather than by guessing the stem.
+fn record_file_for(p: &Project, victim: &str) -> std::path::PathBuf {
+    let dir = p.dir.join(".mx").join("workers");
+    let mut paths: Vec<std::path::PathBuf> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("workers dir {dir:?}: {e}"))
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext.to_string_lossy() == "json"))
+        .collect();
+    paths.sort();
+    for path in &paths {
+        let content = fs::read_to_string(path).unwrap_or_default();
+        if content.contains(&format!("\"name\": \"{victim}\""))
+            || content.contains(&format!("\"name\":\"{victim}\""))
+        {
+            return path.clone();
+        }
+    }
+    panic!("no record file for {victim} in {dir:?}: {paths:?}")
+}
+
+/// Arm a one-shot mutation of `victim`'s record that fires on the
+/// broadcast prescan itself — the `list-panes -a` sweep whose format
+/// carries `window_activity`, i.e. after `broadcast` has taken its
+/// registry snapshot (`registry::list`) and before any thread sends.
+/// The fake tmux installed by `Project::new` lives at `<dir>/tmux`;
+/// renaming it aside and dropping a delegating wrapper in its place
+/// (generated test artefact in the temp project only, never a tracked
+/// file) is what puts the change deterministically *between* prescan
+/// snapshot and first send, where a plain sequential test cannot reach.
+///
+/// `new_status: Some(..)` rewrites the record's `"running"` status;
+/// `None` deletes the record file (a kill --forget racing the fan-out).
+fn arm_record_mutation_at_prescan(p: &Project, victim: &str, new_status: Option<&str>) {
+    let record = record_file_for(p, victim);
+    let real = p.dir.join("tmux.real");
+    let fake = p.dir.join("tmux");
+    fs::rename(&fake, &real).unwrap();
+    let marker = p.dir.join("broadcast-prescan-mutated-once");
+    fs::write(&marker, "").unwrap();
+    let record_arg = shell_quote(&record.display().to_string());
+    let mutation = match new_status {
+        Some(status) => {
+            format!("sed -i 's/\"status\": *\"running\"/\"status\": \"{status}\"/' {record_arg}")
+        }
+        None => format!("rm -f {record_arg}"),
+    };
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*window_activity*)\n  if [ -f {} ]; then\n    rm -f {}\n    {}\n  fi\n  ;;\nesac\nexec {} \"$@\"\n",
+        shell_quote(&marker.display().to_string()),
+        shell_quote(&marker.display().to_string()),
+        mutation,
+        shell_quote(&real.display().to_string()),
+    );
+    fs::write(&fake, script).unwrap();
+    {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
+        let mut perms = fs::metadata(&fake).unwrap().permissions();
+        #[cfg(unix)]
+        perms.set_mode(0o755);
+        #[cfg(unix)]
+        fs::set_permissions(&fake, perms).unwrap();
+    }
+}
+
+fn spawn_objective_pair(p: &Project) {
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["objective", "write", "team", "Goal"]);
+    assert!(ok, "{err}");
+    for name in ["keeper", "victim"] {
+        let (ok, _, err) = p.run(&[
+            "worker",
+            "spawn",
+            "--name",
+            name,
+            "--objective",
+            "team",
+            "--task",
+            "x",
+        ]);
+        assert!(ok, "{err}");
+    }
+}
+
+/// S2 (comm09 P1-1, broadcast side): the prescan snapshot is no longer
+/// the truth at send time. A worker that settles (`running` -> `done`)
+/// after the snapshot — here, mutated by the prescan sweep itself,
+/// see `arm_record_mutation_at_prescan` — must be named in `Failed:`,
+/// must not receive the text, and must not be revived, while the rest
+/// of the scope still delivers (partial failures keep their names).
+///
+/// Red on the base by code reading: `broadcast` queued the snapshot
+/// records and called `send_as` by name with no fresh record check;
+/// `send_as` legally delivers to a settled pane (without reviving
+/// it) and returns `Ok`, so the base reported the victim delivered.
+#[test]
+fn broadcast_reports_a_worker_settled_since_the_prescan_without_sending() {
+    let p = Project::new("broadcast-settled-since");
+    spawn_objective_pair(&p);
+    arm_record_mutation_at_prescan(&p, "victim", Some("done"));
+
+    let (ok, out, err) = p.run(&["worker", "broadcast", "--objective", "team", "sync now"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Delivered to: keeper"), "{out}");
+    assert!(
+        out.contains("victim: settled since snapshot"),
+        "the settled-since target must be named, not dropped: {out}"
+    );
+    assert!(out.contains("done"), "{out}");
+    let logged = p.logged();
+    assert!(
+        logged.contains("send-keys -t =mx-keeper: -l -- 'sync now'"),
+        "keeper did not get the text: {logged}"
+    );
+    assert!(
+        !logged.contains("send-keys -t =mx-victim: -l -- 'sync now'"),
+        "the victim settled since the snapshot was typed into: {logged}"
+    );
+    // And it stays settled: no delivery, no resurrection.
+    let (ok, out, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.split("\"name\":\"victim\"")
+            .nth(1)
+            .unwrap()
+            .contains("\"status\":\"done\""),
+        "victim did not stay done: {out}"
+    );
+}
+
+/// S2 (comm09 P1-1): same race, terminal state `killed`. A worker
+/// killed after the prescan snapshot is named in `Failed:` as killed
+/// since the snapshot and receives nothing.
+///
+/// Red on the base by code reading: with the pane still live in the
+/// fake, `send_as` typed the text, its post-send save refused the
+/// `killed -> running` transition but still returned `Ok`, so the
+/// base reported the killed victim as delivered.
+#[test]
+fn broadcast_reports_a_worker_killed_since_the_prescan_without_sending() {
+    let p = Project::new("broadcast-killed-since");
+    spawn_objective_pair(&p);
+    arm_record_mutation_at_prescan(&p, "victim", Some("killed"));
+
+    let (ok, out, err) = p.run(&["worker", "broadcast", "--objective", "team", "sync now"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Delivered to: keeper"), "{out}");
+    assert!(
+        out.contains("victim: killed since snapshot"),
+        "the killed-since target must be named, not dropped: {out}"
+    );
+    let logged = p.logged();
+    assert!(
+        !logged.contains("send-keys -t =mx-victim: -l -- 'sync now'"),
+        "the victim killed since the snapshot was typed into: {logged}"
+    );
+    let (ok, out, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.split("\"name\":\"victim\"")
+            .nth(1)
+            .unwrap()
+            .contains("\"status\":\"killed\""),
+        "victim did not stay killed: {out}"
+    );
+}
+
+/// S2 (comm09 P1-1): a worker whose record disappears after the
+/// prescan snapshot (kill --forget racing the fan-out) is signalled
+/// by name as disappeared since the snapshot, never silently lost
+/// from the report and never resurrected by a save.
+///
+/// Red on the base by code reading: the base's only signal was
+/// `send_as`'s locate error (`worker ... does not exist`), which
+/// says nothing about the broadcast snapshot the sender targeted;
+/// the fresh re-check is what names the disappearance as such.
+#[test]
+fn broadcast_reports_a_worker_disappeared_since_the_prescan() {
+    let p = Project::new("broadcast-disappeared-since");
+    spawn_objective_pair(&p);
+    arm_record_mutation_at_prescan(&p, "victim", None);
+
+    let (ok, out, err) = p.run(&["worker", "broadcast", "--objective", "team", "sync now"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Delivered to: keeper"), "{out}");
+    assert!(
+        out.contains("victim: disappeared since snapshot"),
+        "the disappeared target must be named, not dropped: {out}"
+    );
+    let logged = p.logged();
+    assert!(
+        !logged.contains("send-keys -t =mx-victim: -l -- 'sync now'"),
+        "the disappeared victim was typed into: {logged}"
+    );
+}
+
+/// S2 boundary (comm04): a worker already settled *in* the snapshot
+/// keeps the documented settled-delivery semantics — `send_as`
+/// delivers without reviving it. Only a worker that settles *since*
+/// the snapshot is skipped by the re-check above; the re-check
+/// validates the snapshot, it does not re-decide eligibility.
+#[test]
+fn broadcast_to_a_worker_settled_before_the_snapshot_still_delivers_without_reviving() {
+    let p = Project::new("broadcast-settled-before");
+    spawn_objective_pair(&p);
+    let (ok, _, err) = p.run(&["worker", "status", "victim", "done"]);
+    assert!(ok, "{err}");
+
+    let (ok, out, err) = p.run(&["worker", "broadcast", "--objective", "team", "sync now"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("Delivered to: keeper, victim"),
+        "pre-settled snapshot member must still deliver: {out}"
+    );
+    assert!(out.contains("Failed: none"), "{out}");
+    let (ok, out, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.split("\"name\":\"victim\"")
+            .nth(1)
+            .unwrap()
+            .contains("\"status\":\"done\""),
+        "a delivered message revived the settled worker: {out}"
+    );
+}
