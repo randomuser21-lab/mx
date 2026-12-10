@@ -127,6 +127,17 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
 /// paused/killed worker does not flip it back to running, so a broadcast to
 /// a finished team does not un-finish it and hang every wait.
 pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker, String> {
+    // The recipient pane is a terminal, not a data channel: strip ESC
+    // sequences and C0/C1/DEL controls (including an outgoing
+    // bracketed-paste terminator) via the shared sanitizer before
+    // anything is typed. `\n` survives, tab is expanded to spaces and
+    // `\r` is dropped (CRLF becomes LF; a lone CR neither submits nor
+    // fragments). The sanitized form is used for the send, the
+    // composer check and the message log, so all three name the text
+    // the recipient actually got. A message that was only controls
+    // sanitizes to empty and is refused like an empty one, instead of
+    // pressing Enter into whatever the composer already holds.
+    let text = crate::util::sanitize_terminal_text(text);
     if text.trim().is_empty() {
         return Err("message cannot be empty".to_string());
     }
@@ -156,7 +167,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     };
     // No lock held here: the 100 ms gap and the tmux forks of a fan-out
     // all overlap in this window.
-    gate.0.send_text(&gate.1, text)?;
+    gate.0.send_text(&gate.1, &text)?;
     // tmux accepting the bytes is not the harness having submitted them: the
     // spawn path already re-checks its composer because a TUI that repaints
     // can swallow the Enter and leave the prompt parked while mx reports
@@ -165,9 +176,14 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     // and in the sender's own transcript. One extra Enter is a no-op on an
     // empty composer, which is why the recovery is a re-press and not a
     // retype: retyping would duplicate the message when the guess is wrong.
-    confirm_submitted(&gate.0, &gate.1, text);
+    // Its result is propagated, not only logged: still parked after the
+    // recovery Enter means delivery is not confirmed, so this `Err`
+    // reaches the caller (CLI exit, MCP `isError`, broadcast failure
+    // list) before the status save or message-log append below can
+    // claim the send landed. The text may remain in the composer.
+    confirm_submitted(&gate.0, &gate.1, &text)?;
     if lock_free {
-        if let Err(e) = crate::messages::append(root, name, from, text) {
+        if let Err(e) = crate::messages::append(root, name, from, &text) {
             crate::log::warning("send", &e);
         }
         return Ok(gate.2);
@@ -200,7 +216,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     crate::registry::save(root, &agent)?;
     // Only a landed send is logged, and the log line lands in the same
     // locked window as the save, so a kill cannot split them.
-    if let Err(e) = crate::messages::append(root, name, from, text) {
+    if let Err(e) = crate::messages::append(root, name, from, &text) {
         // The delivery happened; the log is a convenience and must not
         // fail it after the fact.
         crate::log::warning("send", &e);

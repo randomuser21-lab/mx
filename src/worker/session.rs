@@ -204,6 +204,12 @@ pub(crate) fn deliver_task_by_keys(
     } else {
         collapse_to_one_line(text)
     };
+    // The task is typed into the pane, so it is data rather than keys:
+    // strip ESC/C0 (including an outgoing bracketed-paste terminator)
+    // exactly as the message path does. `composer_holds` below compares
+    // this sanitized form against a sanitized capture, so the retry
+    // check sees the text the recipient actually got.
+    let payload = crate::util::sanitize_terminal_text(&payload);
     tmux.type_text(session, &payload)?;
     wait_for_pane_quiet(tmux, session, Duration::from_millis(2000));
     // free-pi drops the first Enter it receives after painting its TUI, and a
@@ -270,21 +276,51 @@ pub(crate) fn composer_holds(
 /// reported as delivered. No retype — an extra Enter on an empty composer is
 /// ignored by every harness, while a second copy of the text would be a real
 /// duplicate if `composer_holds` guessed wrong from a transcript echo.
-pub(crate) fn confirm_submitted(tmux: &Tmux, session: &str, payload: &str) {
+///
+/// The outcome is returned, not only logged: when the text is still on the
+/// input line after the re-press, or the re-press itself failed, the caller
+/// must not affirm delivery. `send_as` propagates this `Err` before any
+/// status save or message-log append, so the CLI, MCP and broadcast
+/// surfaces all answer honestly instead of reporting a parked message as
+/// sent. The text may still be sitting in the composer; the error says
+/// delivery is not confirmed rather than claiming the text was lost.
+pub(crate) fn confirm_submitted(
+    tmux: &Tmux,
+    session: &str,
+    payload: &str,
+) -> Result<(), String> {
     if !composer_holds(tmux, session, payload) {
-        return;
+        return Ok(());
     }
     let name = display_safe(session, false);
     if let Err(e) = tmux.press_enter(session) {
-        crate::log::warning("send", &format!("{name}: re-submit failed: {e}"));
-        return;
+        let err = format!(
+            "message still parked in `{name}` composer after submit; re-submit failed: {}",
+            display_safe(&e, false)
+        );
+        crate::log::warning("send", &err);
+        return Err(err);
     }
-    crate::log::warning(
-        "send",
-        &format!(
-            "message still parked in `{name}` after the submit; pressed Enter again"
-        ),
+    // A repainting TUI may need a moment to clear the input line before
+    // a capture can prove the re-press landed; poll briefly instead of
+    // judging the first post-Enter frame.
+    for _ in 0..3 {
+        if !composer_holds(tmux, session, payload) {
+            crate::log::warning(
+                "send",
+                &format!(
+                    "message still parked in `{name}` after the submit; pressed Enter again"
+                ),
+            );
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let err = format!(
+        "message still parked in `{name}` composer after re-submit; not confirmed delivered"
     );
+    crate::log::warning("send", &err);
+    Err(err)
 }
 
 /// The last 32 characters of a prompt, in order. That fragment sits at the
