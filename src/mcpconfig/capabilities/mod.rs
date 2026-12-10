@@ -58,7 +58,7 @@ pub(crate) const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "read_worker",
-        "`read_worker(name, inbox?, since?, messages?, response_format?)` — a worker's current terminal output, or with `inbox:true` the result lines it reported (each line returned once), or with `messages:true` what you sent it.",
+        "`read_worker(name, inbox?, since?, messages?, response_format?)` — a worker's current terminal output, or with `inbox:true` the result lines it reported (each line returned to a given reader at-least-once), or with `messages:true` what you sent it.",
     ),
     (
         "message_worker",
