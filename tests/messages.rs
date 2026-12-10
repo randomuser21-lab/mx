@@ -106,11 +106,11 @@ fn broadcast_verb_reaches_live_members_of_an_objective() {
     let log = p.logged();
     for name in ["alpha", "beta", "gamma"] {
         assert!(
-            log.contains(&format!("send-keys -t =mx-{name}: -l -- 'fall in'")),
+            sent_text_to(&p, &log, name, "'fall in'"),
             "{name} did not get the text: {log}"
         );
     }
-    assert!(!sent_any(p.logged().as_str(), "outsider"), "{log}");
+    assert!(!sent_any_to(&p, p.logged().as_str(), "outsider"), "{log}");
 
     // A scope that matches nothing is an error, not a quiet success.
     let (ok, _, err) = p.run(&["worker", "broadcast", "--objective", "nope", "hi"]);
@@ -143,15 +143,11 @@ fn a_broadcast_excludes_the_caller_and_rejects_a_dead_scope() {
     assert!(ok, "{err}");
     assert!(out.contains("Delivered to: kid"), "{out}");
     let logged = p.logged();
-    let sent: Vec<&str> = logged
-        .lines()
-        .filter(|l| l.starts_with("send-keys"))
-        .collect();
     assert!(
-        sent.iter().all(|l| !l.contains("=mx-lead:")),
-        "the caller was messaged: {sent:?}"
+        !sent_any_to(&p, &logged, "lead"),
+        "the caller was messaged: {logged}"
     );
-    assert!(sent.iter().any(|l| l.contains("=mx-kid:")), "{sent:?}");
+    assert!(sent_any_to(&p, &logged, "kid"), "{logged}");
 
     // A scope with one dead member delivers to the living and reports
     // the dead one as failed, never silently skipping it.
@@ -626,11 +622,11 @@ fn broadcast_reports_a_worker_settled_since_the_prescan_without_sending() {
     assert!(out.contains("done"), "{out}");
     let logged = p.logged();
     assert!(
-        logged.contains("send-keys -t =mx-keeper: -l -- 'sync now'"),
+        sent_text_to(&p, &logged, "keeper", "'sync now'"),
         "keeper did not get the text: {logged}"
     );
     assert!(
-        !logged.contains("send-keys -t =mx-victim: -l -- 'sync now'"),
+        !sent_text_to(&p, &logged, "victim", "'sync now'"),
         "the victim settled since the snapshot was typed into: {logged}"
     );
     // And it stays settled: no delivery, no resurrection.
@@ -668,7 +664,7 @@ fn broadcast_reports_a_worker_killed_since_the_prescan_without_sending() {
     );
     let logged = p.logged();
     assert!(
-        !logged.contains("send-keys -t =mx-victim: -l -- 'sync now'"),
+        !sent_text_to(&p, &logged, "victim", "'sync now'"),
         "the victim killed since the snapshot was typed into: {logged}"
     );
     let (ok, out, err) = p.run(&["worker", "list", "--json"]);
@@ -706,7 +702,7 @@ fn broadcast_reports_a_worker_disappeared_since_the_prescan() {
     );
     let logged = p.logged();
     assert!(
-        !logged.contains("send-keys -t =mx-victim: -l -- 'sync now'"),
+        !sent_text_to(&p, &logged, "victim", "'sync now'"),
         "the disappeared victim was typed into: {logged}"
     );
 }

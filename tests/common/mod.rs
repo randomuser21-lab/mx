@@ -1084,6 +1084,55 @@ pub(crate) fn sent_any(log: &str, name: &str) -> bool {
     log.lines()
         .any(|l| l.starts_with("send-keys") && l.contains(&format!("=mx-{name}:")))
 }
+/// Pane-aware variant: since S1 sends target the located `%N` pane id
+/// instead of `=mx-<name>:`, a typed send is found here through the fake
+/// tmux pane-id map (`sessions*.pane-ids`, lines `mx-<name>\t%N`) as well
+/// as through the legacy session target. Use this for every assertion
+/// about whether worker `name` was typed into.
+pub(crate) fn sent_any_to(p: &Project, log: &str, name: &str) -> bool {
+    if sent_any(log, name) {
+        return true;
+    }
+    let session = format!("mx-{name}");
+    let mut ids: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&p.dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let fname = path.file_name().unwrap_or_default().to_string_lossy();
+            if !fname.starts_with("sessions") || !fname.ends_with(".pane-ids") {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path) {
+                for line in text.lines() {
+                    let mut fields = line.split('\t');
+                    if fields.next() == Some(session.as_str()) {
+                        if let Some(id) = fields.next() {
+                            ids.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    log.lines().any(|l| {
+        l.starts_with("send-keys")
+            && ids
+                .iter()
+                .any(|id| l.contains(&format!("-t {id}")) || l.contains(&format!("-t '{id}'")))
+    })
+}
+/// `sent_any_to` narrowed to one payload: `text` is matched verbatim in
+/// the logged argv (callers pass the quoted form, e.g. `'sync now'`).
+pub(crate) fn sent_text_to(p: &Project, log: &str, name: &str, text: &str) -> bool {
+    if log
+        .lines()
+        .any(|l| l.contains(&format!("=mx-{name}:")) && l.contains(text))
+    {
+        return true;
+    }
+    log.lines()
+        .any(|l| l.contains(text) && sent_any_to(p, l, name))
+}
 /// The two "free" harnesses reject a positional prompt on their command line,
 /// so mx types the task into the pane. These tests pin both halves: the launch
 /// argv carries no task, and the send does. Multiline sends travel through a
