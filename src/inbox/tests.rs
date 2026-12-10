@@ -862,7 +862,11 @@ fn concurrent_reads_by_two_readers_each_receive_every_line() {
     let outcomes: Vec<Outcome> = std::thread::scope(|scope| {
         let handles: Vec<_> = ["alice", "bob"]
             .into_iter()
-            .map(|reader| scope.spawn(move || read_for_reader_named(&root, &w, reader)))
+            .map(|reader| {
+                let root = &root;
+                let w = &w;
+                scope.spawn(move || read_for_reader_named(root, w, reader))
+            })
             .collect();
         handles
             .into_iter()
