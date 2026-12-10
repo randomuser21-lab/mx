@@ -33,23 +33,48 @@ mod test_support;
 pub(crate) use append::{append, forget, has_log};
 pub(crate) use drain::drain_maildrops;
 pub(crate) use line::line;
-pub(crate) use paths::{cursor_path, log_path, maildrop_path};
+pub(crate) use paths::{cursor_path, cursor_path_for_reader, log_path, maildrop_path};
 pub(crate) use paths::{log_component, log_path_into_component};
 
-use crate::inbox::{Options, Outcome};
+use crate::inbox::{Options, Outcome, PendingRead, ReaderKey};
 use crate::registry::Worker;
 use std::path::Path;
 
-/// Read the messages delivered to this worker since the cursor. The same
-/// contract as [`crate::inbox::read`] over the message log: complete lines
-/// only, a malformed line survives as `"json":null`, an absent file is an
-/// empty read rather than an error, and `persist` moves the stored cursor
-/// under the project lock.
+/// Read the messages delivered to this worker since the legacy reader's
+/// cursor. Compatibility wrapper over [`read_for_reader`] with
+/// `ReaderKey::legacy()` (the historical `<stem>.messages.cursor` file);
+/// same contract as [`crate::inbox::read`] over the message log: complete
+/// lines only, a malformed line survives as `"json":null`, an absent file
+/// is an empty read rather than an error, and it commits before returning.
 pub(crate) fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
-    crate::inbox::read_channel(
+    read_for_reader(root, worker, options, &ReaderKey::legacy())
+}
+
+/// Read since one named reader's own message-log cursor, committing
+/// before returning. Readers are independent of each other and of the
+/// inbox cursors; concurrent reads by the same reader do not duplicate.
+pub(crate) fn read_for_reader(
+    root: &Path,
+    worker: &Worker,
+    options: &Options,
+    reader: &ReaderKey,
+) -> Result<Outcome, String> {
+    Ok(read_pending_for_reader(root, worker, options, reader)?.finish())
+}
+
+/// Scan since one named reader's cursor without saving: deliver the
+/// outcome first, then `commit()` the returned pending read (the
+/// ack-after-delivery API of `crate::inbox::read_channel_pending`).
+pub(crate) fn read_pending_for_reader(
+    root: &Path,
+    worker: &Worker,
+    options: &Options,
+    reader: &ReaderKey,
+) -> Result<PendingRead, String> {
+    crate::inbox::read_channel_pending(
         root,
         &log_path(root, &worker.name),
-        &cursor_path(root, &worker.name),
+        &cursor_path_for_reader(root, &worker.name, reader),
         "messages",
         options,
     )

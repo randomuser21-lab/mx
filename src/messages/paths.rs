@@ -63,6 +63,25 @@ pub(crate) fn cursor_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.messages.cursor", registry::file_stem(name)))
 }
 
+/// The message-log cursor file for one (worker, reader) pair: the legacy
+/// reader keeps [`cursor_path`]'s historical file, a named reader gets
+/// `<stem>.messages.<reader-stem>.cursor` beside it -- the same keying the
+/// inbox uses, so the two channels never share a reader's position.
+pub(crate) fn cursor_path_for_reader(
+    root: &Path,
+    name: &str,
+    reader: &crate::inbox::ReaderKey,
+) -> PathBuf {
+    match reader.named_stem() {
+        Some(reader_stem) => registry::workers_dir(root).join(format!(
+            "{}.messages.{}.cursor",
+            registry::file_stem(name),
+            reader_stem
+        )),
+        None => cursor_path(root, name),
+    }
+}
+
 /// `<worker dir>/sandbox/<component>/MESSAGES.jsonl`: the outbound queue a
 /// worker can write. The host moves each line into the recipient's
 /// log (`drain_maildrops`) and removes the queue.

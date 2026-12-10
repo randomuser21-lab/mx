@@ -25,6 +25,22 @@ pub(crate) fn forget(root: &Path, name: &str) -> Result<(), String> {
         }
     };
     ignore_missing(&cursor_path(root, name), "messages cursor")?;
+    // Every named reader's cursor (and lock file) goes too: a successor
+    // reusing the name must not inherit any reader's old position.
+    let prefix = format!("{}.messages.", registry::file_stem(name));
+    if let Ok(entries) = fs::read_dir(registry::workers_dir(root)) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if file_name.starts_with(&prefix)
+                && (file_name.ends_with(".cursor") || file_name.ends_with(".cursor.lock"))
+            {
+                ignore_missing(&entry.path(), "messages cursor")?;
+            }
+        }
+    }
     ignore_missing(&log_path(root, name), "messages log")?;
     Ok(())
 }
@@ -75,8 +91,11 @@ pub(crate) const MESSAGE_LOG_MAX: u64 = 8 << 20;
 pub(crate) fn append_to(root: &Path, to: &str, from: &str, text: &str) -> Result<PathBuf, String> {
     let path = log_path(root, to);
     // Bound the append-only log by rotation: a reader whose cursor the rename
-    // left past the fresh file resets to the start, the same path
-    // `read_channel` already takes for a truncated log.
+    // left behind detects the new generation (its persisted fingerprint no
+    // longer matches the fresh file), drains its unread `.1` tail when the
+    // `.1` is provably its generation, and resets to the fresh file's start
+    // -- the same path `read_channel` takes for a truncated log, plus the
+    // `.1` drain. See the delivery contract in `crate::inbox::read`.
     inbox::rotate_past(&path, MESSAGE_LOG_MAX);
     inbox::append_line_path(&path, &line(to, from, text))
 }
