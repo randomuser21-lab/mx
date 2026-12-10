@@ -286,7 +286,7 @@ impl Server {
         let has_names = names.as_ref().is_some_and(|n| !n.is_empty());
         let scoped = has_names || !objective.trim().is_empty() || parent.is_some();
         let idle_settle = optional_bool_arg(args, "idle_settle")?.unwrap_or(!scoped);
-        crate::worker::wait(
+        let outcome = crate::worker::wait(
             &self.root,
             &crate::worker::WaitRequest {
                 names,
@@ -295,7 +295,19 @@ impl Server {
                 idle_settle,
                 timeout_secs: timeout,
             },
-        )
+        )?;
+        // Parity with the CLI exit code (T8): a wait that timed out
+        // with work still unfinished, or whose watched worker
+        // disappeared mid-wait, is a tool error carrying the same
+        // report text the CLI prints before exiting 1 — never a
+        // quiet `isError:false` success. An idle-settled wait and a
+        // wedged pane under `errors:` end the wait under the
+        // caller's own rule and stay successes here exactly as the
+        // CLI exits 0 for them (`timed_out`/`disappeared` are unset).
+        if outcome.timed_out || !outcome.disappeared.is_empty() {
+            return Err(outcome.report);
+        }
+        Ok(outcome.report)
     }
 
     /// Append one report to the machine-wide feedback box. The context is
