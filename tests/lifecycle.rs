@@ -65,7 +65,10 @@ fn send_keeps_text_and_enter_in_separate_reads() {
     let (ok, _, err) = p.run(&["worker", "send", "lead", "ping"]);
     assert!(ok, "{err}");
     let log = p.logged();
-    assert!(log.contains("send-keys -t =mx-lead: -l -- ping"), "{log}");
+    assert!(
+        log.lines().any(|l| l.starts_with("send-keys -t %") && l.ends_with("-l -- ping")),
+        "the text must be typed by pane_id, not by session name: {log}"
+    );
     let lines = stamps(&p.dir);
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(lines[0].contains("ping"), "{lines:?}");
@@ -144,6 +147,188 @@ fn a_parked_message_gets_one_more_enter() {
     let (ok, _, err) = p.run(&["worker", "send", "lead", "pong"]);
     assert!(ok, "{err}");
     assert_eq!(keystrokes(&p.dir) - before, 2);
+}
+
+/// T5 (comm09-races P1-1, comm04): a restart/respawn between locating
+/// the pane and typing into it must not deliver the text to the new
+/// incarnation under a report of success. The pane is located by
+/// `pane_id`, re-verified before typing, and typed by that id: a
+/// respawn in between changes the incarnation, so the send refuses
+/// before any keystroke and writes no message-log line.
+///
+/// Red on the base by code reading: `send_as` located only liveness
+/// (`session_live`), typed through `=mx-lead:` (the session's active
+/// pane, whoever owns it now) and returned `Ok` on its snapshot.
+///
+/// The fake has no hook that respawns on a `list-panes` call, so this
+/// test wraps it: the wrapper delegates to the real fake and, after
+/// the first `pane_id` locate of the send, runs `respawn-pane`
+/// against it, returning the stale locate output. The re-verify
+/// before typing then sees the new incarnation.
+#[test]
+fn a_respawn_between_pane_locate_and_typing_is_refused_without_typing() {
+    let p = Project::new("send-pane-respawn");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    let real = p.dir.join("tmux.real");
+    let original = fs::read_to_string(p.dir.join("tmux")).unwrap();
+    fs::write(&real, &original).unwrap();
+    let mut perms = fs::metadata(&real).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&real, &perms).unwrap();
+    let counter = p.dir.join("pane-locate-count");
+    let wrapper = format!(
+        r#"#!/usr/bin/env python3
+import subprocess, sys
+REAL = {real:?}
+COUNTER = {counter:?}
+args = sys.argv[1:]
+is_locate = "list-panes" in args and any("pane_id" in a for a in args)
+done = subprocess.run([REAL] + args, capture_output=True)
+if is_locate:
+    try:
+        n = int(open(COUNTER).read().strip() or "0")
+    except Exception:
+        n = 0
+    n += 1
+    open(COUNTER, "w").write(str(n))
+    if n == 1:
+        subprocess.run(
+            [REAL, "respawn-pane", "-k", "-t", "=mx-lead:", "-c", ".", "true"],
+            capture_output=True,
+        )
+sys.stdout.buffer.write(done.stdout)
+sys.stderr.buffer.write(done.stderr)
+sys.exit(done.returncode)
+"#,
+        real = real.display().to_string(),
+        counter = counter.display().to_string(),
+    );
+    let tmux_path = p.dir.join("tmux");
+    fs::write(&tmux_path, wrapper).unwrap();
+    let mut perms = fs::metadata(&tmux_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&tmux_path, &perms).unwrap();
+
+    let (ok, _, err) = p.run(&["worker", "send", "lead", "ping-after-respawn"]);
+    assert!(
+        !ok,
+        "a respawn between pane locate and typing must not report delivery"
+    );
+    assert!(
+        err.contains("incarnation") && err.contains("changed"),
+        "{err}"
+    );
+    let log = p.logged();
+    assert!(log.contains("respawn-pane"), "{log}");
+    assert!(
+        !log.lines()
+            .any(|l| l.starts_with("send-keys") && l.contains("ping-after-respawn")),
+        "the text was typed after the pane incarnation changed: {log}"
+    );
+    let (ok, out, err) = p.run(&["worker", "messages", "lead", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+}
+
+/// T5 (comm09-races P1-1, comm04): two senders to the same pane are
+/// serialised by the per-pane flock held across type+Enter, so their
+/// texts cannot merge into one composer line submitted by the first
+/// Enter. Both sends succeed, one whole text+Enter at a time.
+///
+/// Red on the base by code reading: the registry lock covered only
+/// the locate, `send_text` (type, 100 ms gap, Enter) ran outside any
+/// lock, so two concurrent senders stamp `text, text, Enter, Enter`.
+#[test]
+fn two_senders_to_the_same_pane_are_serialised_not_merged() {
+    let p = Project::new("send-pane-serialised");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| p.run(&["worker", "send", "lead", "first-sender-text"]));
+        let second = scope.spawn(|| p.run(&["worker", "send", "lead", "second-sender-text"]));
+        let (ok_first, _, err_first) = first.join().unwrap();
+        let (ok_second, _, err_second) = second.join().unwrap();
+        assert!(ok_first, "{err_first}");
+        assert!(ok_second, "{err_second}");
+    });
+
+    let stamps = fs::read_to_string(p.dir.join("stamps.log")).unwrap_or_default();
+    let sequence: Vec<&str> = stamps
+        .lines()
+        .filter(|l| {
+            l.contains("first-sender-text")
+                || l.contains("second-sender-text")
+                || (l.contains("send-keys") && l.ends_with("Enter"))
+        })
+        .map(|l| {
+            if l.contains("first-sender-text") {
+                "text-1"
+            } else if l.contains("second-sender-text") {
+                "text-2"
+            } else {
+                "enter"
+            }
+        })
+        .collect();
+    assert!(
+        sequence == ["text-1", "enter", "text-2", "enter"]
+            || sequence == ["text-2", "enter", "text-1", "enter"],
+        "the two sends merged into one composer line: {sequence:?}\n{stamps}"
+    );
+
+    let (ok, out, err) = p.run(&["worker", "messages", "lead", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("first-sender-text"), "{out}");
+    assert!(out.contains("second-sender-text"), "{out}");
+}
+
+/// T5 (comm09-races P1-1, comm10 P3-4): when the locks cannot be
+/// taken, the send fails honestly before typing instead of falling
+/// back to a lock-free send that returns `Ok` on a snapshot. No
+/// keystroke reaches the pane and no message-log line claims a
+/// delivery that was never locked.
+///
+/// Red on the base by code reading: `send_as` caught the registry
+/// lock error, set `lock_free`, typed anyway and returned `Ok`.
+#[test]
+fn a_send_whose_locks_cannot_be_taken_fails_before_typing() {
+    let p = Project::new("send-pane-lock-down");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    // Same shape as the e2e read-only segment: drop the lock file,
+    // then make the state dirs read-only so neither the registry
+    // lock nor the per-pane send lock can be created.
+    let state = p.dir.join(".mx");
+    let workers = state.join("workers");
+    let _ = fs::remove_file(state.join("workers.lock"));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&workers, fs::Permissions::from_mode(0o555)).unwrap();
+    let (ok, _, err) = p.run(&["worker", "send", "lead", "ping-locked-out"]);
+    fs::set_permissions(&workers, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        !ok,
+        "a send that cannot take its locks must not exit 0"
+    );
+    assert!(err.contains("lock"), "{err}");
+    assert!(err.contains("not sent"), "{err}");
+    let log = p.logged();
+    assert!(
+        !log.lines()
+            .any(|l| l.starts_with("send-keys") && l.contains("ping-locked-out")),
+        "the text was typed although no lock could be taken: {log}"
+    );
+    let (ok, out, err) = p.run(&["worker", "messages", "lead", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
 }
 
 /// T4 (comm08): the spawn Keys payload is typed into the pane exactly
@@ -2659,11 +2844,11 @@ fn restart_clears_a_leftover_status_channel() {
 /// `spawn` → `list --json` → `send` → `status` → `kill` → `restore`, pinning
 /// the tmux argv and the JSON record shape at each step.
 ///
-/// It also pins two documented fail-soft invariants inside the same flow: a
+/// It also pins two documented invariants inside the same flow: a
 /// terminal (`done`) record is never recreated by `restore`, and a `send` from
-/// a read-only caller — one that cannot take the registry lock — still reaches
-/// the pane but queues its log line in the caller's own maildrop instead of the
-/// shared message log.
+/// a read-only caller — one that cannot take the registry lock — is refused
+/// honestly before typing (T5: no lock-free send may return `Ok` on a
+/// snapshot, and no maildrop line may claim the delivery).
 #[test]
 fn end_to_end_lifecycle_contract() {
     let p = Project::new("e2e-lifecycle");
@@ -2747,7 +2932,9 @@ prompt = "{task}"
     let (ok, _, err) = p.run(&["worker", "send", "main", "status?"]);
     assert!(ok, "{err}");
     assert!(
-        p.logged().contains("send-keys -t =mx-main: -l -- 'status?'"),
+        p.logged()
+            .lines()
+            .any(|l| l.starts_with("send-keys -t %") && l.contains("'status?'")),
         "{}",
         p.logged()
     );
@@ -2761,12 +2948,12 @@ prompt = "{task}"
     assert!(ok, "{err}");
     assert!(out.contains("main running ("), "{out}");
 
-    // --- fail-soft: a read-only caller's send queues in its maildrop --------
+    // --- T5: a read-only caller's send is refused honestly -------------------
     // `.mx` read-only to the caller: the registry lock (in `.mx`) cannot be
-    // taken and the shared message log (in `.mx/workers`) cannot be written, so
-    // the text is typed into the pane but the log line is queued beside the
-    // caller's own OUTBOX (`sandbox/sender/MESSAGES.jsonl`) for the host to
-    // drain, never written to the shared message log.
+    // taken, so the send fails before typing instead of the old lock-free
+    // fallback that typed anyway, returned `Ok` on a snapshot and queued its
+    // log line beside the caller's own OUTBOX (`sandbox/sender/MESSAGES.jsonl`).
+    // No keystroke reaches the pane and no maildrop line claims a delivery.
     let state = p.dir.join(".mx");
     let workers = state.join("workers");
     // The lock file already exists (an earlier spawn created it) and is itself
@@ -2775,8 +2962,8 @@ prompt = "{task}"
     let _ = fs::remove_file(state.join("workers.lock"));
     fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
     fs::set_permissions(&workers, fs::Permissions::from_mode(0o555)).unwrap();
-    // The read-only send targets `live`, which has no message log yet: creating
-    // one in the read-only `workers` dir fails, so the line is queued instead.
+    // The read-only send targets `live`: neither lock can be created under
+    // the read-only state dir, so it must refuse before typing anything.
     let sender_env = [("MX_AGENT", "sender")];
     let (ok, _, err) = p.run_env(
         &["worker", "send", "live", "queued while read-only"],
@@ -2784,19 +2971,21 @@ prompt = "{task}"
     );
     fs::set_permissions(&workers, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(ok, "a read-only send must still succeed: {err}");
     assert!(
-        p.logged()
+        !ok,
+        "a read-only send must fail honestly instead of a lock-free Ok"
+    );
+    assert!(err.contains("lock"), "{err}");
+    assert!(
+        !p.logged()
             .lines()
             .any(|l| l.starts_with("send-keys") && l.contains("queued while read-only")),
-        "the read-only send never reached the pane: {}",
+        "the read-only send reached the pane without its locks: {}",
         p.logged()
     );
     let maildrop = p.dir.join("sandbox/sender/MESSAGES.jsonl");
-    let queued = fs::read_to_string(&maildrop)
-        .unwrap_or_else(|e| panic!("no maildrop at {}: {e}", maildrop.display()));
-    assert!(queued.contains("queued while read-only"), "{queued}");
-    assert!(queued.contains("\"from\":\"sender\""), "{queued}");
+    let queued = fs::read_to_string(&maildrop).unwrap_or_default();
+    assert!(!queued.contains("queued while read-only"), "{queued}");
 
     // --- kill: the session is closed and the record marked killed -----------
     let (ok, _, err) = p.run(&["worker", "kill", "main"]);
@@ -3084,8 +3273,9 @@ fn tst02_send_to_paused_and_error_live_workers_does_not_revive_them() {
         assert!(ok, "send to live {settled} worker must deliver: {err}");
         let after = p.logged();
         assert!(
-            after.len() > before.len() && after[before.len()..].contains(&format!("=mx-{name}:")),
-            "send-keys never targeted {name}: {after}"
+            after.len() > before.len()
+                && after[before.len()..].contains("send-keys -t %"),
+            "send-keys never targeted {name} by pane_id: {after}"
         );
         assert_eq!(
             tst02_disk_status(&p, name),
