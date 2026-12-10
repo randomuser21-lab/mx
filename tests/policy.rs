@@ -1552,6 +1552,21 @@ fn pane_caller_with_deleted_record_cannot_submit_or_prune_feedback() {
 /// `pane-ttys` map (`Project::set_pane_tty`) gives the *other* sessions a
 /// distinct tty; a session with no map entry falls back to
 /// `MX_FAKE_PANE_TTY=1`, i.e. the pty of the mx process under test.
+/// Effective uid the way `util::socket_dir` derives it (`/proc/self/status`,
+/// `0` when unreadable), so a fixture can build the `tmux-<uid>` socket dir
+/// under a controlled `TMPDIR`.
+fn current_uid() -> u32 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
 fn tst03_spawn_socket(p: &Project) -> String {
     let socket = p
         .socket_log()
@@ -1724,10 +1739,19 @@ fn tst03_unmatched_tty_ignores_worker_env_and_is_silent_orchestrator() {
     p.clear_pane_ttys();
     p.set_pane_tty("mx-lead", "/dev/pts/9871");
     p.set_pane_tty("mx-child", "/dev/pts/9872");
+    // The slow path must find a readable socket dir (T1: an enumeration
+    // failure is fail-closed, never the orchestrator). Prepare one under a
+    // controlled TMPDIR instead of depending on the host's real socket dir;
+    // the fake tmux answers for the dummy socket name.
+    let tmpdir = p.dir.join("tst03-unmatched-tmpdir");
+    let sock_dir = tmpdir.join(format!("tmux-{}", current_uid()));
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::write(sock_dir.join("fake-sock"), "").unwrap();
     let env = [
         ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
         ("MX_AGENT", "child"),
+        ("TMPDIR", tmpdir.to_str().unwrap()),
     ];
     // Read: a `parent-only` child would be refused `list_workers`.
     let (ok, out, err) = p.run_pty_env(&["worker", "list"], &env);
@@ -1758,6 +1782,86 @@ fn tst03_unmatched_tty_ignores_worker_env_and_is_silent_orchestrator() {
         segment.contains("\"parent\":\"\""),
         "root2 must be a root spawn, not a child of MX_AGENT: {segment}"
     );
+}
+
+/// T1 fail-open regression: a trapped `TMPDIR` (socket dir absent/unreadable)
+/// must never resolve the caller to the orchestrator. Red on the base by
+/// code reading: with no `MX_TMUX_SOCKET`, `caller_from_pane_tty` returned
+/// `PaneLookup::NoMatch` when `read_dir(socket_dir())` failed
+/// (`src/worker/identity.rs`), and `NoMatch` maps to `Caller::Orchestrator`
+/// whose policy is `all()` - so `list` succeeded and an unrestricted spawn
+/// was allowed from a pane whose identity simply could not be enumerated.
+#[test]
+fn trapped_tmpdir_pty_is_restricted_never_orchestrator() {
+    let p = Project::new("policy-trapped-tmpdir");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    // Deliberately not created: the socket dir under this TMPDIR is absent.
+    let trapped = p.dir.join("missing-tmpdir");
+    let env = [("TMPDIR", trapped.to_str().unwrap())];
+    let (ok, out, err) = p.run_pty_env(&["worker", "list"], &env);
+    let combined = format!("{out}{err}");
+    assert!(
+        !ok,
+        "a trapped TMPDIR must not resolve to the orchestrator: {combined}"
+    );
+    assert!(combined.contains("list_workers"), "{combined}");
+    let (ok, out, err) = p.run_pty_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "pwn",
+            "--task",
+            "x",
+            "--mx-tools",
+            "all",
+        ],
+        &env,
+    );
+    let combined = format!("{out}{err}");
+    assert!(
+        !ok,
+        "a trapped TMPDIR must not spawn unrestricted workers: {combined}"
+    );
+    assert!(combined.contains("spawn_worker"), "{combined}");
+    let (ok, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{json}");
+    assert!(
+        !json.contains("\"name\":\"pwn\""),
+        "the trapped-TMPDIR spawn must leave no record: {json}"
+    );
+}
+
+/// T1 fail-open regression: tmux enumeration failures must never read as
+/// "no pane matches". Red on the base by code reading: the slow path used
+/// `pane_ttys()` (`Option`, errors collapsed to `None`) and skipped every
+/// failing socket, so a heap of failures ended in `PaneLookup::NoMatch` =>
+/// `Caller::Orchestrator` => `all()`. Here every `list-panes` fails with a
+/// non-absent error (`MX_FAKE_LIST_PANES_FAIL=1`) over a prepared socket
+/// dir, so enumeration is attempted and fails on every socket.
+#[test]
+fn failing_pane_enumeration_pty_is_restricted_never_orchestrator() {
+    let p = Project::new("policy-panes-fail");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let tmpdir = p.dir.join("panes-fail-tmpdir");
+    let sock_dir = tmpdir.join(format!("tmux-{}", current_uid()));
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::write(sock_dir.join("fake-sock"), "").unwrap();
+    let env = [
+        ("TMPDIR", tmpdir.to_str().unwrap()),
+        ("MX_FAKE_LIST_PANES_FAIL", "1"),
+    ];
+    let (ok, out, err) = p.run_pty_env(&["worker", "list"], &env);
+    let combined = format!("{out}{err}");
+    assert!(
+        !ok,
+        "failing pane enumeration must not resolve to the orchestrator: {combined}"
+    );
+    assert!(combined.contains("list_workers"), "{combined}");
 }
 
 /// TST-03 (SPEC-02 §6 rows 8-9): under a real pty, `mx mcp --self <richer>`
