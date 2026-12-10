@@ -95,8 +95,9 @@ fn send_keeps_text_and_enter_in_separate_reads() {
 
 /// A send is not delivered because tmux accepted the keys: a harness that
 /// repaints can leave the text on its input line while mx reports success.
-/// The message path re-presses Enter once and logs the recovery, so a parked
-/// message is never silently counted as delivered.
+/// The message path re-presses Enter once and logs the recovery, and when
+/// the text is still parked after that re-press the send is refused, so a
+/// parked message is never silently counted as delivered.
 #[test]
 fn a_parked_message_gets_one_more_enter() {
     let p = Project::new("send-parked");
@@ -111,12 +112,20 @@ fn a_parked_message_gets_one_more_enter() {
     };
 
     // The pane still shows the payload: the harness swallowed the Enter.
+    // The fake capture is static, so the payload is still there after
+    // the recovery Enter too. That is T4's honest ack (comm04/comm10):
+    // `confirm_submitted`'s result propagates through `send_as`, the
+    // CLI exits non-zero instead of affirming a parked message.
     let before = keystrokes(&p.dir);
     let (ok, _, err) = p.run_env(
         &["worker", "send", "lead", "ping"],
         &[("MX_FAKE_PANE", "ping")],
     );
-    assert!(ok, "{err}");
+    assert!(
+        !ok,
+        "a message still parked after the recovery Enter must not exit 0"
+    );
+    assert!(err.contains("parked"), "{err}");
     assert_eq!(
         keystrokes(&p.dir) - before,
         3,
@@ -124,6 +133,10 @@ fn a_parked_message_gets_one_more_enter() {
     );
     let trail = fs::read_to_string(p.dir.join(".mx/mx.log")).unwrap_or_default();
     assert!(trail.contains("still parked"), "{trail}");
+    // No message-log line claims the parked text was delivered.
+    let (ok, out, err) = p.run(&["worker", "messages", "lead", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
 
     // An empty composer ignores the recovery Enter, so the ordinary path stays
     // at two keystrokes and no warning.
@@ -131,6 +144,42 @@ fn a_parked_message_gets_one_more_enter() {
     let (ok, _, err) = p.run(&["worker", "send", "lead", "pong"]);
     assert!(ok, "{err}");
     assert_eq!(keystrokes(&p.dir) - before, 2);
+}
+
+/// T4 (comm08): the spawn Keys payload is typed into the pane exactly
+/// like a message, so it gets the same stripping. free-pi folds a
+/// multiline task to one line, which kept ESC/`^C` verbatim on the
+/// base; the typed line must carry only the visible text.
+///
+/// Red on the base by code reading: `deliver_task_by_keys` passed
+/// `collapse_to_one_line(text)` straight to `type_text`.
+#[test]
+fn a_keys_spawn_task_is_stripped_before_typing() {
+    let p = Project::new("spawn-keys-sanitize");
+    let home = p.dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let home_s = home.to_str().unwrap().to_string();
+    let task = "go\x1b[31mred\x03now\nsecond\x1b[201~line";
+    let (ok, _, err) = p.run_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "alpha",
+            "--harness",
+            "freepi",
+            "--task",
+            task,
+        ],
+        &[("HOME", &home_s)],
+    );
+    assert!(ok, "{err}");
+    let sent = sent_texts(&p);
+    assert!(sent.contains("gorednow secondline"), "{sent:?}");
+    assert!(!sent.contains('\x1b'), "raw ESC reached the pane: {sent:?}");
+    assert!(!sent.contains('\x03'), "raw ^C reached the pane: {sent:?}");
+    assert!(!sent.contains("[31m"), "{sent:?}");
+    assert!(!sent.contains("[201~"), "{sent:?}");
 }
 
 #[test]
