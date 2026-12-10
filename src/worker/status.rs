@@ -1,6 +1,7 @@
 use super::{confirm_submitted_pane, tmux_for, unknown_worker_error};
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::util::display_safe;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Why a Direct/Channel write `from -> to` was refused, naming the legal
@@ -118,9 +119,11 @@ fn pane_lock_name(session: &str) -> String {
     for byte in session.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
-                name.push(char::from(byte))
+                name.push(char::from(byte));
             }
-            _ => name.push_str(&format!("%{byte:02X}")),
+            _ => {
+                let _ = write!(name, "%{byte:02X}");
+            }
         }
     }
     name

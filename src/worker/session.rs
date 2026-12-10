@@ -290,7 +290,7 @@ fn composer_holds_capture(capture: Result<String, String>, payload: &str) -> boo
 /// line, and record it: a send that only reached the composer must not be
 /// reported as delivered. No retype — an extra Enter on an empty composer is
 /// ignored by every harness, while a second copy of the text would be a real
-/// duplicate if `composer_holds` guessed wrong from a transcript echo.
+/// duplicate if `composer_holds_pane` guessed wrong from a transcript echo.
 ///
 /// The outcome is returned, not only logged: when the text is still on the
 /// input line after the re-press, or the re-press itself failed, the caller
@@ -299,24 +299,13 @@ fn composer_holds_capture(capture: Result<String, String>, payload: &str) -> boo
 /// surfaces all answer honestly instead of reporting a parked message as
 /// sent. The text may still be sitting in the composer; the error says
 /// delivery is not confirmed rather than claiming the text was lost.
-pub(crate) fn confirm_submitted(
-    tmux: &Tmux,
-    session: &str,
-    payload: &str,
-) -> Result<(), String> {
-    confirm_submitted_inner(
-        session,
-        &|| composer_holds(tmux, session, payload),
-        &|| tmux.press_enter(session),
-    )
-}
-
-/// `confirm_submitted` for one pane addressed by its immutable
-/// `pane_id` (`%N`): the composer probe and the recovery Enter both
-/// land in the incarnation the caller located. `session` only names
-/// the worker in the outcome (log and error text); targeting is by
-/// pane id alone. Same honest outcome: still parked after the
-/// recovery Enter is an `Err`, never a logged-only `Ok`.
+///
+/// Pane-addressed: targeted by its immutable `pane_id` (`%N`), so the
+/// composer probe and the recovery Enter both land in the incarnation
+/// the caller located. `session` only names the worker in the outcome
+/// (log and error text); targeting is by pane id alone. Same honest
+/// outcome: still parked after the recovery Enter is an `Err`, never a
+/// logged-only `Ok`.
 pub(crate) fn confirm_submitted_pane(
     tmux: &Tmux,
     pane_id: &str,
