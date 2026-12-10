@@ -166,6 +166,12 @@ pub(crate) enum Caller {
     /// session (record deleted, registry unreadable). Positive proof of
     /// belonging to a worker pane, with no invocable name: restricted to
     /// nothing, never the orchestrator (ID-03).
+    ///
+    /// Also the fail-closed form when tmux enumeration itself fails (socket
+    /// dir absent or unreadable under a trapped `TMPDIR`, `tmux` missing or
+    /// failing): no pane could be identified at all, so `session` is empty.
+    /// A failed enumeration is never `Orchestrator` - that would turn
+    /// "could not look" into `all()` for a worker pane that hid its server.
     PaneWithoutRecord { tty: String, session: String },
     /// No controlling tty. `env_name` is a *claimed* name
     /// (`MX_AGENT`, else `MX_WORKER`), not yet a resolved worker: it only
@@ -238,6 +244,10 @@ impl Caller {
         match self {
             Caller::Worker { .. } => unreachable!("a pane worker always resolves to itself"),
             Caller::Orchestrator | Caller::NoTty { env_name: None } => Ok(String::new()),
+            Caller::PaneWithoutRecord { tty, session } if session.is_empty() => Err(format!(
+                "cannot spawn: this process's tmux pane could not be identified (tmux enumeration failed, tty `{}`); it is restricted to no tools",
+                display_safe(tty, false)
+            )),
             Caller::PaneWithoutRecord { tty, session } => Err(format!(
                 "cannot spawn: this process runs on tmux pane `{}` (tty `{}`) but no worker record exists for that session; it is restricted to no tools",
                 display_safe(session, false),
@@ -288,7 +298,11 @@ pub(crate) fn policy_for_caller(root: &Path, caller: &Caller) -> crate::policy::
 /// tty matches the controlling tty decides: a record for its session makes
 /// a pane worker, no record makes [`Caller::PaneWithoutRecord`] and stops
 /// (never a fall-through to the environment or to the orchestrator), and
-/// no pane match at all makes the orchestrator. Only a process with no
+/// no pane match at all *after a completed enumeration* makes the
+/// orchestrator (the plain human terminal). A failed enumeration - socket
+/// dir unreadable, `tmux` missing or failing - makes the restricted
+/// `PaneWithoutRecord { session: "" }` instead: "could not look" must not
+/// read as "looked, and no pane is mine". Only a process with no
 /// controlling tty consults the environment, and then only as a claim.
 pub(crate) fn resolve_caller(root: &Path) -> Caller {
     if let Some(tty) = controlling_tty() {
@@ -299,6 +313,13 @@ pub(crate) fn resolve_caller(root: &Path) -> Caller {
             },
             PaneLookup::WithoutRecord(session) => {
                 Caller::PaneWithoutRecord { tty, session }
+            }
+            PaneLookup::EnumerationFailed(reason) => {
+                warn_enumeration_failed_once(&reason);
+                Caller::PaneWithoutRecord {
+                    tty,
+                    session: String::new(),
+                }
             }
             PaneLookup::NoMatch => Caller::Orchestrator,
         };
@@ -330,11 +351,30 @@ pub(crate) fn env_nonempty(key: &str) -> Option<String> {
 
 /// Total pane resolution for one controlling tty: the first pane (on the
 /// `MX_TMUX_SOCKET` server first, then on every server in the socket dir)
-/// whose tty matches decides, record or no record.
+/// whose tty matches decides, record or no record. `NoMatch` is only for a
+/// completed enumeration with no matching pane; any enumeration failure is
+/// `EnumerationFailed` (first reason kept), never silently dropped.
 enum PaneLookup {
     Worker(String),
     WithoutRecord(String),
+    EnumerationFailed(String),
     NoMatch,
+}
+
+/// Warn once per process that caller identity could not be resolved by
+/// enumeration. `resolve_caller` runs several times per command (policy
+/// gate, then the command itself), so an unwarned failure would repeat.
+fn warn_enumeration_failed_once(reason: &str) {
+    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if WARNED.set(()).is_ok() {
+        crate::log::warning(
+            "identity",
+            &format!(
+                "cannot enumerate tmux panes to identify the caller ({}); restricted to no tools, never the orchestrator",
+                display_safe(reason, false)
+            ),
+        );
+    }
 }
 
 fn caller_from_pane_tty(root: &Path, tty: &str) -> PaneLookup {
@@ -346,37 +386,88 @@ fn caller_from_pane_tty(root: &Path, tty: &str) -> PaneLookup {
     // a pane is trusted only when its tty is the caller's own. No match falls
     // through to the slow path below, but a match without a record is final:
     // the caller runs on a worker pane, so it is never the orchestrator.
+    //
+    // Enumeration failures are accumulated, not swallowed: a trapped
+    // `TMPDIR` (absent/unreadable socket dir), a `PATH` without `tmux`, or
+    // a wedged server all used to read as "no match" and resolve to the
+    // orchestrator (`all()`). Only a match short-circuits - it is positive
+    // proof of the caller's pane - every other outcome keeps the first
+    // failure reason and fails closed.
+    let mut failure: Option<String> = None;
+    let mut note_failure = |reason: String| {
+        if failure.is_none() {
+            failure = Some(reason);
+        }
+    };
+    let scan = |panes: &[(String, String)]| {
+        panes
+            .iter()
+            .find(|(pane_tty, _)| pane_tty == tty)
+            .map(|(_, session)| match worker_for_session(root, session) {
+                Some(name) => PaneLookup::Worker(name),
+                None => PaneLookup::WithoutRecord(session.clone()),
+            })
+    };
     if let Some(socket) = env_nonempty("MX_TMUX_SOCKET") {
-        for (pane_tty, session) in Tmux::new(&socket).pane_ttys().unwrap_or_default() {
-            if pane_tty == tty {
-                return match worker_for_session(root, &session) {
-                    Some(name) => PaneLookup::Worker(name),
-                    None => PaneLookup::WithoutRecord(session),
-                };
+        match Tmux::new(&socket).pane_ttys_state() {
+            Ok(panes) => {
+                if let Some(found) = scan(&panes) {
+                    return found;
+                }
             }
+            Err(err) => note_failure(format!(
+                "tmux server `{}`: {}",
+                display_safe(&socket, false),
+                display_safe(&err, false)
+            )),
         }
     }
     let dir = crate::util::socket_dir();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return PaneLookup::NoMatch;
-    };
-    for entry in entries.flatten() {
-        let Some(socket) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        let Some(panes) = Tmux::new(&socket).pane_ttys() else {
-            continue;
-        };
-        for (pane_tty, session) in panes {
-            if pane_tty == tty {
-                return match worker_for_session(root, &session) {
-                    Some(name) => PaneLookup::Worker(name),
-                    None => PaneLookup::WithoutRecord(session),
+    match std::fs::read_dir(&dir) {
+        Err(err) => note_failure(format!(
+            "cannot list tmux socket dir `{}`: {}",
+            display_safe(&dir.to_string_lossy(), false),
+            display_safe(&err.to_string(), false)
+        )),
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        note_failure(format!(
+                            "cannot read tmux socket dir `{}`: {}",
+                            display_safe(&dir.to_string_lossy(), false),
+                            display_safe(&err.to_string(), false)
+                        ));
+                        continue;
+                    }
                 };
+                let Some(socket) = entry.file_name().to_str().map(str::to_string) else {
+                    note_failure(format!(
+                        "tmux socket dir `{}` holds a non-UTF8 socket name",
+                        display_safe(&dir.to_string_lossy(), false)
+                    ));
+                    continue;
+                };
+                match Tmux::new(&socket).pane_ttys_state() {
+                    Ok(panes) => {
+                        if let Some(found) = scan(&panes) {
+                            return found;
+                        }
+                    }
+                    Err(err) => note_failure(format!(
+                        "tmux server `{}`: {}",
+                        display_safe(&socket, false),
+                        display_safe(&err, false)
+                    )),
+                }
             }
         }
     }
-    PaneLookup::NoMatch
+    match failure {
+        Some(reason) => PaneLookup::EnumerationFailed(reason),
+        None => PaneLookup::NoMatch,
+    }
 }
 
 #[cfg(test)]
@@ -755,18 +846,16 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
 
-        assert!(
-            !matches!(absent, PaneLookup::NoMatch),
-            "an absent socket dir must not read as no pane match"
-        );
-        assert!(
-            !matches!(file_dir, PaneLookup::NoMatch),
-            "a trapped socket dir must not read as no pane match"
-        );
-        assert!(
-            !matches!(no_tmux, PaneLookup::NoMatch),
-            "a PATH without tmux must not read as no pane match"
-        );
+        for (lookup, what) in [
+            (&absent, "an absent socket dir"),
+            (&file_dir, "a trapped socket dir"),
+            (&no_tmux, "a PATH without tmux"),
+        ] {
+            assert!(
+                matches!(lookup, PaneLookup::EnumerationFailed(reason) if !reason.is_empty()),
+                "{what} must fail closed as EnumerationFailed, not read as no pane match"
+            );
+        }
     }
 
     /// SPEC-02 §4 as one table: the sentinel and the ghost claim are
@@ -808,6 +897,11 @@ mod tests {
             Caller::PaneWithoutRecord {
                 tty: "/dev/pts/9".to_string(),
                 session: "mx-child".to_string(),
+            },
+            // Enumeration failure form (T1): no pane identified, still empty.
+            Caller::PaneWithoutRecord {
+                tty: "/dev/pts/9".to_string(),
+                session: String::new(),
             },
             Caller::NoTty {
                 env_name: Some("ghost".to_string()),

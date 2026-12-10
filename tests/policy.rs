@@ -1739,10 +1739,19 @@ fn tst03_unmatched_tty_ignores_worker_env_and_is_silent_orchestrator() {
     p.clear_pane_ttys();
     p.set_pane_tty("mx-lead", "/dev/pts/9871");
     p.set_pane_tty("mx-child", "/dev/pts/9872");
+    // The slow path must find a readable socket dir (T1: an enumeration
+    // failure is fail-closed, never the orchestrator). Prepare one under a
+    // controlled TMPDIR instead of depending on the host's real socket dir;
+    // the fake tmux answers for the dummy socket name.
+    let tmpdir = p.dir.join("tst03-unmatched-tmpdir");
+    let sock_dir = tmpdir.join(format!("tmux-{}", current_uid()));
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::write(sock_dir.join("fake-sock"), "").unwrap();
     let env = [
         ("MX_TMUX_SOCKET", socket.as_str()),
         ("TMUX_PANE", "%0"),
         ("MX_AGENT", "child"),
+        ("TMPDIR", tmpdir.to_str().unwrap()),
     ];
     // Read: a `parent-only` child would be refused `list_workers`.
     let (ok, out, err) = p.run_pty_env(&["worker", "list"], &env);

@@ -188,17 +188,18 @@ impl Tmux {
         }
     }
 
-    /// Every pane of every session on this server as `(tty, session name)`.
+    /// Every pane of every session on this server as `(tty, session name)`,
+    /// with transport failures reported (TM-03).
     ///
     /// Identity resolution needs the pane's controlling terminal: a worker can
     /// unset `TMUX_PANE` and `MX_AGENT`, but `/proc/self/stat` still names the
     /// tty its harness was started on, and this query maps that tty back to
-    /// the session (and so to the worker record).
-    /// `pane_ttys` with transport failures reported (TM-03): identity
-    /// resolution maps a controlling tty to a session through this listing,
-    /// and a dead server must not be indistinguishable from "no pane owns
-    /// that tty" for a caller that decides on the difference. A recognized
-    /// absent server is a real empty listing, as in `panes_state`.
+    /// the session (and so to the worker record). Identity maps a controlling
+    /// tty to a session through this listing, and a dead server must not be
+    /// indistinguishable from "no pane owns that tty" for a caller that
+    /// decides on the difference (T1): identity uses this `Result` form
+    /// directly and fails closed on `Err`. A recognized absent server is a
+    /// real empty listing, as in `panes_state`.
     pub(crate) fn pane_ttys_state(&self) -> Result<Vec<(String, String)>, String> {
         let out = self.run(["list-panes", "-a", "-F", "#{pane_tty} #{session_name}"])?;
         Self::classify_pane_ttys_probe(
@@ -232,14 +233,6 @@ impl Tmux {
         }
     }
 
-    /// `Option` form retained for identity resolution's multi-socket probe
-    /// (`worker/identity.rs`): a failure on one socket means "no match
-    /// there, try the next", which is the semantics that caller wants. A
-    /// caller whose decision changes on a transport failure should use
-    /// `pane_ttys_state` (not yet migrated - outside this perimeter).
-    pub(crate) fn pane_ttys(&self) -> Option<Vec<(String, String)>> {
-        self.pane_ttys_state().ok()
-    }
 }
 
 #[cfg(test)]
