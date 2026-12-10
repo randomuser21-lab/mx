@@ -1,4 +1,4 @@
-use super::{send_as, tmux_for};
+use super::{is_finished_status, send_as, tmux_for};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -86,6 +86,63 @@ pub(crate) fn scope_label(objective: Option<&str>, parent: Option<&str>) -> Stri
     }
 }
 
+/// Why a snapshot target must not be sent to any more, judged on a
+/// fresh read of its record taken immediately before its send.
+///
+/// The prescan snapshot (`registry::list` at the top of `broadcast`)
+/// decides who is worth queueing; it does not get the last word on
+/// whether a queued target is still that target. Between the snapshot
+/// and a given thread's turn, the record may have been removed
+/// (kill --forget), replaced by a new incarnation under the same name
+/// (different session, socket or creation time), or settled/killed.
+/// Acting on the snapshot then would type into the wrong pane, revive
+/// a finished worker in all but status, or lose the target from the
+/// report entirely. The caller turns `Some(reason)` into the target's
+/// named `Failed:` entry without calling `send_as` at all, so nothing
+/// is resurrected or saved on this path.
+///
+/// Eligibility is not re-decided here: a worker already settled *in*
+/// the snapshot (done/error/paused/denied/killed with a live pane)
+/// was a settled target when the sender's scope was resolved, and
+/// `send_as`'s settled-delivery-without-revival semantics still
+/// apply to it. Only a transition *since* the snapshot — live at
+/// prescan, finished now — makes the snapshot stale for that target.
+fn snapshot_stale_reason(snapshot: &Worker, fresh: Option<&Worker>) -> Option<String> {
+    let Some(fresh) = fresh else {
+        return Some("disappeared since snapshot; not delivered".to_string());
+    };
+    if fresh.session != snapshot.session {
+        return Some(format!(
+            "session changed since snapshot (was `{}`, now `{}`); not delivered",
+            display_safe(&snapshot.session, false),
+            display_safe(&fresh.session, false)
+        ));
+    }
+    if fresh.socket != snapshot.socket {
+        return Some(format!(
+            "session changed since snapshot (socket `{}` -> `{}`); not delivered",
+            display_safe(&snapshot.socket, false),
+            display_safe(&fresh.socket, false)
+        ));
+    }
+    if fresh.created != snapshot.created {
+        return Some(format!(
+            "record recreated since snapshot (created {} -> {}); not delivered",
+            snapshot.created, fresh.created
+        ));
+    }
+    if !is_finished_status(&snapshot.status) && is_finished_status(&fresh.status) {
+        if &*fresh.status == "killed" {
+            return Some("killed since snapshot; not delivered".to_string());
+        }
+        return Some(format!(
+            "settled since snapshot (now `{}`); not delivered",
+            display_safe(&fresh.status, false)
+        ));
+    }
+    None
+}
+
 /// One message to every live worker of a scope, concurrently.
 ///
 /// The caller and its ancestors are never targets: an orchestrator
@@ -102,6 +159,15 @@ pub(crate) fn scope_label(objective: Option<&str>, parent: Option<&str>) -> Stri
 ///
 /// A dead target fails its own delivery (`name: not running`) instead of
 /// shortening the list: a broadcast to nobody must not look like success.
+///
+/// The queued records are a snapshot: just before each thread sends, it
+/// re-reads that target's record fresh and refuses the send — as a named
+/// failure, never a silent skip — when the record has disappeared,
+/// changed session/incarnation, or settled/been killed since the
+/// snapshot (see `snapshot_stale_reason`). The final report is built
+/// only from those per-target outcomes and the real `send_as` results,
+/// sorted, so a target lost to the race is named in `Failed:` rather
+/// than carried through as delivered on the snapshot's word.
 pub(crate) fn broadcast(
     root: &Path,
     caller: &str,
@@ -201,7 +267,25 @@ pub(crate) fn broadcast(
                         })
                     };
                     let Some((w, from)) = next else { break };
-                    let outcome = send_as(root, &w.name, &from, message);
+                    // Fresh re-check of the snapshot record, immediately
+                    // before this target's send: the prescan is seconds
+                    // and a queue wait old by the time a late thread
+                    // reaches it. A stale target never reaches
+                    // `send_as`, so it cannot be typed into, saved or
+                    // resurrected here; it is reported by name below.
+                    // `send_as` keeps its own locked locate/save guard
+                    // for races inside the send itself and stays the
+                    // final arbiter of its outcome.
+                    let outcome = match crate::registry::find(root, &w.name) {
+                        Ok(fresh) => match snapshot_stale_reason(&w, fresh.as_ref()) {
+                            Some(reason) => Err(reason),
+                            None => send_as(root, &w.name, &from, message),
+                        },
+                        // A record that cannot even be re-read is not a
+                        // target to guess at: fail this send by name
+                        // instead of typing on a stale snapshot.
+                        Err(e) => Err(e),
+                    };
                     collected
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -318,6 +402,69 @@ mod tests {
         looped_b.name = "b".into();
         let excluded = exclusion_set(&[looped, looped_b], "a");
         assert_eq!(excluded.len(), 2);
+    }
+
+    #[test]
+    fn a_snapshot_target_matching_its_fresh_record_is_not_stale() {
+        let snapshot = worker("alpha", "", "");
+        // Unchanged, and live->live status movement, both send.
+        assert_eq!(snapshot_stale_reason(&snapshot, Some(&snapshot.clone())), None);
+        let mut waiting = snapshot.clone();
+        waiting.status = "waiting".into();
+        assert_eq!(snapshot_stale_reason(&snapshot, Some(&waiting)), None);
+        assert_eq!(snapshot_stale_reason(&waiting, Some(&snapshot)), None);
+    }
+
+    #[test]
+    fn a_snapshot_target_settled_since_the_prescan_is_stale() {
+        let snapshot = worker("alpha", "", "");
+        for (status, needle) in [
+            ("done", "settled since snapshot"),
+            ("error", "settled since snapshot"),
+            ("paused", "settled since snapshot"),
+            ("denied", "settled since snapshot"),
+            ("killed", "killed since snapshot"),
+        ] {
+            let mut fresh = snapshot.clone();
+            fresh.status = status.into();
+            let reason = snapshot_stale_reason(&snapshot, Some(&fresh))
+                .unwrap_or_else(|| panic!("{status} since the snapshot must be stale"));
+            assert!(reason.contains(needle), "{status}: {reason}");
+            assert!(reason.contains("not delivered"), "{status}: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_target_settled_in_the_snapshot_itself_is_not_stale_for_that_alone() {
+        // Settled delivery without revival is `send_as` semantics: the
+        // re-check validates the snapshot, so an already-settled
+        // snapshot target whose fresh record is still settled sends.
+        let snapshot = {
+            let mut w = worker("alpha", "", "");
+            w.status = "done".into();
+            w
+        };
+        assert_eq!(snapshot_stale_reason(&snapshot, Some(&snapshot.clone())), None);
+    }
+
+    #[test]
+    fn a_snapshot_target_disappeared_or_replaced_since_the_prescan_is_stale() {
+        let snapshot = worker("alpha", "", "");
+        let gone = snapshot_stale_reason(&snapshot, None).expect("disappeared target");
+        assert!(gone.contains("disappeared since snapshot"), "{gone}");
+
+        let mut new_session = snapshot.clone();
+        new_session.session = "mx-alpha-next".into();
+        let reason =
+            snapshot_stale_reason(&snapshot, Some(&new_session)).expect("new session");
+        assert!(reason.contains("session changed since snapshot"), "{reason}");
+        assert!(reason.contains("mx-alpha-next"), "{reason}");
+
+        let mut recreated = snapshot.clone();
+        recreated.created += 1;
+        let reason =
+            snapshot_stale_reason(&snapshot, Some(&recreated)).expect("recreated record");
+        assert!(reason.contains("recreated since snapshot"), "{reason}");
     }
 
     #[test]
