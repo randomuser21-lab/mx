@@ -185,8 +185,8 @@ static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
 /// `src` itself over `dst`:
 ///
 /// - No live queue: `hard_link(src, dst)` reserves the path atomically
-///   - it fails rather than overwriting if a queue appears first -
-///   and the duplicate name `src` is then removed.
+///   (it fails rather than overwriting if a queue appears first), and
+///   the duplicate name `src` is then removed.
 /// - A live queue exists: the two are merged in a fresh temp file as
 ///   `src` bytes first, then the live queue's bytes, so the older
 ///   claim precedes every append that landed after it, and the merged
@@ -367,12 +367,11 @@ fn merge_before_existing(src: &Path, dst: &Path) -> PublishMerge {
         let _ = fs::remove_file(&tmp_path);
         return PublishMerge::Changed;
     }
-    match fs::rename(&tmp_path, dst) {
-        Ok(()) => PublishMerge::Done,
-        Err(_) => {
-            let _ = fs::remove_file(&tmp_path);
-            PublishMerge::Refused
-        }
+    if fs::rename(&tmp_path, dst).is_ok() {
+        PublishMerge::Done
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+        PublishMerge::Refused
     }
 }
 

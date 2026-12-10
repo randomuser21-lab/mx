@@ -163,9 +163,10 @@ pub(crate) fn check_unknown_fields<'a>(
         if allowed.contains(&key) {
             continue;
         }
-        let suggestion = suggest_field(key, allowed)
-            .map(|candidate| format!("; did you mean `{}`?", display(candidate)))
-            .unwrap_or_default();
+        let suggestion = suggest_field(key, allowed).map_or_else(
+            String::new,
+            |candidate| format!("; did you mean `{}`?", display(candidate)),
+        );
         return Err(format!(
             "unknown argument `{}` {context}{suggestion}",
             display(key)
@@ -192,7 +193,7 @@ pub(crate) fn validate_tool_args(
         args.iter().map(|(key, _)| key.as_str()),
         allowed,
         &format!("for tool `{tool}`"),
-        |field| field.to_string(),
+        std::string::ToString::to_string,
     )
 }
 

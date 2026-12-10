@@ -492,7 +492,8 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                 }
             );
             if !disappeared.is_empty() {
-                report.push_str(&format!(". disappeared: {}", disappeared.join(", ")));
+                report.push_str(". disappeared: ");
+                report.push_str(&disappeared.join(", "));
             }
             return Ok(WaitOutcome {
                 report,

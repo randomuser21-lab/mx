@@ -275,7 +275,7 @@ pub(crate) fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSp
             object.iter().map(|(key, _)| key.as_str()),
             allowed,
             "in the team spec",
-            |field| field.to_string(),
+            std::string::ToString::to_string,
         )?;
     }
     let field = |key: &str| object.iter().find(|(k, _)| k == key).map(|(_, v)| v);
