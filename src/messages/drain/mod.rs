@@ -8,7 +8,7 @@
 use crate::messages::append::append_to;
 use crate::messages::paths::maildrop_path_into;
 use crate::messages::reclaim::{
-    reclaim_stale_draining, skip_to_newline, warn_once_loss, MAILDROP_MAX,
+    publish_claim, reclaim_stale_draining, skip_to_newline, warn_once_loss, MAILDROP_MAX,
 };
 use crate::messages::route::{route, warn_once, Routed};
 use crate::registry::{self, Worker};
@@ -145,7 +145,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             continue;
         }
         let Ok(mut file) = fs::File::open(&claimed) else {
-            let _ = fs::rename(&claimed, &path);
+            let _ = keep_undelivered(&claimed, &path);
             warn_once(
                 &path,
                 &format!(
@@ -156,7 +156,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             continue;
         };
         let Ok(claimed_meta) = file.metadata() else {
-            let _ = fs::rename(&claimed, &path);
+            let _ = keep_undelivered(&claimed, &path);
             warn_once(
                 &path,
                 &format!(
@@ -169,7 +169,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         if !claimed_meta.file_type().is_file() {
             // MSG-01: put the claim back, but say so once — the batch
             // cannot be delivered in this shape.
-            let _ = fs::rename(&claimed, &path);
+            let _ = keep_undelivered(&claimed, &path);
             warn_once_loss(
                 &path,
                 "claim-not-regular",
@@ -185,11 +185,11 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         let mut offset = 0u64;
         let mut buffer = Vec::new();
         // Undelivered lines are streamed to a temp file beside the claim and
-        // renamed to `path` once the whole batch is confirmed good. Streaming
+        // published at `path` once the whole batch is confirmed good. Streaming
         // (instead of buffering in memory) keeps memory bounded even when a
-        // whole MAILDROP_MAX (64 MiB) queue is undeliverable; the rename keeps
-        // the write atomic, so a partial file never appears at `path` for a
-        // later reclaim to fold back in and duplicate. A fully delivered batch
+        // whole MAILDROP_MAX (64 MiB) queue is undeliverable; publishing only
+        // the completed temp file keeps a partial file from ever appearing
+        // at `path` for a later reclaim to fold back in and duplicate. A fully delivered batch
         // leaves the temp file empty, so no empty `MESSAGES.jsonl` is created.
         let requeue_tmp = claimed.with_file_name(format!(
             ".{}.requeue",
@@ -200,7 +200,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         let Ok(mut requeue_file) = fs::File::create(&requeue_tmp) else {
             // Without a temp file the batch cannot be requeued safely: put
             // the untouched claim back and leave it for the next pass.
-            let _ = fs::rename(&claimed, &path);
+            let _ = keep_undelivered(&claimed, &path);
             warn_once(
                 &path,
                 &format!(
@@ -348,10 +348,12 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         }
         // Publish the requeue only once the whole batch is confirmed good. An
         // empty temp file means every line was delivered: drop it and the claim
-        // without creating an empty `MESSAGES.jsonl`. Otherwise the rename is
-        // atomic, so `path` appears with exactly the undelivered lines and a
-        // failure cannot leave a partial subset behind for a later reclaim to
-        // duplicate.
+        // without creating an empty `MESSAGES.jsonl`, leaving any queue a
+        // sender created after the claim untouched. Otherwise `publish_claim`
+        // puts the undelivered lines before that live queue (or reserves
+        // `path` atomically when there is none) - never a rename over it -
+        // and a failure cannot leave a partial subset at `path` for a later
+        // reclaim to duplicate.
         if requeued {
             let empty = requeue_file
                 .metadata()
@@ -360,7 +362,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             if empty {
                 let _ = fs::remove_file(&requeue_tmp);
                 let _ = fs::remove_file(&claimed);
-            } else if fs::rename(&requeue_tmp, &path).is_ok() {
+            } else if publish_claim(&requeue_tmp, &path) {
                 let _ = fs::remove_file(&claimed);
             } else {
                 requeued = false;
@@ -383,7 +385,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
 
 /// Stream `bytes` to the requeue temp file. Streaming (instead of buffering in
 /// memory) keeps memory bounded on a large undeliverable batch; the temp file
-/// is renamed to the queue path only once the whole batch is confirmed good, so
+/// is published at the queue path only once the whole batch is confirmed good, so
 /// a partial write never reaches `path` to be duplicated by a later reclaim.
 /// Clears `ok` on a write error so the caller stops and falls back.
 fn requeue_bytes(file: &mut fs::File, ok: &mut bool, bytes: &[u8]) {
@@ -392,10 +394,13 @@ fn requeue_bytes(file: &mut fs::File, ok: &mut bool, bytes: &[u8]) {
     }
 }
 
-/// Move a claimed batch back to the queue path. `false` when even that fails,
-/// in which case the caller must leave the claimed file alone.
+/// Publish a claimed batch back at the queue path, before any queue a
+/// sender created after the claim (see `publish_claim` in
+/// `crate::messages::reclaim`): a plain rename back would overwrite
+/// that live queue and lose its lines. `false` when the publication
+/// fails, in which case the caller must leave the claimed file alone.
 fn keep_undelivered(claimed: &Path, path: &Path) -> bool {
-    fs::rename(claimed, path).is_ok()
+    publish_claim(claimed, path)
 }
 
 /// Recover the on-disk state after a batch's requeue could not be published.
@@ -431,7 +436,7 @@ fn recover_after_failed_publish(
     // Lines were already delivered: publish only the undelivered subset. If even
     // that fails, drop both files rather than leave the full claim for a later
     // reclaim to re-deliver — loss is preferred to duplication.
-    if fs::rename(requeue_tmp, path).is_ok() {
+    if publish_claim(requeue_tmp, path) {
         let _ = fs::remove_file(claimed);
     } else {
         let _ = fs::remove_file(requeue_tmp);

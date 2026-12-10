@@ -286,3 +286,105 @@ fn a_partial_slice_keeps_a_line_for_a_recipient_outside_it() {
     assert!(log.contains("\"from\":\"child\""), "{log}");
     assert!(log.contains("\"text\":\"status?\""), "{log}");
 }
+
+/// Regression (red before the fix by reading): a sender appends to the
+/// queue path after the drain claimed the previous queue but before the
+/// drain publishes its undelivered remainder. Publishing must merge the
+/// claimed remainder *before* that live queue (chronological order)
+/// instead of renaming over it and losing the concurrent append. The
+/// rename-before code overwrote `path` with the claim alone, so the
+/// exact-content assertion below failed.
+#[test]
+fn publishing_a_claim_before_a_queue_created_after_the_claim_keeps_both_in_order() {
+    let root = temp_root("maildrop-publish-concurrent");
+    let child = worker_in(&root, "child");
+    let path = maildrop_path(&child);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let claimed = path.parent().unwrap().join(".claimed-for-publish");
+    let old = line("lead", "child", "from the claim");
+    let new = line("lead", "child", "appended after the claim");
+    fs::write(&claimed, format!("{old}\n")).unwrap();
+    // The concurrent append: a fresh queue at the path, created after
+    // the claim was taken.
+    fs::write(&path, format!("{new}\n")).unwrap();
+
+    assert!(keep_undelivered(&claimed, &path));
+    assert!(!claimed.exists(), "a published claim is consumed");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{old}\n{new}\n"),
+        "the older claimed line comes first and the concurrent append survives"
+    );
+}
+
+/// A claimed remainder whose last line is still partial (no newline)
+/// must be terminated before the live queue's first line, never glued
+/// onto it: gluing would fuse the partial tail and the new line into
+/// one broken line and lose both.
+#[test]
+fn publishing_terminates_a_partial_claim_tail_before_the_live_queue() {
+    let root = temp_root("maildrop-publish-partial-claim");
+    let child = worker_in(&root, "child");
+    let path = maildrop_path(&child);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let claimed = path.parent().unwrap().join(".claimed-for-publish");
+    fs::write(&claimed, "partial-tail-no-newline").unwrap();
+    fs::write(&path, "live-complete\n").unwrap();
+
+    assert!(keep_undelivered(&claimed, &path));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "partial-tail-no-newline\nlive-complete\n"
+    );
+}
+
+/// The mirror boundary: a live queue whose last line is still partial
+/// keeps that tail exactly as the end of the merged file (the next
+/// drain waits for its newline), with no separator inserted before it
+/// beyond the claim's own terminating newline.
+#[test]
+fn publishing_keeps_a_partial_live_tail_at_the_end_of_the_merged_queue() {
+    let root = temp_root("maildrop-publish-partial-live");
+    let child = worker_in(&root, "child");
+    let path = maildrop_path(&child);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let claimed = path.parent().unwrap().join(".claimed-for-publish");
+    fs::write(&claimed, "old-complete\n").unwrap();
+    fs::write(&path, "live-partial-no-newline").unwrap();
+
+    assert!(keep_undelivered(&claimed, &path));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "old-complete\nlive-partial-no-newline"
+    );
+}
+
+/// Hardening, mirroring `inbox::append_line_path`: publishing must
+/// refuse a symlinked (or otherwise non-regular) queue instead of
+/// following or replacing it. The claim stays on disk, untouched, for
+/// a later pass. Before the fix the rename replaced the symlink with
+/// the claim file, so every assertion here failed.
+#[test]
+fn publishing_refuses_a_symlinked_queue_and_keeps_the_claim() {
+    let root = temp_root("maildrop-publish-symlink");
+    let child = worker_in(&root, "child");
+    let path = maildrop_path(&child);
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    let claimed = dir.join(".claimed-for-publish");
+    fs::write(&claimed, "pending line\n").unwrap();
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, "secret\n").unwrap();
+    std::os::unix::fs::symlink(&victim, &path).unwrap();
+
+    assert!(!keep_undelivered(&claimed, &path));
+    assert_eq!(fs::read_to_string(&claimed).unwrap(), "pending line\n");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "secret\n");
+    assert!(
+        fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the planted symlink is left exactly as found"
+    );
+}
