@@ -11,7 +11,8 @@ use std::cell::RefCell;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bytes one queue may hold before a drain refuses to touch it.
 pub(crate) const MAILDROP_MAX: u64 = 64 << 20;
@@ -127,26 +128,15 @@ pub(crate) fn reclaim_stale_draining(dir: &Path) {
             continue;
         }
         let target = dir.join(base);
-        if fs::symlink_metadata(&target).is_err() {
-            // No live queue: the claim becomes the queue, as before. A
-            // failed rename strands the batch under its claim name
-            // (MSG-01): say so once per claim, not silently every pass.
-            if fs::rename(&claimed, &target).is_err() {
-                warn_once_loss(
-                    &claimed,
-                    "reclaim-rename",
-                    &format!(
-                        "could not reclaim stale claim {}; its messages stay stranded in the claim file",
-                        display_safe(&claimed.display().to_string(), false)
-                    ),
-                );
-            }
-        } else {
-            // A queue appeared after the crash. A rename would overwrite the
-            // messages queued since, so fold the stale claim's lines in
-            // instead; on failure the claim stays on disk for a later pass
-            // (MSG-01: warn once per claim instead of dropping the failure).
-            if !merge_claim(&claimed, &target) {
+        // Publish the stale claim at the queue path. With no live queue
+        // this reserves the path atomically; with one (messages queued
+        // after the crash) the claim folds in *before* those lines -
+        // it predates them - instead of a rename overwriting them. On
+        // failure the claim stays on disk for a later pass (MSG-01:
+        // warn once per claim instead of dropping the failure).
+        let had_target = fs::symlink_metadata(&target).is_ok();
+        if !publish_claim(&claimed, &target) {
+            if had_target {
                 warn_once_loss(
                     &claimed,
                     "reclaim-merge",
@@ -156,44 +146,234 @@ pub(crate) fn reclaim_stale_draining(dir: &Path) {
                         display_safe(&target.display().to_string(), false)
                     ),
                 );
+            } else {
+                warn_once_loss(
+                    &claimed,
+                    "reclaim-rename",
+                    &format!(
+                        "could not reclaim stale claim {}; its messages stay stranded in the claim file",
+                        display_safe(&claimed.display().to_string(), false)
+                    ),
+                );
             }
         }
     }
 }
 
-/// Append a stale claim's bytes to an existing live queue, then drop the
-/// claim. A line boundary is kept: a queue whose last line is still partial
-/// gets the newline its writer had not yet put down, so the first reclaimed
-/// line is not glued onto it. False when the append failed, leaving the claim
-/// in place.
-fn merge_claim(claimed: &Path, target: &Path) -> bool {
-    use std::io::{Read, Seek, Write};
-    let Ok(mut src) = fs::File::open(claimed) else {
+/// Outcome of one merge attempt against an existing live queue.
+enum PublishMerge {
+    /// The merged file replaced the queue; the caller consumes the source.
+    Done,
+    /// The queue or the source is not a regular file, or the merged file
+    /// could not be written: leave the source untouched for a later pass.
+    Refused,
+    /// The queue changed while the merge snapshot was taken (an append
+    /// landed outside the registry lock): retry against the new queue.
+    Changed,
+}
+
+/// Sequence making merged-temp names unique within this process; the pid
+/// in each name makes them unique across processes.
+static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Publish `src` as the queue at `dst`, consuming `src` on success and
+/// leaving it untouched on failure.
+///
+/// `src` holds the older bytes (a drain claim, a requeue remainder, a
+/// stale reclaim claim); `dst` is the live queue, which a sender may
+/// have (re)created after `src` was taken. Publication never renames
+/// `src` itself over `dst`:
+///
+/// - No live queue: `hard_link(src, dst)` reserves the path atomically
+///   - it fails rather than overwriting if a queue appears first -
+///   and the duplicate name `src` is then removed.
+/// - A live queue exists: the two are merged in a fresh temp file as
+///   `src` bytes first, then the live queue's bytes, so the older
+///   claim precedes every append that landed after it, and the merged
+///   file is renamed over the queue only once complete. A `src` whose
+///   last line is still partial is terminated with a newline before
+///   the live queue's first line (senders write each line in a single
+///   `write_all`, so the fresh queue starts with a new line, never a
+///   continuation of the claimed tail); a partial tail of the live
+///   queue stays the tail of the merged file, untouched.
+///
+/// Callers hold the registry lock while publishing, and a sender
+/// appends under the same lock (`send_as`), so the live queue cannot
+/// change under a merge from any `mx` process. The merge still stamps
+/// the queue (inode, length, mtime) before and after its snapshot and
+/// retries when the stamp moved, narrowing the window for a writer
+/// that ignores the lock; it never knowingly overwrites newer bytes.
+///
+/// `dst` is hardened exactly like `inbox::append_line_path`: it is
+/// opened `O_NOFOLLOW|O_NONBLOCK` and the opened inode must be a
+/// regular file, so a planted symlink, FIFO or device at the queue
+/// path is refused - never followed, appended through, or replaced -
+/// and the source is left in place for a later pass.
+pub(crate) fn publish_claim(src: &Path, dst: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(src_meta) = fs::symlink_metadata(src) else {
         return false;
     };
-    let Ok(mut dst) = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(target)
-    else {
-        return false;
-    };
-    let mut needs_newline = false;
-    if dst.metadata().is_ok_and(|m| m.len() > 0)
-        && dst.seek(std::io::SeekFrom::End(-1)).is_ok()
-    {
-        let mut last = [0u8, 1];
-        if dst.read(&mut last).is_ok() && last[0] != b'\n' {
-            needs_newline = true;
+    for _ in 0..4 {
+        // Crash window of a previous publication: the reservation link
+        // landed but the source name was never removed, so `src` and
+        // `dst` are two names for the one published inode (appends
+        // since then went to that same inode, in order). Removing the
+        // source name completes the publication without duplicating it.
+        if src_meta.file_type().is_file()
+            && fs::symlink_metadata(dst).is_ok_and(|dst_meta| {
+                dst_meta.file_type().is_file()
+                    && dst_meta.dev() == src_meta.dev()
+                    && dst_meta.ino() == src_meta.ino()
+            })
+        {
+            let _ = fs::remove_file(src);
+            return true;
+        }
+        // Atomic reservation: `hard_link` fails rather than overwriting
+        // when a queue already sits at `dst`, so this can never destroy
+        // a queue created after `src` was taken.
+        match fs::hard_link(src, dst) {
+            Ok(()) => {
+                let _ = fs::remove_file(src);
+                return true;
+            }
+            Err(_) if fs::symlink_metadata(dst).is_err() => return false,
+            Err(_) => {}
+        }
+        match merge_before_existing(src, dst) {
+            PublishMerge::Done => {
+                let _ = fs::remove_file(src);
+                return true;
+            }
+            PublishMerge::Refused => return false,
+            PublishMerge::Changed => {}
         }
     }
-    let ok = (!needs_newline || dst.write_all(b"\n").is_ok())
-        && std::io::copy(&mut src, &mut dst).is_ok();
-    if ok {
-        let _ = fs::remove_file(claimed);
+    false
+}
+
+/// Merge `src` before the live queue at `dst`: build
+/// `src bytes [+ newline] + dst bytes` in a temp file beside `dst`,
+/// sync it, verify the queue stamp did not move under the snapshot,
+/// then rename it over `dst`. See [`publish_claim`] for the contract.
+fn merge_before_existing(src: &Path, dst: &Path) -> PublishMerge {
+    use std::io::{Read, Seek, Write};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    // `O_NOFOLLOW` (Linux asm-generic value `00400000`) and `O_NONBLOCK`
+    // (`00004000`), as in `inbox::append_line_path`: a swapped-in symlink
+    // fails the open with `ELOOP`, and a FIFO never blocks it before the
+    // `fstat` below can refuse the inode.
+    const O_NOFOLLOW: i32 = 0o400_000;
+    const O_NONBLOCK: i32 = 0o4_000;
+    let Ok(mut dst_file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(dst)
+    else {
+        return if fs::symlink_metadata(dst).is_err() {
+            PublishMerge::Changed
+        } else {
+            PublishMerge::Refused
+        };
+    };
+    let Ok(dst_meta) = dst_file.metadata() else {
+        return PublishMerge::Refused;
+    };
+    if !dst_meta.is_file() {
+        return PublishMerge::Refused;
     }
-    ok
+    let dst_len = dst_meta.len();
+    let dst_stamp = (
+        dst_meta.dev(),
+        dst_meta.ino(),
+        dst_len,
+        dst_meta.mtime_nsec(),
+    );
+    let Ok(mut src_file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(src)
+    else {
+        return PublishMerge::Refused;
+    };
+    let Ok(src_meta) = src_file.metadata() else {
+        return PublishMerge::Refused;
+    };
+    if !src_meta.is_file() {
+        return PublishMerge::Refused;
+    }
+    let src_len = src_meta.len();
+    let mut src_last: Option<u8> = None;
+    if src_len > 0 {
+        let mut last = [0u8; 1];
+        if src_file.seek(std::io::SeekFrom::End(-1)).is_err() || src_file.read(&mut last).is_err() {
+            return PublishMerge::Refused;
+        }
+        src_last = Some(last[0]);
+    }
+    let dst_name = dst
+        .file_name()
+        .map_or_default(|n| n.to_string_lossy().into_owned());
+    let mut tmp_path: Option<PathBuf> = None;
+    let mut out: Option<fs::File> = None;
+    for _ in 0..16 {
+        let seq = PUBLISH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dst.with_file_name(format!(
+            ".{dst_name}.publishing-{}-{seq}",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                out = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return PublishMerge::Refused,
+        }
+    }
+    let (Some(tmp_path), Some(mut out)) = (tmp_path, out) else {
+        return PublishMerge::Refused;
+    };
+    let mut ok = src_file.seek(std::io::SeekFrom::Start(0)).is_ok();
+    if ok {
+        ok = std::io::copy(&mut src_file, &mut out).is_ok();
+    }
+    if ok && src_len > 0 && dst_len > 0 && src_last != Some(b'\n') {
+        ok = out.write_all(b"\n").is_ok();
+    }
+    if ok {
+        ok = dst_file.seek(std::io::SeekFrom::Start(0)).is_ok()
+            && std::io::copy(&mut dst_file, &mut out).is_ok();
+    }
+    if ok {
+        ok = out.sync_all().is_ok();
+    }
+    drop(out);
+    if !ok {
+        let _ = fs::remove_file(&tmp_path);
+        return PublishMerge::Refused;
+    }
+    let unchanged = fs::symlink_metadata(dst).is_ok_and(|meta| {
+        meta.file_type().is_file()
+            && (meta.dev(), meta.ino(), meta.len(), meta.mtime_nsec()) == dst_stamp
+    });
+    if !unchanged {
+        let _ = fs::remove_file(&tmp_path);
+        return PublishMerge::Changed;
+    }
+    match fs::rename(&tmp_path, dst) {
+        Ok(()) => PublishMerge::Done,
+        Err(_) => {
+            let _ = fs::remove_file(&tmp_path);
+            PublishMerge::Refused
+        }
+    }
 }
 
 /// Consume bytes from `file` until (and including) the next newline.
