@@ -8,7 +8,7 @@ use super::*;
 use crate::registry::Worker;
 use crate::worker::Health;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn project(tag: &str) -> crate::util::TempRoot {
     let root = crate::util::TempRoot::new(&format!("inbox-{tag}"));
@@ -61,6 +61,35 @@ fn read_now(root: &Path, worker: &Worker) -> Outcome {
         },
     )
     .unwrap()
+}
+fn read_for_reader_named(root: &Path, worker: &Worker, reader: &str) -> Outcome {
+    read_for_reader(
+        root,
+        worker,
+        &Options {
+            since: None,
+            reset: false,
+            persist: true,
+        },
+        &ReaderKey::named(reader),
+    )
+    .unwrap()
+}
+fn pending_for_reader_named(root: &Path, worker: &Worker, reader: &str) -> PendingRead {
+    read_pending_for_reader(
+        root,
+        worker,
+        &Options {
+            since: None,
+            reset: false,
+            persist: true,
+        },
+        &ReaderKey::named(reader),
+    )
+    .unwrap()
+}
+fn texts(outcome: &Outcome) -> Vec<&str> {
+    outcome.lines.iter().map(|line| line.text.as_str()).collect()
 }
 #[test]
 fn complete_lines_advance_the_cursor_and_partial_lines_wait() {
@@ -472,12 +501,10 @@ fn cursor_encodes_as_opaque_base64() {
 /// saves its advanced cursor before returning, so a second read that loads
 /// after that save sees nothing new. This pins only the sequential half of
 /// the delivery contract (see the module comment in `read.rs`): it is NOT
-/// an exactly-once guarantee for concurrent consumers. The scan runs
-/// lock-free and only the cursor load/save are serialized, so two genuinely
-/// concurrent reads can both load the same cursor and both deliver the
-/// same lines (the documented at-least-once duplicate window), and the
-/// save-before-return window means a caller killed between the save and
-/// acting on the outcome loses those lines unseen. This test serialises
+/// an exactly-once guarantee for concurrent consumers. The legacy wrapper
+/// commits before it returns, so a caller killed between that commit and
+/// acting on the outcome loses those lines unseen; the pending API below
+/// exists for callers that must ack only after delivery. This test serialises
 /// the reads precisely so the sequential assertion stays deterministic.
 #[test]
 fn sequential_reads_do_not_double_deliver() {
@@ -732,3 +759,261 @@ fn append_creates_a_channel_then_appends_to_the_existing_file() {
         "{\"n\":1}\n{\"n\":2}\n"
     );
 }
+
+/// The legacy reader is the historical per-worker cursor file; a named
+/// reader gets its own file, and `resolved` maps a missing caller to the
+/// legacy reader.
+#[test]
+fn legacy_and_resolved_readers_map_to_the_historical_cursor_path() {
+    let root = project("reader-keys");
+    let historical = cursor_path(&root, "w");
+    assert_eq!(
+        cursor_path_for_reader(&root, "w", &ReaderKey::legacy()),
+        historical
+    );
+    assert_eq!(
+        cursor_path_for_reader(&root, "w", &ReaderKey::resolved(None)),
+        historical
+    );
+    assert_eq!(
+        cursor_path_for_reader(&root, "w", &ReaderKey::named("")),
+        historical
+    );
+    let alice = cursor_path_for_reader(&root, "w", &ReaderKey::named("alice"));
+    let bob = cursor_path_for_reader(&root, "w", &ReaderKey::named("bob"));
+    assert_ne!(alice, bob);
+    assert_ne!(alice, historical);
+    assert_eq!(
+        alice,
+        cursor_path_for_reader(&root, "w", &ReaderKey::resolved(Some("alice")))
+    );
+}
+
+/// Regression (comm05): the cursor used to be unique per emitting worker,
+/// so the first of two parents to read consumed the lines for every other
+/// parent. Each named reader now has an independent cursor: both receive
+/// every line once, then independently receive later lines.
+#[test]
+fn two_named_readers_each_receive_every_line_independently() {
+    let root = project("per-reader-sequential");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n");
+    let alice = read_for_reader_named(&root, &w, "alice");
+    assert_eq!(texts(&alice), vec!["{\"n\":1}", "{\"n\":2}", "{\"n\":3}"]);
+    let bob = read_for_reader_named(&root, &w, "bob");
+    assert_eq!(
+        texts(&bob),
+        vec!["{\"n\":1}", "{\"n\":2}", "{\"n\":3}"],
+        "the second reader must not be starved by the first reader's cursor"
+    );
+    assert!(read_for_reader_named(&root, &w, "alice").lines.is_empty());
+    assert!(read_for_reader_named(&root, &w, "bob").lines.is_empty());
+    append(&w, "{\"n\":4}\n");
+    assert_eq!(texts(&read_for_reader_named(&root, &w, "alice")), vec!["{\"n\":4}"]);
+    assert_eq!(texts(&read_for_reader_named(&root, &w, "bob")), vec!["{\"n\":4}"]);
+    // The legacy default reader kept its own historical cursor and has
+    // therefore seen nothing yet.
+    assert_eq!(read_now(&root, &w).lines.len(), 4);
+    assert!(cursor_path_for_reader(&root, "w", &ReaderKey::named("alice")).exists());
+    assert!(cursor_path_for_reader(&root, "w", &ReaderKey::named("bob")).exists());
+}
+
+/// Concurrent reads by the *same* reader are serialized by the
+/// per-(emitter, reader) lock held across scan and save: whichever thread
+/// runs, each line is delivered exactly once across all of them.
+#[test]
+fn concurrent_reads_by_the_same_reader_deliver_each_line_once() {
+    let root = project("per-reader-concurrent");
+    let w = worker(&root, "w");
+    let mut expected = String::new();
+    for n in 0..40 {
+        let _ = writeln!(expected, "{{\"n\":{n}}}");
+    }
+    append(&w, &expected);
+    let outcomes: Vec<Outcome> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| read_for_reader_named(&root, &w, "alice")))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("reader thread"))
+            .collect()
+    });
+    let total: usize = outcomes.iter().map(|outcome| outcome.lines.len()).sum();
+    assert_eq!(total, 40, "no line lost and none delivered twice: {total}");
+    let mut seen: Vec<String> = outcomes
+        .iter()
+        .flat_map(|outcome| outcome.lines.iter().map(|line| line.text.clone()))
+        .collect();
+    seen.sort();
+    let mut want: Vec<String> = (0..40).map(|n| format!("{{\"n\":{n}}}")).collect();
+    want.sort();
+    assert_eq!(seen, want);
+    assert!(read_for_reader_named(&root, &w, "alice").lines.is_empty());
+}
+
+/// Two different readers running concurrently still each receive every
+/// line: their cursor files and locks are distinct.
+#[test]
+fn concurrent_reads_by_two_readers_each_receive_every_line() {
+    let root = project("per-reader-concurrent-two");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n{\"n\":4}\n{\"n\":5}\n");
+    let outcomes: Vec<Outcome> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ["alice", "bob"]
+            .into_iter()
+            .map(|reader| scope.spawn(move || read_for_reader_named(&root, &w, reader)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("reader thread"))
+            .collect()
+    });
+    assert_eq!(outcomes.len(), 2);
+    for outcome in &outcomes {
+        assert_eq!(
+            texts(outcome),
+            vec!["{\"n\":1}", "{\"n\":2}", "{\"n\":3}", "{\"n\":4}", "{\"n\":5}"]
+        );
+    }
+}
+
+/// The pending API saves nothing at scan time. Dropping a pending read
+/// without committing (a crash between delivery and ack) replays its
+/// lines on the next read by the same reader; committing after the
+/// caller has used the lines advances the cursor. There is no
+/// exactly-once promise in either direction.
+#[test]
+fn a_pending_read_saves_nothing_until_commit_and_replays_when_abandoned() {
+    let root = project("pending-commit");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n{\"n\":2}\n");
+    {
+        let pending = pending_for_reader_named(&root, &w, "alice");
+        assert_eq!(texts(&pending.outcome), vec!["{\"n\":1}", "{\"n\":2}"]);
+        // Dropped here without commit: no cursor move may survive.
+    }
+    assert_eq!(
+        read_for_reader_named(&root, &w, "alice").lines.len(),
+        2,
+        "an abandoned pending read must replay"
+    );
+    assert!(read_for_reader_named(&root, &w, "alice").lines.is_empty());
+    append(&w, "{\"n\":3}\n");
+    {
+        let mut pending = pending_for_reader_named(&root, &w, "alice");
+        assert_eq!(texts(&pending.outcome), vec!["{\"n\":3}"]);
+        pending.commit().unwrap();
+        // A second commit has nothing left to save and is a no-op.
+        pending.commit().unwrap();
+    }
+    assert!(read_for_reader_named(&root, &w, "alice").lines.is_empty());
+    // A non-persisting pending read never moves the cursor, commit or not.
+    append(&w, "{\"n\":4}\n");
+    {
+        let mut peek = read_pending_for_reader(
+            &root,
+            &w,
+            &Options {
+                since: None,
+                reset: false,
+                persist: false,
+            },
+            &ReaderKey::named("alice"),
+        )
+        .unwrap();
+        assert_eq!(peek.outcome.lines.len(), 1);
+        peek.commit().unwrap();
+    }
+    assert_eq!(texts(&read_for_reader_named(&root, &w, "alice")), vec!["{\"n\":4}"]);
+}
+
+/// Rotation between two reads of the same reader: the fresh file grows
+/// past the stored offset before the reader polls again, so the old
+/// offset lands on a newline boundary in the *fresh* file and a purely
+/// offset-based reader would silently skip its first lines and lose the
+/// unread tail in `.1`. The persisted generation fingerprint detects the
+/// rename, drains the `.1` tail from the stored offset, then reads the
+/// fresh file from its start (line numbers restart per generation, as
+/// after a truncation).
+#[test]
+fn rotation_between_reads_drains_the_rotated_tail_then_the_fresh_file() {
+    let root = project("per-reader-rotate");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n{\"n\":2}\n");
+    assert_eq!(read_for_reader_named(&root, &w, "alice").lines.len(), 2);
+    append(&w, "{\"n\":3}\n{\"n\":4}\n");
+    rotate_past(&outbox_path(&w), 1);
+    assert!(!outbox_path(&w).exists());
+    let mut rotated = outbox_path(&w).as_os_str().to_owned();
+    rotated.push(".1");
+    assert!(Path::new(&rotated).is_file(), "the rotated generation survives as .1");
+    // Three fresh lines (24 bytes) grow the new file past alice's stored
+    // offset (16 bytes) before she reads again.
+    append(&w, "{\"f\":1}\n{\"f\":2}\n{\"f\":3}\n");
+    let second = read_for_reader_named(&root, &w, "alice");
+    assert_eq!(
+        texts(&second),
+        vec!["{\"n\":3}", "{\"n\":4}", "{\"f\":1}", "{\"f\":2}", "{\"f\":3}"],
+        "{:?}",
+        second.warnings
+    );
+    assert_eq!(
+        second.lines.iter().map(|line| line.number).collect::<Vec<_>>(),
+        vec![3, 4, 1, 2, 3],
+        "the .1 tail keeps its generation's numbers; the fresh file restarts"
+    );
+    assert!(
+        second
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("truncated, cursor reset")),
+        "{:?}",
+        second.warnings
+    );
+    let third = read_for_reader_named(&root, &w, "alice");
+    assert!(third.lines.is_empty(), "{:?}", third.lines);
+    assert!(
+        !third
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("truncated, cursor reset")),
+        "{:?}",
+        third.warnings
+    );
+    // Bob never read the first generation: he has no stored generation to
+    // drain `.1` against, so he reads only the fresh file, from its start.
+    let bob = read_for_reader_named(&root, &w, "bob");
+    assert_eq!(texts(&bob), vec!["{\"f\":1}", "{\"f\":2}", "{\"f\":3}"]);
+}
+
+/// Forgetting a worker removes every reader's cursor file (and its lock
+/// file), not only the legacy default reader's.
+#[test]
+fn remove_cursor_removes_every_reader_cursor_and_lock() {
+    let root = project("per-reader-remove");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n");
+    let _ = read_for_reader_named(&root, &w, "alice");
+    let _ = read_for_reader_named(&root, &w, "bob");
+    let _ = read_now(&root, &w);
+    let with_lock = |cursor: &Path| -> PathBuf {
+        let mut path = cursor.as_os_str().to_owned();
+        path.push(".lock");
+        PathBuf::from(path)
+    };
+    let files = [
+        cursor_path(&root, "w"),
+        cursor_path_for_reader(&root, "w", &ReaderKey::named("alice")),
+        cursor_path_for_reader(&root, "w", &ReaderKey::named("bob")),
+    ];
+    for file in &files {
+        assert!(file.exists(), "{} must exist before removal", file.display());
+    }
+    remove_cursor(&root, "w").unwrap();
+    for file in &files {
+        assert!(!file.exists(), "{} must be removed", file.display());
+        assert!(!with_lock(file).exists(), "{} must be removed", with_lock(file).display());
+    }
+}
+

@@ -11,11 +11,14 @@
 //! on disk for inspection after a forget, predecessor results and all. The
 //! incarnation bound is the persisted cursor instead: at forget time it is
 //! seeded at this file's EOF (`Cursor::forget_incarnation` in `cursor.rs`,
-//! fed by [`outbox_eof`]), so a respawn under the same name and directory
-//! reads an empty inbox and only ever returns lines its own incarnation
-//! appended. The bound is per name+directory: the cursor is keyed by name
-//! under the project root, and a successor in a different directory simply
-//! generation-resets past a stale offset against its own (shorter) file.
+//! fed by [`outbox_eof`]) on the legacy cursor and on every per-reader
+//! cursor already on disk, together with the outbox generation fingerprint,
+//! so a respawn under the same name and directory reads an empty inbox for
+//! every reader who has read before and only ever returns lines its own
+//! incarnation appended. The bound is per name+directory+reader: cursors
+//! are keyed by name under the project root (one file per reader), and a
+//! successor in a different directory simply generation-resets past a
+//! stale offset against its own (shorter) file.
 
 use crate::registry::Worker;
 use crate::util::display_safe;

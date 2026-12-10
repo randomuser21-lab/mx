@@ -33,23 +33,48 @@ mod test_support;
 pub(crate) use append::{append, forget, has_log};
 pub(crate) use drain::drain_maildrops;
 pub(crate) use line::line;
-pub(crate) use paths::{cursor_path, log_path, maildrop_path};
+pub(crate) use paths::{cursor_path, cursor_path_for_reader, log_path, maildrop_path};
 pub(crate) use paths::{log_component, log_path_into_component};
 
-use crate::inbox::{Options, Outcome};
+use crate::inbox::{Options, Outcome, PendingRead, ReaderKey};
 use crate::registry::Worker;
 use std::path::Path;
 
-/// Read the messages delivered to this worker since the cursor. The same
-/// contract as [`crate::inbox::read`] over the message log: complete lines
-/// only, a malformed line survives as `"json":null`, an absent file is an
-/// empty read rather than an error, and `persist` moves the stored cursor
-/// under the project lock.
+/// Read the messages delivered to this worker since the legacy reader's
+/// cursor. Compatibility wrapper over [`read_for_reader`] with
+/// `ReaderKey::legacy()` (the historical `<stem>.messages.cursor` file);
+/// same contract as [`crate::inbox::read`] over the message log: complete
+/// lines only, a malformed line survives as `"json":null`, an absent file
+/// is an empty read rather than an error, and it commits before returning.
 pub(crate) fn read(root: &Path, worker: &Worker, options: &Options) -> Result<Outcome, String> {
-    crate::inbox::read_channel(
+    read_for_reader(root, worker, options, &ReaderKey::legacy())
+}
+
+/// Read since one named reader's own message-log cursor, committing
+/// before returning. Readers are independent of each other and of the
+/// inbox cursors; concurrent reads by the same reader do not duplicate.
+pub(crate) fn read_for_reader(
+    root: &Path,
+    worker: &Worker,
+    options: &Options,
+    reader: &ReaderKey,
+) -> Result<Outcome, String> {
+    Ok(read_pending_for_reader(root, worker, options, reader)?.finish())
+}
+
+/// Scan since one named reader's cursor without saving: deliver the
+/// outcome first, then `commit()` the returned pending read (the
+/// ack-after-delivery API of `crate::inbox::read_channel_pending`).
+pub(crate) fn read_pending_for_reader(
+    root: &Path,
+    worker: &Worker,
+    options: &Options,
+    reader: &ReaderKey,
+) -> Result<PendingRead, String> {
+    crate::inbox::read_channel_pending(
         root,
         &log_path(root, &worker.name),
-        &cursor_path(root, &worker.name),
+        &cursor_path_for_reader(root, &worker.name, reader),
         "messages",
         options,
     )
@@ -230,5 +255,73 @@ mod tests {
             "{:?}",
             outcome.warnings
         );
+    }
+
+    #[test]
+    fn two_named_readers_read_the_log_independently() {
+        let root = temp_root("per-reader");
+        let w = sample("kid");
+        append_two(&root, "kid");
+        let options = Options {
+            since: None,
+            reset: false,
+            persist: true,
+        };
+        let alice = read_for_reader(&root, &w, &options, &crate::inbox::ReaderKey::named("alice"))
+            .unwrap();
+        assert_eq!(alice.lines.len(), 2);
+        let bob = read_for_reader(&root, &w, &options, &crate::inbox::ReaderKey::named("bob"))
+            .unwrap();
+        assert_eq!(
+            bob.lines.len(),
+            2,
+            "the second named reader must not be starved by the first reader's cursor"
+        );
+        let again = read_for_reader(&root, &w, &options, &crate::inbox::ReaderKey::named("alice"))
+            .unwrap();
+        assert!(again.lines.is_empty());
+    }
+
+    #[test]
+    fn a_rotated_log_drains_its_unread_tail_before_the_fresh_lines() {
+        let root = temp_root("per-reader-rotate");
+        let w = sample("kid");
+        append_two(&root, "kid");
+        let options = Options {
+            since: None,
+            reset: false,
+            persist: true,
+        };
+        let reader = crate::inbox::ReaderKey::named("alice");
+        let first = read_for_reader(&root, &w, &options, &reader).unwrap();
+        assert_eq!(first.lines.len(), 2);
+        append(&root, "kid", "lead", "third").unwrap();
+        // Rotate exactly as `rotate_past` does between this reader's polls.
+        let log = log_path(&root, "kid");
+        let mut rotated = log.as_os_str().to_owned();
+        rotated.push(".1");
+        fs::rename(&log, std::path::PathBuf::from(rotated)).unwrap();
+        append(&root, "kid", "lead", "fourth").unwrap();
+        append(&root, "kid", "lead", "fifth").unwrap();
+        append(&root, "kid", "lead", "sixth").unwrap();
+        let outcome = read_for_reader(&root, &w, &options, &reader).unwrap();
+        let texts: Vec<String> = outcome
+            .lines
+            .iter()
+            .map(|line| fields(line)["text"].clone())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "\"third\"".to_string(),
+                "\"fourth\"".to_string(),
+                "\"fifth\"".to_string(),
+                "\"sixth\"".to_string()
+            ],
+            "{:?}",
+            outcome.warnings
+        );
+        let again = read_for_reader(&root, &w, &options, &reader).unwrap();
+        assert!(again.lines.is_empty(), "{:?}", again.lines);
     }
 }
