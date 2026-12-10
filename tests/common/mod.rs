@@ -74,7 +74,13 @@ pub(crate) fn scrub_worker_env(command: &mut Command) {
 /// `MX_FAKE_PANE`, `MX_FAKE_ALT`, `MX_FAKE_CMD`, `MX_FAKE_ACTIVITY`,
 /// `MX_FAKE_TMUX_VERSION`, `MX_FAKE_CLIENT_TTY`, and the new
 /// `MX_FAKE_LIST_PANES_TRUNCATED` (four-column sweep emits the session
-/// column only). Unknown verbs exit 1 like real tmux.
+/// column only). Pane ids: every session gets a stable `%N` pane id in
+/// list-panes formats asking for `pane_id` (`session<TAB>%N<TAB>dead` for a
+/// sweep, `%N<TAB>dead` for a targeted pane; `%0`/dead=1 when absent), a new
+/// id is assigned on new-session and respawn-pane and dropped on
+/// kill-session, and `-t %N` targets resolve back to their session. The
+/// assign/respawn churn is how a restart between locate and send is faked.
+/// Unknown verbs exit 1 like real tmux.
 const FAKE_TMUX_SCRIPT: &str = r#"#!/bin/sh
 # Byte-wise operations everywhere: pattern removals and printf precision
 # then agree on one byte per step, so multibyte argv survives quoting intact.
@@ -122,6 +128,25 @@ if [ ! -f "$state" ]; then
     : > "$state"
   fi
 fi
+pane_ids_file="$state.pane-ids"
+pane_id_counter_file="$fake_dir/pane-id-counter"
+assign_pane_id() {
+  apid_name=$1
+  apid_next=0
+  if [ -f "$pane_id_counter_file" ]; then apid_next=$(cat "$pane_id_counter_file"); fi
+  case $apid_next in ''|*[!0-9]*) apid_next=0 ;; esac
+  apid_next=$((apid_next + 1))
+  printf '%s\n' "$apid_next" > "$pane_id_counter_file"
+  awk -v n="$apid_name" '$1 != n' "$pane_ids_file" > "$pane_ids_file.tmp.$$" 2>/dev/null || true
+  mv "$pane_ids_file.tmp.$$" "$pane_ids_file" 2>/dev/null || true
+  printf '%s\t%%%s\n' "$apid_name" "$apid_next" >> "$pane_ids_file"
+}
+pane_id_for() {
+  awk -F '\t' -v want="$1" '$1 == want { print $2; exit }' "$pane_ids_file" 2>/dev/null
+}
+session_for_pane_id() {
+  awk -F '\t' -v want="$1" '$2 == want { print $1; exit }' "$pane_ids_file" 2>/dev/null
+}
 reboot_file="$fake_dir/reboot-socket-gone-$key"
 
 nl='
@@ -233,6 +258,12 @@ target_session() {
   done
   found_target=${found_target#=}
   found_target=${found_target%%:*}
+  case $found_target in
+    %*)
+      ts_resolved=$(session_for_pane_id "$found_target")
+      if [ -n "$ts_resolved" ]; then found_target=$ts_resolved; fi
+      ;;
+  esac
 }
 
 session_exists() {
@@ -295,6 +326,7 @@ case $verb in
       exit 1
     fi
     printf '%s\n' "$name" >> "$state"
+    assign_pane_id "$name"
     if [ -n "${MX_FAKE_TMUX_REBOOT:-}" ]; then touch "$reboot_file"; fi
     exit 0
     ;;
@@ -321,6 +353,23 @@ case $verb in
       *) truncated=1 ;;
     esac
     case $format in
+      *pane_id*)
+        if [ -n "$list_target" ]; then
+          pid=$(pane_id_for "$list_target")
+          if [ -z "$pid" ] && session_exists "$list_target"; then
+            assign_pane_id "$list_target"
+            pid=$(pane_id_for "$list_target")
+          fi
+          if [ -n "$pid" ]; then printf '%s\t%s\n' "$pid" "$dead_val"; else printf '%%0\t1\n'; fi
+        else
+          while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            pid=$(pane_id_for "$s")
+            if [ -z "$pid" ]; then assign_pane_id "$s"; pid=$(pane_id_for "$s"); fi
+            printf '%s\t%s\t%s\n' "$s" "$pid" "$dead_val"
+          done < "$state"
+        fi
+        ;;
       *pane_tty*)
         if [ -n "$list_target" ]; then
           printf '%s\n' "$list_target" > "$fake_dir/.pane-list-$$"
@@ -475,11 +524,14 @@ case $verb in
     fi
     grep -vxF -- "$found_target" "$state" > "$state.tmp.$$" 2>/dev/null || true
     mv "$state.tmp.$$" "$state"
+    awk -v n="$found_target" '$1 != n' "$pane_ids_file" > "$pane_ids_file.tmp.$$" 2>/dev/null || true
+    mv "$pane_ids_file.tmp.$$" "$pane_ids_file" 2>/dev/null || true
     exit 0
     ;;
   kill-server)
     fake_fail KILL_SERVER "fake tmux: kill-server failed"
     : > "$state"
+    : > "$pane_ids_file"
     exit 0
     ;;
   respawn-pane)
@@ -489,6 +541,7 @@ case $verb in
       printf "can't find session: %s\n" "$found_target" >&2
       exit 1
     fi
+    assign_pane_id "$found_target"
     exit 0
     ;;
   set-option|set-environment|bind-key|switch-client|attach-session)
