@@ -17,6 +17,16 @@ pub(crate) fn resolved_caller(root: &Path) -> Caller {
     crate::worker::resolve_caller(root)
 }
 
+/// True when the resolved caller carries a restricted tool policy (the
+/// orchestrator and every unrestricted worker do not). The spawn surface
+/// uses it to filter `--no-approve`: a restricted caller, spawn-only
+/// included, holds `spawn_worker` but no approve power, so it cannot waive
+/// a project's `general.default_approve`; an unrestricted caller can,
+/// which matches the `approve` verb passing the same gate for them.
+pub(crate) fn caller_is_restricted(root: &Path, caller: &Caller) -> bool {
+    !crate::worker::policy_for_caller(root, caller).is_unrestricted()
+}
+
 /// The claimed caller name for legacy consumers that have not migrated to
 /// [`Caller`] yet (feedback prune, channel scoping, the send log). A pane
 /// without a record returns `Some("")`: present enough that `is_some()`

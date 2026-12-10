@@ -2,7 +2,7 @@
 //! one or a whole batch, and launching a pending one recorded by `--approve`.
 
 use super::lifecycle::enter_agent;
-use super::policy::{caller_parent, enforce_worker_policy_for};
+use super::policy::{caller_is_restricted, caller_parent, enforce_worker_policy_for};
 use super::{unknown_option, ArgCursor};
 use crate::config::Config;
 use crate::log;
@@ -25,6 +25,11 @@ pub(crate) fn cmd_spawn(
     let caller = worker::resolve_caller(root);
     let parent_of_caller = caller_parent(root, &caller);
     enforce_worker_policy_for(root, "spawn", args, &caller, parent_of_caller.as_deref())?;
+    // A restricted caller may spawn, but its `--no-approve` is filtered
+    // below: it cannot waive `general.default_approve` the way bypassing
+    // the flag would on the orchestrator's own spawn.
+    let caller_restricted = caller_is_restricted(root, &caller);
+    let mut no_approve_filtered = false;
     let mut name = None;
     let mut harness = None;
     let mut task = None;
@@ -74,7 +79,15 @@ pub(crate) fn cmd_spawn(
                 approve = Some(true);
             }
             "--no-approve" => {
-                approve = Some(false);
+                if caller_restricted {
+                    // Filtered, not refused: leave `approve` untouched so
+                    // the config default (or an explicit `--approve`)
+                    // decides, exactly as MCP `spawn_worker` records the
+                    // same caller. The warning after parsing names it.
+                    no_approve_filtered = true;
+                } else {
+                    approve = Some(false);
+                }
             }
             "--approve-timeout" => {
                 let raw = cursor.flag_value("--approve-timeout needs seconds")?;
@@ -124,6 +137,13 @@ pub(crate) fn cmd_spawn(
                 }
             }
         }
+    }
+    if no_approve_filtered {
+        log::warning(
+            "spawn",
+            "--no-approve ignored for a restricted caller: \
+             general.default_approve applies and the worker stays pending approval",
+        );
     }
     let task = task.unwrap_or_default();
     let name = name.unwrap_or_else(worker::generate_name);
@@ -394,7 +414,14 @@ pub(crate) fn cmd_spawn_team(
         memory_mb: memory_budget.or(spec_budget.memory_mb),
         settle_secs: settle_secs.unwrap_or(spec_budget.settle_secs),
     };
-    let requests = spec.requests(Some(parent.as_str()), &cfg.general.default_harness);
+    let mut requests = spec.requests(Some(parent.as_str()), &cfg.general.default_harness);
+    // Parity with single `spawn` (and MCP `spawn_team`): `TeamSpec::requests`
+    // leaves `pending` at the `SpawnRequest` default (`false`), so every
+    // member would launch under `general.default_approve = true` unless the
+    // surface applies the config here. There is no team `--no-approve`.
+    for request in &mut requests {
+        request.pending = cfg.general.default_approve;
+    }
     let team = worker::spawn_team(root, cfg, tmux, requests, budget)?;
     println!("{}", team.to_json());
     for spawned in &team.created {
