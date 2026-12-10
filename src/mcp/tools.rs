@@ -141,6 +141,15 @@ impl Server {
         for request in &mut requests {
             request.pending = self.cfg.general.default_approve;
         }
+        // Streaming orders running members by slot and settle; pending
+        // records hold neither and never settle, so a streamed pending
+        // team would stall on the settle wait and defer its tail. With
+        // approval pending, recording every member at once is the spawn.
+        let budget = if self.cfg.general.default_approve {
+            worker::StreamBudget::default()
+        } else {
+            budget
+        };
         let team = worker::spawn_team(&self.root, &self.cfg, &self.tmux, requests, budget)?;
         Ok(team.to_json())
     }

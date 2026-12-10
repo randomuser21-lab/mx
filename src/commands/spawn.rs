@@ -422,6 +422,14 @@ pub(crate) fn cmd_spawn_team(
     for request in &mut requests {
         request.pending = cfg.general.default_approve;
     }
+    // Same streaming caveat as MCP `spawn_team`: pending records hold no
+    // in-flight slot and never settle, so keep none of the budget when
+    // every member is only being recorded for approval.
+    let budget = if cfg.general.default_approve {
+        worker::StreamBudget::default()
+    } else {
+        budget
+    };
     let team = worker::spawn_team(root, cfg, tmux, requests, budget)?;
     println!("{}", team.to_json());
     for spawned in &team.created {
