@@ -142,9 +142,19 @@ mod tests {
         let w = sample("kid");
         // Leave a cursor behind too.
         let _ = read_now(&root, &w).lines;
+        let named_cursor = crate::messages::paths::cursor_path_for_reader(
+            &root,
+            "kid",
+            &crate::inbox::ReaderKey::named("alice"),
+        );
+        fs::write(&named_cursor, "{}\n").unwrap();
         forget(&root, "kid").unwrap();
         assert!(!log_path(&root, "kid").exists());
         assert!(!cursor_path(&root, "kid").exists());
+        assert!(
+            !named_cursor.exists(),
+            "forget must remove per-reader message cursors too"
+        );
         // Absent files are fine: kill --forget must always clean up.
         forget(&root, "kid").unwrap();
     }

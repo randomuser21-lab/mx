@@ -231,4 +231,72 @@ mod tests {
             outcome.warnings
         );
     }
+
+    #[test]
+    fn two_named_readers_read_the_log_independently() {
+        let root = temp_root("per-reader");
+        let w = sample("kid");
+        append_two(&root, "kid");
+        let options = Options {
+            since: None,
+            reset: false,
+            persist: true,
+        };
+        let alice = read_for_reader(&root, &w, &options, &crate::inbox::ReaderKey::named("alice"))
+            .unwrap();
+        assert_eq!(alice.lines.len(), 2);
+        let bob = read_for_reader(&root, &w, &options, &crate::inbox::ReaderKey::named("bob"))
+            .unwrap();
+        assert_eq!(
+            bob.lines.len(),
+            2,
+            "the second named reader must not be starved by the first reader's cursor"
+        );
+        let again = read_for_reader(&root, &w, &options, &crate::inbox::ReaderKey::named("alice"))
+            .unwrap();
+        assert!(again.lines.is_empty());
+    }
+
+    #[test]
+    fn a_rotated_log_drains_its_unread_tail_before_the_fresh_lines() {
+        let root = temp_root("per-reader-rotate");
+        let w = sample("kid");
+        append_two(&root, "kid");
+        let options = Options {
+            since: None,
+            reset: false,
+            persist: true,
+        };
+        let reader = crate::inbox::ReaderKey::named("alice");
+        let first = read_for_reader(&root, &w, &options, &reader).unwrap();
+        assert_eq!(first.lines.len(), 2);
+        append(&root, "kid", "lead", "third").unwrap();
+        // Rotate exactly as `rotate_past` does between this reader's polls.
+        let log = log_path(&root, "kid");
+        let mut rotated = log.as_os_str().to_owned();
+        rotated.push(".1");
+        fs::rename(&log, std::path::PathBuf::from(rotated)).unwrap();
+        append(&root, "kid", "lead", "fourth").unwrap();
+        append(&root, "kid", "lead", "fifth").unwrap();
+        append(&root, "kid", "lead", "sixth").unwrap();
+        let outcome = read_for_reader(&root, &w, &options, &reader).unwrap();
+        let texts: Vec<String> = outcome
+            .lines
+            .iter()
+            .map(|line| fields(line)["text"].clone())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "\"third\"".to_string(),
+                "\"fourth\"".to_string(),
+                "\"fifth\"".to_string(),
+                "\"sixth\"".to_string()
+            ],
+            "{:?}",
+            outcome.warnings
+        );
+        let again = read_for_reader(&root, &w, &options, &reader).unwrap();
+        assert!(again.lines.is_empty(), "{:?}", again.lines);
+    }
 }
