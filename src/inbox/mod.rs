@@ -40,17 +40,12 @@ mod read;
 mod tests;
 
 pub(crate) use append::append_line;
-pub(crate) use cursor::{
-    cursor_path, cursor_path_for_reader, gc_cursors, remove_cursor, remove_cursor_for_reader,
-    Cursor, ReaderKey,
-};
+pub(crate) use cursor::{cursor_path_for_reader, gc_cursors, remove_cursor, Cursor, ReaderKey};
 pub(crate) use line::{result_line, InboxLine, Options, Outcome, ResultLine};
 pub(crate) use path::{has_outbox, outbox_path};
-pub(crate) use read::{read, PendingRead};
+pub(crate) use read::PendingRead;
 
 pub(crate) use append::{append_line_path, rotate_past};
 pub(crate) use line::MAX_ARTIFACT;
 pub(crate) use path::outbox_path_into_buf;
-pub(crate) use read::{
-    read_channel, read_channel_pending, read_for_reader, read_pending_for_reader,
-};
+pub(crate) use read::{read_channel_pending, read_pending_for_reader};
