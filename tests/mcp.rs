@@ -446,3 +446,90 @@ fn mcp_spawn_worker_honours_default_approve_like_cli_spawn() {
     assert!(!sessions.contains("mx-cli-kid"), "{sessions}");
     assert!(!sessions.contains("mx-mcp-kid"), "{sessions}");
 }
+/// S4/T6: `read_worker` with `inbox: true` keys its cursor by the resolved
+/// MCP caller. root and kid are both ancestors of grand, so each gets
+/// grand's report once; on the old shared cursor the first committed read
+/// consumed it for the second caller. At-least-once per reader: a repeat
+/// read by the same caller after commit returns no duplicate.
+#[test]
+fn mcp_read_worker_inbox_two_parents_read_independently() {
+    let p = Project::new("mcp-inbox-two-readers");
+    write_config(&p.dir);
+    spawn_scope_tree(&p);
+    outbox_append(&p, "grand", "{\"who\":\"grand\",\"n\":1}\n");
+
+    let (ok, out, err) = read_worker_call(&p, "root", "", "grand", ",\"inbox\":true");
+    assert!(ok, "{err}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("\\\"who\\\":\\\"grand\\\""), "{out}");
+    assert!(out.contains("\\\"n\\\":1"), "{out}");
+
+    // The second parent still gets the same report.
+    let (ok, out, err) = read_worker_call(&p, "kid", "root", "grand", ",\"inbox\":true");
+    assert!(ok, "{err}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("\\\"who\\\":\\\"grand\\\""), "{out}");
+    assert!(out.contains("\\\"n\\\":1"), "{out}");
+
+    // Neither caller receives a duplicate after committing its own read.
+    for (who, parent) in [("kid", "root"), ("root", "")] {
+        let (ok, out, err) = read_worker_call(&p, who, parent, "grand", ",\"inbox\":true");
+        assert!(ok, "{err}");
+        assert!(out.contains("\"isError\":false"), "{out}");
+        assert!(!out.contains("\\\"who\\\":\\\"grand\\\""), "{out}");
+    }
+
+    // A later report reaches each caller once, independently.
+    outbox_append(&p, "grand", "{\"who\":\"grand\",\"n\":2}\n");
+    for (who, parent) in [("kid", "root"), ("root", "")] {
+        let (ok, out, err) = read_worker_call(&p, who, parent, "grand", ",\"inbox\":true");
+        assert!(ok, "{err}");
+        assert!(out.contains("\"isError\":false"), "{out}");
+        assert!(out.contains("\\\"n\\\":2"), "{out}");
+        assert!(!out.contains("\\\"n\\\":1"), "{out}");
+    }
+}
+
+/// S4/T6, messages twin: `read_worker` with `messages: true` uses the same
+/// per-caller cursor, so root's committed read does not consume grand's
+/// message log for kid.
+#[test]
+fn mcp_read_worker_messages_two_parents_read_independently() {
+    let p = Project::new("mcp-messages-two-readers");
+    write_config(&p.dir);
+    spawn_scope_tree(&p);
+    for text in ["first note", "second note"] {
+        let (ok, _, err) = p.run(&["worker", "send", "grand", text]);
+        assert!(ok, "{err}");
+    }
+
+    let (ok, out, err) = read_worker_call(&p, "root", "", "grand", ",\"messages\":true");
+    assert!(ok, "{err}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("first note"), "{out}");
+    assert!(out.contains("second note"), "{out}");
+
+    // On the old shared cursor this second parent got nothing.
+    let (ok, out, err) = read_worker_call(&p, "kid", "root", "grand", ",\"messages\":true");
+    assert!(ok, "{err}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("first note"), "{out}");
+    assert!(out.contains("second note"), "{out}");
+
+    // A committed caller is not handed the same messages again.
+    let (ok, out, err) = read_worker_call(&p, "kid", "root", "grand", ",\"messages\":true");
+    assert!(ok, "{err}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(!out.contains("first note"), "{out}");
+
+    // A later message reaches each caller once, independently.
+    let (ok, _, err) = p.run(&["worker", "send", "grand", "third note"]);
+    assert!(ok, "{err}");
+    for (who, parent) in [("kid", "root"), ("root", "")] {
+        let (ok, out, err) = read_worker_call(&p, who, parent, "grand", ",\"messages\":true");
+        assert!(ok, "{err}");
+        assert!(out.contains("\"isError\":false"), "{out}");
+        assert!(out.contains("third note"), "{out}");
+        assert!(!out.contains("first note"), "{out}");
+    }
+}
