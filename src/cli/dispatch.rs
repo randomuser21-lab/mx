@@ -281,7 +281,12 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
                 ))
             } else {
                 // Codex does not pass the worker environment to MCP children,
-                // so the spawn site states the parent explicitly.
+                // so the spawn site states the parent explicitly. Either
+                // way `--parent` is only the claimed parent: `Server`
+                // keeps it as a cross-check and `message_parent` targets
+                // the caller's record parent (T2), so a forged flag is
+                // rejected by name at send time rather than obeyed — and
+                // rather than dropped when no `--self` accompanies it.
                 let opt = |flag: &str| {
                     tail.iter()
                         .position(|a| a == flag)
@@ -296,7 +301,12 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
                         &self_name,
                         opt("--parent").unwrap_or_default(),
                     )?,
-                    None => mcp::Server::new(root, cfg, tmux),
+                    None => match opt("--parent") {
+                        Some(claimed_parent) => {
+                            mcp::Server::new_with_claimed_parent(root, cfg, tmux, claimed_parent)
+                        }
+                        None => mcp::Server::new(root, cfg, tmux),
+                    },
                 };
                 server.run()?;
                 Ok(0)
