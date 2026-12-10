@@ -238,10 +238,14 @@ impl Server {
         let mut a = find(&self.root, &name)?;
         // `inbox: true` reads the structured reports a worker
         // appended to its OUTBOX.jsonl instead of its terminal. Only
-        // complete new lines come back, and the cursor advances, so a
-        // parent that calls this twice cannot see the same report
-        // twice. A worker with no outbox is an empty read, not an
-        // error: it simply never reported.
+        // complete new lines come back, and the resolved caller's own
+        // cursor advances only after the report has been built for
+        // delivery (see `read_channel`), so two parents advance
+        // independently and one committed caller is not handed the same
+        // report again. Delivery is at-least-once, never exactly-once:
+        // a crash between building the reply and committing replays the
+        // lines for that caller. A worker with no outbox is an empty
+        // read, not an error: it simply never reported.
         let inbox_flag = optional_bool_arg(args, "inbox")?.unwrap_or(false);
         let messages_flag = optional_bool_arg(args, "messages")?.unwrap_or(false);
         if inbox_flag && messages_flag {
@@ -320,6 +324,10 @@ impl Server {
     /// one cursor-disciplined channel of the worker and format the report.
     /// The two channels differ only in reader, log tag and path label;
     /// the output strings must stay byte-identical to the old branches.
+    /// Delivery is at-least-once, never exactly-once: the pending read is
+    /// keyed by the resolved MCP caller and committed only after both
+    /// reply strings have been fully built, so a crash before the
+    /// commit replays the lines for that caller on its next read.
     pub(super) fn read_channel(
         &self,
         args: Option<&[(String, Value)]>,
@@ -349,23 +357,34 @@ impl Server {
             // position, or the parent would skip reports.
             persist: since.is_none(),
         };
-        let (outcome, tag, label) = if inbox {
+        // Key the cursor by the resolved MCP caller alone
+        // (`self.caller`, record-backed via `effective_worker_name`):
+        // two parents reading the same worker advance independently.
+        // Never fall back to a forgeable `MX_AGENT` environment read
+        // here when a resolved caller exists -- and when none does
+        // (orchestrator, pane without a record, no claim) `resolved`
+        // maps `None` to the legacy per-worker cursor, as before.
+        let reader = crate::inbox::ReaderKey::resolved(
+            self.caller.effective_worker_name(&self.root).as_deref(),
+        );
+        let (mut pending, tag, label) = if inbox {
             (
-                crate::inbox::read(&self.root, a, &options)?,
+                crate::inbox::read_pending_for_reader(&self.root, a, &options, &reader)?,
                 "mcp inbox",
                 "Outbox",
             )
         } else {
             (
-                crate::messages::read(&self.root, a, &options)?,
+                crate::messages::read_pending_for_reader(&self.root, a, &options, &reader)?,
                 "mcp messages",
                 "Messages",
             )
         };
-        for warning in &outcome.warnings {
+        for warning in &pending.outcome.warnings {
             crate::log::warning(tag, warning);
         }
-        let cursor_json = outcome
+        let cursor_json = pending
+            .outcome
             .cursor
             .clone()
             .map_or_else(|| "null".to_string(), |c| registry::json_string(&c));
@@ -378,16 +397,33 @@ impl Server {
             registry::json_string(&a.task),
             registry::json_string(channel),
             cursor_json,
-            outcome.lines_json()
+            pending.outcome.lines_json()
         );
         let text = format!(
             "{}\n{}: {}\nCursor: {}\n\n{}",
             worker_header(&a.name, &a.harness, a.status_label(), &a.task),
             label,
-            crate::util::display_safe(&outcome.path.display().to_string(), false),
-            outcome.cursor.clone().unwrap_or_else(|| "null".to_string()),
-            outcome.lines_json()
+            crate::util::display_safe(&pending.outcome.path.display().to_string(), false),
+            pending
+                .outcome
+                .cursor
+                .clone()
+                .unwrap_or_else(|| "null".to_string()),
+            pending.outcome.lines_json()
         );
+        // Delivery first: both reply strings are fully built above, so
+        // only now commit this caller's cursor. A commit failure
+        // degrades to a warning (the lines replay next read by this
+        // caller) instead of hiding a report that was handed back.
+        if let Err(e) = pending.commit() {
+            crate::log::warning(
+                tag,
+                &format!(
+                    "cursor not saved: {}",
+                    crate::util::display_safe(&e, false)
+                ),
+            );
+        }
         Ok((text, Some(structured)))
     }
 }
