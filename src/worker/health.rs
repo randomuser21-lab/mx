@@ -65,6 +65,78 @@ impl Health {
     }
 }
 
+/// What a supervisor should do next with one worker, as reported by the
+/// MCP `list_workers` tool (both views). Computed server-side so a caller
+/// never has to re-derive it from status/health/idle combinations.
+///
+/// Presentation only, like [`Health`]: it never writes back into `status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attention {
+    /// Nothing to do: paused, killed, denied, exited or an unknown status.
+    None,
+    /// Still working (including an idle `running` worker surfaced as
+    /// `waiting`, and a `stalled` pane): wait for it to settle.
+    Wait,
+    /// Settled `done`/`error`: read its result from the inbox. The pure
+    /// rule deliberately does not probe the outbox file (no IO, see
+    /// [`attention_for`]); the record's own `has_outbox` field, emitted
+    /// next to `attention`, says whether an outbox file exists.
+    ReadInbox,
+    /// `pending` approval: someone must approve (or deny) it first.
+    ApproveNeeded,
+    /// The pane tail named a cause the harness will not recover from
+    /// ([`Health::Error`]): a human must intervene.
+    HumanNeeded,
+}
+
+impl Attention {
+    /// The word `list_workers` reports.
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Attention::None => "none",
+            Attention::Wait => "wait",
+            Attention::ReadInbox => "read_inbox",
+            Attention::ApproveNeeded => "approve_needed",
+            Attention::HumanNeeded => "human_needed",
+        }
+    }
+}
+
+/// The [`Attention`] for one worker, from the fields already on the record
+/// after a refresh: raw `status`, the derived `idle` label, and `health`.
+///
+/// Pure and IO-free by contract: it reads no file, tmux or clock, so it is
+/// unit-testable on a hand-built record. That is why settled `done`/`error`
+/// map to [`Attention::ReadInbox`] unconditionally (the simpler documented
+/// rule) instead of probing for an outbox: `has_outbox` is emitted
+/// separately for callers that want to confirm a file is there.
+///
+/// Priority, highest first (exactly one value is reported):
+/// 1. `pending` -> `approve_needed` (nothing has launched to wait on);
+/// 2. [`Health::Error`] -> `human_needed` (a diagnosed cause beats every
+///    status reading, including a settled `error` the retry budget gave up
+///    on, which carries both);
+/// 3. settled `done`/`error` -> `read_inbox`;
+/// 4. `running`/`waiting` by [`Worker::status_label`] (so an idle-derived
+///    `waiting` counts, and a merely `stalled` pane stays `wait` rather
+///    than escalating: only a diagnosed error escalates);
+/// 5. anything else (`paused`/`killed`/`denied`/`exited`/unknown) -> `none`.
+pub(crate) fn attention_for(worker: &Worker) -> Attention {
+    if &*worker.status == "pending" {
+        return Attention::ApproveNeeded;
+    }
+    if matches!(worker.health, Health::Error(_)) {
+        return Attention::HumanNeeded;
+    }
+    if &*worker.status == "done" || &*worker.status == "error" {
+        return Attention::ReadInbox;
+    }
+    match worker.status_label() {
+        "running" | "waiting" => Attention::Wait,
+        _ => Attention::None,
+    }
+}
+
 /// One pane as the liveness rules see it, taken from the single
 /// `list-panes -a` snapshot. Indexing panes by session keeps the per-worker
 /// pass a hash hit instead of a rescan of every pane on the server.
@@ -263,6 +335,48 @@ mod tests {
         // A non-running worker is never idle-derived.
         w.status = "done".into();
         assert!(!is_idle(&w, 100, now));
+    }
+
+    #[test]
+    fn attention_maps_each_status_and_health_without_io() {
+        let mut w = worker("a", "", "");
+        // Running and waiting (including idle-derived waiting and a merely
+        // stalled pane) are all "wait": only a diagnosed error escalates.
+        assert_eq!(attention_for(&w), Attention::Wait);
+        w.status = "waiting".into();
+        assert_eq!(attention_for(&w), Attention::Wait);
+        w.status = "running".into();
+        w.idle = true; // status_label() now reads "waiting"
+        assert_eq!(attention_for(&w), Attention::Wait);
+        w.idle = false;
+        w.health = Health::Stalled;
+        assert_eq!(attention_for(&w), Attention::Wait);
+        // Priority 2: a diagnosed pane error needs a human, whatever the
+        // (non-pending) status.
+        w.health = Health::Error("boom".into());
+        assert_eq!(attention_for(&w), Attention::HumanNeeded);
+        w.status = "done".into();
+        assert_eq!(attention_for(&w), Attention::HumanNeeded);
+        // Priority 1 beats even a health error.
+        w.status = "pending".into();
+        assert_eq!(attention_for(&w), Attention::ApproveNeeded);
+        // Priority 3: settled done/error read the inbox (no outbox probe).
+        w.health = Health::Ok;
+        w.status = "done".into();
+        assert_eq!(attention_for(&w), Attention::ReadInbox);
+        w.status = "error".into();
+        assert_eq!(attention_for(&w), Attention::ReadInbox);
+        // Priority 5: every other status is nothing to do.
+        for status in ["paused", "killed", "denied", "exited"] {
+            w.status = status.into();
+            assert_eq!(attention_for(&w), Attention::None, "{status}");
+        }
+        // The reported words are the wire vocabulary.
+        assert_eq!(Attention::ApproveNeeded.as_str(), "approve_needed");
+        assert_eq!(Attention::HumanNeeded.as_str(), "human_needed");
+        assert_eq!(Attention::ReadInbox.as_str(), "read_inbox");
+        assert_eq!(Attention::Wait.as_str(), "wait");
+        assert_eq!(Attention::None.as_str(), "none");
     }
 
     #[test]

@@ -129,3 +129,86 @@ pub(crate) fn to_json(worker: &Worker) -> String {
     write_json(&mut out, worker, false, true);
     out
 }
+
+/// Append `health_reason` (only for [`Health::Error`], whose reason the
+/// presentation serializer otherwise drops) and the always-present
+/// `attention` to an MCP record object still open at `out` (no closing
+/// brace yet), whether that object is the full or the compact view. Both
+/// MCP views therefore carry the two fields with the same spelling; the
+/// CLI `--json` line does not, because it keeps using [`to_json_line`].
+///
+/// [`Health::Error`]: crate::worker::Health::Error
+fn append_health_reason_and_attention(out: &mut String, w: &Worker) {
+    if let crate::worker::Health::Error(reason) = &w.health {
+        out.push_str(",\"health_reason\":");
+        out.push_str(&json_string(reason));
+    }
+    out.push_str(",\"attention\":");
+    out.push_str(&json_string(crate::worker::attention_for(w).as_str()));
+}
+
+/// One-line JSON for the MCP `list_workers` full view: every field of
+/// [`to_json_line`] (the CLI `--json` line) unchanged, plus
+/// `health_reason` when the health is an error and the per-record
+/// `attention`. Built by reopening the presentation line before its
+/// closing brace so the full view cannot drift from the CLI fields: it
+/// only ever appends.
+pub(crate) fn to_json_line_mcp(w: &Worker) -> String {
+    let mut out = to_json_line(w);
+    debug_assert!(out.ends_with('}'), "presentation line closes its object");
+    out.pop();
+    append_health_reason_and_attention(&mut out, w);
+    out.push('}');
+    out
+}
+
+/// One-line JSON for the MCP `list_workers` compact view: the
+/// presentation fields minus the long, fleet-repeated ones a supervisor
+/// scanning many records does not need per record -- `task`, `dir`,
+/// `session`, `created`, `orchestrator`, `socket`, `mx_tools`, `model`.
+/// Everything else survives in its presentation relative order (`name`,
+/// `harness`, `updated`, `status` label, `parent`, `depth`, `has_outbox`,
+/// `objective`, `health`, `idle`, `last_output_secs`), followed by the
+/// same `health_reason`/`attention` appendices as the full MCP view.
+///
+/// This is a new serializer beside [`to_json_line`], not a new mode of
+/// `write_json`: the on-disk format and the CLI `--json` line are
+/// untouched, and only `list_workers` with `view=compact` reaches here.
+pub(crate) fn to_json_line_compact(w: &Worker) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    // Same append-one-field shape as `write_json`, minus the pretty mode:
+    // a fixed field list, emitted in order, no intermediate collection.
+    macro_rules! field {
+        ($k:expr, $v:expr) => {{
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push('"');
+            out.push_str($k);
+            out.push_str("\":");
+            out.push_str(&$v);
+        }};
+    }
+    out.push('{');
+    field!("name", json_string(&w.name));
+    field!("harness", json_string(&w.harness));
+    field!("updated", w.updated.to_string());
+    field!("status", json_string(w.status_label()));
+    field!("parent", json_string(&w.parent));
+    field!("depth", w.depth.to_string());
+    field!("has_outbox", crate::inbox::has_outbox(w).to_string());
+    field!("objective", json_string(&w.objective));
+    field!("health", json_string(w.health.as_str()));
+    field!("idle", w.idle.to_string());
+    field!(
+        "last_output_secs",
+        w.last_output_secs
+            .map_or_else(|| "null".to_string(), |secs| secs.to_string())
+    );
+    let _ = first;
+    append_health_reason_and_attention(&mut out, w);
+    out.push('}');
+    out
+}
