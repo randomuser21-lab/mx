@@ -140,7 +140,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   The per-worker status channel is merged only when it is a regular file under
   4 KiB; writes truncate it in place, so a temp file plus rename is never used.
 - Outbound messages take the same path. `messages::append` writes the shared
-  `<stem>.messages.jsonl`; when that is not writable (a read-only sender) it
+  `<stem>.messages.jsonl`; when that is not writable it
   queues the line in the sender's own `sandbox/<name>/MESSAGES.jsonl` beside
   `OUTBOX.jsonl`, and `messages::drain_maildrops` delivers it on the next host
   refresh. The queue is worker-controlled, so the delivered sender is always
@@ -150,10 +150,14 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   no such worker) with one warning, and leaves a batch it cannot requeue on
   disk under its claimed name; a queue past 64 MiB is ignored. A partial
   slice (a subtree listing) requeues a line whose recipient is outside it
-  instead of dropping it, the same rule the status-channel merge applies. `mx worker
-  send` from a read-only caller also skips the record write (`updated`), because
-  the registry lock is a host-side write. An unwritable registry takes the
-  same lock-free path on the host, which loses only that timestamp write.
+  instead of dropping it, the same rule the status-channel merge applies.
+  There is no lock-free send path: `worker::send_as` probes the registry
+  lock before typing and holds a per-pane send lock across locate,
+  type+Enter, the composer confirm and the final save, so a lock failure
+  (for example a read-only state directory) is an error with nothing typed
+  and nothing reported delivered. The maildrop queue above is only the
+  fallback for the message-log append after a confirmed send, when the
+  shared log itself is not writable.
 - Every worker-controlled channel is read defensively: the feed counter refuses
   symlinks and skips a file over 64 MiB instead of walking it, `read_channel`
   refuses a non-regular file before and after the open, parses at most 4 MiB
@@ -171,9 +175,15 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   generation. A file replaced or truncated shorter than the stored offset is a
   new generation: the read restarts at zero with a warning and the new cursor
   primes over the monotone guard, instead of replaying the fresh file forever
-  (`--reset` takes the same generation-reset path). At `kill --forget` the
-  outbox cursor is seeded at EOF, so a respawn under the same name and directory
-  never replays its predecessor's lines. What still cannot be told apart is a
+  (`--reset` takes the same generation-reset path). Cursors are per
+  (emitting worker, reader) and delivery is at-least-once, never
+  exactly-once: a crash between delivery and commit replays the lines on
+  the next read by the same reader. At `kill --forget` the outbox cursor is
+  seeded at EOF on the legacy cursor and on every per-reader cursor already
+  on disk, so a respawn under the same name and directory never replays its
+  predecessor's lines to a reader who has read before; a reader with no
+  cursor file yet reads the kept outbox from the start, exactly as a
+  first-ever read does. What still cannot be told apart is a
   rewrite that keeps the same length: that stays out of contract.
 - The dashboard header appends the orchestrator name after its width
   accounting, so it is sanitized explicitly; every other row goes through

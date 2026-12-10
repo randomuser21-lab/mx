@@ -81,7 +81,13 @@ Usage:
   mx worker send NAME TEXT
 
 TEXT is sent as keys followed by enter, so it can answer a harness that is
-waiting on a prompt.
+waiting on a prompt. Sends to one pane are serialised by a per-pane lock
+and addressed to the located pane incarnation (pane_id), re-verified before
+typing and after the composer check; a lock failure is an error with nothing
+sent, and an incarnation change is an error rather than a delivery to the
+successor pane. If the text is still parked in the composer after a
+re-submit, the send errors as not confirmed delivered (it may still be
+sitting there) instead of reporting success.
 ";
 
 const WORKER_CAPTURE_HELP: &str = r"mx worker capture NAME [--lines N] [--json] — read a worker's terminal
@@ -101,8 +107,14 @@ Usage:
 
 A worker appends one JSON value per line to its
 <dir>/sandbox/<name>/OUTBOX.jsonl. The inbox returns the complete lines that
-appeared since the last read and stores its position in
-.mx/workers/<stem>.inbox.cursor, so nothing is returned twice.
+appeared since this reader's last committed read. The cursor is keyed by
+(emitting worker, reader): the legacy (orchestrator) reader keeps
+.mx/workers/<stem>.inbox.cursor, a named resolved-caller reader gets
+.mx/workers/<stem>.inbox.<reader-stem>.cursor, so two parents reading the
+same worker advance independently. Delivery is at-least-once, never
+exactly-once: the cursor is committed only after the lines are printed and
+flushed, so a crash between delivery and commit replays those lines on the
+next read by the same reader.
 
   --all     every worker in your subtree that has an outbox; --json returns a dict per worker
   --json    machine-readable output
@@ -127,9 +139,13 @@ Usage:
 Every message `mx worker send` (and every mx messaging tool) delivers to a
 worker is appended to .mx/workers/<stem>.messages.jsonl, one JSON
 line per message: {"ts":..., "from":..., "to":..., "text":..., "kind":"message"}.
-This reads that log back. The cursor discipline is the inbox's: a plain read
-advances the stored position (.mx/workers/<stem>.messages.cursor),
---since replays from a cursor without consuming, --reset starts over.
+This reads that log back. The cursor discipline is the inbox's, per reader
+and at-least-once: a plain read advances this reader's stored position
+(.mx/workers/<stem>.messages.cursor for the legacy reader,
+.mx/workers/<stem>.messages.<reader-stem>.cursor for a named one) only
+after delivery, so a crash between delivery and commit replays the lines
+for the same reader; --since replays from a cursor without consuming,
+--reset starts over.
 
   --all     every worker in your subtree that has a message log; --json returns a dict per worker
   --json    machine-readable output
@@ -161,7 +177,9 @@ from a worker, its whole caller chain is excluded; the orchestrator's
 plain CLI, with no resolved caller name, excludes nothing). A scope that
 matches nothing is an error, matching wait_workers. Dead workers are
 reported as "NAME: not running" in the Failed list instead of being
-skipped. The per-worker sends run concurrently (at most 8 at a time), so a
+skipped. A lock failure, an incarnation change, or a text still parked in
+the composer after re-submit likewise lands in Failed:, not Delivered:.
+The per-worker sends run concurrently (at most 8 at a time), so a
 wide fan-out does not pay the per-message Enter gap serially.
 
 The report is "Delivered to: ... Failed: ..."; exit code 1 when nothing was
@@ -183,8 +201,11 @@ worker (status still "running") is distinguishable from a working one.
 
 A worker reports completion with: mx worker status done
 
-This sets a status and nothing else. To report a result your parent can read
-back, use `mx worker submit-result` instead: it records the status and appends
+This sets a status and nothing else. The new status is affirmed only once
+the persisted record carries it: when the call could only queue the report
+in the status channel, the output says "queued" until the host merge lands.
+To report a result your parent can read back, use `mx worker submit-result`
+instead: it records the status and appends
 one structured line to your outbox.
 
 `killed` is not a status you can write: it is the record of a closed tmux
@@ -207,8 +228,9 @@ Usage:
 Appends one line to the worker's outbox
 (<dir>/sandbox/<name>/OUTBOX.jsonl) and sets the status: `--ok` (the default)
 sets `done`, `--fail` (or its alias `--error`) sets `error`. The parent reads it with
-`mx worker inbox NAME` (or the `read_worker` tool with `inbox: true`), which
-returns each line exactly once.
+`mx worker inbox NAME` (or the `read_worker` tool with `inbox: true`), whose
+cursor is per reader and at-least-once: a crash between delivery and commit
+replays a line for the same reader instead of losing it.
 
 A long write-up belongs in a file: pass its path with --artifact (repeatable) so the
 line stays a short record your parent can read in one go.
@@ -246,7 +268,10 @@ worker that cannot report can never settle, so a wait on it would block
 forever.
 
 Exit code: 0 when the recorded result is --ok (the default), 1 when it is
---fail/--error. The line is written and the status set either way; the exit
+--fail/--error. The transition is gated before the append, so a refused
+submit leaves no orphan outbox line; otherwise the line is written first
+either way, and the status is affirmed only once the persisted record
+carries it (a channel-queued report is printed as "queued"). The exit
 code reports the task outcome, so a caller branching on $? never reads a
 failed task as a success.
 "#;
