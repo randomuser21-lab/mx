@@ -6,6 +6,17 @@ impl Tmux {
     pub(crate) fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
         // capture-pane addresses a pane, so target the session's active pane.
         let target = format!("={session}:");
+        self.capture_target(&target, lines)
+    }
+
+    /// `capture` addressed to one pane by its immutable `pane_id`
+    /// (`%N`) instead of a session's active pane, so a composer check
+    /// reads the incarnation the caller located, not a successor.
+    pub(crate) fn capture_pane(&self, pane_id: &str, lines: usize) -> Result<String, String> {
+        self.capture_target(pane_id, lines)
+    }
+
+    fn capture_target(&self, target: &str, lines: usize) -> Result<String, String> {
         let start = format!("-{}", lines.max(1));
         // The primary screen and the alternate screen each hold content the
         // other may lack: a full-screen harness paints the alternate while the
@@ -142,6 +153,10 @@ impl Tmux {
             panes.push((
                 session.to_string(),
                 PaneInfo {
+                    // This sweep's format carries no `pane_id` column, so
+                    // the id stays empty here; `locate_pane` is the query
+                    // that fills it.
+                    pane_id: String::new(),
                     dead: columns.next().is_some_and(|s| s.trim() == "1"),
                     command: columns.next().unwrap_or("").to_string(),
                     activity: columns
@@ -152,6 +167,88 @@ impl Tmux {
             ));
         }
         Ok(panes)
+    }
+
+    /// Locate the live pane of `session` by its immutable tmux
+    /// `pane_id` (`%N`): one targeted `list-panes` asking for
+    /// `#{pane_id}` and `#{pane_dead}`.
+    ///
+    /// Session names are deterministic and survive a restart, so
+    /// addressing `=session:` (the session's active pane, whoever owns
+    /// it now) cannot tell the incarnation the caller located from
+    /// its successor. The `pane_id` can: a respawn/recreation gets a
+    /// new id, and `-t %N` stops resolving once a pane is gone.
+    ///
+    /// A worker session holds one pane, so the first parseable line
+    /// is the pane. Anything else is an `Err` naming the session: a
+    /// transport failure, an unparseable listing, or a pane reported
+    /// dead (the fake's absent sentinel is `%0` with `dead=1`; a real
+    /// `%0` with `dead=0` is a live first pane and is accepted).
+    pub(crate) fn locate_pane(&self, session: &str) -> Result<PaneInfo, String> {
+        let target = format!("={session}:");
+        let out = self.run(["list-panes", "-t", &target, "-F", "#{pane_id}\t#{pane_dead}"])?;
+        if !out.status.success() {
+            let err = stderr_of(&out);
+            return Err(if err.is_empty() {
+                format!(
+                    "cannot locate the pane of session `{}`",
+                    crate::util::display_safe(session, false)
+                )
+            } else {
+                err
+            });
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        match Self::parse_pane_locator(&stdout) {
+            Some(pane) if !pane.dead => Ok(pane),
+            _ => Err(format!(
+                "worker session `{}` has no live pane",
+                crate::util::display_safe(session, false)
+            )),
+        }
+    }
+
+    /// Re-locate `session`'s pane and require the incarnation the
+    /// caller already located: same `pane_id`, still alive. A changed
+    /// id means a restart/respawn landed between the caller's locate
+    /// and this check, so whatever was aimed at the old incarnation
+    /// must not be reported as delivered to the new one.
+    pub(crate) fn verify_pane_incarnation(
+        &self,
+        session: &str,
+        pane_id: &str,
+    ) -> Result<(), String> {
+        let current = self.locate_pane(session)?;
+        if current.pane_id != pane_id {
+            return Err(format!(
+                "pane incarnation changed for session `{}` (was {}, now {}); message not sent to the new pane",
+                crate::util::display_safe(session, false),
+                crate::util::display_safe(pane_id, false),
+                crate::util::display_safe(&current.pane_id, false)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Parse one targeted `#{pane_id}\t#{pane_dead}` listing: the
+    /// first line whose first column is a `%N` pane id. `dead` rides
+    /// along so the caller can refuse a dead pane instead of typing
+    /// into a corpse; `None` when no line parses.
+    fn parse_pane_locator(stdout: &str) -> Option<PaneInfo> {
+        stdout.lines().find_map(|line| {
+            let mut columns = line.split('\t');
+            let pane_id = columns.next()?.trim();
+            let digits = pane_id.strip_prefix('%')?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(PaneInfo {
+                pane_id: pane_id.to_string(),
+                dead: columns.next().is_some_and(|s| s.trim() == "1"),
+                command: String::new(),
+                activity: 0,
+            })
+        })
     }
 
     /// Best-effort probe: a transport failure reads as "no current session"
@@ -285,6 +382,29 @@ mod tests {
             Tmux::choose_capture(Err("plain boom".to_string()), Ok(String::new())),
             Ok(String::new())
         );
+    }
+
+    /// T5: the pane locator parses the targeted `pane_id`/`pane_dead`
+    /// listing the send path verifies against. `%0` with `dead=0` is a
+    /// live first pane on a real server; only the dead flag (the fake's
+    /// `%0`/`1` absent sentinel) refuses it.
+    #[test]
+    fn pane_locator_parses_pane_id_and_dead_flag() {
+        let live = Tmux::parse_pane_locator("%3\t0\n").unwrap();
+        assert_eq!(live.pane_id, "%3");
+        assert!(!live.dead);
+        let first = Tmux::parse_pane_locator("%0\t0\n").unwrap();
+        assert_eq!(first.pane_id, "%0");
+        assert!(!first.dead);
+        let absent = Tmux::parse_pane_locator("%0\t1\n").unwrap();
+        assert_eq!(absent.pane_id, "%0");
+        assert!(absent.dead);
+        // A later parseable line still counts when the first is junk.
+        let second = Tmux::parse_pane_locator("noise\n%7\t0\n").unwrap();
+        assert_eq!(second.pane_id, "%7");
+        assert!(Tmux::parse_pane_locator("").is_none());
+        assert!(Tmux::parse_pane_locator("%x\t0\n").is_none());
+        assert!(Tmux::parse_pane_locator("%\t0\n").is_none());
     }
 
     /// TM-03: `list-sessions` classification distinguishes a dead server

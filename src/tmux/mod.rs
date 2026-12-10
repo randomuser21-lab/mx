@@ -9,6 +9,11 @@ mod session;
 /// One pane as the backend last saw it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PaneInfo {
+    /// The pane's stable tmux id (`%N`), empty when the query that
+    /// filled this snapshot did not ask for it. A respawned/recreated
+    /// pane gets a new id, so comparing ids distinguishes incarnations
+    /// of one session where the session name alone cannot.
+    pub(crate) pane_id: String,
     pub(crate) dead: bool,
     /// The program the pane is running, as `#{pane_current_command}` reports
     /// it. Empty when tmux did not answer that column.

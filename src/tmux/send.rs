@@ -38,6 +38,18 @@ fn key_name(key: &crate::term::Key) -> Option<String> {
 
 impl Tmux {
     pub(crate) fn send_text(&self, session: &str, text: &str) -> Result<(), String> {
+        self.send_text_target(&format!("={session}:"), text)
+    }
+
+    /// `send_text` addressed to one pane by its immutable `pane_id`
+    /// (`%N`): the text and its submitting Enter land in that exact
+    /// incarnation, and a pane that no longer exists fails the tmux
+    /// call instead of resolving to a successor by session name.
+    pub(crate) fn send_text_to_pane(&self, pane_id: &str, text: &str) -> Result<(), String> {
+        self.send_text_target(pane_id, text)
+    }
+
+    fn send_text_target(&self, target: &str, text: &str) -> Result<(), String> {
         // `type_text` strips terminal controls; a text that was only
         // controls types nothing, and pressing Enter anyway would
         // submit whatever already sits in the recipient composer.
@@ -47,7 +59,7 @@ impl Tmux {
         if cleaned.is_empty() {
             return Err("message cannot be empty".to_string());
         }
-        self.type_text(session, &cleaned)?;
+        self.type_text_target(target, &cleaned)?;
         // A harness TUI that reads the text and the Enter in the same batch
         // can drop the Enter: the message stays parked in the composer while
         // mx reports success. Measured on codex 0.169: back-to-back text and
@@ -55,7 +67,7 @@ impl Tmux {
         // a gap of 50 ms or more never failed. Keep the two in separate
         // reads instead of letting the harness coalesce them.
         std::thread::sleep(std::time::Duration::from_millis(100));
-        self.press_enter(session)
+        self.press_enter_target(target)
     }
 
     /// Type text into the session's pane without submitting it. A newline in
@@ -72,10 +84,14 @@ impl Tmux {
     /// Intentional control keys never travel inside text: they go
     /// through `send_key` names.
     pub(crate) fn type_text(&self, session: &str, text: &str) -> Result<(), String> {
-        let cleaned = crate::util::sanitize_terminal_text(text);
-        let text = cleaned.as_str();
         // send-keys addresses a pane, so target the session's active pane.
         let target = format!("={session}:");
+        self.type_text_target(&target, text)
+    }
+
+    fn type_text_target(&self, target: &str, text: &str) -> Result<(), String> {
+        let cleaned = crate::util::sanitize_terminal_text(text);
+        let text = cleaned.as_str();
         if text.contains('\n') {
             // `send-keys -l` turns each newline into an Enter, which would run
             // a multiline prompt fragment by fragment. Buffer and paste it as
@@ -124,13 +140,13 @@ impl Tmux {
             if !loaded.status.success() {
                 return Err(stderr_of(&loaded));
             }
-            let out = self.run(["paste-buffer", "-d", "-p", "-b", &buffer, "-t", &target])?;
+            let out = self.run(["paste-buffer", "-d", "-p", "-b", &buffer, "-t", target])?;
             if !out.status.success() {
                 let _ = self.run(["delete-buffer", "-b", &buffer]);
                 return Err(stderr_of(&out));
             }
         } else if !text.is_empty() {
-            let out = self.run(["send-keys", "-t", &target, "-l", "--", text])?;
+            let out = self.run(["send-keys", "-t", target, "-l", "--", text])?;
             if !out.status.success() {
                 return Err(stderr_of(&out));
             }
@@ -142,7 +158,18 @@ impl Tmux {
     /// it, so this is safe as a retry.
     pub(crate) fn press_enter(&self, session: &str) -> Result<(), String> {
         let target = format!("={session}:");
-        let out = self.run(["send-keys", "-t", &target, "Enter"])?;
+        self.press_enter_target(&target)
+    }
+
+    /// `press_enter` addressed to one pane by its immutable
+    /// `pane_id` (`%N`): a recovery Enter submits the located
+    /// incarnation's composer, never a successor's.
+    pub(crate) fn press_enter_to_pane(&self, pane_id: &str) -> Result<(), String> {
+        self.press_enter_target(pane_id)
+    }
+
+    fn press_enter_target(&self, target: &str) -> Result<(), String> {
+        let out = self.run(["send-keys", "-t", target, "Enter"])?;
         if !out.status.success() {
             return Err(stderr_of(&out));
         }
