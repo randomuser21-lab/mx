@@ -308,11 +308,16 @@ errors: with its reason. It is never counted as finished, because its harness
 is still running. The report line is
 "finished: ... . pending: ... . errors: ... . statuses: ...".
 
+A worker seen during the wait that is no longer there at the end -- or
+that came back under a different incarnation (a restart under the same
+name) -- is named under disappeared: ...: a vanished worker is reported,
+never silently dropped from the verdict.
+
 Exit code: 0 when the wait completed -- every selected worker finished, or
 it ended early under your own rule (--idle settle, or a wedged pane under
 errors:). 1 when the timeout was reached with work still unfinished
-(pending or pending_approval is not none), and 1 on an error such as an
-unknown name or an empty scope.
+(pending or pending_approval is not none), when a seen worker disappeared,
+and 1 on an error such as an unknown name or an empty scope.
 "#;
 
 const WORKER_RESTART_HELP: &str = r"mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]

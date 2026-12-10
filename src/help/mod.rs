@@ -85,7 +85,8 @@ Exit codes:
      also exit 1 after producing their report, when the work the report
      describes did not complete:
   mx worker wait          1 when the timeout is reached with workers still
-                             pending (0 on finish, an --idle settle, or a
+                             pending, or a seen worker disappeared during
+                             the wait (0 on finish, an --idle settle, or a
                              wedged worker reported under errors:)
   mx worker broadcast     1 when nothing was delivered
   mx worker spawn-team    1 when no member started, any member failed, or a
