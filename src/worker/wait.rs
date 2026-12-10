@@ -369,7 +369,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         let missing_in_grace = missing_since
             .values()
             .any(|since| since.elapsed() < UNKNOWN_NAME_GRACE);
-        if ((!still_working && !waiting_on_unknown && !missing_in_grace) || now >= deadline) {
+        if (!still_working && !waiting_on_unknown && !missing_in_grace) || now >= deadline {
             if !unknown.is_empty() {
                 return Err(unknown_wait_error(&unknown));
             }
@@ -385,7 +385,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                     .collect();
                 let mut gone: Vec<String> = first_seen
                     .iter()
-                    .filter(|(name, first)| current.get(name).is_none_or(|now| now != first))
+                    .filter(|(name, first)| current.get(name.as_str()).is_none_or(|now| now != first))
                     .map(|(name, _)| name.clone())
                     .collect();
                 gone.sort();
