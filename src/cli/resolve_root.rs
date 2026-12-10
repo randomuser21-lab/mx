@@ -81,7 +81,7 @@ fn has_project_marker(dir: &Path, state_home: &Path, home: Option<&Path>) -> boo
     if normalized_path(&mx_dir) == normalized_path(state_home) {
         return false;
     }
-    !home.is_some_and(|h| normalized_path(dir) == normalized_path(h))
+    home.is_none_or(|h| normalized_path(dir) != normalized_path(h))
 }
 
 /// Canonical form of `path` for comparison: the filesystem-canonicalised
