@@ -234,3 +234,152 @@ fn mcp_read_worker_messages_is_scoped_to_the_callers_subtree() {
     assert!(out.contains("\"isError\":false"), "{out}");
     assert!(out.contains("root secret"), "{out}");
 }
+
+/// lead -> child (restricted to `parent-only`), plus an unrelated live
+/// `victim` worker a forged claimed parent can name: the shape of the
+/// `message_parent` forgery in comm01/comm02/comm04 (T2).
+fn spawn_forged_parent_tree(p: &Project) {
+    write_config(&p.dir);
+    for name in ["lead", "victim"] {
+        let (ok, _, err) = p.run(&["worker", "spawn", "--name", name, "--task", "x"]);
+        assert!(ok, "{err}");
+    }
+    let (ok, _, err) = p.run_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "child",
+            "--task",
+            "x",
+            "--mx-tools",
+            "parent-only",
+        ],
+        &[("MX_AGENT", "lead")],
+    );
+    assert!(ok, "{err}");
+}
+
+fn message_parent_request() -> &'static str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"message_parent\",\"arguments\":{\"message\":\"hi parent\"}}}\n"
+}
+
+/// The tmux log appended since the `before` snapshot (append-only fake).
+fn logged_since(p: &Project, before: &str) -> String {
+    let after = p.logged();
+    after
+        .strip_prefix(before)
+        .unwrap_or(&after)
+        .to_string()
+}
+
+/// T2 / comm04: `message_parent` must target the *record* parent of the
+/// resolved caller, never `MX_PARENT`. On the base the claimed parent was
+/// stored at server start and used verbatim (`src/mcp/messaging.rs`), so a
+/// `parent-only` child relaunched with `MX_PARENT=victim` sent to `victim`
+/// and got `isError:false` — the exact red this test pins by reading: a
+/// non-empty claim diverging from the record parent is an explicit error
+/// and nothing is sent anywhere.
+#[test]
+fn mcp_message_parent_rejects_a_forged_mx_parent_env() {
+    let p = Project::new("mcp-parent-forge-env");
+    spawn_forged_parent_tree(&p);
+    let before = p.logged();
+    let out = mcp_call(
+        &p,
+        &[("MX_AGENT", "child"), ("MX_PARENT", "victim")],
+        message_parent_request(),
+    );
+    assert!(out.contains("\"isError\":true"), "{out}");
+    assert!(out.contains("does not match"), "{out}");
+    assert!(out.contains("record parent"), "{out}");
+    assert!(out.contains("`victim`"), "{out}");
+    assert!(out.contains("`lead`"), "{out}");
+    let delta = logged_since(&p, &before);
+    assert!(!sent_any(&delta, "victim"), "forged send went out: {delta}");
+    assert!(!sent_any(&delta, "lead"), "divergent send went out: {delta}");
+}
+
+/// T2 (CLI argv, with `--self`): the same forgery through
+/// `mx mcp --self child --parent victim`. On the base `with_identity`
+/// stored `--parent` unchecked and the tool sent to `victim`. The matching
+/// `--parent lead` control still reaches the record parent, and a server
+/// started with no `--parent` at all (harness did not forward the claim)
+/// also reaches the record parent: the record is the target either way,
+/// a contradicting claim is the only refusal. `--self` cross-checking is
+/// unchanged (pinned by the policy suite).
+#[test]
+fn mcp_message_parent_rejects_a_forged_parent_flag() {
+    let p = Project::new("mcp-parent-forge-flag");
+    spawn_forged_parent_tree(&p);
+
+    let before = p.logged();
+    let (ok, out, err) = p.run_stdin(
+        &["mcp", "--self", "child", "--parent", "victim"],
+        message_parent_request(),
+        &[("MX_AGENT", "child")],
+    );
+    assert!(ok, "the server itself must run: {err}\n{out}");
+    assert!(out.contains("\"isError\":true"), "{out}");
+    assert!(out.contains("does not match"), "{out}");
+    assert!(out.contains("record parent"), "{out}");
+    assert!(out.contains("`victim`"), "{out}");
+    assert!(out.contains("`lead`"), "{out}");
+    let delta = logged_since(&p, &before);
+    assert!(!sent_any(&delta, "victim"), "forged send went out: {delta}");
+    assert!(!sent_any(&delta, "lead"), "divergent send went out: {delta}");
+
+    // Control: claim and record agree, the record parent gets the message.
+    let before = p.logged();
+    let (ok, out, err) = p.run_stdin(
+        &["mcp", "--self", "child", "--parent", "lead"],
+        message_parent_request(),
+        &[("MX_AGENT", "child")],
+    );
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("Message sent to parent `lead`"), "{out}");
+    let delta = logged_since(&p, &before);
+    assert!(sent_any(&delta, "lead"), "no send to the record parent: {delta}");
+    assert!(!sent_any(&delta, "victim"), "{delta}");
+
+    // No claim at all: nothing contradicts the record, which is the target.
+    let before = p.logged();
+    let (ok, out, err) = p.run_stdin(
+        &["mcp", "--self", "child"],
+        message_parent_request(),
+        &[("MX_AGENT", "child")],
+    );
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("\"isError\":false"), "{out}");
+    assert!(out.contains("Message sent to parent `lead`"), "{out}");
+    let delta = logged_since(&p, &before);
+    assert!(sent_any(&delta, "lead"), "no send to the record parent: {delta}");
+}
+
+/// T2 (CLI argv, without `--self`): `mx mcp --parent victim` inside the
+/// child's session. On the base dispatch dropped `--parent` unless
+/// `--self` was present and the error was a bare "no distinct parent"
+/// naming neither side — not the explicit divergence this pins. After the
+/// fix the flag is kept as a cross-check claim only and refused against
+/// the record parent, with no send.
+#[test]
+fn mcp_parent_flag_without_self_is_cross_checked() {
+    let p = Project::new("mcp-parent-forge-noself");
+    spawn_forged_parent_tree(&p);
+    let before = p.logged();
+    let (ok, out, err) = p.run_stdin(
+        &["mcp", "--parent", "victim"],
+        message_parent_request(),
+        &[("MX_AGENT", "child")],
+    );
+    assert!(ok, "the server itself must run: {err}\n{out}");
+    assert!(out.contains("\"isError\":true"), "{out}");
+    assert!(out.contains("does not match"), "{out}");
+    assert!(out.contains("record parent"), "{out}");
+    assert!(out.contains("`victim`"), "{out}");
+    assert!(out.contains("`lead`"), "{out}");
+    let delta = logged_since(&p, &before);
+    assert!(!sent_any(&delta, "victim"), "forged send went out: {delta}");
+    assert!(!sent_any(&delta, "lead"), "divergent send went out: {delta}");
+}
