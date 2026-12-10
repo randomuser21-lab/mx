@@ -276,6 +276,55 @@ mod tests {
         assert!(log.contains("\"after the crash\""), "{log}");
         assert!(log.contains("\"from the crash\""), "{log}");
         assert_eq!(log.lines().count(), 2, "no line lost or duplicated: {log}");
+        // Chronological order: the crashed claim predates the line queued
+        // after the crash, so it is delivered first.
+        let claimed_at = log.find("\"from the crash\"").unwrap();
+        let later_at = log.find("\"after the crash\"").unwrap();
+        assert!(
+            claimed_at < later_at,
+            "the stale claim must precede post-crash appends: {log}"
+        );
+    }
+
+    /// Hardening: folding a stale claim must refuse a symlinked queue
+    /// (mirroring `inbox::append_line_path`'s `O_NOFOLLOW` refusal)
+    /// instead of appending the claim's lines through the link into
+    /// its target. The claim stays on disk for a later pass.
+    #[test]
+    fn a_stale_claim_refuses_to_fold_through_a_symlinked_queue() {
+        let root = temp_root("maildrop-stale-claim-symlink");
+        let child = worker_in(&root, "child");
+        let path = maildrop_path(&child);
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir).unwrap();
+        let claimed = dir.join(format!(
+            ".{}.draining-{}-0",
+            path.file_name().unwrap().to_string_lossy(),
+            999_999_999u32
+        ));
+        fs::write(
+            &claimed,
+            format!("{}\n", line("lead", "child", "from the crash")),
+        )
+        .unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "secret\n").unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+
+        reclaim_stale_draining(dir);
+
+        assert!(
+            claimed.exists(),
+            "the claim is kept, not folded through the link"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "secret\n");
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the planted symlink is left exactly as found"
+        );
     }
 
     /// MSG-01 warn-once counter: a claim whose rename-back fails on every
