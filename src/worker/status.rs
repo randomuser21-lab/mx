@@ -1,8 +1,7 @@
-use super::{unknown_worker_error, tmux_for, confirm_submitted};
+use super::{confirm_submitted_pane, tmux_for, unknown_worker_error};
 use crate::registry::{can_transition, TransitionVia, Worker};
-use crate::tmux::Tmux;
 use crate::util::display_safe;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Why a Direct/Channel write `from -> to` was refused, naming the legal
 /// exit from `from` (SPEC-01 §8): `pending` leaves by approve/deny/sweep,
@@ -107,6 +106,71 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
     }
 }
 
+/// File name of the per-session pane send lock for `session`:
+/// session names are `[A-Za-z0-9._-]` slugs in practice, but a record
+/// can carry anything, so every other byte is `%XX`-escaped. That
+/// keeps a crafted session (`../../etc`) from turning the lock path
+/// into a traversal, and distinct sessions never collide on one lock
+/// file (a false share would only serialise, but a false split would
+/// silently drop the serialisation T5 exists to provide).
+fn pane_lock_name(session: &str) -> String {
+    let mut name = String::with_capacity(session.len());
+    for byte in session.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                name.push(char::from(byte))
+            }
+            _ => name.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    name
+}
+
+/// Directory holding the per-session pane send locks, beside the
+/// registry lock under the project state dir, so every sender to a
+/// pane (host, CLI, worker) contends on the same flock.
+fn pane_send_lock_dir(root: &Path) -> PathBuf {
+    crate::util::project_state_dir(root).join("send-locks")
+}
+
+/// Take the flock serialising sends to `session`'s pane. The returned
+/// file is the guard: dropping it releases the lock. Acquisition is
+/// bounded by `registry::lock_file` (10 s), and every failure is an
+/// `Err` saying the message was not sent — there is no lock-free
+/// fallback, because typing without the lock is exactly the merge
+/// this lock exists to prevent.
+fn acquire_pane_send_lock(root: &Path, session: &str) -> Result<std::fs::File, String> {
+    let shown = display_safe(session, false);
+    let dir = pane_send_lock_dir(root);
+    crate::util::ensure_dir(&dir).map_err(|e| {
+        format!(
+            "cannot lock the pane send lock for session `{shown}` (cannot create {}: {}); message not sent",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    let path = dir.join(format!("{}.lock", pane_lock_name(session)));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| {
+            format!(
+                "cannot lock the pane send lock for session `{shown}` (cannot open {}: {}); message not sent",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    crate::registry::lock_file(&file).map_err(|e| {
+        format!(
+            "cannot lock the pane send lock for session `{shown}`: {}; message not sent",
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(file)
+}
+
 /// Send a prompt to a worker and mark it running, as one locked sequence.
 ///
 /// Both the CLI `send` and the MCP message tools call this: doing
@@ -114,14 +178,30 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
 /// concurrent kill removed in between. `from` names the sender (empty for an
 /// unattributed caller) so the message log tells children apart.
 ///
-/// The sequence is locked at both ends and open in the middle: find and
-/// gate under the lock, `send_text` outside it, then re-find and save
-/// under a fresh lock. The open middle is what lets a broadcast run its
-/// sends concurrently — `send_text` waits out a measured 100 ms Enter
-/// gap, and holding the project lock across it would serialise a whole
-/// fan-out. The re-find is the kill guard: a record killed while the text
-/// was typing is gone when we come back, and the send reports `not
-/// running` instead of saving a resurrection.
+/// T5 (comm09-races P1-1, comm04) — the typing window is serialised
+/// per pane and addressed by incarnation, not by session name:
+///
+/// - The registry lock is probed first and dropped before typing, so
+///   a broadcast to *different* panes still overlaps its measured
+///   100 ms Enter gaps, while a caller that cannot take the lock at
+///   all (a read-only state dir) fails before typing. There is no
+///   lock-free fallback returning `Ok` on a snapshot: lock failure
+///   is an honest `Err` and nothing is typed.
+/// - A per-session flock (`send-locks/<session>.lock`, bounded by the
+///   registry lock's 10 s) is then held across locate, type+Enter,
+///   the composer confirm and the final save, so two senders to the
+///   same pane can never merge their texts into one composer line.
+/// - The pane is located by its immutable tmux `pane_id` (`%N`),
+///   re-verified before typing and again after the confirm (same id,
+///   still alive). A restart/respawn in either window changes the
+///   incarnation: the send returns `Err` with no keystroke to the
+///   new pane, no status save and no message-log line claiming a
+///   delivery. Text typed by `pane_id` also stops resolving once
+///   that pane is gone, so the tmux call itself fails honestly.
+/// - The final save re-finds the record under the registry lock and
+///   requires the same session *and* creation stamp it located: a
+///   record killed or replaced while typing is an `Err`, never a
+///   resurrection.
 ///
 /// A settled worker stays settled: delivering a message to a done/error/
 /// paused/killed worker does not flip it back to running, so a broadcast to
@@ -141,33 +221,55 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     if text.trim().is_empty() {
         return Err("message cannot be empty".to_string());
     }
-    // When the state directory is read-only to the caller, the lock cannot be
-    // taken. That is the shape of a worker messaging its parent: fall back
-    // to a lock-free send that leaves the record alone and queues the log
-    // line in the worker's maildrop (see `messages::append`).
-    let locate = || -> Result<(Tmux, Box<str>, Worker), String> {
-        let agent = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
-        // Delivery to a settled worker is legal - it must not revive it - so the
-        // gate is pane liveness, not the record's status: a `done` worker whose
-        // session is still up must still receive the text.
-        let target = tmux_for(&agent);
-        if !target.session_live(&agent.session) {
-            return Err(format!(
-                "worker `{}` is not running: its session has no live pane",
-                display_safe(&agent.name, false)
-            ));
-        }
-        Ok((target, agent.session.clone(), agent))
-    };
-    // The lock is a host-side write; a read-only caller cannot take it.
-    // Either branch locates the worker, but only the locked one may save.
-    let (gate, lock_free) = match crate::registry::lock(root) {
-        Ok(_guard) => (locate()?, false),
-        Err(_) => (locate()?, true),
-    };
-    // No lock held here: the 100 ms gap and the tmux forks of a fan-out
-    // all overlap in this window.
-    gate.0.send_text(&gate.1, &text)?;
+    let snapshot =
+        crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
+    // Delivery to a settled worker is legal - it must not revive it - so the
+    // gate is pane liveness, not the record's status: a `done` worker whose
+    // session is still up must still receive the text. The gate itself is
+    // `locate_pane` below, under the pane lock.
+    let target = tmux_for(&snapshot);
+    let session = snapshot.session.clone();
+    let created = snapshot.created;
+    // Probe the registry lock before anything is typed, then drop it:
+    // holding it across the typing window would serialise a whole
+    // broadcast fan-out, but a caller that cannot take it at all must
+    // hear that now, not after its text landed. No lock-free `Ok`.
+    {
+        let _probe = crate::registry::lock(root).map_err(|e| {
+            format!("cannot lock the worker registry ({e}); message not sent")
+        })?;
+    }
+    // Held until the save below completes: locate, type+Enter, the
+    // composer confirm, the post-send verify and the status save are
+    // one serialised sequence for this pane.
+    let _pane_guard = acquire_pane_send_lock(root, &session)?;
+    // Re-read the identity under the pane lock: while this sender
+    // waited for the lock, the record may have been killed or the
+    // name reused by a successor. Reads are atomic renames, so this
+    // is a current snapshot; the incarnation checks around the
+    // typing window catch a change that lands after it.
+    let current = crate::registry::find(root, name)?.ok_or_else(|| {
+        format!(
+            "worker `{}` was removed while the message was being delivered",
+            display_safe(name, false)
+        )
+    })?;
+    if current.session != session || current.created != created {
+        // Some other worker now owns the name; our text must not land
+        // in its pane under a claim about the worker we located.
+        return Err(format!(
+            "worker `{}` is not running: the name now belongs to another session",
+            display_safe(name, false)
+        ));
+    }
+    let located = target
+        .locate_pane(&session)
+        .map_err(|e| format!("worker `{}` is not running: {e}", display_safe(name, false)))?;
+    // Re-verify the incarnation immediately before typing: a
+    // restart/respawn since the locate changed the pane id, and the
+    // text must not be typed into the successor.
+    target.verify_pane_incarnation(&session, &located.pane_id)?;
+    target.send_text_to_pane(&located.pane_id, &text)?;
     // tmux accepting the bytes is not the harness having submitted them: the
     // spawn path already re-checks its composer because a TUI that repaints
     // can swallow the Enter and leave the prompt parked while mx reports
@@ -181,14 +283,19 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     // reaches the caller (CLI exit, MCP `isError`, broadcast failure
     // list) before the status save or message-log append below can
     // claim the send landed. The text may remain in the composer.
-    confirm_submitted(&gate.0, &gate.1, &text)?;
-    if lock_free {
-        if let Err(e) = crate::messages::append(root, name, from, &text) {
-            crate::log::warning("send", &e);
-        }
-        return Ok(gate.2);
-    }
-    let _lock = crate::registry::lock(root)?;
+    confirm_submitted_pane(&target, &located.pane_id, &session, &text)?;
+    // Post-send verify: the incarnation that received the text is
+    // still the pane on the server. A respawn during the typing
+    // window breaks the equality, and the send fails honestly
+    // instead of reporting a delivery to a pane that no longer
+    // exists (the text may have reached the dying pane; it is not
+    // confirmed delivered to the worker named).
+    target
+        .verify_pane_incarnation(&session, &located.pane_id)
+        .map_err(|e| format!("{e}; delivery to the located pane is not confirmed"))?;
+    let _lock = crate::registry::lock(root).map_err(|e| {
+        format!("cannot lock the worker registry ({e}); message delivery not saved")
+    })?;
     let mut agent = crate::registry::find(root, name)?.ok_or_else(|| {
         // Killed while the text was typing. The text may be sitting in a
         // dead pane, but the record is gone: fail rather than resurrect.
@@ -197,7 +304,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
             display_safe(name, false)
         )
     })?;
-    if agent.session != gate.1 {
+    if agent.session != session || agent.created != created {
         // Some other worker now owns the name; our text landed elsewhere
         // and this record is not ours to touch.
         return Err(format!(
@@ -222,4 +329,21 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
         crate::log::warning("send", &e);
     }
     Ok(agent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pane_lock_name;
+
+    /// T5: the pane send-lock file name escapes anything outside the
+    /// session-slug charset, so a crafted session name cannot make
+    /// the lock path traverse out of `send-locks/`, and distinct
+    /// sessions keep distinct lock files.
+    #[test]
+    fn pane_lock_name_escapes_non_slug_bytes() {
+        assert_eq!(pane_lock_name("mx-lead"), "mx-lead");
+        assert_eq!(pane_lock_name("a/b"), "a%2Fb");
+        assert_eq!(pane_lock_name("a b:c"), "a%20b%3Ac");
+        assert_ne!(pane_lock_name("a/b"), pane_lock_name("a%2Fb"));
+    }
 }

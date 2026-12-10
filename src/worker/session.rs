@@ -257,11 +257,26 @@ pub(crate) fn composer_holds(
     session: &str,
     payload: &str,
 ) -> bool {
+    composer_holds_capture(tmux.capture(session, 12), payload)
+}
+
+/// `composer_holds` for one pane addressed by its immutable
+/// `pane_id` (`%N`): the check reads the incarnation the caller
+/// located, not a session's successor pane.
+pub(crate) fn composer_holds_pane(
+    tmux: &Tmux,
+    pane_id: &str,
+    payload: &str,
+) -> bool {
+    composer_holds_capture(tmux.capture_pane(pane_id, 12), payload)
+}
+
+fn composer_holds_capture(capture: Result<String, String>, payload: &str) -> bool {
     let tail = task_tail(payload);
     if tail.trim().is_empty() {
         return false;
     }
-    let Ok(capture) = tmux.capture(session, 12) else {
+    let Ok(capture) = capture else {
         return false;
     };
     crate::util::sanitize_terminal_text(&capture)
@@ -289,11 +304,42 @@ pub(crate) fn confirm_submitted(
     session: &str,
     payload: &str,
 ) -> Result<(), String> {
-    if !composer_holds(tmux, session, payload) {
+    confirm_submitted_inner(
+        session,
+        &|| composer_holds(tmux, session, payload),
+        &|| tmux.press_enter(session),
+    )
+}
+
+/// `confirm_submitted` for one pane addressed by its immutable
+/// `pane_id` (`%N`): the composer probe and the recovery Enter both
+/// land in the incarnation the caller located. `session` only names
+/// the worker in the outcome (log and error text); targeting is by
+/// pane id alone. Same honest outcome: still parked after the
+/// recovery Enter is an `Err`, never a logged-only `Ok`.
+pub(crate) fn confirm_submitted_pane(
+    tmux: &Tmux,
+    pane_id: &str,
+    session: &str,
+    payload: &str,
+) -> Result<(), String> {
+    confirm_submitted_inner(
+        session,
+        &|| composer_holds_pane(tmux, pane_id, payload),
+        &|| tmux.press_enter_to_pane(pane_id),
+    )
+}
+
+fn confirm_submitted_inner(
+    session: &str,
+    composer_holds: &dyn Fn() -> bool,
+    press_enter: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    if !composer_holds() {
         return Ok(());
     }
     let name = display_safe(session, false);
-    if let Err(e) = tmux.press_enter(session) {
+    if let Err(e) = press_enter() {
         let err = format!(
             "message still parked in `{name}` composer after submit; re-submit failed: {}",
             display_safe(&e, false)
@@ -305,7 +351,7 @@ pub(crate) fn confirm_submitted(
     // a capture can prove the re-press landed; poll briefly instead of
     // judging the first post-Enter frame.
     for _ in 0..3 {
-        if !composer_holds(tmux, session, payload) {
+        if !composer_holds() {
             crate::log::warning(
                 "send",
                 &format!(
