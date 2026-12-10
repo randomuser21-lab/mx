@@ -14,7 +14,7 @@ mod common;
 
 use common::*;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The on-disk record for a `write_record` fixture (file stem is the name).
 fn fixture_record(p: &Project, name: &str) -> String {
@@ -71,7 +71,7 @@ fn break_registry_lock(p: &Project) -> PathBuf {
 /// (`registry::status_channel`). A `write_record` fixture such as
 /// `queuew.json` keeps that stem as its channel name in this helper but
 /// mx queues to `queuew-<hash>.status`, so a fixture would look unqueued.
-fn status_channel(p: &Project, record: &PathBuf) -> PathBuf {
+fn status_channel(p: &Project, record: &Path) -> PathBuf {
     let stem = record.file_stem().unwrap().to_str().unwrap();
     p.dir.join(".mx/status").join(format!("{stem}.status"))
 }
@@ -268,8 +268,11 @@ fn queued_status_fallback_is_not_affirmed_until_the_merge() {
 
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
-    let queuew = json.split("\"name\":\"queuew\"").nth(1).unwrap();
-    assert!(queuew.contains("\"status\":\"done\""), "{queuew}");
+    let listing_tail = json.split("\"name\":\"queuew\"").nth(1).unwrap();
+    assert!(
+        listing_tail.contains("\"status\":\"done\""),
+        "{listing_tail}"
+    );
     assert!(!channel.exists(), "merged channel was left behind");
 }
 
@@ -346,7 +349,10 @@ fn queued_mcp_status_fallback_is_not_affirmed_until_the_merge() {
 
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
-    let queuew = json.split("\"name\":\"queuew\"").nth(1).unwrap();
-    assert!(queuew.contains("\"status\":\"done\""), "{queuew}");
+    let listing_tail = json.split("\"name\":\"queuew\"").nth(1).unwrap();
+    assert!(
+        listing_tail.contains("\"status\":\"done\""),
+        "{listing_tail}"
+    );
     assert!(!channel.exists(), "merged channel was left behind");
 }

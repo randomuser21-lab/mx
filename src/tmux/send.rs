@@ -37,14 +37,11 @@ fn key_name(key: &crate::term::Key) -> Option<String> {
 }
 
 impl Tmux {
-    pub(crate) fn send_text(&self, session: &str, text: &str) -> Result<(), String> {
-        self.send_text_target(&format!("={session}:"), text)
-    }
-
-    /// `send_text` addressed to one pane by its immutable `pane_id`
-    /// (`%N`): the text and its submitting Enter land in that exact
-    /// incarnation, and a pane that no longer exists fails the tmux
-    /// call instead of resolving to a successor by session name.
+    /// Send text (with its submitting Enter) to one pane by its
+    /// immutable `pane_id` (`%N`): the text and its submitting Enter
+    /// land in that exact incarnation, and a pane that no longer
+    /// exists fails the tmux call instead of resolving to a
+    /// successor by session name.
     pub(crate) fn send_text_to_pane(&self, pane_id: &str, text: &str) -> Result<(), String> {
         self.send_text_target(pane_id, text)
     }
