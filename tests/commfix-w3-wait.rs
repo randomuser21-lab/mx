@@ -107,8 +107,8 @@ fn rewrite_record_field(p: &Project, name: &str, field: &str, replacement: &str)
     let tail = text[value_at..].trim_start();
     let skip = text[value_at..].len() - tail.len();
     let value_at = value_at + skip;
-    let end = if tail.starts_with('"') {
-        tail[1..].find('"').expect("unterminated string field") + 2
+    let end = if let Some(after_quote) = tail.strip_prefix('"') {
+        after_quote.find('"').expect("unterminated string field") + 2
     } else {
         tail.find(|c: char| !c.is_ascii_digit())
             .unwrap_or(tail.len())
@@ -338,8 +338,7 @@ fn cli_wait_reports_a_respawned_same_name_worker_as_disappeared() {
         .expect("created value");
     let created_end = text[digits_at..]
         .find(|c: char| !c.is_ascii_digit())
-        .map(|offset| digits_at + offset)
-        .unwrap_or(text.len());
+        .map_or(text.len(), |offset| digits_at + offset);
     let created: u64 = text[digits_at..created_end].parse().unwrap();
     let mut rewritten = text[..digits_at].to_string();
     rewritten.push_str(&(created + 100_000).to_string());
