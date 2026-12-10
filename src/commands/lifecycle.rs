@@ -146,8 +146,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     // as finished while its status is still running.
     let scoped = names.is_some() || !objective.trim().is_empty() || parent.is_some();
     let idle_settle = idle_settle.unwrap_or(!scoped);
-    let started = std::time::Instant::now();
-    let report = worker::wait(
+    let outcome = worker::wait(
         root,
         &worker::WaitRequest {
             names,
@@ -158,50 +157,33 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
         },
     )?;
     // The report names workers and their statuses, both read from records.
-    println!("{}", util::display_safe(&report, false));
-    // CLI-04 exit codes for `wait`: 0 when the wait completed -- every
-    // selected worker finished, or the wait ended early under the caller's
-    // own completion rule (an `--idle` settle, or a wedged pane reported
-    // under `errors:`). 1 when the deadline was reached with work still
-    // unfinished: the report's `pending:` or `pending_approval:` section
-    // is non-`none` at timeout. A wait that ends early can only carry a
-    // non-`none` pending section for idle-settled workers, which the
-    // caller opted into, so elapsed-vs-deadline is what separates
-    // "settled early" from "timed out still working". Errors from `wait`
-    // itself (unknown name, empty scope, tmux unavailable) exit 1 via
-    // `main`'s `Err` arm. There is no `--json` form to carry a completion
-    // field: `worker::wait` returns one text report shared with the MCP
-    // `wait_workers` tool, so a structured field needs that shared shape
-    // changed first (and its help page is the DOC wave's, not this code
-    // wave's). Sibling exits this aligns with, for the one code-side
-    // table: `broadcast` exits 1 when nothing was delivered, `spawn-team`
+    println!("{}", util::display_safe(&outcome.report, false));
+    // CLI-04 exit codes for `wait`, read off the structured outcome
+    // `worker::wait` produces (the same outcome the MCP `wait_workers`
+    // tool consumes): 0 when the wait completed -- every selected
+    // worker finished, or the wait ended early under the caller's own
+    // completion rule (an `--idle` settle, or a wedged pane reported
+    // under `errors:`). 1 when the deadline was reached with work
+    // still unfinished (`outcome.timed_out`: live pending workers and
+    // `pending_approval` workers alike, never an idle-settled one),
+    // and 1 when a watched worker disappeared mid-wait
+    // (`outcome.disappeared` non-empty: killed with `--forget`, or
+    // respawned under the same name), which the report names under
+    // `disappeared:`. Errors from `wait` itself (unknown name, empty
+    // scope, tmux unavailable) exit 1 via `main`'s `Err` arm. There
+    // is no `--json` form to carry a completion field: the text
+    // report printed above remains the human contract, and the
+    // outcome is the machine verdict both surfaces share. Sibling
+    // exits this aligns with, for the one code-side table:
+    // `broadcast` exits 1 when nothing was delivered, `spawn-team`
     // exits 1 on any partial team, `submit-result --fail` exits 1 once
     // the failure is recorded, and `doctor` exits 1 (via `Err`) when it
     // found problems -- in every case a produced report must not read as
     // success when the work it describes did not complete.
-    let timed_out = started.elapsed() >= std::time::Duration::from_secs(timeout.clamp(1, 120));
-    if timed_out && wait_report_unfinished(&report) {
+    if outcome.timed_out || !outcome.disappeared.is_empty() {
         return Ok(1);
     }
     Ok(0)
-}
-
-/// Whether a `worker::wait` report still lists unfinished work: its
-/// `pending:` section (live or approval-pending workers) or its dedicated
-/// `pending_approval:` section is anything but `none`. The report format
-/// is `finished: .. . pending: .. . errors: .. . pending_approval: .. .
-/// statuses: ..`, owned by `worker::wait` in this crate; a section that
-/// does not parse reads as finished so an unknown future shape keeps the
-/// old exit code instead of inventing a failure.
-fn wait_report_unfinished(report: &str) -> bool {
-    let section = |key: &str, next: &str| -> Option<&str> {
-        let rest = report.split_once(key)?.1;
-        let end = rest.find(next).unwrap_or(rest.len());
-        Some(rest[..end].trim())
-    };
-    let unfinished = |value: Option<&str>| value.is_some_and(|v| !v.is_empty() && v != "none");
-    unfinished(section("pending: ", ". errors:"))
-        || unfinished(section("pending_approval: ", ". statuses:"))
 }
 
 pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {

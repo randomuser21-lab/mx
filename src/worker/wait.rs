@@ -38,9 +38,45 @@ impl Default for WaitRequest {
     }
 }
 
+/// The structured result of a wait that produced a report. This is
+/// the one shape both callers consume — the CLI (`worker wait`) and
+/// the MCP `wait_workers` tool are the only callers — so the
+/// completion verdict is decided here, once, instead of each surface
+/// re-deriving it from the report text (the CLI used to parse
+/// `pending:` out of the string and compare elapsed time with the
+/// timeout; the MCP surface did not check at all and reported a
+/// timeout as success).
+///
+/// `timed_out` is set only when the deadline was reached with work
+/// still unfinished *and unsettled*: a worker the idle rule settled,
+/// or a wedged pane reported under `errors:`, ends the wait early
+/// under the caller's own rule and stays a success even if that
+/// happens on the deadline tick, while a `pending` (approval)
+/// worker never settles and so counts as timed out at the deadline.
+///
+/// `disappeared` names selected workers that are gone when the
+/// wait ends — vanished from the registry while it was running
+/// (`kill --forget`, prune) — or that are present under a different
+/// incarnation than the one first seen (a same-name respawn:
+/// `(created, session)` differs). A brief absence that resolves to
+/// the same incarnation is not a disappearance: approve, restart
+/// and restore all remove and rewrite the record under the same
+/// `(created, session)`, so an absence is given the unknown-name
+/// grace to reappear before it can end the wait. A worker that was
+/// never seen is not listed here: a requested name that never
+/// appears stays the `unknown worker` error and a scope that never
+/// matched stays the `no worker matches` error, both returned as
+/// `Err` exactly as before.
+#[derive(Debug, Clone)]
+pub(crate) struct WaitOutcome {
+    pub report: String,
+    pub timed_out: bool,
+    pub disappeared: Vec<String>,
+}
+
 /// Wait for workers to finish. Shared by the MCP tool and `mx worker wait`,
 /// so both surfaces behave identically.
-pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String> {
+pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, String> {
     use std::collections::{HashMap, HashSet};
     let timeout = request.timeout_secs.clamp(1, 120);
     // An empty list means "all workers", matching the CLI and the tool schema.
@@ -97,6 +133,18 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
             }
         }
     }
+    // The first incarnation seen per selected name, name ->
+    // `(created, session)`, seeded from the same pre-loop listing.
+    // Compared against the incarnation present when the wait ends,
+    // a different tuple is a same-name respawn. `missing_since`
+    // clocks how long a seen name has been absent (see the per-tick
+    // fold below).
+    let mut first_seen: HashMap<String, (u64, Box<str>)> = known
+        .iter()
+        .filter(|w| selected(w))
+        .map(|w| (w.name.to_string(), (w.created, w.session.clone())))
+        .collect();
+    let mut missing_since: HashMap<String, std::time::Instant> = HashMap::new();
     let started = std::time::Instant::now();
     // The listing the previous pass produced. Handing it back lets the next
     // pass move unchanged records across instead of re-reading and re-parsing
@@ -120,6 +168,35 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
         // pane snapshot comes back too, so the liveness pass below does not
         // fork a second `list-panes -a` per socket.
         let (_, _, panes) = refresh_statuses_full(root, cfg.as_ref(), &mut workers, true);
+        // Fold this tick into the disappearance tracking. Present
+        // names record their first incarnation (a respawned
+        // replacement keeps the original in `first_seen`, so it
+        // still reads as disappeared at the end even if the new
+        // incarnation finishes). Absent names start a grace clock:
+        // approve/restart/restore remove and rewrite a record under
+        // the same `(created, session)`, so a name that reappears
+        // inside the grace clears its clock and is not a
+        // disappearance, while one still absent when its grace runs
+        // out (or at the deadline) is reported as disappeared in
+        // the final branch below.
+        {
+            let current: HashMap<String, (u64, Box<str>)> = workers
+                .iter()
+                .filter(|w| selected(w))
+                .map(|w| (w.name.to_string(), (w.created, w.session.clone())))
+                .collect();
+            for (name, incarnation) in &current {
+                first_seen.entry(name.clone()).or_insert_with(|| incarnation.clone());
+            }
+            missing_since.retain(|name, _| !current.contains_key(name));
+            for name in first_seen.keys() {
+                if !current.contains_key(name) {
+                    missing_since
+                        .entry(name.clone())
+                        .or_insert_with(std::time::Instant::now);
+                }
+            }
+        }
         // Everything this loop's next decision depends on, fingerprinted: two
         // ticks with the same digest cannot change the answer, so the sleep
         // between them may grow. Taken here, before any of the early returns,
@@ -285,10 +362,43 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
         // success while the requested worker still does not exist would
         // hide exactly the typo this check is for.
         let waiting_on_unknown = !unknown.is_empty() && now < deadline;
-        if (!still_working && !waiting_on_unknown) || now >= deadline {
+        // An absence still inside its grace cannot end the wait on
+        // its own: the worker may be mid-relaunch (approve, restart,
+        // restore rewrite the record under the same incarnation).
+        // The deadline still ends it, grace or not.
+        let missing_in_grace = missing_since
+            .values()
+            .any(|since| since.elapsed() < UNKNOWN_NAME_GRACE);
+        if ((!still_working && !waiting_on_unknown && !missing_in_grace) || now >= deadline) {
             if !unknown.is_empty() {
                 return Err(unknown_wait_error(&unknown));
             }
+            // Who disappeared, judged at the end: a seen name that
+            // is absent now, or present under a different
+            // incarnation than the one first seen. Sorted so the
+            // report does not depend on map iteration order.
+            let disappeared: Vec<String> = {
+                let current: HashMap<String, (u64, Box<str>)> = workers
+                    .iter()
+                    .filter(|w| selected(w))
+                    .map(|w| (w.name.to_string(), (w.created, w.session.clone())))
+                    .collect();
+                let mut gone: Vec<String> = first_seen
+                    .iter()
+                    .filter(|(name, first)| current.get(name).is_none_or(|now| now != first))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                gone.sort();
+                gone
+            };
+            // A timeout is the deadline reached with unsettled work
+            // still pending. `still_working` already excludes the
+            // two early-success shapes — idle-settled workers are
+            // in `settled`, wedged panes are not in `pending` at
+            // all — so either stays a success even on the deadline
+            // tick, while `pending_approval` workers (never settled)
+            // and plain running workers time out here.
+            let timed_out = now >= deadline && still_working;
             // The idle rule only ends the wait early; it is not a completion
             // report. Never put a worker whose status is still running in
             // `finished`: a false join invites the caller to launch the next
@@ -338,9 +448,12 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
                     format!("{}{}={}", w.name, note, w.status_label())
                 })
                 .collect();
-            if scoped && workers.iter().all(|w| !selected(w)) {
-                // A scope that matches nothing and will never match reads
-                // like a clean join; say so instead.
+            // A scope that matches nothing and will never match reads
+            // like a clean join; say so instead. A scope whose worker
+            // matched and then disappeared is not that scope: it
+            // produced a report (below, returned as a non-success
+            // outcome) rather than this error.
+            if scoped && disappeared.is_empty() && workers.iter().all(|w| !selected(w)) {
                 return Err(format!(
                     "no worker matches {}",
                     scope_label(objective.as_deref(), parent.as_deref())
@@ -348,7 +461,9 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
             }
             // `pending_approval` sits after `errors` so the long-standing
             // "finished: ... pending: ... errors: ..." prefix stays intact.
-            return Ok(format!(
+            // `disappeared` is appended only when non-empty, so a
+            // successful report keeps its exact previous shape.
+            let mut report = format!(
                 "finished: {}. pending: {}. errors: {}. pending_approval: {}. statuses: {}",
                 if finished.is_empty() {
                     "none".to_string()
@@ -370,8 +485,20 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<String, String>
                 } else {
                     pending_approval.join(", ")
                 },
-                summary.join(", ")
-            ));
+                if summary.is_empty() {
+                    "none".to_string()
+                } else {
+                    summary.join(", ")
+                }
+            );
+            if !disappeared.is_empty() {
+                report.push_str(&format!(". disappeared: {}", disappeared.join(", ")));
+            }
+            return Ok(WaitOutcome {
+                report,
+                timed_out,
+                disappeared,
+            });
         }
         // Hand the (refreshed) listing back for the next pass to recycle.
         prev = Some(crate::registry::Listing {
