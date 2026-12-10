@@ -341,3 +341,174 @@ fn a_send_from_a_worker_names_the_sender() {
     assert!(ok, "{err}");
     assert!(out.contains("\"from\":\"lead\""), "{out}");
 }
+
+/// T4 (comm08/comm04): a message is data typed into the recipient pane,
+/// not keys for its TUI. ESC sequences and C0 controls (`^C`, `^U`, BEL,
+/// a lone CR) must be stripped before `send-keys -l`, so a minimally
+/// trusted sender (the `parent-only` preset is `message_parent` alone)
+/// cannot drive the parent harness terminal beyond prompt text.
+///
+/// Red on the base by code reading: `send_as` checked only non-empty
+/// and `type_text` passed the text verbatim to `send-keys -l --`.
+#[test]
+fn send_strips_escape_and_c0_controls_before_typing() {
+    let p = Project::new("send-sanitize");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "send",
+        "kid",
+        "go\x1b[31mred\x1b[0m \x03stop\x15now\rhere\x07",
+    ]);
+    assert!(ok, "{err}");
+    let sent = sent_texts(&p);
+    assert!(sent.contains("gored stopnowhere"), "{sent:?}");
+    assert!(!sent.contains('\x1b'), "raw ESC reached the pane: {sent:?}");
+    assert!(!sent.contains('\x03'), "raw ^C reached the pane: {sent:?}");
+    assert!(!sent.contains("[31m"), "CSI body reached the pane: {sent:?}");
+    assert!(!sent.contains('\r'), "raw CR reached the pane: {sent:?}");
+
+    // The message log records what was actually typed, not the raw bytes.
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("gored stopnowhere"), "{out}");
+    assert!(!out.contains("[31m"), "{out}");
+}
+
+/// T4 (comm08): in a multiline send the text travels as one bracketed
+/// paste (`load-buffer` + `paste-buffer -p`). An embedded
+/// `ESC[201~` would close that paste early in the recipient TUI and
+/// let the tail act as keys, a lone CR would fragment under `send-keys
+/// -l` semantics, and C0 bytes have no business in pasted prompt text.
+///
+/// Red on the base by code reading: `type_text` fed the payload to
+/// `load-buffer` verbatim.
+#[test]
+fn multiline_send_neutralizes_an_outgoing_bracketed_paste_end() {
+    let p = Project::new("send-paste-sanitize");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "send",
+        "kid",
+        "first\x1b[201~injected\nsecond\x03line\ttabbed\r\nthird",
+    ]);
+    assert!(ok, "{err}");
+    assert!(
+        p.logged().contains("paste-buffer -d -p -b"),
+        "{}",
+        p.logged()
+    );
+    let buffers = fs::read_to_string(p.dir.join("buffers.log")).unwrap_or_default();
+    assert!(
+        buffers.contains("firstinjected\nsecondline    tabbed\nthird"),
+        "{buffers:?}"
+    );
+    assert!(
+        !buffers.contains('\x1b'),
+        "raw ESC reached the paste buffer: {buffers:?}"
+    );
+    assert!(
+        !buffers.contains("[201~"),
+        "bracketed-paste terminator survived: {buffers:?}"
+    );
+    assert!(!buffers.contains('\x03'), "raw ^C in paste: {buffers:?}");
+    assert!(!buffers.contains('\r'), "raw CR in paste: {buffers:?}");
+}
+
+/// T4: a message that is only terminal controls sanitizes to nothing.
+/// It must be refused like an empty message, and above all it must not
+/// press Enter into the recipient pane, where an Enter would submit
+/// whatever the operator already parked in that composer.
+///
+/// Red on the base by code reading: the trim check ran on the raw
+/// text (controls are not whitespace), so the send typed the raw
+/// controls and pressed Enter, exiting 0.
+#[test]
+fn a_controls_only_message_is_rejected_without_pressing_enter() {
+    let p = Project::new("send-controls-only");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
+    assert!(ok, "{err}");
+    let stamp_lines = || {
+        fs::read_to_string(p.dir.join("stamps.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let before = stamp_lines();
+
+    let (ok, _, err) = p.run(&["worker", "send", "kid", "\x03\x1b[31m\x15"]);
+    assert!(
+        !ok,
+        "a message that is only terminal controls must be refused"
+    );
+    assert!(err.contains("empty"), "{err}");
+    assert_eq!(
+        stamp_lines(),
+        before,
+        "no keystroke, Enter included, may reach the pane"
+    );
+
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+}
+
+/// T4 (comm04/comm10): `confirm_submitted` used to return `()` and
+/// only log, so `send_as` returned `Ok` and MCP answered "Message
+/// sent" for a text still sitting in the recipient composer. The
+/// result must propagate: CLI exits non-zero, no message-log line
+/// claims delivery, and MCP answers `isError:true`.
+///
+/// Red on the base by code reading: `confirm_submitted(...);` was
+/// called for its log line and its outcome discarded.
+#[test]
+fn a_message_still_parked_in_the_composer_is_not_a_success() {
+    let p = Project::new("send-parked-honest");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
+    assert!(ok, "{err}");
+    // The fake pane capture is static, so the payload still shows on
+    // the input line after the recovery Enter as well.
+    let pane = [("MX_FAKE_PANE", "composer: parked-tail")];
+    let stamp_lines = || {
+        fs::read_to_string(p.dir.join("stamps.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let before = stamp_lines();
+
+    let (ok, _, err) = p.run_env(&["worker", "send", "kid", "parked-tail"], &pane);
+    assert!(
+        !ok,
+        "CLI must not affirm a parked message was delivered: {err}"
+    );
+    assert!(err.contains("parked"), "{err}");
+    assert_eq!(
+        stamp_lines() - before,
+        3,
+        "text, first Enter, one recovery Enter"
+    );
+
+    // No message-log line claims the parked text was delivered.
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+
+    // Same honest ack on the MCP surface.
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"message_worker\",\"arguments\":{\"name\":\"kid\",\"message\":\"parked-tail\"}}}\n";
+    let out = mcp_call(&p, &pane, call);
+    assert!(
+        out.contains("\"isError\":true"),
+        "MCP must not answer Message sent for a parked message: {out}"
+    );
+    assert!(out.contains("parked"), "{out}");
+}
