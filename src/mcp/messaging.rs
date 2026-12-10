@@ -244,12 +244,25 @@ impl Server {
                 WORKER_STATUSES.join(", ")
             ));
         }
-        worker::set_status(&self.root, &name, &status)?;
-        Ok(format!(
-            "{} is now {}.",
-            crate::util::display_safe(&name, false),
-            status
-        ))
+        let agent = worker::set_status(&self.root, &name, &status)?;
+        // Only the persisted record may be affirmed, exactly as on the
+        // CLI `worker status` path: when `set_status` could only queue
+        // the report in the status channel, the returned record carries
+        // the requested status in memory while the host merge may still
+        // refuse it. Re-read the record and say "queued" until the
+        // merge has actually landed.
+        match crate::registry::find(&self.root, &name) {
+            Ok(Some(record)) if &*record.status == status.as_str() => Ok(format!(
+                "{} is now {}.",
+                crate::util::display_safe(&record.name, false),
+                crate::util::display_safe(&record.status, false)
+            )),
+            _ => Ok(format!(
+                "{} status {} queued, not yet applied to the record.",
+                crate::util::display_safe(&agent.name, false),
+                crate::util::display_safe(&agent.status, false)
+            )),
+        }
     }
 
     pub(super) fn wait_workers(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {

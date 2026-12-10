@@ -125,11 +125,35 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
         }
     };
     let agent = worker::set_status(root, &name, &status)?;
-    println!(
-        "{} {}",
-        util::display_safe(&agent.name, false),
-        util::display_safe(&agent.status, false)
-    );
+    // Only the persisted record may be affirmed: when `set_status` could
+    // only queue the report in the status channel (a read-only caller),
+    // the returned record already carries the requested status in memory
+    // while the host merge may still refuse it. Re-read the record and
+    // say "queued" until the merge has actually landed.
+    match registry::find(root, &name) {
+        Ok(Some(record)) if &*record.status == status.as_str() => {
+            println!(
+                "{} {}",
+                util::display_safe(&record.name, false),
+                util::display_safe(&record.status, false)
+            );
+        }
+        Ok(Some(record)) => {
+            println!(
+                "{} {} queued (record still {})",
+                util::display_safe(&agent.name, false),
+                util::display_safe(&agent.status, false),
+                util::display_safe(&record.status, false)
+            );
+        }
+        _ => {
+            println!(
+                "{} {} queued (record not yet updated)",
+                util::display_safe(&agent.name, false),
+                util::display_safe(&agent.status, false)
+            );
+        }
+    }
     Ok(0)
 }
 
@@ -172,11 +196,46 @@ fn check_artifact(value: &str) -> Result<String, String> {
     }
     Ok(value.to_string())
 }
+/// The refusal `worker::set_status` returns for a refused `Direct` write
+/// (mirrored here because that wording is private to `worker::status`,
+/// which stays the final judge under the registry lock).
+fn direct_transition_refusal(from: &str, to: &str) -> String {
+    let legal_exit = match from {
+        "pending" => {
+            "only approve, deny or the approval sweep can move a pending worker"
+        }
+        "done" | "error" | "paused" => {
+            "only an explicit restart can revive a done/error/paused worker"
+        }
+        "denied" | "killed" => "denied/killed are absorbing; no status write can move them",
+        _ => "only a running/waiting worker may change status this way",
+    };
+    format!(
+        "status transition `{}` -> `{}` refused via Direct: {legal_exit}",
+        util::display_safe(from, false),
+        util::display_safe(to, false)
+    )
+}
+
+/// Refuse a `Direct` transition before any side effect (the outbox append
+/// of `submit-result`): a refused submit leaves zero orphan lines.
+fn gate_direct_transition(from: &str, to: &str) -> Result<(), String> {
+    if registry::can_transition(from, to, registry::TransitionVia::Direct) {
+        Ok(())
+    } else {
+        Err(direct_transition_refusal(from, to))
+    }
+}
+
 /// `mx worker submit-result`: record a structured result and set the status.
 ///
 /// Two writes, in this order: the outbox line first, then the status. A
 /// status without a line would make `wait_workers` return a worker whose
-/// result a parent can never read.
+/// result a parent can never read. The transition is gated *before* the
+/// append (under the registry lock when this caller can take it), so a
+/// refused transition leaves no orphan line; the status is only printed
+/// once the persisted record carries it, or reported as queued when
+/// `set_status` could only queue it in the status channel.
 ///
 /// Exit code (CLI-04): 0 when the recorded result is `--ok`, 1 when it is
 /// `--fail`/`--error`. The command itself succeeded in both cases -- the
@@ -309,28 +368,63 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
         }
         Caller::Orchestrator | Caller::NoTty { env_name: None } => {}
     }
+    let target = if ok { "done" } else { "error" };
+    // Gate before any append. When this caller can take the registry
+    // lock, hold it across the gate, the append and the status write so
+    // no concurrent writer can settle the worker in between and turn
+    // the appended line into an orphan (`set_status` re-judges under
+    // its own nested acquisition of the same lock). A read-only caller
+    // cannot take the lock: it gates on the fresh snapshot and
+    // `set_status` re-judges before queueing or saving, as before.
+    let _lock = registry::lock(root).ok();
     let worker = registry::find(root, &name)?
         .ok_or_else(|| format!("unknown worker `{}`", util::display_safe(&name, false)))?;
+    gate_direct_transition(&worker.status, target)?;
     let summary = summary.unwrap_or_default();
     let blocked = blocked.unwrap_or_default();
     // The line format has no room for a newline: a second line would be read
     // as a second report. Multi-line summaries (--stdin) are folded to spaces.
     let line = inbox::result_line(&inbox::ResultLine {
         ok,
-        status: if ok { "done" } else { "error" },
+        status: target,
         summary: &fold_lines(&summary),
         files: &files,
         blocked: &fold_lines(&blocked),
         artifact: &artifact,
     });
     let path = inbox::append_line(&worker, &line)?;
-    let agent = worker::set_status(root, &name, if ok { "done" } else { "error" })?;
-    println!(
-        "{} {} {}",
-        util::display_safe(&agent.name, false),
-        util::display_safe(&agent.status, false),
-        util::display_safe(&path.display().to_string(), false)
-    );
+    let agent = worker::set_status(root, &name, target)?;
+    // Affirm the status only once the persisted record carries it. In
+    // the channel fallback the line is already durable and the report
+    // queued for the host merge, but that merge may still refuse it:
+    // say "queued" instead of printing the target as settled fact.
+    match registry::find(root, &name) {
+        Ok(Some(record)) if &*record.status == target => {
+            println!(
+                "{} {} {}",
+                util::display_safe(&record.name, false),
+                util::display_safe(&record.status, false),
+                util::display_safe(&path.display().to_string(), false)
+            );
+        }
+        Ok(Some(record)) => {
+            println!(
+                "{} {} queued in {} (record still {})",
+                util::display_safe(&agent.name, false),
+                util::display_safe(&agent.status, false),
+                util::display_safe(&path.display().to_string(), false),
+                util::display_safe(&record.status, false)
+            );
+        }
+        _ => {
+            println!(
+                "{} {} queued in {} (record not yet updated)",
+                util::display_safe(&agent.name, false),
+                util::display_safe(&agent.status, false),
+                util::display_safe(&path.display().to_string(), false)
+            );
+        }
+    }
     // CLI-04: a recorded failure is a non-zero exit (see the fn doc), so
     // the caller can branch on `$?` without parsing the line just printed.
     Ok(i32::from(!ok))
