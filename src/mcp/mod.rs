@@ -70,7 +70,11 @@ pub(crate) struct Server {
     /// claimed name. Empty for the orchestrator and for a pane without a
     /// record.
     agent: String,
-    /// Name of that worker's parent. `--parent`, or `MX_PARENT`.
+    /// The *claimed* parent of that worker: `--parent`, or `MX_PARENT`.
+    /// Cross-check only, never the send target: `message_parent` resolves
+    /// the target from the caller's record parent at call time (T2, as the
+    /// CLI gate does for `send`, ID-06) and refuses a non-empty claim that
+    /// diverges from it.
     parent: String,
     /// mx tools this worker may call, resolved from the caller's record by
     /// `policy_for_caller` - never from `MX_TOOLS`.
@@ -101,6 +105,8 @@ impl Server {
             crate::worker::Caller::Orchestrator
             | crate::worker::Caller::PaneWithoutRecord { .. } => String::new(),
         };
+        // Claimed parent only (see the field): a worker relaunching this
+        // server can forge `MX_PARENT`, so it must never become a target.
         let parent = std::env::var("MX_PARENT").unwrap_or_default();
         let policy = policy::policy_for_caller(&root, &caller);
         Server {
@@ -114,11 +120,30 @@ impl Server {
         }
     }
 
+    /// `Server::new` with the claimed parent taken from `--parent` argv
+    /// instead of `MX_PARENT`, for dispatch when the flag is present
+    /// without `--self`. The claim is stored exactly like the environment
+    /// one — as a cross-check for `message_parent`, never as its target —
+    /// so a forged flag is refused by name at send time instead of being
+    /// silently dropped here.
+    pub(crate) fn new_with_claimed_parent(
+        root: PathBuf,
+        cfg: Config,
+        tmux: Tmux,
+        claimed_parent: String,
+    ) -> Server {
+        let mut server = Server::new(root, cfg, tmux);
+        server.parent = claimed_parent;
+        server
+    }
+
     /// Build a server that already knows its owning worker, for hosts that do
     /// not forward the worker environment to MCP children.
     ///
     /// `self_name` is the worker running this server; `parent_name` is the
-    /// worker that spawned it. Mixing them made `message_parent` self-send.
+    /// *claimed* parent (the actual target is resolved from this worker's
+    /// record at call time — see the `parent` field). Mixing them made
+    /// `message_parent` self-send.
     ///
     /// The declared name is never taken on trust: it is cross-checked against
     /// the process's real identity, resolved the same way the CLI gate

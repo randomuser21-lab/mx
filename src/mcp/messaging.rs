@@ -50,10 +50,36 @@ impl Server {
         if message.trim().is_empty() {
             return Err("argument `message` must not be empty".to_string());
         }
-        if self.parent.is_empty() || self.parent == self.agent {
+        // The target is the record parent of the resolved caller, read
+        // fresh here — never the claimed parent (`--parent`/`MX_PARENT`)
+        // snapshotted at server start (T2; comm01/comm02/comm04). That
+        // claim is forgeable by a worker relaunching its own MCP server,
+        // and using it verbatim let a `parent-only` worker send to any
+        // live worker. It now serves only as a cross-check: a non-empty
+        // claim diverging from the record parent is an explicit refusal
+        // and nothing is sent, to the claim or to the record parent. An
+        // empty claim asserts nothing (a harness that did not forward
+        // the environment), so the record parent is used as-is — the
+        // same authority the CLI `send` gate classifies by (ID-06).
+        let Some(caller_name) = self.caller.effective_worker_name(&self.root) else {
+            return Err("this worker has no distinct parent".to_string());
+        };
+        let record_parent = match crate::registry::find(&self.root, &caller_name) {
+            Ok(Some(record)) => record.parent.to_string(),
+            _ => return Err("this worker has no distinct parent".to_string()),
+        };
+        if !self.parent.is_empty() && self.parent != record_parent {
+            return Err(format!(
+                "refusing to message a parent: claimed parent `{}` does not match the record parent `{}` of `{}` \u{2014} no message sent",
+                crate::util::display_safe(&self.parent, false),
+                crate::util::display_safe(&record_parent, false),
+                crate::util::display_safe(&caller_name, false)
+            ));
+        }
+        if record_parent.is_empty() || record_parent == caller_name || record_parent == self.agent {
             return Err("this worker has no distinct parent".to_string());
         }
-        let parent = self.parent.clone();
+        let parent = record_parent;
         let a = find(&self.root, &parent)?;
         if !crate::worker::tmux_for(&a).session_live(&a.session) {
             return Err(format!(
@@ -61,7 +87,7 @@ impl Server {
                 crate::util::display_safe(&parent, false)
             ));
         }
-        worker::send_as(&self.root, &parent, &self.agent, &message)?;
+        worker::send_as(&self.root, &parent, &caller_name, &message)?;
         Ok(format!(
             "Message sent to parent `{}`.",
             crate::util::display_safe(&parent, false)
