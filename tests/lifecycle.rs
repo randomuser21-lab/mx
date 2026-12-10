@@ -162,9 +162,18 @@ fn a_parked_message_gets_one_more_enter() {
 ///
 /// The fake has no hook that respawns on a `list-panes` call, so this
 /// test wraps it: the wrapper delegates to the real fake and, after
-/// the first `pane_id` locate of the send, runs `respawn-pane`
-/// against it, returning the stale locate output. The re-verify
-/// before typing then sees the new incarnation.
+/// every targeted `pane_id` locate of `mx-lead` and before any
+/// keystroke, replays the intercepted socket globals (`-L ...`) into
+/// a `respawn-pane` against the same fake server, returning the
+/// stale locate output it captured before respawning. Replaying the
+/// `-L` prefix matters: the fake keeps per-socket session state, so
+/// a bare `respawn-pane` lands on the default server, finds no
+/// `mx-lead` there and never churns the incarnation `send_as` reads
+/// (the send then legitimately types into the still-current pane).
+/// Respawning after every pre-typing locate, not just the first,
+/// keeps the trigger independent of how many locates precede the
+/// operative one: the re-verify before typing always compares the
+/// operative locate against a successor incarnation.
 #[test]
 fn a_respawn_between_pane_locate_and_typing_is_refused_without_typing() {
     let p = Project::new("send-pane-respawn");
@@ -178,33 +187,40 @@ fn a_respawn_between_pane_locate_and_typing_is_refused_without_typing() {
     let mut perms = fs::metadata(&real).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&real, perms).unwrap();
-    let counter = p.dir.join("pane-locate-count");
+    let typed = p.dir.join("pane-typed");
     let wrapper = format!(
         r#"#!/usr/bin/env python3
 import subprocess, sys
 REAL = {real:?}
-COUNTER = {counter:?}
+TYPED = {typed:?}
 args = sys.argv[1:]
-is_locate = "list-panes" in args and any("pane_id" in a for a in args)
+def target_of(argv):
+    for i, a in enumerate(argv):
+        if a == "-t" and i + 1 < len(argv):
+            return argv[i + 1]
+    return ""
+def session_of(target):
+    t = target[1:] if target.startswith("=") else target
+    return t.split(":")[0]
+is_locate = "list-panes" in args and any("pane_id" in a for a in args) and session_of(target_of(args)) == "mx-lead"
+is_typing = "send-keys" in args or "paste-buffer" in args or "load-buffer" in args
 done = subprocess.run([REAL] + args, capture_output=True)
-if is_locate:
+if is_typing:
+    open(TYPED, "w").write("1")
+elif is_locate:
     try:
-        n = int(open(COUNTER).read().strip() or "0")
+        already_typed = open(TYPED).read().strip() == "1"
     except Exception:
-        n = 0
-    n += 1
-    open(COUNTER, "w").write(str(n))
-    if n == 1:
-        subprocess.run(
-            [REAL, "respawn-pane", "-k", "-t", "=mx-lead:", "-c", ".", "true"],
-            capture_output=True,
-        )
+        already_typed = False
+    if not already_typed:
+        prefix = args[:args.index("list-panes")]
+        subprocess.run([REAL] + prefix + ["respawn-pane", "-k", "-t", "=mx-lead:", "-c", ".", "true"], capture_output=True)
 sys.stdout.buffer.write(done.stdout)
 sys.stderr.buffer.write(done.stderr)
 sys.exit(done.returncode)
 "#,
         real = real.display().to_string(),
-        counter = counter.display().to_string(),
+        typed = typed.display().to_string(),
     );
     let tmux_path = p.dir.join("tmux");
     fs::write(&tmux_path, wrapper).unwrap();
