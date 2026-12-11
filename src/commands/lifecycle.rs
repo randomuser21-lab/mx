@@ -64,6 +64,14 @@ pub(crate) fn cmd_send(root: &Path, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 pub(crate) fn cmd_back(cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+    // Strict: one optional session only. A second token used to be
+    // ignored, so `mx back a b` silently attached to `a`.
+    if let Some(extra) = args.get(1) {
+        return Err(format!(
+            "unexpected argument `{}`\n\n  usage: mx back [SESSION]",
+            util::display_safe(extra, false)
+        ));
+    }
     let target = args.first().cloned().unwrap_or_else(|| {
         if cfg.general.orchestrator_session.trim().is_empty() {
             env::var("MX_ORCHESTRATOR").unwrap_or_default()
@@ -277,12 +285,21 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     // A worker that closes its own session dies before it can report, so the
     // kill is refused unless the caller insists. See `worker::check_self_kill`.
     let force = args.iter().any(|a| a == "--force");
-    let name = args
+    // Skip only the flags themselves: a worker name may legally start with
+    // a single dash, and rejecting it was a regression. Strict beyond the
+    // first name, though: a second positional used to be ignored while the
+    // first worker was closed, so `kill a b` silently killed `a` alone.
+    // Refuse before any kill, naming the extra as `objective show` does.
+    let mut positionals = args
         .iter()
-        // Skip only the flags themselves: a worker name may legally start with
-        // a single dash, and rejecting it was a regression.
-        .find(|a| a.as_str() != "--forget" && a.as_str() != "--force")
-        .ok_or("mx kill needs a worker name")?;
+        .filter(|a| a.as_str() != "--forget" && a.as_str() != "--force");
+    let name = positionals.next().ok_or("mx kill needs a worker name")?;
+    if let Some(extra) = positionals.next() {
+        return Err(format!(
+            "unexpected argument `{}`\n\n  usage: mx worker kill NAME [--forget] [--force]",
+            util::display_safe(extra, false)
+        ));
+    }
     worker::kill(root, tmux, name, forget, force)?;
     if forget {
         println!("{} removed", util::display_safe(name, false));
