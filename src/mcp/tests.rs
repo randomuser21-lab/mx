@@ -101,6 +101,92 @@ fn tools_list_matches_the_shared_tool_names() {
 }
 
 #[test]
+fn explicit_tool_spec_pairs_serve_each_tool_under_its_own_name() {
+    // The `(name, spec)` pairs in schema.rs are explicit, not parsed back
+    // out of the JSON: a policy allowing exactly one TOOL_NAMES entry must
+    // serve that tool's own spec (the `"name"` inside it) plus the always-on
+    // feedback tool. A swapped, duplicated or missing pair would serve a
+    // neighbour's spec under this name, or drop this tool entirely.
+    for name in crate::mcpconfig::TOOL_NAMES {
+        let policy = crate::policy::ToolPolicy::parse(name).unwrap();
+        let list = Value::parse(&tools_json(&policy)).unwrap();
+        let tools = match obj_get(list.as_object().unwrap(), "tools").unwrap() {
+            Value::Array(items) => items,
+            other => panic!("tools is not an array: {other:?}"),
+        };
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| {
+                obj_get(tool.as_object().unwrap(), "name")
+                    .and_then(Value::as_str)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [*name, crate::mcpconfig::FEEDBACK_TOOL],
+            "policy {name}"
+        );
+    }
+}
+
+#[test]
+fn list_models_schema_and_omp_extension_keep_parity() {
+    // MCP side: `harness` is the only input and it is optional (omit it for
+    // general.default_harness), with the JSON result the CLI spells out.
+    let list = Value::parse(&tools_json(&crate::policy::ToolPolicy::all())).unwrap();
+    let input = schema(&list, "list_models").as_object().unwrap();
+    let props = obj_get(input, "properties").and_then(Value::as_object).unwrap();
+    let prop_names: Vec<&str> = props.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(prop_names, ["harness"]);
+    if let Some(required) = obj_get(input, "required") {
+        let required: Vec<&str> = match required {
+            Value::Array(items) => items.iter().map(|v| v.as_str().unwrap()).collect(),
+            other => panic!("required is not an array: {other:?}"),
+        };
+        assert!(!required.contains(&"harness"), "harness must stay optional");
+    }
+    let output_props = obj_get(
+        tool(&list, "list_models").as_object().unwrap(),
+        "outputSchema",
+    )
+    .and_then(Value::as_object)
+    .and_then(|out| obj_get(out, "properties"))
+    .and_then(Value::as_object)
+    .unwrap();
+    let mut output_names: Vec<&str> =
+        output_props.iter().map(|(key, _)| key.as_str()).collect();
+    output_names.sort_unstable();
+    assert_eq!(output_names, ["harness", "models"]);
+
+    // OMP side: the native extension registers the same tool, with the same
+    // optional harness, as a read through the parent CLI (`mx models
+    // --json`, via runMx like every other tool in the template) rather than
+    // a second implementation. A harness that is blank or looks like a flag
+    // is refused before it reaches that CLI.
+    let source = include_str!("../../tools/mx-omp.ts");
+    let declaration = source
+        .split("name: \"list_models\"")
+        .nth(1)
+        .expect("OMP extension has no list_models tool");
+    let segment = declaration.split("registerTool({").next().unwrap();
+    assert!(segment.contains(".optional()"), "OMP harness must be optional");
+    assert!(
+        segment.contains("\"models\", \"--json\""),
+        "OMP list_models must ask the parent CLI for `mx models --json`"
+    );
+    assert!(segment.contains("runMx"), "OMP list_models must use runMx");
+    assert!(
+        segment.contains("approval: \"read\""),
+        "OMP list_models is read-only"
+    );
+    assert!(
+        segment.contains("startsWith(\"-\")"),
+        "OMP list_models must reject a flag-shaped harness"
+    );
+}
+
+#[test]
 fn feedback_tool_is_advertised_under_every_policy() {
     for spec in ["all", "parent-only", "none"] {
         let list = Value::parse(&tools_json(
