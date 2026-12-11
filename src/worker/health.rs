@@ -91,7 +91,7 @@ pub(crate) enum Attention {
 
 impl Attention {
     /// The word `list_workers` reports.
-    pub(crate) fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Attention::None => "none",
             Attention::Wait => "wait",

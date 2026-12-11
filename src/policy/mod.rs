@@ -20,7 +20,7 @@
 //! — the MCP `tools/call` gate (`src/mcp/mod.rs`), the CLI gate
 //! (`src/commands/policy.rs`), and the MCP dispatch's own argument
 //! validation — goes through [`DenialCode`]: the same refusal carries the
-//! same stable snake_case code on both surfaces, followed by the valid
+//! same stable `snake_case` code on both surfaces, followed by the valid
 //! next call the server itself formulates. The CLI prints that
 //! `[code] alternative` segment on stderr (its exit status is unchanged);
 //! MCP embeds it in the tool error text (or in the JSON-RPC error message
@@ -73,7 +73,7 @@ pub(crate) const STATUS_SELF: &str = "set_worker_status:self";
 /// and MCP surfaces: the same refusal renders `[{code}] {alternative}`
 /// on both, so a supervisor can branch on the code instead of parsing
 /// prose, and the alternative names the valid next call. The strings
-/// are snake_case and are a compatibility contract — renumbering or
+/// are `snake_case` and are a compatibility contract — renumbering or
 /// renaming one breaks clients that learned to auto-correct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DenialCode {
@@ -92,8 +92,8 @@ pub(crate) enum DenialCode {
 }
 
 impl DenialCode {
-    /// The stable snake_case wire spelling of this code.
-    pub(crate) fn code(&self) -> &'static str {
+    /// The stable `snake_case` wire spelling of this code.
+    pub(crate) fn code(self) -> &'static str {
         match self {
             DenialCode::ToolNotAllowed => "tool_not_allowed",
             DenialCode::CommandNotInToolSurface => "command_not_in_tool_surface",
@@ -107,7 +107,7 @@ impl DenialCode {
     /// The shared refusal segment both surfaces print: `[code] alternative`.
     /// `alternative` is formulated by the server (the allowlist, the
     /// completion channel, or the corrected call shape), never by the caller.
-    pub(crate) fn line(&self, alternative: &str) -> String {
+    pub(crate) fn line(self, alternative: &str) -> String {
         format!("[{}] {}", self.code(), alternative)
     }
 }

@@ -550,12 +550,13 @@ impl Server {
 /// shared `[invalid_args]` segment: the historical detail stays first
 /// (it already names the offending field and any `did you mean`
 /// suggestion), the code and the corrected call shape follow.
-fn invalid_args_refusal(detail: String) -> String {
-    format!(
-        "{detail}; {}",
-        crate::policy::DenialCode::InvalidArgs
-            .line("retry with only the arguments declared for this tool in `tools/list`")
-    )
+fn invalid_args_refusal(mut detail: String) -> String {
+    detail.push_str("; ");
+    detail.push_str(
+        &crate::policy::DenialCode::InvalidArgs
+            .line("retry with only the arguments declared for this tool in `tools/list`"),
+    );
+    detail
 }
 
 /// One tool-call failure: the text every tool error already carried,

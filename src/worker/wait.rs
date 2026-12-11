@@ -82,7 +82,7 @@ impl Default for WaitRequest {
 /// listed in `pending`, or a wedged pane reported under `errors:`). So
 /// `complete == !timed_out && disappeared.is_empty()`. This deliberately
 /// differs from an earlier prototype, whose `complete`
-/// required pending/errors/pending_approval all empty and so read an
+/// required `pending`/`errors`/`pending_approval` all empty and so read an
 /// idle-settled or wedged wait -- a CLI success -- as incomplete.
 #[derive(Debug, Clone)]
 pub(crate) struct WaitOutcome {
