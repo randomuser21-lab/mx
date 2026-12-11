@@ -124,7 +124,7 @@ const TOOL_ARGS: &[(&str, &[&str])] = &[
             "timeout_seconds",
         ],
     ),
-    ("list_workers", &["objective", "parent", "limit"]),
+    ("list_workers", &["objective", "parent", "limit", "view"]),
     ("list_models", &["harness"]),
     (
         "read_worker",

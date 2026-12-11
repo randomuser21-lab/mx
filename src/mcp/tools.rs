@@ -12,6 +12,7 @@ use super::jsonrpc::{obj_get, Value};
 use super::Server;
 use crate::registry;
 use crate::worker::{self, SpawnRequest};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 impl Server {
@@ -155,6 +156,20 @@ impl Server {
     }
 
     pub(super) fn list_workers(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+        // `view` selects the per-record serializer; the default (`full`)
+        // is the pre-existing presentation, field for field. An unknown
+        // value is a named argument error, never a silent fallback.
+        let view = optional_string_arg(args, "view")?;
+        let compact = match view.as_deref() {
+            None | Some("full") => false,
+            Some("compact") => true,
+            Some(other) => {
+                return Err(format!(
+                    "invalid argument `view`: expected `full` or `compact`, got `{}`",
+                    crate::util::display_safe(other, false)
+                ));
+            }
+        };
         let objective = optional_string_arg(args, "objective")?;
         let parent = optional_string_arg(args, "parent")?;
         // Bound the response: a 300-worker team must not blow an agent's context.
@@ -187,12 +202,48 @@ impl Server {
         // tmux-only copy reported a Prime worker as exited when its
         // daemon session was still working.
         let _ = worker::refresh_statuses(&self.root, Some(&self.cfg), &mut workers, false);
-        // Same serializer as the CLI list: a second, hand-written
-        // subset silently drifted from the registry and hid
-        // depth/socket from every MCP consumer.
-        // Stream the worker objects straight into the response buffer: the
-        // registry serializer already emits one line per worker, so an
-        // intermediate Vec plus a join only copied every record twice.
+        // Fleet counters over the workers actually returned, after the
+        // refresh above mutated their status/health in place. They are
+        // labelled `post_refresh_returned` (see `counts_basis` below)
+        // because refresh intentionally runs only on the truncated slice:
+        // refreshing the tail solely to count it would defeat the
+        // truncate-before-refresh above. When `truncated` is false the
+        // returned slice is the whole objective/parent-filtered set, so
+        // the counters are exactly the filtered counts; `count` remains
+        // the filtered total either way. Keys are the presentation words
+        // (`status_label()` / `health.as_str()`), sorted by BTreeMap so
+        // the output is deterministic.
+        let mut by_status: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut by_health: BTreeMap<&str, usize> = BTreeMap::new();
+        for worker in &workers {
+            *by_status.entry(worker.status_label()).or_insert(0) += 1;
+            *by_health.entry(worker.health.as_str()).or_insert(0) += 1;
+        }
+        let mut by_status_json = String::from("{");
+        for (i, (key, count)) in by_status.iter().enumerate() {
+            if i > 0 {
+                by_status_json.push(',');
+            }
+            by_status_json.push_str(&registry::json_string(key));
+            by_status_json.push(':');
+            by_status_json.push_str(&count.to_string());
+        }
+        by_status_json.push('}');
+        let mut by_health_json = String::from("{");
+        for (i, (key, count)) in by_health.iter().enumerate() {
+            if i > 0 {
+                by_health_json.push(',');
+            }
+            by_health_json.push_str(&registry::json_string(key));
+            by_health_json.push(':');
+            by_health_json.push_str(&count.to_string());
+        }
+        by_health_json.push('}');
+        // Per-record serializer: `full` keeps every CLI presentation field
+        // (see `to_json_line_mcp`, which only appends `health_reason` /
+        // `attention`), `compact` drops the long repeated fields (see
+        // `to_json_line_compact`). One line per worker streamed straight
+        // into the response buffer, as before.
         let mut out = String::from("{\"calling_agent\":");
         out.push_str(&registry::json_string(if self.agent.is_empty() {
             "orchestrator"
@@ -205,12 +256,27 @@ impl Server {
         out.push_str(&total.to_string());
         out.push_str(",\"truncated\":");
         out.push_str(if truncated { "true" } else { "false" });
+        out.push_str(",\"view\":");
+        out.push_str(&registry::json_string(if compact {
+            "compact"
+        } else {
+            "full"
+        }));
+        out.push_str(",\"by_status\":");
+        out.push_str(&by_status_json);
+        out.push_str(",\"by_health\":");
+        out.push_str(&by_health_json);
+        out.push_str(",\"counts_basis\":\"post_refresh_returned\"");
         out.push_str(",\"workers\":[");
         for (i, worker) in workers.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&registry::to_json_line(worker));
+            out.push_str(if compact {
+                registry::to_json_line_compact(worker)
+            } else {
+                registry::to_json_line_mcp(worker)
+            });
         }
         out.push_str("]}");
         Ok(out)
