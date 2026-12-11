@@ -278,8 +278,131 @@ impl Server {
                 registry::to_json_line_mcp(worker)
             });
         }
-        out.push_str("]}");
+        out.push(']');
+        // Additive `next_action` (A1-2, bounded to list/read): present
+        // only on a hard state and only when the suggested tool is one
+        // this caller's policy allows. Absent entirely on a healthy
+        // fleet, so the JSON above stays byte-identical then. Both the
+        // text content and structuredContent carry it, because
+        // `list_workers` is served through `json_structured`.
+        if let Some(next_action) =
+            self.list_next_action(&workers, objective.as_deref(), parent.as_deref())
+        {
+            out.push_str(",\"next_action\":");
+            out.push_str(&next_action);
+        }
+        out.push('}');
         Ok(out)
+    }
+
+    /// The `next_action` for a `list_workers` reply (A1-2, list/read
+    /// perimeter only), or `None` when no returned record is in a hard
+    /// state the caller may act on.
+    ///
+    /// One suggestion per reply, picked by descending urgency (within a
+    /// class, the first returned record wins):
+    ///
+    /// 1. `attention == human_needed` (a diagnosed `Health::Error`):
+    ///    `read_worker{name}` on the terminal, so the caller sees the
+    ///    diagnosed cause -- the record already carries `health_reason`.
+    /// 2. `attention == read_inbox` *and* an outbox file is present
+    ///    (`crate::inbox::has_outbox`, the same probe behind the
+    ///    record's `has_outbox` field): `read_worker{name, inbox:true}`.
+    ///    `attention_for` maps every settled `done`/`error` to
+    ///    `read_inbox` unconditionally, without probing the file, so a
+    ///    done worker with no outbox is not hard evidence there is a
+    ///    report to read and gets no suggestion here.
+    /// 3. `attention == approve_needed` (`pending` approval): there is
+    ///    no MCP approval tool and this field must never pretend there
+    ///    is one, so the suggestion is an observation only --
+    ///    `list_workers` re-issued with the caller's own
+    ///    `objective`/`parent` filters preserved (absent filters stay
+    ///    absent, an explicit empty `parent` stays empty/root) -- with
+    ///    a reason that says human approval is required outside MCP
+    ///    (`mx worker approve NAME` or the dashboard). Tranche: emit
+    ///    that re-list rather than nothing, because the pending record
+    ///    is already visible and the re-list is how its outcome is
+    ///    observed; the reason carries the human-approval fact the
+    ///    tool call cannot.
+    ///
+    /// Policy filter, reusing the `denial_hint` style of
+    /// `crate::policy` (consultative, never a refusal): a candidate
+    /// whose tool `self.policy.allows` rejects is skipped for the next
+    /// candidate, and when none is permitted the field is absent.
+    /// Through `call_tool` the gate has already required the tool this
+    /// handler serves, so the `list_workers` candidate is permitted by
+    /// construction there; the check stays as defence in depth for
+    /// direct dispatch. `wait`/`none` records never suggest anything.
+    fn list_next_action(
+        &self,
+        workers: &[registry::Worker],
+        objective: Option<&str>,
+        parent: Option<&str>,
+    ) -> Option<String> {
+        if self.policy.allows("read_worker") {
+            for worker in workers {
+                if worker::attention_for(worker) == worker::Attention::HumanNeeded {
+                    return Some(next_action_json(
+                        "read_worker",
+                        &format!(
+                            "{{\"name\":{}}}",
+                            registry::json_string(&worker.name)
+                        ),
+                        &format!(
+                            "worker `{}` needs human attention (attention human_needed); read its terminal output to see the diagnosed cause",
+                            crate::util::display_safe(&worker.name, false)
+                        ),
+                    ));
+                }
+            }
+            for worker in workers {
+                if worker::attention_for(worker) == worker::Attention::ReadInbox
+                    && crate::inbox::has_outbox(worker)
+                {
+                    return Some(next_action_json(
+                        "read_worker",
+                        &format!(
+                            "{{\"name\":{},\"inbox\":true}}",
+                            registry::json_string(&worker.name)
+                        ),
+                        &format!(
+                            "worker `{}` is {} (attention read_inbox) and has an outbox; read its inbox reports",
+                            crate::util::display_safe(&worker.name, false),
+                            worker.status_label()
+                        ),
+                    ));
+                }
+            }
+        }
+        if self.policy.allows("list_workers") {
+            if let Some(worker) = workers
+                .iter()
+                .find(|w| worker::attention_for(w) == worker::Attention::ApproveNeeded)
+            {
+                let mut args = String::from("{");
+                let mut first = true;
+                if let Some(objective) = objective {
+                    let _ = write!(args, "\"objective\":{}", registry::json_string(objective));
+                    first = false;
+                }
+                if let Some(parent) = parent {
+                    if !first {
+                        args.push(',');
+                    }
+                    let _ = write!(args, "\"parent\":{}", registry::json_string(parent));
+                }
+                args.push('}');
+                let shown = crate::util::display_safe(&worker.name, false);
+                return Some(next_action_json(
+                    "list_workers",
+                    &args,
+                    &format!(
+                        "worker `{shown}` is pending approval (approve_needed): human approval is required outside MCP (`mx worker approve {shown}` or the dashboard) and there is no MCP approval tool; re-list with the same filters to observe the outcome"
+                    ),
+                ));
+            }
+        }
+        None
     }
 
     pub(super) fn list_models(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
@@ -386,6 +509,82 @@ impl Server {
         Ok((text, Some(structured)))
     }
 
+    /// The `next_action` for a channel (`inbox`/`messages`) reply
+    /// (A1-2, inbox channel only), calibrated on the fields this
+    /// reply really carries -- `name`, `harness`, `status`, `task`,
+    /// `channel`, `cursor`, `lines` -- or `None` on a healthy read.
+    ///
+    /// 1. More complete lines remain after the returned cursor
+    ///    (`has_more`, derived -- see `inbox_has_more`): suggest
+    ///    `read_worker{name, inbox:true, since:<returned cursor>}`,
+    ///    i.e. the same call replayed from that cursor. A plain
+    ///    non-empty inbox read is *not* this state: the scan returns
+    ///    every complete line to EOF and the stored cursor commits,
+    ///    so suggesting `since=<end cursor>` there would only replay
+    ///    an empty tail.
+    /// 2. Empty inbox for a `done`/`error` worker (no lines returned
+    ///    -- no outbox file, or a cursor already at EOF): suggest
+    ///    `list_workers{parent:<the record's parent>}` (an empty
+    ///    parent stays the explicit root filter `""`) so the caller
+    ///    can look for the outcome among the siblings. A still
+    ///    `running`/`waiting` worker with an empty inbox is the
+    ///    normal in-progress case and gets nothing.
+    ///
+    /// Calibration note: the real inbox `Outcome` carries no
+    /// `has_more`/`truncated` flag and this perimeter forbids
+    /// touching `src/inbox`, so rule 1 is derived from the returned
+    /// cursor plus the channel file (see the probe). Either rule is
+    /// emitted only when `self.policy.allows` accepts the suggested
+    /// tool, the same consultation style as `list_next_action`. The
+    /// `messages` channel is out of the bounded scope and never
+    /// suggests.
+    fn read_inbox_next_action(
+        &self,
+        a: &registry::Worker,
+        inbox: bool,
+        outcome: &crate::inbox::Outcome,
+    ) -> Option<String> {
+        if !inbox {
+            return None;
+        }
+        if self.policy.allows("read_worker") {
+            if let Some(cursor) = outcome.cursor.as_deref() {
+                if inbox_has_more(&outcome.path, cursor) {
+                    return Some(next_action_json(
+                        "read_worker",
+                        &format!(
+                            "{{\"name\":{},\"inbox\":true,\"since\":{}}}",
+                            registry::json_string(&a.name),
+                            registry::json_string(cursor)
+                        ),
+                        &format!(
+                            "inbox for worker `{}` has more complete lines after the returned cursor (has_more); continue with read_worker using `since` set to that cursor",
+                            crate::util::display_safe(&a.name, false)
+                        ),
+                    ));
+                }
+            }
+        }
+        if outcome.lines.is_empty()
+            && matches!(a.status_label(), "done" | "error")
+            && self.policy.allows("list_workers")
+        {
+            return Some(next_action_json(
+                "list_workers",
+                &format!(
+                    "{{\"parent\":{}}}",
+                    registry::json_string(&a.parent)
+                ),
+                &format!(
+                    "inbox for worker `{}` is empty while its status is {} and no report was returned; list the workers under its parent to look for the outcome there",
+                    crate::util::display_safe(&a.name, false),
+                    a.status_label()
+                ),
+            ));
+        }
+        None
+    }
+
     /// The `inbox: true` / `messages: true` branch of `read_worker`: read
     /// one cursor-disciplined channel of the worker and format the report.
     /// The two channels differ only in reader, log tag and path label;
@@ -455,8 +654,8 @@ impl Server {
             .clone()
             .map_or_else(|| "null".to_string(), |c| registry::json_string(&c));
         let channel = if inbox { "inbox" } else { "messages" };
-        let structured = format!(
-            "{{\"name\":{},\"harness\":{},\"status\":{},\"task\":{},\"channel\":{},\"cursor\":{},\"lines\":{}}}",
+        let mut structured = format!(
+            "{{\"name\":{},\"harness\":{},\"status\":{},\"task\":{},\"channel\":{},\"cursor\":{},\"lines\":{}",
             registry::json_string(&a.name),
             registry::json_string(&a.harness),
             registry::json_string(a.status_label()),
@@ -465,6 +664,19 @@ impl Server {
             cursor_json,
             pending.outcome.lines_json()
         );
+        // Additive `next_action` (A1-2, bounded to list/read): the
+        // field travels in structuredContent only. The text reply
+        // below keeps its pinned terminal format (header, channel
+        // path, `Cursor:` line, lines JSON) byte for byte -- growing
+        // a line there would change a format existing readers parse,
+        // so the structured field is the documented carrier and old
+        // clients simply ignore it. Absent on a healthy channel read,
+        // leaving `structured` byte-identical then.
+        if let Some(next_action) = self.read_inbox_next_action(a, inbox, &pending.outcome) {
+            structured.push_str(",\"next_action\":");
+            structured.push_str(&next_action);
+        }
+        structured.push('}');
         let text = format!(
             "{}\n{}: {}\nCursor: {}\n\n{}",
             worker_header(&a.name, &a.harness, a.status_label(), &a.task),
@@ -492,4 +704,74 @@ impl Server {
         }
         Ok((text, Some(structured)))
     }
+}
+
+/// One additive `next_action` object: `{"tool":...,"args":{...},"reason":...}`.
+/// `args` arrives already rendered as a JSON object by the caller (each
+/// handler builds only the fields its suggestion needs); `tool` and
+/// `reason` are escaped here. The shape mirrors the server-formulated
+/// redirect of the `denial_hint` family (`src/policy`): the server names
+/// the valid next call, the caller never invents it.
+fn next_action_json(tool: &str, args: &str, reason: &str) -> String {
+    format!(
+        "{{\"tool\":{},\"args\":{},\"reason\":{}}}",
+        registry::json_string(tool),
+        args,
+        registry::json_string(reason)
+    )
+}
+
+/// Whether a complete inbox line remains after `cursor` in the channel
+/// file at `path` -- the derived `has_more` of `read_inbox_next_action`.
+///
+/// The real scan (`src/inbox/read.rs`) returns every complete line it
+/// buffers and exposes no `has_more` flag: past the buffered window
+/// (the scan cap, or the bounded oversized-line skips) the returned
+/// cursor can sit before further complete lines, and an incomplete
+/// trailing line being written also sits after it. So: decode the
+/// returned cursor, then look for a newline at or after its offset --
+/// a newline there terminates at least one more complete line,
+/// reaching EOF without one means only an incomplete tail (or
+/// nothing) remains. The probe is bounded and conservative: it reads
+/// at most 1 MiB past the cursor, a longer unterminated stretch
+/// reports no-more rather than risk a false suggestion, and every
+/// error (undecodable cursor, vanished file, seek/read failure --
+/// including a rotation racing the read) likewise reports no-more.
+/// The suggestion it gates is advisory only, so a false negative
+/// degrades to today's behaviour (no field) and a false positive at
+/// worst to one empty replay.
+fn inbox_has_more(path: &std::path::Path, cursor: &str) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const PROBE_CAP: u64 = 1 << 20;
+    let Ok(end) = crate::inbox::Cursor::decode(cursor) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() <= end.byte_offset {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(end.byte_offset)).is_err() {
+        return false;
+    }
+    let mut remaining = PROBE_CAP.min(meta.len() - end.byte_offset);
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len() as u64) as usize;
+        let Ok(n) = file.read(&mut chunk[..want]) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        if chunk[..n].contains(&b'\n') {
+            return true;
+        }
+        remaining -= n as u64;
+    }
+    false
 }
