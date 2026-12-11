@@ -430,12 +430,23 @@ impl Server {
                         Some(s) => tool_success_structured(&id, &text, &s, false),
                         None => tool_success(&id, &text, false),
                     },
-                    Err(text) => {
+                    Err(failure) => {
                         // A tool error reaches the harness as text, where it is
                         // easy for a model to swallow. The log is where the
                         // next session finds what actually went wrong.
+                        let ToolFailure { text, structured } = failure;
                         crate::log::error(&format!("mcp {name}"), &text);
-                        tool_success(&id, &text, true)
+                        // A failure that built a structuredContent (today:
+                        // a timed-out or disappeared `wait_workers`, an
+                        // `isError:true` by T8 parity) keeps it on the
+                        // error path too; every other tool's error stays
+                        // the plain text result it always was.
+                        match structured {
+                            Some(structured) => {
+                                tool_success_structured(&id, &text, &structured, true)
+                            }
+                            None => tool_success(&id, &text, true),
+                        }
                     }
                 })
             }
@@ -448,7 +459,7 @@ impl Server {
         &mut self,
         name: &str,
         args: Option<&[(String, Value)]>,
-    ) -> Result<(String, Option<String>), String> {
+    ) -> Result<(String, Option<String>), ToolFailure> {
         // The feedback box is a safety valve: even a `none` worker must be able
         // to say that something is broken. It is served before the allowlist,
         // and `tools/list` advertises it for every policy for the same reason.
@@ -457,7 +468,10 @@ impl Server {
             // pass on field names: the gate the other tools meet after the
             // policy check runs here instead, before the handler.
             args::validate_tool_args(name, args).map_err(invalid_args_refusal)?;
-            return self.report_feedback(args).map(|t| (t, None));
+            return self
+                .report_feedback(args)
+                .map(|t| (t, None))
+                .map_err(ToolFailure::from);
         }
         // The allowlist is enforced here, not only in `tools/list`: a harness
         // or script that calls a hidden tool by name must be refused.
@@ -466,7 +480,7 @@ impl Server {
             // The policy names what the caller may do instead - the allowlist,
             // and the completion channel when the policy keeps it - so the
             // refusal reads as a redirect.
-            return Err(match self.policy.denial_refusal(name) {
+            return Err(ToolFailure::from(match self.policy.denial_refusal(name) {
                 Some((code, hint)) => {
                     format!(
                         "tool {name} is not available to this worker; {}",
@@ -474,7 +488,7 @@ impl Server {
                     )
                 }
                 None => format!("tool {name} is not available to this worker"),
-            });
+            }));
         }
         // Strict fields (T9): after the policy check, reject any argument
         // the served `additionalProperties:false` schema does not declare,
@@ -493,14 +507,26 @@ impl Server {
                 .and_then(|a| obj_get(a, "name"))
                 .and_then(Value::as_str);
             if target.is_some_and(|target| target != self.agent) {
-                return Err(crate::policy::status_self_denial());
+                return Err(ToolFailure::from(crate::policy::status_self_denial()));
             }
+        }
+        // `wait_workers` is the one handler whose *error* also carries a
+        // structuredContent (a timed-out or disappeared wait is
+        // `isError:true` by T8 parity, and A1-5 gives it the same
+        // structured buckets as a success): its result already is the
+        // `(text, structured)` pair on both paths, so it returns directly
+        // here -- after the policy and strict-args gates above, exactly
+        // as its dispatch arm did.
+        if name == "wait_workers" {
+            return self.wait_workers(args);
         }
         // One thin arm per tool: each handler is the verbatim body of the old
         // match arm, so the JSON, error codes and side effects are unchanged.
         // The three data tools already return JSON text; serve it as
         // structuredContent too (the text block stays for old clients).
-        match name {
+        // Those arms keep plain `String` errors, converted to
+        // [`ToolFailure`] once below, so their errors are unchanged.
+        let result: Result<(String, Option<String>), String> = match name {
             "spawn_worker" => self.spawn_worker(args).map(|t| (t, None)),
             "spawn_team" => self.spawn_team(args).map(json_structured),
             "list_workers" => self.list_workers(args).map(json_structured),
@@ -511,12 +537,12 @@ impl Server {
             "message_children" => self.message_children(args).map(|t| (t, None)),
             "message_objective" => self.message_objective(args).map(|t| (t, None)),
             "set_worker_status" => self.set_worker_status(args).map(|t| (t, None)),
-            "wait_workers" => self.wait_workers(args).map(|t| (t, None)),
             other => Err(format!(
                 "unknown tool `{other}`; {}",
                 crate::policy::DenialCode::UnknownTool.line("call a tool named in `tools/list`")
             )),
-        }
+        };
+        result.map_err(ToolFailure::from)
     }
 }
 
@@ -530,6 +556,36 @@ fn invalid_args_refusal(detail: String) -> String {
         crate::policy::DenialCode::InvalidArgs
             .line("retry with only the arguments declared for this tool in `tools/list`")
     )
+}
+
+/// One tool-call failure: the text every tool error already carried,
+/// plus a `structuredContent` for the failures that built one (`None`
+/// for all of them today except `wait_workers`). The `?` conversions
+/// inside `call_tool` and its handlers turn their plain `String`
+/// errors into this type through the `From` impl, so no other tool's
+/// error text or shape changes; only `wait_workers` constructs the
+/// `Some` form, through [`ToolFailure::with_structured`].
+pub(super) struct ToolFailure {
+    pub(super) text: String,
+    pub(super) structured: Option<String>,
+}
+
+impl ToolFailure {
+    pub(super) fn with_structured(text: String, structured: String) -> ToolFailure {
+        ToolFailure {
+            text,
+            structured: Some(structured),
+        }
+    }
+}
+
+impl From<String> for ToolFailure {
+    fn from(text: String) -> ToolFailure {
+        ToolFailure {
+            text,
+            structured: None,
+        }
+    }
 }
 
 /// Pair a JSON text with itself as structured content.
