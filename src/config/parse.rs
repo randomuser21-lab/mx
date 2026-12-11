@@ -87,6 +87,12 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
                 if name.is_empty() {
                     return Err(format!("line {line_no}: empty harness name"));
                 }
+                // Harness names match `harness::from_name` case-insensitively
+                // (`eq_ignore_ascii_case`), so normalize the table key once
+                // here: `[harnesses.Claude]` must overlay the built-in
+                // `claude` (command, enabled, ...) instead of creating a
+                // separate ghost entry. A display casing belongs in `label`.
+                let name = name.to_ascii_lowercase();
                 if let Some(first) = seen_harnesses.get(&name) {
                     return Err(format!(
                         "line {line_no}: duplicate section [harnesses.{}] (first defined at line {first})",
@@ -383,4 +389,68 @@ fn split_line(raw: &str) -> (&str, Option<(&str, &str)>) {
         (&line[..i], &line[i + 1..])
     });
     (line, assignment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+    use crate::config::Config;
+
+    #[test]
+    fn harness_name_case_overlays_the_builtin_claude() {
+        // `[harnesses.Claude]` (capital C) must overlay the built-in
+        // `claude`, not create a separate ghost entry that leaves the
+        // built-in's command untouched.
+        let layer = parse("[harnesses.Claude]\ncommand = \"/opt/claude-custom\"\n").unwrap();
+        assert_eq!(layer.harnesses[0].name, "claude");
+        let mut cfg = Config::default();
+        let builtin_count = cfg.harnesses.len();
+        let builtin = cfg.harness("claude").unwrap().clone();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        assert_eq!(cfg.harnesses.len(), builtin_count);
+        assert!(!cfg.harnesses.iter().any(|h| h.name == "Claude"));
+        let claude = cfg.harness("claude").unwrap();
+        assert_eq!(claude.command, "/opt/claude-custom");
+        // Untouched fields still come from the built-in, not from the
+        // empty defaults a ghost entry would have been pushed with.
+        assert_eq!(claude.label, builtin.label);
+        assert_eq!(claude.brief_args, builtin.brief_args);
+        assert_eq!(claude.model_args, builtin.model_args);
+        assert_eq!(claude.models, builtin.models);
+    }
+
+    #[test]
+    fn harness_name_case_disabled_overlays_the_builtin_claude() {
+        // `enabled = false` under `[harnesses.Claude]` must disable the
+        // built-in `claude`; a ghost would leave the built-in enabled.
+        let layer = parse(
+            "[general]\ndefault_harness = \"codex\"\n\n[harnesses.Claude]\nenabled = false\n",
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        let builtin_count = cfg.harnesses.len();
+        cfg.apply(layer);
+        cfg.normalize().unwrap();
+        assert_eq!(cfg.harnesses.len(), builtin_count);
+        assert_eq!(
+            cfg.harnesses
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("claude"))
+                .count(),
+            1
+        );
+        assert!(cfg.harness("claude").is_none());
+        assert!(!cfg.enabled_harnesses().any(|h| h.name == "claude"));
+
+        // The same normalization makes a case-variant repeat a duplicate
+        // section, like any repeated `[harnesses.claude]` header.
+        let err =
+            parse("[harnesses.Claude]\ncommand = \"a\"\n[harnesses.claude]\ncommand = \"b\"\n")
+                .unwrap_err();
+        assert!(
+            err.contains("duplicate section [harnesses.claude]"),
+            "got: {err}"
+        );
+    }
 }

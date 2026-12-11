@@ -279,7 +279,15 @@ impl Config {
             layer.general.approve_timeout_secs,
         );
         for h in layer.harnesses {
-            if let Some(existing) = self.harnesses.iter_mut().find(|x| x.name == h.name) {
+            // Match like `harness::from_name`: case-insensitively, so a
+            // layer naming `Claude` overlays the built-in `claude` instead
+            // of pushing a ghost. The parser already lowercases the key;
+            // this keeps the merge correct for any layer.
+            if let Some(existing) = self
+                .harnesses
+                .iter_mut()
+                .find(|x| x.name.eq_ignore_ascii_case(&h.name))
+            {
                 overlay(&mut existing.label, h.label);
                 overlay(&mut existing.command, h.command);
                 overlay(&mut existing.args, h.args);
