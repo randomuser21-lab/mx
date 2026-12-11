@@ -22,6 +22,21 @@ use crate::help::{
 use crate::tmux::Tmux;
 use crate::{log, master, mcp, skill, util};
 
+/// Refuse a tail on a command that takes no argument, with the same
+/// `unexpected argument` wording the strict parsers (`objective show`,
+/// `mx log`) already use, so a typo'd extra token is named instead of
+/// silently ignored while the command runs as if it had not been typed.
+fn reject_extra_args(tail: &[String], usage: &str) -> Result<(), String> {
+    match tail.first() {
+        Some(extra) => Err(format!(
+            "unexpected argument `{}`\n\n  usage: {}",
+            util::display_safe(extra, false),
+            usage
+        )),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     if args.is_empty() {
         let root = resolve_root(None)?;
@@ -124,6 +139,9 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     // bad root is not logged into the wrong project.
     log::init(&root);
     if rest.first().is_some_and(|c| c == "doctor") {
+        // Strict tail: `mx doctor extra` used to run the probe and drop
+        // the extra token, so a mistyped check looked done.
+        reject_extra_args(&rest[1..], "mx doctor")?;
         return cmd_doctor(&root, socket_arg);
     }
     // These commands must work even when the config is broken: they are how a
@@ -132,6 +150,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     if let Some(command) = rest.first() {
         match command.as_str() {
             "init" => {
+                reject_extra_args(&rest[1..], "mx init")?;
                 enforce_worker_policy(&root, "init", &[])?;
                 return cmd_init(&root);
             }
@@ -158,15 +177,26 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
             // reaches the same text through the same command.
             "orchestrator-skill" | "supervision" => {
                 let tail = &rest[1..];
-                if let Some(flag) = tail.iter().find(|a| a.starts_with('-')) {
-                    if flag.as_str() != "--checklist" {
+                // Strict tail: the only accepted token is a single
+                // `--checklist`; a positional used to be ignored while
+                // the playbook printed as if the invocation were clean.
+                let mut checklist = false;
+                for arg in tail {
+                    if arg == "--checklist" && !checklist {
+                        checklist = true;
+                    } else if arg == "--checklist" || !arg.starts_with('-') {
+                        return Err(format!(
+                            "unexpected argument `{}`\n\n  usage: mx orchestrator-skill [--checklist]",
+                            util::display_safe(arg, false)
+                        ));
+                    } else {
                         return Err(format!(
                             "unknown option `{}`\n\n{ORCHESTRATOR_SKILL_HELP}",
-                            util::display_safe(flag, false)
+                            util::display_safe(arg, false)
                         ));
                     }
                 }
-                let text = if tail.iter().any(|a| a == "--checklist") {
+                let text = if checklist {
                     skill::checklist()
                 } else {
                     skill::playbook()
@@ -186,12 +216,19 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     let command = command.as_str();
     let tail = &rest[1..];
     match command {
-        "tui" | "dashboard" => run_tui(&root, &cfg, &tmux),
+        "tui" | "dashboard" => {
+            reject_extra_args(tail, "mx tui")?;
+            run_tui(&root, &cfg, &tmux)
+        }
         "restore" => {
+            reject_extra_args(tail, "mx restore")?;
             enforce_worker_policy(&root, "restore", tail)?;
             cmd_restore(&root, &cfg)
         }
-        "config" => Ok(cmd_config(&root, &cfg)),
+        "config" => {
+            reject_extra_args(tail, "mx config")?;
+            Ok(cmd_config(&root, &cfg))
+        }
         "models" => cmd_models(&cfg, tail),
         // The objective document is shared state: rewriting it mid-flight
         // would move the goal under a team that already read it. It belongs
@@ -313,6 +350,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
             }
         }
         "orchestrator-prompt" | "prompt" => {
+            reject_extra_args(tail, "mx orchestrator-prompt")?;
             print!("{}", config::orchestrator_instructions());
             Ok(0)
         }
