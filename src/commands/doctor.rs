@@ -2,9 +2,9 @@
 //! tmux, every enabled harness (binary, login, MCP wiring, codex flags),
 //! and the worker/session counts. Only doctor's own problems fail the command.
 
+use crate::cli::socket_for;
 use crate::config::Config;
 use crate::registry;
-use crate::socket_for;
 use crate::tmux::Tmux;
 use crate::util::{self, project_config_path, project_state_dir, which};
 use std::collections::HashMap;
@@ -39,7 +39,6 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
     let cfg = match Config::load(root) {
         Ok(cfg) => cfg,
         Err(e) => {
-            println!("config      invalid: {}", util::display_safe(&e, false));
             return Err(format!(
                 "configuration error: {}",
                 util::display_safe(&e, false)

@@ -150,7 +150,16 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
                 match arg {
                     "--stdin" => stdin = true,
                     "--force" | "-f" => force = true,
-                    other if ArgCursor::looks_like_option(other) => {
+                    // `--root`/`--socket` written in TEXT are payload, not
+                    // globals: the CLI leaves them in a `write` tail, so keep
+                    // them as words here instead of refusing them. Mirror the
+                    // spellings `parse_global_flag` recognises before a command.
+                    other
+                        if ArgCursor::looks_like_option(other)
+                            && !matches!(other, "--root" | "-C" | "--socket")
+                            && !other.starts_with("--root=")
+                            && !other.starts_with("--socket=") =>
+                    {
                         return Err(unknown_option(
                             "objective",
                             other,

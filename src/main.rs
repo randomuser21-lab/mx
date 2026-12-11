@@ -64,10 +64,6 @@ mod worker;
 
 use std::env;
 
-// `commands::doctor` resolves its socket through the crate root; the logic now
-// lives in `cli`, so re-export it here to keep `crate::socket_for` valid.
-pub use crate::cli::socket_for;
-
 fn main() {
     let started = std::time::Instant::now();
     // args_os, not args: a path or worker name carrying non-UTF8 bytes makes
@@ -84,26 +80,21 @@ fn main() {
     // long-lived cross-project file and must not persist pasted tasks or
     // secrets that happened to ride in argv.
     log::history("call", &log::redact_argv(&args));
-    match cli::run(&args) {
-        Ok(code) => {
-            log::history(
-                "exit",
-                &format!("code={} ms={}", code, started.elapsed().as_millis()),
-            );
-            std::process::exit(code)
-        }
-        Err(err) => {
-            // The error can embed a worker name, a session, a socket or a file
-            // path read from a record; keep the usage text's line breaks but
-            // drop escapes so a poisoned record cannot type to the terminal.
-            let text = util::display_safe(&err, true);
-            log::error("cli", &text);
-            eprintln!("mx: {text}");
-            log::history(
-                "exit",
-                &format!("code=1 ms={}", started.elapsed().as_millis()),
-            );
-            std::process::exit(1);
-        }
+    let (code, err) = match cli::run(&args) {
+        Ok(code) => (code, None),
+        Err(err) => (1, Some(err)),
+    };
+    if let Some(err) = err {
+        // The error can embed a worker name, a session, a socket or a file
+        // path read from a record; keep the usage text's line breaks but
+        // drop escapes so a poisoned record cannot type to the terminal.
+        let text = util::display_safe(&err, true);
+        log::error("cli", &text);
+        eprintln!("mx: {text}");
     }
+    log::history(
+        "exit",
+        &format!("code={} ms={}", code, started.elapsed().as_millis()),
+    );
+    std::process::exit(code);
 }

@@ -382,6 +382,7 @@ const WORKER_APPROVE_HELP: &str = r#"mx worker approve|deny — decide a worker 
 Usage:
   mx worker approve NAME
   mx worker deny NAME [REASON]
+  mx worker deny (--name NAME | -n NAME) [--reason TEXT]
 
 A worker spawned with `mx worker spawn --approve` (or under
 general.default_approve = true) is recorded as `pending`: it shows up in
@@ -392,6 +393,8 @@ general.default_approve = true) is recorded as `pending`: it shows up in
             recorded, not the ones the approver's environment would imply.
   deny      leaves the record as `denied` with the reason in the log. Nothing
             is launched and nothing is deleted: the request is the audit trail.
+            --name NAME (or -n NAME) and --reason TEXT replace the positional
+            NAME and REASON.
 
 `--approve-timeout SECS` on the spawn (or general.approve_timeout_secs) denies
 a request nobody answers, so a forgotten approval cannot sit pending forever.

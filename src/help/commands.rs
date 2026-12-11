@@ -7,7 +7,7 @@ pub(crate) const OBJECTIVE_HELP: &str = r"mx objective — the shared goal a set
 Usage:
   mx objective list [--json]         list objectives and how many workers share them
   mx objective show NAME             print one objective's document
-  mx objective write NAME [TEXT...]  create or replace it (--stdin to pipe, --force)
+  mx objective write NAME [TEXT...]  create or replace it (--stdin to pipe, --force|-f)
   mx objective rm NAME               delete the document (workers keep the slug)
 
 An objective is a slug plus one Markdown file:
@@ -125,7 +125,7 @@ An existing valid config is kept. If the file no longer parses, mx saves a
 config.toml.invalid backup and writes a fresh one.
 ";
 
-pub(crate) const INSTALL_HELP: &str = r"mx install claude|codex|pi|omp|freepi|opencode|unharnessed
+pub(crate) const INSTALL_HELP: &str = r"mx install claude|codex|omp|pi|freepi|opencode|unharnessed
 
 Writes mx's wiring into that harness's own configuration, so mx works outside
 a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
@@ -254,7 +254,7 @@ dashboard, or select a worker to jump into its session.
 
 Usage:
   mx master                 interactive browser (arrows/j/k, enter, q)
-  mx master --list          plain text, one project per block
+  mx master --list, -l      plain text, one project per block
   mx master --json          one JSON array of {root, workers:[...]}
 
 Keys:

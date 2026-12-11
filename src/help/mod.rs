@@ -73,7 +73,7 @@ Usage:
   mx mcp                     run the MCP server on stdio (used by harnesses)
   mx mcp install             prepare native MCP wiring for each harness
   mx models [HARNESS] [--json]  list the models a harness offers
-  mx install claude|codex|pi|omp|freepi|opencode|unharnessed
+  mx install claude|codex|omp|pi|freepi|opencode|unharnessed
                                         install mx into the harness's own config
   mx restore                 recreate workers lost to a reboot
   mx orchestrator-prompt     print notes meant for the orchestrator
@@ -188,9 +188,17 @@ const LOCK_SUBS: &[&str] = &["acquire", "release", "status", "ls"];
 /// which keeps the general overview — and `Some(error)` otherwise, with a
 /// did-you-mean suggestion when a candidate is close to the typo.
 pub(crate) fn unknown_help_error(path: &[&str]) -> Option<String> {
-    if path.is_empty() || path.iter().all(|p| matches!(*p, "--help" | "-h")) {
+    // A trailing help flag asks for the page of the path before it, so
+    // `mx help worker spawn --help` is the same request as `mx help worker spawn`.
+    let full = path;
+    let mut end = path.len();
+    while end > 0 && matches!(path[end - 1], "--help" | "-h") {
+        end -= 1;
+    }
+    if end == 0 {
         return None;
     }
+    let path = &path[..end];
     let first = path[0];
     let second = path.get(1).copied();
     let known = match first {
@@ -212,7 +220,9 @@ pub(crate) fn unknown_help_error(path: &[&str]) -> Option<String> {
             TopAliases::Only(aliases) => aliases.contains(&first),
         }),
     };
-    if known {
+    // command_help reads only the first two tokens, so that is the longest
+    // known path; a third one (`mx help worker spawn typo`) is a typo.
+    if known && path.len() <= 2 {
         return None;
     }
     // Suggest within the group the user was already addressing, else among
@@ -234,7 +244,8 @@ pub(crate) fn unknown_help_error(path: &[&str]) -> Option<String> {
             let mut names: Vec<&'static str> = vec![
                 "worker", "objective", "feedback", "lock", "init", "log", "history", "install",
                 "doctor", "config", "restore", "models", "mcp", "tui", "dashboard", "master",
-                "back", "orchestrator-prompt", "orchestrator-skill", "help",
+                "back", "home", "orchestrator-prompt", "prompt", "orchestrator-skill",
+                "supervision", "help",
             ];
             for w in WORKER_SUBS {
                 match &w.top {
@@ -250,7 +261,7 @@ pub(crate) fn unknown_help_error(path: &[&str]) -> Option<String> {
         .map_or_else(String::new, |best| format!("\n\n  did you mean `{prefix}{best}`?"));
     Some(format!(
         "unknown help topic `{}`{suggestion}\n\n  run `mx help` for the command list",
-        crate::util::display_safe(&path.join(" "), false)
+        crate::util::display_safe(&full.join(" "), false)
     ))
 }
 
