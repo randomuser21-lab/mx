@@ -349,12 +349,14 @@ mod value_flag_tests {
         }
     }
 
+    type StripCase<'a> = (&'a [&'a str], Option<&'a str>, Option<&'a str>, &'a [&'a str]);
+
     /// Outside a value slot a global flag is still a global flag, exactly
     /// as before: after a completed pair, after a boolean flag (which
     /// consumes nothing), and in a command with no value flag at all.
     #[test]
     fn global_flags_still_strip_outside_value_slots() {
-        let cases: &[(&[&str], Option<&str>, Option<&str>, &[&str])] = &[
+        let cases: &[StripCase<'_>] = &[
             (
                 &["feedback", "report", "--feedback", "hello", "--root", "/proj", "--context", "ctx"],
                 Some("/proj"),
