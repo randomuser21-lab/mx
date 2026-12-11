@@ -5,7 +5,7 @@ use super::{
 };
 use crate::config::Config;
 use crate::inbox::Cursor;
-use crate::registry::{file_stem, read_record, workers_dir, Worker};
+use crate::registry::{can_transition, TransitionVia, Worker, file_stem, read_record, workers_dir};
 use crate::util::{display_safe, project_state_dir};
 use std::collections::HashSet;
 use std::path::Path;
@@ -35,6 +35,38 @@ fn self_kill_refusal(target: &str, hit: &str) -> String {
             display_safe(target, false),
         )
     }
+}
+
+/// Why a plain kill `from -> killed` was refused, naming the legal exit
+/// from `from` (SPEC-01 §4 Kill, D1/D2). The frozen matrix authorizes
+/// only `running|waiting|done|error|paused -> killed`: `pending` leaves
+/// by approve/deny/sweep and `denied` keeps its audit trace, so neither
+/// may be *marked* `killed` - but removal is not a status write, so
+/// `kill --forget` (alone, or after a deny) remains the explicit route.
+fn kill_refusal(worker: &Worker) -> String {
+    let name = display_safe(&worker.name, false);
+    let hint = match &*worker.status {
+        "pending" => format!(
+            "only approve, deny or the approval sweep can move a pending worker; \
+             deny it first (`mx worker deny {name}`) then `mx worker kill {name} --forget`, \
+             or `mx worker kill {name} --forget` directly (deletion is not a status write)"
+        ),
+        "denied" => format!(
+            "denied is absorbing and its record is the audit trail; \
+             `mx worker kill {name} --forget` removes the record \
+             (deletion is not a status write)"
+        ),
+        _ => format!(
+            "only a running, waiting, done, error or paused worker can be \
+             marked killed; `mx worker kill {name} --forget` removes the \
+             record instead (deletion is not a status write)"
+        ),
+    };
+    format!(
+        "refusing to kill `{name}`: status transition `{} -> killed` via Kill \
+         is refused by SPEC-01; {hint}",
+        display_safe(&worker.status, false),
+    )
 }
 
 /// Refuse a kill that would close the session this process runs in.
@@ -101,6 +133,19 @@ fn check_self_kill_without_record(
 /// never decide which session is closed or which record is removed. There is
 /// deliberately no list-passing variant any more; prune revalidates through
 /// [`kill_for_prune`] instead.
+///
+/// A plain kill (no `--forget`) is a status *write*, so SPEC-01 §4 judges
+/// it by [`can_transition`] with [`TransitionVia::Kill`] on that fresh
+/// listing: only `running|waiting|done|error|paused -> killed` passes.
+/// The whole subtree is judged before any session closes, so a refusal
+/// (`pending`, `denied`, `exited` or an unknown status anywhere in the
+/// subtree) leaves every session, record, status channel and approval
+/// deadline intact and names the legal exit instead. An already-`killed`
+/// member is the caller's no-op (SPEC-01 §4): its session is rechecked
+/// and its channel/deadline cleared, but no record is rewritten.
+/// `--forget` never judges a transition: deletion is not a status write
+/// (SPEC-01 §2), which is the documented `pending` route - deny then
+/// forget, or forget directly - and prune's route too.
 pub(crate) fn kill(
     root: &Path,
     tmux: &Tmux,
@@ -189,6 +234,21 @@ fn kill_impl(
     let mut subtree = descendants_from(&all, name);
     subtree.push(target);
     check_self_kill(root, &subtree, name, force)?;
+    // SPEC-01 §4 (Kill): judge every status write of a plain kill up
+    // front, on the listing just re-read under the lock. Refusing here -
+    // before the first session closes - keeps a refusal atomic: nothing
+    // is closed, written or cleared. `--forget` skips the helper entirely
+    // (deletion, §2). An already-`killed` member is exempted as a
+    // no-op below, never as a `killed -> killed` write.
+    if !forget {
+        for worker in &subtree {
+            if &*worker.status != "killed"
+                && !can_transition(&worker.status, "killed", TransitionVia::Kill)
+            {
+                return Err(kill_refusal(worker));
+            }
+        }
+    }
     for worker in subtree {
         close_worker_session(&worker)?;
         // A status report that raced the kill must not resurrect a live
@@ -201,13 +261,20 @@ fn kill_impl(
             forget_worker(root, &worker)?;
         } else {
             let mut worker = worker;
-            worker.status = "killed".into();
-            worker.updated = crate::util::now_secs();
-            crate::registry::save(root, &worker)?;
+            // Pre-validated above the loop under this same lock. A member
+            // already `killed` reaches here as a no-op: no status write
+            // and no save (the session close and channel removal above
+            // still ran); every other member writes `killed` exactly once.
+            if &*worker.status != "killed" {
+                worker.status = "killed".into();
+                worker.updated = crate::util::now_secs();
+                crate::registry::save(root, &worker)?;
+            }
             // The approval deadline only means anything while pending; a
             // killed record must not leave one for a later incarnation to
             // be swept by (LC-08). The kill has landed (session closed,
-            // record saved), so a failed clear is logged — like the
+            // and the record saved unless it was already `killed`), so a
+            // failed clear is logged — like the
             // status channel above — instead of aborting the rest of the
             // subtree, but it must not vanish either (LC-09).
             if let Err(e) = set_approval_deadline(root, &worker.name, None) {
@@ -368,6 +435,11 @@ pub(crate) struct PruneOutcome {
 /// optional direct-parent scope). Descendants are *not* cascaded: one that
 /// is itself selected is pruned by its own step, and any other descendant
 /// is reported in [`PruneOutcome::excluded_descendants`] and left alive.
+///
+/// Prune is deletion (`--forget`), not a `Kill` status write, so no
+/// `can_transition` is judged here (SPEC-01 §2): the revalidated
+/// `done|error` selection above is the only gate, exactly as a direct
+/// `kill --forget` of one of those records needs none.
 pub(crate) fn kill_for_prune(
     root: &Path,
     // Kept for symmetry with `kill`: the session handle is resolved from
