@@ -365,7 +365,9 @@ fn read_inbox_with_more_lines_suggests_since_cursor() {
     let pad = "x".repeat(100);
     let mut content = String::new();
     for _ in 0..36_000 {
-        content.push_str(&format!("{{\"who\":\"big\",\"pad\":\"{pad}\"}}\n"));
+        content.push_str("{\"who\":\"big\",\"pad\":\"");
+        content.push_str(&pad);
+        content.push_str("\"}\n");
     }
     let scan_cap = 4 << 20;
     assert!(content.len() > scan_cap, "fixture must pass the scan cap");
