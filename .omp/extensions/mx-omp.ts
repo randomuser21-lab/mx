@@ -1,4 +1,4 @@
-// mx-extension-schema: 7e598d6bd6c70d12
+// mx-extension-schema: 072f40876939df41
 /**
  * Native OMP extension: exposes mx workers as first-class tools.
  *
@@ -273,6 +273,40 @@ export default function mxExtension(pi: ExtensionAPI) {
       const result = await runMx(args, ctx.cwd || base, signal);
       return {
         content: [{ type: "text", text: result.output }],
+        isError: result.code !== 0,
+      };
+    },
+  });
+
+  registerTool({
+    name: "list_models",
+    label: "List harness models",
+    description:
+      "List the model names a harness offers, as JSON, so a model pinned at " +
+      "spawn is one the harness actually has.",
+    parameters: z.object({
+      harness: z
+        .string()
+        .optional()
+        .describe("Configured harness name; omit for the default harness"),
+    }),
+    approval: "read",
+    loadMode: "essential",
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const args = [...rootArgs(), "models", "--json"];
+      if (params.harness !== undefined) {
+        const harness = params.harness.trim();
+        if (!harness || harness.startsWith("-")) {
+          return {
+            content: [{ type: "text", text: "`harness` must be a non-empty harness name" }],
+            isError: true,
+          };
+        }
+        args.push(harness);
+      }
+      const result = await runMx(args, ctx.cwd || base, signal);
+      return {
+        content: [{ type: "text", text: result.output || "no models known" }],
         isError: result.code !== 0,
       };
     },
