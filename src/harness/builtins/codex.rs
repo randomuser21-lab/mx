@@ -209,6 +209,11 @@ pub(crate) fn codex_home() -> Result<PathBuf, String> {
 
 /// Name of the per-worker Codex profile layer, or `None` for an install or
 /// preview call that has no worker identity.
+///
+/// Scoped by project root through [`session_key`]: the same worker name
+/// in two projects gets two profile files, so neither spawn overwrites
+/// the other's trust entry nor forget purges it. Before this scoping the
+/// name was the global `mx-<worker>`, shared by every project.
 pub(crate) fn codex_profile_name(worker: &str, root: &Path) -> Option<String> {
     if worker.trim().is_empty() {
         return None;
@@ -217,6 +222,69 @@ pub(crate) fn codex_profile_name(worker: &str, root: &Path) -> Option<String> {
         "mx-{}",
         crate::util::slugify(&session_key(worker, root))
     ))
+}
+
+/// Name of the pre-scoping global profile layer (`mx-<worker>.config.toml`
+/// in `$CODEX_HOME`), or `None` when there is no worker identity. Only
+/// used to retire a legacy file whose contents prove it belongs to the
+/// incarnation being written or purged (see
+/// [`remove_legacy_codex_profile_matching`]); current spawns never load
+/// this name.
+fn legacy_codex_profile_name(worker: &str) -> Option<String> {
+    if worker.trim().is_empty() {
+        return None;
+    }
+    Some(format!("mx-{}", crate::util::slugify(worker)))
+}
+
+/// The exact trust body a profile layer carries for `dir`.
+fn codex_profile_body(dir: &Path) -> String {
+    format!(
+        "[projects.{}]\ntrust_level = \"trusted\"\n",
+        toml_string(&dir.display().to_string())
+    )
+}
+
+/// Remove the legacy global profile file only when its bytes are exactly
+/// `body` — the trust entry the pre-scoping writer emitted for that same
+/// directory. Ownership of a legacy file cannot be derived from its
+/// filename (it carries no root), so a different body — another
+/// project's trust entry, or a hand-edited file — is left untouched:
+/// deleting it could purge the other project's profile, which is the
+/// collision this scoping fixes. A file that cannot be read cannot be
+/// proven ours and is likewise left. Removal failures of a proven-ours
+/// file are propagated by forget; spawn ignores the result (see
+/// [`write_codex_profile_in`]).
+fn remove_legacy_codex_profile_matching(
+    home: &Path,
+    worker: &str,
+    scoped: &Path,
+    body: &str,
+) -> Result<(), String> {
+    let Some(name) = legacy_codex_profile_name(worker) else {
+        return Ok(());
+    };
+    let legacy = home.join(format!("{name}.config.toml"));
+    if legacy.as_path() == scoped {
+        return Ok(());
+    }
+    let existing = match std::fs::read_to_string(&legacy) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Ok(()),
+    };
+    if existing != body {
+        return Ok(());
+    }
+    match std::fs::remove_file(&legacy) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot remove {}: {}",
+            display_safe(&legacy.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )),
+    }
 }
 
 /// Write the profile layer Codex loads with `--profile`. It carries the
@@ -243,10 +311,7 @@ fn write_codex_profile_in(
         return Ok(None);
     };
     let file = home.join(format!("{profile}.config.toml"));
-    let body = format!(
-        "[projects.{}]\ntrust_level = \"trusted\"\n",
-        toml_string(&dir.display().to_string())
-    );
+    let body = codex_profile_body(dir);
     crate::util::ensure_dir(home).map_err(|e| {
         format!(
             "cannot create {}: {}",
@@ -261,14 +326,24 @@ fn write_codex_profile_in(
             display_safe(&e.to_string(), false)
         )
     })?;
+    // Migration of the pre-scoping global profile: the scoped file just
+    // written is authoritative and regenerates the same trust entry, so
+    // a non-collided legacy file (bytes exactly this body's) is retired.
+    // A legacy file trusting another directory is left for its owner.
+    // Best effort: the scoped write already succeeded, so a cleanup
+    // failure must not fail the spawn over an inert leftover.
+    let _ = remove_legacy_codex_profile_matching(home, worker, &file, &body);
     Ok(Some(file))
 }
 
 /// Remove the per-worker Codex profile layer (`mx-<slug>.config.toml`) that
 /// [`write_codex_profile`] created for this worker under this root (LC-10).
 ///
-/// Ownership is the derived filename alone: it embeds the worker/root session
-/// key, so it can only be the file mx wrote for this incarnation. The shared
+/// Ownership of the scoped profile is the derived filename alone: it
+/// embeds the worker/root session key, so it can only be the file mx
+/// wrote for this incarnation. The legacy global profile carries no
+/// root in its name, so forget removes it only on an exact trust-body
+/// match for this root (see [`purge_codex_profile_in`]). The shared
 /// wiring is never touched: `~/.codex/config.toml` (the `mx install` target)
 /// may hold other servers and other projects' entries. A missing file is
 /// already the purged state; any other removal failure is propagated so a
@@ -295,7 +370,13 @@ fn purge_codex_profile_in(home: &Path, root: &Path, worker: &str) -> Result<(), 
             display_safe(&file.display().to_string(), false),
             display_safe(&e.to_string(), false)
         )),
-    }
+    }?;
+    // Legacy global profile: retire it only when its bytes are exactly
+    // the trust entry for this root (a pre-scoping worker spawned at its
+    // project root, which is the default working directory). Any other
+    // body may be another project's profile and is never purged here;
+    // that worker's own spawn retires it on an exact match.
+    remove_legacy_codex_profile_matching(home, worker, &file, &codex_profile_body(root))
 }
 
 /// True when a TOML table header names the mx server exactly, so a different
@@ -681,6 +762,115 @@ mod tests {
     }
 
     #[test]
+    fn codex_profile_name_scopes_same_worker_by_root() {
+        let root_a = crate::util::TempRoot::new("profname-a");
+        let root_b = crate::util::TempRoot::new("profname-b");
+        let name_a = codex_profile_name("reviewer", &root_a).expect("a worker gets a profile");
+        let name_b = codex_profile_name("reviewer", &root_b).expect("a worker gets a profile");
+        assert_ne!(
+            name_a, name_b,
+            "same worker name in two projects must not share a Codex profile"
+        );
+        assert_eq!(
+            name_a,
+            codex_profile_name("reviewer", &root_a).expect("a worker gets a profile"),
+            "same root must give a stable profile name"
+        );
+        assert!(name_a.starts_with("mx-reviewer-"), "{name_a}");
+        assert_ne!(
+            name_a, "mx-reviewer",
+            "scoped name must differ from the legacy global name"
+        );
+        assert!(codex_profile_name("", &root_a).is_none());
+    }
+
+    #[test]
+    fn codex_profiles_same_worker_two_projects_forget_is_isolated() {
+        let home = crate::util::TempRoot::new("prof-collide-home");
+        let root_a = crate::util::TempRoot::new("prof-collide-a");
+        let root_b = crate::util::TempRoot::new("prof-collide-b");
+        let body_for = |dir: &Path| {
+            format!(
+                "[projects.{}]\ntrust_level = \"trusted\"\n",
+                toml_string(&dir.display().to_string())
+            )
+        };
+        let file_a = write_codex_profile_in(&home, &root_a, "reviewer", &root_a)
+            .unwrap()
+            .expect("a worker must get a profile");
+        let file_b = write_codex_profile_in(&home, &root_b, "reviewer", &root_b)
+            .unwrap()
+            .expect("a worker must get a profile");
+        assert_ne!(file_a, file_b, "two projects must not share one profile file");
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), body_for(&root_a));
+        assert_eq!(std::fs::read_to_string(&file_b).unwrap(), body_for(&root_b));
+        // Respawn in the same project regenerates the same scoped file.
+        let file_a2 = write_codex_profile_in(&home, &root_a, "reviewer", &root_a)
+            .unwrap()
+            .expect("a worker must get a profile");
+        assert_eq!(file_a, file_a2);
+        // A collided legacy file (last pre-scoping writer was B) is not
+        // owned by A: forgetting A must leave it and B's scoped file.
+        let legacy = home.join("mx-reviewer.config.toml");
+        std::fs::write(&legacy, body_for(&root_b)).unwrap();
+        purge_codex_profile_in(&home, &root_a, "reviewer").unwrap();
+        assert!(!file_a.exists(), "forget A must purge A's scoped profile");
+        assert!(file_b.is_file(), "forget A must not purge B's profile");
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap(),
+            body_for(&root_b),
+            "forget A must not purge a legacy profile trusting B"
+        );
+        // Forgetting B removes B's scoped profile and retires the legacy
+        // file trusting B's root (the default pre-scoping spawn dir).
+        purge_codex_profile_in(&home, &root_b, "reviewer").unwrap();
+        assert!(!file_b.exists(), "forget B must purge B's scoped profile");
+        assert!(!legacy.exists(), "forget B must retire its own legacy profile");
+    }
+
+    #[test]
+    fn write_codex_profile_regenerates_scoped_and_retires_only_its_own_legacy() {
+        let home = crate::util::TempRoot::new("prof-legacy-home");
+        let root_a = crate::util::TempRoot::new("prof-legacy-a");
+        let root_b = crate::util::TempRoot::new("prof-legacy-b");
+        let body_for = |dir: &Path| {
+            format!(
+                "[projects.{}]\ntrust_level = \"trusted\"\n",
+                toml_string(&dir.display().to_string())
+            )
+        };
+        let legacy = home.join("mx-reviewer.config.toml");
+        // Non-collided legacy: it trusts this very directory, so spawn
+        // regenerates that trust into the scoped file and retires it.
+        std::fs::write(&legacy, body_for(&root_a)).unwrap();
+        let file_a = write_codex_profile_in(&home, &root_a, "reviewer", &root_a)
+            .unwrap()
+            .expect("a worker must get a profile");
+        assert_ne!(file_a, legacy, "spawn must write the scoped profile");
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), body_for(&root_a));
+        assert!(!legacy.exists(), "spawn must retire its own legacy profile");
+        // Collided legacy: last writer was B, so A's spawn leaves it.
+        std::fs::write(&legacy, body_for(&root_b)).unwrap();
+        let file_a2 = write_codex_profile_in(&home, &root_a, "reviewer", &root_a)
+            .unwrap()
+            .expect("a worker must get a profile");
+        assert_eq!(file_a, file_a2);
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap(),
+            body_for(&root_b),
+            "spawn A must not purge a legacy profile trusting B"
+        );
+        // B's own spawn writes B's scoped profile and retires the legacy.
+        let file_b = write_codex_profile_in(&home, &root_b, "reviewer", &root_b)
+            .unwrap()
+            .expect("a worker must get a profile");
+        assert_ne!(file_a, file_b);
+        assert_eq!(std::fs::read_to_string(&file_b).unwrap(), body_for(&root_b));
+        assert!(!legacy.exists(), "spawn B must retire its own legacy profile");
+        assert!(file_a.is_file(), "spawn B must not disturb A's scoped profile");
+    }
+
+    #[test]
     fn codex_setup_uses_the_profile_and_never_writes_it() {
         let root = crate::util::TempRoot::new("prof-setup");
         let setup = setup_in(
@@ -694,7 +884,15 @@ mod tests {
         )
         .unwrap();
         let joined = setup.args.join(" ");
-        assert!(joined.contains("--profile mx-child"), "{joined}");
+        let expected = codex_profile_name("child", &root).expect("a worker gets a profile");
+        assert!(
+            joined.contains(&format!("--profile {expected}")),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("--profile mx-child "),
+            "the unscoped legacy profile name must not be passed: {joined}"
+        );
         assert!(
             setup.files.is_empty(),
             "setup must not create CODEX_HOME files"

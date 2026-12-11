@@ -118,6 +118,23 @@ pub(crate) fn json_pretty(value: &Json, depth: usize) -> String {
     }
 }
 
+/// Key identifying one worker incarnation in per-worker wiring files
+/// (the Codex profile layer, Claude's per-worker MCP json).
+///
+/// A named worker is scoped by the project root: the old bare worker name
+/// let two projects running a `reviewer` share one global Codex profile
+/// (`mx-reviewer`), so whichever spawned last owned the trust entry and
+/// forgetting one purged the other's profile. The root is canonicalised
+/// (falling back to the path as given), like `util::project_key`, so two
+/// spellings of the same project keep one key; distinct roots collide
+/// only on an FNV-1a 64-bit hash collision, the same accepted risk as
+/// every other project key in this codebase. Downstream `slugify` never
+/// truncates, so the fixed-width hex suffix reaches the filename intact.
+///
+/// The blank-worker branch is the legacy spelling and is kept
+/// byte-for-byte: unnamed Claude files already derive from it, and real
+/// roots reach this function canonicalised (`cli::resolve_root`), so
+/// moving it would only orphan those files.
 pub(crate) fn session_key(worker: &str, root: &Path) -> String {
     if worker.trim().is_empty() {
         format!(
@@ -125,7 +142,12 @@ pub(crate) fn session_key(worker: &str, root: &Path) -> String {
             crate::util::fnv1a(&root.display().to_string())
         )
     } else {
-        worker.to_string()
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        format!(
+            "{}-{:016x}",
+            worker,
+            crate::util::fnv1a(&canonical.display().to_string())
+        )
     }
 }
 
@@ -275,5 +297,37 @@ mod tests {
         // Nominal values are unchanged.
         assert_eq!(toml_string("/plain/path"), "\"/plain/path\"");
         assert_eq!(toml_string("a\\\"b"), "\"a\\\\\\\"b\"");
+    }
+
+    /// A named worker must be scoped by project root: two projects with a
+    /// `reviewer` each previously shared the bare key `reviewer` (and
+    /// therefore one global Codex profile). The same root must stay
+    /// stable, and the blank-worker legacy spelling must not move.
+    #[test]
+    fn session_key_scopes_a_named_worker_by_project_root() {
+        let root_a = crate::util::TempRoot::new("sesskey-a");
+        let root_b = crate::util::TempRoot::new("sesskey-b");
+        let a1 = session_key("reviewer", &root_a);
+        let a2 = session_key("reviewer", &root_a);
+        let b = session_key("reviewer", &root_b);
+        assert_eq!(a1, a2, "same root must give a stable key");
+        assert_ne!(a1, b, "same worker name in two roots must not collide");
+        let suffix = a1
+            .strip_prefix("reviewer-")
+            .expect("named key keeps the worker name readable");
+        assert_eq!(suffix.len(), 16, "hex root hash is fixed width: {suffix}");
+        assert!(
+            suffix.chars().all(|c| c.is_ascii_hexdigit()),
+            "root hash must be hex: {suffix}"
+        );
+        assert_eq!(
+            session_key("", &root_a),
+            format!(
+                "project-{}",
+                crate::util::fnv1a(&root_a.display().to_string())
+            ),
+            "blank-worker legacy spelling must stay byte-for-byte"
+        );
+        assert_ne!(session_key("", &root_a), session_key("", &root_b));
     }
 }
