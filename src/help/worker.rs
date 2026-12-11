@@ -26,7 +26,7 @@ Usage:
   mx worker restart NAME [--fresh] [--mx-tools ...]
                                              [--model N]  restart; OMP resumes
   mx worker kill NAME [--forget] [--force]   close it; --forget drops the record
-  mx worker prune [--done] [--failed] [--forget] [--dry-run]
+  mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes]
                                              bulk-remove finished workers
   mx worker approve NAME                     start a worker spawned with --approve
   mx worker deny NAME [REASON]               refuse one; the record stays as `denied`
@@ -352,10 +352,10 @@ report, and the parent would wait out its timeout with no result. Finish with
 the session. --force closes it anyway.
 ";
 
-const WORKER_PRUNE_HELP: &str = r"mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME] — bulk-remove finished workers
+const WORKER_PRUNE_HELP: &str = r"mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes] [--parent NAME] — bulk-remove finished workers
 
 Usage:
-  mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME]
+  mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes] [--parent NAME]
 
 Kills the tmux session and forgets the record of every selected worker in one
 pass, the same kill+forget `mx worker kill NAME --forget` does, children
@@ -365,13 +365,16 @@ included. The selection is by status:
   --done      done workers (explicit; unions with --failed)
   --failed    error workers (a run that failed)
   --dry-run   list what would be removed, remove nothing
+  --yes       remove the selected workers; required unless --dry-run
   --parent    only the subtree of NAME: its children, which kill takes with it
   --forget    accepted for symmetry with kill; prune forgets by default
 
+Without --yes and without --dry-run, prune refuses and removes nothing.
+
 Examples:
   mx worker prune --dry-run          preview the done workers
-  mx worker prune                    remove every done worker
-  mx worker prune --failed --forget  also clear the failed ones
+  mx worker prune --yes              remove every done worker
+  mx worker prune --failed --forget --yes  also clear the failed ones
 ";
 
 const WORKER_APPROVE_HELP: &str = r#"mx worker approve|deny — decide a worker spawned with --approve
