@@ -202,7 +202,7 @@ impl LoopState {
             refresh_failed_logged: false,
             // The timer starts long expired so the first tick refreshes
             // without waiting out a full period.
-            last_refresh: Instant::now().checked_sub(Duration::from_secs(10)).unwrap(),
+            last_refresh: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
             now,
             idle_passes: 0,
             held_pass: 0,

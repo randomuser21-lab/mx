@@ -79,7 +79,7 @@ impl Tmux {
         cmd
     }
 
-    pub(crate) fn run<I, S>(&self, args: I) -> Result<Output, String>
+    pub(super) fn run<I, S>(&self, args: I) -> Result<Output, String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
