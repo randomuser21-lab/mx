@@ -2,7 +2,7 @@ use super::{
     Health, Pane, is_terminal_status, tmux_for,
 };
 use crate::config::Config;
-use crate::registry::Worker;
+use crate::registry::{can_transition, TransitionVia, Worker};
 use std::path::Path;
 
 /// Default re-check interval for a worker whose last turn-failure check was
@@ -92,7 +92,11 @@ pub(crate) fn maybe_retry_turn_failure(
     let Some(pane) = pane else {
         return;
     };
-    // Only a live, non-terminal worker can be wedged retrying a turn.
+    // Classification only (SPEC-01 C10): a terminal snapshot never
+    // captures. A `pending` or unknown snapshot still captures and counts
+    // retries below (health/retry are presentation, not the status write);
+    // whether an exhausted budget may *write* `error` is judged later by
+    // `can_transition(..., Refresh)` on the live record under lock.
     if !pane.alive || is_terminal_status(&worker.status) {
         return;
     }
@@ -126,10 +130,16 @@ pub(crate) fn maybe_retry_turn_failure(
                 // Persist the terminal status through a locked re-read: a
                 // concurrent `kill --forget` or respawn must not be clobbered
                 // (the snapshot was loaded before this lock), and a record a
-                // concurrent writer already moved to a terminal state is left
-                // alone. `update` re-finds under the lock and matches identity.
+                // concurrent writer already moved out of `running|waiting`
+                // is left alone. The write is judged by SPEC-01 §4 Refresh
+                // on the live record under the lock, never on the snapshot:
+                // `pending`, an unknown status, a terminal status and a
+                // synthetic `exited` keep their status intact instead of
+                // becoming `error` (the abandon log line above still
+                // stands). `update` re-finds under the lock and matches
+                // identity.
                 match crate::registry::update(root, worker, |live| {
-                    if is_terminal_status(&live.status) {
+                    if !can_transition(&live.status, "error", TransitionVia::Refresh) {
                         return false;
                     }
                     live.status = "error".into();
@@ -138,8 +148,9 @@ pub(crate) fn maybe_retry_turn_failure(
                     true
                 }) {
                     Ok(Some(fresh)) => *worker = fresh,
-                    // Gone, replaced, or already terminal: keep the snapshot
-                    // truthful instead of resurrecting a stale error.
+                    // Gone, replaced, or Refresh -> `error` refused on the
+                    // live record: keep the snapshot's status instead of
+                    // resurrecting a stale (or illegal) error.
                     Ok(None) => {}
                     Err(e) => crate::log::warning("turn-failure save", &e),
                 }

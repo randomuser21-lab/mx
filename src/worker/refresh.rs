@@ -1,6 +1,6 @@
-use super::{Pane, sweep_approvals, socket_ref, Health, is_terminal_status, set_health, maybe_retry_turn_failure, is_idle};
+use super::{Pane, sweep_approvals, socket_ref, Health, set_health, maybe_retry_turn_failure, is_idle};
 use crate::config::Config;
-use crate::registry::Worker;
+use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
@@ -107,22 +107,27 @@ pub(crate) fn refresh_statuses_full(
         }
         let pane_live = pane.is_some_and(|pane| pane.alive);
         let session_present = pane.is_some();
-        // A pending worker has no session yet, and must not be turned into
-        // `exited` by the pass that judges panes: only approve or deny moves
-        // it, and deny is the deadline's job.
-        let pending = &*worker.status == "pending";
+        // SPEC-01 §4 (Refresh): `can_transition` judges before any status
+        // write. Only `running|waiting` may synthesize `exited` (and
+        // `exited -> waiting` on a live pane); `pending` leaves only via
+        // approve/deny/sweep, terminal statuses keep their own, and an
+        // unknown status is left intact instead of silently becoming
+        // `exited`. Health below - and the turn-failure retry on a present
+        // pane - still run: a refused status write refuses only that write.
         if !session_present {
-            if !pending && !is_terminal_status(&worker.status) {
+            if can_transition(&worker.status, "exited", TransitionVia::Refresh) {
                 worker.status = "exited".into();
             }
             set_health(worker, pane, now);
             continue;
         }
         if !pane_live {
-            if !pending && !is_terminal_status(&worker.status) {
+            if can_transition(&worker.status, "exited", TransitionVia::Refresh) {
                 worker.status = "exited".into();
             }
-        } else if &*worker.status == "exited" {
+        } else if &*worker.status == "exited"
+            && can_transition(&worker.status, "waiting", TransitionVia::Refresh)
+        {
             worker.status = "waiting".into();
         }
         set_health(worker, pane, now);

@@ -1181,7 +1181,12 @@ fn kill_clears_the_approval_deadline_and_forget_purges_the_status_channel() {
     assert!(!sidecar.exists(), "deadline sidecar survived --forget");
     assert!(!channel.exists(), "status channel survived --forget");
 
-    // Plain kill (record kept, status `killed`) clears the sidecar too.
+    // SPEC-01 §4/D1 (supersedes the pre-matrix expectation pinned here
+    // before): a plain kill is a `Kill` status write, and the frozen
+    // matrix refuses `pending -> killed`. The refusal must be bounded -
+    // sidecar, record and `pending` status all intact - and name the
+    // legal exit. The documented route is deny then `kill --forget`
+    // (deletion, not a status write), which removes record and sidecar.
     let (ok, _, err) = p.run(&[
         "worker", "spawn", "--name", "pendingtwo", "--approve", "--approve-timeout", "60",
         "--task", "x",
@@ -1190,11 +1195,151 @@ fn kill_clears_the_approval_deadline_and_forget_purges_the_status_channel() {
     let sidecar = tst02_sidecar(&p, "pendingtwo");
     assert!(sidecar.is_file());
     let (ok, _, err) = p.run(&["worker", "kill", "pendingtwo"]);
+    assert!(!ok, "plain kill of a pending worker must be refused");
+    assert!(err.contains("pending"), "{err}");
+    assert!(err.contains("deny"), "{err}");
+    assert!(err.contains("--forget"), "{err}");
+    assert!(sidecar.is_file(), "a refused plain kill cleared the deadline");
+    assert_eq!(
+        tst02_disk_status(&p, "pendingtwo"),
+        "pending",
+        "a refused plain kill rewrote the status"
+    );
+    let (ok, _, err) = p.run(&["worker", "deny", "pendingtwo", "no longer needed"]);
+    assert!(ok, "{err}");
+    assert!(!sidecar.exists(), "deny left the deadline sidecar behind");
+    assert_eq!(tst02_disk_status(&p, "pendingtwo"), "denied");
+    let (ok, _, err) = p.run(&["worker", "kill", "pendingtwo", "--forget"]);
+    assert!(ok, "{err}");
+    assert!(!sidecar.exists(), "deadline sidecar survived deny + --forget");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"pendingtwo\""), "{json}");
+
+    // The plain-kill half of LC-08 stands for a status the Kill column
+    // allows: a `running` worker with a deadline sidecar beside it is
+    // marked `killed` and the sidecar is cleared.
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "runkill", "--task", "x"]);
+    assert!(ok, "{err}");
+    let sidecar = tst02_sidecar(&p, "runkill");
+    fs::write(&sidecar, "9999999999\n").unwrap();
+    let (ok, _, err) = p.run(&["worker", "kill", "runkill"]);
     assert!(ok, "{err}");
     assert!(!sidecar.exists(), "deadline sidecar survived a plain kill");
+    assert_eq!(tst02_disk_status(&p, "runkill"), "killed");
+}
+
+/// SPEC-01 §4 (Kill, D1/D2) — a plain kill is a status write: `denied`
+/// (the audit trace of a refused request) cannot be marked `killed`,
+/// and the refusal leaves the record intact. Removal is not a status
+/// write, so `kill --forget` still removes a `denied` record - and a
+/// `pending` one directly, with no deny first. RED before the Kill
+/// wiring (plain kill marked both `killed`); the forget arms are the
+/// pre-existing deletion route, unchanged.
+#[test]
+fn spec01_kill_plain_refuses_denied_and_forget_still_removes_it() {
+    let p = Project::new("spec01-kill-denied");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "deniedkill", "--approve", "--approve-timeout", "3600",
+        "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "deny", "deniedkill", "no"]);
+    assert!(ok, "{err}");
+    assert_eq!(tst02_disk_status(&p, "deniedkill"), "denied");
+
+    let (ok, _, err) = p.run(&["worker", "kill", "deniedkill"]);
+    assert!(!ok, "plain kill of a denied worker must be refused");
+    assert!(err.contains("denied"), "{err}");
+    assert!(err.contains("--forget"), "{err}");
+    assert_eq!(
+        tst02_disk_status(&p, "deniedkill"),
+        "denied",
+        "a refused plain kill rewrote the audit trace"
+    );
+
+    let (ok, _, err) = p.run(&["worker", "kill", "deniedkill", "--forget"]);
+    assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    assert!(json.contains("\"name\":\"pendingtwo\""), "{json}");
-    assert!(json.contains("\"status\":\"killed\""), "{json}");
+    assert!(!json.contains("\"name\":\"deniedkill\""), "{json}");
+
+    // Direct forget of a still-pending request: deletion, no deny needed.
+    let (ok, _, err) = p.run(&[
+        "worker", "spawn", "--name", "pendforget", "--approve", "--approve-timeout", "3600",
+        "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "kill", "pendforget", "--forget"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"pendforget\""), "{json}");
+}
+
+/// SPEC-01 §4 (Kill, D2) — the Kill column is the explicit closure of a
+/// session that may still be open: `done|error|paused -> killed` passes
+/// and keeps the record. An already-`killed` plain kill is the caller's
+/// no-op (SPEC-01 §4): it succeeds and the status stays `killed`, with
+/// no `killed -> killed` write behind it.
+#[test]
+fn spec01_kill_plain_marks_done_error_and_paused_killed_and_killed_is_noop() {
+    let p = Project::new("spec01-kill-allowed");
+    write_config(&p.dir);
+    for (name, settled) in [
+        ("killdone", "done"),
+        ("killerror", "error"),
+        ("killpaused", "paused"),
+    ] {
+        spawn_one(&p, name);
+        let (ok, _, err) = p.run(&["worker", "status", name, settled]);
+        assert!(ok, "{err}");
+        let (ok, _, err) = p.run(&["worker", "kill", name]);
+        assert!(ok, "{err}");
+        assert_eq!(tst02_disk_status(&p, name), "killed", "{name}");
+    }
+    // Second plain kill of an already-killed worker: no-op success.
+    let (ok, _, err) = p.run(&["worker", "kill", "killdone"]);
+    assert!(ok, "{err}");
+    assert_eq!(tst02_disk_status(&p, "killdone"), "killed");
+}
+
+/// SPEC-01 §4 (Kill) — the subtree is judged before anything closes: a
+/// `running` parent with a `pending` child refuses the plain kill as a
+/// whole (naming the child), the parent's session is not closed and no
+/// status moves. `kill --forget` remains the deletion route and still
+/// cascades over the whole subtree, pending child included. RED before
+/// the Kill wiring (the plain kill closed and marked the whole subtree).
+#[test]
+fn spec01_kill_plain_refuses_subtree_with_pending_descendant_without_closing_it() {
+    let p = Project::new("spec01-kill-subtree");
+    write_config(&p.dir);
+    spawn_one(&p, "treemain");
+    let (ok, _, err) = p.run_env(
+        &[
+            "worker", "spawn", "--name", "treechild", "--approve", "--approve-timeout",
+            "3600", "--task", "x",
+        ],
+        &[("MX_AGENT", "treemain")],
+    );
+    assert!(ok, "{err}");
+    assert_eq!(tst02_disk_status(&p, "treechild"), "pending");
+
+    let (ok, _, err) = p.run(&["worker", "kill", "treemain"]);
+    assert!(!ok, "plain kill over a pending descendant must be refused");
+    assert!(err.contains("treechild"), "{err}");
+    assert!(err.contains("pending"), "{err}");
+    assert_eq!(tst02_disk_status(&p, "treemain"), "running");
+    assert_eq!(tst02_disk_status(&p, "treechild"), "pending");
+    let sessions = p.fake_sessions();
+    assert!(
+        sessions.contains("mx-treemain"),
+        "a refused plain kill closed a session: {sessions}"
+    );
+
+    let (ok, _, err) = p.run(&["worker", "kill", "treemain", "--forget"]);
+    assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"treemain\""), "{json}");
+    assert!(!json.contains("\"name\":\"treechild\""), "{json}");
 }
 
 /// CLI-04: `mx worker wait` exits non-zero when it times out with a worker
@@ -3283,8 +3428,8 @@ fn tst02_refresh_exited_record_with_live_pane_reads_waiting() {
 
 /// TST-02b — every terminal status survives an absent session unchanged
 /// under refresh: done/error/paused/denied/killed stay as persisted
-/// (refresh.rs:114-116 guards `!is_terminal_status`; SPEC-01 Refresh `id`
-/// for terminal rows). `restart.rs:240-248` restore skipping them is
+/// (refresh.rs judges `exited` by `can_transition(Refresh)`; terminal
+/// rows get the identity cell only). `restart.rs:240-248` restore skipping them is
 /// already pinned elsewhere; the refresh cell was not. GREEN today.
 /// A `running` control proves the pass ran: absent session ⇒ `exited`.
 #[test]
@@ -3337,6 +3482,99 @@ fn tst02_refresh_terminal_statuses_survive_an_absent_session() {
             "exited".to_string(),
         ]
     );
+}
+
+/// SPEC-01 §4 (Refresh) — synthesis to `exited` is judged by
+/// `can_transition(Refresh)` in both pane arms (session absent and pane
+/// present-but-dead): only `running|waiting` become `exited`; `pending`
+/// (approve/deny/sweep only) and an unknown hand-edited status stay
+/// intact. The `running` control proves each pass ran. RED before on
+/// the unknown rows (the old `!is_terminal_status` guard turned any
+/// non-terminal, unknown included, into `exited`); the `pending` rows
+/// pin a cell the old explicit guard already happened to cover.
+#[test]
+fn spec01_refresh_absent_and_dead_pane_refuse_pending_and_unknown_exited() {
+    let p = Project::new("spec01-refresh-exited");
+    write_config(&p.dir);
+    for (name, status) in [
+        ("ref-pend", "pending"),
+        ("ref-bogus", "bogus"),
+        ("ref-run", "running"),
+    ] {
+        write_record(
+            &p.dir,
+            &format!("{name}.json"),
+            name,
+            &format!("mx-{name}"),
+            "claude",
+            status,
+            "x",
+            "",
+        );
+    }
+    // Absent-session arm: no session survives on the legacy server.
+    fs::write(p.dir.join("sessions"), "").unwrap();
+    assert_eq!(
+        tst02_listed_statuses(&p, &["ref-pend", "ref-bogus", "ref-run"]),
+        [
+            "pending".to_string(),
+            "bogus".to_string(),
+            "exited".to_string(),
+        ]
+    );
+
+    // Dead-pane arm: sessions present in the sweep, every pane dead.
+    p.set_fake_sessions("mx-ref-pend\nmx-ref-bogus\nmx-ref-run\n");
+    let dead = [("MX_FAKE_PANE_DEAD", "1")];
+    let (ok, json, err) = p.run_env(&["worker", "list", "--json"], &dead);
+    assert!(ok, "{err}");
+    assert_eq!(tst02_listed_status(&json, "ref-pend"), "pending", "{json}");
+    assert_eq!(tst02_listed_status(&json, "ref-bogus"), "bogus", "{json}");
+    assert_eq!(tst02_listed_status(&json, "ref-run"), "exited", "{json}");
+    // Refresh synthesis is in-memory only: the refused rows are intact
+    // on disk too.
+    assert_eq!(tst02_disk_status(&p, "ref-pend"), "pending");
+    assert_eq!(tst02_disk_status(&p, "ref-bogus"), "bogus");
+}
+
+/// SPEC-01 §4 (Refresh) — the bounded turn-failure write to `error` is
+/// judged by `can_transition(Refresh)` on the record re-read under the
+/// lock in `registry::update`, never on the snapshot: `pending` and an
+/// unknown status keep their status intact on disk and in the listing,
+/// while a `running` control still becomes `error`. The abandon log
+/// lines are preserved for the refused writes too (only the status
+/// write is refused). RED before (the old `!is_terminal_status` guard
+/// admitted both `pending -> error` and unknown -> `error`); the
+/// running control is the pre-existing turn-failure behaviour, pinned
+/// again here as the legitimate cell. The pending/unknown records sit
+/// on a live fake session (hand-edited status), the only way the
+/// diagnose write is reachable at all - a real `pending` has no pane.
+#[test]
+fn spec01_refresh_turn_failure_refuses_pending_and_unknown_error() {
+    let p = Project::new("spec01-refresh-turnerror");
+    write_config(&p.dir);
+    tst02_add_general_config(&p, "turn_retry_max = 0");
+    spawn_one(&p, "pendturn");
+    spawn_one(&p, "bogusturn");
+    spawn_one(&p, "runturn");
+    tst02_set_disk_status(&p, "pendturn", "pending");
+    tst02_set_disk_status(&p, "bogusturn", "bogus");
+
+    let failed = [("MX_FAKE_PANE", "turn failed: 503 all providers failed")];
+    let (ok, json, err) = p.run_env(&["worker", "list", "--json"], &failed);
+    assert!(ok, "{err}");
+    assert_eq!(tst02_listed_status(&json, "pendturn"), "pending", "{json}");
+    assert_eq!(tst02_listed_status(&json, "bogusturn"), "bogus", "{json}");
+    assert_eq!(tst02_listed_status(&json, "runturn"), "error", "{json}");
+    assert_eq!(tst02_disk_status(&p, "pendturn"), "pending");
+    assert_eq!(tst02_disk_status(&p, "bogusturn"), "bogus");
+    assert_eq!(tst02_disk_status(&p, "runturn"), "error");
+
+    let (ok, out, err) = p.run(&["log"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("pendturn turn failed"), "{out}");
+    assert!(out.contains("bogusturn turn failed"), "{out}");
+    assert!(out.contains("runturn turn failed"), "{out}");
 }
 
 /// TST-02b — sending to a `paused`/`error` worker whose pane is alive
