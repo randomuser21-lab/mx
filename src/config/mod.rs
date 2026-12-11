@@ -281,8 +281,9 @@ impl Config {
         for h in layer.harnesses {
             // Match like `harness::from_name`: case-insensitively, so a
             // layer naming `Claude` overlays the built-in `claude` instead
-            // of pushing a ghost. The parser already lowercases the key;
-            // this keeps the merge correct for any layer.
+            // of pushing a ghost. The parser preserves the written casing
+            // (custom names are display data), so this merge is where a
+            // built-in identity is matched without regard to case.
             if let Some(existing) = self
                 .harnesses
                 .iter_mut()
