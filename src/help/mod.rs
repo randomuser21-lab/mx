@@ -57,7 +57,7 @@ Usage:
   mx worker restart NAME [--fresh] [--mx-tools ...]
                              [--model N]  restart; OMP resumes unless --fresh
   mx worker kill NAME [--forget] [--force]  close it; --forget deletes the record
-  mx worker prune [--done|--failed] [--forget] [--dry-run] [--parent NAME]
+  mx worker prune [--done|--failed] [--forget] [--dry-run] [--yes] [--parent NAME]
                              bulk-remove finished workers, optionally one subtree
   mx worker approve NAME      start a worker spawned with --approve
   mx worker deny NAME [REASON] refuse one; the record stays as `denied`
