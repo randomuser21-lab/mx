@@ -53,6 +53,15 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
     field!("task", json_string(&w.task));
     field!("dir", json_string(&w.dir.to_string_lossy()));
     field!("session", json_string(&w.session));
+    if !presentation && !w.incarnation.is_empty() {
+        // On-disk only (like `version` above): the `--json` presentation
+        // keeps its documented key set. Emitted only when present, so a
+        // legacy record rewritten untouched stays byte-identical apart
+        // from the version upgrade it already received -- no schema v1
+        // break, and the preserved-unknown-fields pass below is
+        // untouched (the token is a known key now, never preserved-raw).
+        field!("incarnation", json_string(&w.incarnation));
+    }
     field!("created", w.created.to_string());
     field!("updated", w.updated.to_string());
     field!(

@@ -202,9 +202,10 @@ fn acquire_pane_send_lock(root: &Path, session: &str) -> Result<std::fs::File, S
 ///   delivery. Text typed by `pane_id` also stops resolving once
 ///   that pane is gone, so the tmux call itself fails honestly.
 /// - The final save re-finds the record under the registry lock and
-///   requires the same session *and* creation stamp it located: a
-///   record killed or replaced while typing is an `Err`, never a
-///   resurrection.
+///   requires the same incarnation (session + created + incarnation token) it
+///   located: a record killed, restarted or replaced -- even in the
+///   same second, under the same session -- while typing is an `Err`,
+///   never a resurrection.
 ///
 /// A settled worker stays settled: delivering a message to a done/error/
 /// paused/killed worker does not flip it back to running, so a broadcast to
@@ -232,7 +233,6 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     // `locate_pane` below, under the pane lock.
     let target = tmux_for(&snapshot);
     let session = snapshot.session.clone();
-    let created = snapshot.created;
     // Probe the registry lock before anything is typed, then drop it:
     // holding it across the typing window would serialise a whole
     // broadcast fan-out, but a caller that cannot take it at all must
@@ -257,7 +257,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
             display_safe(name, false)
         )
     })?;
-    if current.session != session || current.created != created {
+    if !snapshot.same_incarnation(&current) {
         // Some other worker now owns the name; our text must not land
         // in its pane under a claim about the worker we located.
         return Err(format!(
@@ -307,7 +307,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
             display_safe(name, false)
         )
     })?;
-    if agent.session != session || agent.created != created {
+    if !snapshot.same_incarnation(&agent) {
         // Some other worker now owns the name; our text landed elsewhere
         // and this record is not ours to touch.
         return Err(format!(

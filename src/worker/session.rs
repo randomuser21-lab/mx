@@ -80,7 +80,7 @@ pub(crate) fn start_session(
         // A registry read error says nothing about the record: keep the session.
         Err(_) => {}
         Ok(Some(current))
-            if current.created == agent.created && current.session == agent.session => {}
+            if current.same_incarnation(agent) => {}
         Ok(_) => {
             let primary = format!(
                 "worker `{}` was removed while it was starting",

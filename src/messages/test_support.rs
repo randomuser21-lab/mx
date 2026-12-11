@@ -19,6 +19,7 @@ pub(crate) fn temp_root(tag: &str) -> TempRoot {
 
 pub(crate) fn sample(name: &str) -> Worker {
     Worker {
+        incarnation: "".into(),
         name: name.into(),
         harness: "omp".into(),
         task: format!("task for {name}").into(),

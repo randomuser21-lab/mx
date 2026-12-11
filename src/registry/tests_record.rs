@@ -10,6 +10,7 @@ fn nested_locks_are_reentrant_on_one_thread() {
     let outer = lock(&root).unwrap();
     // `save` takes the lock itself; it must not deadlock under `outer`.
     let worker = Worker {
+        incarnation: "".into(),
         name: "locked".into(),
         harness: "omp".into(),
         task: "".into(),
@@ -85,6 +86,7 @@ fn a_status_channel_is_merged_without_touching_the_policy() {
     let root = TempRoot::new("status");
     ensure_state(&root).unwrap();
     let worker = Worker {
+        incarnation: "".into(),
         name: "sandboxed".into(),
         harness: "claude".into(),
         task: "x".into(),
@@ -123,6 +125,7 @@ fn merge_status_channels_into_applies_a_channel_once() {
     let root = TempRoot::new("statusmerge");
     ensure_state(&root).unwrap();
     let make = |name: &str| Worker {
+        incarnation: "".into(),
         name: name.into(),
         harness: "claude".into(),
         task: "x".into(),
@@ -166,6 +169,7 @@ fn saves_from_two_threads_do_not_lose_records() {
     let root = TempRoot::new("regthread");
     std::fs::create_dir_all(&root).unwrap();
     let make = |n: usize| Worker {
+        incarnation: "".into(),
         name: format!("w{n}").into(),
         harness: "omp".into(),
         task: "".into(),
@@ -205,6 +209,7 @@ fn update_rereads_under_lock_and_never_resurrects() {
     let root = TempRoot::new("regupdate");
     ensure_state(&root).unwrap();
     let make = |status: &str| Worker {
+        incarnation: "".into(),
         name: "w".into(),
         harness: "omp".into(),
         task: "t".into(),
@@ -313,8 +318,9 @@ fn conditional_writes_never_clobber_a_respawned_record() {
     assert_eq!(&*live.status, "running");
 
     // Against the live incarnation the primitives do write and remove:
-    // identity is `created` + `session`, so a status-only change to
-    // the same incarnation is still ours to persist.
+    // identity is session + incarnation token (these legacy fixtures
+    // carry no token, so their created+session fallback applies), so a
+    // status-only change to the same incarnation is still ours.
     let mut replacement = respawned.clone();
     replacement.status = "done".into();
     assert!(save_if_identity(&root, &respawned, &replacement).unwrap());
@@ -329,9 +335,114 @@ fn conditional_writes_never_clobber_a_respawned_record() {
     assert!(!save_if_identity(&root, &respawned, &replacement).unwrap());
 }
 
+/// P3-A (a)+(b): two records with the same name, the same `created`
+/// second and the same deterministic session, but different incarnation
+/// tokens, are DISTINCT incarnations -- and every conditional write
+/// holding the stale snapshot is refused against the successor.
+#[test]
+fn same_second_successor_is_distinct_and_stale_writes_are_refused() {
+    let root = TempRoot::new("reg-incarnation");
+    ensure_state(&root).unwrap();
+    let mut first = sample("phoenix", 1);
+    first.created = 42;
+    first.incarnation = "a".repeat(32).into_boxed_str();
+    save(&root, &first).unwrap();
+
+    // The same-second successor: identical name, created and session,
+    // distinguished only by its token. Written by a blind `save`, the
+    // way `spawn` writes its fresh record.
+    let mut successor = first.clone();
+    successor.incarnation = "b".repeat(32).into_boxed_str();
+    successor.task = "second incarnation".into();
+    save(&root, &successor).unwrap();
+
+    assert!(!first.same_incarnation(&successor));
+    assert_ne!(first.incarnation_key(), successor.incarnation_key());
+    // `created` stays in the identity too: a record rewritten under a
+    // new creation stamp is a respawn even when the token text matches
+    // (the shape `wait`'s respawn reporting has always relied on).
+    let mut recreated = first.clone();
+    recreated.created = 43;
+    assert!(!first.same_incarnation(&recreated));
+    assert!(first.same_incarnation(&first.clone()));
+
+    // (b) A stale `update` from the predecessor snapshot is refused and
+    // leaves the successor untouched.
+    let refused = update(&root, &first, |live| {
+        live.status = "error".into();
+        true
+    })
+    .unwrap();
+    assert!(refused.is_none(), "stale update landed on the successor");
+    let mut stale = first.clone();
+    stale.status = "error".into();
+    assert!(!save_if_identity(&root, &first, &stale).unwrap());
+    assert!(!remove_if_identity(&root, &first).unwrap());
+    let live = find(&root, "phoenix").unwrap().unwrap();
+    assert_eq!(&*live.task, "second incarnation");
+    assert_eq!(&*live.status, "running");
+
+    // The successor's own snapshot still writes normally.
+    let updated = update(&root, &successor, |live| {
+        live.status = "done".into();
+        true
+    })
+    .unwrap();
+    assert!(updated.is_some());
+    assert_eq!(
+        &*find(&root, "phoenix").unwrap().unwrap().status,
+        "done"
+    );
+}
+
+/// P3-A legacy: a record with no token (the on-disk shape every record
+/// had before the token) keeps the historical `(created, session)`
+/// identity, so it stays matchable -- and a tokened record is never
+/// mistaken for it.
+#[test]
+fn legacy_records_without_a_token_keep_the_created_session_identity() {
+    let root = TempRoot::new("reg-incarnation-legacy");
+    ensure_state(&root).unwrap();
+    let mut legacy = sample("old", 1);
+    legacy.created = 7;
+    assert!(legacy.incarnation.is_empty());
+    save(&root, &legacy).unwrap();
+    let loaded = find(&root, "old").unwrap().unwrap();
+    assert!(loaded.incarnation.is_empty(), "legacy shape round-trips");
+    assert!(loaded.same_incarnation(&legacy));
+
+    let mut other_created = loaded.clone();
+    other_created.created = 8;
+    assert!(!loaded.same_incarnation(&other_created));
+
+    let mut tokened = loaded.clone();
+    tokened.incarnation = "c".repeat(32).into_boxed_str();
+    assert!(!loaded.same_incarnation(&tokened), "mixed legacy/tokened pair");
+
+    // A legacy snapshot still updates its own record: never refused.
+    let updated = update(&root, &loaded, |live| {
+        live.status = "done".into();
+        true
+    })
+    .unwrap();
+    assert!(updated.is_some());
+}
+
+/// Minted tokens are 16 random bytes hex-encoded, and successive mints
+/// differ (the same-second case the token exists for).
+#[test]
+fn minted_incarnation_tokens_are_32_hex_and_distinct() {
+    let a = new_incarnation_token();
+    let b = new_incarnation_token();
+    assert_eq!(a.len(), 32);
+    assert!(a.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert_ne!(a, b);
+}
+
 #[test]
 fn tree_order_puts_children_under_their_parent() {
     let make = |name: &str, parent: &str| Worker {
+        incarnation: "".into(),
         name: name.into(),
         harness: "omp".into(),
         task: "".into(),

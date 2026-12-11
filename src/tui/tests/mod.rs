@@ -43,6 +43,7 @@ fn app_with(screen: Screen) -> App {
 
 fn one_worker(app: &mut App) {
     app.workers.push(crate::registry::Worker {
+        incarnation: "".into(),
         name: "w".into(),
         harness: "omp".into(),
         task: "build it".into(),
@@ -86,6 +87,7 @@ fn strip_escapes(text: &str) -> String {
 
 fn worker_named(name: &str, status: &str) -> crate::registry::Worker {
     crate::registry::Worker {
+        incarnation: "".into(),
         name: name.into(),
         harness: "omp".into(),
         task: "tick".into(),

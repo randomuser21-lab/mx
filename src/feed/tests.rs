@@ -10,6 +10,7 @@ use std::path::Path;
 
 fn worker(dir: &Path, name: &str) -> Worker {
     Worker {
+        incarnation: "".into(),
         name: name.into(),
         harness: "omp".into(),
         task: "tick".into(),

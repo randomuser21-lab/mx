@@ -161,6 +161,7 @@ pub(crate) fn cmd_spawn(
             resume: false,
             fresh: false,
             created: None,
+            incarnation: None,
             orchestrator: None,
             parent: Some(caller.spawn_parent(root)?),
             mx_tools,

@@ -94,7 +94,7 @@ pub(crate) fn scope_label(objective: Option<&str>, parent: Option<&str>) -> Stri
 /// whether a queued target is still that target. Between the snapshot
 /// and a given thread's turn, the record may have been removed
 /// (kill --forget), replaced by a new incarnation under the same name
-/// (different session, socket or creation time), or settled/killed.
+/// (different session, socket, token or creation time), or settled/killed.
 /// Acting on the snapshot then would type into the wrong pane, revive
 /// a finished worker in all but status, or lose the target from the
 /// report entirely. The caller turns `Some(reason)` into the target's
@@ -125,9 +125,13 @@ fn snapshot_stale_reason(snapshot: &Worker, fresh: Option<&Worker>) -> Option<St
             display_safe(&fresh.socket, false)
         ));
     }
-    if fresh.created != snapshot.created {
+    if !fresh.same_incarnation(snapshot) {
+        // Session already matched above, so this is the token (or, on a
+        // legacy pair, `created`): a successor recreated in the same
+        // second under the same session is caught here, where the old
+        // `created` check alone would have let the send through.
         return Some(format!(
-            "record recreated since snapshot (created {} -> {}); not delivered",
+            "record recreated since snapshot (incarnation changed, created {} -> {}); not delivered",
             snapshot.created, fresh.created
         ));
     }
@@ -312,6 +316,7 @@ mod tests {
     use crate::worker::Health;
     fn worker(name: &str, parent: &str, objective: &str) -> Worker {
         Worker {
+            incarnation: "".into(),
             name: name.into(),
             harness: "omp".into(),
             task: "".into(),
@@ -465,6 +470,21 @@ mod tests {
         let reason =
             snapshot_stale_reason(&snapshot, Some(&recreated)).expect("recreated record");
         assert!(reason.contains("recreated since snapshot"), "{reason}");
+
+        // Same second, same session, different token: a successor the
+        // old `created` check alone would have let the send through.
+        let mut tokened_snapshot = snapshot.clone();
+        tokened_snapshot.incarnation = "a".repeat(32).into_boxed_str();
+        let mut successor = tokened_snapshot.clone();
+        successor.incarnation = "b".repeat(32).into_boxed_str();
+        let reason = snapshot_stale_reason(&tokened_snapshot, Some(&successor))
+            .expect("same-second successor");
+        assert!(reason.contains("recreated since snapshot"), "{reason}");
+        // Same token: still the snapshot's incarnation, not stale.
+        assert_eq!(
+            snapshot_stale_reason(&tokened_snapshot, Some(&tokened_snapshot.clone())),
+            None
+        );
     }
 
     #[test]

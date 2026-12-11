@@ -180,13 +180,15 @@ pub(crate) fn save_if_absent(root: &Path, worker: &Worker) -> Result<bool, Strin
 /// Write `replacement` only when the record on disk is still the
 /// incarnation `expected` describes, under the lock.
 ///
-/// Identity is `created` + `session` — the same match [`update`] has
-/// always made — so a kill followed by a respawn under the same name (a
-/// new `created`, and in practice a new session) is never overwritten by
-/// a stale snapshot, while a status-only change to the same incarnation
-/// does not block the write. Returns `Ok(false)` when the record is gone
-/// or belongs to a different incarnation. The two records must carry the
-/// same name; a mismatch is a caller bug and is reported, not written.
+/// Identity is session + created + incarnation token
+/// ([`Worker::same_incarnation`]) — so a kill followed by a respawn
+/// under the same name in the same second (same `created`, same
+/// deterministic session, new token) is never overwritten by a stale
+/// snapshot, while a status-only change to the same incarnation does
+/// not block the write. Returns `Ok(false)` when the record is gone
+/// or belongs to a different incarnation. The two records must carry
+/// the same name; a mismatch is a caller bug and is reported, not
+/// written.
 pub(crate) fn save_if_identity(
     root: &Path,
     expected: &Worker,
@@ -203,7 +205,7 @@ pub(crate) fn save_if_identity(
     let Some(live) = find(root, &expected.name)? else {
         return Ok(false);
     };
-    if live.created != expected.created || live.session != expected.session {
+    if !live.same_incarnation(expected) {
         return Ok(false);
     }
     save(root, replacement)?;
@@ -211,7 +213,7 @@ pub(crate) fn save_if_identity(
 }
 
 /// Remove the record named by `expected` only when it is still that
-/// incarnation (`created` + `session`), under the lock.
+/// incarnation (session + created + incarnation token), under the lock.
 ///
 /// The launch-failure path in `worker::session` removes the record it
 /// just wrote; between that write and the failure a concurrent
@@ -224,7 +226,7 @@ pub(crate) fn remove_if_identity(root: &Path, expected: &Worker) -> Result<bool,
     let Some(live) = find(root, &expected.name)? else {
         return Ok(false);
     };
-    if live.created != expected.created || live.session != expected.session {
+    if !live.same_incarnation(expected) {
         return Ok(false);
     }
     remove(root, &expected.name)?;
@@ -242,7 +244,8 @@ pub(crate) fn remove_if_identity(root: &Path, expected: &Worker) -> Result<bool,
 /// record is gone (a concurrent forget removed it — never recreated from a
 /// stale snapshot) or now belongs to a different worker (killed and respawned
 /// under the same name), or when `f` declined to write. The snapshot identity
-/// (`created` + `session`) is matched against the live record for that check.
+/// (session + created + incarnation token, via `Worker::same_incarnation`) is matched
+/// against the live record for that check.
 pub(crate) fn update<F>(root: &Path, snapshot: &Worker, f: F) -> Result<Option<Worker>, String>
 where
     F: FnOnce(&mut Worker) -> bool,
@@ -251,7 +254,7 @@ where
     let Some(mut live) = find(root, &snapshot.name)? else {
         return Ok(None);
     };
-    if live.created != snapshot.created || live.session != snapshot.session {
+    if !live.same_incarnation(snapshot) {
         return Ok(None);
     }
     if !f(&mut live) {

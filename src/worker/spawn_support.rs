@@ -335,6 +335,10 @@ pub(crate) fn build_record(
         task: task.into(),
         dir: dir.into(),
         session: session.into(),
+        incarnation: match request.incarnation.as_deref() {
+            Some(token) if !token.is_empty() => token.into(),
+            _ => crate::registry::new_incarnation_token(),
+        },
         created: request.created.unwrap_or(now),
         updated: now,
         status: status.into(),
@@ -390,6 +394,44 @@ mod tests {
         // A shell that names another command is not this harness.
         let other = "zsh:1: command not found: codex";
         assert!(missing_harness_hint(other, harness, root, &available).is_none());
+    }
+
+    /// P3-A: `build_record` mints a fresh incarnation token for a new
+    /// spawn/restart, and preserves the token a resume/restore/approve
+    /// relaunch asks it to keep.
+    #[test]
+    fn build_record_mints_a_token_unless_one_is_preserved() {
+        let root = Path::new("/tmp");
+        let make = |request: &SpawnRequest| {
+            build_record(
+                request,
+                "w",
+                "claude",
+                "task",
+                root,
+                "mx-w",
+                "",
+                "",
+                0,
+                "",
+                &crate::policy::ToolPolicy::all(),
+                "",
+                100,
+            )
+        };
+        let minted = make(&SpawnRequest::default());
+        assert_eq!(minted.incarnation.len(), 32, "fresh spawn mints a token");
+        let minted_again = make(&SpawnRequest::default());
+        assert_ne!(minted.incarnation, minted_again.incarnation);
+
+        let preserved = make(&SpawnRequest {
+            incarnation: Some("0123456789abcdef0123456789abcdef".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            &*preserved.incarnation, "0123456789abcdef0123456789abcdef",
+            "a preserved token survives the relaunch"
+        );
     }
 
     /// The hint matches the expanded command as ONE executable, the way spawn

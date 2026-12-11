@@ -157,6 +157,7 @@ fn orchestrator_name_cannot_break_the_header_row() {
 fn external_strings_cannot_inject_escape_sequences() {
     let mut app = app_with(Screen::Browse);
     app.workers.push(crate::registry::Worker {
+        incarnation: "".into(),
         name: "evil".into(),
         harness: "omp".into(),
         task: "x\x1b[2Jy\u{9b}2J".into(),
@@ -182,6 +183,7 @@ fn external_strings_cannot_inject_escape_sequences() {
     // on its own: the 8-bit CSI U+009B and NEL U+0085 must still be
     // stripped, proving the fast-path is ASCII-only.
     app.workers.push(crate::registry::Worker {
+        incarnation: "".into(),
         name: "c1".into(),
         harness: "omp".into(),
         task: "\u{9b}2J\u{85}".into(),
@@ -216,6 +218,7 @@ fn external_strings_cannot_inject_escape_sequences() {
 fn task_is_visible_at_common_heights() {
     let mut app = app_with(Screen::Browse);
     app.workers.push(crate::registry::Worker {
+        incarnation: "".into(),
         name: "w".into(),
         harness: "omp".into(),
         task: "visible task text".into(),
@@ -250,6 +253,7 @@ fn task_is_visible_at_common_heights() {
 fn the_list_header_counts_objectives() {
     let mut app = app_with(Screen::Browse);
     app.workers.push(crate::registry::Worker {
+        incarnation: "".into(),
         name: "w".into(),
         harness: "omp".into(),
         task: "x".into(),
@@ -357,6 +361,7 @@ fn a_result_summary_cannot_inject_escape_sequences() {
     // task line, so a hostile summary or artifact must not survive.
     let mut app = app_with(Screen::Browse);
     app.workers.push(crate::registry::Worker {
+        incarnation: "".into(),
         name: "evil".into(),
         harness: "omp".into(),
         task: "x".into(),

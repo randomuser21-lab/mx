@@ -18,6 +18,7 @@ fn restart_confirm_renders_without_touching_the_action() {
 fn every_box_row_keeps_its_sides() {
     let mut app = app_with(Screen::Browse);
     app.workers.push(crate::registry::Worker {
+        incarnation: "".into(),
         name: "review".into(),
         harness: "omp".into(),
         task: "check the diff".into(),

@@ -796,6 +796,7 @@ mod tests {
 
     fn worker_named(name: &str) -> crate::registry::Worker {
         crate::registry::Worker {
+            incarnation: "".into(),
             name: name.into(),
             harness: "omp".into(),
             task: "task".into(),
