@@ -2286,15 +2286,17 @@ fn surface_specific_refusals_carry_their_denial_codes() {
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "child")];
 
-    // CLI: `restore` has no tool behind it (pre-existing pin in
+    // CLI: `restore` is gated behind the `spawn_worker` capability
+    // (tool_for_command), so a parent-only caller gets tool_not_allowed
+    // naming spawn_worker (pre-existing pin in
     // `restricted_worker_cannot_install_restore_or_probe`).
     let (ok, _, err) = p.run_env(&["restore"], &env);
     assert!(!ok, "restore must be refused for a restricted worker");
     assert!(err.contains("is not allowed"), "{err}");
     assert!(err.contains("may use: message_parent"), "{err}");
-    assert_eq!(denial_code_in(&err), "command_not_in_tool_surface", "{err}");
+    assert_eq!(denial_code_in(&err), "tool_not_allowed", "{err}");
     assert!(
-        err.contains("[command_not_in_tool_surface] allowed: message_parent"),
+        err.contains("[tool_not_allowed] allowed: message_parent"),
         "{err}"
     );
 
