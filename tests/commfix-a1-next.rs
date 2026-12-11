@@ -307,11 +307,9 @@ fn read_empty_inbox_done_restricted_without_list_carries_no_next_action() {
     let p = Project::new("a1-next-read-restricted");
     write_config(&p.dir);
     spawn_with_tools(&p, "reader", "read_worker");
-    let (ok, _, err) = p.run_env(
-        &["worker", "spawn", "--name", "kid", "--task", "x"],
-        &[("MX_AGENT", "reader")],
-    );
-    assert!(ok, "{err}");
+    // The target is spawned by the (unrestricted) orchestrator: the
+    // restricted reader has no spawn_worker capability to spawn it.
+    spawn_one(&p, "kid");
     let (ok, _, err) = p.run(&["worker", "status", "kid", "done"]);
     assert!(ok, "{err}");
 
