@@ -87,19 +87,22 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
                 if name.is_empty() {
                     return Err(format!("line {line_no}: empty harness name"));
                 }
-                // Harness names match `harness::from_name` case-insensitively
-                // (`eq_ignore_ascii_case`), so normalize the table key once
-                // here: `[harnesses.Claude]` must overlay the built-in
-                // `claude` (command, enabled, ...) instead of creating a
-                // separate ghost entry. A display casing belongs in `label`.
-                let name = name.to_ascii_lowercase();
-                if let Some(first) = seen_harnesses.get(&name) {
+                // Preserve the name as written: a custom harness name may
+                // carry meaningful casing (and `display_safe` callers render
+                // it), so only the duplicate-section key is lowercased.
+                // That keeps `[harnesses.Claude]` followed by
+                // `[harnesses.claude]` a duplicate, while `Config::apply`
+                // matches case-insensitively (`eq_ignore_ascii_case`) so a
+                // layer naming `Claude` overlays the built-in `claude`
+                // instead of pushing a ghost.
+                let seen_key = name.to_ascii_lowercase();
+                if let Some(first) = seen_harnesses.get(&seen_key) {
                     return Err(format!(
                         "line {line_no}: duplicate section [harnesses.{}] (first defined at line {first})",
                         display_safe(&name, false)
                     ));
                 }
-                seen_harnesses.insert(name.clone(), line_no);
+                seen_harnesses.insert(seen_key, line_no);
                 layer.harnesses.push(HarnessLayer {
                     name: name.clone(),
                     ..HarnessLayer::default()
@@ -400,9 +403,10 @@ mod tests {
     fn harness_name_case_overlays_the_builtin_claude() {
         // `[harnesses.Claude]` (capital C) must overlay the built-in
         // `claude`, not create a separate ghost entry that leaves the
-        // built-in's command untouched.
+        // built-in's command untouched. Parsing preserves the written
+        // casing; the case-insensitive match happens in `Config::apply`.
         let layer = parse("[harnesses.Claude]\ncommand = \"/opt/claude-custom\"\n").unwrap();
-        assert_eq!(layer.harnesses[0].name, "claude");
+        assert_eq!(layer.harnesses[0].name, "Claude");
         let mut cfg = Config::default();
         let builtin_count = cfg.harnesses.len();
         let builtin = cfg.harness("claude").unwrap().clone();
@@ -443,8 +447,8 @@ mod tests {
         assert!(cfg.harness("claude").is_none());
         assert!(!cfg.enabled_harnesses().any(|h| h.name == "claude"));
 
-        // The same normalization makes a case-variant repeat a duplicate
-        // section, like any repeated `[harnesses.claude]` header.
+        // The case-insensitive duplicate key makes a case-variant repeat
+        // a duplicate section, like any repeated `[harnesses.claude]` header.
         let err =
             parse("[harnesses.Claude]\ncommand = \"a\"\n[harnesses.claude]\ncommand = \"b\"\n")
                 .unwrap_err();
@@ -452,5 +456,13 @@ mod tests {
             err.contains("duplicate section [harnesses.claude]"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn harness_name_case_is_preserved_for_a_custom_name() {
+        // A custom name is display data: parsing must not lowercase it.
+        // Only built-in identity is case-insensitive (in `Config::apply`).
+        let layer = parse("[harnesses.MyTool]\ncommand = \"/opt/my-tool\"\n").unwrap();
+        assert_eq!(layer.harnesses[0].name, "MyTool");
     }
 }
