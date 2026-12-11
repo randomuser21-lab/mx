@@ -306,10 +306,14 @@ fn read_empty_inbox_done_suggests_list_under_parent() {
 fn read_empty_inbox_done_restricted_without_list_carries_no_next_action() {
     let p = Project::new("a1-next-read-restricted");
     write_config(&p.dir);
-    spawn_with_tools(&p, "reader", "read_worker");
-    // The target is spawned by the (unrestricted) orchestrator: the
-    // restricted reader has no spawn_worker capability to spawn it.
-    spawn_one(&p, "kid");
+    // The reader may spawn (so `kid` lands in its subtree, readable)
+    // and read, but it has no list_workers capability.
+    spawn_with_tools(&p, "reader", "read_worker,spawn_worker");
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "kid", "--task", "x"],
+        &[("MX_AGENT", "reader")],
+    );
+    assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "status", "kid", "done"]);
     assert!(ok, "{err}");
 
