@@ -5,7 +5,7 @@
 use super::args::{optional_bool_arg, optional_string_arg, optional_u64_arg, string_arg};
 use super::format::find;
 use super::jsonrpc::{obj_get, Value};
-use super::{Server, WORKER_STATUSES};
+use super::{Server, ToolFailure, WORKER_STATUSES};
 use crate::worker;
 
 impl Server {
@@ -265,7 +265,10 @@ impl Server {
         }
     }
 
-    pub(super) fn wait_workers(&self, args: Option<&[(String, Value)]>) -> Result<String, String> {
+    pub(super) fn wait_workers(
+        &self,
+        args: Option<&[(String, Value)]>,
+    ) -> Result<(String, Option<String>), ToolFailure> {
         let timeout = optional_u64_arg(args, "timeout_seconds")?
             .unwrap_or(45)
             .clamp(1, crate::mcpconfig::WAIT_WORKERS_MAX_SEC);
@@ -273,7 +276,7 @@ impl Server {
             Some(Value::Null) | None => None,
             Some(v) => Some(
                 v.as_array_strings()
-                    .ok_or("argument `names` must be a string array")?,
+                    .ok_or_else(|| "argument `names` must be a string array".to_string())?,
             ),
         };
         let objective = optional_string_arg(args, "objective")?.unwrap_or_default();
@@ -304,10 +307,108 @@ impl Server {
         // wedged pane under `errors:` end the wait under the
         // caller's own rule and stay successes here exactly as the
         // CLI exits 0 for them (`timed_out`/`disappeared` are unset).
+        //
+        // A1-5: the report text is unchanged on both paths, and the
+        // structured buckets ride along either way -- as the success
+        // value's structuredContent, or, for the timeout /
+        // disappearance these branches keep as errors, inside the
+        // `ToolFailure` so the error result carries them too.
+        let structured = outcome.to_json_with(self.wait_next_action(&outcome).as_deref());
         if outcome.timed_out || !outcome.disappeared.is_empty() {
-            return Err(outcome.report);
+            return Err(ToolFailure::with_structured(outcome.report, structured));
         }
-        Ok(outcome.report)
+        Ok((outcome.report, Some(structured)))
+    }
+
+    /// The `next_action` object for a wait that did not complete
+    /// (timed out, or a watched worker disappeared): `None` on every
+    /// other outcome, so a finished / idle-settled / wedged report
+    /// carries no suggestion. The suggested tool is filtered by this
+    /// caller's policy, first match wins:
+    ///
+    /// 1. `list_workers` with no arguments -- see the current fleet
+    ///    (who is still running, who is gone);
+    /// 2. `read_worker` for the first disappeared, else still-pending,
+    ///    worker -- inspect that one worker;
+    /// 3. `wait_workers` for the still-pending names -- keep waiting
+    ///    (only when names are still pending: re-waiting on a
+    ///    disappeared name would only earn the unknown-worker error).
+    ///
+    /// The caller always allows `wait_workers` (it just called it), so
+    /// a timed-out wait always gets an action; a disappearance with
+    /// nothing left pending and neither read tool allowed gets `None`
+    /// rather than a suggestion that cannot be called or cannot work.
+    fn wait_next_action(&self, outcome: &crate::worker::WaitOutcome) -> Option<String> {
+        if !outcome.timed_out && outcome.disappeared.is_empty() {
+            return None;
+        }
+        let situation = match (outcome.disappeared.is_empty(), outcome.pending.is_empty()) {
+            (true, true) => "the wait did not complete".to_string(),
+            (true, false) => format!(
+                "worker(s) {} are still pending at the timeout",
+                outcome.pending.join(", ")
+            ),
+            (false, true) => format!(
+                "worker(s) {} disappeared during the wait",
+                outcome.disappeared.join(", ")
+            ),
+            (false, false) => format!(
+                "worker(s) {} disappeared during the wait and worker(s) {} are still pending at the timeout",
+                outcome.disappeared.join(", "),
+                outcome.pending.join(", ")
+            ),
+        };
+        let build = |tool: &str, args: &str, reason: String| {
+            let mut out = String::from("{\"tool\":");
+            out.push_str(&crate::registry::json_string(tool));
+            out.push_str(",\"args\":");
+            out.push_str(args);
+            out.push_str(",\"reason\":");
+            out.push_str(&crate::registry::json_string(&reason));
+            out.push('}');
+            out
+        };
+        if self.policy.allows("list_workers") {
+            return Some(build(
+                "list_workers",
+                "{}",
+                format!("{situation}; call list_workers to see the current workers"),
+            ));
+        }
+        if self.policy.allows("read_worker") {
+            if let Some(name) = outcome
+                .disappeared
+                .first()
+                .or_else(|| outcome.pending.first())
+                .or_else(|| outcome.pending_approval.first())
+            {
+                let mut args = String::from("{\"name\":");
+                args.push_str(&crate::registry::json_string(name));
+                args.push('}');
+                return Some(build(
+                    "read_worker",
+                    &args,
+                    format!("{situation}; call read_worker to inspect {name}"),
+                ));
+            }
+        }
+        if self.policy.allows("wait_workers") && !outcome.pending.is_empty() {
+            let names = outcome
+                .pending
+                .iter()
+                .map(|name| crate::registry::json_string(name))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut args = String::from("{\"names\":[");
+            args.push_str(&names);
+            args.push_str("],\"timeout_seconds\":45}");
+            return Some(build(
+                "wait_workers",
+                &args,
+                format!("{situation}; call wait_workers to keep waiting for the pending workers"),
+            ));
+        }
+        None
     }
 
     /// Append one report to the machine-wide feedback box. The context is
