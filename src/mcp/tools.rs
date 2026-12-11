@@ -65,6 +65,37 @@ impl Server {
                 approve_timeout_secs: 0,
             },
         )?;
+        // Machine-readable summary appended after the prose below, in
+        // the `spawn_team` shape (`TeamSpawned::to_json`): `warnings` is
+        // always present -- an empty array when the spawn produced none,
+        // exactly as a team that started everyone does -- and each entry
+        // is a `{"name":...,"warning":...}` object. The single worker's
+        // name is repeated in every entry so a reader can use the same
+        // parsing for both tools. The prose sentences are unchanged and
+        // stay first, so existing text consumers keep their lines; the
+        // trailing object is the additive structured part. For a pending
+        // worker the prose still does not name a session (see below);
+        // the object's `status` field is what tells a parser that no
+        // session was launched yet.
+        let warnings: Vec<String> = spawned
+            .warnings
+            .iter()
+            .map(|warning| {
+                format!(
+                    "{{\"name\":{},\"warning\":{}}}",
+                    registry::json_string(&spawned.agent.name),
+                    registry::json_string(warning)
+                )
+            })
+            .collect();
+        let report = format!(
+            "{{\"name\":{},\"session\":{},\"harness\":{},\"status\":{},\"warnings\":[{}]}}",
+            registry::json_string(&spawned.agent.name),
+            registry::json_string(&spawned.agent.session),
+            registry::json_string(&spawned.agent.harness),
+            registry::json_string(&spawned.agent.status),
+            warnings.join(",")
+        );
         let parent_label = if self.agent.is_empty() {
             "the orchestrator".to_string()
         } else {
@@ -75,19 +106,21 @@ impl Server {
         // same pending line).
         if &*spawned.agent.status == "pending" {
             return Ok(format!(
-                "Recorded `{}` as pending approval using {}. It appears under {} in the dashboard; approve with: mx worker approve {}",
+                "Recorded `{}` as pending approval using {}. It appears under {} in the dashboard; approve with: mx worker approve {} {}",
                 crate::util::display_safe(&spawned.agent.name, false),
                 spawned.agent.harness,
                 parent_label,
-                crate::util::display_safe(&spawned.agent.name, false)
+                crate::util::display_safe(&spawned.agent.name, false),
+                report
             ));
         }
         Ok(format!(
-            "Started `{}` in session {} using {}. It appears under {} in the dashboard.",
+            "Started `{}` in session {} using {}. It appears under {} in the dashboard. {}",
             crate::util::display_safe(&spawned.agent.name, false),
             spawned.agent.session,
             spawned.agent.harness,
-            parent_label
+            parent_label,
+            report
         ))
     }
 

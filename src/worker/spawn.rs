@@ -96,6 +96,23 @@ pub(crate) fn spawn_with_existing(
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, request, name, existing)?;
     let mx_tools = resolve_tools(root, request.mx_tools.as_deref(), &parent)?;
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
+    // A missing objective document is not a spawn failure (the brief says
+    // so and the record still carries the slug), but the caller must hear
+    // it at creation instead of discovering an empty goal later. This is
+    // a pre-session warning: computing it here, before the pending
+    // branch, means a pending-approval record carries it too instead of
+    // the empty warnings that branch used to return, and post-session
+    // warnings are appended after it on the launched path.
+    // `objective::read` is `None` only when no readable document exists,
+    // so a present but empty objective stays warning-free.
+    let mut warnings = Vec::new();
+    if !objective_slug.is_empty() && crate::objective::read(root, &objective_slug).is_none() {
+        warnings.push(format!(
+            "objective `{}` has no document yet (not written yet): write it with `mx objective write {}` or this worker gets no shared goal text",
+            display_safe(&objective_slug, false),
+            display_safe(&objective_slug, false)
+        ));
+    }
     let brief_text = build_brief(
         cfg,
         name,
@@ -151,10 +168,7 @@ pub(crate) fn spawn_with_existing(
         agent.status = "pending".into();
         crate::registry::save(root, &agent)?;
         drop(lock);
-        return Ok(Spawned {
-            agent,
-            warnings: Vec::new(),
-        });
+        return Ok(Spawned { agent, warnings });
     }
 
     // The MCP wiring is an external process: it must not run under the flock,
@@ -269,7 +283,7 @@ pub(crate) fn spawn_with_existing(
     start_session(
         root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent,
     )?;
-    let warnings = post_session_warnings(
+    warnings.extend(post_session_warnings(
         cfg,
         tmux,
         &session,
@@ -280,6 +294,6 @@ pub(crate) fn spawn_with_existing(
         request.fresh,
         &brief_text,
         &harness.name,
-    );
+    ));
     Ok(Spawned { agent, warnings })
 }
