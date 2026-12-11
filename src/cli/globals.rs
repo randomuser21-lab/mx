@@ -10,7 +10,9 @@
 /// The legacy worker-verb spellings (`mx list`, `mx kill`, ...) are absent on
 /// purpose: `dispatch::run` canonicalizes them to `mx worker <sub>` before
 /// this allowlist is consulted, and the subcommand side of the same rule is
-/// [`SAFE_WORKER_SUBCOMMANDS`]. Pinned to dispatch/help by the tests below.
+/// [`SAFE_WORKER_SUBCOMMANDS`]. `objective`/`objectives` are entries only as
+/// command names: [`SAFE_OBJECTIVE_SUBCOMMANDS`] narrows them to the subcommands
+/// without a free-text queue. Pinned to dispatch/help by the tests below.
 pub(super) const SAFE_COMMANDS: &[&str] = &[
     "doctor",
     "config",
@@ -21,8 +23,9 @@ pub(super) const SAFE_COMMANDS: &[&str] = &[
     // CLI-03: tails with no free positional queue, so a post-command
     // --root/--socket is still a global option. `lock acquire -- CMD`
     // keeps its free tail behind `--` (see strip_root_socket); the free
-    // queues that must never be stripped are send/spawn/broadcast and
-    // their --task/message payloads, which stay off this list.
+    // queues that must never be stripped are send/spawn/broadcast and their
+    // --task/message payloads (off this list), plus objective write/new/set
+    // (excluded by SAFE_OBJECTIVE_SUBCOMMANDS).
     "objective",
     "objectives",
     "log",
@@ -36,7 +39,23 @@ pub(super) const SAFE_COMMANDS: &[&str] = &[
     // contain --root/--socket/-C; the post-command strip must not touch them.
     "tui",
     "dashboard",
+    // No free-text queue either: flags or a single name, with strict parsers
+    // in dispatch that name a stray token instead of swallowing it.
+    "master",
+    "back",
+    "home",
+    "orchestrator-skill",
+    "supervision",
+    "orchestrator-prompt",
+    "prompt",
 ];
+
+/// The `objective` subcommands with no free-text queue. `write`/`new`/`set`
+/// take the document text as positional arguments, so `--root /x` there is
+/// payload and must never be re-read as the project root; the read/remove verbs
+/// keep their post-command globals.
+pub(super) const SAFE_OBJECTIVE_SUBCOMMANDS: &[&str] =
+    &["list", "ls", "show", "cat", "rm", "remove", "delete"];
 
 /// The `mx worker <sub>` verbs that take no free text, for the same reason as
 /// [`SAFE_COMMANDS`]. Pinned to the worker dispatch by the test below.
@@ -220,6 +239,39 @@ pub(super) fn strip_root_socket(rest: &[String]) -> (Option<String>, Option<Stri
     (root, socket, kept)
 }
 
+/// Whether a tail holds no free text, so post-command global options may be
+/// stripped. The objective group is narrowed to its strict subcommands:
+/// `write`/`new`/`set` carry free text where `--root` is payload.
+pub(super) fn safe_tail(rest: &[String]) -> bool {
+    let Some(command) = rest.first().map(String::as_str) else {
+        return false;
+    };
+    if command == "worker" {
+        return rest
+            .get(1)
+            .is_some_and(|s| SAFE_WORKER_SUBCOMMANDS.contains(&s.as_str()));
+    }
+    SAFE_COMMANDS.contains(&command)
+        && (!matches!(command, "objective" | "objectives")
+            || rest
+                .get(1)
+                .is_some_and(|s| SAFE_OBJECTIVE_SUBCOMMANDS.contains(&s.as_str())))
+}
+
+/// Apply the post-command strip only to a safe tail, with a found global
+/// option overriding the value read before the command.
+pub(super) fn strip_if_safe(
+    root: Option<String>,
+    socket: Option<String>,
+    rest: Vec<String>,
+) -> (Option<String>, Option<String>, Vec<String>) {
+    if !safe_tail(&rest) {
+        return (root, socket, rest);
+    }
+    let (found_root, found_socket, kept) = strip_root_socket(&rest);
+    (found_root.or(root), found_socket.or(socket), kept)
+}
+
 pub(super) fn extract_globals(args: &[String]) -> Result<Globals, String> {
     let mut root = None;
     let mut socket = None;
@@ -297,7 +349,7 @@ mod allowlist_tests {
 
 #[cfg(test)]
 mod value_flag_tests {
-    use super::strip_root_socket;
+    use super::{safe_tail, strip_if_safe, strip_root_socket};
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| String::from(*a)).collect()
@@ -347,6 +399,31 @@ mod value_flag_tests {
             assert_eq!(socket, None, "{rest:?} must not yield a socket");
             assert_eq!(kept, strings(rest), "{rest:?} must survive verbatim");
         }
+    }
+
+    /// `objective write NAME TEXT...` has a free-text queue: a global-looking
+    /// token in the text is payload and must not move the project root.
+    #[test]
+    fn objective_write_keeps_root_in_text() {
+        let rest = strings(&["objective", "write", "name", "--root", "/x"]);
+        assert!(!safe_tail(&rest));
+        let (root, socket, kept) = strip_if_safe(None, None, rest.clone());
+        assert_eq!(root, None);
+        assert_eq!(socket, None);
+        assert_eq!(kept, rest);
+        // The read/remove subcommands keep their old stripping behaviour.
+        let (root, _, _) = strip_if_safe(
+            None,
+            None,
+            strings(&["objective", "show", "--root", "/x", "name"]),
+        );
+        assert_eq!(root.as_deref(), Some("/x"));
+        let (root, _, _) = strip_if_safe(
+            None,
+            None,
+            strings(&["objective", "rm", "--root", "/x", "name"]),
+        );
+        assert_eq!(root.as_deref(), Some("/x"));
     }
 
     type StripCase<'a> = (&'a [&'a str], Option<&'a str>, Option<&'a str>, &'a [&'a str]);
