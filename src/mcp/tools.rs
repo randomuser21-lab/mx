@@ -272,7 +272,7 @@ impl Server {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(if compact {
+            out.push_str(&if compact {
                 registry::to_json_line_compact(worker)
             } else {
                 registry::to_json_line_mcp(worker)
