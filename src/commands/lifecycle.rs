@@ -292,7 +292,7 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     Ok(0)
 }
 
-/// `mx worker prune [--done] [--failed] [--forget] [--dry-run]`.
+/// `mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes]`.
 ///
 /// Bulk-remove finished workers. After a wave the only way to clear a screen
 /// full of done sessions was a `kill --forget` loop, one process per worker;
@@ -306,7 +306,9 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
 /// Forgetting the record is what prune always does - the point is to clear the
 /// list, not just close panes. `--forget` is accepted so `prune --done
 /// --forget` reads the same as `kill NAME --forget`, but it changes nothing.
-/// `--dry-run` lists the set and removes nothing.
+/// `--dry-run` lists the set and removes nothing. A real removal requires
+/// `--yes`: without `--yes` and without `--dry-run`, prune refuses before
+/// listing or removing anything.
 ///
 /// Revalidation (LC-06): the listing that selects the set is only a
 /// candidate list. Each removal goes through
@@ -322,6 +324,7 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     let mut done = false;
     let mut failed = false;
     let mut dry_run = false;
+    let mut yes = false;
     // `--parent NAME` scopes the prune to one subtree, which is what `kill`
     // already takes with the worker. No `--root` flag: an empty parent is
     // already the roots, and a flag for it would be a second spelling.
@@ -337,17 +340,28 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
             // default, so the flag is a documented no-op.
             "--forget" => {}
             "--dry-run" => dry_run = true,
+            "--yes" => yes = true,
             "--parent" => {
                 parent = Some(args.get(i).ok_or("--parent needs a worker name")?.clone());
                 i += 1;
             }
             other => {
                 return Err(format!(
-                    "unknown prune option `{}`\n\n  usage: mx worker prune [--done] [--failed] [--forget] [--dry-run] [--parent NAME]",
+                    "unknown prune option `{}`\n\n  usage: mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes] [--parent NAME]",
                     util::display_safe(other, false)
                 ));
             }
         }
+    }
+    // A real removal is destructive and bulk by construction, so it
+    // requires an explicit --yes. --dry-run alone (with or without --yes)
+    // only lists. Refuse here, before any listing is acted on, so a bare
+    // prune modifies nothing and exits with an error.
+    if !dry_run && !yes {
+        return Err(
+            "mx worker prune needs --yes to remove workers (or --dry-run to only list them)\n\n  usage: mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes] [--parent NAME]"
+                .to_string(),
+        );
     }
     // Default scope is done only; --failed widens it to the error workers.
     let want_done = done || !failed;

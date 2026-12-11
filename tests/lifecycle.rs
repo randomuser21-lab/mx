@@ -797,7 +797,8 @@ fn kill_flag_before_the_name_still_forgets() {
 /// `mx worker prune` bulk-removes finished workers. The 17-done-session wave
 /// was a `kill --forget` loop, one process per worker; prune does the same
 /// kill+forget in one pass, scoped to done by default and to error with
-/// --failed, and --dry-run removes nothing.
+/// --failed, and --dry-run removes nothing. A real removal needs --yes
+/// (see `prune_without_yes_refuses_and_removes_nothing`).
 #[test]
 fn prune_bulk_removes_done_and_failed_and_dry_run_removes_nothing() {
     let p = Project::new("prune");
@@ -840,7 +841,7 @@ fn prune_bulk_removes_done_and_failed_and_dry_run_removes_nothing() {
     }
 
     // Default prune removes the done workers and keeps error + running.
-    let (ok, _, err) = p.run(&["worker", "prune"]);
+    let (ok, _, err) = p.run(&["worker", "prune", "--yes"]);
     assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     for name in ["d1", "d2", "d3"] {
@@ -859,7 +860,7 @@ fn prune_bulk_removes_done_and_failed_and_dry_run_removes_nothing() {
     assert!(!p.dir.join(".mx/workers/d1.json").exists());
 
     // --failed clears the error workers and leaves the running one.
-    let (ok, _, err) = p.run(&["worker", "prune", "--failed"]);
+    let (ok, _, err) = p.run(&["worker", "prune", "--failed", "--yes"]);
     assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(!json.contains("\"name\":\"e1\""), "{json}");
@@ -868,6 +869,76 @@ fn prune_bulk_removes_done_and_failed_and_dry_run_removes_nothing() {
         json.contains("\"name\":\"r1\""),
         "prune --failed took the running worker: {json}"
     );
+}
+
+/// `--yes` gate: a bare prune (or a filtered prune without --yes) is
+/// refused with an error and removes nothing; --dry-run only lists (with
+/// or without --yes); --yes alone performs the removal.
+#[test]
+fn prune_without_yes_refuses_and_removes_nothing() {
+    let p = Project::new("prune-yes-gate");
+    write_config(&p.dir);
+    write_record(
+        &p.dir,
+        "d1.json",
+        "d1",
+        "mx-d1",
+        "claude",
+        "done",
+        "x",
+        "",
+    );
+    write_record(
+        &p.dir,
+        "e1.json",
+        "e1",
+        "mx-e1",
+        "claude",
+        "error",
+        "x",
+        "",
+    );
+
+    // Bare prune refuses explicitly and removes nothing.
+    let (ok, out, err) = p.run(&["worker", "prune"]);
+    assert!(!ok, "bare prune must refuse without --yes: {out} {err}");
+    assert!(err.contains("--yes"), "refusal must name --yes: {err}");
+    assert!(err.contains("--dry-run"), "refusal must name --dry-run: {err}");
+    // A filtered prune without --yes refuses the same way.
+    let (ok, _, err) = p.run(&["worker", "prune", "--failed"]);
+    assert!(!ok, "prune --failed without --yes must refuse: {err}");
+    assert!(err.contains("--yes"), "refusal must name --yes: {err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    for name in ["d1", "e1"] {
+        assert!(
+            json.contains(&format!("\"name\":\"{name}\"")),
+            "refused prune removed {name}: {json}"
+        );
+    }
+    assert!(p.dir.join(".mx/workers/d1.json").exists());
+
+    // --dry-run alone lists and removes nothing, and --yes does not turn
+    // a dry run into a removal.
+    for args in [
+        vec!["worker", "prune", "--dry-run"],
+        vec!["worker", "prune", "--dry-run", "--yes"],
+    ] {
+        let (ok, out, err) = p.run(&args);
+        assert!(ok, "{err}");
+        assert!(out.contains("would prune 1 worker(s):"), "{out}");
+        assert!(out.contains("d1"), "{out}");
+        assert!(p.dir.join(".mx/workers/d1.json").exists(), "dry run removed d1");
+    }
+
+    // --yes alone executes the default (done) prune.
+    let (ok, out, err) = p.run(&["worker", "prune", "--yes"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("d1 pruned"), "{out}");
+    assert!(out.contains("pruned 1 worker(s)"), "{out}");
+    assert!(!p.dir.join(".mx/workers/d1.json").exists());
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("\"name\":\"d1\""), "{json}");
+    assert!(json.contains("\"name\":\"e1\""), "default prune took e1: {json}");
 }
 
 /// LC-06: a done parent with a still-running child -- the dry-run lists
@@ -931,7 +1002,7 @@ fn prune_excludes_and_names_a_living_descendant_of_a_done_parent() {
         assert!(json.contains(&format!("\"name\":\"{name}\"")), "dry-run removed {name}: {json}");
     }
 
-    let (ok, out, err) = p.run(&["worker", "prune"]);
+    let (ok, out, err) = p.run(&["worker", "prune", "--yes"]);
     assert!(ok, "{err}");
     assert!(out.contains("parent pruned"), "{out}");
     assert!(out.contains("donekid pruned"), "{out}");
