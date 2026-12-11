@@ -132,8 +132,11 @@ pub(crate) fn enforce_objective_policy(root: &Path, args: &[String]) -> Result<(
         return Ok(());
     }
     Err(format!(
-        "worker is restricted to: {} (not allowed: mx objective write; ask your parent to write it)",
-        util::display_safe(&policy.describe(), false)
+        "worker is restricted to: {} (not allowed: mx objective write; ask your parent to write it); {}",
+        util::display_safe(&policy.describe(), false),
+        crate::policy::DenialCode::ObjectiveWriteNotAllowed.line(
+            "only the orchestrator may write the objective; ask your parent to write it"
+        )
     ))
 }
 
@@ -179,18 +182,29 @@ pub(crate) fn enforce_worker_policy_for(
     let describe = || util::display_safe(&policy.describe(), false);
     let tool = crate::policy::tool_for_command(sub, args.first().map(String::as_str), parent);
     let Some(tool) = tool else {
+        // A1-3: same `[code] alternative` segment the MCP surface prints
+        // for a refusal, appended after the historical sentence (tests
+        // pin `is not allowed` / `may use:`), exit status unchanged.
         return Err(format!(
-            "mx worker {} is not allowed: it is not part of the mx tool surface (this worker may use: {})",
+            "mx worker {} is not allowed: it is not part of the mx tool surface (this worker may use: {}); {}",
             util::display_safe(sub, false),
-            describe()
+            describe(),
+            crate::policy::DenialCode::CommandNotInToolSurface
+                .line(&policy.allowlist_hint())
         ));
     };
     if !policy.allows(tool) {
+        // The coded segment is the MCP gate's verbatim: same code, same
+        // alternative (allowlist, completion channel, status redirect).
+        let hint = policy
+            .denial_hint(tool)
+            .unwrap_or_else(|| policy.allowlist_hint());
         return Err(format!(
-            "mx worker {} is not allowed: it needs the `{}` capability (this worker may use: {})",
+            "mx worker {} is not allowed: it needs the `{}` capability (this worker may use: {}); {}",
             util::display_safe(sub, false),
             util::display_safe(tool, false),
-            describe()
+            describe(),
+            crate::policy::DenialCode::ToolNotAllowed.line(&hint)
         ));
     }
     if tool == "set_worker_status" && policy.status_self_only() {
@@ -198,17 +212,11 @@ pub(crate) fn enforce_worker_policy_for(
         // state for the caller. The caller is the resolved worker (pane
         // first), never `MX_AGENT` from the environment (ID-06).
         let Some(agent) = effective.as_deref() else {
-            return Err(
-                "tool set_worker_status:self does not allow setting another worker's status"
-                    .to_string(),
-            );
+            return Err(crate::policy::status_self_denial());
         };
         let target = status_target(args).unwrap_or(agent);
         if target != agent {
-            return Err(
-                "tool set_worker_status:self does not allow setting another worker's status"
-                    .to_string(),
-            );
+            return Err(crate::policy::status_self_denial());
         }
     }
     Ok(())

@@ -376,21 +376,36 @@ impl Server {
                     return Some(error_response(
                         &id,
                         -32602,
-                        "invalid params: tools/call requires an object",
+                        &format!(
+                            "invalid params: tools/call requires an object; {}",
+                            crate::policy::DenialCode::InvalidArgs.line(
+                                "send `params` as an object with a string `name` and an `arguments` object when the tool takes arguments"
+                            )
+                        ),
                     ));
                 };
                 let Some(name) = obj_get(params, "name").and_then(Value::as_str) else {
                     return Some(error_response(
                         &id,
                         -32602,
-                        "invalid params: tools/call requires a string name",
+                        &format!(
+                            "invalid params: tools/call requires a string name; {}",
+                            crate::policy::DenialCode::InvalidArgs.line(
+                                "send `params.name` as a non-empty string naming one of the tools listed by `tools/list`"
+                            )
+                        ),
                     ));
                 };
                 if name.is_empty() {
                     return Some(error_response(
                         &id,
                         -32602,
-                        "invalid params: tools/call requires a non-empty name",
+                        &format!(
+                            "invalid params: tools/call requires a non-empty name; {}",
+                            crate::policy::DenialCode::InvalidArgs.line(
+                                "send `params.name` as a non-empty string naming one of the tools listed by `tools/list`"
+                            )
+                        ),
                     ));
                 }
                 let args = match obj_get(params, "arguments") {
@@ -400,7 +415,12 @@ impl Server {
                         return Some(error_response(
                             &id,
                             -32602,
-                            "invalid params: arguments must be an object",
+                            &format!(
+                                "invalid params: arguments must be an object; {}",
+                                crate::policy::DenialCode::InvalidArgs.line(
+                                    "send `params.arguments` as an object, or omit it when the tool takes no arguments"
+                                )
+                            ),
                         ))
                     }
                 };
@@ -436,7 +456,7 @@ impl Server {
             // The feedback box keeps its pre-policy path, but not a free
             // pass on field names: the gate the other tools meet after the
             // policy check runs here instead, before the handler.
-            args::validate_tool_args(name, args)?;
+            args::validate_tool_args(name, args).map_err(invalid_args_refusal)?;
             return self.report_feedback(args).map(|t| (t, None));
         }
         // The allowlist is enforced here, not only in `tools/list`: a harness
@@ -446,9 +466,12 @@ impl Server {
             // The policy names what the caller may do instead - the allowlist,
             // and the completion channel when the policy keeps it - so the
             // refusal reads as a redirect.
-            return Err(match self.policy.denial_hint(name) {
-                Some(hint) => {
-                    format!("tool {name} is not available to this worker; {hint}")
+            return Err(match self.policy.denial_refusal(name) {
+                Some((code, hint)) => {
+                    format!(
+                        "tool {name} is not available to this worker; {}",
+                        code.line(&hint)
+                    )
                 }
                 None => format!("tool {name} is not available to this worker"),
             });
@@ -458,7 +481,21 @@ impl Server {
         // so a typo'd optional fails by name instead of being silently
         // ignored. An unknown tool has no table entry and keeps the
         // `unknown tool` error from the dispatch below.
-        args::validate_tool_args(name, args)?;
+        args::validate_tool_args(name, args).map_err(invalid_args_refusal)?;
+        // `set_worker_status:self` is policy too, so its refusal is coded
+        // here at the gate — the same segment the CLI gate prints. The
+        // handler in `messaging.rs` keeps its own guard for direct
+        // dispatch; through `call_tool` this check fires first. A
+        // missing/non-string `name` falls through to the handler's own
+        // `missing string argument` error, unchanged.
+        if name == "set_worker_status" && self.policy.status_self_only() {
+            let target = args
+                .and_then(|a| obj_get(a, "name"))
+                .and_then(Value::as_str);
+            if target.is_some_and(|target| target != self.agent) {
+                return Err(crate::policy::status_self_denial());
+            }
+        }
         // One thin arm per tool: each handler is the verbatim body of the old
         // match arm, so the JSON, error codes and side effects are unchanged.
         // The three data tools already return JSON text; serve it as
@@ -475,9 +512,24 @@ impl Server {
             "message_objective" => self.message_objective(args).map(|t| (t, None)),
             "set_worker_status" => self.set_worker_status(args).map(|t| (t, None)),
             "wait_workers" => self.wait_workers(args).map(|t| (t, None)),
-            other => Err(format!("unknown tool `{other}`")),
+            other => Err(format!(
+                "unknown tool `{other}`; {}",
+                crate::policy::DenialCode::UnknownTool.line("call a tool named in `tools/list`")
+            )),
         }
     }
+}
+
+/// Wrap a strict-args rejection (`args::validate_tool_args`) in the
+/// shared `[invalid_args]` segment: the historical detail stays first
+/// (it already names the offending field and any `did you mean`
+/// suggestion), the code and the corrected call shape follow.
+fn invalid_args_refusal(detail: String) -> String {
+    format!(
+        "{detail}; {}",
+        crate::policy::DenialCode::InvalidArgs
+            .line("retry with only the arguments declared for this tool in `tools/list`")
+    )
 }
 
 /// Pair a JSON text with itself as structured content.

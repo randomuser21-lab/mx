@@ -2112,3 +2112,247 @@ fn no_approve_is_filtered_for_a_spawn_only_caller_under_default_approve() {
     );
     assert!(p.fake_sessions().contains("mx-free"), "{json}");
 }
+
+
+/// A1-3: extract the stable denial code (`[snake_case]`) a refusal
+/// carries, whichever surface printed it. The JSON envelopes around MCP
+/// text contain `[` of their own, so match whole bracketed codes.
+fn denial_code_in(text: &str) -> &'static str {
+    for code in [
+        "tool_not_allowed",
+        "command_not_in_tool_surface",
+        "status_self_only",
+        "objective_write_not_allowed",
+        "unknown_tool",
+        "invalid_args",
+    ] {
+        if text.contains(&format!("[{code}]")) {
+            return code;
+        }
+    }
+    panic!("no denial code in: {text}")
+}
+
+/// A1-3 parity: the same policy refusal carries the same machine code
+/// and the same server-formulated alternative on the CLI (stderr) and
+/// over MCP (tool error text). Three representative refusals: a plain
+/// capability denial (`list_workers`), another capability on a write
+/// verb (`spawn_worker`), the status denial with its completion-channel
+/// redirect (`set_worker_status` under `parent-only`), and the
+/// `:self`-only status refusal.
+#[test]
+fn mcp_and_cli_policy_refusals_share_denial_codes() {
+    let p = Project::new("policy-denial-parity");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "y",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child")];
+
+    // `list_workers`: CLI `worker list` and MCP `tools/call list_workers`.
+    let (ok, _, cli_err) = p.run_env(&["worker", "list"], &env);
+    assert!(!ok, "CLI list must be refused under parent-only");
+    assert!(cli_err.contains("mx worker list is not allowed"), "{cli_err}");
+    assert!(cli_err.contains("may use: message_parent"), "{cli_err}");
+    let mcp_err = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{}}}\n",
+    );
+    assert!(mcp_err.contains("not available to this worker"), "{mcp_err}");
+    assert_eq!(denial_code_in(&cli_err), "tool_not_allowed", "{cli_err}");
+    assert_eq!(denial_code_in(&mcp_err), denial_code_in(&cli_err), "{mcp_err}");
+    // The alternative segment is the same sentence on both surfaces.
+    assert!(
+        cli_err.contains("[tool_not_allowed] allowed: message_parent"),
+        "{cli_err}"
+    );
+    assert!(
+        mcp_err.contains("[tool_not_allowed] allowed: message_parent"),
+        "{mcp_err}"
+    );
+
+    // `spawn_worker`: CLI `worker spawn` and MCP `tools/call spawn_worker`.
+    let (ok, _, cli_err) = p.run_env(
+        &["worker", "spawn", "--name", "kid", "--task", "y"],
+        &env,
+    );
+    assert!(!ok, "CLI spawn must be refused under parent-only");
+    assert!(
+        cli_err.contains("needs the `spawn_worker` capability"),
+        "{cli_err}"
+    );
+    let mcp_err = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_worker\",\"arguments\":{\"name\":\"kid\",\"task\":\"y\"}}}\n",
+    );
+    assert_eq!(denial_code_in(&mcp_err), denial_code_in(&cli_err), "{mcp_err}");
+    assert_eq!(denial_code_in(&cli_err), "tool_not_allowed", "{cli_err}");
+
+    // `set_worker_status` denied outright: both surfaces keep the
+    // submit-result redirect (the status-specific alternative).
+    let (ok, _, cli_err) = p.run_env(&["worker", "status", "child", "done"], &env);
+    assert!(!ok, "CLI status write must be refused under parent-only");
+    assert!(
+        cli_err.contains("needs the `set_worker_status` capability"),
+        "{cli_err}"
+    );
+    assert!(cli_err.contains("mx worker submit-result"), "{cli_err}");
+    assert!(cli_err.contains("mx worker status done"), "{cli_err}");
+    let mcp_err = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"child\",\"status\":\"done\"}}}\n",
+    );
+    assert_eq!(denial_code_in(&mcp_err), denial_code_in(&cli_err), "{mcp_err}");
+    assert!(mcp_err.contains("mx worker submit-result"), "{mcp_err}");
+    assert!(mcp_err.contains("mx worker status done"), "{mcp_err}");
+
+    // `set_worker_status:self` on another worker: same code and same
+    // correction on both surfaces, and no submit-result redirect.
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "selfish",
+        "--task",
+        "z",
+        "--mx-tools",
+        "set_worker_status:self",
+    ]);
+    assert!(ok, "{err}");
+    let self_env = [("MX_AGENT", "selfish")];
+    let (ok, _, cli_err) = p.run_env(&["worker", "status", "lead", "done"], &self_env);
+    assert!(!ok, "CLI status of another worker must be refused");
+    assert!(
+        cli_err.contains("does not allow setting another worker's status"),
+        "{cli_err}"
+    );
+    let mcp_err = mcp_call(
+        &p,
+        &self_env,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"lead\",\"status\":\"done\"}}}\n",
+    );
+    assert!(mcp_err.contains("\"isError\":true"), "{mcp_err}");
+    assert!(
+        mcp_err.contains("does not allow setting another worker's status"),
+        "{mcp_err}"
+    );
+    assert_eq!(denial_code_in(&cli_err), "status_self_only", "{cli_err}");
+    assert_eq!(denial_code_in(&mcp_err), denial_code_in(&cli_err), "{mcp_err}");
+    assert!(
+        cli_err.contains("[status_self_only] set only your own worker's status"),
+        "{cli_err}"
+    );
+    assert!(
+        mcp_err.contains("[status_self_only] set only your own worker's status"),
+        "{mcp_err}"
+    );
+}
+
+/// A1-3, surface-specific codes: refusals with no counterpart on the
+/// other surface still carry their stable code and the corrected next
+/// call — CLI-only `command_not_in_tool_surface` and
+/// `objective_write_not_allowed`, MCP-only `unknown_tool` and
+/// `invalid_args` (both the `-32602` dispatch rejections and the strict
+/// unknown-field gate). Historical sentences stay intact as prefixes.
+#[test]
+fn surface_specific_refusals_carry_their_denial_codes() {
+    let p = Project::new("policy-denial-surface");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["objective", "write", "shared", "the goal"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "child",
+        "--task",
+        "y",
+        "--mx-tools",
+        "parent-only",
+    ]);
+    assert!(ok, "{err}");
+    let env = [("MX_AGENT", "child")];
+
+    // CLI: `restore` has no tool behind it (pre-existing pin in
+    // `restricted_worker_cannot_install_restore_or_probe`).
+    let (ok, _, err) = p.run_env(&["restore"], &env);
+    assert!(!ok, "restore must be refused for a restricted worker");
+    assert!(err.contains("is not allowed"), "{err}");
+    assert!(err.contains("may use: message_parent"), "{err}");
+    assert_eq!(denial_code_in(&err), "command_not_in_tool_surface", "{err}");
+    assert!(
+        err.contains("[command_not_in_tool_surface] allowed: message_parent"),
+        "{err}"
+    );
+
+    // CLI: objective write is orchestrator-only for restricted workers.
+    let (ok, _, err) = p.run_env(&["objective", "write", "shared", "moved"], &env);
+    assert!(!ok, "a restricted worker rewrote the objective");
+    assert!(err.contains("not allowed: mx objective write"), "{err}");
+    assert_eq!(denial_code_in(&err), "objective_write_not_allowed", "{err}");
+
+    // MCP dispatch: malformed `tools/call` params keep JSON-RPC -32602
+    // and gain `[invalid_args]` plus the valid call shape.
+    let refused = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":\"nope\"}\n",
+    );
+    assert!(refused.contains("\"code\":-32602"), "{refused}");
+    assert!(
+        refused.contains("invalid params: tools/call requires an object"),
+        "{refused}"
+    );
+    assert_eq!(denial_code_in(&refused), "invalid_args", "{refused}");
+    assert!(refused.contains("send `params` as an object"), "{refused}");
+
+    // MCP dispatch: a non-object `arguments` is the same code.
+    let refused = mcp_call(
+        &p,
+        &env,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":[1]}}\n",
+    );
+    assert!(refused.contains("invalid params: arguments must be an object"), "{refused}");
+    assert_eq!(denial_code_in(&refused), "invalid_args", "{refused}");
+
+    // MCP strict gate: an undeclared field keeps its historical detail
+    // and gains `[invalid_args]` with the corrected retry shape. The
+    // unrestricted orchestrator reaches the gate (no policy denial).
+    let refused = mcp_call(
+        &p,
+        &[],
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workers\",\"arguments\":{\"bogus\":1}}}\n",
+    );
+    assert!(refused.contains("unknown argument `bogus`"), "{refused}");
+    assert_eq!(denial_code_in(&refused), "invalid_args", "{refused}");
+    assert!(
+        refused.contains("retry with only the arguments declared for this tool"),
+        "{refused}"
+    );
+
+    // MCP dispatch: an unknown tool keeps its error and gains the code.
+    let refused = mcp_call(
+        &p,
+        &[],
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}\n",
+    );
+    assert!(refused.contains("unknown tool `no_such_tool`"), "{refused}");
+    assert_eq!(denial_code_in(&refused), "unknown_tool", "{refused}");
+    assert!(
+        refused.contains("[unknown_tool] call a tool named in `tools/list`"),
+        "{refused}"
+    );
+}

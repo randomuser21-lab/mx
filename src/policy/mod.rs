@@ -13,6 +13,25 @@
 //! The implementation is split across submodules: [`parse`] turns a spec into
 //! a policy, [`subset`] keeps children from widening a parent, and
 //! [`tool_for_command`] maps a CLI verb to the tool it performs.
+//!
+//! # Shared refusals (A1-3)
+//!
+//! Every policy refusal raised by the surfaces in this crate's perimeter
+//! — the MCP `tools/call` gate (`src/mcp/mod.rs`), the CLI gate
+//! (`src/commands/policy.rs`), and the MCP dispatch's own argument
+//! validation — goes through [`DenialCode`]: the same refusal carries the
+//! same stable snake_case code on both surfaces, followed by the valid
+//! next call the server itself formulates. The CLI prints that
+//! `[code] alternative` segment on stderr (its exit status is unchanged);
+//! MCP embeds it in the tool error text (or in the JSON-RPC error message
+//! for malformed `tools/call` params). Codes are a wire contract: never
+//! rename one, only add new variants.
+//!
+//! Out of scope here, by design: transition and not-running refusals
+//! emitted from `src/commands/status.rs` / `src/worker/lifecycle.rs`
+//! (and the `set_status` engine beneath them). Those remain uncoded
+//! until a wave owns that perimeter; this module only codes the policy
+//! gate, the objective-write gate, and the MCP dispatch refusals.
 mod parse;
 mod subset;
 mod tool_for_command;
@@ -48,6 +67,64 @@ const STATUS_TOOL: &str = "set_worker_status";
 /// `set_worker_status:self` allows the tool only when the target is the
 /// caller's own record.
 pub(crate) const STATUS_SELF: &str = "set_worker_status:self";
+
+/// Stable machine-readable codes for the refusals the policy surfaces
+/// emit (A1-3). One code per refusal kind, shared verbatim by the CLI
+/// and MCP surfaces: the same refusal renders `[{code}] {alternative}`
+/// on both, so a supervisor can branch on the code instead of parsing
+/// prose, and the alternative names the valid next call. The strings
+/// are snake_case and are a compatibility contract — renumbering or
+/// renaming one breaks clients that learned to auto-correct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DenialCode {
+    /// The caller's policy does not hold the named tool/capability.
+    ToolNotAllowed,
+    /// The CLI verb has no tool behind it, so no policy can allow it.
+    CommandNotInToolSurface,
+    /// `set_worker_status:self` used on another worker's record.
+    StatusSelfOnly,
+    /// A restricted worker tried to write the shared objective.
+    ObjectiveWriteNotAllowed,
+    /// MCP `tools/call` named a tool the server does not serve.
+    UnknownTool,
+    /// Malformed `tools/call` params or arguments outside the schema.
+    InvalidArgs,
+}
+
+impl DenialCode {
+    /// The stable snake_case wire spelling of this code.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            DenialCode::ToolNotAllowed => "tool_not_allowed",
+            DenialCode::CommandNotInToolSurface => "command_not_in_tool_surface",
+            DenialCode::StatusSelfOnly => "status_self_only",
+            DenialCode::ObjectiveWriteNotAllowed => "objective_write_not_allowed",
+            DenialCode::UnknownTool => "unknown_tool",
+            DenialCode::InvalidArgs => "invalid_args",
+        }
+    }
+
+    /// The shared refusal segment both surfaces print: `[code] alternative`.
+    /// `alternative` is formulated by the server (the allowlist, the
+    /// completion channel, or the corrected call shape), never by the caller.
+    pub(crate) fn line(&self, alternative: &str) -> String {
+        format!("[{}] {}", self.code(), alternative)
+    }
+}
+
+/// The `set_worker_status:self` refusal shared by the CLI gate and the
+/// MCP gate. The first sentence is the historical text both surfaces
+/// already emitted (tests pin it); the coded segment adds the valid
+/// next call. Deliberately no `submit-result` redirect: a `:self` holder
+/// may write its own status, so ending is not the correction here.
+pub(crate) fn status_self_denial() -> String {
+    format!(
+        "tool set_worker_status:self does not allow setting another worker's status; {}",
+        DenialCode::StatusSelfOnly.line(
+            "set only your own worker's status; ask your parent or the orchestrator to change another worker's status"
+        )
+    )
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ToolPolicy {
@@ -130,20 +207,15 @@ impl ToolPolicy {
         ))
     }
 
-    /// One line appended to a capability denial: what the caller *may* do.
+    /// What the caller *may* do under this policy, as one redirect line.
     ///
-    /// A refusal that only says "not available" is a dead end the model
-    /// retries. Naming the allowlist turns it into a redirect, and the
-    /// completion channel is named whenever the policy keeps it: a worker that
-    /// may report to its parent can always finish, whatever else it lost.
-    /// `None` when the tool is allowed, so a caller that is not being denied
-    /// gets no hint at all.
-    pub(crate) fn denial_hint(&self, tool: &str) -> Option<String> {
-        if self.allows(tool) {
-            return None;
-        }
+    /// Naming the allowlist turns a refusal into a redirect, and the
+    /// completion channel is named whenever the policy keeps it: a worker
+    /// that may report to its parent can always finish, whatever else it
+    /// lost. This is the `alternative` half of a [`DenialCode`] line.
+    pub(crate) fn allowlist_hint(&self) -> String {
         let names = self.names();
-        let allowed = if names.is_empty() {
+        if names.is_empty() {
             "allowed: none (`mx worker submit-result` and `report_feedback` stay open)".to_string()
         } else if self.allows("message_parent") {
             format!(
@@ -152,13 +224,36 @@ impl ToolPolicy {
             )
         } else {
             format!("allowed: {}", names.join(", "))
-        };
-        Some(match self.status_denial_hint() {
+        }
+    }
+
+    /// The coded form of a capability denial: [`DenialCode::ToolNotAllowed`]
+    /// plus the redirect the caller can act on. `None` when the tool is
+    /// allowed, so a caller that is not being denied gets no hint at all.
+    /// This is the one refusal both surfaces share verbatim — MCP embeds
+    /// `code.line(hint)` after its `not available` sentence and the CLI
+    /// appends the same segment after its `is not allowed` sentence.
+    pub(crate) fn denial_refusal(&self, tool: &str) -> Option<(DenialCode, String)> {
+        if self.allows(tool) {
+            return None;
+        }
+        let allowed = self.allowlist_hint();
+        let hint = match self.status_denial_hint() {
             // The status write has its own, more specific redirect; keep it
             // and append the allowlist instead of replacing it.
             Some(status) if tool == STATUS_TOOL => format!("{status}; {allowed}"),
             _ => allowed,
-        })
+        };
+        Some((DenialCode::ToolNotAllowed, hint))
+    }
+
+    /// One line appended to a capability denial: what the caller *may* do.
+    ///
+    /// Kept as the uncoded view of [`Self::denial_refusal`] for callers
+    /// that only need the alternative text; new surfaces should print
+    /// `code.line(hint)` so the machine code travels with the redirect.
+    pub(crate) fn denial_hint(&self, tool: &str) -> Option<String> {
+        self.denial_refusal(tool).map(|(_, hint)| hint)
     }
 
     /// Human-readable allowlist for error messages: "all", the allowed tool
@@ -338,6 +433,44 @@ mod tests {
         assert!(hint.contains("allowed: message_parent"), "{hint}");
         // Unrestricted callers are never denied, so they get no hint.
         assert!(ToolPolicy::all().denial_hint("spawn_worker").is_none());
+    }
+
+    #[test]
+    fn denial_codes_are_stable_snake_case_and_shared() {
+        // The wire contract: renumbering or renaming a code breaks every
+        // client that auto-corrects from it, so pin the spellings.
+        assert_eq!(DenialCode::ToolNotAllowed.code(), "tool_not_allowed");
+        assert_eq!(
+            DenialCode::CommandNotInToolSurface.code(),
+            "command_not_in_tool_surface"
+        );
+        assert_eq!(DenialCode::StatusSelfOnly.code(), "status_self_only");
+        assert_eq!(
+            DenialCode::ObjectiveWriteNotAllowed.code(),
+            "objective_write_not_allowed"
+        );
+        assert_eq!(DenialCode::UnknownTool.code(), "unknown_tool");
+        assert_eq!(DenialCode::InvalidArgs.code(), "invalid_args");
+        // denial_hint is the uncoded view of the shared refusal.
+        let parent_only = ToolPolicy::parse("parent-only").unwrap();
+        let (code, hint) = parent_only.denial_refusal("list_workers").unwrap();
+        assert_eq!(code, DenialCode::ToolNotAllowed);
+        assert_eq!(Some(hint.clone()), parent_only.denial_hint("list_workers"));
+        assert_eq!(code.line(&hint), format!("[tool_not_allowed] {hint}"));
+        assert!(parent_only.denial_refusal("message_parent").is_none());
+        // The `:self` refusal keeps its historical sentence, gains the
+        // code, and never offers submit-result (a `:self` holder can
+        // write its own status; ending is not the correction).
+        let denied = status_self_denial();
+        assert!(
+            denied.contains("does not allow setting another worker's status"),
+            "{denied}"
+        );
+        assert!(
+            denied.contains("[status_self_only] set only your own worker's status"),
+            "{denied}"
+        );
+        assert!(!denied.contains("submit-result"), "{denied}");
     }
 
     #[test]
