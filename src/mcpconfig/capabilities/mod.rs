@@ -50,7 +50,7 @@ pub(crate) const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "list_workers",
-        "`list_workers(objective?, parent?, limit?)` — list the workers with their status, harness, session and parent, as JSON.",
+        "`list_workers(objective?, parent?, limit?, view?)` — list the workers with their status, harness, session and parent, as JSON.",
     ),
     (
         "list_models",
