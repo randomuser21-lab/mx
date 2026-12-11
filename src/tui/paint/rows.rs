@@ -357,6 +357,7 @@ mod tests {
 
     fn test_worker(name: &str, parent: &str) -> Worker {
         Worker {
+            incarnation: "".into(),
             name: name.into(),
             harness: "omp".into(),
             task: "task".into(),

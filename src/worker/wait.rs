@@ -57,11 +57,12 @@ impl Default for WaitRequest {
 /// `disappeared` names selected workers that are gone when the
 /// wait ends — vanished from the registry while it was running
 /// (`kill --forget`, prune) — or that are present under a different
-/// incarnation than the one first seen (a same-name respawn:
-/// `(created, session)` differs). A brief absence that resolves to
-/// the same incarnation is not a disappearance: approve, restart
-/// and restore all remove and rewrite the record under the same
-/// `(created, session)`, so an absence is given the unknown-name
+/// incarnation than the one first seen (a same-name respawn: the
+/// session+created+token incarnation key differs). A brief absence that
+/// resolves to the same incarnation is not a disappearance:
+/// approve and restore remove and rewrite the record under the
+/// same token (a restart mints a new one), so an absence is given
+/// the unknown-name
 /// grace to reappear before it can end the wait. A worker that was
 /// never seen is not listed here: a requested name that never
 /// appears stays the `unknown worker` error and a scope that never
@@ -210,15 +211,16 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         }
     }
     // The first incarnation seen per selected name, name ->
-    // `(created, session)`, seeded from the same pre-loop listing.
+    // `incarnation_key()` (session + created + token), seeded from the same
+    // pre-loop listing.
     // Compared against the incarnation present when the wait ends,
     // a different tuple is a same-name respawn. `missing_since`
     // clocks how long a seen name has been absent (see the per-tick
     // fold below).
-    let mut first_seen: HashMap<String, (u64, Box<str>)> = known
+    let mut first_seen: HashMap<String, (Box<str>, u64, Box<str>)> = known
         .iter()
         .filter(|w| selected(w))
-        .map(|w| (w.name.to_string(), (w.created, w.session.clone())))
+        .map(|w| (w.name.to_string(), w.incarnation_key()))
         .collect();
     let mut missing_since: HashMap<String, std::time::Instant> = HashMap::new();
     let started = std::time::Instant::now();
@@ -249,17 +251,19 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         // replacement keeps the original in `first_seen`, so it
         // still reads as disappeared at the end even if the new
         // incarnation finishes). Absent names start a grace clock:
-        // approve/restart/restore remove and rewrite a record under
-        // the same `(created, session)`, so a name that reappears
+        // approve/restore remove and rewrite a record under the same
+        // incarnation (token preserved), so a name that reappears
         // inside the grace clears its clock and is not a
-        // disappearance, while one still absent when its grace runs
+        // disappearance -- a restart mints a new token, so its name
+        // reappears but the first incarnation still reads as gone at
+        // the end -- while one still absent when its grace runs
         // out (or at the deadline) is reported as disappeared in
         // the final branch below.
         {
-            let current: HashMap<String, (u64, Box<str>)> = workers
+            let current: HashMap<String, (Box<str>, u64, Box<str>)> = workers
                 .iter()
                 .filter(|w| selected(w))
-                .map(|w| (w.name.to_string(), (w.created, w.session.clone())))
+                .map(|w| (w.name.to_string(), w.incarnation_key()))
                 .collect();
             for (name, incarnation) in &current {
                 first_seen.entry(name.clone()).or_insert_with(|| incarnation.clone());
@@ -439,7 +443,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         // hide exactly the typo this check is for.
         let waiting_on_unknown = !unknown.is_empty() && now < deadline;
         // An absence still inside its grace cannot end the wait on
-        // its own: the worker may be mid-relaunch (approve, restart,
+        // its own: the worker may be mid-relaunch (approve and
         // restore rewrite the record under the same incarnation).
         // The deadline still ends it, grace or not.
         let missing_in_grace = missing_since
@@ -454,10 +458,10 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
             // incarnation than the one first seen. Sorted so the
             // report does not depend on map iteration order.
             let disappeared: Vec<String> = {
-                let current: HashMap<String, (u64, Box<str>)> = workers
+                let current: HashMap<String, (Box<str>, u64, Box<str>)> = workers
                     .iter()
                     .filter(|w| selected(w))
-                    .map(|w| (w.name.to_string(), (w.created, w.session.clone())))
+                    .map(|w| (w.name.to_string(), w.incarnation_key()))
                     .collect();
                 let mut gone: Vec<String> = first_seen
                     .iter()

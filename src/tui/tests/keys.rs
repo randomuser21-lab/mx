@@ -44,6 +44,7 @@ fn overlays_have_their_own_screen_id() {
 #[test]
 fn delete_shortcut_asks_for_confirmation() {
     let agent = crate::registry::Worker {
+        incarnation: "".into(),
         name: "old".into(),
         harness: "claude".into(),
         task: "t".into(),
@@ -87,6 +88,7 @@ fn delete_confirmation_emits_delete_action() {
 #[test]
 fn restart_shortcut_asks_for_confirmation() {
     let agent = crate::registry::Worker {
+        incarnation: "".into(),
         name: "old".into(),
         harness: "claude".into(),
         task: "t".into(),

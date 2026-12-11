@@ -42,6 +42,7 @@ impl Server {
                 resume: false,
                 fresh: false,
                 created: None,
+                incarnation: None,
                 orchestrator: None,
                 // The caller is the parent, not the caller's own
                 // parent. Using `self.parent` made every grandchild

@@ -151,7 +151,10 @@ pub(crate) fn restart_with(
     // Do not hold the flock through respawn's Prime discovery. The expected
     // record comparison makes the gap safe against a concurrent spawn.
     drop(lock);
-    let result = respawn_record(root, cfg, &target, &candidate, true, fresh, Some(&original));
+    // A restart is a NEW incarnation: `respawn_record` mints a fresh token
+    // for it (only a restore/reattachment preserves the old one).
+    let result =
+        respawn_record(root, cfg, &target, &candidate, true, fresh, Some(&original), false);
     match result {
         Ok(worker) => Ok(worker),
         Err(e) => {
@@ -211,11 +214,7 @@ fn preflight_restart_launch(
     let existing = crate::registry::list(root)?;
     let others: Vec<Worker> = existing
         .iter()
-        .filter(|a| {
-            !(a.name == candidate.name
-                && a.created == candidate.created
-                && a.session == candidate.session)
-        })
+        .filter(|a| !(a.name == candidate.name && a.same_incarnation(candidate)))
         .cloned()
         .collect();
     check_spawn_collisions(&others, name, &session)?;
@@ -246,6 +245,8 @@ fn preflight_restart_launch(
         resume: true,
         fresh,
         created: Some(candidate.created),
+        // Mirrors `respawn_record` for a restart: a new incarnation.
+        incarnation: None,
         orchestrator: Some(candidate.orchestrator.to_string()),
         parent: Some(candidate.parent.to_string()),
         mx_tools: Some(match candidate.mx_tools.as_ref() {
@@ -338,6 +339,14 @@ fn preflight_restart_launch(
 
 /// Recreate a worker from its saved record, without touching a live session.
 /// Used by restart and by restore after a reboot.
+///
+/// `preserve_incarnation` splits the two callers: a restart passes `false`
+/// (the relaunch is a new incarnation and mints a new token, so snapshots
+/// of the stopped harness can never be mistaken for it), while restore
+/// after a reboot passes `true` (the same worker reattaches, token and
+/// all). A legacy `old` with no token to preserve gets a minted one either
+/// way, via `build_record`.
+#[expect(clippy::too_many_arguments, reason = "the relaunch contract (record, resume/fresh, expected, preserve) is positional at both callers; a struct would only move the names")]
 pub(crate) fn respawn_record(
     root: &Path,
     cfg: &Config,
@@ -346,6 +355,7 @@ pub(crate) fn respawn_record(
     resume: bool,
     fresh: bool,
     expected: Option<&Worker>,
+    preserve_incarnation: bool,
 ) -> Result<Worker, String> {
     // Hold the lock for the expected-record check and the removal. `spawn`
     // re-checks duplicates itself, so the lock can be released before its
@@ -422,6 +432,11 @@ pub(crate) fn respawn_record(
             resume,
             fresh,
             created: Some(old.created),
+            incarnation: if preserve_incarnation && !old.incarnation.is_empty() {
+                Some(old.incarnation.to_string())
+            } else {
+                None
+            },
             orchestrator: Some(old.orchestrator.to_string()),
             parent: Some(old.parent.to_string()),
             // Restart and restore keep the recorded restrictions. Go through
@@ -448,7 +463,7 @@ pub(crate) fn respawn_record(
             // kill --forget must not be undone by this metadata fixup.
             if spawned.agent.task != old.task {
                 // `update` re-reads under the lock and matches the
-                // spawned incarnation (`created` + `session`), so a
+                // spawned incarnation (session + created + token), so a
                 // concurrent kill --forget or respawn is never undone
                 // by this metadata fixup; a terminal live status
                 // declines the write inside the closure.
@@ -549,8 +564,18 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
         if !can_transition(&current.status, "running", TransitionVia::Restore) {
             continue;
         }
-        let result =
-            respawn_record(root, cfg, &handle, &current, true, false, Some(&current)).map(|w| {
+        let result = respawn_record(
+            root,
+            cfg,
+            &handle,
+            &current,
+            true,
+            false,
+            Some(&current),
+            // Restore reattaches the same incarnation after a reboot.
+            true,
+        )
+        .map(|w| {
                 format!(
                     "{} ({})",
                     display_safe(&w.name, false),

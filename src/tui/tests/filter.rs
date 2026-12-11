@@ -8,14 +8,17 @@ fn filter_matches_each_field_case_insensitively() {
     let mut app = filter_app(vec![
         worker_named("Alpha", "running"),
         crate::registry::Worker {
+            incarnation: "".into(),
             harness: "Claude".into(),
             ..worker_named("beta", "done")
         },
         crate::registry::Worker {
+            incarnation: "".into(),
             status: "ERROR".into(),
             ..worker_named("gamma", "done")
         },
         crate::registry::Worker {
+            incarnation: "".into(),
             task: "Fix the LoGiN flow".into(),
             ..worker_named("delta", "done")
         },
@@ -39,6 +42,7 @@ fn filter_folds_unicode_in_free_text_task() {
     // still match, which ASCII-only folding would miss.
     let mut app = filter_app(vec![
         crate::registry::Worker {
+            incarnation: "".into(),
             task: "Corriger le bug ÉNORME".into(),
             ..worker_named("delta", "done")
         },

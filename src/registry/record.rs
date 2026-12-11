@@ -1,5 +1,9 @@
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::io::Read as _;
+use std::sync::{
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Every status a record may carry, in canonical order. `exited` is
 /// synthesized by refresh and never persisted; `pending` (approval) is set at
@@ -120,6 +124,16 @@ pub(crate) struct Worker {
     pub task: Box<str>,
     pub dir: Box<std::path::Path>,
     pub session: Box<str>,
+    /// Unique token of this incarnation, minted at creation (fresh spawn)
+    /// and at every restart; preserved across a resume/restore/approve of
+    /// the same incarnation, which rewrites the record under the same
+    /// token. Empty on a legacy record written before the token existed:
+    /// such records keep their historical `(created, session)` identity
+    /// (see `same_incarnation`), so they stay readable and matchable --
+    /// they are never refused. A successor born in the same second under
+    /// the same deterministic session differs only here, which is the
+    /// point: `created` + `session` alone cannot tell incarnations apart.
+    pub incarnation: Box<str>,
     pub created: u64,
     pub updated: u64,
     pub status: Arc<str>,
@@ -182,7 +196,104 @@ pub(crate) fn intern(text: &str) -> Arc<str> {
     value
 }
 
+/// Process-wide counter mixed into every minted token, so two tokens from
+/// this process differ even in the same nanosecond if the OS source ever
+/// repeated itself.
+static INCARNATION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One `SplitMix64` step, for the `/dev/urandom`-unavailable fallback below:
+/// neither random nor sequential on its own, only ever combined with pid,
+/// time and the call counter.
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Mint a fresh incarnation token: 16 bytes from `/dev/urandom`, hex
+/// encoded (32 lowercase hex chars). Zero dependencies, like the rest of
+/// the crate. When the OS source cannot be read, fall back to a
+/// time/pid/counter mix (`splitmix64` twice), so successive calls in the
+/// same second still differ; the counter alone is predictable, which is
+/// why it is only ever combined, never used as the whole token.
+pub(crate) fn new_incarnation_token() -> Box<str> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let counter = INCARNATION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = [0u8; 16];
+    let from_os = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !from_os {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seed = splitmix64(
+            (nanos as u64)
+                ^ ((nanos >> 64) as u64).rotate_left(32)
+                ^ u64::from(std::process::id()).rotate_left(21)
+                ^ counter.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+        );
+        bytes[..8].copy_from_slice(&splitmix64(seed).to_le_bytes());
+        bytes[8..].copy_from_slice(&splitmix64(seed ^ counter.wrapping_add(1)).to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    out.into_boxed_str()
+}
+
 impl Worker {
+    /// THE incarnation identity comparison, for every site that used to
+    /// match on `(created, session)`: two records are the same
+    /// incarnation only when session, `created` AND incarnation token
+    /// all agree. Keeping `created` in the identity is deliberate: it
+    /// was half the historical identity (a record rewritten under a new
+    /// `created` is a respawn, token or not), and every legitimate
+    /// rewrite of the same incarnation -- restore, approve, status
+    /// merge -- preserves it together with the token.
+    ///
+    /// Token rules (retrocompat): the token is what separates the
+    /// same-second successor, whose `created` and session tie with its
+    /// predecessor's. When NEITHER record carries a token (a legacy
+    /// record written before the token existed, matched against a
+    /// snapshot of itself), identity is exactly the historical
+    /// `(created, session)`, so legacy records stay matchable and are
+    /// never refused. A mixed pair (one side tokened, one legacy) is
+    /// never the same incarnation: the tokened side was minted by a
+    /// spawn/restart the legacy snapshot predates, which is exactly
+    /// the stale-writer case this closes.
+    pub(crate) fn same_incarnation(&self, other: &Worker) -> bool {
+        if self.session != other.session || self.created != other.created {
+            return false;
+        }
+        match (
+            self.incarnation.is_empty(),
+            other.incarnation.is_empty(),
+        ) {
+            (false, false) => self.incarnation == other.incarnation,
+            (true, true) => true,
+            _ => false,
+        }
+    }
+
+    /// Owned `(session, created, token)` key for map-based identity
+    /// tracking (`wait`'s first-seen table): equality of keys is
+    /// exactly `same_incarnation`. A legacy record's effective token
+    /// is the fixed `legacy` marker (a hex token can never collide
+    /// with that spelling); its `created` element carries the
+    /// historical distinction.
+    pub(crate) fn incarnation_key(&self) -> (Box<str>, u64, Box<str>) {
+        let token: Box<str> = if self.incarnation.is_empty() {
+            "legacy".into()
+        } else {
+            self.incarnation.clone()
+        };
+        (self.session.clone(), self.created, token)
+    }
+
     pub(crate) fn status_label(&self) -> &str {
         // A running worker that has been idle past the configured timeout is
         // surfaced as waiting without touching the persisted status.

@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 #[test]
 fn json_round_trip() {
-    let worker = Worker {
+    let mut worker = Worker {
+        incarnation: "".into(),
         name: "review \"auth\"".into(),
         harness: "claude".into(),
         task: "line1\nline2\t$x".into(),
@@ -26,15 +27,28 @@ fn json_round_trip() {
         turn_retry_at: None,
         idle: false,
     };
+    worker.incarnation = "0123456789abcdef0123456789abcdef".into();
     let text = to_json(&worker);
+    assert!(
+        text.contains("\"incarnation\": \"0123456789abcdef0123456789abcdef\""),
+        "on-disk record must carry the token: {text}"
+    );
     let parsed = Json::parse(&text).unwrap();
     let obj = parsed.as_object().unwrap();
     let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
     assert_eq!(field("name").and_then(Json::as_str), Some(&*worker.name));
     assert_eq!(field("task").and_then(Json::as_str), Some(&*worker.task));
     assert_eq!(field("updated").and_then(Json::as_u64), Some(2));
+    assert_eq!(
+        field("incarnation").and_then(Json::as_str),
+        Some("0123456789abcdef0123456789abcdef")
+    );
     let line = to_json_line(&worker);
     assert!(line.contains("\"socket\":\"\""), "{}", line);
+    assert!(
+        !line.contains("incarnation"),
+        "presentation line keeps its documented key set: {line}"
+    );
 }
 
 /// The record is what `respawn_record` compares to detect a concurrent
@@ -192,6 +206,7 @@ fn record_paths_resolves_renamed_and_legacy_records() {
 
 pub(crate) fn sample(name: &str, updated: u64) -> Worker {
     Worker {
+        incarnation: "".into(),
         name: name.into(),
         harness: "omp".into(),
         task: format!("task for {name}").into(),

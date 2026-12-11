@@ -82,6 +82,7 @@ const KNOWN_RECORD_KEYS: &[&str] = &[
     "task",
     "dir",
     "session",
+    "incarnation",
     "created",
     "updated",
     "status",
@@ -96,8 +97,10 @@ const KNOWN_RECORD_KEYS: &[&str] = &[
 ];
 
 /// Unknown `(key, value)` pairs of records parsed in this process, keyed by
-/// incarnation identity (`name`, `created`, `session` — the identity
-/// `store::update` and the status merge already match on). RG-01: a record
+/// incarnation identity (`name` + `Worker::incarnation_key` — the identity
+/// `store::update` and the status merge already match on), so a same-second
+/// successor under the same name/session never inherits its predecessor's
+/// preserved fields. RG-01: a record
 /// written by a newer mx may carry a field this build does not know, and a
 /// rewrite by this build must not silently drop it (it might be a future
 /// restrictive field, e.g. a tighter tool policy, and dropping it would
@@ -111,14 +114,15 @@ const KNOWN_RECORD_KEYS: &[&str] = &[
 /// field deleted on disk does not resurrect on the next rewrite. Entries
 /// are only created for records that carry unknown fields, which ordinary
 /// records never do.
-type PreservedKey = (Box<str>, u64, Box<str>);
+type PreservedKey = (Box<str>, Box<str>, u64, Box<str>);
 type PreservedFields = Arc<Vec<(String, Json)>>;
 type PreservedMap = HashMap<PreservedKey, PreservedFields>;
 static PRESERVED_UNKNOWN_FIELDS: LazyLock<Mutex<PreservedMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn preserved_key(worker: &Worker) -> PreservedKey {
-    (worker.name.clone(), worker.created, worker.session.clone())
+    let (session, created, token) = worker.incarnation_key();
+    (worker.name.clone(), session, created, token)
 }
 
 fn remember_unknown_fields(worker: &Worker, unknown: Vec<(String, Json)>) {
@@ -205,6 +209,7 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     let mut task = None;
     let mut dir = None;
     let mut session = None;
+    let mut incarnation = None;
     let mut created = None;
     let mut updated = None;
     let mut status = None;
@@ -250,6 +255,12 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
             "task" if task.is_none() => task = Some(scan.string()?),
             "dir" if dir.is_none() => dir = Some(scan.string()?),
             "session" if session.is_none() => session = Some(scan.string()?),
+            // Absent on every record written before the token existed:
+            // the legacy identity in `same_incarnation` covers it, and the
+            // record is never refused for lacking the field.
+            "incarnation" if incarnation.is_none() => {
+                incarnation = Some(scan.string()?);
+            }
             "created" if created.is_none() => created = scan.u64()?,
             "updated" if updated.is_none() => updated = scan.u64()?,
             "status" if status.is_none() => status = Some(scan.string()?),
@@ -340,6 +351,7 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
         task: task.unwrap_or_default().into(),
         dir: PathBuf::from(dir.unwrap_or_else(|| ".".to_string())).into(),
         session: session.into(),
+        incarnation: incarnation.unwrap_or_default().into(),
         created,
         updated: updated.unwrap_or(created),
         status: intern(&status.unwrap_or_else(|| "waiting".to_string())),

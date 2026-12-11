@@ -293,6 +293,7 @@ mod tests {
     use super::*;
     fn worker(name: &str, parent: &str, objective: &str) -> Worker {
         Worker {
+            incarnation: "".into(),
             name: name.into(),
             harness: "omp".into(),
             task: "".into(),

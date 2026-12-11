@@ -138,6 +138,7 @@ fn workers_directory_wins_over_a_legacy_duplicate() {
     let root = TempRoot::new("regprec");
     ensure_state(&root).unwrap();
     let worker = Worker {
+        incarnation: "".into(),
         name: "dup".into(),
         harness: "claude".into(),
         task: "x".into(),

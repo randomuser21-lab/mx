@@ -16,6 +16,12 @@ pub(crate) struct SpawnRequest {
     pub fresh: bool,
     /// Preserve the original creation time when restarting.
     pub created: Option<u64>,
+    /// Preserve the original incarnation token when relaunching the SAME
+    /// incarnation (restore after a reboot, approve of a pending record).
+    /// `None` -- a fresh spawn, and every restart -- mints a new token in
+    /// `build_record`. An empty `Some` is treated like `None` (a legacy
+    /// record has no token to preserve).
+    pub incarnation: Option<String>,
     /// Preserve the original orchestrator when restarting.
     pub orchestrator: Option<String>,
     /// Preserve the original parent when restarting.

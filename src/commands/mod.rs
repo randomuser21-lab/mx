@@ -348,6 +348,7 @@ mod cli_tests {
 
     fn tm03_worker(name: &str) -> Worker {
         Worker {
+            incarnation: "".into(),
             name: name.into(),
             harness: "omp".into(),
             task: "task".into(),

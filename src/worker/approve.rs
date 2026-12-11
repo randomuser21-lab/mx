@@ -32,6 +32,9 @@ pub(crate) fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Res
         resume: false,
         fresh: false,
         created: Some(pending.created),
+        // Approving launches the SAME pending incarnation: keep its token
+        // (empty on a legacy pending record, which `build_record` mints).
+        incarnation: Some(pending.incarnation.to_string()),
         orchestrator: Some(pending.orchestrator.to_string()),
         // `Some("")` is an explicit root: the environment the approver runs
         // in must not reparent the worker to whoever typed the command.

@@ -734,6 +734,7 @@ fn handle_action(
                 resume: false,
                 fresh: false,
                 created: None,
+                incarnation: None,
                 orchestrator: None,
                 parent: None,
                 mx_tools,
@@ -959,6 +960,7 @@ mod tests {
 
     fn worker_named(name: &str) -> Worker {
         Worker {
+            incarnation: "".into(),
             name: name.into(),
             harness: "omp".into(),
             task: "task".into(),

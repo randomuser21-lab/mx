@@ -5,6 +5,7 @@ use std::path::Path;
 
 fn record(name: &str) -> Worker {
     Worker {
+        incarnation: "".into(),
         name: name.into(),
         harness: "claude".into(),
         task: String::new().into(),

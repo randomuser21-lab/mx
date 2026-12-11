@@ -18,6 +18,7 @@ fn project(tag: &str) -> crate::util::TempRoot {
 }
 fn worker(root: &Path, name: &str) -> Worker {
     Worker {
+        incarnation: "".into(),
         name: name.into(),
         harness: "claude".into(),
         task: "".into(),

@@ -449,6 +449,153 @@ fn restart_refuses_pending_and_denied_before_any_kill() {
     }
 }
 
+
+/// P3 incarnation: read one string field out of a pretty on-disk record
+/// without depending on any internal API, so these tests also run (and
+/// fail for the missing behaviour) on a build without the token.
+fn record_file_text(p: &Project, name: &str) -> String {
+    let dir = p.dir.join(".mx/workers");
+    let mut paths: Vec<_> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("workers dir unreadable: {e}"))
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        if text.contains(&format!("\"name\": \"{name}\""))
+            || text.contains(&format!("\"name\":\"{name}\""))
+        {
+            return text;
+        }
+    }
+    panic!("record {name} not found in {}", dir.display())
+}
+
+fn record_text_field(p: &Project, name: &str, field: &str) -> String {
+    let text = record_file_text(p, name);
+    let needle = format!("\"{field}\"");
+    let at = text
+        .find(&needle)
+        .unwrap_or_else(|| panic!("record {name} has no `{field}` field: {text}"));
+    let rest = text[at + needle.len()..].trim_start();
+    let rest = rest
+        .strip_prefix(':')
+        .unwrap_or_else(|| panic!("record {name} `{field}` has no colon: {text}"))
+        .trim_start();
+    let rest = rest
+        .strip_prefix('"')
+        .unwrap_or_else(|| panic!("record {name} `{field}` is not a string: {text}"));
+    rest.split('"').next().unwrap_or_default().to_string()
+}
+
+fn record_number_field(p: &Project, name: &str, field: &str) -> u64 {
+    let text = record_file_text(p, name);
+    let needle = format!("\"{field}\"");
+    let at = text.find(&needle).expect("numeric field present");
+    let rest = text[at + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':').expect("colon").trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().expect("numeric field parses")
+}
+
+/// P3-A (a): a successor spawned under the same name as a forgotten
+/// predecessor — in practice the same second, with the same
+/// deterministic session — must be a distinct incarnation: its record
+/// carries a different incarnation token.
+#[test]
+fn spawn_successor_same_name_gets_a_distinct_incarnation() {
+    let p = Project::new("incarnation-successor");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "phoenix", "--task", "first"]);
+    assert!(ok, "{err}");
+    let first = record_text_field(&p, "phoenix", "incarnation");
+    assert!(!first.is_empty(), "a fresh spawn must carry an incarnation token");
+    let (ok, _, err) = p.run(&["worker", "kill", "phoenix", "--forget"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "phoenix", "--task", "second"]);
+    assert!(ok, "{err}");
+    let second = record_text_field(&p, "phoenix", "incarnation");
+    assert_ne!(
+        first, second,
+        "same-name successor must not share the predecessor's incarnation"
+    );
+}
+
+/// P3-A (c): `restart` is a new incarnation (same `created` and session,
+/// new token), so a snapshot taken before the restart cannot be
+/// mistaken for the relaunched worker.
+#[test]
+fn restart_changes_the_incarnation_token() {
+    let p = Project::new("incarnation-restart");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "worker", "--task", "do it"]);
+    assert!(ok, "{err}");
+    let before = record_text_field(&p, "worker", "incarnation");
+    let created_before = record_number_field(&p, "worker", "created");
+    let (ok, _, err) = p.run(&["worker", "restart", "worker"]);
+    assert!(ok, "{err}");
+    let after = record_text_field(&p, "worker", "incarnation");
+    assert_ne!(before, after, "restart must mint a new incarnation token");
+    assert_eq!(
+        created_before,
+        record_number_field(&p, "worker", "created"),
+        "restart keeps the original creation stamp"
+    );
+    assert_eq!(
+        record_text_field(&p, "worker", "session"),
+        "mx-worker",
+        "restart keeps the deterministic session name"
+    );
+}
+
+/// P3-A (d): `restore` after a reboot reattaches the SAME incarnation
+/// (its tmux session vanished, the worker did not): the token survives.
+#[test]
+fn restore_preserves_the_incarnation_token() {
+    let p = Project::new("incarnation-restore");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "worker", "--task", "do it"]);
+    assert!(ok, "{err}");
+    let before = record_text_field(&p, "worker", "incarnation");
+    p.set_fake_sessions("");
+    let (ok, out, err) = p.run(&["restore"]);
+    assert!(ok, "{err}\n{out}");
+    assert_eq!(
+        before,
+        record_text_field(&p, "worker", "incarnation"),
+        "restore/resume of the same incarnation must keep its token"
+    );
+}
+
+/// P3-A legacy: a record written before the token existed (no
+/// `incarnation`, no `version`) still loads; restarting it mints the
+/// first token for the new incarnation.
+#[test]
+fn legacy_record_without_incarnation_loads_and_restart_mints_one() {
+    let p = Project::new("incarnation-legacy");
+    write_config(&p.dir);
+    write_record(
+        &p.dir,
+        "old.json",
+        "old",
+        "mx-old",
+        "claude",
+        "waiting",
+        "x",
+        "",
+    );
+    fs::write(p.dir.join("sessions"), "mx-old\n").unwrap();
+    let (ok, out, err) = p.run(&["worker", "list", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"name\":\"old\""), "legacy record must list: {out}");
+    let (ok, _, err) = p.run(&["worker", "restart", "old"]);
+    assert!(ok, "{err}");
+    let minted = record_text_field(&p, "old", "incarnation");
+    assert!(!minted.is_empty(), "restart of a legacy record must mint a token");
+}
+
 #[test]
 fn restart_recreates_the_same_agent() {
     let p = Project::new("restart");
