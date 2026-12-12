@@ -189,11 +189,20 @@ pub(crate) fn post_session_warnings(
         };
         match deliver_task_by_keys(root, tmux, session, &text, kind, worker_name) {
             Ok(mut notes) => warnings.append(&mut notes),
-            Err(e) => warnings.push(format!(
-                "could not type the task into `{}`: {}",
-                display_safe(harness_name, false),
-                display_safe(&e, false)
-            )),
+            Err(e) => {
+                // A task that never reached the pane is a failed spawn, not a
+                // cosmetic warning: the worker would sit at its prompt with no
+                // task while the launch reported success. Log it as an error
+                // (project rule: failures go through `log`) and keep it in the
+                // spawn report, which prints it and puts it in the JSON.
+                let message = format!(
+                    "could not type the task into `{}`: {}",
+                    display_safe(harness_name, false),
+                    display_safe(&e, false)
+                );
+                crate::log::error("spawn", &message);
+                warnings.push(message);
+            }
         }
     }
     warnings
@@ -247,7 +256,11 @@ pub(crate) fn deliver_task_by_keys(
     // best-effort and only needs to be on before the TUI paints), so it is not
     // a separate fork here.
     // Newlines travel as one bracketed paste. That is the readable form, but a
-    // harness that cannot finish a paste would never see the Enter.
+    // harness that cannot finish a paste would never see the Enter. A
+    // one-line payload too long for a single `send-keys` is still pasted, just
+    // without the bracketed markers: `Tmux::type_text` routes anything over
+    // `SEND_KEYS_MAX_BYTES` through a tmux buffer (tmux rejects an oversized
+    // command with "command too long").
     let payload = if kind.multiline_keys() {
         text.to_string()
     } else {

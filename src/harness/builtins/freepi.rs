@@ -90,7 +90,9 @@ impl HarnessDriver for Driver {
         // free-pi's editor buffers every key after a bracketed-paste start until
         // it sees the end marker, and the paste tmux sends here never delivers
         // one: the editor then swallows the Enter and the task stays in the
-        // composer. A single-line payload skips the paste path entirely.
+        // composer. A single-line payload skips the bracketed paste entirely
+        // (a task too long for one `send-keys` is pasted through a tmux buffer
+        // without the markers, which is literal text, not a paste).
         false
     }
 
