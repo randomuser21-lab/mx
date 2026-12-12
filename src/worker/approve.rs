@@ -1,6 +1,6 @@
 use super::{Spawned, SpawnRequest, combined_error, spawn};
 use crate::config::Config;
-use crate::registry::Worker;
+use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
 use crate::util::{display_safe, project_state_dir};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,11 @@ pub(crate) fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Res
     let lock = crate::registry::lock(root)?;
     let pending = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", display_safe(name, false)))?;
-    if &*pending.status != "pending" {
+    // The Approve row of the transition matrix (SPEC-01 §4) is the only
+    // place that says a pending request may launch: this path mints the
+    // worker's record instead of writing its status, so it asks the matrix
+    // for the verdict rather than repeating `status == "pending"`.
+    if !can_transition(&pending.status, "running", TransitionVia::Approve) {
         return Err(format!(
             "worker `{}` is `{}`; only a pending worker can be approved",
             display_safe(name, false),
@@ -134,7 +138,7 @@ pub(crate) fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, Stri
     // and `update` re-checks the pending status under the lock.
     let snapshot = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", display_safe(name, false)))?;
-    if &*snapshot.status != "pending" {
+    if !can_transition(&snapshot.status, "denied", TransitionVia::Deny) {
         return Err(format!(
             "worker `{}` is `{}`; only a pending worker can be denied",
             display_safe(name, false),
@@ -142,7 +146,9 @@ pub(crate) fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, Stri
         ));
     }
     let updated = crate::registry::update(root, &snapshot, |live| {
-        if &*live.status != "pending" {
+        // `Deny` is a column of the matrix, not a second predicate: the
+        // `pending -> denied` rule lives in `registry::can_transition`.
+        if !can_transition(&live.status, "denied", TransitionVia::Deny) {
             return false;
         }
         live.status = "denied".into();
@@ -270,7 +276,8 @@ pub(crate) fn sweep_approvals(root: &Path, cfg: &Config, workers: &mut [Worker])
         // re-finds under the lock, matches identity, and only writes when the
         // live record is still pending.
         match crate::registry::update(root, worker, |live| {
-            if &*live.status != "pending" {
+            // Same rule, judged by the matrix's `Sweep` column.
+            if !can_transition(&live.status, "denied", TransitionVia::Sweep) {
                 return false;
             }
             live.status = "denied".into();

@@ -1,5 +1,5 @@
-use super::{unknown_worker_error, inherited_tools, policy_for_record, tmux_for, spawn, SpawnRequest, is_terminal_status, combined_error, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_tools, resolve_objective, build_brief, build_envs, check_spawn_collisions};
-use crate::config::{Config, Vars};
+use super::{unknown_worker_error, inherited_tools, policy_for_record, tmux_for, spawn, SpawnRequest, is_terminal_status, combined_error, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_tools, resolve_objective, build_brief, build_envs, check_spawn_collisions, launch_vars, MachineVars};
+use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -263,6 +263,9 @@ fn preflight_restart_launch(
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, &request, name, &others)?;
     let mx_tools = resolve_tools(root, request.mx_tools.as_deref(), &parent)?;
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
+    // One `MachineVars` for the brief and the command it predicts: a
+    // placeholder has a single source, so the two cannot expand differently.
+    let machine = MachineVars::new();
     let brief_text = build_brief(
         cfg,
         name,
@@ -275,6 +278,7 @@ fn preflight_restart_launch(
         &objective_slug,
         &objective_doc,
         &mx_tools,
+        &machine,
     );
     let mcp = crate::mcpconfig::setup_in(
         root,
@@ -297,24 +301,21 @@ fn preflight_restart_launch(
         fresh,
     })?;
     let command_args = [mcp.args, plan.args].concat();
-    let vars = Vars {
+    let vars = launch_vars(
         name,
-        task: &task,
-        dir: dir.to_str().unwrap_or(""),
-        session: &session,
-        orchestrator: &orchestrator,
-        parent: &parent,
-        root: root.to_str().unwrap_or(""),
-        brief: &brief_text,
-        model: &request.model,
-        mcp_args: &command_args,
-        home: &crate::util::home_dir()
-            .map_or_default(|h| h.display().to_string()),
-        uid: &crate::util::uid().to_string(),
-        runtime: &crate::util::runtime_dir(),
-        objective: &objective_slug,
-        objective_text: &objective_doc,
-    };
+        &task,
+        dir.to_str().unwrap_or(""),
+        &session,
+        &orchestrator,
+        &parent,
+        root.to_str().unwrap_or(""),
+        &brief_text,
+        &request.model,
+        &command_args,
+        &machine,
+        &objective_slug,
+        &objective_doc,
+    );
     // Modeled for the same reason the plan is: building the command
     // must happen here, while a failure still leaves the harness up.
     let resume_command = !fresh && !harness.resume_args.is_empty();

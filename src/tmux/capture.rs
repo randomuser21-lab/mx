@@ -4,11 +4,9 @@ use super::run::{stderr_of, tmux_error};
 
 impl Tmux {
     pub(crate) fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
-        if let Err(e) = Tmux::checked_session_name(session) {
-            return Err(e);
-        }
-        // capture-pane addresses a pane, so target the session's active pane.
-        let target = format!("={session}:");
+        // capture-pane addresses a pane, so target the session's active pane;
+        // `pane_target` is the shared checked builder (`=name:`).
+        let target = Tmux::pane_target(session)?;
         self.capture_target(&target, lines)
     }
 
@@ -198,8 +196,7 @@ impl Tmux {
     /// dead (the fake's absent sentinel is `%0` with `dead=1`; a real
     /// `%0` with `dead=0` is a live first pane and is accepted).
     pub(crate) fn locate_pane(&self, session: &str) -> Result<PaneInfo, String> {
-        Tmux::checked_session_name(session)?;
-        let target = format!("={session}:");
+        let target = Tmux::pane_target(session)?;
         let out = self.run(["list-panes", "-t", &target, "-F", "#{pane_id}\t#{pane_dead}"])?;
         if !out.status.success() {
             return Err(tmux_error("list-panes", &out));

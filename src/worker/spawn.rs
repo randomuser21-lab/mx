@@ -1,5 +1,5 @@
-use super::{SpawnRequest, Spawned, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_tools, resolve_objective, build_brief, build_record, set_approval_deadline, build_envs, start_session, post_session_warnings, MachineVars};
-use crate::config::{Config, Vars};
+use super::{SpawnRequest, Spawned, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_tools, resolve_objective, build_brief, build_record, set_approval_deadline, build_envs, start_session, post_session_warnings, MachineVars, launch_vars};
+use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -113,6 +113,10 @@ pub(crate) fn spawn_with_existing(
             display_safe(&objective_slug, false)
         ));
     }
+    // One `MachineVars` per spawn: the brief and the command line must expand
+    // `{home}`/`{uid}`/`{runtime}` from the same values, not from a second
+    // computation that could drift (the brief used to pass them as `""`).
+    let machine = MachineVars::new();
     let brief_text = build_brief(
         cfg,
         name,
@@ -125,6 +129,7 @@ pub(crate) fn spawn_with_existing(
         &objective_slug,
         &objective_doc,
         &mx_tools,
+        &machine,
     );
 
     // `--approve`: the request is validated and recorded, then stops here. No
@@ -209,29 +214,27 @@ pub(crate) fn spawn_with_existing(
         fresh: request.fresh,
     })?;
     let command_args = [mcp.args, plan.args].concat();
-    // The machine placeholders come from the one computation `harness_binary`
-    // shares with doctor/config/the missing-binary hint, so a prediction
-    // outside a spawn expands `{home}`/`{uid}`/`{runtime}` exactly as here.
-    let machine = MachineVars::new();
-    let vars = Vars {
+    // The same `machine` the brief above used, through the one constructor
+    // `harness_binary` shares with doctor/config/the missing-binary hint, so a
+    // prediction outside a spawn expands `{home}`/`{uid}`/`{runtime}` exactly
+    // as here.
+    let vars = launch_vars(
         name,
-        task: &task,
-        dir: dir.to_str().unwrap_or(""),
-        session: &session,
-        orchestrator: &orchestrator,
-        parent: &parent,
-        root: root.to_str().unwrap_or(""),
-        brief: &brief_text,
-        model: &request.model,
+        &task,
+        dir.to_str().unwrap_or(""),
+        &session,
+        &orchestrator,
+        &parent,
+        root.to_str().unwrap_or(""),
+        &brief_text,
+        &request.model,
         // Session options belong before the prompt: OMP stops parsing its
         // flags after the positional message.
-        mcp_args: &command_args,
-        home: &machine.home,
-        uid: &machine.uid,
-        runtime: &machine.runtime,
-        objective: &objective_slug,
-        objective_text: &objective_doc,
-    };
+        &command_args,
+        &machine,
+        &objective_slug,
+        &objective_doc,
+    );
     // `resume_args` is the configured resume mode.
     let resume_command = request.resume && !request.fresh && !harness.resume_args.is_empty();
     let command = if resume_command {

@@ -48,7 +48,11 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 ## tmux and sessions
 
 - tmux targets always use exact matching (`=name`, `=name:`), never prefixes:
-  a prefix would attach to a sibling whose name shares the stem.
+  a prefix would attach to a sibling whose name shares the stem. Those two forms
+  are built in exactly one place, `Tmux::session_target` / `Tmux::pane_target`
+  (`tmux/session.rs`), which also validates the NAME first: a name carrying
+  `: . , % ;`, a space or a control character splits or redirects the target
+  (`=a:0` is window 0 of session `a`). Never `format!` a target by hand.
 - `has_session` is true for a dead pane (`remain-on-exit` keeps output readable);
   `session_live` means a live harness. Every message path and the CLI `send` require
   `session_live`.
