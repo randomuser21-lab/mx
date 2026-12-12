@@ -13,10 +13,13 @@ harness.
   harness. Use one when the work must outlive this turn, when the user should
   watch or steer it, or when it needs its own context window.
 - Start one with:
-    mx worker spawn --name NAME --harness HARNESS --task "..."
+    mx worker spawn --name auth --harness claude --task "Audit the auth flow"
 - HARNESS is claude, codex, pi, omp, freepi, opencode or
   unharnessed; NAME is a short role name.
 - Add `--mx-tools parent-only` to let it answer you and nothing else.
+- Watch them with `mx worker list --json` and block with `mx worker wait`;
+  a worker finishes with `mx worker submit-result --summary ...`, and you read the line
+  with `mx worker inbox NAME`.
 - Tools available in this session, like the harness's own tools:
   - `spawn_worker(name, task, harness?, model?, mx_tools?, directory?, objective?)` — start one worker in its own tmux session. It keeps running after your turn, so use it for work that must outlive the turn, for a different harness (`--harness`), or for a context window of its own.
   - `spawn_team(workers[], objective?, directory?, mx_tools?, harness?, max_in_flight?, memory_budget_mb?, stream_timeout_secs?)` — start a whole team from one spec: one call, one report naming which members started and which did not. Use it instead of calling `spawn_worker` in a loop when the work is a fan-out.
@@ -178,6 +181,7 @@ from the main checkout, after merge, on purpose.
 | Concern | Files |
 |---|---|
 | argv, dispatch | `src/main.rs`, `src/cli/` |
+| one row per command: aliases, flags, free-text arity, help index | `src/cli/surface.rs` |
 | static help pages | `src/help.rs` |
 | dashboard loop | `src/dashboard/` |
 | spawn / restart / restore / kill / wait / status transitions | `src/worker/` |

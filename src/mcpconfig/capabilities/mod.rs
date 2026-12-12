@@ -118,12 +118,34 @@ pub(crate) fn capability_rule_lines() -> Vec<String> {
 /// How to start a worker from a shell, for a reader that may not have the mx
 /// tools wired at all.
 pub(crate) fn capability_cli_lines() -> Vec<String> {
+    // The spellings come from the command table, so this text cannot name a
+    // verb or a flag the parser does not accept.
+    let example = |path: &str| {
+        crate::cli::surface::verb(path)
+            .map(|v| v.example)
+            .unwrap_or_default()
+    };
+    let command = |path: &str| {
+        crate::cli::surface::verb(path)
+            .map(|v| format!("mx {}", v.path))
+            .unwrap_or_default()
+    };
     vec![
         "- Start one with:".to_string(),
-        "    mx worker spawn --name NAME --harness HARNESS --task \"...\"".to_string(),
+        format!("    {}", example("worker spawn")),
         "- HARNESS is claude, codex, pi, omp, freepi, opencode or".to_string(),
         "  unharnessed; NAME is a short role name.".to_string(),
         "- Add `--mx-tools parent-only` to let it answer you and nothing else.".to_string(),
+        format!(
+            "- Watch them with `{} --json` and block with `{}`;",
+            command("worker list"),
+            command("worker wait"),
+        ),
+        format!(
+            "  a worker finishes with `{} --summary ...`, and you read the line",
+            command("worker submit-result"),
+        ),
+        format!("  with `{} NAME`.", command("worker inbox")),
     ]
 }
 

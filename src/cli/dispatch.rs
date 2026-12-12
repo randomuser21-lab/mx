@@ -4,6 +4,7 @@
 use super::globals::{extract_globals, strip_if_safe, Globals};
 use super::resolve_root::resolve_root;
 use super::socket::socket_for;
+use super::surface;
 use crate::commands::{
     cmd_approve, cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_deny,
     cmd_doctor, cmd_feedback, cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
@@ -13,7 +14,7 @@ use crate::commands::{
 };
 use crate::config::{self, Config};
 use crate::dashboard::run_tui;
-use crate::help::{flag_page, page_for, HELP, MCP_HELP, ORCHESTRATOR_SKILL_HELP};
+use crate::help::{flag_page, page_for, MCP_HELP, ORCHESTRATOR_SKILL_HELP};
 use crate::tmux::Tmux;
 use crate::{log, master, mcp, skill, util};
 use std::path::{Path, PathBuf};
@@ -68,49 +69,16 @@ fn unknown_mcp_arg(tail: &[String]) -> Option<String> {
 pub(crate) fn unimplemented_worker_hint(sub: &str) -> &'static str {
     match sub {
         "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
+        // Plausible inventions from the tool vocabulary: name the verb that
+        // does the job instead of leaving the reader with a typo.
+        "stop" => "\n\n  to close a worker use `mx worker kill NAME`",
+        "logs" => "\n\n  to read a terminal use `mx worker capture NAME`",
+        "result" => {
+            "\n\n  a result is read with `mx worker inbox NAME` and written with `mx worker submit-result`"
+        }
+        "show" | "info" => "\n\n  use `mx worker status NAME` to read one worker",
         _ => "",
     }
-}
-
-/// The one table of accepted worker spellings: both the legacy top-level
-/// forms and the aliases inside `mx worker <sub>` canonicalise through it.
-fn canonical_worker_sub(command: &str) -> Option<&'static str> {
-    match command {
-        "list" | "ls" => Some("list"),
-        "children" => Some("children"),
-        "spawn" | "new" | "start" => Some("spawn"),
-        "spawn-team" | "spawn_team" | "team" => Some("spawn-team"),
-        "approve" => Some("approve"),
-        "deny" => Some("deny"),
-        "open" | "attach" | "go" => Some("open"),
-        "send" | "message" => Some("send"),
-        "capture" | "tail" | "read" => Some("capture"),
-        "inbox" => Some("inbox"),
-        "messages" => Some("messages"),
-        "broadcast" => Some("broadcast"),
-        "status" => Some("status"),
-        "submit-result" | "submit_result" | "submit" => Some("submit-result"),
-        "restart" => Some("restart"),
-        "wait" => Some("wait"),
-        "kill" | "rm" | "delete" => Some("kill"),
-        "prune" => Some("prune"),
-        _ => None,
-    }
-}
-
-/// Only the historical top-level spellings are rewritten to `mx worker <sub>`:
-/// worker-only aliases (`start`, `team`, `submit`, `children`, ...) stay
-/// unknown at the top level, so the CLI surface does not widen.
-const TOP_LEVEL_WORKER_ALIASES: &[&str] = &[
-    "list", "ls", "spawn", "new", "open", "attach", "go", "send", "message", "capture", "tail",
-    "read", "wait", "status", "restart", "kill", "rm", "delete",
-];
-
-fn top_level_worker_alias(command: &str) -> Option<&'static str> {
-    if !TOP_LEVEL_WORKER_ALIASES.contains(&command) {
-        return None;
-    }
-    canonical_worker_sub(command)
 }
 
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
@@ -124,7 +92,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     } = extract_globals(args)?;
     // Legacy verb spellings route through the one `worker` arm, so each verb
     // is parsed and policy-gated in exactly one place.
-    if let Some(sub) = rest.first().and_then(|c| top_level_worker_alias(c)) {
+    if let Some(sub) = rest.first().and_then(|c| surface::top_level_worker_alias(c)) {
         let mut normalized = vec!["worker".to_string(), sub.to_string()];
         normalized.extend_from_slice(&rest[1..]);
         rest = normalized;
@@ -286,8 +254,16 @@ fn dispatch_after_config(
                 return cmd_list(&root, &cfg, &[]);
             };
             let sub_args = &tail[1..];
-            enforce_worker_policy(&root, sub, sub_args)?;
-            match canonical_worker_sub(sub) {
+            // Validate the spelling before the policy gate: a typo used to be
+            // refused as "not part of the mx tool surface", which reads as a
+            // missing capability instead of a misspelled verb.
+            let canonical = surface::canonical_worker_sub(sub);
+            // Only a known verb reaches the gate: a typo must read as a typo,
+            // not as "this worker may not use that capability".
+            if canonical.is_some() {
+                enforce_worker_policy(&root, sub, sub_args)?;
+            }
+            match canonical {
                 Some("list") => cmd_list(&root, &cfg, sub_args),
                 Some("children") => cmd_children(&root, &cfg, sub_args),
                 Some("spawn") => cmd_spawn(&root, &cfg, &tmux, sub_args),
@@ -308,11 +284,19 @@ fn dispatch_after_config(
                 Some("prune") => cmd_prune(&root, &tmux, sub_args),
                 // Legacy top-level spellings were canonicalised above; the
                 // only way here is a spelling this table does not know.
-                _ => Err(format!(
-                    "unknown worker subcommand `{}`{}\n\n  mx worker list|children|spawn|spawn-team|approve|deny|open|send|capture|inbox|messages|broadcast|status|submit-result|wait|restart|kill|prune\n  mx worker --help shows every subcommand\n",
-                    util::display_safe(sub, false),
-                    unimplemented_worker_hint(sub)
-                )),
+                _ => {
+                    let suggestion =
+                        util::did_you_mean(sub, &surface::group_spellings("worker")).map_or_else(
+                            String::new,
+                            |best| format!("\n\n  did you mean `mx worker {best}`?"),
+                        );
+                    let verbs = surface::canonical_worker_verbs().join("|");
+                    Err(format!(
+                        "unknown worker subcommand `{}`{suggestion}{}\n\n  mx worker {verbs}\n  mx worker --help shows every subcommand\n",
+                        util::display_safe(sub, false),
+                        unimplemented_worker_hint(sub)
+                    ))
+                }
             }
         }
         // `mx back` is navigation, not a worker verb; worker aliases never
@@ -395,10 +379,13 @@ fn dispatch_after_config(
                     })?;
                 return Ok(status.code().unwrap_or(1));
             }
+            let suggestion = util::did_you_mean(other, &surface::top_level_spellings())
+                .map_or_else(String::new, |best| {
+                    format!("\n\n  did you mean `mx {best}`?")
+                });
             Err(format!(
-                "unknown command `{}`\n\n{}",
-                util::display_safe(other, false),
-                HELP
+                "unknown command `{}`{suggestion}\n\n  run `mx help` for the command list",
+                util::display_safe(other, false)
             ))
         }
     }

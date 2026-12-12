@@ -24,72 +24,16 @@
 //! - Four canonical placeholders: SECS (seconds), HARNESS (harness name), NAME
 //!   (worker or model name), SPEC (a `--mx-tools` value).
 
+/// Where the runtime index goes in [`HELP`] and [`WORKER_HELP`].
+const INDEX_MARKER: &str = "<!--MX_INDEX-->";
+const ALIASES_MARKER: &str = "<!--MX_ALIASES-->";
+const WORKER_INDEX_MARKER: &str = "<!--MX_WORKER_INDEX-->";
+const MCP_INDEX_MARKER: &str = "<!--MX_MCP_INDEX-->";
+
 pub(crate) const HELP: &str = r#"mx — workers in isolated harness sessions
 
 Usage:
-  mx | mx tui | mx dashboard open the worker dashboard
-  mx master                  browse every project's workers from one screen
-  mx init                    write the project config and ORCHESTRATOR.md
-  mx worker                  list workers (same as `mx worker list`)
-  mx worker list [--json] [--objective NAME]  list workers and their sessions
-  mx worker children [NAME] [--json] [--depth N]  list a worker's children
-  mx worker spawn [--name NAME] [--harness HARNESS] [--task TEXT] [-d DIR]
-                    [--model NAME]
-                    [--mx-tools all|parent-only|none|SPEC]
-                    [--objective NAME] [--open] [--approve] [--no-approve]
-                    [--approve-timeout SECS]
-  mx worker spawn-team SPEC.json  start a whole team from one spec
-  mx worker open NAME       attach to a worker's tmux session
-  mx worker send NAME TEXT  send a prompt to a worker
-  mx worker capture NAME [--lines N] [--json]  read a worker terminal
-  mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
-                             read what workers wrote to their OUTBOX.jsonl
-  mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
-                             read what callers messaged to workers
-  mx worker broadcast --objective|--parent NAME TEXT
-                             send one message to every live worker of a scope
-  mx worker status NAME       read one worker's status, harness and health
-  mx worker status NAME STATE  running|waiting|done|error|paused
-  mx worker status done     (from a worker: writes its own status)
-  mx worker submit-result [NAME] [--ok|--fail|--error] [--summary TEXT]
-                             [--files PATHS] [--blocked TEXT] [--artifact PATH]
-                             [--stdin]  record a result and set the status
-  mx objective list|show|write|rm  list, show, write and remove shared goals
-  mx feedback report --feedback TEXT [--context TEXT] [--stdin]
-                              save a worker's problem report to the machine
-  mx feedback list [--json] [--limit N]  read the machine-wide feedback box
-  mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]
-                             drop old reports from the feedback box
-  mx feedback path            print where the feedback box lives
-  mx worker wait [NAME...] [--objective NAME] [--parent NAME]
-                             [--idle|--no-idle] [--timeout SECS]
-                             wait until the workers finish
-  mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
-                             restart; OMP resumes unless --fresh
-  mx worker kill NAME [--forget] [--force]  close it; --forget deletes the record
-  mx worker prune [--done|--failed] [--forget] [--dry-run] [--yes] [--parent NAME]
-                             bulk-remove finished workers; --parent keeps only
-                             the direct children of NAME
-  mx worker approve NAME      start a worker spawned with --approve
-  mx worker deny NAME [REASON] refuse one; the record stays as `denied`
-  mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME] [--json]
-                             hold one of N tokens; -- CMD runs under it
-  mx lock status NAME [--json]  who holds the tokens, who waits (alias: ls)
-  mx lock release NAME --token ID  release a token this process holds
-  mx back [SESSION]          return to the orchestrator session
-  mx doctor                  check tmux, harness commands and config
-  mx log [--lines N] [--json] [--path]  read the project diagnostics log
-  mx history [--lines N] [--json] [--path]  global audit trail of every mx call
-  mx config                  show the project root, config files and harnesses
-  mx mcp [--self NAME|--parent NAME]  run the MCP server on stdio
-  mx mcp install             prepare native MCP wiring for every enabled harness
-  mx models [HARNESS] [--json]  list the models a harness offers
-  mx install claude|codex|omp|pi|freepi|opencode|unharnessed
-                             install mx into that harness's own configuration
-  mx restore                 recreate workers lost to a reboot
-  mx orchestrator-prompt     print notes meant for the orchestrator
-  mx orchestrator-skill      print the supervision playbook; --checklist
-                              prints the full reference
+<!--MX_INDEX-->
 
 Exit codes:
   0  success. An error prints "mx: ..." on stderr and exits 1. Some commands
@@ -146,20 +90,16 @@ Examples:
 `none`, or a comma-separated list such as `message_parent,read_worker`. The
 list may also name `navigate` and `set_worker_status:self`.
 
-The old top-level spellings still work as aliases: `mx list` (or `ls`),
-`mx spawn` (or `new`), `mx open` (or `attach`, `go`), `mx send`,
-`mx capture` (or `tail`), `mx read`, `mx message`, `mx wait`, `mx status`,
-`mx restart`, `mx kill` (or `rm`, `delete`) and `mx back` (or `home`).
-`mx inbox`, `mx children`, `mx submit-result`, `mx spawn-team`, `mx messages`,
-`mx broadcast`, `mx prune`, `mx approve` and `mx deny` have no top-level
-alias; use `mx worker ...`.
+<!--MX_ALIASES-->
 
 A bare `mx worker` is `mx worker list`. A verb mx does not know falls back to
 an executable `mx-<verb>` on PATH, so `mx foo` runs `mx-foo`.
 
-Every command answers `--help` directly after its name (`mx worker spawn
---help`); inside a task or message it is payload text. `mx help COMMAND`
-prints the same page, and `mx help help` prints this overview.
+Every command answers `--help` (`mx worker spawn --help`) anywhere before the
+first free-text argument: `mx worker list --json --help` prints the list page,
+and `mx worker send NAME --help` asks for this page instead of typing it into a
+pane. Inside a flag value, a task or a message it is payload text. `mx help
+COMMAND` prints the same page, and `mx help help` prints this overview.
 "#;
 
 pub(crate) const OBJECTIVE_HELP: &str = r"mx objective — list, show, write and remove a team's shared goal
@@ -291,7 +231,7 @@ Examples:
   mx lock status gpu
 "#;
 
-const INIT_HELP: &str = r"mx init — write the project config and ORCHESTRATOR.md
+pub(crate) const INIT_HELP: &str = r"mx init — write the project config and ORCHESTRATOR.md
 
 Writes config.toml and ORCHESTRATOR.md into the project state directory
 (`mx config` prints that directory; `<root>/.mx` is used only with
@@ -299,7 +239,7 @@ MX_STATE_MODE=local). An existing valid config is kept. If the file no longer
 parses, mx saves a config.toml.invalid backup and writes a fresh one.
 ";
 
-const INSTALL_HELP: &str = r"mx install claude|codex|omp|pi|freepi|opencode|unharnessed — install mx into that harness's own configuration
+pub(crate) const INSTALL_HELP: &str = r"mx install claude|codex|omp|pi|freepi|opencode|unharnessed — install mx into that harness's own configuration
 
 Writes mx's wiring into that harness's own configuration, so mx works outside
 a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
@@ -310,7 +250,7 @@ updates the mx instructions block of the project's AGENTS.md (CLAUDE.md for
 Claude).
 ";
 
-const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login state, host memory and worker state
+pub(crate) const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login state, host memory and worker state
 
 Usage:
   mx doctor
@@ -323,7 +263,7 @@ exit code 1 and N problem(s) found. A config that does not parse fails earlier
 with the configuration error and no report.
 ";
 
-const LOG_HELP: &str = r#"mx log — read the project diagnostics log
+pub(crate) const LOG_HELP: &str = r#"mx log — read the project diagnostics log
 
 Usage:
   mx log [--lines N] [--json] [--path]
@@ -344,7 +284,7 @@ exists.
   --path                  print the log file path only
 "#;
 
-const HISTORY_HELP: &str = r#"mx history — read the global audit trail
+pub(crate) const HISTORY_HELP: &str = r#"mx history — read the global audit trail
 
 Usage:
   mx history [--lines N] [--json] [--path]
@@ -364,7 +304,7 @@ config.
   --path                  print the history file path only
 "#;
 
-const CONFIG_HELP: &str = r"mx config — show the project root, the config files and every harness
+pub(crate) const CONFIG_HELP: &str = r"mx config — show the project root, the config files and every harness
 
 Prints the project root, the project and global config.toml paths, the state
 mode (global, the default, or local under MX_STATE_MODE=local), any
@@ -373,7 +313,7 @@ harness and session prefix, then one row per configured harness with its label,
 whether its command is installed and that command.
 ";
 
-const MODELS_HELP: &str = r#"mx models — list the models a harness offers
+pub(crate) const MODELS_HELP: &str = r#"mx models — list the models a harness offers
 
 Usage:
   mx models [HARNESS] [--json]
@@ -401,7 +341,7 @@ Pin a model with `mx worker spawn --model NAME`; a harness without model_args
 refuses the flag instead of ignoring it.
 "#;
 
-const RESTORE_HELP: &str = r"mx restore — recreate workers whose tmux session vanished
+pub(crate) const RESTORE_HELP: &str = r"mx restore — recreate workers whose tmux session vanished
 
 Only running, waiting and exited workers are recreated; done, error, paused,
 pending, denied and killed records are skipped, and sessions that are still
@@ -413,11 +353,7 @@ the dashboard.
 pub(crate) const MCP_HELP: &str = r"mx mcp — run the MCP server or prepare its harness wiring
 
 Usage:
-  mx mcp              run the MCP server on stdio (harnesses start this
-                      themselves); --self NAME and --parent NAME name the
-                      caller the server reports
-  mx mcp install      prepare the MCP wiring for every enabled harness (a
-                      harness whose binary is missing is skipped)
+<!--MX_MCP_INDEX-->
 
 The tools are `spawn_worker`, `spawn_team`, `wait_workers`, `list_workers`,
 `list_models`, `read_worker`, `message_worker`, `message_parent`,
@@ -436,7 +372,7 @@ takes names, objective, parent, idle_settle and timeout_seconds to join a whole
 group, and `list_workers` takes objective, parent, limit and view.
 ";
 
-const MASTER_HELP: &str = r"mx master — browse every project's workers
+pub(crate) const MASTER_HELP: &str = r"mx master — browse every project's workers
 
 The global state store ($MX_STATE_HOME/projects, ~/.mx/projects by default)
 holds every project's workers, so one screen can list them all. Select a
@@ -458,7 +394,7 @@ Keys:
   q, esc, ctrl-c quit
 ";
 
-const DASHBOARD_HELP: &str = r"mx tui — open the worker dashboard
+pub(crate) const DASHBOARD_HELP: &str = r"mx tui — open the worker dashboard
 
 Keys:
   j/k, up/down   move the selection
@@ -483,7 +419,7 @@ Keys:
 The dashboard refreshes every two seconds.
 ";
 
-const BACK_HELP: &str = r"mx back — return to the orchestrator session
+pub(crate) const BACK_HELP: &str = r"mx back — return to the orchestrator session
 
 Usage:
   mx back [SESSION]
@@ -497,7 +433,7 @@ with when the config names none (the config wins over the environment). The tmux
 /// Page for `mx orchestrator-prompt`. Its alias `prompt` had none, so
 /// `mx help prompt` printed the generic overview while `mx prompt --help`
 /// silently ran the command and dumped the notes instead of answering.
-const ORCHESTRATOR_PROMPT_HELP: &str = r"mx orchestrator-prompt — print notes meant for the orchestrator
+pub(crate) const ORCHESTRATOR_PROMPT_HELP: &str = r"mx orchestrator-prompt — print notes meant for the orchestrator
 
 Usage:
   mx orchestrator-prompt
@@ -533,37 +469,10 @@ skill, which loads it into the conversation automatically.
 /// Worker overview: `mx worker --help` and `mx help worker`. A named
 /// subcommand has its own page; an unknown one is refused, not answered with
 /// this one.
-const WORKER_HELP: &str = r"mx worker — manage workers in their own tmux sessions
+pub(crate) const WORKER_HELP: &str = r"mx worker — manage workers in their own tmux sessions
 
 Usage:
-  mx worker                                  list workers (same as `mx worker list`)
-  mx worker list [--json] [--objective NAME] list workers and their sessions
-  mx worker children [NAME] [--json] [--depth N]  list a worker's children
-  mx worker spawn ...                        start a worker (`mx worker spawn --help`)
-  mx worker spawn-team SPEC.json             start a whole team from one spec
-  mx worker open NAME                        attach to a worker's tmux session
-  mx worker send NAME TEXT                   type a message into a worker
-  mx worker capture NAME [--lines N] [--json]
-                                             read a worker's terminal
-  mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
-                                             read what workers reported
-  mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
-                                             read what was messaged to workers
-  mx worker broadcast --objective|--parent NAME TEXT
-                                             send one message to a whole scope
-  mx worker status NAME                        read one worker's status, harness and health
-  mx worker status NAME STATE                  running|waiting|done|error|paused
-  mx worker submit-result [NAME] [--ok|--fail|--error] ...
-                                             record a result and set the status
-  mx worker wait [NAME...] [--objective NAME] [--parent NAME] [--timeout SECS]
-                                             wait until the workers finish
-  mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
-                                             restart; OMP resumes unless --fresh
-  mx worker kill NAME [--forget] [--force]   close it; --forget deletes the record
-  mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes] [--parent NAME]
-                                             bulk-remove finished workers
-  mx worker approve NAME                     start a worker spawned with --approve
-  mx worker deny NAME [REASON]               refuse one; the record stays as `denied`
+<!--MX_WORKER_INDEX-->
 
 Run `mx worker <subcommand> --help` for one command's options.
 ";
@@ -571,7 +480,7 @@ Run `mx worker <subcommand> --help` for one command's options.
 /// The page an agent reads before spawning. It must list every option the
 /// parser accepts: the generic index here is what sent agents into mx's
 /// source tree to find out whether a flag exists.
-const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker in its own tmux session
+pub(crate) const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker in its own tmux session
 
 Usage:
   mx worker spawn [--name NAME] [--harness HARNESS] [--task TEXT] [-d DIR]
@@ -639,7 +548,7 @@ Afterwards:
   mx worker wait auth      block until it finishes
 "#;
 
-const WORKER_SPAWN_TEAM_HELP: &str = r#"mx worker spawn-team — start several workers from one spec
+pub(crate) const WORKER_SPAWN_TEAM_HELP: &str = r#"mx worker spawn-team — start several workers from one spec
 
 Usage:
   mx worker spawn-team --file SPEC.json [--open]
@@ -734,7 +643,7 @@ Afterwards:
   mx objective show de-risk-mx              the goal they started from
 "#;
 
-const WORKER_LIST_HELP: &str = r"mx worker list — list workers in this project
+pub(crate) const WORKER_LIST_HELP: &str = r"mx worker list — list workers in this project
 
 Usage:
   mx worker list [--json] [--objective NAME]
@@ -753,7 +662,7 @@ last_output_secs is how long ago the pane last wrote, or null. health never
 changes status: a wedged harness still reads `running`.
 ";
 
-const WORKER_CHILDREN_HELP: &str = r"mx worker children — list the workers below a parent
+pub(crate) const WORKER_CHILDREN_HELP: &str = r"mx worker children — list the workers below a parent
 
 Usage:
   mx worker children [NAME] [--json] [--depth N]
@@ -770,7 +679,7 @@ range, and a caller with no resolvable identity at all is an error.
 behind the message_children tool, and it is gated as message_children.
 ";
 
-const WORKER_OPEN_HELP: &str = r"mx worker open — attach to the worker's tmux session
+pub(crate) const WORKER_OPEN_HELP: &str = r"mx worker open — attach to the worker's tmux session
 
 Usage:
   mx worker open NAME
@@ -778,7 +687,7 @@ Usage:
 Use `mx back` inside a worker to return to the orchestrator session.
 ";
 
-const WORKER_SEND_HELP: &str = r"mx worker send — type a message into a worker
+pub(crate) const WORKER_SEND_HELP: &str = r"mx worker send — type a message into a worker
 
 Usage:
   mx worker send NAME TEXT
@@ -793,7 +702,7 @@ re-submit, the send is reported as not confirmed delivered (it may still be
 sitting there) instead of as a success.
 ";
 
-const WORKER_CAPTURE_HELP: &str = r"mx worker capture — read a worker's terminal
+pub(crate) const WORKER_CAPTURE_HELP: &str = r"mx worker capture — read a worker's terminal
 
 Usage:
   mx worker capture NAME [--lines N] [--json]
@@ -803,7 +712,7 @@ works after the harness exits: remain-on-exit keeps the final output visible.
 --json returns name, session, status and output.
 ";
 
-const WORKER_INBOX_HELP: &str = r#"mx worker inbox — read what a worker wrote to its outbox
+pub(crate) const WORKER_INBOX_HELP: &str = r#"mx worker inbox — read what a worker wrote to its outbox
 
 Usage:
   mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
@@ -837,7 +746,7 @@ A half-written line (no newline yet) waits. A malformed line comes back with
 truncated one resets the cursor with a warning.
 "#;
 
-const WORKER_MESSAGES_HELP: &str = r#"mx worker messages — read what callers messaged a worker
+pub(crate) const WORKER_MESSAGES_HELP: &str = r#"mx worker messages — read what callers messaged a worker
 
 Usage:
   mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
@@ -870,7 +779,7 @@ inside a worker, it is gated like read_worker (the `messages` arm of the
 CLI gate).
 "#;
 
-const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — send one message to every live worker of a scope
+pub(crate) const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — send one message to every live worker of a scope
 
 Usage:
   mx worker broadcast --objective NAME TEXT
@@ -895,7 +804,7 @@ The report is "Delivered to: ... Failed: ..."; exit code 1 when nothing was
 delivered. When run inside a worker, it is gated like message_objective.
 "#;
 
-const WORKER_STATUS_HELP: &str = r"mx worker status — read or update a worker's status
+pub(crate) const WORKER_STATUS_HELP: &str = r"mx worker status — read or update a worker's status
 
 Usage:
   mx worker status NAME           read one worker's status, harness and health
@@ -927,7 +836,7 @@ literally named `done` cannot be read as `mx worker status done`: use
 `mx worker list --json` for that one.
 ";
 
-const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — record a result and set the status
+pub(crate) const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — record a result and set the status
 
 Usage:
   mx worker submit-result [--ok|--fail|--error] [--summary TEXT] [--files PATHS]
@@ -988,7 +897,7 @@ code reports the task outcome, so a caller branching on $? never reads a
 failed task as a success.
 "#;
 
-const WORKER_WAIT_HELP: &str = r#"mx worker wait — wait until the workers finish
+pub(crate) const WORKER_WAIT_HELP: &str = r#"mx worker wait — wait until the workers finish
 
 Usage:
   mx worker wait [NAME...] [--objective NAME] [--parent NAME]
@@ -1033,7 +942,7 @@ errors:). 1 when the timeout was reached with work still unfinished
 and 1 on an error such as an unknown name or an empty scope.
 "#;
 
-const WORKER_RESTART_HELP: &str = r"mx worker restart — restart a worker in the same tmux session
+pub(crate) const WORKER_RESTART_HELP: &str = r"mx worker restart — restart a worker in the same tmux session
 
 Usage:
   mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
@@ -1050,7 +959,7 @@ the worker no gated mx tools; it can still report its result and use the
 feedback box.
 ";
 
-const WORKER_KILL_HELP: &str = r"mx worker kill — close a worker's tmux session
+pub(crate) const WORKER_KILL_HELP: &str = r"mx worker kill — close a worker's tmux session
 
 Usage:
   mx worker kill NAME [--forget] [--force]
@@ -1065,7 +974,7 @@ report, and the parent would wait out its timeout with no result. Finish with
 the session. --force closes it anyway.
 ";
 
-const WORKER_PRUNE_HELP: &str = r"mx worker prune — bulk-remove finished workers
+pub(crate) const WORKER_PRUNE_HELP: &str = r"mx worker prune — bulk-remove finished workers
 
 Usage:
   mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes] [--parent NAME]
@@ -1092,7 +1001,7 @@ Examples:
   mx worker prune --done --failed --yes  # clear the done and the failed ones
 ";
 
-const WORKER_APPROVE_HELP: &str = r#"mx worker approve|deny — decide a worker spawned with --approve
+pub(crate) const WORKER_APPROVE_HELP: &str = r#"mx worker approve|deny — decide a worker spawned with --approve
 
 Usage:
   mx worker approve NAME
@@ -1120,102 +1029,97 @@ Examples:
   mx worker deny migrate "wait for the freeze to lift"
 "#;
 
-/// A list of accepted spellings.
-type Spellings = &'static [&'static str];
-
-/// A top-level command: the spellings that work as `mx <name>`, the second
-/// words it validates (empty for a leaf command, whose extra word is ignored —
-/// `mx help log anything` keeps the log page, as it always did), and its page.
-///
-/// `worker` keeps `subs` empty on purpose: its second word is validated by
-/// [`SUBS`], which also names the spellings that work bare (`mx spawn`).
-type Top = (Spellings, Spellings, &'static str);
-
-const TOP: &[Top] = &[
-    (&["worker", "workers"], &[], WORKER_HELP),
-    (&["objective", "objectives"], OBJECTIVE_SUBS, OBJECTIVE_HELP),
-    (&["feedback", "feedbacks"], FEEDBACK_SUBS, FEEDBACK_HELP),
-    (&["lock"], LOCK_SUBS, LOCK_HELP),
-    (&["init"], &[], INIT_HELP),
-    (&["log", "logs"], &[], LOG_HELP),
-    (&["history"], &[], HISTORY_HELP),
-    (&["install"], &[], INSTALL_HELP),
-    (&["doctor"], &[], DOCTOR_HELP),
-    (&["config"], &[], CONFIG_HELP),
-    (&["restore"], &[], RESTORE_HELP),
-    (&["models"], &[], MODELS_HELP),
-    (&["mcp"], &[], MCP_HELP),
-    (&["tui", "dashboard"], &[], DASHBOARD_HELP),
-    (&["master"], &[], MASTER_HELP),
-    (&["back", "home"], &[], BACK_HELP),
-    (&["orchestrator-prompt", "prompt"], &[], ORCHESTRATOR_PROMPT_HELP),
-    (&["orchestrator-skill", "supervision"], &[], ORCHESTRATOR_SKILL_HELP),
-    (&["help"], &[], HELP),
-];
-
-/// Subcommands of the group commands, for strict help-path validation
-/// (CLI-02): `mx help objective bogus` is refused instead of printing the
-/// group page as if the subcommand existed.
-const OBJECTIVE_SUBS: &[&str] = &[
-    "list", "ls", "show", "cat", "write", "new", "set", "rm", "remove", "delete",
-];
-const FEEDBACK_SUBS: &[&str] = &["report", "submit", "list", "ls", "path", "prune"];
-const LOCK_SUBS: &[&str] = &["acquire", "release", "status", "ls"];
-
-/// A `mx worker` subcommand: the spellings after `worker`, the subset of them
-/// that also works bare as `mx <word>`, and its page. Both forms read this one
-/// table, so a new subcommand is one line here.
-type Sub = (Spellings, Spellings, &'static str);
-
-const SUBS: &[Sub] = &[
-    (&["spawn", "new", "start"], &["spawn", "new"], WORKER_SPAWN_HELP),
-    (&["spawn-team", "spawn_team", "team"], &[], WORKER_SPAWN_TEAM_HELP),
-    (&["list", "ls"], &["list", "ls"], WORKER_LIST_HELP),
-    (&["children"], &[], WORKER_CHILDREN_HELP),
-    (&["open", "attach", "go"], &["open", "attach", "go"], WORKER_OPEN_HELP),
-    (&["send", "message"], &["send", "message"], WORKER_SEND_HELP),
-    (&["capture", "tail", "read"], &["capture", "tail", "read"], WORKER_CAPTURE_HELP),
-    (&["inbox"], &[], WORKER_INBOX_HELP),
-    (&["messages"], &[], WORKER_MESSAGES_HELP),
-    (&["broadcast"], &[], WORKER_BROADCAST_HELP),
-    (&["status"], &["status"], WORKER_STATUS_HELP),
-    (&["submit-result", "submit_result", "submit"], &[], WORKER_SUBMIT_HELP),
-    (&["wait"], &["wait"], WORKER_WAIT_HELP),
-    (&["restart"], &["restart"], WORKER_RESTART_HELP),
-    (&["kill", "rm", "delete"], &["kill", "rm", "delete"], WORKER_KILL_HELP),
-    (&["prune"], &[], WORKER_PRUNE_HELP),
-    (&["approve"], &[], WORKER_APPROVE_HELP),
-    (&["deny"], &[], WORKER_APPROVE_HELP),
-];
-
-/// True for the one group whose second word comes from [`SUBS`].
-fn is_worker_group(word: &str) -> bool {
-    matches!(word, "worker" | "workers")
+/// The overview index, rendered once: `mx help` and `mx --help` both print it,
+/// so the usage lines live in `cli::surface` and only this substitution is
+/// here. [`HELP`] carries a marker where the lines go.
+pub(crate) fn index() -> &'static str {
+    static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| {
+        HELP.replace(INDEX_MARKER, &crate::cli::surface::index_lines().join("\n"))
+            .replace(ALIASES_MARKER, &alias_block())
+    })
 }
 
-/// The page of an `mx worker <word>` spelling.
-fn worker_page(word: &str) -> Option<&'static str> {
-    SUBS.iter().find(|(names, _, _)| names.contains(&word)).map(|(_, _, page)| *page)
+/// The alias paragraph: every accepted spelling, grouped by canonical verb,
+/// with the undocumented ones in parentheses. One list, so the later step that
+/// drops the redundant spellings edits one table row.
+fn alias_block() -> String {
+    let mut out = String::from(
+        "Aliases work from the top level (`mx <word>`) and inside `mx worker <word>`:\n",
+    );
+    for verb in crate::cli::surface::VERBS {
+        if verb.aliases.is_empty() {
+            continue;
+        }
+        let mut shown: Vec<String> = Vec::new();
+        for alias in verb.aliases {
+            let text = if alias.contains(' ') {
+                format!("mx {alias}")
+            } else if verb.path.starts_with("worker ")
+                && !verb.top_level_aliases.contains(alias)
+            {
+                format!("mx worker {alias}")
+            } else {
+                format!("mx {alias}")
+            };
+            let text = if crate::cli::surface::is_hidden_alias(verb, alias) {
+                format!("({text})")
+            } else {
+                format!("`{text}`")
+            };
+            if !shown.contains(&text) {
+                shown.push(text);
+            }
+        }
+        out.push_str(&format!("  mx {:<22} {}\n", verb.path, shown.join(", ")));
+    }
+    for group in crate::cli::surface::GROUPS {
+        if group.aliases.is_empty() {
+            continue;
+        }
+        let shown: Vec<String> = group
+            .aliases
+            .iter()
+            .map(|alias| format!("`mx {alias}`"))
+            .collect();
+        out.push_str(&format!("  mx {:<22} {}\n", group.path, shown.join(", ")));
+    }
+    out.push_str(
+        "\nA spelling in parentheses is accepted today but no page documents it. A bare\n`mx worker` is `mx worker list`. A verb mx does not know falls back to an\nexecutable `mx-<verb>` on PATH, so `mx foo` runs `mx-foo`.",
+    );
+    out
 }
 
-/// The page of a bare `mx <word>` spelling of a worker subcommand.
-fn bare_page(word: &str) -> Option<&'static str> {
-    SUBS.iter().find(|(_, bare, _)| bare.contains(&word)).map(|(_, _, page)| *page)
-}
-
-/// The validated second words of a group command, if `word` names one.
-fn group_subs(word: &str) -> Option<&'static [&'static str]> {
-    TOP.iter()
-        .find(|(names, subs, _)| names.contains(&word) && !subs.is_empty())
-        .map(|(_, subs, _)| *subs)
-}
-
-/// Every top-level spelling a suggestion may name.
-fn top_names() -> Vec<&'static str> {
-    let mut names: Vec<&'static str> =
-        TOP.iter().flat_map(|(names, _, _)| names.iter().copied()).collect();
-    names.extend(SUBS.iter().flat_map(|(_, bare, _)| bare.iter().copied()));
-    names
+/// Substitute the runtime markers a page carries. Pages are static text; the
+/// index, the alias lines and the MCP usage are the only parts built from
+/// [`crate::cli::surface`], so a page with none is returned untouched.
+fn render(page: &'static str) -> &'static str {
+    if page.contains(INDEX_MARKER) || page.contains(ALIASES_MARKER) {
+        return index();
+    }
+    if page.contains(WORKER_INDEX_MARKER) {
+        static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        return PAGE.get_or_init(|| {
+            page.replace(
+                WORKER_INDEX_MARKER,
+                &crate::cli::surface::worker_index_lines().join("\n"),
+            )
+        });
+    }
+    if page.contains(MCP_INDEX_MARKER) {
+        static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        return PAGE.get_or_init(|| {
+            let lines: Vec<String> = crate::cli::surface::VERBS
+                .iter()
+                .filter(|v| v.path == "mcp" || v.path == "mcp install")
+                .flat_map(|v| v.usage.iter())
+                .flat_map(|l| l.split('\n'))
+                .map(|l| format!("  mx {l}"))
+                .collect();
+            page.replace(MCP_INDEX_MARKER, &lines.join("\n"))
+        });
+    }
+    page
 }
 
 /// The page for a help path, or the refusal for a path mx does not know
@@ -1231,55 +1135,58 @@ pub(crate) fn page_for(path: &[String]) -> Result<&'static str, String> {
         end -= 1;
     }
     let path = &path[..end];
-    let Some(first) = path.first() else {
-        return Ok(HELP);
+    let Some(first) = path.first().map(String::as_str) else {
+        return Ok(index());
     };
-    let first = first.as_str();
     let rest = &path[1..];
-    if is_worker_group(first) {
+    if let Some(group) = crate::cli::surface::group_name(first) {
         return match rest {
-            [] => Ok(WORKER_HELP),
-            [sub] => worker_page(sub).ok_or_else(|| unknown_topic(path)),
+            [] => Ok(render(crate::cli::surface::group_page(group).unwrap_or(HELP))),
+            [sub] => {
+                if group == "worker" {
+                    if let Some(page) = crate::cli::surface::worker_page(sub) {
+                        return Ok(render(page));
+                    }
+                }
+                let full = format!("{group} {sub}");
+                crate::cli::surface::verb(&full)
+                    .map(|v| render(v.page))
+                    .ok_or_else(|| unknown_topic(path))
+            }
             _ => Err(unknown_topic(path)),
         };
     }
-    let Some((_, subs, page)) = TOP.iter().find(|(names, _, _)| names.contains(&first)) else {
-        // A worker subcommand's historical bare spelling: `mx spawn`.
-        return if rest.len() > 1 {
-            Err(unknown_topic(path))
-        } else {
-            bare_page(first).ok_or_else(|| unknown_topic(path))
-        };
+    let Some(verb) = crate::cli::surface::top_level_verb(first) else {
+        return Err(unknown_topic(path));
     };
-    match rest {
-        // A group validates its second word; a leaf ignores it.
-        [sub] if !subs.is_empty() && !subs.contains(&sub.as_str()) => Err(unknown_topic(path)),
-        // A help path is at most two words, so a third one is a typo.
-        [_, _, ..] => Err(unknown_topic(path)),
-        _ => Ok(*page),
+    // A top-level leaf command ignores an extra word (`mx help log anything`
+    // keeps the log page, as it always did); a bare worker spelling does not.
+    if rest.is_empty() || verb.path == first {
+        return Ok(render(verb.page));
     }
+    Err(unknown_topic(path))
 }
 
 /// The refusal for a help path mx does not know: the path, and a suggestion
-/// from the same tables — scoped to the group the caller was already
+/// from the same table — scoped to the group the caller was already
 /// addressing, else across the top-level names.
 fn unknown_topic(path: &[String]) -> String {
     let first = path.first().map_or("", String::as_str);
-    let worker_names = || -> Vec<&'static str> {
-        SUBS.iter()
-            .flat_map(|(names, _, _)| names.iter().copied())
-            .collect()
-    };
-    let (token, prefix, candidates): (&str, String, Vec<&'static str>) = if is_worker_group(first) {
-        path.get(1).map_or_else(
-            || (first, "mx ".to_string(), top_names()),
-            |sub| (sub.as_str(), "mx worker ".to_string(), worker_names()),
-        )
-    } else if let (Some(sub), Some(subs)) = (path.get(1), group_subs(first)) {
-        (sub.as_str(), format!("mx {first} "), subs.to_vec())
-    } else {
-        (first, "mx ".to_string(), top_names())
-    };
+    let (token, prefix, candidates): (&str, String, Vec<&'static str>) =
+        if let Some(group) = crate::cli::surface::group_name(first) {
+            path.get(1).map_or_else(
+                || (first, "mx ".to_string(), crate::cli::surface::top_level_spellings()),
+                |sub| {
+                    (
+                        sub.as_str(),
+                        format!("mx {group} "),
+                        crate::cli::surface::group_spellings(group),
+                    )
+                },
+            )
+        } else {
+            (first, "mx ".to_string(), crate::cli::surface::top_level_spellings())
+        };
     let suggestion = crate::util::did_you_mean(token, &candidates)
         .map_or_else(String::new, |best| {
             format!("\n\n  did you mean `{prefix}{best}`?")
@@ -1292,18 +1199,47 @@ fn unknown_topic(path: &[String]) -> String {
 }
 
 /// `mx COMMAND --help`: the flag asks for the page of the command path before
-/// it. A flag at position 0 is the bare overview (`mx --help`), and past two
-/// words it is payload text — `mx worker send NAME --help` is a message — so it
-/// is not a query. One scan, one rule, shared by every caller.
+/// it. A flag at position 0 is the bare overview (`mx --help`). The scan stops
+/// where the command's free text begins (arity from `cli::surface`):
+/// `mx worker list --json --help` is a query, `mx worker send NAME --help`
+/// asks for the send page instead of typing the flag into a pane, and
+/// `mx worker send NAME "fix --help"` is still a message.
 pub(crate) fn flag_page(args: &[String]) -> Result<Option<&'static str>, String> {
-    let Some(flag) = args.iter().position(|a| a == "--help" || a == "-h") else {
+    let Some(first) = args.first().map(String::as_str) else {
         return Ok(None);
     };
-    match flag {
-        0 => Ok(Some(HELP)),
-        1 | 2 => page_for(&args[..flag]).map(Some),
-        _ => Ok(None),
+    if first == "--help" || first == "-h" {
+        return Ok(Some(index()));
     }
+    if let Some(group) = crate::cli::surface::group_name(first) {
+        if let Some(second) = args.get(1).map(String::as_str) {
+            let full = format!("{group} {second}");
+            if let Some(verb) = crate::cli::surface::verb(&full) {
+                return Ok(
+                    crate::cli::surface::help_query(verb, &args[2..]).map(|_| ())
+                        .and_then(|()| page_for(&args[..2]).ok()),
+                );
+            }
+        }
+        // An unknown second word keeps the CLI-02 refusal: a help flag right
+        // after it is not a request for the group page.
+        if let Some(pos) = args.iter().position(|a| a == "--help" || a == "-h") {
+            if pos <= 2 {
+                return page_for(&args[..pos]).map(Some);
+            }
+        }
+        return Ok(None);
+    }
+    let Some(verb) = crate::cli::surface::verb(first) else {
+        return Ok(args
+            .iter()
+            .position(|a| a == "--help" || a == "-h")
+            .filter(|pos| *pos <= 2)
+            .map(|pos| page_for(&args[..pos]))
+            .transpose()?);
+    };
+    Ok(crate::cli::surface::help_query(verb, &args[1..])
+        .and_then(|_| page_for(&args[..1]).ok()))
 }
 
 #[cfg(test)]
@@ -1319,6 +1255,7 @@ mod tests {
     /// pin every primary command here.
     #[test]
     fn the_index_names_every_command() {
+        let text = index();
         for needle in [
             "mx init",
             "mx worker list",
@@ -1357,44 +1294,53 @@ mod tests {
             "mx orchestrator-skill",
             "mx models",
         ] {
-            assert!(HELP.contains(needle), "HELP index lost `{needle}`");
+            assert!(text.contains(needle), "HELP index lost `{needle}`");
         }
+        assert!(!text.contains("<!--MX_"), "an index marker leaked into the page");
     }
 
-    /// Every spelling in the two tables reaches its own page, through both the
-    /// `mx help …` path and the `--help` flag: the tables are the only place a
-    /// command is registered, so a typo in one shows up here.
+    /// Every row in the command table reaches its page, through `mx help …`,
+    /// `mx <verb> --help` and both accepted spellings. The table is the only
+    /// place a command is registered, so a typo in one shows up here.
     #[test]
     fn every_table_entry_reaches_its_page() {
-        for &(names, subs, page) in TOP {
-            for &name in names {
-                assert_eq!(page_for(&path(&[name])), Ok(page), "`mx help {name}`");
-                // A group keeps its own page for every validated second word.
-                for &sub in subs {
-                    assert_eq!(
-                        page_for(&path(&[name, sub])),
-                        Ok(page),
-                        "`mx help {name} {sub}`"
-                    );
-                    assert_eq!(flag_page(&path(&[name, sub, "--help"])), Ok(Some(page)));
+        for verb in crate::cli::surface::VERBS {
+            let words: Vec<&str> = verb.path.split(' ').collect();
+            assert_eq!(
+                page_for(&path(&words)),
+                Ok(render(verb.page)),
+                "`mx help {words:?}`"
+            );
+            let mut with_flag = words.clone();
+            with_flag.push("--help");
+            assert_eq!(
+                flag_page(&path(&with_flag)),
+                Ok(Some(render(verb.page))),
+                "`mx {} --help`",
+                verb.path,
+            );
+            for alias in verb.aliases {
+                let alias_words: Vec<&str> = alias.split(' ').collect();
+                // A worker-only spelling (`mx start`) is not a top-level help
+                // path; only a documented top-level spelling is.
+                if alias_words.len() == 1 && !verb.top_level_aliases.contains(alias) {
+                    continue;
                 }
+                assert_eq!(
+                    page_for(&path(&alias_words)),
+                    Ok(render(verb.page)),
+                    "`mx help {alias}`",
+                );
             }
         }
-        for &(names, bare, page) in SUBS {
-            for &name in names {
-                assert_eq!(
-                    page_for(&path(&["worker", name])),
-                    Ok(page),
-                    "`mx help worker {name}`"
-                );
-                assert_eq!(
-                    flag_page(&path(&["worker", name, "--help"])),
-                    Ok(Some(page)),
-                    "`mx worker {name} --help`"
-                );
-            }
-            for &name in bare {
-                assert_eq!(page_for(&path(&[name])), Ok(page), "`mx help {name}`");
+        for group in crate::cli::surface::GROUPS {
+            assert_eq!(page_for(&path(&[group.path])), Ok(render(group.page)));
+            assert_eq!(
+                flag_page(&path(&[group.path, "--help"])),
+                Ok(Some(render(group.page)))
+            );
+            for alias in group.aliases {
+                assert_eq!(page_for(&path(&[alias])), Ok(render(group.page)));
             }
         }
     }
@@ -1434,13 +1380,23 @@ mod tests {
         assert_eq!(page_for(&path(&["log", "anything"])), Ok(LOG_HELP));
         // `mx worker typo --help`: the flag right after the path.
         assert!(flag_page(&path(&["worker", "typo", "--help"])).is_err());
-        // Payload position is not a help request.
+        // A `--help` in the free-text slot answers instead of being typed.
         assert_eq!(
             flag_page(&path(&["worker", "send", "name", "--help"])),
+            Ok(Some(WORKER_SEND_HELP))
+        );
+        // A message after the name starts the payload.
+        assert_eq!(
+            flag_page(&path(&["worker", "send", "name", "fix", "--help"])),
             Ok(None)
         );
         assert_eq!(
             flag_page(&path(&["worker", "spawn", "--name", "x"])),
+            Ok(None)
+        );
+        // Past the free-text argument there is nothing to answer with.
+        assert_eq!(
+            flag_page(&path(&["worker", "spawn", "do work", "--help"])),
             Ok(None)
         );
     }
@@ -1449,17 +1405,325 @@ mod tests {
     /// cannot drift back to a second spelling.
     #[test]
     fn the_index_keeps_the_help_conventions() {
-        assert!(!HELP.contains("an worker"), "`an worker` is not English");
-        assert!(HELP.contains("--harness HARNESS"), "harness placeholder");
-        assert!(HELP.contains("--model NAME"), "model placeholder");
+        let text = index();
+        assert!(!text.contains("an worker"), "`an worker` is not English");
+        assert!(text.contains("--harness HARNESS"), "harness placeholder");
+        assert!(text.contains("--model NAME"), "model placeholder");
         assert!(
-            HELP.contains("[--mx-tools all|parent-only|none|SPEC]"),
+            text.contains("[--mx-tools all|parent-only|none|SPEC]"),
             "mx-tools placeholder"
         );
         assert!(
-            HELP.contains("[--approve-timeout SECS]"),
+            text.contains("[--approve-timeout SECS]"),
             "seconds placeholder"
         );
+    }
+
+    /// Every `mx <verb>` and `--flag` named in compiled text must resolve
+    /// through the command table (`cli::surface`). This is the class of bug
+    /// the audits found in three different places: the compiled playbook
+    /// advertised `mx sandbox --help`, the brief advertised `status killed`,
+    /// and a prompt named `list --parent`. One walk over the text that ships
+    /// inside the binary catches the next one.
+    #[test]
+    fn compiled_text_only_names_commands_the_surface_has() {
+        let mut texts: Vec<(&str, &'static str)> = vec![
+            ("HELP", index()),
+            ("OBJECTIVE_HELP", OBJECTIVE_HELP),
+            ("FEEDBACK_HELP", FEEDBACK_HELP),
+            ("LOCK_HELP", LOCK_HELP),
+            ("INIT_HELP", INIT_HELP),
+            ("INSTALL_HELP", INSTALL_HELP),
+            ("DOCTOR_HELP", DOCTOR_HELP),
+            ("LOG_HELP", LOG_HELP),
+            ("HISTORY_HELP", HISTORY_HELP),
+            ("CONFIG_HELP", CONFIG_HELP),
+            ("MODELS_HELP", MODELS_HELP),
+            ("RESTORE_HELP", RESTORE_HELP),
+            ("MCP_HELP", render(MCP_HELP)),
+            ("MASTER_HELP", MASTER_HELP),
+            ("DASHBOARD_HELP", DASHBOARD_HELP),
+            ("BACK_HELP", BACK_HELP),
+            ("ORCHESTRATOR_PROMPT_HELP", ORCHESTRATOR_PROMPT_HELP),
+            ("ORCHESTRATOR_SKILL_HELP", ORCHESTRATOR_SKILL_HELP),
+            ("WORKER_HELP", render(WORKER_HELP)),
+            ("WORKER_SPAWN_HELP", WORKER_SPAWN_HELP),
+            ("WORKER_SPAWN_TEAM_HELP", WORKER_SPAWN_TEAM_HELP),
+            ("WORKER_LIST_HELP", WORKER_LIST_HELP),
+            ("WORKER_CHILDREN_HELP", WORKER_CHILDREN_HELP),
+            ("WORKER_OPEN_HELP", WORKER_OPEN_HELP),
+            ("WORKER_SEND_HELP", WORKER_SEND_HELP),
+            ("WORKER_CAPTURE_HELP", WORKER_CAPTURE_HELP),
+            ("WORKER_INBOX_HELP", WORKER_INBOX_HELP),
+            ("WORKER_MESSAGES_HELP", WORKER_MESSAGES_HELP),
+            ("WORKER_BROADCAST_HELP", WORKER_BROADCAST_HELP),
+            ("WORKER_STATUS_HELP", WORKER_STATUS_HELP),
+            ("WORKER_SUBMIT_HELP", WORKER_SUBMIT_HELP),
+            ("WORKER_WAIT_HELP", WORKER_WAIT_HELP),
+            ("WORKER_RESTART_HELP", WORKER_RESTART_HELP),
+            ("WORKER_KILL_HELP", WORKER_KILL_HELP),
+            ("WORKER_PRUNE_HELP", WORKER_PRUNE_HELP),
+            ("WORKER_APPROVE_HELP", WORKER_APPROVE_HELP),
+            ("SKILL.md", crate::skill::playbook()),
+            ("supervision-checklist.md", crate::skill::checklist()),
+            (
+                "ORCHESTRATOR.md",
+                Box::leak(crate::config::orchestrator_instructions().into_boxed_str()),
+            ),
+            (
+                "capability_cli_lines",
+                Box::leak(
+                    crate::mcpconfig::capabilities::capability_cli_lines()
+                        .join("\n")
+                        .into_boxed_str(),
+                ),
+            ),
+            ("brief", Box::leak(brief_text().into_boxed_str())),
+        ];
+        let mut problems = Vec::new();
+        for (name, text) in texts.drain(..) {
+            problems.extend(text_problems(name, text));
+        }
+        assert!(
+            problems.is_empty(),
+            "compiled text advertises:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    /// One text's problems: an `mx <verb>` that resolves to nothing, a
+    /// `--flag` no command declares, and — on a line that *is* a command
+    /// (an index or usage line) — a flag that line's own verb does not parse.
+    /// The last check is what pins `mx worker list --parent`: `--parent` is a
+    /// real flag of `wait` and `prune`, so a global flag set alone would pass
+    /// it.
+    fn text_problems(name: &str, text: &str) -> Vec<String> {
+        let declared = declared_flags();
+        let mut problems = Vec::new();
+        for (line_no, line) in text.lines().enumerate() {
+            let mentioned = command_mentions(line);
+            // The verb a command line is for, when the line opens with one.
+            let leading = line.trim_start();
+            let indent = line.len() - leading.len();
+            let command_verb = if indent <= 6 && leading.starts_with("mx ") {
+                mentioned.first().and_then(|(words, _)| resolve_mention(words))
+            } else {
+                None
+            };
+            for (words, authoritative) in mentioned {
+                if !authoritative {
+                    continue;
+                }
+                if !mention_known(&words) {
+                    problems.push(format!(
+                        "{name}:{}: `mx {}` names no verb",
+                        line_no + 1,
+                        words.join(" ")
+                    ));
+                }
+            }
+            // The per-verb check reads the line's synopsis only: the prose
+            // after it may name another verb's flag ("a worker spawned with
+            // --approve" under `mx worker approve`).
+            let synopsis = leading
+                .split("  ")
+                .next()
+                .unwrap_or(leading)
+                .split(" — ")
+                .next()
+                .unwrap_or(leading);
+            for flag in flag_mentions(synopsis) {
+                if !declared.contains(&flag.as_str()) {
+                    problems.push(format!(
+                        "{name}:{}: `{flag}` is no verb's flag",
+                        line_no + 1
+                    ));
+                } else if let Some(verb) = command_verb {
+                    let own = verb.flags.iter().any(|(name, _)| *name == flag);
+                    if !own && !GLOBAL_FLAGS.contains(&flag.as_str()) {
+                        problems.push(format!(
+                            "{name}:{}: `{flag}` is not a flag of `mx {}`",
+                            line_no + 1,
+                            verb.path
+                        ));
+                    }
+                }
+            }
+        }
+        problems
+    }
+
+    /// Whether a mention names a known command: a group word alone is a page
+    /// (`mx worker`), and a group plus a subcommand resolves through the
+    /// table.
+    fn mention_known(words: &[String]) -> bool {
+        let Some(first) = words.first() else {
+            return false;
+        };
+        if crate::cli::surface::group_name(first).is_some() {
+            return match words.get(1) {
+                None => true,
+                Some(second) if second.starts_with('-') => true,
+                Some(second) => {
+                    let sub = second.split('|').next().unwrap_or(second);
+                    let group = crate::cli::surface::group_name(first).expect("checked");
+                    crate::cli::surface::verb(&format!("{group} {sub}")).is_some()
+                }
+            };
+        }
+        crate::cli::surface::top_level_verb(first).is_some()
+    }
+
+    /// The verb a mention names, group word included.
+    fn resolve_mention(words: &[String]) -> Option<&'static crate::cli::surface::Verb> {
+        let first = words.first()?.as_str();
+        if let Some(group) = crate::cli::surface::group_name(first) {
+            let second = words.get(1)?.as_str();
+            if second.starts_with('-') {
+                return None;
+            }
+            let sub = second.split('|').next().unwrap_or(second);
+            return crate::cli::surface::verb(&format!("{group} {sub}"));
+        }
+        crate::cli::surface::top_level_verb(first)
+    }
+
+    /// The words after an `mx ` on a line, up to two, cleaned of Markdown and
+    /// punctuation. A mention of the external `mx-<verb>` form or of `mx state`
+    /// is not a command.
+    fn command_mentions(line: &str) -> Vec<(Vec<String>, bool)> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(pos) = line[from..].find("mx ") {
+            let start = from + pos;
+            from = start + 3;
+            if start > 0 {
+                let prev = line[..start].chars().next_back().unwrap_or(' ');
+                if prev.is_alphanumeric() || prev == '-' || prev == '_' {
+                    continue;
+                }
+            }
+            let opened_in_backtick = line[..start].trim_end().ends_with('`');
+            let mut words = Vec::new();
+            for raw in line[from..].split_whitespace().take(2) {
+                let word = raw.trim_matches(|c: char| {
+                    !c.is_alphanumeric() && c != '-' && c != '<' && c != '>'
+                });
+                if word.is_empty() || word.starts_with('<') || word == "|" {
+                    break;
+                }
+                if words.is_empty() && word.starts_with('-') {
+                    break;
+                }
+                // A second token that opens a new span ("`mx workers`" after
+                // "mx worker", "(an extra ..." after "mx workers") is prose.
+                if !words.is_empty()
+                    && (raw.starts_with('`')
+                        || raw.starts_with('(')
+                        || raw.starts_with('['))
+                {
+                    break;
+                }
+                // `mx state:` is prose, not a verb.
+                if raw.ends_with(':') && word == "state" {
+                    break;
+                }
+                words.push(word.to_string());
+                // The mention ends at the closing backtick: what follows
+                // ("`mx worker` is `mx worker list`") is prose.
+                if opened_in_backtick && raw.ends_with('`') {
+                    break;
+                }
+                if raw.ends_with('.') || raw.ends_with(',') || raw.ends_with(':') {
+                    break;
+                }
+            }
+            // The documented extension point: an unknown verb runs `mx-<verb>`.
+            if words.first().is_some_and(|w| w == "foo") {
+                continue;
+            }
+            if words.is_empty() {
+                continue;
+            }
+            // A command *position* is the start of the line or a backticked
+            // span. Prose uses "mx" too ("every mx call", "install mx into
+            // ..."), and a description is not a command offer.
+            let before = &line[..start];
+            let trimmed = before.trim_end();
+            let indent = before.len() - before.trim_start().len();
+            // A command position is a line opening (at the index's own margin,
+            // not a wrapped prose continuation) or a backticked span.
+            let authoritative = (before.trim().is_empty() && indent <= 6)
+                || trimmed.ends_with('`')
+                || trimmed.ends_with("`(");
+            out.push((words, authoritative));
+        }
+        out
+    }
+
+    /// Every `--flag` a line names, split out of the forms the pages use
+    /// (`--a|--b`, `--a/--b`, `--a=VALUE`, `[--a N]`).
+    fn flag_mentions(line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in line.split_whitespace() {
+            let token = raw.trim_matches(|c: char| {
+                !c.is_alphanumeric() && c != '-' && c != '=' && c != '|' && c != '/'
+            });
+            for part in token.split(['|', '/']) {
+                let name = part.split('=').next().unwrap_or(part);
+                if name.starts_with("--")
+                    && name.chars().nth(2).is_some_and(|c| c.is_alphanumeric())
+                {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// The flags every verb, the global options and `--help` accept.
+    const GLOBAL_FLAGS: &[&str] =
+        &["--root", "-C", "--socket", "--version", "-V", "--help", "-h"];
+
+    fn declared_flags() -> Vec<&'static str> {
+        let mut flags = GLOBAL_FLAGS.to_vec();
+        for verb in crate::cli::surface::VERBS {
+            for (name, _) in verb.flags {
+                flags.push(name);
+            }
+        }
+        flags
+    }
+
+    /// The checker itself: a real command line with another verb's flag is
+    /// refused, a correct one passes, and a `--help` is always allowed.
+    #[test]
+    fn the_text_checker_pins_a_flag_from_another_verb() {
+        assert!(text_problems("t", "  mx worker list --parent").is_empty() == false);
+        assert!(text_problems("t", "  mx worker list --json").is_empty());
+        assert!(text_problems("t", "  mx worker prune --parent NAME").is_empty());
+        assert!(text_problems("t", "  mx worker list --json --help").is_empty());
+    }
+
+    fn brief_text() -> String {
+        let vars = crate::config::Vars {
+            name: "worker",
+            task: "task",
+            dir: "/tmp/project",
+            session: "mx-worker",
+            orchestrator: "main",
+            parent: "",
+            root: "/tmp/project",
+            brief: "",
+            model: "",
+            mcp_args: &[],
+            home: "/home/user",
+            uid: "1000",
+            runtime: "/run/user/1000",
+            objective: "",
+            objective_text: "",
+        };
+        crate::config::brief(&vars, &crate::policy::ToolPolicy::all())
     }
 
 }

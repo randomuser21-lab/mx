@@ -167,6 +167,15 @@ pub(crate) fn unknown_option(command: &str, arg: &str, hint: &str) -> String {
     )
 }
 
+/// `did you mean` for a group subcommand (`mx objective lst`), read from the
+/// command table so every group suggests from its own vocabulary.
+pub(crate) fn subcommand_suggestion(group: &str, sub: &str) -> String {
+    crate::util::did_you_mean(sub, &crate::cli::surface::group_spellings(group)).map_or_else(
+        String::new,
+        |best| format!("\n\n  did you mean `mx {group} {best}`?"),
+    )
+}
+
 /// Is `arg` the name of a worker in the registry, reporting a registry
 /// listing failure instead of reading it as "no such worker" (TM-03)?
 ///
@@ -304,13 +313,27 @@ mod cli_tests {
     }
 
     #[test]
-    fn help_flags_in_payload_positions_are_left_alone() {
-        // A worker name or a message is not a command path: treating these as
-        // queries would swallow the user's text instead of sending it.
+    fn help_flags_answer_before_free_text_and_never_inside_it() {
+        // `--help` is a query anywhere before the first free-text argument, so
+        // it is never typed into a pane and never rejected as an unknown
+        // option (`mx worker list --json --help`).
         for args in [
+            strings(&["worker", "list", "--json", "--help"]),
             strings(&["worker", "send", "reviewer", "--help"]),
             strings(&["worker", "capture", "reviewer", "-h"]),
+            strings(&["worker", "spawn", "--name", "x", "--help"]),
+        ] {
+            assert!(
+                matches!(flag_page(&args), Ok(Some(_))),
+                "{args:?} did not answer with a page",
+            );
+        }
+        // Inside a flag value or a message it is payload text.
+        for args in [
             strings(&["worker", "spawn", "--name", "x", "--task", "fix --help"]),
+            strings(&["worker", "spawn", "--task", "--help"]),
+            strings(&["worker", "send", "reviewer", "fix --help"]),
+            strings(&["worker", "broadcast", "--objective", "g", "hi --help"]),
         ] {
             assert_eq!(flag_page(&args), Ok(None), "{args:?} was hijacked");
         }
@@ -323,6 +346,11 @@ mod cli_tests {
         assert!(unimplemented_worker_hint("purge").contains("not implemented"));
         assert!(unimplemented_worker_hint("log").is_empty());
         assert!(unimplemented_worker_hint("inbox").is_empty());
+        // Guesses from the tool vocabulary name the real verb.
+        assert!(unimplemented_worker_hint("stop").contains("mx worker kill"));
+        assert!(unimplemented_worker_hint("logs").contains("mx worker capture"));
+        assert!(unimplemented_worker_hint("result").contains("mx worker submit-result"));
+        assert!(unimplemented_worker_hint("show").contains("mx worker status"));
         // The generic path stays empty: an unknown word should read like a
         // typo, not like a feature promise.
         assert!(unimplemented_worker_hint("bogus").is_empty());

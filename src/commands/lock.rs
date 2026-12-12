@@ -28,8 +28,9 @@ pub(crate) fn cmd_lock(root: &Path, args: &[String]) -> Result<i32, String> {
         "release" => cmd_lock_release(root, rest),
         "status" | "ls" => cmd_lock_status(root, rest),
         other => Err(format!(
-            "unknown lock subcommand `{}`\n\n  usage: mx lock acquire|release|status NAME",
-            util::display_safe(other, false)
+            "unknown lock subcommand `{}`{}\n\n  usage: mx lock acquire|release|status NAME",
+            util::display_safe(other, false),
+            crate::commands::subcommand_suggestion("lock", other)
         )),
     }
 }

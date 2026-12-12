@@ -34,7 +34,7 @@ with one concern each, not one monolith.
    spawn time only — rewriting it mid-flight will not reach a running team.
 
 2. **Decompose into one task per worker.** State the desired outcome, the scope
-   (files, directory), the constraint (sandbox, tool policy) and how the worker
+   (files, directory), the constraint (tool policy) and how the worker
    should report back. Name workers by role (`reviewer`, `auth-tests`, `docs`).
    Give each worker its own worktree or directory when they might edit the same
    files.
@@ -45,7 +45,6 @@ with one concern each, not one monolith.
    12 members — split larger jobs into waves with `spawn_team` / `spawn_worker`.
 
 4. **Apply least privilege at spawn.** This is the only reliable time to set it:
-   - `--sandbox PROFILE` for workers that only need read access or isolation.
    - `--mx-tools parent-only` for a worker that only reports back; it can still
      report with `mx worker submit-result`.
    - A child never gains tools its parent lacked, so a narrow parent protects
@@ -60,7 +59,7 @@ with one concern each, not one monolith.
 
 6. **Supervise while they run.** `read_worker` shows the terminal;
    `read_worker` with `inbox: true` or `messages: true` reads the structured
-   report and the messages you sent, each exactly once. Steer with
+   report and the messages you sent (delivery is at-least-once). Steer with
    `message_worker`, broadcast to a wave with `message_objective`, and reach a
    lead's children with `message_children` (`depth: 2` for grandchildren).
    Send a correction early — a worker ten minutes into the wrong task is more
@@ -83,7 +82,7 @@ with one concern each, not one monolith.
 - Write the objective before spawning; treat it as read-only afterwards.
 - Wait with `wait_workers`; never busy-poll the registry.
 - Reports come from the inbox/messages, not from guessing at terminal text.
-- Scope sandbox and tools at spawn; a child can only be narrowed further.
+- Scope tools and directories at spawn; a child can only be narrowed further.
 - Keep the human in the loop for merges and for anything a worker cannot verify.
 - If something is broken or confusing, call `report_feedback` with the context.
 
@@ -104,9 +103,8 @@ with one concern each, not one monolith.
 | Report from inside a worker | `mx worker submit-result --summary "..."` |
 | Return to the orchestrator | `mx back` |
 
-`mx worker spawn --help`, `mx sandbox --help` and `mx worker --help` print the
-exact options and the not-yet-implemented capabilities; consult them instead of
-reconstructing behavior from the source tree.
+`mx worker spawn --help` and `mx worker --help` print the exact options; consult
+them instead of reconstructing behavior from the source tree.
 
 For the longer checklist — delegation quality, failure recovery and anti-patterns
 — read `references/supervision-checklist.md` (relative to this skill directory).
