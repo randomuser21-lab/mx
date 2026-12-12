@@ -135,21 +135,15 @@ Restrict a worker:
 
 Useful commands:
 
-    mx worker list --json         machine-readable worker list
-    mx worker status reviewer running   running|waiting|done|error|paused
-    mx worker send reviewer "message"   type a message into the worker
-    mx worker wait [NAME...]      wait for workers to finish
-    mx back                      return to the orchestrator session
-    mx worker restart reviewer [--fresh]  restart, resuming OMP by default
-    mx worker kill reviewer       close the session
+{commands}
 
 The interface documents itself: `mx worker spawn --help` lists the exact
 spawn options, so prefer it over reconstructing behaviour from the mx source
 tree.
 
-Keep one task per worker, name workers by role, and ask them to finish with
-`mx worker submit-result`, then read the result with `mx worker inbox`. Inspect
-them with `mx worker open`.
+Keep one task per worker and name workers by role. Ask them to finish with
+`mx worker submit-result` and read the line back with `mx worker inbox NAME`.
+Inspect a running one with `mx worker open`.
 
 Native tools: {}.
 
@@ -163,7 +157,8 @@ MX_STATE_MODE=local.
             .copied()
             .chain(std::iter::once(crate::mcpconfig::FEEDBACK_TOOL))
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", "),
+        commands = crate::cli::surface::brief_lines().join("\n")
     )
 }
 

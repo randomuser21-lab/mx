@@ -85,7 +85,7 @@ with one concern each, not one monolith.
 - Write the objective before spawning; treat it as read-only afterwards.
 - Wait with `wait_workers`; never busy-poll the registry.
 - Reports come from the inbox/messages, not from guessing at terminal text.
-- Scope tools at spawn; a child can only be narrowed further.
+- Scope tools and directories at spawn; a child can only be narrowed further.
 - Keep the human in the loop for merges and for anything a worker cannot verify.
 - If something is broken or confusing, call `report_feedback` with the context.
 

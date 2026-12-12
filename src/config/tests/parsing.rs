@@ -151,7 +151,7 @@ fn generated_config_round_trips_through_the_parser() {
         unharnessed.models_command,
         vec!["unharnessed", "model", "list"]
     );
-    assert!(unharnessed.models.is_empty());
+    assert_eq!(unharnessed.models, vec!["cerebras/inkling-2-small"]);
     // OpenCode takes its task through `--prompt` and pins a stable
     // `--session` (the first free argument is the directory to start in, so
     // there is no positional prompt and no resume flag). The brief rides

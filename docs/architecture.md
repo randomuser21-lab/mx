@@ -65,6 +65,7 @@ the directory; read `mod.rs` first, then the submodule the task names.
 |---|---:|---|---|
 | `src/main.rs` | 109 | crate root: `mod` declarations + `main`; all CLI logic lives in `cli/` | adding a module, or the top-level entry |
 | `src/cli/` | 864 | argv, global options, dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
+| `src/cli/surface.rs` | — | the one command table: canonical path, aliases (documented/hidden), flags, free-text arity, capability, usage, page | adding a verb, an alias, a flag, or a command-list line anywhere |
 | `src/commands/` | 4679 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
 | `src/help.rs` | 1313 | the static help pages, the two command tables (`TOP`, `SUBS`) and the one `page_for` resolver; they answer before config loads | adding a command's `--help`, or fixing what an option list promises |
 | `src/skill.rs` | 52 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
@@ -176,7 +177,7 @@ same list minus `objective`) -- still cycles, still not a DAG.
 
 | Task | Start | Then | Pinned by |
 |---|---|---|---|
-| Add or change a CLI command/flag | `src/help.rs` page + table line, `src/cli/` parser and dispatch | the `cmd_*` body in `src/commands/` | `tests/` command tests |
+| Add or change a CLI command/flag | `src/cli/surface.rs` row + `src/help.rs` page, `src/cli/` parser and dispatch | the `cmd_*` body in `src/commands/` | `tests/` command tests |
 | Change spawn/restart argv, env, launch flags | `src/worker/` | `src/config/` placeholders | fake tmux log assertions |
 | Change a worker record or `list --json` | `src/registry/` | `src/commands/` JSON output, `src/mcp/` tool result | `tests/` JSON shape |
 | Change tmux behavior | `src/tmux/` | - | command tests |

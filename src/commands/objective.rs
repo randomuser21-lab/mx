@@ -236,8 +236,9 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             Ok(0)
         }
         other => Err(format!(
-            "unknown objective subcommand `{}`\n\n  mx objective list|show|write|rm\n  mx objective --help explains the file",
-            util::display_safe(other, false)
+            "unknown objective subcommand `{}`{}\n\n  mx objective list|show|write|rm\n  mx objective --help explains the file",
+            util::display_safe(other, false),
+            crate::commands::subcommand_suggestion("objective", other)
         )),
     }
 }

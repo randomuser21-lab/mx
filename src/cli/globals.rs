@@ -5,66 +5,13 @@
 //! allowlists here name the commands whose tail holds no free text, so a
 //! `--root`/`--socket` written after them is still a global option.
 
-/// Top-level commands whose tail holds no free text, so a `--root`/`--socket`
-/// written after them is still a global option rather than payload.
-/// The legacy worker-verb spellings (`mx list`, `mx kill`, ...) are absent on
-/// purpose: `dispatch::run` canonicalizes them to `mx worker <sub>` before
-/// this allowlist is consulted, and the subcommand side of the same rule is
-/// [`SAFE_WORKER_SUBCOMMANDS`]. `objective`/`objectives` are entries only as
-/// command names: [`SAFE_OBJECTIVE_SUBCOMMANDS`] narrows them to the subcommands
-/// without a free-text queue. Pinned to dispatch/help by the tests below.
-pub(super) const SAFE_COMMANDS: &[&str] = &[
-    "doctor",
-    "config",
-    "restore",
-    "init",
-    "install",
-    "mcp",
-    // CLI-03: tails with no free positional queue, so a post-command
-    // --root/--socket is still a global option. `lock acquire -- CMD`
-    // keeps its free tail behind `--` (see strip_root_socket); the free
-    // queues that must never be stripped are send/spawn/broadcast and their
-    // --task/message payloads (off this list), plus objective write/new/set
-    // (excluded by SAFE_OBJECTIVE_SUBCOMMANDS).
-    "objective",
-    "objectives",
-    "log",
-    "logs",
-    "feedback",
-    "feedbacks",
-    "lock",
-    "history",
-    "models",
-    // spawn/new take free text via --task, so their tail may legitimately
-    // contain --root/--socket/-C; the post-command strip must not touch them.
-    "tui",
-    "dashboard",
-    // No free-text queue either: flags or a single name, with strict parsers
-    // in dispatch that name a stray token instead of swallowing it.
-    "master",
-    "back",
-    "home",
-    "orchestrator-skill",
-    "supervision",
-    "orchestrator-prompt",
-    "prompt",
-];
-
-/// The `objective` subcommands with no free-text queue. `write`/`new`/`set`
-/// take the document text as positional arguments, so `--root /x` there is
-/// payload and must never be re-read as the project root; the read/remove verbs
-/// keep their post-command globals.
-pub(super) const SAFE_OBJECTIVE_SUBCOMMANDS: &[&str] =
-    &["list", "ls", "show", "cat", "rm", "remove", "delete"];
-
-/// The `mx worker <sub>` verbs that take no free text, for the same reason as
-/// [`SAFE_COMMANDS`]. Pinned to the worker dispatch by the test below.
-pub(super) const SAFE_WORKER_SUBCOMMANDS: &[&str] = &[
-    // spawn/new/start take free text via --task; keep them out so the strip
-    // leaves their tail untouched.
-    "list", "ls", "open", "capture", "read", "tail", "children", "inbox", "status", "wait",
-    "restart", "kill", "rm", "delete", "prune",
-];
+/// The post-command `--root`/`--socket` rule is one property of the command
+/// table: a tail carries no free text (`cli::surface::strip_safe_*`). The
+/// allowlist used to be a second hand-written list here, and it had drifted
+/// from the documented rule (`help.rs` promised the strip for every no-free-text
+/// command while this list omitted `submit-result`, `messages`, `approve`,
+/// `deny` and `spawn-team`).
+use super::surface;
 
 pub(super) struct Globals {
     pub(super) root: Option<String>,
@@ -246,16 +193,12 @@ pub(super) fn safe_tail(rest: &[String]) -> bool {
     let Some(command) = rest.first().map(String::as_str) else {
         return false;
     };
-    if command == "worker" {
+    if let Some(group) = surface::group_name(command) {
         return rest
             .get(1)
-            .is_some_and(|s| SAFE_WORKER_SUBCOMMANDS.contains(&s.as_str()));
+            .is_some_and(|s| surface::strip_safe_group_sub(group, s));
     }
-    SAFE_COMMANDS.contains(&command)
-        && (!matches!(command, "objective" | "objectives")
-            || rest
-                .get(1)
-                .is_some_and(|s| SAFE_OBJECTIVE_SUBCOMMANDS.contains(&s.as_str())))
+    surface::strip_safe_command(command)
 }
 
 /// Apply the post-command strip only to a safe tail, with a found global
@@ -312,43 +255,55 @@ pub(super) fn extract_globals(args: &[String]) -> Result<Globals, String> {
 
 #[cfg(test)]
 mod allowlist_tests {
-    use super::{SAFE_COMMANDS, SAFE_WORKER_SUBCOMMANDS};
+    use crate::cli::surface;
     use crate::help::page_for;
 
-    // The dispatch in `run` is the source of truth for which commands exist;
-    // `help.rs` mirrors it as the authoritative interface. These two guards
-    // fail the build if an allowlist entry names a command dispatch does not
-    // know, so the post-command `--root`/`--socket` allowlist cannot drift.
+    // The command table is the source of truth for which commands exist and
+    // which of them take free text; `help.rs` renders the same rows. These
+    // guards fail the build if the strip rule and the command surface drift
+    // apart again (the audit found five commands omitted from the old list).
 
     #[test]
-    fn safe_commands_are_real_dispatch_commands() {
-        for cmd in SAFE_COMMANDS {
+    fn every_strip_safe_command_has_a_page() {
+        for verb in surface::VERBS {
+            if !surface::strip_safe_command(&verb.path) {
+                continue;
+            }
+            let path: Vec<String> = verb.path.split(' ').map(String::from).collect();
             assert!(
-                page_for(&[String::from(*cmd)]).is_ok(),
-                "SAFE_COMMANDS lists `{cmd}`, which no dispatch/help arm knows",
+                page_for(&path).is_ok(),
+                "`{}` is strip-safe, which no help arm knows",
+                verb.path,
             );
         }
     }
 
     #[test]
-    fn safe_worker_subcommands_are_real_dispatch_commands() {
-        // A worker subcommand mx knows has its own page; an unknown one is
-        // refused by name (CLI-02), so the sentinel below cannot be mistaken
-        // for a page that happens to exist.
-        let sentinel = ["worker", "zzz-not-a-subcommand"].map(String::from);
-        assert!(
-            page_for(&sentinel).is_err(),
-            "an unknown worker subcommand must not resolve to a page",
-        );
-        let overview = page_for(&[String::from("worker")])
-            .expect("the generic worker help page exists");
-        for sub in SAFE_WORKER_SUBCOMMANDS {
-            let page = page_for(&[String::from("worker"), String::from(*sub)])
+    fn every_strip_safe_worker_subcommand_has_its_own_page() {
+        let overview =
+            page_for(&[String::from("worker")]).expect("the generic worker help page exists");
+        for verb in surface::VERBS {
+            let Some(sub) = verb.path.strip_prefix("worker ") else {
+                continue;
+            };
+            if !surface::strip_safe_worker(sub) {
+                continue;
+            }
+            let page = page_for(&[String::from("worker"), String::from(sub)])
                 .unwrap_or_else(|e| panic!("worker subcommand `{sub}` has no help page: {e}"));
             assert_ne!(
                 page, overview,
-                "SAFE_WORKER_SUBCOMMANDS lists `{sub}`, which the worker dispatch does not know",
+                "`{sub}` is strip-safe, which the worker dispatch does not know",
             );
+        }
+    }
+
+    /// The five commands the audit caught missing from the old allowlist keep
+    /// their post-command globals, as `help.rs` promises.
+    #[test]
+    fn the_documented_rule_covers_the_audited_commands() {
+        for sub in ["submit-result", "messages", "approve", "deny", "spawn-team"] {
+            assert!(surface::strip_safe_worker(sub), "`{sub}` lost its globals");
         }
     }
 }

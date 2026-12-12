@@ -173,8 +173,9 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
         }
         "prune" => cmd_feedback_prune(tail),
         other => Err(format!(
-            "unknown feedback subcommand `{}`\n\n  mx feedback report|list|prune|path",
-            util::display_safe(other, false)
+            "unknown feedback subcommand `{}`{}\n\n  mx feedback report|list|prune|path",
+            util::display_safe(other, false),
+            crate::commands::subcommand_suggestion("feedback", other)
         )),
     }
 }
