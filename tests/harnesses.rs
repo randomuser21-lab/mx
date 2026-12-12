@@ -74,6 +74,12 @@ const SPAWNABLE: &[Expect] = &[
         retypes: false,
     },
     Expect {
+        name: "freebuff",
+        delivery: Delivery::Keys,
+        resume_continue: true,
+        retypes: false,
+    },
+    Expect {
         name: "opencode",
         delivery: Delivery::Argv,
         resume_continue: false,
@@ -90,6 +96,7 @@ const SPAWNABLE: &[Expect] = &[
 const ALL: &[&str] = &[
     "claude",
     "codex",
+    "freebuff",
     "omp",
     "pi",
     "freepi",
@@ -308,6 +315,11 @@ fn freepi_spawns_resumes_and_reinstalls() {
 #[test]
 fn opencode_spawns_resumes_and_reinstalls() {
     check_spawnable(expect("opencode"));
+}
+
+#[test]
+fn freebuff_spawns_resumes_and_reinstalls() {
+    check_spawnable(expect("freebuff"));
 }
 
 #[test]

@@ -115,6 +115,54 @@ pub(crate) fn capability_rule_lines() -> Vec<String> {
     ]
 }
 
+/// Width the harness list wraps at. The other bullets in this block sit within
+/// 69–74 columns; wrapping the list here keeps it in the same measure and, with
+/// the built-ins the registry ships today, breaks after `or` as the hand-written
+/// line did.
+const CLI_LINE_WIDTH: usize = 68;
+
+/// `- HARNESS is <registry>; NAME is a short role name.`, wrapped at
+/// [`CLI_LINE_WIDTH`] with a two-space continuation indent.
+///
+/// The names come from `crate::harness::builtin_names()` so that adding or
+/// removing a built-in moves this line with it: a second hand-written list is
+/// exactly what let the brief advertise a harness mx no longer ships.
+fn harness_line() -> Vec<String> {
+    let names = crate::harness::builtin_names();
+    let names = match names.rsplit_once(", ") {
+        Some((head, last)) => format!("{head} or {last}"),
+        // A one-harness build has no comma to turn into `or`.
+        None => names,
+    };
+    wrap_words(
+        &format!("- HARNESS is {names}; NAME is a short role name."),
+        CLI_LINE_WIDTH,
+    )
+}
+
+/// Greedy word wrap: a continuation line is indented by two spaces. A single
+/// word longer than `width` gets its own line rather than being cut.
+fn wrap_words(sentence: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in sentence.split(' ').filter(|w| !w.is_empty()) {
+        let fits = current.chars().count() + 1 + word.chars().count() <= width;
+        if current.is_empty() {
+            current.push_str(word);
+        } else if fits {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(current);
+            current = format!("  {word}");
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 /// How to start a worker from a shell, for a reader that may not have the mx
 /// tools wired at all.
 pub(crate) fn capability_cli_lines() -> Vec<String> {
@@ -130,23 +178,23 @@ pub(crate) fn capability_cli_lines() -> Vec<String> {
             .map(|v| format!("mx {}", v.path))
             .unwrap_or_default()
     };
-    vec![
+    let mut lines = vec![
         "- Start one with:".to_string(),
         format!("    {}", example("worker spawn")),
-        "- HARNESS is claude, codex, pi, omp, freepi, opencode or".to_string(),
-        "  unharnessed; NAME is a short role name.".to_string(),
-        "- Add `--mx-tools parent-only` to let it answer you and nothing else.".to_string(),
-        format!(
-            "- Watch them with `{} --json` and block with `{}`;",
-            command("worker list"),
-            command("worker wait"),
-        ),
-        format!(
-            "  a worker finishes with `{} --summary ...`, and you read the line",
-            command("worker submit-result"),
-        ),
-        format!("  with `{} NAME`.", command("worker inbox")),
-    ]
+    ];
+    lines.extend(harness_line());
+    lines.push("- Add `--mx-tools parent-only` to let it answer you and nothing else.".to_string());
+    lines.push(format!(
+        "- Watch them with `{} --json` and block with `{}`;",
+        command("worker list"),
+        command("worker wait"),
+    ));
+    lines.push(format!(
+        "  a worker finishes with `{} --summary ...`, and you read the line",
+        command("worker submit-result"),
+    ));
+    lines.push(format!("  with `{} NAME`.", command("worker inbox")));
+    lines
 }
 
 /// How to call the tools, and how to reach this text: only for surfaces whose

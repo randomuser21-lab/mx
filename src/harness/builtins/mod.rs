@@ -12,6 +12,7 @@
 
 pub(crate) mod claude;
 pub(crate) mod codex;
+pub(crate) mod freebuff;
 pub(crate) mod freepi;
 pub(crate) mod omp;
 pub(crate) mod opencode;
@@ -76,6 +77,7 @@ pub(crate) struct Builtin {
 pub(crate) static BUILTINS: &[&Builtin] = &[
     &claude::BUILTIN,
     &codex::BUILTIN,
+    &freebuff::BUILTIN,
     &omp::BUILTIN,
     &pi::BUILTIN,
     &freepi::BUILTIN,

@@ -1,21 +1,13 @@
-//! Unharnessed discovers `.unharnessed/settings.json` by walking up from the
-//! directory it starts in. It gives a stdio MCP child a *minimal* environment
-//! and forwards only the variables an entry references explicitly, with no
-//! `:-` default, so identity is baked into argv (`--self`, `--parent`,
-//! `--socket`) and the per-worker entry is written into the worker's own
-//! working directory.
+//! Unharnessed: the launch spec and the driver.
 //!
-//! Everything Unharnessed-specific lives here: the launch spec, the driver
-//! (spawn plan, MCP wiring, `mx install`, login check), the per-worker session
-//! directory and the doctor wiring path.
+//! mx registers no MCP server and writes no `.unharnessed/settings.json`
+//! wiring: a worker is controlled through the CLI only. What remains here is
+//! the launch spec, the per-worker session directory the spawn plan creates,
+//! the login check and the `mx install` hook.
 use std::path::{Path, PathBuf};
 
 use crate::harness::ctx::{HarnessCtx, HarnessDriver, LoginCheck, SpawnPlan};
-use crate::mcpconfig::capabilities::TOOL_TIMEOUT_SEC;
-use crate::mcpconfig::common::{identity_args, merge_mcp_server};
 use crate::mcpconfig::install::install_result;
-use crate::mcpconfig::setup::McpSetup;
-use crate::registry::Json;
 
 use super::{Builtin, HarnessSpec};
 
@@ -33,7 +25,11 @@ const SPEC: HarnessSpec = HarnessSpec {
     // driver's spawn plan) with --continue.
     resume_args: &["--continue"],
     model_args: &["--model", "{model}"],
-    models: &["cerebras/inkling-2-small"],
+    // Fallback only: shown when `models_command` below fails. These three ids
+    // are what `unharnessed model list` really printed on this machine with
+    // unharnessed 0.9.12+8ddbab9d2 (checked 2026-12-12); the live list is
+    // always preferred when the command works.
+    models: &["Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "ovh:Qwen3.8-27B"],
     // `unharnessed model list` prints a fixed-width table; the model name is
     // the second column, after the header.
     models_command: &["unharnessed", "model", "list"],
@@ -46,13 +42,8 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &["un-harnessed", "un_harnessed"],
     driver: &Driver,
-    wiring_path: Some(wiring_path),
+    wiring_path: None,
 };
-
-/// Unharnessed's persistent wiring is the project `.unharnessed/settings.json`.
-fn wiring_path(root: &Path) -> (&'static str, PathBuf) {
-    ("project", root.join(".unharnessed").join("settings.json"))
-}
 
 /// Directory holding one worker's Unharnessed conversations, keyed by its tmux
 /// session name. Unharnessed otherwise stores every conversation of a project in
@@ -83,31 +74,10 @@ impl HarnessDriver for Driver {
         })
     }
 
-    fn setup_mcp(&self, ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
-        let file = ctx.dir.join(".unharnessed").join("settings.json");
-        let args = identity_args(ctx.root, ctx.worker, ctx.parent, ctx.socket);
-        let entry = unharnessed_mcp_entry(&HarnessCtx::mx(), &args);
-        let path = merge_mcp_server(&file, false, entry)?;
-        Ok(McpSetup {
-            args: vec![],
-            files: vec![path],
-        })
-    }
-
     fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        // Unharnessed reads project servers from `.unharnessed/settings.json`,
-        // walking up from its start directory. No baked identity: a standalone
-        // session has no worker, and `mx mcp` walks up to the nearest project.
-        let file = root.join(".unharnessed").join("settings.json");
-        let mx = crate::mcpconfig::mx_binary().display().to_string();
-        let args = vec![
-            "mcp".to_string(),
-            "--root".to_string(),
-            root.display().to_string(),
-        ];
-        let entry = unharnessed_mcp_entry(&mx, &args);
-        let path = merge_mcp_server(&file, false, entry)?;
-        install_result(root, vec![path], "AGENTS.md")
+        // The project instruction block and nothing else: no server entry is
+        // written, so a worker exposes no mx tools.
+        install_result(root, vec![], "AGENTS.md")
     }
 
     fn login_check(&self) -> Option<LoginCheck> {
@@ -125,51 +95,4 @@ pub(crate) fn unharnessed_agent_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| crate::util::home_dir().map(|home| home.join(".unharnessed")))
         .unwrap_or_else(|| PathBuf::from(".unharnessed"))
-}
-
-/// Unharnessed's `mx` entry. Identity is baked into argv (`--self`,
-/// `--parent`, `--socket`), exactly as Claude does.
-///
-/// The timeout is explicit (HA-05): Unharnessed's stdio server shape
-/// carries an optional `callTimeoutMs` (milliseconds), and leaving it
-/// out - as this entry used to - abandons the bound to the harness's
-/// own default, which need not outlive the longest `wait_workers`
-/// request `TOOL_TIMEOUT_SEC` is sized for, as Claude's per-worker
-/// file sets explicitly. Unknown fields are ignored by its settings
-/// parser, so the explicit value is safe on a version without the field.
-pub(crate) fn unharnessed_mcp_entry(mx: &str, args: &[String]) -> Json {
-    Json::Object(vec![
-        ("type".into(), Json::String("stdio".into())),
-        ("command".into(), Json::String(mx.to_string())),
-        (
-            "args".into(),
-            Json::Array(args.iter().map(|a| Json::String(a.clone())).collect()),
-        ),
-        (
-            "callTimeoutMs".into(),
-            Json::Number((TOOL_TIMEOUT_SEC * 1000).to_string()),
-        ),
-    ])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unharnessed_entry_carries_an_explicit_call_timeout() {
-        let entry = unharnessed_mcp_entry(
-            "/opt/mx",
-            &["mcp".to_string(), "--root".to_string(), "/proj".to_string()],
-        );
-        let fields = entry.as_object().expect("entry is an object");
-        let get = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v);
-        assert_eq!(get("type").and_then(Json::as_str), Some("stdio"));
-        assert_eq!(get("command").and_then(Json::as_str), Some("/opt/mx"));
-        assert_eq!(
-            get("callTimeoutMs").and_then(Json::as_u64),
-            Some(TOOL_TIMEOUT_SEC * 1000),
-            "the entry must bound calls explicitly, not inherit a default: {fields:?}"
-        );
-    }
 }
