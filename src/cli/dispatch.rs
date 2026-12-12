@@ -159,6 +159,16 @@ fn dispatch_before_config(
         // machine or attach to a foreign session through it.
         "master" => {
             enforce_worker_policy(root, "master", &rest[1..])?;
+            // Strict tail: `master` takes options only, so a positional token is
+            // a usage mistake. `master::run` names an unknown *option* itself
+            // but ignores a bare word, which used to fall through to the
+            // interactive screen as if the invocation had been clean.
+            if let Some(extra) = rest[1..].iter().find(|a| !a.starts_with('-')) {
+                return Err(format!(
+                    "unexpected argument `{}`\n\n  usage: mx master [--list] [--json]",
+                    util::display_safe(extra, false)
+                ));
+            }
             Ok(Some(master::run(&rest[1..])?))
         }
         "install" => {

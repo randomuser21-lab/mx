@@ -165,6 +165,15 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
             Ok(0)
         }
         "path" => {
+            // Strict tail: `path` takes no argument, so an extra token is a
+            // typo to name rather than something to swallow while the command
+            // prints the path as if the invocation had been clean.
+            if let Some(extra) = tail.first() {
+                return Err(format!(
+                    "unexpected argument `{}`\n\n  usage: mx feedback path",
+                    util::display_safe(extra, false)
+                ));
+            }
             println!(
                 "{}",
                 util::display_safe(&crate::feedback::path().display().to_string(), false)
