@@ -65,12 +65,24 @@ pub(crate) fn read_record(path: &Path) -> Result<Worker, String> {
 /// and are a few hundred bytes, so anything larger is hostile or corrupt.
 const MAX_RECORD_BYTES: u64 = 1 << 20;
 
-/// `O_NOFOLLOW` (asm-generic value, `00400000`) and `O_NONBLOCK`
-/// (`00004000`), as in the status-channel reader: spelled here because the
-/// crate stays zero-dependency (no `libc`). `O_NONBLOCK` only keeps the
-/// open of something like a FIFO from blocking before the `fstat` below can
-/// refuse it; it has no effect on reads from a regular file.
+/// `O_NOFOLLOW` and `O_NONBLOCK` (`00004000` on every architecture mx
+/// supports), as in the status-channel reader: spelled here because the crate
+/// stays zero-dependency (no `libc`). `O_NONBLOCK` only keeps the open of
+/// something like a FIFO from blocking before the `fstat` below can refuse it;
+/// it has no effect on reads from a regular file.
+///
+/// `O_NOFOLLOW` is **not** one number: x86 and x86_64 use `00400000`, while the
+/// asm-generic architectures (aarch64, arm, powerpc, riscv, s390x,
+/// loongarch64) use `00100000` — where `00400000` means `O_DIRECTORY` instead.
+/// The single x86 literal this used to carry made the symlink guard a silent
+/// no-op on every aarch64 machine: a record swapped for a symlink was followed
+/// (the registry test `a_symlinked_record_is_refused_without_following_it`
+/// fails there for exactly this reason). Exotic layouts (mips, sparc, alpha)
+/// differ again and are not covered.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW: i32 = 0o100_000;
 const O_NONBLOCK: i32 = 0o4_000;
 
 /// Keys this build understands, including the schema `version`. A repeated
