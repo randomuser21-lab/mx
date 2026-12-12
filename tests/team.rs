@@ -639,11 +639,26 @@ fn spawn_team_reapplies_the_scrollback_cap_per_session() {
     .unwrap();
     let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
     assert!(ok, "{err}");
+    // The exact chained argv is the contract (src/tmux/session.rs
+    // `limit_scrollback`): one fork per spawn, both options riding it.
+    let logged = p.logged();
+    let cap_lines = logged
+        .lines()
+        .filter(|l| l.contains("set-option -g history-limit"))
+        .count();
     assert_eq!(
-        p.logged().matches("set-option -g history-limit").count(),
-        3,
-        "the cap must ride every spawn, not once per socket: {}",
-        p.logged()
+        cap_lines, 3,
+        "the cap must ride every spawn, not once per socket: {logged}"
+    );
+    assert!(
+        logged
+            .lines()
+            .filter(|l| l.contains("set-option -g history-limit"))
+            .all(|l| {
+                l.contains("set-option -g history-limit 2000")
+                    && l.contains("set-option -g status-interval 0")
+            }),
+        "the cap rides the exact two-option chain: {logged}"
     );
 }
 

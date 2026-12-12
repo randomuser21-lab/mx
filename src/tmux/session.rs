@@ -1,6 +1,27 @@
 use super::escape_status_text;
-use super::run::stderr_of;
+use super::run::{stderr_of, tmux_error};
 use super::Tmux;
+
+/// One tmux session-name check, shared by every caller that builds an
+/// exact-match target (`=name`, `=name:`) from untrusted text. Valid names
+/// are non-empty and carry no tmux separator or wildcard (`: . , % ;` are
+/// targets, windows, format separators or escapes), no space and no control
+/// character; project slugs (`[A-Za-z0-9-]`) always pass. This validates the
+/// NAME only: a full target (`=name:`) and a pane id (`%N`) are legitimate
+/// targets of their own and never reach this.
+pub(super) fn valid_session_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| matches!(c, ':' | '.' | ',' | '%' | ';' | ' ') || c.is_control())
+}
+
+/// Escape a `;` in a tmux key token (`bind-key` key, `send-keys` key name)
+/// as `\;`: a bare `;` is the command separator, and even `C-;` is split
+/// into the unknown key `C-`. Shared by `return_key_argv` and `send_key`.
+pub(super) fn escape_return_key(key: &str) -> String {
+    key.replace(';', "\\;")
+}
 
 impl Tmux {
     /// Boolean session probe, retained only where "error = absent" is the
@@ -61,12 +82,15 @@ impl Tmux {
     }
 
     /// True when a whole-server listing legitimately found nothing: no
-    /// server running, no sessions on it, or the socket file a reboot
-    /// removed. Any other listing failure stays an unknown state, never an
-    /// empty snapshot.
+    /// server running, no sessions on it, a socket file a reboot removed,
+    /// or the connection the server would have answered refused (the fake
+    /// tmux's dead-server answer, and a real one while tmux restarts).
+    /// Any other listing failure stays an unknown state, never an empty
+    /// snapshot.
     pub(super) fn server_absent_text(lower: &str) -> bool {
         lower.contains("no server running")
             || lower.contains("no sessions")
+            || lower.contains("connection refused")
             || Self::socket_gone_text(lower)
     }
 
@@ -81,37 +105,48 @@ impl Tmux {
     /// remain-on-exit, the session survives its harness; this is what callers
     /// need to decide whether to send or attach.
     ///
-    /// Boolean form retained (TM-03) for the send/attach guards outside this
-    /// module (`worker/status.rs`, `mcp/messaging.rs`, `dashboard/actions.rs`,
-    /// `commands/lifecycle.rs`): a transport failure refuses the send or
-    /// attach exactly like a dead pane does, so the decision - do not act -
-    /// is the same either way; only the error text would improve. Those
-    /// callers are not migrated yet; `session_live_state` is the variant for
-    /// a caller whose decision changes on a transport error.
+    /// Best-effort (TM-03): a transport failure refuses the send or attach
+    /// exactly like a dead pane does, so the decision - do not act - is the
+    /// same either way; only the error text would improve. Classification is
+    /// inlined from the old `session_live_state` (no external caller of the
+    /// `Result` form was left): success answers whether any pane is alive, a
+    /// recognized absent session/server or pane is a real `false`, and any
+    /// other failure stays `false` rather than being read as a dead pane.
     pub(crate) fn session_live(&self, name: &str) -> bool {
-        matches!(self.session_live_state(name), Ok(true))
-    }
-
-    /// `session_live` with transport failures reported instead of read as a
-    /// dead pane: a wedged or unreachable server is unknown, not a harness
-    /// that exited. A recognized absent session/server is `Ok(false)`.
-    pub(crate) fn session_live_state(&self, name: &str) -> Result<bool, String> {
         let target = format!("={name}:");
-        let out = self.run(["list-panes", "-t", &target, "-F", "#{pane_dead}"])?;
+        let Ok(out) = self.run(["list-panes", "-t", &target, "-F", "#{pane_dead}"]) else {
+            return false;
+        };
         Self::classify_live_probe(
             out.status.success(),
             &String::from_utf8_lossy(&out.stdout),
             &stderr_of(&out),
-        )
+        ) == Ok(true)
     }
 
     /// Classify one `list-panes -F #{pane_dead}` result: success answers
     /// whether any pane is alive, a recognized absent session/server is
     /// `Ok(false)`, and any other failure is an `Err` the caller must not
-    /// read as a dead pane.
+    /// read as a dead pane. A successful probe with no answer at all is an
+    /// unknown state (`Err`), never a verdict.
     fn classify_live_probe(success: bool, stdout: &str, err: &str) -> Result<bool, String> {
         if success {
-            return Ok(stdout.lines().any(|l| l.trim() == "0"));
+            let mut saw_any = false;
+            for line in stdout.lines() {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                saw_any = true;
+                if l == "0" {
+                    return Ok(true);
+                }
+            }
+            return if saw_any {
+                Ok(false)
+            } else {
+                Err("tmux list-panes answered nothing".to_string())
+            };
         }
         let lower = err.to_lowercase();
         if Self::session_absent_text(&lower) || lower.contains("can't find pane") {
@@ -128,6 +163,9 @@ impl Tmux {
         command: &str,
         envs: &[(String, String)],
     ) -> Result<(), String> {
+        if let Err(e) = Self::checked_session_name(name) {
+            return Err(e);
+        }
         // The scrollback cap must land before the first pane exists: tmux
         // reads `history-limit` when a pane is created, so a later call leaves
         // that pane at the server default (50000 lines, or whatever the
@@ -138,7 +176,7 @@ impl Tmux {
         // exits immediately destroys the session before options are applied.
         let out = self.run(["new-session", "-d", "-s", name, "-c", dir])?;
         if !out.status.success() {
-            return Err(stderr_of(&out));
+            return Err(tmux_error("new-session", &out));
         }
         let target = format!("={name}:");
         let session_target = format!("={name}");
@@ -169,7 +207,7 @@ impl Tmux {
         }
         let out = self.run(&setup)?;
         if !out.status.success() {
-            let _ = self.run(["kill-session", "-t", &session_target]);
+            self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_target]);
             return Err(format!(
                 "cannot configure session options: {}",
                 crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
@@ -178,26 +216,27 @@ impl Tmux {
         if !command.trim().is_empty() {
             let out = self.run(["respawn-pane", "-k", "-t", &target, "-c", dir, command])?;
             if !out.status.success() {
-                let _ = self.run(["kill-session", "-t", &session_target]);
-                return Err(stderr_of(&out));
+                self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_target]);
+                return Err(tmux_error("respawn-pane", &out));
             }
             // remain-on-exit needs a few milliseconds to take effect, and a
             // harness that fails instantly still shows pane_dead=0 on the very
             // first sample. Observe a short minimum window before trusting a
             // live reading, otherwise a missing binary looks like a success.
+            // A probe that fails to run at all is an unknown state, never a
+            // live reading: two failed probes fall through to the
+            // `has-session` check below instead of reporting `running`.
             let mut dead = false;
-            // A successful `list-panes -t =NAME:` already proves the session
-            // outlived its harness, so the closing `session_state` probe is
-            // only needed when every probe in the loop failed.
             let mut observed = false;
             for attempt in 0..2 {
                 if let Ok(status) = self.run(["list-panes", "-t", &target, "-F", "#{pane_dead}"]) {
-                    if status.status.success() {
+                    if let Ok(live) = Self::classify_live_probe(
+                        status.status.success(),
+                        &String::from_utf8_lossy(&status.stdout),
+                        &stderr_of(&status),
+                    ) {
                         observed = true;
-                        let sample_dead = String::from_utf8_lossy(&status.stdout)
-                            .lines()
-                            .any(|line| line.trim() == "1");
-                        if sample_dead {
+                        if !live {
                             dead = true;
                             break;
                         }
@@ -212,8 +251,11 @@ impl Tmux {
                 }
             }
             if dead {
-                let output = self.capture(name, 40).unwrap_or_default();
-                let _ = self.run(["kill-session", "-t", &session_target]);
+                let output = self.capture(name, 40).unwrap_or_else(|e| {
+                    crate::log::warning("capture", &format!("final pane capture failed: {e}"));
+                    String::new()
+                });
+                self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_target]);
                 return Err(format!(
                     "harness exited immediately in `{}`{}{}",
                     crate::util::display_safe(name, false),
@@ -232,7 +274,9 @@ impl Tmux {
         // TM-03: a transport failure here is not proof the harness exited.
         // `session_state` distinguishes a genuinely absent session (the
         // harness died with its session) from a server mx cannot reach, and
-        // only the former is reported as an immediate exit.
+        // only the former is reported as an immediate exit. `Ok(true)` is the
+        // session existing at all; the liveness of the panes was already
+        // decided by the probes above.
         match self.session_state(name) {
             Ok(true) => Ok(()),
             Ok(false) => Err(format!(
@@ -254,7 +298,7 @@ impl Tmux {
     /// resident set, 10-25x what mx can ever display. The dashboard previews
     /// at most `PREVIEW_CAPTURE_LINES` lines, so a far smaller history keeps
     /// everything mx shows. A tmux that rejects the option keeps its default;
-    /// the failure is deliberately ignored.
+    /// the spawn still proceeds, but the failure is logged, not silent.
     ///
     /// Both options are server-wide, so this runs on *every* spawn instead of
     /// once per socket. A per-socket "already set" flag outlives the server it
@@ -265,7 +309,9 @@ impl Tmux {
     /// -g` ride a single tmux invocation (commands separated by a bare `;`, the
     /// rule `new_session` already uses) instead of two forks.
     fn limit_scrollback(&self) {
-        let _ = self.run([
+        // `run` only errors on the transport; an option tmux refuses comes
+        // back as a non-zero `Output`, which `set-option` rejects land in.
+        match self.run([
             "set-option",
             "-g",
             "history-limit",
@@ -282,19 +328,42 @@ impl Tmux {
             // session the moment no client is attached, which is every mx
             // worker.
             "0",
-        ]);
+        ]) {
+            Err(e) => crate::log::warning("tmux", &e),
+            Ok(out) if !out.status.success() => {
+                crate::log::warning("tmux", &tmux_error("set-option", &out))
+            }
+            Ok(_) => {}
+        }
     }
 
-    /// Escape a return key for tmux's command parser. A bare `;` in the
-    /// `bind-key` argv is read as a command separator, not as the key: on
-    /// tmux 3.8 `bind-key -T prefix ';' run-shell ...` fails with "too few
-    /// arguments" and binds nothing, and even `C-;` is split into the
-    /// unknown key `C-`. `\;` is the literal key in both shapes. Config
-    /// loading refuses `;` outright; this keeps any other caller (the
-    /// dashboard binds through the same helper) from ever handing tmux a
-    /// separator as a key.
-    fn escape_return_key(key: &str) -> String {
-        key.replace(';', "\\;")
+    /// A best-effort cleanup tmux call: a failure is logged, never fatal.
+    /// `let _ =` dropped the error on the floor; a session or buffer that
+    /// survived a cleanup is exactly the residue an operator needs to know
+    /// about.
+    fn cleanup_quietly<I, S>(&self, op: &str, args: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        if let Err(e) = self.run(args) {
+            crate::log::warning("tmux", &format!("{op} failed: {e}"));
+        }
+    }
+
+    /// Escape a return key for tmux's command parser. A bare `;` in a tmux
+    /// argv is read as a command separator, not as data: on tmux 3.8
+    /// `bind-key -T prefix ';' run-shell ...` fails with "too few arguments"
+    /// and binds nothing, and even `C-;` is split into the unknown key `C-`
+    /// (a `--` before the key does not help: tmux's argv parser still splits
+    /// on the bare `;`; probed on tmux 3.8). `\;` is the literal key in both
+    /// shapes. Config loading refuses `;` outright; this keeps any other
+    /// caller (the dashboard binds through the same helper, and `send_key`
+    /// names through `escape_key_name`) from ever handing tmux a separator
+    /// as a key. Thin wrapper over the module-level [`escape_return_key`]
+    /// so every existing `Self::`-free call site keeps resolving.
+    pub(super) fn escape_return_key(key: &str) -> String {
+        escape_return_key(key)
     }
 
     /// Escape a trailing `;` in a tmux command word so the parser stores it
@@ -308,10 +377,32 @@ impl Tmux {
     /// literal data (`a;b`, `a; b` store verbatim), so only the final
     /// character is escaped - escaping every `;` would store stray
     /// backslashes mid-word.
+    ///
+    /// A trailing backslash (`--task 'write \'`) needs no doubling: tmux's
+    /// argv unescaper turns a word ending in `;` into `prefix\<BS>;` ->
+    /// `prefix` + `;` by flipping that last character, so the inserted `\`
+    /// is consumed by the same rule whatever precedes it (`a\` stays `a\`,
+    /// `a\;` stays `a\;` - probed on tmux 3.8, `cmd_parse_from_arguments`).
+    /// Doubling would instead corrupt a value that already ends in a
+    /// backslash.
     fn escape_trailing_semicolon(value: &str) -> String {
         match value.strip_suffix(';') {
             Some(prefix) => format!("{prefix}\\;"),
             None => value.to_string(),
+        }
+    }
+
+    /// Validate a session NAME before an exact-match target is built from
+    /// it, so a hostile record name can never split a target or address a
+    /// window instead of a session. Returns the error text for the caller.
+    pub(super) fn checked_session_name(name: &str) -> Result<(), String> {
+        if valid_session_name(name) {
+            Ok(())
+        } else {
+            Err(format!(
+                "invalid tmux session name `{}` (must be non-empty without : . , %% ; or control characters)",
+                crate::util::display_safe(name, false)
+            ))
         }
     }
 
@@ -335,23 +426,36 @@ impl Tmux {
     /// The `bind-key` argv that makes the prefix key jump to the pressing
     /// session's own `@mx_return` target. `run-shell` expands `#{@mx_return}`
     /// at press time (a `switch-client -t` argument does not), and the child
-    /// inherits `TMUX`, so bare `tmux` reaches the right server.
+    /// inherits `TMUX`, so bare `tmux` reaches the right server. The `--`
+    /// ends tmux's option parsing before the key, so a `return_key`
+    /// starting with `-` cannot shift into the flags (tmux 3.8 honours
+    /// `--` for bind-key; a key whose trouble is `;` is separately escaped
+    /// by `escape_return_key`, which `--` does not cover).
     fn return_key_argv(key: &str) -> Vec<String> {
         vec![
             "bind-key".to_string(),
+            "--".to_string(),
             "-T".to_string(),
             "prefix".to_string(),
-            Self::escape_return_key(key),
+            escape_return_key(key),
             "run-shell".to_string(),
             "tmux switch-client -t =#{@mx_return}".to_string(),
         ]
     }
 
-    /// Record one session's return target (best effort).
+    /// Record one session's return target (best effort). The session name
+    /// was already validated by this module's exact-match builders; a failed
+    /// call costs only the return hint and is logged, not silent.
     fn set_return_target(&self, session: &str, orchestrator: &str) {
+        if let Err(e) = Self::checked_session_name(session) {
+            crate::log::warning("tmux", &e);
+            return;
+        }
         let target = format!("={session}:");
         let value = Self::return_target_value(orchestrator);
-        let _ = self.run(["set-option", "-t", &target, "@mx_return", &value]);
+        if let Err(e) = self.run(["set-option", "-t", &target, "@mx_return", &value]) {
+            crate::log::warning("tmux", &e);
+        }
     }
 
     pub(crate) fn bind_return_key(&self, key: &str, orchestrator: &str) -> Result<(), String> {
@@ -362,8 +466,13 @@ impl Tmux {
         // -t =ORCH` would be overwritten by the next spawn and retarget every
         // session on the server. The binding is therefore identical everywhere
         // and reads the pressing session's own `@mx_return` (see
-        // `return_key_argv`); each session's target is set separately. The
-        // dashboard runs inside the orchestrator session, so record it there.
+        // `return_key_argv`); each session's target is set separately.
+        // Recording the target on *this* session is best-effort: without an
+        // attached client tmux answers `#S` with the last session on the
+        // server, so a dashboard started from outside tmux records nothing
+        // (the None arm) and a shared server can pick a neighbour session -
+        // the prefix jump then keeps its previous target until the next
+        // successful recording.
         if let Some(current) = self.current_session() {
             self.set_return_target(&current, orchestrator);
         }
@@ -371,7 +480,7 @@ impl Tmux {
         if out.status.success() {
             Ok(())
         } else {
-            Err(stderr_of(&out))
+            Err(tmux_error("bind-key", &out))
         }
     }
 
@@ -386,23 +495,32 @@ impl Tmux {
         if out.status.success() {
             Ok(())
         } else {
-            Err(stderr_of(&out))
+            Err(tmux_error("switch-client", &out))
         }
     }
 
     pub(crate) fn attach(&self, session: &str) -> Result<(), String> {
+        if let Err(e) = Self::checked_session_name(session) {
+            return Err(e);
+        }
         let target = format!("={session}");
-        let status = self
+        // `.output()` instead of `.status()`: stderr is where tmux explains
+        // a refused attach ("can't find session", a server gone mid-attach),
+        // and the old form dropped it, leaving a bare exit code.
+        let out = self
             .base()
             .args(["attach-session", "-t", &target])
-            .status()
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::piped())
+            .output()
             .map_err(|e| {
                 format!(
                     "cannot attach to tmux: {}",
                     crate::util::display_safe(&e.to_string(), false)
                 )
             })?;
-        if status.success() {
+        if out.status.success() {
             return Ok(());
         }
         // Attaching to a session that ends or is killed returns non-zero. That
@@ -411,9 +529,14 @@ impl Tmux {
         // server from masquerading as that normal leave.
         match self.session_state(session) {
             Ok(false) => Ok(()),
-            Ok(true) => Err(format!("tmux attach exited with {status}")),
+            Ok(true) => Err(format!(
+                "tmux attach exited with {}: {}",
+                out.status,
+                tmux_error("attach-session", &out)
+            )),
             Err(e) => Err(format!(
-                "tmux attach exited with {status}; cannot check tmux session `{}`: {}",
+                "tmux attach exited with {}; cannot check tmux session `{}`: {}",
+                out.status,
                 crate::util::display_safe(session, false),
                 crate::util::display_safe(&e, false)
             )),
@@ -421,12 +544,15 @@ impl Tmux {
     }
 
     pub(crate) fn kill_session(&self, session: &str) -> Result<(), String> {
+        if let Err(e) = Self::checked_session_name(session) {
+            return Err(e);
+        }
         let target = format!("={session}");
         let out = self.run(["kill-session", "-t", &target])?;
         if out.status.success() || matches!(self.session_state(session), Ok(false)) {
             Ok(())
         } else {
-            Err(stderr_of(&out))
+            Err(tmux_error("kill-session", &out))
         }
     }
 
@@ -469,7 +595,7 @@ impl Tmux {
         if out.status.success() {
             Ok(())
         } else {
-            Err(stderr_of(&out))
+            Err(tmux_error("configure session", &out))
         }
     }
 
@@ -530,6 +656,7 @@ impl Tmux {
 
 #[cfg(test)]
 mod tests {
+    use super::escape_return_key;
     use super::Tmux;
 
     #[test]
@@ -538,6 +665,7 @@ mod tests {
             Tmux::return_key_argv("O"),
             [
                 "bind-key",
+                "--",
                 "-T",
                 "prefix",
                 "O",
@@ -545,7 +673,7 @@ mod tests {
                 "tmux switch-client -t =#{@mx_return}",
             ]
         );
-        assert_eq!(Tmux::escape_return_key("C-o"), "C-o");
+        assert_eq!(escape_return_key("C-o"), "C-o");
     }
 
     /// TM-01 (BASE-02 probe, tmux 3.8): a bare `;` key token is a tmux
@@ -553,14 +681,45 @@ mod tests {
     /// (and as `C-\;` inside a modified key), never as a bare `;` element.
     #[test]
     fn return_key_argv_escapes_the_tmux_command_separator() {
-        assert_eq!(Tmux::escape_return_key(";"), "\\;");
-        assert_eq!(Tmux::escape_return_key("C-;"), "C-\\;");
+        assert_eq!(escape_return_key(";"), "\\;");
+        assert_eq!(escape_return_key("C-;"), "C-\\;");
         let argv = Tmux::return_key_argv(";");
-        assert_eq!(argv[3], "\\;");
+        assert_eq!(argv[1], "--", "the key must sit after an end-of-options");
+        assert_eq!(argv[4], "\\;");
         assert!(
             !argv.iter().any(|arg| arg == ";"),
             "a bare separator survived: {argv:?}"
         );
+    }
+
+    /// A `return_key` starting with `-` must not shift into bind-key's
+    /// flags: the argv carries `--` before the key.
+    #[test]
+    fn return_key_argv_protects_a_key_starting_with_a_dash() {
+        let argv = Tmux::return_key_argv("-x");
+        assert_eq!(argv[4], "-x");
+        assert_eq!(argv[1], "--");
+        assert_eq!(escape_return_key("-x"), "-x");
+    }
+
+    /// Session-name validation: project slugs always pass, tmux separators
+    /// and wildcards never do. This validates the NAME only - `=name:` and
+    /// `%N` targets are built by the callers, never passed here.
+    #[test]
+    fn checked_session_name_refuses_separators_and_controls() {
+        assert_eq!(Tmux::checked_session_name("mx-w"), Ok(()));
+        assert_eq!(Tmux::checked_session_name("worker-1"), Ok(()));
+        assert!(Tmux::checked_session_name("mx-w:0").is_err(), ":");
+        assert!(Tmux::checked_session_name("mx.w").is_err(), ".");
+        assert!(Tmux::checked_session_name("mx,w").is_err(), ",");
+        assert!(Tmux::checked_session_name("mx%w").is_err(), "%");
+        assert!(Tmux::checked_session_name("mx;w").is_err(), ";");
+        assert!(Tmux::checked_session_name("mx\tw").is_err(), "control");
+        assert!(Tmux::checked_session_name("").is_err(), "empty");
+        for bad in ["mx w", "a:b", "%0"] {
+            assert!(Tmux::checked_session_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(crate::tmux::session::valid_session_name("w-1_x"));
     }
 
     /// TM-01 (BASE-02 probe): the orchestrator name is expanded into a
@@ -587,7 +746,10 @@ mod tests {
     /// TM-03 (probed on tmux 3.8): only a word-final `;` is syntax - a bare
     /// `;` element, or a word ending in `;`, loses it to the separator -
     /// and `\;` at the end is stored as a literal `;`. Mid-word `;` is
-    /// already literal data and must stay untouched.
+    /// already literal data and must stay untouched. A trailing backslash
+    /// stays exactly one backslash: tmux's argv unescaper flips only the
+    /// final character before a word-final `;`, so the inserted `\` is
+    /// consumed on every value and doubling would corrupt `a\;` into `a\\;`.
     #[test]
     fn trailing_semicolon_is_escaped_only_at_the_end_of_a_word() {
         assert_eq!(Tmux::escape_trailing_semicolon(";"), "\\;");
@@ -601,6 +763,13 @@ mod tests {
         assert_eq!(Tmux::escape_trailing_semicolon("a; b"), "a; b");
         assert_eq!(Tmux::escape_trailing_semicolon("plain"), "plain");
         assert_eq!(Tmux::escape_trailing_semicolon(""), "");
+        // `--task 'write \'`: the trailing backslash must not be doubled.
+        // tmux unescapes `write \` + `;` round-trips and `write \` + `\;`
+        // back to `write \` either way (probed on tmux 3.8).
+        assert_eq!(Tmux::escape_trailing_semicolon("write \\"), "write \\");
+        // `a\;` ends in the separator, so the `;` is escaped and the
+        // pre-existing backslash rides along as data: `a\` + `\;`.
+        assert_eq!(Tmux::escape_trailing_semicolon("a\\;"), "a\\\\;");
     }
 
     /// TM-03: the ordinary chained argv is unchanged - same commands, same
@@ -616,7 +785,7 @@ mod tests {
         let expected: Vec<String> = [
             "set-option", "-t", "=mx-w:", "status-right", "hint", ";",
             "set-option", "-t", "=mx-w:", "@mx_return", "work", ";",
-            "bind-key", "-T", "prefix", "O", "run-shell",
+            "bind-key", "--", "-T", "prefix", "O", "run-shell",
             "tmux switch-client -t =#{@mx_return}", ";",
             "set-option", "-w", "-t", "=mx-w:", "extended-keys", "on",
         ]
@@ -637,7 +806,7 @@ mod tests {
         let expected: Vec<String> = [
             "set-option", "-t", "=mx-w:", "status-right", "\\;", ";",
             "set-option", "-t", "=mx-w:", "@mx_return", "';'", ";",
-            "bind-key", "-T", "prefix", "\\;", "run-shell",
+            "bind-key", "--", "-T", "prefix", "\\;", "run-shell",
             "tmux switch-client -t =#{@mx_return}",
         ]
         .iter()
@@ -696,12 +865,27 @@ mod tests {
         assert_eq!(err, "error connecting to server");
     }
 
+    /// A whole-server listing treats "connection refused" the same way
+    /// `session_absent_text` does: the server is not answering, so nothing
+    /// exists to list.
+    #[test]
+    fn server_absent_text_reads_connection_refused_as_absent() {
+        assert!(Tmux::server_absent_text("connection refused"));
+        assert!(Tmux::server_absent_text(
+            "no server running on /tmp/tmux-1000/mx"
+        ));
+        assert!(!Tmux::server_absent_text("error connecting to server"));
+    }
+
     /// TM-03: `list-panes` liveness classification makes the same
     /// distinction - a transport failure is an error, never a dead pane.
     #[test]
     fn live_probe_distinguishes_a_dead_server_from_a_dead_pane() {
         assert_eq!(Tmux::classify_live_probe(true, "0\n", ""), Ok(true));
         assert_eq!(Tmux::classify_live_probe(true, "1\n1\n", ""), Ok(false));
+        // A success with no answer at all is an unknown state, not a verdict.
+        assert!(Tmux::classify_live_probe(true, "", "").is_err());
+        assert!(Tmux::classify_live_probe(true, "\n", "").is_err());
         assert_eq!(
             Tmux::classify_live_probe(false, "", "can't find session: mx-x"),
             Ok(false)

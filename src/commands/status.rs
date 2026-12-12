@@ -30,7 +30,13 @@ fn print_status(root: &Path, name: &str) -> Result<i32, String> {
     // The same config `list` reads: a Prime harness's real state lives in the
     // daemon roster, and a broken config must not hide the record.
     let cfg = Config::load(root).ok();
-    let _ = refresh_statuses(root, cfg.as_ref(), &mut workers, false);
+    // A tmux failure degrades the line, it does not fail it: the refresh
+    // already synthesizes `exited`/unknown from what it could see, and the
+    // warning is printed and logged rather than dropped.
+    let (warning, _) = refresh_statuses(root, cfg.as_ref(), &mut workers, false);
+    if let Some(warning) = warning {
+        crate::log::warning("status", &warning);
+    }
     let worker = &workers[0];
     let mut line = format!(
         "{} {} ({} old), harness {}",

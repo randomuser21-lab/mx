@@ -5,8 +5,8 @@ use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
 
-/// Per-socket pane liveness snapshot: socket -> session -> is-alive.
-type PaneSnapshot = std::collections::HashMap<String, std::collections::HashMap<Box<str>, Pane>>;
+/// Per-socket pane liveness snapshot: socket -> (session, pane id) -> pane.
+type PaneSnapshot = std::collections::HashMap<String, std::collections::HashMap<(String, String), Pane>>;
 /// Full refresh result: warning, per-worker activity, and the pane snapshot.
 type RefreshFull = (
     Option<String>,
@@ -76,15 +76,18 @@ pub(crate) fn refresh_statuses_full(
             }
         }
     }
-    // Session -> pane, per server. One map replaces the old present/live
-    // pair and carries the activity stamp the liveness rules need, so the
-    // per-worker pass below is a hash hit instead of a rescan.
-    let mut panes: HashMap<String, HashMap<Box<str>, Pane>> = HashMap::new();
+    // Session + pane id -> pane, per server. The key carries the pane's
+    // stable tmux id (`%N`) so two rows sharing a session name — a
+    // respawn that landed inside this snapshot, which a session-only key
+    // would let silently overwrite — are distinct entries, and an
+    // id-less listing (an older tmux, an omitted column) still keys, by
+    // its empty id, exactly as the session-only map did before.
+    let mut panes: HashMap<String, HashMap<(String, String), Pane>> = HashMap::new();
     for (socket, listed) in panes_by_socket {
         let mut by_session = HashMap::with_capacity(listed.len());
         for (session, pane) in listed {
             by_session.insert(
-                session.into(),
+                (session, pane.pane_id.clone()),
                 Pane {
                     alive: !pane.dead,
                     activity: pane.activity,
@@ -98,7 +101,22 @@ pub(crate) fn refresh_statuses_full(
     let now = crate::util::now_secs();
     for worker in workers.iter_mut() {
         let socket = socket_ref(worker);
-        let pane = panes.get(socket).and_then(|by| by.get(&*worker.session));
+        // Lookup stays by session: a worker's record does not carry a pane
+        // id. Session names are unique per server, so one row matches in
+        // practice; if a snapshot ever carries more (defensive), the
+        // freshest activity stamp is the pane that is alive now.
+        let pane = panes.get(socket).and_then(|by| {
+            let mut best: Option<&Pane> = None;
+            for ((session, _), pane) in by {
+                if **session == *worker.session {
+                    best = match best {
+                        Some(prev) if prev.activity >= pane.activity => Some(prev),
+                        _ => Some(pane),
+                    };
+                }
+            }
+            best
+        });
         if unavailable.contains(socket) {
             // An unreachable tmux server is unknown, not exited.
             worker.health = Health::Unknown;
@@ -151,15 +169,19 @@ pub(crate) fn refresh_statuses_full(
 /// without forking `display-message` of its own.
 pub(crate) fn pane_activity(
     workers: &[Worker],
-    panes: &std::collections::HashMap<String, std::collections::HashMap<Box<str>, Pane>>,
+    panes: &std::collections::HashMap<String, std::collections::HashMap<(String, String), Pane>>,
 ) -> std::collections::HashMap<String, u64> {
     let mut activity = std::collections::HashMap::with_capacity(workers.len());
     for worker in workers {
         let socket = socket_ref(worker);
         let Some(stamp) = panes
             .get(socket)
-            .and_then(|by| by.get(&*worker.session))
-            .map(|pane| pane.activity)
+            .and_then(|by| {
+                by.iter()
+                    .filter(|((session, _), _)| **session == *worker.session)
+                    .map(|(_, pane)| pane.activity)
+                    .max()
+            })
         else {
             continue;
         };

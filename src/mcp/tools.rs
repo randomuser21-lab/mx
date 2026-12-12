@@ -234,8 +234,14 @@ impl Server {
         workers.truncate(limit);
         // Same status calculation as `mx worker list --json`. A
         // tmux-only copy reported a Prime worker as exited when its
-        // daemon session was still working.
-        let _ = worker::refresh_statuses(&self.root, Some(&self.cfg), &mut workers, false);
+        // daemon session was still working. The MCP answer carries no
+        // warning field, so a refresh warning is logged where `mx log`
+        // and the next session can find it.
+        let (warning, _) =
+            worker::refresh_statuses(&self.root, Some(&self.cfg), &mut workers, false);
+        if let Some(warning) = warning {
+            crate::log::warning("mcp list_workers", &warning);
+        }
         // Fleet counters over the workers actually returned, after the
         // refresh above mutated their status/health in place. They are
         // labelled `post_refresh_returned` (see `counts_basis` below)
@@ -494,13 +500,18 @@ impl Server {
         }
         // Refresh before reporting: the registry record alone said
         // "running" for a dead or vanished session, so a client
-        // checking isError saw success on a worker that was gone.
-        let _ = worker::refresh_statuses(
+        // checking isError saw success on a worker that was gone. The
+        // tool answer carries no warning field, so the refresh warning
+        // is logged where `mx log` can find it.
+        let (warning, _) = worker::refresh_statuses(
             &self.root,
             Some(&self.cfg),
             std::slice::from_mut(&mut a),
             false,
         );
+        if let Some(warning) = warning {
+            crate::log::warning("mcp read_worker", &warning);
+        }
         // has_session is true for a dead pane too (remain-on-exit),
         // and capturing that pane returns the harness final output.
         let target = crate::worker::tmux_for(&a);

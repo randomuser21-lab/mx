@@ -62,7 +62,13 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
     // approvals or read panes (parity with `list --json`).
     if json {
         let cfg = Config::load(root).ok();
-        let _ = refresh_statuses(root, cfg.as_ref(), std::slice::from_mut(&mut agent), false);
+        // Same as `status`: the refresh is best-effort, its warning is
+        // surfaced, not swallowed.
+        let (warning, _) =
+            refresh_statuses(root, cfg.as_ref(), std::slice::from_mut(&mut agent), false);
+        if let Some(warning) = warning {
+            crate::log::warning("capture", &warning);
+        }
     }
     let target = worker::tmux_for(&agent);
     // remain-on-exit keeps the pane after the harness exits, and that final

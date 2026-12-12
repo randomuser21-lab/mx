@@ -40,7 +40,12 @@ pub(crate) fn settle_any(
             std::thread::sleep(Duration::from_millis(250));
             continue;
         };
-        let _ = refresh_statuses(root, Some(cfg), &mut workers, true);
+        // The wait deadline is the contract here; a refresh warning is
+        // logged where the project log can find it, never swallowed.
+        let (warning, _) = refresh_statuses(root, Some(cfg), &mut workers, true);
+        if let Some(warning) = warning {
+            crate::log::warning("team settle", &warning);
+        }
         live.retain(|name| {
             let Some(worker) = workers.iter().find(|w| &*w.name == name.as_str()) else {
                 // A record that vanished is settled: it no longer holds a

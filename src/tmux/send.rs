@@ -1,7 +1,16 @@
 use std::process::Stdio;
 
-use super::run::{drive, stderr_of};
+use super::run::{drive, tmux_error};
 use super::Tmux;
+
+/// The one shared message for every tmux spawn failure (`mod.rs` and the
+/// `load-buffer` child here used to format it twice, drifting).
+fn spawn_error(e: std::io::Error) -> String {
+    format!(
+        "cannot run tmux: {}",
+        crate::util::display_safe(&e.to_string(), false)
+    )
+}
 
 /// The tmux `send-keys` name for a non-character key, `None` for a key a
 /// terminal cannot express.
@@ -36,7 +45,26 @@ fn key_name(key: &crate::term::Key) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Escape a key name for the `send-keys` argv. A name ending in `;` (a
+/// key bound as `C-;`) loses its last character to tmux's command
+/// separator (`send-keys -t T 'C-;'` types `C-`); the `\;` form is the
+/// literal key in the argv parser (same rule `bind-key`'s key obeys,
+/// `session::escape_return_key`).
+fn escape_key_name(name: &str) -> String {
+    super::session::escape_return_key(name)
+}
+
 impl Tmux {
+    /// The exact-match pane target (`=session:`) of a session name, with the
+    /// name validated first: a name carrying a tmux separator (`:`, `,`,
+    /// `%`, `;`) or a control character would split or redirect the target.
+    /// The built target itself (`=name:`) is legitimate; only the NAME is
+    /// checked.
+    fn session_target(session: &str) -> Result<String, String> {
+        Tmux::checked_session_name(session)?;
+        Ok(format!("={session}:"))
+    }
+
     /// Send text (with its submitting Enter) to one pane by its
     /// immutable `pane_id` (`%N`): the text and its submitting Enter
     /// land in that exact incarnation, and a pane that no longer
@@ -82,8 +110,7 @@ impl Tmux {
     /// through `send_key` names.
     pub(crate) fn type_text(&self, session: &str, text: &str) -> Result<(), String> {
         // send-keys addresses a pane, so target the session's active pane.
-        let target = format!("={session}:");
-        self.type_text_target(&target, text)
+        self.type_text_target(&Self::session_target(session)?, text)
     }
 
     fn type_text_target(&self, target: &str, text: &str) -> Result<(), String> {
@@ -109,12 +136,7 @@ impl Tmux {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| {
-                    format!(
-                        "cannot run tmux: {}",
-                        crate::util::display_safe(&e.to_string(), false)
-                    )
-                })?;
+                .map_err(spawn_error)?;
             if let Some(mut stdin) = child.stdin.take() {
                 use std::io::Write;
                 if let Err(e) = stdin.write_all(text.as_bytes()) {
@@ -135,17 +157,19 @@ impl Tmux {
             // other tmux call instead of blocking a send forever.
             let loaded = drive(child).map_err(|e| format!("cannot load tmux buffer: {e}"))?;
             if !loaded.status.success() {
-                return Err(stderr_of(&loaded));
+                return Err(tmux_error("load-buffer", &loaded));
             }
             let out = self.run(["paste-buffer", "-d", "-p", "-b", &buffer, "-t", target])?;
             if !out.status.success() {
-                let _ = self.run(["delete-buffer", "-b", &buffer]);
-                return Err(stderr_of(&out));
+                if let Err(e) = self.run(["delete-buffer", "-b", &buffer]) {
+                    crate::log::warning("tmux", &format!("delete-buffer failed: {e}"));
+                }
+                return Err(tmux_error("paste-buffer", &out));
             }
         } else if !text.is_empty() {
             let out = self.run(["send-keys", "-t", target, "-l", "--", text])?;
             if !out.status.success() {
-                return Err(stderr_of(&out));
+                return Err(tmux_error("send-keys", &out));
             }
         }
         Ok(())
@@ -154,7 +178,7 @@ impl Tmux {
     /// Submit whatever is in the session's composer. An empty composer ignores
     /// it, so this is safe as a retry.
     pub(crate) fn press_enter(&self, session: &str) -> Result<(), String> {
-        let target = format!("={session}:");
+        let target = Self::session_target(session)?;
         self.press_enter_target(&target)
     }
 
@@ -168,7 +192,7 @@ impl Tmux {
     fn press_enter_target(&self, target: &str) -> Result<(), String> {
         let out = self.run(["send-keys", "-t", target, "Enter"])?;
         if !out.status.success() {
-            return Err(stderr_of(&out));
+            return Err(tmux_error("send-keys Enter", &out));
         }
         Ok(())
     }
@@ -176,10 +200,11 @@ impl Tmux {
     /// Forward one decoded key to the session's pane, the way a terminal
     /// would. A printable character goes in as literal text (so a layout with
     /// dead keys still sends what the user typed); every other key uses its
-    /// tmux name.
+    /// tmux name, escaped so a `C-;`-shaped name cannot be split by the
+    /// command separator.
     pub(crate) fn send_key(&self, session: &str, key: crate::term::Key) -> Result<(), String> {
         use crate::term::Key;
-        let target = format!("={session}:");
+        let target = Self::session_target(session)?;
         match key {
             Key::Paste(text) => self.type_text(session, &text),
             Key::Char(ch) => {
@@ -187,7 +212,7 @@ impl Tmux {
                 let text = ch.encode_utf8(&mut buf);
                 let out = self.run(["send-keys", "-t", &target, "-l", "--", text])?;
                 if !out.status.success() {
-                    return Err(stderr_of(&out));
+                    return Err(tmux_error("send-keys", &out));
                 }
                 Ok(())
             }
@@ -196,9 +221,9 @@ impl Tmux {
                 let Some(name) = key_name(&other) else {
                     return Ok(());
                 };
-                let out = self.run(["send-keys", "-t", &target, &name])?;
+                let out = self.run(["send-keys", "-t", &target, &escape_key_name(&name)])?;
                 if !out.status.success() {
-                    return Err(stderr_of(&out));
+                    return Err(tmux_error("send-keys", &out));
                 }
                 Ok(())
             }
@@ -208,7 +233,7 @@ impl Tmux {
 
 #[cfg(test)]
 mod tests {
-    use super::key_name;
+    use super::{escape_key_name, key_name};
     use crate::term::Key;
 
     #[test]
@@ -224,5 +249,14 @@ mod tests {
         assert_eq!(key_name(&Key::Char('a')), None);
         assert_eq!(key_name(&Key::Unknown), None);
         assert_eq!(key_name(&Key::Paste("hello".to_string())), None);
+    }
+
+    /// A key name ending in `;` (`C-;`) must reach tmux escaped: the argv
+    /// parser splits a bare word-final `;` off as a command separator.
+    #[test]
+    fn key_names_ending_in_semicolon_are_escaped() {
+        assert_eq!(escape_key_name("Enter"), "Enter");
+        assert_eq!(escape_key_name("C-;"), "C-\\;");
+        assert_eq!(escape_key_name(";"), "\\;");
     }
 }

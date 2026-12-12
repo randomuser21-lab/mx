@@ -522,7 +522,17 @@ fn spawn_list_capture_and_kill() {
     assert!(out.contains("mx-reviewer"));
     assert!(p.dir.join(".mx/workers").exists());
     let log = p.logged();
-    assert!(log.contains("new-session -d -s mx-reviewer -c"));
+    assert!(
+        log.contains("new-session -d -s mx-reviewer -c"),
+        "the launch must carry the working directory: {log}"
+    );
+    // The exact argv shape is the contract: `-c` followed by the spawn's
+    // directory as one unquoted-safe path token.
+    let dir_arg = format!("new-session -d -s mx-reviewer -c {}", p.dir.display());
+    assert!(
+        log.contains(&dir_arg),
+        "`-c` must name the spawn directory exactly: {log}"
+    );
     // The whole spawn environment is the contract a worker (and the native
     // extensions) read to learn who it is: dropping or renaming any one of the
     // eleven MX_* variables would silently change a worker's identity, lineage,
@@ -1287,10 +1297,9 @@ prompt = "{task}"
     .unwrap();
     let (ok, out, err) = p.run(&["worker", "spawn", "--name", "main", "--task", "x"]);
     let log = p.logged();
-    let bind_lines: Vec<&str> = log
-        .lines()
-        .filter(|line| line.contains("bind-key -T prefix"))
-        .collect();
+    // `bind-key` anywhere: the subcommand now carries a `--` guard after
+    // the verb, so matching the bare verb is the stable filter.
+    let bind_lines: Vec<&str> = log.lines().filter(|line| line.contains("bind-key")).collect();
     assert!(
         !ok || bind_lines
             .iter()
