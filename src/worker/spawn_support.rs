@@ -26,6 +26,48 @@ impl MachineVars {
     }
 }
 
+/// The one constructor of a launch's placeholder vocabulary.
+///
+/// A spawn used to fill `Vars` twice — once for the brief, once for the command
+/// line — with different machine values (`""` versus the real ones), so a
+/// `{home}` added to a brief line would have stayed literal while the command
+/// it describes carried the path. Both sides now go through here over the same
+/// [`MachineVars`], which is what keeps a placeholder one value instead of two.
+#[expect(clippy::too_many_arguments, reason = "the placeholder vocabulary is the tmux/env contract; a struct would only move the names one screen away")]
+pub(crate) fn launch_vars<'a>(
+    name: &'a str,
+    task: &'a str,
+    dir: &'a str,
+    session: &'a str,
+    orchestrator: &'a str,
+    parent: &'a str,
+    root: &'a str,
+    brief: &'a str,
+    model: &'a str,
+    mcp_args: &'a [String],
+    machine: &'a MachineVars,
+    objective: &'a str,
+    objective_text: &'a str,
+) -> Vars<'a> {
+    Vars {
+        name,
+        task,
+        dir,
+        session,
+        orchestrator,
+        parent,
+        root,
+        brief,
+        model,
+        mcp_args,
+        home: &machine.home,
+        uid: &machine.uid,
+        runtime: &machine.runtime,
+        objective,
+        objective_text,
+    }
+}
+
 /// The executable a configured harness launches: the whole `command`,
 /// placeholder-expanded exactly as a spawn expands it (`{home}`/`{uid}`/
 /// `{runtime}`/`{root}` real, the worker-scoped placeholders empty outside a
@@ -39,23 +81,21 @@ impl MachineVars {
 /// present" rather than a failure.
 pub(crate) fn harness_binary(harness: &crate::config::Harness, root: &Path) -> Option<String> {
     let machine = MachineVars::new();
-    let vars = Vars {
-        name: &harness.name,
-        task: "",
-        dir: "",
-        session: "",
-        orchestrator: "",
-        parent: "",
-        root: root.to_str().unwrap_or(""),
-        brief: "",
-        model: "",
-        mcp_args: &[],
-        home: &machine.home,
-        uid: &machine.uid,
-        runtime: &machine.runtime,
-        objective: "",
-        objective_text: "",
-    };
+    let vars = launch_vars(
+        &harness.name,
+        "",
+        "",
+        "",
+        "",
+        "",
+        root.to_str().unwrap_or(""),
+        "",
+        "",
+        &[],
+        &machine,
+        "",
+        "",
+    );
     let bin = crate::config::expand(harness.command.trim(), &vars);
     (!bin.is_empty()).then_some(bin)
 }
@@ -229,28 +269,30 @@ pub(crate) fn build_brief(
     objective_slug: &str,
     objective_doc: &str,
     mx_tools: &crate::policy::ToolPolicy,
+    machine: &MachineVars,
 ) -> String {
     if !cfg.general.brief {
         return String::new();
     }
     let base = crate::config::brief(
-        &Vars {
+        &launch_vars(
             name,
             task,
-            dir: dir.to_str().unwrap_or(""),
+            dir.to_str().unwrap_or(""),
             session,
             orchestrator,
             parent,
-            root: root.to_str().unwrap_or(""),
-            brief: "",
-            model: "",
-            mcp_args: &[],
-            home: "",
-            uid: "",
-            runtime: "",
-            objective: objective_slug,
-            objective_text: objective_doc,
-        },
+            root.to_str().unwrap_or(""),
+            "",
+            "",
+            &[],
+            // The spawn's own machine values, not a second literal set: a
+            // brief line using `{home}` must expand exactly as the command
+            // built beside it.
+            machine,
+            objective_slug,
+            objective_doc,
+        ),
         // The worker's own policy: a restricted worker must not read an
         // inventory of tools its next call is refused.
         mx_tools,
@@ -432,6 +474,38 @@ mod tests {
             &*preserved.incarnation, "0123456789abcdef0123456789abcdef",
             "a preserved token survives the relaunch"
         );
+    }
+
+    /// A brief and the command line built beside it must expand
+    /// `{home}`/`{uid}`/`{runtime}` from the same `MachineVars`. They used to
+    /// be two literals — the brief carried `home: ""`, the command the real
+    /// path — so a `{home}` line in a brief would have stayed literal while
+    /// the command it describes carried the path.
+    #[test]
+    fn the_brief_and_the_command_share_one_set_of_machine_placeholders() {
+        let machine = MachineVars::new();
+        // Built the two ways the launch builds them: the brief's Vars leaves
+        // the worker-scoped fields that a brief does not use empty.
+        let brief_vars = launch_vars(
+            "w", "", "", "mx-w", "", "", "/tmp", "", "", &[], &machine, "", "",
+        );
+        let command_vars = launch_vars(
+            "w", "task", "/tmp", "mx-w", "mx-main", "", "/tmp", "brief", "m", &[],
+            &machine, "objective", "doc",
+        );
+        for template in ["{home}", "{uid}", "{runtime}", "{root}", "{home}/{uid}/{runtime}"] {
+            assert_eq!(
+                crate::config::expand(template, &brief_vars),
+                crate::config::expand(template, &command_vars),
+                "{template} must come from one MachineVars"
+            );
+        }
+        // The behaviour, not the shape: the real values reach the brief's
+        // side, which is what the empty literals used to hide.
+        assert_eq!(crate::config::expand("{home}", &brief_vars), machine.home);
+        assert_eq!(crate::config::expand("{uid}", &brief_vars), machine.uid);
+        assert_eq!(crate::config::expand("{runtime}", &brief_vars), machine.runtime);
+        assert!(!crate::config::expand("{uid}", &brief_vars).is_empty());
     }
 
     /// The hint matches the expanded command as ONE executable, the way spawn

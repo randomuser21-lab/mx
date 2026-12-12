@@ -67,16 +67,6 @@ fn escape_key_name(name: &str) -> String {
 }
 
 impl Tmux {
-    /// The exact-match pane target (`=session:`) of a session name, with the
-    /// name validated first: a name carrying a tmux separator (`:`, `,`,
-    /// `%`, `;`) or a control character would split or redirect the target.
-    /// The built target itself (`=name:`) is legitimate; only the NAME is
-    /// checked.
-    fn session_target(session: &str) -> Result<String, String> {
-        Tmux::checked_session_name(session)?;
-        Ok(format!("={session}:"))
-    }
-
     /// Send text (with its submitting Enter) to one pane by its
     /// immutable `pane_id` (`%N`): the text and its submitting Enter
     /// land in that exact incarnation, and a pane that no longer
@@ -122,7 +112,7 @@ impl Tmux {
     /// through `send_key` names.
     pub(crate) fn type_text(&self, session: &str, text: &str) -> Result<(), String> {
         // send-keys addresses a pane, so target the session's active pane.
-        self.type_text_target(&Self::session_target(session)?, text)
+        self.type_text_target(&Self::pane_target(session)?, text)
     }
 
     fn type_text_target(&self, target: &str, text: &str) -> Result<(), String> {
@@ -221,7 +211,7 @@ impl Tmux {
     /// Submit whatever is in the session's composer. An empty composer ignores
     /// it, so this is safe as a retry.
     pub(crate) fn press_enter(&self, session: &str) -> Result<(), String> {
-        let target = Self::session_target(session)?;
+        let target = Self::pane_target(session)?;
         self.press_enter_target(&target)
     }
 
@@ -247,7 +237,7 @@ impl Tmux {
     /// command separator.
     pub(crate) fn send_key(&self, session: &str, key: crate::term::Key) -> Result<(), String> {
         use crate::term::Key;
-        let target = Self::session_target(session)?;
+        let target = Self::pane_target(session)?;
         match key {
             Key::Paste(text) => self.type_text(session, &text),
             Key::Char(ch) => {

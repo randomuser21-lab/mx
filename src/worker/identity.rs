@@ -278,11 +278,14 @@ pub(crate) fn policy_for_caller(root: &Path, caller: &Caller) -> crate::policy::
         // everything.
         _ => crate::policy::ToolPolicy::from_names(Vec::<String>::new()),
     };
-    if let Some(Caller::Worker { name, .. }) = caller.resolved_worker(root) {
-        return from_record(&name);
-    }
+    // One record read per call. The env-fallback claim used to go through
+    // `resolved_worker` (which reads the record to prove the claim) and then
+    // through `from_record` (which read the same record again): two listings
+    // of the same name for one decision. The outcome is identical - a claim
+    // the record does not back is denied by the very same miss - so the
+    // name goes straight to the one read that decides the policy.
     match caller {
-        Caller::Worker { .. } => unreachable!("a pane worker always resolves to itself"),
+        Caller::Worker { name, .. } => from_record(name),
         // A claimed name no record backs: restricted to nothing.
         Caller::NoTty { env_name: Some(name) } => from_record(name),
         Caller::PaneWithoutRecord { .. } => {

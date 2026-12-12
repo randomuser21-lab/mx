@@ -44,7 +44,10 @@ impl Tmux {
     /// them as "absent". A dead socket must not make mx mark a live worker as
     /// killed.
     pub(crate) fn session_state(&self, name: &str) -> Result<bool, String> {
-        let target = format!("={name}");
+        // One validated builder for every exact-match target: a record name
+        // carrying `:` used to reach tmux as `=a:0` (window `0` of session
+        // `a`) instead of being refused.
+        let target = Self::session_target(name)?;
         let out = self.run(["has-session", "-t", &target])?;
         Self::classify_session_probe(out.status.success(), &stderr_of(&out))
     }
@@ -113,7 +116,11 @@ impl Tmux {
     /// recognized absent session/server or pane is a real `false`, and any
     /// other failure stays `false` rather than being read as a dead pane.
     pub(crate) fn session_live(&self, name: &str) -> bool {
-        let target = format!("={name}:");
+        // Same rule as `capture`/`send-keys`: a name that cannot address a
+        // session is not a live one.
+        let Ok(target) = Self::pane_target(name) else {
+            return false;
+        };
         let Ok(out) = self.run(["list-panes", "-t", &target, "-F", "#{pane_dead}"]) else {
             return false;
         };
@@ -178,8 +185,8 @@ impl Tmux {
         if !out.status.success() {
             return Err(tmux_error("new-session", &out));
         }
-        let target = format!("={name}:");
-        let session_target = format!("={name}");
+        let target = Self::pane_target(name)?;
+        let session_tgt = Self::session_target(name)?;
         // One tmux command per variable cost a fork each (twelve forks, ~15 ms
         // apiece, is most of a spawn). tmux separates chained commands with a
         // bare `;` argument, so the whole option and environment setup is a
@@ -201,13 +208,13 @@ impl Tmux {
             setup.push(";".to_string());
             setup.push("set-environment".to_string());
             setup.push("-t".to_string());
-            setup.push(session_target.clone());
+            setup.push(session_tgt.clone());
             setup.push(Self::escape_trailing_semicolon(k));
             setup.push(Self::escape_trailing_semicolon(v));
         }
         let out = self.run(&setup)?;
         if !out.status.success() {
-            self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_target]);
+            self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_tgt]);
             return Err(format!(
                 "cannot configure session options: {}",
                 crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
@@ -216,7 +223,7 @@ impl Tmux {
         if !command.trim().is_empty() {
             let out = self.run(["respawn-pane", "-k", "-t", &target, "-c", dir, command])?;
             if !out.status.success() {
-                self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_target]);
+                self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_tgt]);
                 return Err(tmux_error("respawn-pane", &out));
             }
             // remain-on-exit needs a few milliseconds to take effect, and a
@@ -255,7 +262,7 @@ impl Tmux {
                     crate::log::warning("capture", &format!("final pane capture failed: {e}"));
                     String::new()
                 });
-                self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_target]);
+                self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_tgt]);
                 return Err(format!(
                     "harness exited immediately in `{}`{}{}",
                     crate::util::display_safe(name, false),
@@ -406,6 +413,30 @@ impl Tmux {
         }
     }
 
+    /// The exact-match session target (`=name`) of a session name, with the
+    /// name validated first.
+    ///
+    /// This and [`Tmux::pane_target`] are the only places the `=` forms are
+    /// built. A name carrying `: . , % ; `, a space or a control character
+    /// splits the target or redirects it to another window or session (a
+    /// record edited to `mx-a:0` reached `tmux -t =a:0` and probed window `0`
+    /// of `a`), so the check happens here once and every caller inherits it.
+    /// The target itself (`=name`) is legitimate; only the NAME is checked.
+    pub(super) fn session_target(name: &str) -> Result<String, String> {
+        Self::checked_session_name(name)?;
+        Ok(format!("={name}"))
+    }
+
+    /// The exact-match active-pane target (`=name:`) of a session name, with
+    /// the name validated first. Pair of [`Tmux::session_target`]: same
+    /// check, same error text, the form the pane-addressing commands
+    /// (`capture-pane`, `send-keys`, `list-panes`, `respawn-pane`,
+    /// `set-option -w/-t`) need.
+    pub(super) fn pane_target(name: &str) -> Result<String, String> {
+        Self::checked_session_name(name)?;
+        Ok(format!("={name}:"))
+    }
+
     /// The value to store in `@mx_return`. The binding fires
     /// `run-shell "tmux switch-client -t =#{@mx_return}"`: tmux expands the
     /// option into that string and hands it to `/bin/sh -c`, so a stored
@@ -447,11 +478,13 @@ impl Tmux {
     /// was already validated by this module's exact-match builders; a failed
     /// call costs only the return hint and is logged, not silent.
     fn set_return_target(&self, session: &str, orchestrator: &str) {
-        if let Err(e) = Self::checked_session_name(session) {
-            crate::log::warning("tmux", &e);
-            return;
-        }
-        let target = format!("={session}:");
+        let target = match Self::pane_target(session) {
+            Ok(target) => target,
+            Err(e) => {
+                crate::log::warning("tmux", &e);
+                return;
+            }
+        };
         let value = Self::return_target_value(orchestrator);
         if let Err(e) = self.run(["set-option", "-t", &target, "@mx_return", &value]) {
             crate::log::warning("tmux", &e);
@@ -485,7 +518,7 @@ impl Tmux {
     }
 
     pub(crate) fn switch_client(&self, session: &str) -> Result<(), String> {
-        let target = format!("={session}");
+        let target = Self::session_target(session)?;
         let client = self.current_client_tty();
         let out = if let Some(tty) = client {
             self.run(["switch-client", "-c", &tty, "-t", &target])?
@@ -500,10 +533,7 @@ impl Tmux {
     }
 
     pub(crate) fn attach(&self, session: &str) -> Result<(), String> {
-        if let Err(e) = Self::checked_session_name(session) {
-            return Err(e);
-        }
-        let target = format!("={session}");
+        let target = Self::session_target(session)?;
         // `.output()` instead of `.status()`: stderr is where tmux explains
         // a refused attach ("can't find session", a server gone mid-attach),
         // and the old form dropped it, leaving a bare exit code.
@@ -544,10 +574,7 @@ impl Tmux {
     }
 
     pub(crate) fn kill_session(&self, session: &str) -> Result<(), String> {
-        if let Err(e) = Self::checked_session_name(session) {
-            return Err(e);
-        }
-        let target = format!("={session}");
+        let target = Self::session_target(session)?;
         let out = self.run(["kill-session", "-t", &target])?;
         if out.status.success() || matches!(self.session_state(session), Ok(false)) {
             Ok(())
@@ -587,7 +614,7 @@ impl Tmux {
         return_key: Option<(&str, &str)>,
         extended_keys: bool,
     ) -> Result<(), String> {
-        let argv = Self::configure_session_argv(session, status_hint, return_key, extended_keys);
+        let argv = Self::configure_session_argv(session, status_hint, return_key, extended_keys)?;
         if argv.is_empty() {
             return Ok(());
         }
@@ -601,7 +628,8 @@ impl Tmux {
 
     /// The chained argv `configure_session` runs, built without a tmux
     /// round trip so the exact words - separators included - are unit
-    /// testable. Session option, not global: `-g` would append the hint to
+    /// testable. The session name goes through [`Tmux::pane_target`], so an
+    /// unusable one is refused here instead of becoming a `-t` argument. Session option, not global: `-g` would append the hint to
     /// the server-wide `status-right`, leaking it into every session and
     /// growing without bound on each spawn; assignment (never `-a`) keeps a
     /// restart from growing it by one fragment per spawn either.
@@ -610,8 +638,8 @@ impl Tmux {
         status_hint: Option<&str>,
         return_key: Option<(&str, &str)>,
         extended_keys: bool,
-    ) -> Vec<String> {
-        let target = format!("={session}:");
+    ) -> Result<Vec<String>, String> {
+        let target = Self::pane_target(session)?;
         let mut commands: Vec<Vec<String>> = Vec::new();
         if let Some(text) = status_hint {
             commands.push(vec![
@@ -650,7 +678,7 @@ impl Tmux {
             }
             argv.extend(command);
         }
-        argv
+        Ok(argv)
     }
 }
 
@@ -781,7 +809,8 @@ mod tests {
             Some("hint"),
             Some(("O", "work")),
             true,
-        );
+        )
+        .expect("mx-w is a valid session name");
         let expected: Vec<String> = [
             "set-option", "-t", "=mx-w:", "status-right", "hint", ";",
             "set-option", "-t", "=mx-w:", "@mx_return", "work", ";",
@@ -793,7 +822,9 @@ mod tests {
         .map(ToString::to_string)
         .collect();
         assert_eq!(argv, expected);
-        assert!(Tmux::configure_session_argv("mx-w", None, None, false).is_empty());
+        assert!(Tmux::configure_session_argv("mx-w", None, None, false)
+            .expect("mx-w is a valid session name")
+            .is_empty());
     }
 
     /// TM-03: a literal `;` in every slot is data, never a separator. The
@@ -802,7 +833,8 @@ mod tests {
     /// separators between the three commands.
     #[test]
     fn configure_session_argv_treats_a_literal_semicolon_as_data() {
-        let argv = Tmux::configure_session_argv("mx-w", Some(";"), Some((";", ";")), false);
+        let argv = Tmux::configure_session_argv("mx-w", Some(";"), Some((";", ";")), false)
+            .expect("mx-w is a valid session name");
         let expected: Vec<String> = [
             "set-option", "-t", "=mx-w:", "status-right", "\\;", ";",
             "set-option", "-t", "=mx-w:", "@mx_return", "';'", ";",
@@ -827,7 +859,8 @@ mod tests {
             Some("  mx | prefix O returns to ;"),
             Some(("O", ";")),
             false,
-        );
+        )
+        .expect("mx-w is a valid session name");
         assert!(
             argv.iter().any(|arg| arg == "  mx | prefix O returns to \\;"),
             "{argv:?}"
@@ -836,6 +869,44 @@ mod tests {
             argv.iter().any(|arg| arg == "';'"),
             "orchestrator `;` must stay shell-quoted data: {argv:?}"
         );
+    }
+
+    /// The single target rule: `session_target`/`pane_target` validate the
+    /// name before building `=name` / `=name:`, and every probe and pane
+    /// address goes through them. A name carrying a tmux separator or a
+    /// space used to be pasted into `=name` by `session_state`/`session_live`
+    /// by hand, so a record edited to `mx-a:0` probed window `0` of `a`
+    /// instead of being refused. No tmux runs here: validation happens
+    /// before any call.
+    #[test]
+    fn exact_match_targets_refuse_an_unusable_session_name() {
+        let tmux = Tmux::new("mx-test");
+        for bad in ["mx w", "a:b", "%"] {
+            for built in [Tmux::session_target(bad), Tmux::pane_target(bad)] {
+                let err = built.expect_err("an unusable name must be refused");
+                assert!(
+                    err.contains("invalid tmux session name"),
+                    "{bad:?} produced an unexpected message: {err}"
+                );
+                assert!(err.contains(bad), "the message must name {bad:?}: {err}");
+            }
+            let err = tmux
+                .session_state(bad)
+                .expect_err("session_state must refuse the name, not probe tmux");
+            assert!(err.contains("invalid tmux session name"), "{bad:?}: {err}");
+            assert!(
+                !tmux.session_live(bad),
+                "{bad:?} must not read as a live session"
+            );
+            assert!(
+                Tmux::configure_session_argv(bad, Some("hint"), Some(("O", "w")), true).is_err(),
+                "{bad:?} must not reach a -t argument"
+            );
+        }
+        // A valid project slug still yields exactly the two forms, byte for
+        // byte - the argv the fake tmux logs.
+        assert_eq!(Tmux::session_target("mx-lead").as_deref(), Ok("=mx-lead"));
+        assert_eq!(Tmux::pane_target("mx-lead").as_deref(), Ok("=mx-lead:"));
     }
 
     /// TM-03: `has-session` classification distinguishes a dead server
