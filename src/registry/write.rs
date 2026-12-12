@@ -7,21 +7,9 @@ use super::record_io::preserved_unknown_fields;
 /// cannot go into one and miss the other. `presentation` selects the `--json`
 /// view: the status goes through `status_label()` and the derived `has_outbox`
 /// probe is appended before `objective`, which must stay last because
-/// `mx worker list --json` and the MCP `list_workers` tool share this array.
+/// every `--json` consumer of a record shares this array.
 /// `pretty` switches between the indented on-disk layout and the single line.
 fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
-    let mx_tools = w
-        .mx_tools
-        .as_ref().map_or_else(|| "null".to_string(), |names| {
-            format!(
-                "[{}]",
-                names
-                    .iter()
-                    .map(|n| json_string(n))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        });
     let mut first = true;
     // Append one `"key":value` pair, separated and indented for the active
     // layout, without building an intermediate `Vec` or a `format!` per field.
@@ -76,7 +64,6 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
     field!("parent", json_string(&w.parent));
     field!("depth", w.depth.to_string());
     field!("socket", json_string(&w.socket));
-    field!("mx_tools", mx_tools);
     if presentation {
         // Lets `mx worker inbox --all` and its consumers see which workers
         // have an outbox without probing the filesystem per record.
@@ -174,7 +161,7 @@ pub(crate) fn to_json_line_mcp(w: &Worker) -> String {
 /// One-line JSON for the MCP `list_workers` compact view: the
 /// presentation fields minus the long, fleet-repeated ones a supervisor
 /// scanning many records does not need per record -- `task`, `dir`,
-/// `session`, `created`, `orchestrator`, `socket`, `mx_tools`, `model`.
+/// `session`, `created`, `orchestrator`, `socket`, `model`.
 /// Everything else survives in its presentation relative order (`name`,
 /// `harness`, `updated`, `status` label, `parent`, `depth`, `has_outbox`,
 /// `objective`, `health`, `idle`, `last_output_secs`), followed by the

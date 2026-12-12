@@ -144,9 +144,6 @@ pub(crate) struct Worker {
     pub depth: usize,
     /// tmux socket the session lives on. Empty means the legacy shared server.
     pub socket: Arc<str>,
-    /// mx tools this worker may use. `None` (key absent or null) means every
-    /// tool, so records written before the policy existed keep working.
-    pub mx_tools: Option<Vec<String>>,
     /// Slug of the shared objective this worker was spawned for. Empty means
     /// it answers to nobody but its parent. A slug, not a path: the text lives
     /// in `.mx/objectives/<slug>.md` and is read at spawn time.

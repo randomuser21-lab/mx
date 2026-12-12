@@ -65,12 +65,24 @@ pub(crate) fn read_record(path: &Path) -> Result<Worker, String> {
 /// and are a few hundred bytes, so anything larger is hostile or corrupt.
 const MAX_RECORD_BYTES: u64 = 1 << 20;
 
-/// `O_NOFOLLOW` (asm-generic value, `00400000`) and `O_NONBLOCK`
-/// (`00004000`), as in the status-channel reader: spelled here because the
-/// crate stays zero-dependency (no `libc`). `O_NONBLOCK` only keeps the
-/// open of something like a FIFO from blocking before the `fstat` below can
-/// refuse it; it has no effect on reads from a regular file.
+/// `O_NOFOLLOW` and `O_NONBLOCK` (`00004000` on every architecture mx
+/// supports), as in the status-channel reader: spelled here because the crate
+/// stays zero-dependency (no `libc`). `O_NONBLOCK` only keeps the open of
+/// something like a FIFO from blocking before the `fstat` below can refuse it;
+/// it has no effect on reads from a regular file.
+///
+/// `O_NOFOLLOW` is **not** one number: x86 and x86_64 use `00400000`, while the
+/// asm-generic architectures (aarch64, arm, powerpc, riscv, s390x,
+/// loongarch64) use `00100000` — where `00400000` means `O_DIRECTORY` instead.
+/// The single x86 literal this used to carry made the symlink guard a silent
+/// no-op on every aarch64 machine: a record swapped for a symlink was followed
+/// (the registry test `a_symlinked_record_is_refused_without_following_it`
+/// fails there for exactly this reason). Exotic layouts (mips, sparc, alpha)
+/// differ again and are not covered.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW: i32 = 0o100_000;
 const O_NONBLOCK: i32 = 0o4_000;
 
 /// Keys this build understands, including the schema `version`. A repeated
@@ -90,6 +102,10 @@ const KNOWN_RECORD_KEYS: &[&str] = &[
     "parent",
     "depth",
     "socket",
+    // Retired: the per-worker tool allowlist went with the MCP surface. The
+    // key stays known so a record written by an older mx still parses and a
+    // rewrite drops it, instead of preserving it as an unknown field and
+    // re-emitting a policy nothing reads.
     "mx_tools",
     "objective",
     "model",
@@ -217,8 +233,6 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     let mut parent = None;
     let mut depth = None;
     let mut socket = None;
-    let mut mx_tools = None;
-    let mut mx_tools_seen = false;
     let mut objective = None;
     let mut model = None;
     // Schema version: absent means a legacy v0 record, which is tolerated
@@ -268,10 +282,6 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
             "parent" if parent.is_none() => parent = Some(scan.string()?),
             "depth" if depth.is_none() => depth = scan.u64()?,
             "socket" if socket.is_none() => socket = Some(scan.string()?),
-            "mx_tools" if !mx_tools_seen => {
-                mx_tools_seen = true;
-                mx_tools = scan.string_array()?;
-            }
             "objective" if objective.is_none() => objective = Some(scan.string()?),
             "model" if model.is_none() => model = Some(scan.string()?),
             "version" if !version_seen => {
@@ -359,7 +369,6 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
         parent: parent.unwrap_or_default().into(),
         depth: depth.unwrap_or(0) as usize,
         socket: intern(&socket.unwrap_or_default()),
-        mx_tools,
         objective: objective.unwrap_or_default().into(),
         model: intern(&model.unwrap_or_default()),
         // Not in the record: a parsed worker has not been judged yet.
@@ -423,50 +432,6 @@ impl<'a> Scan<'a> {
 
     fn string(&mut self) -> Result<String, String> {
         scan_string(self.b, &mut self.pos)
-    }
-
-    /// `mx_tools`: an array of strings, or `None` for an explicit `null` (how
-    /// `write_json` spells "no policy", which means every tool). Any other
-    /// non-array is an error: a present key that is neither an array nor `null`
-    /// is a corrupt policy, not an absent one, and `None` is unrestricted, so
-    /// reading `"mx_tools": "none"` as `None` would let a hand-edited record
-    /// widen a restricted worker's policy instead of failing the record.
-    /// Non-string members are dropped, matching the old
-    /// `filter_map(Json::as_str)` behaviour.
-    fn string_array(&mut self) -> Result<Option<Vec<String>>, String> {
-        if self.peek() == Some(b'n') {
-            self.skip_value(0)?;
-            return Ok(None);
-        }
-        if self.peek() != Some(b'[') {
-            return Err("mx_tools must be an array or null".to_string());
-        }
-        self.pos += 1;
-        let mut items = Vec::new();
-        self.ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(Some(items));
-        }
-        loop {
-            self.ws();
-            if self.peek() == Some(b'"') {
-                items.push(self.string()?);
-            } else {
-                self.skip_value(0)?;
-            }
-            self.ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(Some(items));
-                }
-                _ => return Err("expected `,` or `]` in array".to_string()),
-            }
-        }
     }
 
     /// A JSON integer as `u64`. Floats, exponents and negatives are valid JSON

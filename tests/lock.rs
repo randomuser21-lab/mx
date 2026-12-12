@@ -76,6 +76,65 @@ fn a_second_holder_waits_for_a_free_slot_and_times_out() {
     child.wait().unwrap();
 }
 
+/// The declared capacity is what the lock has, not what anyone happens to hold:
+/// one holder on a four-token lock is a four-token lock with one token in use.
+/// Reporting the largest slot file instead made `--slots 4` look like `--slots 1`.
+#[test]
+fn declared_slots_are_persisted_and_reported() {
+    let p = Project::new("lock-capacity");
+    write_config(&p.dir);
+    let (mut child, token) = holding(&p, &["lock", "acquire", "gpu", "--slots", "4"]);
+    assert!(token.starts_with("0-"), "{token}");
+    let (ok, out, err) = p.run(&["lock", "status", "gpu", "--json"]);
+    assert!(ok, "{err}");
+    // The JSON shape is pinned: only the value of `slots` changed.
+    assert!(out.contains("\"slots\":4"), "{out}");
+    let (ok, out, err) = p.run(&["lock", "status", "gpu"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("4 token(s)"), "{out}");
+    assert!(out.contains("1 held"), "{out}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = fs::remove_dir_all(p.dir.join(".mx"));
+}
+
+/// A lock grows, never shrinks: `--slots 8` on a four-token lock with a live
+/// holder raises the capacity instead of being capped by what is taken.
+#[test]
+fn a_later_acquire_grows_the_reported_capacity() {
+    let p = Project::new("lock-capacity-grow");
+    write_config(&p.dir);
+    let (mut child, _) = holding(&p, &["lock", "acquire", "gpu", "--slots", "4"]);
+    let (ok, out, err) = p.run(&[
+        "lock", "acquire", "gpu", "--slots", "8", "--ttl", "1s",
+    ]);
+    assert!(ok, "{err}");
+    // Slot 0 is taken by the holder, so the new token lands on slot 1 of 8.
+    assert!(out.contains("slot 1"), "{out}");
+    let (ok, out, err) = p.run(&["lock", "status", "gpu", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"slots\":8"), "{out}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = fs::remove_dir_all(p.dir.join(".mx"));
+}
+
+/// A lock made before the capacity file existed has only slot files; status
+/// keeps reporting the highest index + 1 for it instead of collapsing to zero.
+#[test]
+fn a_lock_without_a_capacity_file_keeps_the_old_reporting() {
+    let p = Project::new("lock-capacity-legacy");
+    write_config(&p.dir);
+    let dir = p.dir.join(".mx").join("locks").join("legacy");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("slot-0.lock"), b"").unwrap();
+    fs::write(dir.join("slot-1.lock"), b"").unwrap();
+    let (ok, out, err) = p.run(&["lock", "status", "legacy", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"slots\":2"), "{out}");
+    let _ = fs::remove_dir_all(p.dir.join(".mx"));
+}
+
 #[test]
 fn slots_two_let_two_holders_run_at_once() {
     let p = Project::new("lock-slots");

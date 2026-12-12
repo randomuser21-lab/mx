@@ -209,22 +209,24 @@ fn master_list_sanitizes_a_record_derived_project_root() {
     assert!(ok, "{err}");
 
     // Plant an escape code in the record's `dir` as a JSON `\u001b` escape so
-    // the record still parses. No ancestor's store matches it, so master
-    // falls back to it as the project root and prints it in the header.
-    let record = fs::read_dir(state.join("projects"))
+    // the record still parses. The store's own `root` marker is removed first,
+    // so master has to fall back to the records; no ancestor's store matches
+    // that `dir`, so it becomes the reported root and is printed in the header.
+    let workers = fs::read_dir(state.join("projects"))
         .unwrap()
         .flatten()
         .map(|p| p.path().join("workers"))
         .find(|w| w.is_dir())
-        .map(|w| {
-            fs::read_dir(w)
-                .unwrap()
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
-                .expect("record missing")
-        })
         .expect("workers dir missing");
+    if let Some(store) = workers.parent() {
+        let _ = fs::remove_file(store.join("root"));
+    }
+    let record = fs::read_dir(&workers)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
+        .expect("record missing");
     let body = fs::read_to_string(&record).unwrap();
     let key = "\"dir\": \"";
     let start = body.find(key).unwrap() + key.len();
@@ -255,5 +257,232 @@ fn master_rejects_unknown_flags() {
     let (ok, _, err) = p.run_global(&["master", "--jsn"], &state, &[]);
     assert!(!ok, "an unknown flag opened the TUI instead of failing");
     assert!(err.contains("unknown option `--jsn`"), "{err}");
+    let _ = fs::remove_dir_all(&state);
+}
+
+/// The store directory that holds a record naming `worker`. A store key is a
+/// hash of the project path, so a test finds a project's store by content.
+fn store_of(state: &std::path::Path, worker: &str) -> std::path::PathBuf {
+    fs::read_dir(state.join("projects"))
+        .unwrap()
+        .flatten()
+        .map(|p| p.path())
+        .find(|dir| {
+            fs::read_dir(dir.join("workers")).is_ok_and(|files| {
+                files.flatten().any(|f| {
+                    f.path().extension().and_then(|x| x.to_str()) == Some("json")
+                        && fs::read_to_string(f.path())
+                            .is_ok_and(|s| s.contains(&format!("\"name\": \"{worker}\"")))
+                })
+            })
+        })
+        .expect("no store holds that worker")
+}
+
+/// Rewrite the `dir` field of a record body, so a test can plant a store whose
+/// records claim any working directory without spawning anything.
+fn with_dir(body: &str, dir: &str) -> String {
+    let key = "\"dir\": \"";
+    let start = body.find(key).expect("record has no dir") + key.len();
+    let end = start + body[start..].find('"').unwrap();
+    let mut out = String::with_capacity(body.len() + dir.len());
+    out.push_str(&body[..start]);
+    out.push_str(dir);
+    out.push_str(&body[end..]);
+    out
+}
+
+/// A worker spawned into a *different* project must stay in its own project's
+/// group. Grouping follows the store directory, and the root comes from the
+/// store's own `root` marker, so the foreign `dir` cannot rename the group or
+/// make `enter` open the other project.
+#[test]
+fn master_keeps_a_worker_launched_into_another_project() {
+    let state = state_home();
+    let a = Project::new("master-xdir-a");
+    let b = Project::new("master-xdir-b");
+    let tmux = [("TMUX", "/tmp/tmux-1000/default,1,0")];
+
+    // B has a store of its own. The spawn creates it; the forget deletes the
+    // record but leaves the store directory and its root marker behind, so B
+    // is a project with no workers — exactly the store that used to be
+    // invisible and then got a foreign root.
+    let (ok, _, err) = b.run_global(
+        &["worker", "spawn", "--name", "gone", "--task", "y"],
+        &state,
+        &tmux,
+    );
+    assert!(ok, "{err}");
+    let b_store = store_of(&state, "gone");
+    let (ok, _, err) = b.run_global(&["worker", "kill", "gone", "--forget"], &state, &tmux);
+    assert!(ok, "{err}");
+    assert!(
+        b_store.join("root").is_file(),
+        "B's store did not record its own root: {b_store:?}"
+    );
+    let b_root = b.dir.canonicalize().unwrap();
+
+    // A's worker runs inside B: its own `dir` names another project entirely.
+    let (ok, _, err) = a.run_global(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "alpha",
+            "--task",
+            "x",
+            "--dir",
+            b_root.to_str().unwrap(),
+        ],
+        &state,
+        &tmux,
+    );
+    assert!(ok, "{err}");
+
+    let a_root = a.dir.canonicalize().unwrap();
+    let (ok, json, err) = a.run_global(&["master", "--json"], &state, &[]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        json.matches("\"root\":").count(),
+        1,
+        "the foreign working directory became a project: {json}"
+    );
+    assert!(
+        json.contains(&format!("\"root\":\"{}\"", a_root.display())),
+        "the group is not named after A's root: {json}"
+    );
+    assert!(json.contains("alpha"), "alpha missing: {json}");
+
+    let _ = fs::remove_dir_all(&state);
+}
+
+/// Two workers of one project, one of them running somewhere the store has no
+/// ancestor for: master still names the project's root, and does so the same way
+/// on every scan. Without the marker the root is recovered from the records,
+/// and that recovery must not depend on which record the directory walk yielded
+/// first.
+#[test]
+fn master_names_one_root_when_a_worker_runs_outside_the_project() {
+    let state = state_home();
+    let p = Project::new("master-xdir-stable");
+    let outside = Project::new("master-xdir-outside");
+    let tmux = [("TMUX", "/tmp/tmux-1000/default,1,0")];
+    let sub = p.dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    let (ok, _, err) = p.run_global(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "alpha",
+            "--task",
+            "x",
+            "--dir",
+            sub.to_str().unwrap(),
+        ],
+        &state,
+        &tmux,
+    );
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run_global(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "beta",
+            "--task",
+            "y",
+            "--dir",
+            outside.dir.to_str().unwrap(),
+        ],
+        &state,
+        &tmux,
+    );
+    assert!(ok, "{err}");
+
+    let root = p.dir.canonicalize().unwrap();
+    let store = store_of(&state, "alpha");
+    // Once with the store's marker, once without: the marker is the fast path,
+    // the walk over the records is the fallback, and both must name one root.
+    for marker in [true, false] {
+        if !marker {
+            fs::remove_file(store.join("root")).unwrap();
+        }
+        for round in 0..3 {
+            let (ok, json, err) = p.run_global(&["master", "--json"], &state, &[]);
+            assert!(ok, "{err}");
+            assert_eq!(
+                json.matches("\"root\":").count(),
+                1,
+                "marker={marker} round={round}: the outside directory became a project: {json}"
+            );
+            assert!(
+                json.contains(&format!("\"root\":\"{}\"", root.display())),
+                "marker={marker} round={round}: the project root is missing: {json}"
+            );
+            assert!(
+                json.contains("alpha") && json.contains("beta"),
+                "marker={marker} round={round}: a worker vanished: {json}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&state);
+}
+
+/// A store written before the marker existed (or by hand) has no root file and
+/// no record whose `dir` sits under it. It still lists as one project, and its
+/// root is the smallest `dir` of the group rather than whichever record the
+/// directory walk happened to return first.
+#[test]
+fn master_recovers_a_stable_root_for_a_markerless_store() {
+    let state = state_home();
+    let p = Project::new("master-xdir-markerless");
+    let tmux = [("TMUX", "/tmp/tmux-1000/default,1,0")];
+    let (ok, _, err) = p.run_global(
+        &["worker", "spawn", "--name", "alpha", "--task", "x"],
+        &state,
+        &tmux,
+    );
+    assert!(ok, "{err}");
+    let body = fs::read_to_string(
+        fs::read_dir(store_of(&state, "alpha").join("workers"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|f| f.extension().and_then(|x| x.to_str()) == Some("json"))
+            .unwrap(),
+    )
+    .unwrap();
+
+    // A store with records pointing two different places, none of them the
+    // project this store is keyed on.
+    let legacy = state.join("projects").join("legacy-store");
+    fs::create_dir_all(legacy.join("workers")).unwrap();
+    fs::write(
+        legacy.join("workers").join("zz.json"),
+        with_dir(&body, "/tmp/mx-legacy-zz"),
+    )
+    .unwrap();
+    fs::write(
+        legacy.join("workers").join("aa.json"),
+        with_dir(&body, "/tmp/mx-legacy-aa"),
+    )
+    .unwrap();
+
+    for round in 0..3 {
+        let (ok, json, err) = p.run_global(&["master", "--json"], &state, &[]);
+        assert!(ok, "{err}");
+        assert!(
+            json.contains("\"root\":\"/tmp/mx-legacy-aa\""),
+            "round={round}: the recovering root is not the smallest dir: {json}"
+        );
+        assert!(
+            !json.contains("\"root\":\"/tmp/mx-legacy-zz\""),
+            "round={round}: a record won by directory order: {json}"
+        );
+    }
+
     let _ = fs::remove_dir_all(&state);
 }

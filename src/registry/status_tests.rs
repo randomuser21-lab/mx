@@ -18,7 +18,6 @@ fn record(name: &str) -> Worker {
         parent: String::new().into(),
         depth: 0,
         socket: String::new().into(),
-        mx_tools: None,
         model: String::new().into(),
         objective: String::new().into(),
         health: crate::worker::Health::Unknown,

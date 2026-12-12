@@ -20,6 +20,17 @@ use std::path::{Path, PathBuf};
 /// able to push a spawn past the argv limit.
 pub(crate) const MAX_BRIEF_CHARS: usize = 2000;
 
+/// Largest objective document accepted on write, in bytes: the reader's own
+/// cap (see [`read`]).
+///
+/// The invariant is "what can be written is what can be read back": a larger
+/// document is silently cut by every reader, so an orchestrator could pipe a
+/// long report into `mx objective write --stdin` and have its tail never reach
+/// a single worker, with no warning. Refusing at exactly the reader's cap is
+/// the point where the two halves still agree; anything above it is not a
+/// document mx can fully share.
+pub(crate) const MAX_OBJECTIVE_BYTES: usize = 64 * 1024;
+
 /// Directory holding one Markdown file per objective.
 pub(crate) fn dir(root: &Path) -> PathBuf {
     project_state_dir(root).join("objectives")
@@ -53,6 +64,19 @@ pub(crate) fn write(root: &Path, slug: &str, text: &str) -> Result<PathBuf, Stri
     if slug.trim().is_empty() {
         return Err("an objective needs a name".to_string());
     }
+    // Refuse instead of truncating: silent truncation is the bug this bound
+    // exists to prevent, and a cut document reads as a complete one to every
+    // worker spawned from it. Nothing is written, so a refused write leaves an
+    // existing objective of the same name intact.
+    if text.len() > MAX_OBJECTIVE_BYTES {
+        return Err(format!(
+            "objective `{}` is {} bytes, over the {} byte limit mx can read back; \
+             split the document and write the part the team needs",
+            display_safe(slug, false),
+            text.len(),
+            MAX_OBJECTIVE_BYTES
+        ));
+    }
     let dir = dir(root);
     ensure_dir(&dir).map_err(|e| {
         format!(
@@ -81,7 +105,11 @@ pub(crate) fn read(root: &Path, slug: &str) -> Option<String> {
     }
     // The brief travels as an argument and an environment variable, and the
     // file is read at every spawn; a huge file or a symlink to one must not be
-    // pulled into memory in full or travel into a brief.
+    // pulled into memory in full or travel into a brief. The 64 KiB cap here
+    // and `MAX_OBJECTIVE_BYTES` on write are deliberately the same number, so
+    // an objective mx accepted is one mx can reproduce in full; this reader
+    // stays bounded rather than erroring because a file written by an older mx
+    // or dropped in by hand must still reach the workers, cut, not missing.
     let path = path(root, slug);
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return None;
@@ -206,12 +234,75 @@ mod tests {
     }
 
     #[test]
+    fn an_objective_at_the_byte_cap_is_written_in_full() {
+        let root = temp("byte-cap");
+        let text = "x".repeat(MAX_OBJECTIVE_BYTES);
+        write(&root, "full", &text).unwrap();
+        // On disk, not the `read` return: the brief copy is cut to
+        // `MAX_BRIEF_CHARS`, and that is a separate, expected bound.
+        let len = fs::metadata(path(&root, "full")).unwrap().len();
+        assert_eq!(len, MAX_OBJECTIVE_BYTES as u64);
+    }
+
+    #[test]
+    fn an_objective_one_byte_over_the_cap_is_refused() {
+        let root = temp("over-cap");
+        let text = "x".repeat(MAX_OBJECTIVE_BYTES + 1);
+        let err = write(&root, "too-big", &text).unwrap_err();
+        assert!(err.contains("too-big"), "{err}");
+        assert!(err.contains(&MAX_OBJECTIVE_BYTES.to_string()), "{err}");
+        assert!(err.contains("byte"), "{err}");
+        assert_eq!(read(&root, "too-big"), None);
+    }
+
+    #[test]
+    fn a_refused_write_leaves_the_existing_objective_untouched() {
+        let root = temp("keep-old");
+        write(&root, "plan", "the goal the team agreed on").unwrap();
+        let big = "y".repeat(MAX_OBJECTIVE_BYTES + 1);
+        assert!(write(&root, "plan", &big).is_err());
+        // A destructive refusal would be worse than the truncation it replaces.
+        assert_eq!(
+            read(&root, "plan").unwrap(),
+            "the goal the team agreed on"
+        );
+        assert_eq!(
+            fs::metadata(path(&root, "plan")).unwrap().len(),
+            "the goal the team agreed on".len() as u64
+        );
+    }
+
+    #[test]
+    fn an_oversized_objective_dropped_in_by_hand_stays_readable() {
+        let root = temp("hand-dropped");
+        // Written before the write bound existed (or with an editor): the
+        // reader must still hand a worker the head of it, with the marker.
+        let dir = dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("legacy.md"),
+            "z".repeat(MAX_OBJECTIVE_BYTES + 5000),
+        )
+        .unwrap();
+        let read_back = read(&root, "legacy").unwrap();
+        assert!(read_back.ends_with("[...truncated by mx; read the file in full]"));
+        let marker = "[...truncated by mx; read the file in full]";
+        assert_eq!(
+            read_back.chars().count(),
+            MAX_BRIEF_CHARS + 1 + marker.chars().count()
+        );
+    }
+
+    #[test]
     fn a_cut_inside_a_multibyte_character_keeps_the_objective() {
         let root = temp("utf8-cut");
         // 40k two-byte characters overflow the 64 KiB read by exactly one
-        // byte, so the cap lands inside the last `é`.
+        // byte, so the cap lands inside the last `é`. Deposited directly:
+        // `write` would now refuse a document this large.
         let text = "é".repeat(40_000);
-        write(&root, "wide", &text).unwrap();
+        let dir = dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("wide.md"), &text).unwrap();
         let read_back = read(&root, "wide").expect("the objective must not vanish");
         assert!(!read_back.contains('\u{FFFD}'), "a half character survived");
         assert!(read_back.starts_with("é"));

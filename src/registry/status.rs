@@ -14,9 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Per-worker file a worker may write to report its own status.
-/// Worker records (and the `mx_tools` policy inside them) are mounted
-/// read-only to the worker, so a self-report travels through this channel
-/// and the host merges it into the record.
+/// Worker records are mounted read-only to the worker, so a self-report
+/// travels through this channel and the host merges it into the record.
 pub(crate) fn status_channel(root: &Path, name: &str) -> PathBuf {
     project_state_dir(root)
         .join("status")
@@ -195,10 +194,17 @@ fn warn_invalid_report(claimed: &ClaimedChannel, why: &str) {
     );
 }
 
-/// `O_NOFOLLOW` for Linux (asm-generic and x86 value, `00400000`). Used to
-/// refuse a symlink planted at a worker-writable status channel path. Spelled
-/// here because the crate stays zero-dependency (no `libc`).
+/// `O_NOFOLLOW`, used to refuse a symlink planted at a worker-writable status
+/// channel path. Spelled here because the crate stays zero-dependency (no
+/// `libc`), and it is **not** one number: x86 and x86_64 use `00400000`, while
+/// the asm-generic architectures (aarch64, arm, powerpc, riscv, s390x,
+/// loongarch64) use `00100000` — where `00400000` is `O_DIRECTORY`. The single
+/// x86 literal this used to carry left the guard off on every aarch64 machine,
+/// so a symlinked channel was followed instead of refused.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW: i32 = 0o100_000;
 
 /// Merge the pending status channels into an already-loaded worker list and
 /// persist the ones that changed. A worker that cannot write its own
