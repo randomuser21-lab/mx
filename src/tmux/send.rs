@@ -12,6 +12,18 @@ fn spawn_error(e: std::io::Error) -> String {
     )
 }
 
+/// The largest payload that may travel as one literal `send-keys` command.
+///
+/// tmux rejects a client command that does not fit its server message
+/// (`MAX_IMSGSIZE`, 16 KiB) with `command too long`, and the whole request
+/// counts: the verb, `-t <target> -l --`, and the quoted payload. Measured on
+/// tmux 3.5a here: a 16336-byte payload passes, 16337 fails. Older and future
+/// tmux builds may budget the request differently, and a 16 KiB payload has no
+/// margin at all, so anything above this much text goes through a tmux buffer
+/// (`load-buffer` + `paste-buffer`), which the server reads from a file and has
+/// no length limit for. Small texts keep the one cheap `send-keys` call.
+const SEND_KEYS_MAX_BYTES: usize = 4000;
+
 /// The tmux `send-keys` name for a non-character key, `None` for a key a
 /// terminal cannot express.
 fn key_name(key: &crate::term::Key) -> Option<String> {
@@ -116,61 +128,92 @@ impl Tmux {
     fn type_text_target(&self, target: &str, text: &str) -> Result<(), String> {
         let cleaned = crate::util::sanitize_terminal_text(text);
         let text = cleaned.as_str();
+        if text.is_empty() {
+            // Nothing to type: an empty `send-keys` would still fork tmux.
+            return Ok(());
+        }
+        // Two payloads must never travel as one literal `send-keys` command: a
+        // text with a newline (each newline would become an Enter, running a
+        // multiline prompt fragment by fragment) and a text too big for one
+        // tmux client request (`SEND_KEYS_MAX_BYTES`). Both go through a tmux
+        // buffer and are pasted into the pane in one block.
         if text.contains('\n') {
-            // `send-keys -l` turns each newline into an Enter, which would run
-            // a multiline prompt fragment by fragment. Buffer and paste it as
-            // one bracketed block instead, then submit once.
-            // The buffer name must be unique per call: a single process fans a
-            // broadcast out to several threads, and two concurrent multiline
-            // sends sharing one name would overwrite each other's buffer and
-            // then delete it out from under the other (`paste-buffer -d`),
-            // losing or corrupting a message. A per-call counter keeps every
-            // paste its own buffer while the `-d` still cleans it up after use.
-            static NEXT_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let seq = NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let buffer = format!("mx-{}-{}", std::process::id(), seq);
-            let mut load = self.base();
-            load.args(["load-buffer", "-b", &buffer, "-"]);
-            let mut child = load
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(spawn_error)?;
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                if let Err(e) = stdin.write_all(text.as_bytes()) {
-                    // The child (tmux load-buffer) is still running; reap it so
-                    // a failed write does not leave a zombie in this long-lived
-                    // process. Drop stdin first so the child sees a closed pipe.
-                    drop(stdin);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "cannot write tmux buffer: {}",
-                        crate::util::display_safe(&e.to_string(), false)
-                    ));
-                }
+            return self.paste_text_target(target, text, true);
+        }
+        if text.len() > SEND_KEYS_MAX_BYTES {
+            // An oversized single-line text is pasted *without* the bracketed
+            // markers: it has to land exactly like the `send-keys -l` it
+            // replaces, and a harness that cannot finish a bracketed paste
+            // (free-pi, docs/sharp-edges.md) would park it in its composer.
+            return self.paste_text_target(target, text, false);
+        }
+        let out = self.run(["send-keys", "-t", target, "-l", "--", text])?;
+        if !out.status.success() {
+            return Err(tmux_error("send-keys", &out));
+        }
+        Ok(())
+    }
+
+    /// Paste sanitized `text` into `target` through a per-call tmux buffer.
+    ///
+    /// `bracketed` wraps the text in the terminal's bracketed-paste markers
+    /// (`paste-buffer -p`), which a multiline payload needs so the recipient
+    /// takes the newlines as data instead of submitting line by line.
+    ///
+    /// The buffer name must be unique per call: a single process fans a
+    /// broadcast out to several threads, and two concurrent pastes sharing one
+    /// name would overwrite each other's buffer and then delete it out from
+    /// under the other (`paste-buffer -d`), losing or corrupting a message. A
+    /// per-call counter keeps every paste its own buffer while the `-d` still
+    /// cleans it up after use.
+    fn paste_text_target(&self, target: &str, text: &str, bracketed: bool) -> Result<(), String> {
+        static NEXT_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let buffer = format!("mx-{}-{}", std::process::id(), seq);
+        let mut load = self.base();
+        load.args(["load-buffer", "-b", &buffer, "-"]);
+        let mut child = load
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(spawn_error)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            if let Err(e) = stdin.write_all(text.as_bytes()) {
+                // The child (tmux load-buffer) is still running; reap it so
+                // a failed write does not leave a zombie in this long-lived
+                // process. Drop stdin first so the child sees a closed pipe.
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "cannot write tmux buffer: {}",
+                    crate::util::display_safe(&e.to_string(), false)
+                ));
             }
-            // The stdin write end was taken and dropped above, so the child
-            // sees EOF and drive() can wait under the same deadline as every
-            // other tmux call instead of blocking a send forever.
-            let loaded = drive(child).map_err(|e| format!("cannot load tmux buffer: {e}"))?;
-            if !loaded.status.success() {
-                return Err(tmux_error("load-buffer", &loaded));
+        }
+        // The stdin write end was taken and dropped above, so the child
+        // sees EOF and drive() can wait under the same deadline as every
+        // other tmux call instead of blocking a send forever.
+        let loaded = drive(child).map_err(|e| format!("cannot load tmux buffer: {e}"))?;
+        if !loaded.status.success() {
+            return Err(tmux_error("load-buffer", &loaded));
+        }
+        let mut paste = vec!["paste-buffer", "-d"];
+        if bracketed {
+            paste.push("-p");
+        }
+        paste.push("-b");
+        paste.push(buffer.as_str());
+        paste.push("-t");
+        paste.push(target);
+        let out = self.run(paste)?;
+        if !out.status.success() {
+            if let Err(e) = self.run(["delete-buffer", "-b", &buffer]) {
+                crate::log::warning("tmux", &format!("delete-buffer failed: {e}"));
             }
-            let out = self.run(["paste-buffer", "-d", "-p", "-b", &buffer, "-t", target])?;
-            if !out.status.success() {
-                if let Err(e) = self.run(["delete-buffer", "-b", &buffer]) {
-                    crate::log::warning("tmux", &format!("delete-buffer failed: {e}"));
-                }
-                return Err(tmux_error("paste-buffer", &out));
-            }
-        } else if !text.is_empty() {
-            let out = self.run(["send-keys", "-t", target, "-l", "--", text])?;
-            if !out.status.success() {
-                return Err(tmux_error("send-keys", &out));
-            }
+            return Err(tmux_error("paste-buffer", &out));
         }
         Ok(())
     }

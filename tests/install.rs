@@ -232,10 +232,12 @@ fn freepi_spawn_wires_pi_files_trusts_the_project_and_types_the_task() {
 
     let sends = sent_texts(&p);
     assert!(sends.contains(task), "{sends}");
-    // free-pi is typed as one literal line, never as a bracketed paste (that
+    // free-pi is typed as one literal line, never as a *bracketed* paste (that
     // wedged its editor), and gets a burst of Enters: it drops the first one
-    // after painting its TUI.
-    assert!(!p.logged().contains("paste-buffer"), "{}", p.logged());
+    // after painting its TUI. The brief plus the task is already over the
+    // 4000-byte threshold for one `send-keys` command, so the text travels
+    // through a tmux buffer - pasted literally, with no bracketed markers.
+    assert!(!p.logged().contains("paste-buffer -d -p"), "{}", p.logged());
     let enters = p
         .logged()
         .lines()
@@ -269,6 +271,95 @@ fn freepi_spawn_wires_pi_files_trusts_the_project_and_types_the_task() {
     // worker starts waiting: its conversation already has the prompt.
     assert!(json.contains(task), "{json}");
     assert!(json.contains("\"status\":\"waiting\""), "{json}");
+}
+
+/// A task too long for one tmux client command must still reach the pane.
+///
+/// `send-keys -l -- <text>` is a single tmux request, and the server rejects
+/// one that does not fit its message size with `command too long` (measured:
+/// a 16336-byte payload passes on tmux 3.5a, 16337 fails). Before the fix the
+/// spawn typed the whole one-line payload that way, tmux refused it, and only
+/// a warning went to stderr: the worker sat at its prompt with no task.
+#[test]
+fn freepi_spawn_pastes_a_task_too_long_for_one_send_keys() {
+    let p = Project::new("freepi-big-task");
+    let home = p.dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let home_s = home.to_str().unwrap().to_string();
+    // One line, well past the 4000-byte `SEND_KEYS_MAX_BYTES` threshold and
+    // past the size tmux refuses as well.
+    let task = format!("big {} tailmarker", "payload-".repeat(1800));
+    assert!(task.len() > 9000, "{} bytes", task.len());
+    let (ok, out, err) = p.run_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "alpha",
+            "--harness",
+            "freepi",
+            "--task",
+            &task,
+        ],
+        &[("HOME", &home_s)],
+    );
+    assert!(ok, "{err}");
+    assert!(!err.contains("could not type the task"), "{err}");
+    assert!(!out.contains("could not type the task"), "{out}");
+
+    let log = p.logged();
+    // Nothing that large travels as one `send-keys` payload ...
+    assert!(
+        !log.lines().any(|l| l.starts_with("send-keys") && l.contains("payload-payload-")),
+        "an oversized payload still went through send-keys:\n{log}"
+    );
+    // ... it is pasted through a tmux buffer instead, without the bracketed
+    // markers free-pi's editor cannot finish.
+    let paste = log
+        .lines()
+        .find(|l| l.starts_with("paste-buffer"))
+        .unwrap_or_else(|| panic!("no paste-buffer call:\n{log}"));
+    assert!(!paste.contains(" -p "), "single-line text must not be bracketed: {paste}");
+    let buffers = fs::read_to_string(p.dir.join("buffers.log")).unwrap_or_default();
+    assert!(buffers.len() >= task.len(), "buffer holds {} bytes", buffers.len());
+    assert!(
+        buffers.contains("tailmarker"),
+        "the whole task must reach the buffer"
+    );
+}
+
+/// The delivery failure must reach the operator, not only a log line: the
+/// spawn report carries it (CLI stderr and the spawn JSON's `warnings`) and
+/// the project log records it as an error, so a worker that never got its
+/// task is not reported as a clean launch.
+#[test]
+fn a_task_that_cannot_be_typed_is_reported_and_logged() {
+    let p = Project::new("freepi-typing-fails");
+    let home = p.dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let home_s = home.to_str().unwrap().to_string();
+    // The spawn is the first command in this project, and `log::init` binds to
+    // the project's state directory only when it already exists.
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    let task = format!("big {} tailmarker", "payload-".repeat(1800));
+    let (ok, _out, err) = p.run_env(
+        &[
+            "worker",
+            "spawn",
+            "--name",
+            "alpha",
+            "--harness",
+            "freepi",
+            "--task",
+            &task,
+        ],
+        &[("HOME", &home_s), ("MX_FAKE_LOAD_BUFFER_FAIL", "1")],
+    );
+    assert!(ok, "{err}");
+    assert!(err.contains("could not type the task"), "{err}");
+    let log = fs::read_to_string(p.dir.join(".mx/mx.log")).unwrap_or_default();
+    assert!(log.contains("could not type the task"), "{log}");
+    assert!(log.contains("error"), "the failure must be logged as an error: {log}");
 }
 
 #[test]

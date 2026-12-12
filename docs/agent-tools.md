@@ -333,7 +333,10 @@ and `worker::spawn` types the brief and the task into the pane once it has
 painted (bounded wait, never longer than 15 s), which is the same path
 `mx worker send` uses. free-pi is typed one line and pressed Enter ten times
 over ~10 s, because it wedges on a bracketed paste and drops the first Enter
-after painting; a `freepi` spawn therefore takes ~12 s. See
+after painting; a `freepi` spawn therefore takes ~12 s. A text over 4000 bytes
+is pasted through a tmux buffer instead of one `send-keys` (tmux rejects an
+oversized client command with `command too long`); the single-line case is
+pasted without the bracketed markers. See
 `docs/sharp-edges.md`. A `freepi` restart resumes the saved conversation with
 `resume_args = ["--continue"]` and sends nothing: the record keeps the original
 task for the dashboard, and the worker restarts `waiting`.

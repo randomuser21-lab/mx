@@ -231,7 +231,11 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - free-pi is typed **one line**, never a bracketed paste: after a paste start
   its editor buffers every key, including Enter, until it sees the end marker,
   and the paste tmux sends here never delivers one. The prompt stays in the
-  composer forever. `multiline_keys()` is false for it for this reason.
+  composer forever. `multiline_keys()` is false for it for this reason. A task
+  too long for one `send-keys` is still pasted, just without the markers
+  (`load-buffer` + `paste-buffer`, no `-p`): that is literal text, which the
+  editor accepts like keys, and tmux's own `command too long` limit (a client
+  request over its 16 KiB message size) never applies to a buffer.
 - free-pi also **drops the first Enter** it receives after painting its TUI (it
   relaunches itself, and input reaching the previous process goes nowhere), so
   the task sat parked through one Enter and even two. `submit_presses()` is 10

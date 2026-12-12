@@ -418,6 +418,43 @@ fn multiline_send_neutralizes_an_outgoing_bracketed_paste_end() {
     assert!(!buffers.contains('\r'), "raw CR in paste: {buffers:?}");
 }
 
+/// A one-line message too long for a single tmux command takes the buffer
+/// path, like a multiline one, but without the bracketed markers: a
+/// `send-keys -l -- <text>` over the server's message size fails outright
+/// with `command too long`, and `mx worker send` reported success anyway.
+#[test]
+fn an_oversized_single_line_message_travels_through_a_buffer() {
+    let p = Project::new("send-big-message");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
+    assert!(ok, "{err}");
+
+    let message = format!("read this {} tailmarker", "chunk-".repeat(1500));
+    assert!(message.len() > 8000, "{} bytes", message.len());
+    let (ok, _, err) = p.run(&["worker", "send", "kid", &message]);
+    assert!(ok, "{err}");
+
+    let log = p.logged();
+    assert!(
+        !log.lines().any(|l| l.starts_with("send-keys") && l.contains("chunk-chunk-")),
+        "an oversized message still went through send-keys:\n{log}"
+    );
+    let paste = log
+        .lines()
+        .find(|l| l.starts_with("paste-buffer"))
+        .unwrap_or_else(|| panic!("no paste-buffer call:\n{log}"));
+    assert!(
+        !paste.contains(" -p "),
+        "a single-line message must not be bracketed: {paste}"
+    );
+    let buffers = fs::read_to_string(p.dir.join("buffers.log")).unwrap_or_default();
+    assert!(
+        buffers.contains(&message),
+        "the whole message must reach the buffer ({} bytes): {buffers:?}",
+        buffers.len()
+    );
+}
+
 /// T4: a message that is only terminal controls sanitizes to nothing.
 /// It must be refused like an empty message, and above all it must not
 /// press Enter into the recipient pane, where an Enter would submit
