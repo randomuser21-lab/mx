@@ -30,7 +30,7 @@ fn spawn_team_starts_every_member_from_one_spec() {
   "workers": [
     {"name": "api", "task": "harden the api"},
     {"name": "cli", "task": "harden the cli", "harness": "codex"},
-    {"name": "docs", "task": "write it down", "mx_tools": "message_parent"}
+    {"name": "docs", "task": "write it down"}
   ]
 }"#,
     )
@@ -65,12 +65,6 @@ fn spawn_team_starts_every_member_from_one_spec() {
         "{log}"
     );
     assert!(log.contains("Goal: harden spawn"), "{log}");
-    // A member inheriting the parent policy is not restricted; the one that
-    // named message_parent carries exactly that.
-    assert!(
-        listed.contains("\"mx_tools\":[\"message_parent\"]"),
-        "{listed}"
-    );
 }
 
 /// The whole batch is checked before a single session exists, because a tmux
@@ -157,46 +151,12 @@ fn spawn_team_refuses_two_members_that_share_a_session_name() {
     assert!(!p.logged().contains("new-session"), "{}", p.logged());
 }
 
-/// The MCP tool and the CLI verb are one implementation: same spec parser,
-/// same report, so a harness and an operator cannot disagree.
+/// `--mx-tools` is still accepted by the CLI for compatibility, and it changes
+/// nothing: the batch starts every member whatever the flag says. MCP removed,
+/// so no tool policy is derived from a spawn any more.
 #[test]
-fn spawn_team_is_reachable_through_mcp() {
-    let p = Project::new("team-mcp");
-    write_config(&p.dir);
-    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_team\",\"arguments\":{\"objective\":\"sweep\",\"workers\":[{\"name\":\"one\",\"task\":\"a\"},{\"name\":\"two\",\"task\":\"b\"}]}}}\n";
-    let out = mcp_call(&p, &[], request);
-    assert!(out.contains("\"isError\":false"), "{out}");
-    // The tool result is a string, so the report's own quotes arrive escaped.
-    assert!(out.contains(r#"\"created\":["#), "{out}");
-    assert!(out.contains(r#"\"name\":\"one\""#), "{out}");
-    assert!(out.contains(r#"\"name\":\"two\""#), "{out}");
-    assert!(out.contains(r#"\"failed\":[]"#), "{out}");
-    let (ok, listed, err) = p.run(&["worker", "list", "--json", "--objective", "sweep"]);
-    assert!(ok, "{err}");
-    assert!(listed.contains("\"name\":\"one\""), "{listed}");
-    assert!(listed.contains("\"name\":\"two\""), "{listed}");
-}
-
-/// The MCP tool streams on the same budget as the CLI: the arguments are the
-/// spec's, and the report is the CLI's.
-#[test]
-fn spawn_team_streams_through_mcp() {
-    let p = Project::new("team-mcp-stream");
-    write_config(&p.dir);
-    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_team\",\"arguments\":{\"objective\":\"sweep\",\"max_in_flight\":2,\"memory_budget_mb\":15800,\"stream_timeout_secs\":1,\"workers\":[{\"name\":\"one\",\"task\":\"a\",\"memory_mb\":5200},{\"name\":\"two\",\"task\":\"b\",\"memory_mb\":5200}]}}}\n";
-    let out = mcp_call(&p, &[], request);
-    assert!(out.contains("\"isError\":false"), "{out}");
-    assert!(out.contains(r#"\"failed\":[]"#), "{out}");
-    assert!(!out.contains("deferred"), "{out}");
-    assert!(out.contains(r#"\"name\":\"one\""#), "{out}");
-    assert!(out.contains(r#"\"name\":\"two\""#), "{out}");
-}
-
-/// A restricted worker holding `spawn_worker` must not fan out: the batch verb
-/// is its own capability.
-#[test]
-fn a_spawn_worker_policy_does_not_grant_spawn_team() {
-    let p = Project::new("team-policy");
+fn spawn_team_ignores_a_legacy_mx_tools_flag() {
+    let p = Project::new("team-mx-tools");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
         "worker",
@@ -212,13 +172,13 @@ fn a_spawn_worker_policy_does_not_grant_spawn_team() {
     let spec = p.dir.join("t.json");
     fs::write(&spec, r#"{"workers": [{"name": "kid", "task": "y"}]}"#).unwrap();
     let env = [("MX_AGENT", "lead")];
-    let (ok, _, err) = p.run_env(
+    let (ok, out, err) = p.run_env(
         &["worker", "spawn-team", "--file", spec.to_str().unwrap()],
         &env,
     );
-    assert!(!ok, "a spawn_worker-only worker started a team");
-    assert!(err.contains("needs the `spawn_team` capability"), "{err}");
-    assert!(err.contains("may use: spawn_worker"), "{err}");
+    assert!(ok, "a legacy --mx-tools flag must not block a team: {err}");
+    assert!(out.contains("\"failed\":[]"), "{out}");
+    assert!(out.contains("\"name\":\"kid\""), "{out}");
 }
 
 /// depth is the fan-out knob: one hop is the direct children, two reaches the
@@ -265,38 +225,6 @@ fn children_depth_reaches_the_whole_subtree() {
     let (ok, _, err) = p.run_env(&["worker", "children", "--nope"], &lead);
     assert!(!ok);
     assert!(err.contains("unknown children option"), "{err}");
-}
-
-/// The broadcast tool carries the same depth argument, so a leader addresses
-/// the squad it can see.
-#[test]
-fn message_children_reaches_grandchildren_with_depth() {
-    let p = Project::new("children-mcp-depth");
-    write_config(&p.dir);
-    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
-    assert!(ok, "{err}");
-    let lead = [("MX_AGENT", "lead")];
-    p.run_env(&["worker", "spawn", "--name", "leaf", "--task", "y"], &lead);
-    let leaf_env = [("MX_AGENT", "leaf"), ("MX_PARENT", "lead")];
-    p.run_env(&["worker", "spawn", "--name", "bud", "--task", "z"], &leaf_env);
-
-    let one = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"message_children\",\"arguments\":{\"message\":\"hold\"}}}\n";
-    let out = mcp_call(&p, &lead, one);
-    assert!(out.contains("\"isError\":false"), "{out}");
-    assert!(out.contains("Sent to: leaf."), "{out}");
-    let stamped = p.logged();
-    assert!(stamped.contains("leaf"), "{stamped}");
-
-    let two = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"message_children\",\"arguments\":{\"message\":\"hold\",\"depth\":2}}}\n";
-    let out = mcp_call(&p, &lead, two);
-    assert!(out.contains("\"isError\":false"), "{out}");
-    assert!(out.contains("leaf"), "{out}");
-    assert!(out.contains("bud"), "depth 2 skipped the grandchild: {out}");
-
-    let bad = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"message_children\",\"arguments\":{\"message\":\"x\",\"depth\":0}}}\n";
-    let out = mcp_call(&p, &lead, bad);
-    assert!(out.contains("\"isError\":true"), "{out}");
-    assert!(out.contains("at least 1"), "{out}");
 }
 
 #[test]
@@ -603,7 +531,7 @@ fn a_wait_settles_on_a_wedged_worker_and_names_the_error() {
         &[("MX_FAKE_ACTIVITY", &old), ("MX_FAKE_PANE", tail)],
     );
     assert!(ok, "{err}\n{out}");
-    // The full clause order and separators are the CLI/MCP contract: a client
+    // The full clause order and separators are the CLI contract: a reader
     // that drops `errors:` misreads a wedged worker as still running.
     assert!(
         out.contains("finished: none. pending: none. errors: wedged ("),
@@ -689,13 +617,12 @@ fn record_segment<'a>(json: &'a str, name: &str) -> &'a str {
         .unwrap()
 }
 
-/// T3 parity: a team is a spawn like any other, on both surfaces.
-/// `TeamSpec::requests` leaves `pending` at the `SpawnRequest` default
-/// (`false`), so CLI `spawn-team` and MCP `spawn_team` both launched every
-/// member even under `general.default_approve = true`. Both surfaces must
-/// now record the members as `pending`, with no session created.
+/// T3: a team is a spawn like any other. `TeamSpec::requests` leaves
+/// `pending` at the `SpawnRequest` default (`false`), so CLI `spawn-team`
+/// launched every member even under `general.default_approve = true`. It
+/// must now record the members as `pending`, with no session created.
 #[test]
-fn spawn_team_honours_default_approve_on_cli_and_mcp() {
+fn spawn_team_honours_default_approve() {
     let p = Project::new("team-default-approve");
     write_config(&p.dir);
     enable_default_approve(&p);
@@ -712,30 +639,23 @@ fn spawn_team_honours_default_approve_on_cli_and_mcp() {
     assert!(out.contains("\"name\":\"cli-one\""), "{out}");
     assert!(out.contains("\"name\":\"cli-two\""), "{out}");
 
-    // MCP path: same config, same outcome.
-    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_team\",\"arguments\":{\"workers\":[{\"name\":\"mcp-one\",\"task\":\"a\"},{\"name\":\"mcp-two\",\"task\":\"b\"}]}}}\n";
-    let out = mcp_call(&p, &[], request);
-    assert!(out.contains("\"isError\":false"), "{out}");
-    assert!(out.contains(r#"\"name\":\"mcp-one\""#), "{out}");
-    assert!(out.contains(r#"\"name\":\"mcp-two\""#), "{out}");
-
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    for name in ["cli-one", "cli-two", "mcp-one", "mcp-two"] {
+    for name in ["cli-one", "cli-two"] {
         assert!(
             record_segment(&json, name).contains("\"status\":\"pending\""),
             "{name} must stay pending under default_approve: {json}"
         );
     }
     let sessions = p.fake_sessions();
-    for name in ["cli-one", "cli-two", "mcp-one", "mcp-two"] {
+    for name in ["cli-one", "cli-two"] {
         assert!(!sessions.contains(&format!("mx-{name}")), "{sessions}");
     }
 }
 
 /// A streaming budget orders *running* members: pending members hold no
 /// session, no slot and never settle, so under `default_approve` a team
-/// must record every member at once on both surfaces instead of stalling
-/// on the settle wait and deferring the rest of the team.
+/// must record every member at once instead of stalling on the settle wait
+/// and deferring the rest of the team.
 #[test]
 fn streaming_spawn_team_under_default_approve_records_every_member() {
     let p = Project::new("team-approve-stream");
@@ -762,19 +682,8 @@ fn streaming_spawn_team_under_default_approve_records_every_member() {
     assert!(ok, "{err}\n{out}");
     assert!(!out.contains("deferred"), "{out}");
 
-    // MCP path, same budget shape.
-    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"spawn_team\",\"arguments\":{\"max_in_flight\":1,\"stream_timeout_secs\":1,\"workers\":[{\"name\":\"mcp-stream-one\",\"task\":\"a\"},{\"name\":\"mcp-stream-two\",\"task\":\"b\"}]}}}\n";
-    let out = mcp_call(&p, &[], request);
-    assert!(out.contains("\"isError\":false"), "{out}");
-    assert!(!out.contains("deferred"), "{out}");
-
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    for name in [
-        "cli-stream-one",
-        "cli-stream-two",
-        "mcp-stream-one",
-        "mcp-stream-two",
-    ] {
+    for name in ["cli-stream-one", "cli-stream-two"] {
         assert!(
             record_segment(&json, name).contains("\"status\":\"pending\""),
             "{name} must be recorded pending, not deferred: {json}"
@@ -782,10 +691,9 @@ fn streaming_spawn_team_under_default_approve_records_every_member() {
     }
 }
 
-/// T9: `team_spec_from_json` is shared by the CLI `--file` surface and the
-/// MCP `spawn_team` tool, so an unknown field at either level is rejected
-/// there — naming the field (and `workers[i].field` for a member) — before
-/// anyone is started.
+/// T9: `team_spec_from_json` parses the CLI `--file` surface, and an unknown
+/// field at either level is rejected there — naming the field (and
+/// `workers[i].field` for a member) — before anyone is started.
 #[test]
 fn spawn_team_rejects_unknown_top_and_member_fields_without_starting_anyone() {
     let p = Project::new("team-strict-fields");

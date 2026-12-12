@@ -1,4 +1,4 @@
-use super::{refresh_statuses, is_finished_status, SpawnRequest, StreamBudget, TeamSpawned, MAX_TEAM, check_name, resolve_working_dir, session_name, session_slug, inherited_tools, depth_in, plan_stream, spawn_with_existing, StreamPlan, ready_to_start, spawn};
+use super::{refresh_statuses, is_finished_status, SpawnRequest, StreamBudget, TeamSpawned, MAX_TEAM, check_name, resolve_working_dir, session_name, session_slug, depth_in, plan_stream, spawn_with_existing, StreamPlan, ready_to_start, spawn};
 use crate::config::Config;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -203,7 +203,6 @@ pub(crate) fn spawn_team(
     // match what each member's spawn will enforce.
     for request in &requests {
         let parent = request.parent.clone().unwrap_or_default();
-        let inherited = inherited_tools(root, &parent)?;
         let depth = if parent.is_empty() {
             0
         } else {
@@ -216,23 +215,9 @@ pub(crate) fn spawn_team(
                 cfg.general.max_depth
             ));
         }
-        if let Some(spec) = request.mx_tools.as_deref() {
-            let requested = crate::policy::ToolPolicy::parse(spec).map_err(|e| {
-                format!(
-                    "worker `{}`: {}",
-                    display_safe(request.name.trim(), false),
-                    display_safe(&e, false)
-                )
-            })?;
-            if !requested.is_subset_of(&inherited) {
-                return Err(format!(
-                    "worker `{}`: tool policy `{}` widens what its parent allows (allowed: {})",
-                    display_safe(request.name.trim(), false),
-                    display_safe(spec.trim(), false),
-                    display_safe(&inherited.describe(), false)
-                ));
-            }
-        }
+        // MCP removed: `--mx-tools` is accepted by the CLI and changes
+        // nothing here, so a member is no longer validated against a policy
+        // its parent allows.
     }
     drop(lock);
     let mut launch = TeamSpawned::default();

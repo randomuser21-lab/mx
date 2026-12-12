@@ -241,11 +241,11 @@ fn disappeared_wait_is_error_with_structured_bucket() {
     assert!(out.contains("disappeared: a15gone"), "{out}");
 }
 
-/// `next_action` filtered by the caller's policy: a caller without
-/// `list_workers` is offered `read_worker` for the pending worker,
-/// never a tool its policy denies.
+/// MCP is gone: `next_action` is not filtered by a tool policy any more, so
+/// a caller that asked for a narrower set of tools still gets the default
+/// `list_workers` suggestion instead of the old `read_worker` fallback.
 #[test]
-fn next_action_falls_back_to_read_worker_under_a_narrower_policy() {
+fn next_action_is_not_narrowed_by_a_requested_tool_policy() {
     let p = Project::new("a1-wait-next-read");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
@@ -268,20 +268,17 @@ fn next_action_falls_back_to_read_worker_under_a_narrower_policy() {
     assert!(out.contains("\"isError\":true"), "{out}");
     assert!(out.contains("\"pending\":[\"a15slow2\"]"), "{out}");
     assert!(
-        out.contains(
-            "\"next_action\":{\"tool\":\"read_worker\",\"args\":{\"name\":\"a15slow2\"},\
-             \"reason\":\"worker(s) a15slow2 are still pending at the timeout; \
-             call read_worker to inspect a15slow2\"}"
-        ),
-        "{out}"
+        out.contains("\"next_action\":{\"tool\":\"list_workers\""),
+        "the suggestion is not filtered by a tool policy any more: {out}"
     );
-    assert!(!out.contains("\"tool\":\"list_workers\""), "{out}");
+    assert!(!out.contains("\"tool\":\"read_worker\""), "{out}");
 }
 
-/// Last fallback: a caller allowed only `wait_workers` is offered a
-/// renewed wait for exactly the still-pending names.
+/// Same rule for the renewed-wait fallback: a caller that asked for
+/// `wait_workers` alone is still offered the default listing, and never a
+/// wait it did not fall back to.
 #[test]
-fn next_action_falls_back_to_wait_workers_when_only_that_is_allowed() {
+fn next_action_does_not_fall_back_to_wait_workers() {
     let p = Project::new("a1-wait-next-wait");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
@@ -303,14 +300,9 @@ fn next_action_falls_back_to_wait_workers_when_only_that_is_allowed() {
     );
     assert!(out.contains("\"isError\":true"), "{out}");
     assert!(
-        out.contains(
-            "\"next_action\":{\"tool\":\"wait_workers\",\
-             \"args\":{\"names\":[\"a15slow3\"],\"timeout_seconds\":45},\
-             \"reason\":\"worker(s) a15slow3 are still pending at the timeout; \
-             call wait_workers to keep waiting for the pending workers\"}"
-        ),
-        "{out}"
+        out.contains("\"next_action\":{\"tool\":\"list_workers\""),
+        "the suggestion is not filtered by a tool policy any more: {out}"
     );
-    assert!(!out.contains("\"tool\":\"list_workers\""), "{out}");
+    assert!(!out.contains("\"tool\":\"wait_workers\""), "{out}");
     assert!(!out.contains("\"tool\":\"read_worker\""), "{out}");
 }

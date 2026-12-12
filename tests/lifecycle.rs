@@ -668,7 +668,6 @@ fn list_json_exposes_the_parent_tree_shape() {
     let out = Command::new(mx())
         .args(["worker", "spawn", "--name", "child", "--task", "y"])
         .current_dir(&p.dir)
-        .env_remove("MX_TOOLS")
         .env_remove("MX_PARENT")
         .env_remove("MX_TMUX_SOCKET")
         .env(
@@ -714,7 +713,6 @@ fn status_done_can_infer_agent_from_environment() {
     let out = Command::new(mx())
         .args(["status", "done"])
         .current_dir(&p.dir)
-        .env_remove("MX_TOOLS")
         .env_remove("MX_PARENT")
         .env_remove("MX_TMUX_SOCKET")
         .env("MX_AGENT", "envagent")
@@ -773,7 +771,6 @@ fn deleting_a_parent_deletes_its_children() {
         let mut cmd = Command::new(mx());
         cmd.args(["worker", "spawn", "--name", name, "--task", "x"])
             .current_dir(&p.dir)
-            .env_remove("MX_TOOLS")
             .env_remove("MX_TMUX_SOCKET")
             .env(
                 "PATH",
@@ -1712,31 +1709,18 @@ fn worker_children_returns_only_direct_children() {
     assert!(ok, "{err}");
     assert!(json.contains("\"name\":\"child\""), "{json}");
     assert!(!json.contains("\"name\":\"grand\""), "{json}");
+    // MCP is gone: there is no tool allowlist left to gate `children`, so the
+    // same read answers for a worker as for the orchestrator.
     let (ok, _, err) = p.run_env(&["worker", "children"], &[("MX_AGENT", "child")]);
     assert!(ok, "{err}");
-    let (ok, _, err) = p.run_env(
-        &[
-            "worker",
-            "spawn",
-            "--name",
-            "restricted",
-            "--task",
-            "w",
-            "--mx-tools",
-            "message_parent",
-        ],
-        &lead,
-    );
-    assert!(ok, "{err}");
-    let (ok, _, err) = p.run_env(&["worker", "children"], &[("MX_AGENT", "restricted")]);
-    assert!(!ok);
-    assert!(err.contains("message_children"), "{err}");
 }
 
-/// An empty allowlist must survive serialization, the env channel and a
-/// restart: the record keeps `[]` and the CLI gate denies every tool.
+/// MCP is gone, so a `--mx-tools` the CLI still accepts must not reach the
+/// launch (`MX_TOOLS` in the harness env) and must not become a record
+/// policy: the record keeps `mx_tools: null` and a restart keeps it that way.
+/// Control is CLI-only, so the flag no longer takes a command away either.
 #[test]
-fn mx_tools_none_is_an_explicit_empty_policy() {
+fn mx_tools_is_not_propagated_to_the_launch() {
     let p = Project::new("policy-none");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
@@ -1751,20 +1735,23 @@ fn mx_tools_none_is_an_explicit_empty_policy() {
     ]);
     assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    assert!(json.contains("\"mx_tools\":[]"), "{json}");
-    assert!(p.logged().contains("MX_TOOLS none"), "{}", p.logged());
+    assert!(json.contains("\"mx_tools\":null"), "{json}");
+    let log = p.logged();
+    assert!(
+        !log.contains("MX_TOOLS"),
+        "the launch still carries an allowlist: {log}"
+    );
 
+    // The gone allowlist does not gate the CLI either.
     let env = [("MX_AGENT", "quiet")];
     let (ok, _, err) = p.run_env(&["worker", "list"], &env);
-    assert!(!ok);
-    assert!(err.contains("mx worker list is not allowed"), "{err}");
-    assert!(err.contains("list_workers"), "{err}");
-    assert!(err.contains("may use: none"), "{err}");
+    assert!(ok, "the CLI is not gated by a tool policy any more: {err}");
 
     let (ok, _, err) = p.run(&["worker", "restart", "quiet"]);
     assert!(ok, "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    assert!(json.contains("\"mx_tools\":[]"), "{json}");
+    assert!(json.contains("\"mx_tools\":null"), "{json}");
+    assert!(!p.logged().contains("MX_TOOLS"), "{}", p.logged());
 }
 
 /// The launch wiring must pin the tmux socket for Claude (inside its generated
@@ -1798,46 +1785,6 @@ fn spawned_record_text(dir: &Path, name: &str) -> String {
         }
     }
     panic!("no record file for `{name}` under {}", dir.display());
-}
-
-/// LC-03: a restart whose MCP wiring can no longer be written must
-/// fail during preflight, *before* the live session is stopped — the
-/// old harness stays alive and its record untouched. Claude's
-/// `setup_mcp` ensures `.mx/mcp/` and writes its per-worker JSON
-/// there; replacing that directory with a regular file makes the
-/// wiring fail deterministically.
-#[test]
-fn restart_mcp_setup_failure_leaves_the_live_harness_running() {
-    let p = Project::new("restart-preflight-mcp");
-    write_config(&p.dir);
-    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "keep", "--task", "x"]);
-    assert!(ok, "{err}");
-    let record_before = spawned_record_text(&p.dir, "keep");
-    let mcp_dir = p.dir.join(".mx/mcp");
-    fs::remove_dir_all(&mcp_dir).unwrap();
-    fs::write(&mcp_dir, "not a directory").unwrap();
-    let before = p.logged();
-
-    let (ok, _, err) = p.run(&["worker", "restart", "keep"]);
-    assert!(!ok, "restart over unwritable MCP wiring must fail");
-    assert!(err.contains("cannot create"), "{err}");
-    let after = p.logged();
-    let new_lines = &after[before.len()..];
-    assert!(
-        !new_lines.contains("kill-session"),
-        "a preflight failure stopped the live harness: {new_lines}"
-    );
-    assert!(
-        !new_lines.contains("new-session"),
-        "a preflight failure launched a replacement: {new_lines}"
-    );
-    let sessions = p.fake_sessions();
-    assert!(sessions.contains("mx-keep"), "{sessions}");
-    assert_eq!(
-        record_before,
-        spawned_record_text(&p.dir, "keep"),
-        "a preflight failure rewrote the record"
-    );
 }
 
 /// LC-03: the same preflight promise covers the driver's spawn plan.
@@ -2846,11 +2793,11 @@ fn worker_status_name_reads_a_diagnosis() {
     assert!(err.contains("usage: mx worker status"), "{err}");
 }
 
-/// Reading a status is not writing one: a `parent-only` worker holds exactly
-/// `message_parent` and no `set_worker_status`, and `mx worker status NAME`
-/// must still answer it. The write form stays gated.
+/// Reading a status is not writing one, and neither form is gated any more:
+/// MCP and its allowlist are gone, so control is CLI-only and a `--mx-tools`
+/// the spawn still accepts leaves no policy on the record.
 #[test]
-fn reading_a_status_is_not_gated_by_the_status_policy() {
+fn a_worker_reads_and_writes_a_status_without_a_tool_policy() {
     let p = Project::new("status-read-policy");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
@@ -2866,6 +2813,8 @@ fn reading_a_status_is_not_gated_by_the_status_policy() {
         "message_parent",
     ]);
     assert!(ok, "{err}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(json.contains("\"mx_tools\":null"), "{json}");
     let child = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
 
     let (ok, out, err) = p.run_env(&["worker", "status", "lead"], &child);
@@ -2873,8 +2822,9 @@ fn reading_a_status_is_not_gated_by_the_status_policy() {
     assert!(out.contains("lead"), "{out}");
 
     let (ok, _, err) = p.run_env(&["worker", "status", "lead", "done"], &child);
-    assert!(!ok);
-    assert!(err.contains("set_worker_status"), "{err}");
+    assert!(ok, "the CLI is not gated by a tool policy any more: {err}");
+    let (_, out, _) = p.run(&["worker", "status", "lead"]);
+    assert!(out.contains("lead done"), "{out}");
 }
 
 /// A harness that exits the instant it is launched must be reported as a

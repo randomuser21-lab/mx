@@ -1,5 +1,5 @@
 use crate::tmux::Tmux;
-use super::{SpawnRequest, orchestrator_session_among, depth_in, inherited_tools, Health, infer_parent};
+use super::{SpawnRequest, orchestrator_session_among, depth_in, Health, infer_parent};
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
 use crate::util::display_safe;
@@ -209,32 +209,6 @@ pub(crate) fn resolve_lineage(
     Ok((orchestrator, parent, depth))
 }
 
-/// Resolve the tool policy for this worker.
-///
-/// A worker may only narrow the tool policy it inherits. An orchestrator has
-/// no parent record, so it starts unrestricted.
-pub(crate) fn resolve_tools(
-    root: &Path,
-    requested: Option<&str>,
-    parent: &str,
-) -> Result<crate::policy::ToolPolicy, String> {
-    let inherited_tools = inherited_tools(root, parent)?;
-    Ok(match requested {
-        Some(spec) => {
-            let requested = crate::policy::ToolPolicy::parse(spec)?;
-            if !requested.is_subset_of(&inherited_tools) {
-                return Err(format!(
-                    "tool policy `{}` widens what this worker's parent allows (allowed: {})",
-                    display_safe(spec.trim(), false),
-                    display_safe(&inherited_tools.describe(), false)
-                ));
-            }
-            requested
-        }
-        None => inherited_tools,
-    })
-}
-
 /// Resolve the objective slug and its document.
 ///
 /// The objective is a slug in the record and a document in the brief. Read it
@@ -320,7 +294,9 @@ pub(crate) fn build_envs(
     depth: usize,
     brief_text: &str,
     socket: &str,
-    mx_tools: &crate::policy::ToolPolicy,
+    // MCP removed: the launch no longer carries an allowlist, so the policy the
+    // callers still pass (`restart.rs` owns that call site) is unused here.
+    _mx_tools: &crate::policy::ToolPolicy,
 ) -> Vec<(String, String)> {
     vec![
         ("MX_AGENT".to_string(), name.to_string()),
@@ -341,9 +317,6 @@ pub(crate) fn build_envs(
         ),
         // Keep nested mx calls on the same tmux server as their parent.
         ("MX_TMUX_SOCKET".to_string(), socket.to_string()),
-        // The MCP server and the native extensions refuse tools outside this
-        // policy, even when a harness passes its own environment through.
-        ("MX_TOOLS".to_string(), mx_tools.spec()),
     ]
 }
 

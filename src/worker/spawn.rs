@@ -1,4 +1,4 @@
-use super::{SpawnRequest, Spawned, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_tools, resolve_objective, build_brief, build_record, set_approval_deadline, build_envs, start_session, post_session_warnings, MachineVars, launch_vars};
+use super::{SpawnRequest, Spawned, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_objective, build_brief, build_record, set_approval_deadline, build_envs, start_session, post_session_warnings, MachineVars, launch_vars};
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -7,9 +7,8 @@ use std::path::Path;
 
 /// The two name collisions a spawn refuses, over one registry snapshot.
 ///
-/// The spawn body runs this twice: on the snapshot the caller listed, and
-/// again under the lock once the mcp hook has run outside it, so the
-/// check-then-create sequence stays one transaction.
+/// The spawn body runs this inside the registry lock, before the record is
+/// written, so the check-then-create sequence stays one transaction.
 pub(crate) fn check_spawn_collisions(
     existing: &[Worker],
     name: &str,
@@ -47,11 +46,11 @@ pub(crate) fn spawn(
 
 /// The body of `spawn`, over a registry snapshot the caller already holds.
 ///
-/// The caller passes the lock it took before the listing; the body drops it at
-/// the same three points `spawn` always did, so neither the MCP wiring nor the
-/// launch ever runs under the flock. `spawn_team` lists again under each
-/// member's lock before calling this, so the snapshot is fresh at the moment
-/// the collision check runs.
+/// The caller passes the lock it took before the listing; the body holds it
+/// across the collision checks and the record write, and drops it before the
+/// launch: `tmux new-session` starts the harness and must never run under the
+/// flock. `spawn_team` lists again under each member's lock before calling
+/// this, so the snapshot is fresh at the moment the collision check runs.
 pub(crate) fn spawn_with_existing(
     root: &Path,
     cfg: &Config,
@@ -94,7 +93,11 @@ pub(crate) fn spawn_with_existing(
     // tracking and resume for every alias.
     let kind = crate::harness::from_name(&harness.name);
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, request, name, existing)?;
-    let mx_tools = resolve_tools(root, request.mx_tools.as_deref(), &parent)?;
+    // MCP removed: no tool policy is derived from the request any more. The
+    // type survives in `build_brief`, `HarnessCtx`, `build_envs` and
+    // `build_record`, whose signatures belong to the config/harness zones; the
+    // record therefore always carries `mx_tools: None`.
+    let mx_tools = crate::policy::ToolPolicy::all();
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
     // A missing objective document is not a spawn failure (the brief says
     // so and the record still carries the slug), but the caller must hear
@@ -133,8 +136,8 @@ pub(crate) fn spawn_with_existing(
     );
 
     // `--approve`: the request is validated and recorded, then stops here. No
-    // MCP wiring is written and no session is created, so a denied worker
-    // leaves nothing behind but the record the audit needs.
+    // session is created, so a denied worker leaves nothing behind but the
+    // record the audit needs.
     if request.pending {
         let mut agent = build_record(
             request,
@@ -176,32 +179,6 @@ pub(crate) fn spawn_with_existing(
         return Ok(Spawned { agent, warnings });
     }
 
-    // The MCP wiring is an external process: it must not run under the flock,
-    // or a slow setup queues every registry writer behind it. The lock goes for
-    // the wiring and comes back for the record, and the collisions are
-    // re-checked under it so the check-then-create sequence stays one
-    // transaction.
-    drop(lock);
-    let mcp = crate::mcpconfig::setup_in(
-        root,
-        &harness.name,
-        name,
-        &parent,
-        &dir,
-        &tmux.socket,
-        &mx_tools,
-    )?;
-    let lock = crate::registry::lock(root)?;
-    let existing = crate::registry::list(root)?;
-    check_spawn_collisions(&existing, name, &session)?;
-    // Re-check the tmux gap: a session created while the lock was dropped for
-    // the MCP wiring must not surface as a confusing new-session failure.
-    if tmux.has_session(&session) {
-        return Err(format!(
-            "tmux session `{}` already exists but is not tracked; close it or choose another name",
-            display_safe(&session, false)
-        ));
-    }
     let plan = kind.driver.spawn_plan(&crate::harness::HarnessCtx {
         worker: name,
         parent: &parent,
@@ -213,7 +190,8 @@ pub(crate) fn spawn_with_existing(
         resume: request.resume,
         fresh: request.fresh,
     })?;
-    let command_args = [mcp.args, plan.args].concat();
+    // Nothing is prepended any more: the command line is exactly the plan.
+    let command_args = plan.args;
     // The same `machine` the brief above used, through the one constructor
     // `harness_binary` shares with doctor/config/the missing-binary hint, so a
     // prediction outside a spawn expands `{home}`/`{uid}`/`{runtime}` exactly
