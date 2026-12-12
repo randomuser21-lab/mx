@@ -266,7 +266,7 @@ with the configuration error and no report.
 pub(crate) const LOG_HELP: &str = r#"mx log — read the project diagnostics log
 
 Usage:
-  mx log [--lines N] [--json] [--path]
+  mx log [--lines|-n N] [--json] [--path]
 
 Every failure mx reports — a command that exits non-zero, a warning from a
 spawn or an inbox read, a dashboard action that did not stick, an MCP tool
@@ -279,15 +279,15 @@ The file rotates to mx.log.1 at 1 MiB, so the newest problems are always the
 ones present. The log is written only when the project state directory already
 exists.
 
-  --lines N (default 40)  how many trailing entries to print
-  --json                  {"path": ..., "lines": [...]}
-  --path                  print the log file path only
+  --lines, -n N (default 40)  how many trailing entries to print
+  --json                      {"path": ..., "lines": [...]}
+  --path                      print the log file path only
 "#;
 
 pub(crate) const HISTORY_HELP: &str = r#"mx history — read the global audit trail
 
 Usage:
-  mx history [--lines N] [--json] [--path]
+  mx history [--lines|-n N] [--json] [--path]
 
 Every mx invocation appends a `call` line to the state home's history.log
 (~/.mx/history.log by default; MX_STATE_HOME moves it and `mx history --path`
@@ -299,9 +299,9 @@ config.
   2026-11-15T14:57:06Z pid=4242 call worker spawn --name lead --task ...
   2026-11-15T14:57:07Z pid=4242 exit code=0 ms=812
 
-  --lines N (default 40)  how many trailing entries to print
-  --json                  {"path": ..., "lines": [...]}
-  --path                  print the history file path only
+  --lines, -n N (default 40)  how many trailing entries to print
+  --json                      {"path": ..., "lines": [...]}
+  --path                      print the history file path only
 "#;
 
 pub(crate) const CONFIG_HELP: &str = r"mx config — show the project root, the config files and every harness
@@ -646,13 +646,13 @@ Afterwards:
 pub(crate) const WORKER_LIST_HELP: &str = r"mx worker list — list workers in this project
 
 Usage:
-  mx worker list [--json] [--objective NAME]
+  mx worker list [--json] [--objective|-O NAME]
 
 Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
 mx_tools, has_outbox, objective, model, health, idle and last_output_secs.
---objective keeps only the workers of that team.
+--objective, -O NAME keeps only the workers of that team.
 
 health is `ok`, `stalled` (the pane is alive but its harness has not written
 for three minutes), `error` (the pane's tail names a cause that will not
@@ -665,11 +665,11 @@ changes status: a wedged harness still reads `running`.
 pub(crate) const WORKER_CHILDREN_HELP: &str = r"mx worker children — list the workers below a parent
 
 Usage:
-  mx worker children [NAME] [--json] [--depth N]
+  mx worker children [NAME] [--json] [--depth|-D N]
 
 Prints the workers whose parent is this session (MX_AGENT, or MX_WORKER), or the
 worker NAME when one is given.
---depth N walks N parent hops down, so --depth 2 includes grandchildren;
+--depth, -D N walks N parent hops down, so --depth 2 includes grandchildren;
 1 is the direct children and the default.
 
 Inside a worker, naming a worker outside its own subtree is refused as out of
@@ -705,9 +705,9 @@ sitting there) instead of as a success.
 pub(crate) const WORKER_CAPTURE_HELP: &str = r"mx worker capture — read a worker's terminal
 
 Usage:
-  mx worker capture NAME [--lines N] [--json]
+  mx worker capture NAME [--lines|-n N] [--json]
 
---lines N (default 80) limits how much scrollback is read. The capture still
+--lines, -n N (default 80) limits how much scrollback is read. The capture still
 works after the harness exits: remain-on-exit keeps the final output visible.
 --json returns name, session, status and output.
 ";
@@ -901,8 +901,8 @@ failed task as a success.
 pub(crate) const WORKER_WAIT_HELP: &str = r#"mx worker wait — wait until the workers finish
 
 Usage:
-  mx worker wait [NAME...] [--objective NAME] [--parent NAME]
-                 [--idle|--no-idle] [--timeout SECS]
+  mx worker wait [NAME...] [--objective|-O NAME] [--parent NAME]
+                 [--idle|--no-idle] [--timeout|-t SECS]
 
 Waits for the named workers (all workers when none are named). A worker counts
 as finished when its status is done/error/killed. With --idle, six seconds of
@@ -917,7 +917,7 @@ to 1..120.
   --parent NAME          wait for the direct children of that worker; an empty
                          string waits for the root workers
   --idle / --no-idle     allow or forbid the six-second idle rule
-  --timeout SECS         give up after SECS seconds
+  --timeout, -t SECS     give up after SECS seconds
 
 Every explicit scope — named workers, --objective or --parent — starts with
 --no-idle: a quiet worker is usually one that is thinking, and reporting it as
@@ -1694,6 +1694,62 @@ mod tests {
             }
         }
         flags
+    }
+
+    /// Every option the parser accepts has to appear on the page that
+    /// documents its verb. `cli::surface` is the single list of accepted
+    /// spellings, and the pages are what an agent reads: an option the parser
+    /// takes but no page names is invisible, which is how `-O`, `-D`, `-n` and
+    /// `-t` went missing on six pages at once.
+    #[test]
+    fn every_parsed_flag_is_on_its_page() {
+        let mut missing = Vec::new();
+        for verb in crate::cli::surface::VERBS {
+            let words: Vec<String> = verb.path.split(' ').map(String::from).collect();
+            let page = page_for(&words).expect("every verb in the table has a page");
+            for (flag, _) in verb.flags {
+                if !names_flag_token(page, flag) {
+                    missing.push(format!("{}: {flag}", verb.path));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "pages do not document these parsed flags:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// `flag` appears on `text` as a whole token: nothing alphanumeric or `-`
+    /// touching either end, so `--lines` is not satisfied by `--lines-x` and
+    /// `-n` is not satisfied by `--no-idle`.
+    fn names_flag_token(text: &str, flag: &str) -> bool {
+        fn boundary(c: char) -> bool {
+            !c.is_alphanumeric() && c != '-'
+        }
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(flag) {
+            let start = from + pos;
+            let end = start + flag.len();
+            let before = text[..start].chars().next_back().is_none_or(boundary);
+            let after = text[end..].chars().next().is_none_or(boundary);
+            if before && after {
+                return true;
+            }
+            from = start + 1;
+        }
+        false
+    }
+
+    /// The token matcher the page guard rests on: a short form is not satisfied
+    /// by a longer option that merely starts with it.
+    #[test]
+    fn the_flag_token_matcher_needs_a_whole_token() {
+        assert!(!names_flag_token("  --lines-x N", "--lines"));
+        assert!(!names_flag_token("  [--no-idle]", "-n"));
+        assert!(names_flag_token("  --lines, -n N", "--lines"));
+        assert!(names_flag_token("  --lines, -n N", "-n"));
+        assert!(names_flag_token("  [--objective|-O NAME]", "-O"));
     }
 
     /// The checker itself: a real command line with another verb's flag is
