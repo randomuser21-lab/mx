@@ -3428,8 +3428,8 @@ fn an_approve_timeout_past_u64_max_does_not_panic() {
 
 // ---------------------------------------------------------------------------
 // TST-02b / TST-02c (Phase 1, slug tst02bc-matrix) — matrix tests coding the
-// frozen SPEC-01 target (docs/correction-spec-transitions.md) and the
-// TST-02b/02c lines of CORRECTION-PLAN.md. Tests only: no production code.
+// frozen SPEC-01 target and the
+// TST-02b/02c lines. Tests only: no production code.
 //
 // Per-test status on integ/correction (base of this branch), 2026 audit:
 //   GREEN today  — current code already matches the pinned matrix cell;

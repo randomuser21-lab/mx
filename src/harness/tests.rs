@@ -134,7 +134,7 @@ fn brief_vars(brief: &str) -> crate::config::Vars<'_> {
 
 #[test]
 fn opencode_carries_the_brief_in_its_prompt_argv() {
-    // `docs/correction-ha01-spike.md` option F: no system-prompt flag
+    // HA-01 option F: no system-prompt flag
     // exists, so the per-worker brief rides in `--prompt` ahead of the
     // task (the free-pi user-text precedent, delivered by argv instead
     // of keys). The exact command pins order and the stable session.

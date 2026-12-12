@@ -64,8 +64,7 @@ read-only tool, so all four are always present.
 | `set_worker_status` | no | yes | yes | no |
 | `report_feedback` | no | no | no | no |
 
-The design rationale and the 2026 MCP recommendations behind these choices are
-in [`docs/mcp-tool-design-research.md`](mcp-tool-design-research.md).
+The design rationale behind these choices is the per-tool table below.
 
 ### spawn_worker
 
@@ -459,8 +458,8 @@ The policy is stored in the worker's record under `.mx/workers/`, and
 a resolved worker's record is the host-side authority. The MCP server reads
 it at connection setup instead of `MX_TOOLS`, and the CLI gate reads the same
 record, so unsetting the environment does not widen a resolved worker's
-policy. Caller resolution is the frozen SPEC-02 contract
-(`docs/correction-spec-identity.md`): the controlling tty is matched against
+policy. Caller resolution is the frozen SPEC-02 contract: the controlling tty
+is matched against
 tmux panes — never an exported `TMUX_PANE` (`MX_TMUX_SOCKET` only chooses
 which server is asked first) — and a pane whose session has a record is that
 worker. A pane with no record (`PaneWithoutRecord`: the record was deleted or
@@ -475,8 +474,7 @@ its own record reports through its own status channel
 (`.mx/status/<stem>.status`), which carries a status report only; the host
 merges it into the record, re-judging the transition then.
 
-DEC-C is ratified (`docs/correction-dec01-memo.md` §3, option C). The
-remaining unresolved case — no controlling tty and no env claim
+DEC-C is ratified (option C). The remaining unresolved case — no controlling tty and no env claim
 (`NoTty { env_name: None }`: a plain terminal, a pipe/script/CI caller, or a
 worker that detached from its pane) — is treated as the orchestrator, but
 never silently. On the CLI, mutating verbs warn that the caller identity is

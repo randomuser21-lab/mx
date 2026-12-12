@@ -142,7 +142,7 @@ pub(crate) enum CallerVia {
 }
 
 /// The caller driving this process, resolved without trusting its
-/// environment (SPEC-02, `docs/correction-spec-identity.md`).
+/// environment (SPEC-02).
 ///
 /// A worker can unset `MX_AGENT`, `MX_WORKER`, `TMUX_PANE` and
 /// `MX_TMUX_SOCKET`; an unset identity used to look like the orchestrator and

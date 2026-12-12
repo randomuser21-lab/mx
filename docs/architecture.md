@@ -535,12 +535,6 @@ map. Do not open a 2000-line file whole to find one function.
 - `docs/agent-tools.md` - every tool and capability a worker and its children
   have: the twelve mx tools (eleven gated plus `report_feedback`), per-harness wiring,
   identity env, tool policy.
-- `docs/mcp-tool-design-research.md` - the 2026 MCP tool-design recommendations
-  (annotations, schemas, results, errors) and how mx applies them.
 - `docs/sharp-edges.md` - verified gotchas: CLI parsing, tmux matching, slugs,
   placeholders, OMP.
-- `docs/library-review.md` - the crates that could replace mx's hand-rolled
-  helpers, and why the zero-dependency rule holds.
-- `docs/hardening-log.md` - the correctness, security, perf and test work done in
-  the hardening pass, with the deferred items.
 - `docs/architecture.md` - this map.

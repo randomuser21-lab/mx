@@ -18,7 +18,7 @@ pub(crate) const RECORD_STATUSES: &[&str] =
 pub(crate) const SETTABLE_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
 
 /// How a status write reaches a record. Frozen by SPEC-01
-/// (`docs/correction-spec-transitions.md` §6): a new write path adds a
+/// (SPEC-01 §6): a new write path adds a
 /// variant here *and* a column to the spec §4 matrix in the same commit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 // SPEC-01 freezes the full via set; Refresh/Approve/Deny/Sweep/Kill are
