@@ -33,7 +33,7 @@ const SPEC: HarnessSpec = HarnessSpec {
     // driver's spawn plan) with --continue.
     resume_args: &["--continue"],
     model_args: &["--model", "{model}"],
-    models: &[],
+    models: &["cerebras/inkling-2-small"],
     // `unharnessed model list` prints a fixed-width table; the model name is
     // the second column, after the header.
     models_command: &["unharnessed", "model", "list"],
