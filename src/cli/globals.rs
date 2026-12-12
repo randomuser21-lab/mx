@@ -71,80 +71,23 @@ pub(super) fn parse_global_flag(
     Ok(None)
 }
 
-/// The flags that take a value in the safe commands' own parsers, taken as
-/// a union over a group's subcommands. This is the strip-side mirror of
-/// every `ArgCursor::flag_value` call (plus the hand-written loops in
-/// `wait`/`restart`/`prune` and the `mx mcp` `--self`/`--parent` lookup in
-/// dispatch, which consume the next token the same way), so the token
-/// after one of these flags is payload verbatim and is never re-read as a
-/// global option:
-///
-/// - `feedback report`: `--feedback`/`--message`, `--context`;
-///   `feedback list`: `--limit`; `feedback prune`: `--before`, `--worker`.
-/// - `lock acquire`: `--slots`, `--wait`, `--ttl`, `--owner`;
-///   `lock release`: `--token`.
-/// - `log`/`history`: `--lines`/`-n`.
-/// - `worker list`: `--objective`/`-O`; `worker capture`: `--lines`/`-n`;
-///   `worker children`: `--depth`/`-D`; `worker inbox`: `--since`;
-///   `worker wait`: `--timeout`/`-t`, `--objective`/`-O`, `--parent`;
-///   `worker restart`: `--mx-tools`, `--model`;
-///   `worker prune`: `--parent` (so a worker literally named `--root` can
-///   be named as a parent without being eaten as the project root).
-/// - `mcp`: `--self`, `--parent`.
-///
-/// Boolean flags (`--json`, `--stdin`, `--force`, `--forget`, ...) are
-/// absent on purpose: they consume nothing, so a `--root` after them is
-/// still a global option. `=` forms are absent too: `ArgCursor` matches
-/// exact tokens and never splits `--flag=value`, so a `--flag=...` token
-/// shields nothing -- but as a *value* (`--feedback --root=/x`) the whole
-/// token is kept by the preceding flag. The remaining safe commands
-/// (`doctor`, `config`, `restore`, `init`, `install`, `objective`,
-/// `models`, `tui`/`dashboard`, and the worker verbs `open`/`status`/
-/// `kill`) have no value-taking flag in their parsers, so their tails keep
-/// the plain stripping behaviour.
-fn value_flags_for(rest: &[String]) -> &'static [&'static str] {
-    match rest.first().map(String::as_str) {
-        Some("feedback" | "feedbacks") => &[
-            "--feedback",
-            "--message",
-            "--context",
-            "--limit",
-            "--before",
-            "--worker",
-        ],
-        Some("lock") => &["--slots", "--wait", "--ttl", "--owner", "--token"],
-        Some("log" | "logs" | "history") => &["--lines", "-n"],
-        Some("mcp") => &["--self", "--parent"],
-        Some("worker" | "workers") => match rest.get(1).map(String::as_str) {
-            Some("list" | "ls") => &["--objective", "-O"],
-            Some("capture" | "read" | "tail") => &["--lines", "-n"],
-            Some("children") => &["--depth", "-D"],
-            Some("inbox") => &["--since"],
-            Some("wait") => &["--timeout", "-t", "--objective", "-O", "--parent"],
-            Some("restart") => &["--mx-tools", "--model"],
-            Some("prune") => &["--parent"],
-            _ => &[],
-        },
-        _ => &[],
-    }
-}
-
 /// Strip the global options out of a tail that holds no free text, returning
 /// the values found and the arguments kept. The caller decides whether the
 /// tail is a `safe` command; this only does the stripping.
 ///
-/// A value-taking flag of the command itself (see [`value_flags_for`])
-/// shields the token it consumes: `feedback report --feedback --root
-/// --context ctx` keeps `--root` as the feedback text and `ctx` as the
-/// context, exactly as `ArgCursor::flag_value` will read them downstream,
-/// instead of eating `--context` as the root directory. The same shield
-/// covers `--socket`/`-C` and the `--root=`/`--socket=` forms when they
-/// sit in that value slot. In every other position a global flag is still
-/// consumed as one; a merely positional `--root` (say, a worker name in
+/// A value-taking flag of the command itself shields the token it consumes
+/// (`feedback report --feedback --root --context ctx` keeps `--root` as the
+/// feedback text and `ctx` as the context, exactly as `ArgCursor::flag_value`
+/// will read them downstream, instead of eating `--context` as the root
+/// directory). Which flags those are is derived from the `takes_value` bit of
+/// the command table ([`surface::value_flags_for_tail`]), never restated here.
+/// The same shield covers `--socket`/`-C` and the `--root=`/`--socket=` forms
+/// when they sit in that value slot. In every other position a global flag is
+/// still consumed as one; a merely positional `--root` (say, a worker name in
 /// `capture NAME`) stays ambiguous with it and keeps the current
 /// global-wins reading -- only flag values are unambiguous payload.
 pub(super) fn strip_root_socket(rest: &[String]) -> (Option<String>, Option<String>, Vec<String>) {
-    let value_flags = value_flags_for(rest);
+    let value_flags = surface::value_flags_for_tail(rest);
     let mut root = None;
     let mut socket = None;
     let mut kept = Vec::new();
@@ -354,6 +297,13 @@ mod value_flag_tests {
             &["log", "--lines", "--root"][..],
             &["history", "-n", "--socket=foo"][..],
             &["mcp", "--self", "--root", "--parent", "lead"][..],
+            // Strip-safe verbs whose value flags the old hand-written list had
+            // drifted away from the table on.
+            &["worker", "messages", "x", "--since", "--root", "--json"][..],
+            &["worker", "approve", "--name", "--root"][..],
+            &["worker", "deny", "--reason", "--socket", "x"][..],
+            &["worker", "submit-result", "--summary", "--root"][..],
+            &["worker", "spawn-team", "--file", "--root"][..],
         ] {
             let (root, socket, kept) = strip_root_socket(&strings(rest));
             assert_eq!(root, None, "{rest:?} must not yield a root");

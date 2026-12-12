@@ -1056,6 +1056,64 @@ pub(crate) fn strip_safe_group_sub(group: &str, sub: &str) -> bool {
     verb(&format!("{canonical} {sub}")).is_some_and(|v| !v.takes_free_text)
 }
 
+/// The value-taking flags of the command a tail names, derived from [`VERBS`].
+///
+/// A token after one of these flags is that flag's value in the command's own
+/// parser (`ArgCursor::flag_value`), so a global-option spelling sitting there
+/// is payload. Aliases resolve through the same helpers dispatch uses; a bare
+/// group name yields the union over the group's rows; only flags whose
+/// `takes_value` is true consume a token (a boolean flag consumes nothing). A
+/// tail that names no command yields no flags.
+pub(crate) fn value_flags_for_tail(rest: &[String]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for v in rows_for_tail(rest) {
+        out.extend(
+            v.flags
+                .iter()
+                .filter(|(_, takes_value)| *takes_value)
+                .map(|(name, _)| *name),
+        );
+    }
+    out
+}
+
+/// The table rows a tail names: one verb, or every row of a group when the
+/// tail stops at the group name.
+fn rows_for_tail(rest: &[String]) -> Vec<&'static Verb> {
+    let Some(first) = rest.first().map(String::as_str) else {
+        return Vec::new();
+    };
+    if let Some(group) = group_name(first) {
+        return match rest.get(1).map(String::as_str) {
+            Some(sub) => group_row(group, sub).into_iter().collect(),
+            None => VERBS
+                .iter()
+                .filter(|v| v.path.starts_with(&format!("{group} ")))
+                .collect(),
+        };
+    }
+    if let Some(v) = verb(first) {
+        return vec![v];
+    }
+    top_level_worker_alias(first)
+        .and_then(worker_row)
+        .into_iter()
+        .collect()
+}
+
+/// The row a `GROUP SUB` spelling names, through the group's own aliases.
+fn group_row(group: &str, sub: &str) -> Option<&'static Verb> {
+    if group == "worker" {
+        return canonical_worker_sub(sub).and_then(worker_row);
+    }
+    verb(&format!("{group} {sub}"))
+}
+
+/// The row of a canonical worker subcommand.
+fn worker_row(canonical: &'static str) -> Option<&'static Verb> {
+    verb(&format!("worker {canonical}"))
+}
+
 /// The overview index rows, in table order, as `mx help` prints them. The
 /// leading `mx ` is added here; a continuation line keeps its own indent.
 pub(crate) fn index_lines() -> Vec<String> {

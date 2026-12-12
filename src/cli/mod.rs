@@ -14,4 +14,4 @@ pub(crate) use dispatch::run;
 // Only the `commands` tests ask for the hint; dispatch itself is the caller.
 #[cfg(test)]
 pub(crate) use dispatch::unimplemented_worker_hint;
-pub use socket::socket_for;
+pub(crate) use socket::socket_for;
