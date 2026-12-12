@@ -13,7 +13,7 @@ end to find where a change belongs.
   dashboard leaves sessions running. There is no mx daemon.
 - **By default, one project root = one registry = one tmux socket.** A linked
   git worktree is its own root and therefore its own dashboard world.
-- **CLI text is the interface.** The static help pages in `src/help/` are
+- **CLI text is the interface.** The static help pages in `src/help.rs` are
   authoritative and answer before config loading.
 - **Tests pin the wire format.** `tests/` drives a per-socket fake tmux script
   and asserts on the argv log. Changing a command line is changing a contract.
@@ -24,7 +24,7 @@ argv
   -> resolve root: --root > MX_PROJECT > nearest .git / .mx
   -> load config: compiled defaults < global < project
   -> dispatch
-       |-- static help page                        (src/help/)
+       |-- static help page                        (src/help.rs)
        |-- worker / registry / tmux verbs          (src/worker/ et al.)
        |-- mx mcp: stdio JSON-RPC tools            (src/mcp/)
        |-- mx install / mx mcp install: wiring      (src/mcpconfig/)
@@ -66,7 +66,7 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/main.rs` | 109 | crate root: `mod` declarations + `main`; all CLI logic lives in `cli/` | adding a module, or the top-level entry |
 | `src/cli/` | 864 | argv, global options, dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
 | `src/commands/` | 4679 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
-| `src/help/` | 1426 | the static help pages and `command_help` path map; they answer before config loads | adding a command's `--help`, or fixing what an option list promises |
+| `src/help.rs` | 1313 | the static help pages, the two command tables (`TOP`, `SUBS`) and the one `page_for` resolver; they answer before config loads | adding a command's `--help`, or fixing what an option list promises |
 | `src/skill.rs` | 52 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
 | `src/dashboard/` | 3077 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw | changing what a tick does or how the list is refreshed |
 | `src/tui/` | 4536 | dashboard `App` state, `handle_key` (`keys`), filter/tree/state, and `tui/paint/` (compose/paint, rows, overlays) | changing keys, state, screen flow, layout or styling |
@@ -176,7 +176,7 @@ same list minus `objective`) -- still cycles, still not a DAG.
 
 | Task | Start | Then | Pinned by |
 |---|---|---|---|
-| Add or change a CLI command/flag | `src/help/` page + `src/cli/` parser and dispatch | the `cmd_*` body in `src/commands/` | `tests/` command tests |
+| Add or change a CLI command/flag | `src/help.rs` page + table line, `src/cli/` parser and dispatch | the `cmd_*` body in `src/commands/` | `tests/` command tests |
 | Change spawn/restart argv, env, launch flags | `src/worker/` | `src/config/` placeholders | fake tmux log assertions |
 | Change a worker record or `list --json` | `src/registry/` | `src/commands/` JSON output, `src/mcp/` tool result | `tests/` JSON shape |
 | Change tmux behavior | `src/tmux/` | - | command tests |
@@ -361,7 +361,7 @@ the previous dashboard produced no frame at all within 6 s.
   every policy so a `none` worker can still report a broken harness. Its file is
   machine-wide (`XDG_DATA_HOME`, else `~/.local/share`, overridable by
   `MX_FEEDBACK_FILE`), never inside a project's `.mx`.
-- **Static help is the interface.** A missing flag is answered by `src/help/`
+- **Static help is the interface.** A missing flag is answered by `src/help.rs`
   help text, not by guessing from the parser. Update both together.
 - **Status transitions live only in `src/worker/`.** Persisted statuses:
   `pending`, `running`, `waiting`, `done`, `error`, `paused`, `denied`,

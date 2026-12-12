@@ -12,6 +12,7 @@ mod paths;
 mod sanitize;
 mod shell;
 mod slug;
+mod suggest;
 mod time;
 mod version;
 mod width;
@@ -27,6 +28,7 @@ pub(crate) use paths::{
 pub(crate) use sanitize::{display_safe, sanitize_terminal_text};
 pub(crate) use shell::shell_quote;
 pub(crate) use slug::{fnv1a, slugify, truncate_slug};
+pub(crate) use suggest::did_you_mean;
 pub(crate) use time::{human_age, now_secs, parse_rfc3339_secs};
 pub(crate) use version::{parse_version, version};
 #[cfg(test)]

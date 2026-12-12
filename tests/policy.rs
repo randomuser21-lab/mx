@@ -377,7 +377,7 @@ fn help_is_specific_and_survives_a_bare_project() {
     assert!(ok, "{err}");
     for needle in [
         "--mx-tools SPEC",
-        "--harness, -H NAME",
+        "--harness, -H HARNESS",
         "--objective, -O NAME",
     ] {
         assert!(out.contains(needle), "{needle} missing from:\n{out}");
@@ -387,7 +387,7 @@ fn help_is_specific_and_survives_a_bare_project() {
     let (ok, out, _) = p.run(&["objective", "--help"]);
     assert!(ok);
     assert!(out.contains("mx objective write NAME"), "{out}");
-    assert!(out.contains(".mx/objectives/<slug>.md"), "{out}");
+    assert!(out.contains("directory of the project state directory (`mx config` prints that directory;"), "{out}");
     let (ok, out, _) = p.run(&["objective", "write", "--help"]);
     assert!(ok);
     assert!(out.contains("--force"), "{out}");
