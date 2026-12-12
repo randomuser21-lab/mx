@@ -261,42 +261,6 @@ impl Caller {
     }
 }
 
-/// The single policy resolution shared by the CLI gate and the MCP server
-/// (SPEC-02 §4): a resolved worker (pane, or env fallback backed by a
-/// record) takes its record's policy (`mx_tools: None` keeps the historical
-/// unrestricted behaviour); a claimed name with no record and a pane
-/// without a record are restricted to *nothing*; the orchestrator and the
-/// warned no-tty unresolved caller are unrestricted.
-pub(crate) fn policy_for_caller(root: &Path, caller: &Caller) -> crate::policy::ToolPolicy {
-    let from_record = |name: &str| match crate::registry::find(root, name) {
-        Ok(Some(record)) => record.mx_tools.map_or_else(
-            crate::policy::ToolPolicy::all,
-            crate::policy::ToolPolicy::from_names,
-        ),
-        // A record that exists but cannot be read must not widen the
-        // policy, and a record deleted while the worker still runs denies
-        // everything.
-        _ => crate::policy::ToolPolicy::from_names(Vec::<String>::new()),
-    };
-    // One record read per call. The env-fallback claim used to go through
-    // `resolved_worker` (which reads the record to prove the claim) and then
-    // through `from_record` (which read the same record again): two listings
-    // of the same name for one decision. The outcome is identical - a claim
-    // the record does not back is denied by the very same miss - so the
-    // name goes straight to the one read that decides the policy.
-    match caller {
-        Caller::Worker { name, .. } => from_record(name),
-        // A claimed name no record backs: restricted to nothing.
-        Caller::NoTty { env_name: Some(name) } => from_record(name),
-        Caller::PaneWithoutRecord { .. } => {
-            crate::policy::ToolPolicy::from_names(Vec::<String>::new())
-        }
-        Caller::Orchestrator | Caller::NoTty { env_name: None } => {
-            crate::policy::ToolPolicy::all()
-        }
-    }
-}
-
 /// Resolve the caller of this process (SPEC-02 §3). The first pane whose
 /// tty matches the controlling tty decides: a record for its session makes
 /// a pane worker, no record makes [`Caller::PaneWithoutRecord`] and stops
@@ -859,72 +823,6 @@ mod tests {
                 "{what} must fail closed as EnumerationFailed, not read as no pane match"
             );
         }
-    }
-
-    /// SPEC-02 §4 as one table: the sentinel and the ghost claim are
-    /// restricted to nothing, the orchestrator and the warned no-tty
-    /// caller are unrestricted, and a resolved worker (pane or env
-    /// fallback backed by a record) takes its record's policy. This is
-    /// the resolution both the CLI gate and the MCP server share.
-    #[test]
-    fn policy_for_caller_keeps_the_sentinel_empty_and_the_orchestrator_unrestricted() {
-        let root = std::env::temp_dir().join(format!("mx-ident-policy-{}", random_id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
-        std::fs::write(
-            root.join(".mx/workers/child.json"),
-            r#"{"name":"child","harness":"omp","task":"x","dir":"/tmp","session":"mx-child","created":1,"updated":1,"status":"running","orchestrator":"","parent":"","depth":0,"socket":"","mx_tools":["message_parent"]}"#,
-        )
-        .unwrap();
-
-        let restricted = policy_for_caller(
-            &root,
-            &Caller::Worker {
-                name: "child".to_string(),
-                via: CallerVia::Pane,
-            },
-        );
-        assert!(restricted.allows("message_parent"));
-        assert!(!restricted.allows("list_workers"));
-        assert_eq!(
-            policy_for_caller(
-                &root,
-                &Caller::NoTty {
-                    env_name: Some("child".to_string())
-                },
-            ),
-            restricted,
-            "an env fallback backed by a record is the same worker"
-        );
-        for caller in [
-            Caller::PaneWithoutRecord {
-                tty: "/dev/pts/9".to_string(),
-                session: "mx-child".to_string(),
-            },
-            // Enumeration failure form (T1): no pane identified, still empty.
-            Caller::PaneWithoutRecord {
-                tty: "/dev/pts/9".to_string(),
-                session: String::new(),
-            },
-            Caller::NoTty {
-                env_name: Some("ghost".to_string()),
-            },
-        ] {
-            let policy = policy_for_caller(&root, &caller);
-            assert!(!policy.is_unrestricted(), "{caller:?} must not widen");
-            assert!(!policy.allows("message_parent"), "{caller:?}");
-            assert!(!policy.allows("list_workers"), "{caller:?}");
-        }
-        for caller in [
-            Caller::Orchestrator,
-            Caller::NoTty { env_name: None },
-        ] {
-            assert!(
-                policy_for_caller(&root, &caller).is_unrestricted(),
-                "{caller:?} is the orchestrator"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A restricted worker must not borrow a sibling's identity (and so its

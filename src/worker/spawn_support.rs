@@ -333,7 +333,6 @@ pub(crate) fn build_record(
     parent: &str,
     depth: usize,
     socket: &str,
-    mx_tools: &crate::policy::ToolPolicy,
     objective_slug: &str,
     now: u64,
 ) -> Worker {
@@ -361,11 +360,6 @@ pub(crate) fn build_record(
         parent: parent.into(),
         depth,
         socket: socket.into(),
-        mx_tools: if mx_tools.is_unrestricted() {
-            None
-        } else {
-            Some(mx_tools.names().iter().map(std::string::ToString::to_string).collect())
-        },
         objective: objective_slug.into(),
         model: request.model.trim().into(),
         // Not in the record: a freshly spawned worker has not been judged yet.

@@ -54,57 +54,6 @@ pub(crate) struct Spawned {
     pub warnings: Vec<String>,
 }
 
-/// The tool policy a spawn inherits from its parent record.
-///
-/// MCP removed: nothing in this zone derives a policy from a request any more,
-/// so this survives only because `spawn_support::resolve_tools` (owned by
-/// another zone, on its way out) still calls it. Delete it with that caller.
-fn inherited_tools(root: &Path, parent: &str) -> Result<crate::policy::ToolPolicy, String> {
-    if parent.is_empty() {
-        // Defense in depth (ID-01, SPEC-02 §7): an empty parent inherits
-        // `all()` only for a resolved orchestrator or the warned no-tty
-        // unresolved caller. An unrestricted worker keeps `all()` for a root
-        // parent, which is what restarting a root worker under it needs.
-        return inherited_root_tools(root, &resolve_caller(root));
-    }
-    Ok(crate::registry::find(root, parent)?
-        .and_then(|record| record.mx_tools).map_or_else(crate::policy::ToolPolicy::all, crate::policy::ToolPolicy::from_names))
-}
-
-/// The tool policy a root spawn inherits from the caller itself.
-fn inherited_root_tools(
-    root: &Path,
-    caller: &Caller,
-) -> Result<crate::policy::ToolPolicy, String> {
-    match caller {
-        Caller::Orchestrator | Caller::NoTty { env_name: None } => {
-            Ok(crate::policy::ToolPolicy::all())
-        }
-        Caller::Worker { name, .. } => match crate::registry::find(root, name)? {
-            Some(record) if record.mx_tools.is_none() => Ok(crate::policy::ToolPolicy::all()),
-            Some(record) => Err(format!(
-                "tool policy `all` widens what this caller allows (allowed: {}): a root spawn needs a resolved orchestrator",
-                crate::policy::ToolPolicy::from_names(record.mx_tools.unwrap_or_default()).describe()
-            )),
-            None => Err(format!(
-                "tool policy `all` widens what this caller allows (allowed: {}): a root spawn needs a resolved orchestrator",
-                crate::policy::ToolPolicy::from_names(Vec::<String>::new()).describe()
-            )),
-        },
-        Caller::NoTty { env_name: Some(name) } => match crate::registry::find(root, name)? {
-            Some(record) if record.mx_tools.is_none() => Ok(crate::policy::ToolPolicy::all()),
-            _ => Err(format!(
-                "tool policy `all` widens what worker `{}` allows: a root spawn needs a resolved orchestrator",
-                crate::util::display_safe(name, false)
-            )),
-        },
-        Caller::PaneWithoutRecord { .. } => Err(
-            "tool policy `all` widens what this caller allows (allowed: no tools): a pane without a worker record is restricted to nothing"
-                .to_string(),
-        ),
-    }
-}
-
 mod approve;
 mod broadcast;
 mod diagnose;

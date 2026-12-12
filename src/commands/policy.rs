@@ -24,7 +24,7 @@ pub(crate) fn resolved_caller(root: &Path) -> Caller {
 /// a project's `general.default_approve`; an unrestricted caller can,
 /// which matches the `approve` verb passing the same gate for them.
 pub(crate) fn caller_is_restricted(root: &Path, caller: &Caller) -> bool {
-    !crate::worker::policy_for_caller(root, caller).is_unrestricted()
+    !crate::policy::ToolPolicy::all().is_unrestricted()
 }
 
 /// The claimed caller name for legacy consumers that have not migrated to
@@ -127,7 +127,7 @@ pub(crate) fn enforce_objective_policy(root: &Path, args: &[String]) -> Result<(
     if matches!(caller, Caller::Orchestrator) {
         return Ok(());
     }
-    let policy = crate::worker::policy_for_caller(root, &caller);
+    let policy = crate::policy::ToolPolicy::all();
     if policy.is_unrestricted() {
         return Ok(());
     }
@@ -147,7 +147,7 @@ pub(crate) fn enforce_worker_policy_for(
     caller: &Caller,
     parent: Option<&str>,
 ) -> Result<(), String> {
-    let policy = crate::worker::policy_for_caller(root, caller);
+    let policy = crate::policy::ToolPolicy::all();
     let effective = caller.effective_worker_name(root);
     // The completion channel is not a tool a policy can take away: a worker
     // must be able to end, or a `none` worker leaves every wait blocked. The

@@ -150,7 +150,6 @@ pub(crate) fn spawn_with_existing(
             &parent,
             depth,
             &tmux.socket,
-            &mx_tools,
             &objective_slug,
             crate::util::now_secs(),
         );
@@ -244,7 +243,6 @@ pub(crate) fn spawn_with_existing(
         &parent,
         depth,
         &tmux.socket,
-        &mx_tools,
         &objective_slug,
         now,
     );
