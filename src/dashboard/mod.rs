@@ -24,7 +24,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use actions::{dispatch_key, ActionJobs};
-use draw::{draw, expire_toast, resize, wait_for_input};
+use draw::{clamp_wait, draw, expire_toast, resize, wait_for_input};
 use refresh::RefreshThread;
 
 /// Status refresh shared by `list` and the dashboard. `cfg` is `None` when
@@ -91,11 +91,22 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
             // short busy slice instead of the normal cadence so its
             // completion (and busy-toast re-stamp) lands promptly; keys
             // are still read and handled between those wakes.
+            // A held lone `ESC` gives the wait its own deadline (TUI-03):
+            // the parser only resolves it when the loop calls
+            // `flush_expired`, so waiting past that deadline would delay
+            // `Esc` by up to the 1 s refresh cap.
+            let esc_remaining = parser.esc_deadline();
             match jobs.poll_wait() {
                 Some(slice) => {
-                    terminal.wait_readable(slice);
+                    // A job's short slice must not outlast the ESC deadline,
+                    // or an `Esc` typed while a spawn runs waits for it.
+                    let wait = match esc_remaining {
+                        Some(esc) => slice.min(esc),
+                        None => slice,
+                    };
+                    terminal.wait_readable(clamp_wait(wait));
                 }
-                None => wait_for_input(&terminal, &app, &tick),
+                None => wait_for_input(&terminal, &app, &tick, esc_remaining),
             }
             let bytes = terminal.read_input();
             // TUI-04 (minimal hook, see submit-result): a hung-up tty

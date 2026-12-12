@@ -33,9 +33,13 @@ pub(crate) use time::{human_age, now_secs, parse_rfc3339_secs};
 pub(crate) use version::{parse_version, version};
 #[cfg(test)]
 pub(crate) use width::boundary_at;
-pub(crate) use width::{
-    boundary_at_with_width, char_width, clip, cluster_len, display_width, push_display,
-};
+// `char_width` is re-exported for the width tests only: after
+// `tui::paint::forms::field_line` started measuring rendered clusters, nothing
+// in a non-test build calls it here (`util::paths` imports it from `width`
+// directly).
+#[cfg(test)]
+pub(crate) use width::char_width;
+pub(crate) use width::{boundary_at_with_width, clip, cluster_len, display_width, push_display};
 
 /// A temp directory that removes itself when it is dropped.
 ///

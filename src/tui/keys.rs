@@ -1,14 +1,14 @@
 //! Key handling: the top-level router and one handler per screen. Produces an
 //! `Action` for the loop; never touches the disk or tmux.
 
-use super::{App, Action, Screen, snap_selection, close_log, move_selection, jump_selection, NewAgentForm, scroll_log, scroll_log_start, scroll_log_end};
+use super::{App, Action, Screen, snap_selection, close_log, move_selection, jump_selection, NewAgentForm, scroll_log, scroll_log_start, scroll_log_end, help_window, max_help_scroll};
 use crate::term::Key;
 
 /// Smallest terminal that can show every row of the new-worker form, as
 /// `draw_new_form` draws it. Key handling and the painter must agree on this:
 /// routing keys to a form the painter replaced with a "terminal too small"
 /// notice would let Ctrl-S or Enter spawn from a prompt nobody can see.
-pub(crate) const FORM_MIN_SIZE: (usize, usize) = (50, 23);
+pub(crate) const FORM_MIN_SIZE: (usize, usize) = (50, 21);
 
 /// Longest paste a text field accepts, in characters (TUI-03). Fields
 /// are single-line prompts rendered clipped to the pane; the parser's
@@ -93,7 +93,7 @@ pub(crate) fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         }
         Screen::New(_) => handle_new_form_key(app, key, form_visible),
         Screen::Log => handle_log_key(app, &key),
-        Screen::Help => handle_help_key(app, &key),
+        Screen::Help { .. } => handle_help_key(app, &key),
     }
 }
 
@@ -213,8 +213,10 @@ fn handle_browse_key(app: &mut App, key: &Key) -> Option<Action> {
             app.screen = Screen::ConfirmDelete(name);
             Action::None
         }),
+        // Help always opens on its first table row: a stale position would
+        // hide the top of the list from a reader who never scrolled.
         Key::Char('?') => {
-            app.screen = Screen::Help;
+            app.screen = Screen::Help { scroll: 0 };
             None
         }
         // The overlay's text is read by the caller: key handling never
@@ -294,11 +296,11 @@ fn new_form_key(
             (None, false)
         }
         Key::Tab => {
-            form.focus = (form.focus + 1) % 5;
+            form.focus = (form.focus + 1) % 4;
             (None, true)
         }
         Key::BackTab => {
-            form.focus = (form.focus + 4) % 5;
+            form.focus = (form.focus + 3) % 4;
             (None, true)
         }
         // Enter in the task field inserts a newline: tasks are often
@@ -326,7 +328,6 @@ fn new_form_key(
                 0 => &mut form.name,
                 2 => &mut form.model,
                 3 => &mut form.task,
-                4 => &mut form.mx_tools,
                 _ => return (None, true),
             };
             form.error = None;
@@ -374,17 +375,6 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
     let harness = harness.name.clone();
     let task = form.task.text.trim().to_string();
     let model = form.model.text.trim().to_string();
-    let tools_text = form.mx_tools.text.trim().to_string();
-    let mx_tools = if tools_text.is_empty() {
-        None
-    } else {
-        if let Err(e) = crate::policy::ToolPolicy::parse(&tools_text) {
-            form.error = Some(e);
-            form.focus = 4;
-            return None;
-        }
-        Some(tools_text)
-    };
     if !name
         .chars()
         .next()
@@ -403,7 +393,6 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
         name,
         harness,
         task,
-        mx_tools,
         model,
     })
 }
@@ -436,13 +425,59 @@ fn handle_log_key(app: &mut App, key: &Key) -> Option<Action> {
     }
 }
 
-/// Keys on the help overlay: any dismiss key closes it, none may quit.
+/// Keys on the help overlay: any dismiss key closes it, none may quit, and the
+/// scroll keys walk a table taller than the box.
 fn handle_help_key(app: &mut App, key: &Key) -> Option<Action> {
     match key {
+        // Closing drops the position with the variant, so reopening starts at
+        // the top: nothing about the dismissed overlay survives to be reused.
         Key::Char('?' | 'q') | Key::Esc | Key::CtrlC => {
             app.screen = Screen::Browse;
             None
         }
+        Key::PageUp => {
+            scroll_help(app, -1);
+            None
+        }
+        Key::PageDown => {
+            scroll_help(app, 1);
+            None
+        }
+        Key::Home => {
+            set_help_scroll(app, 0);
+            None
+        }
+        Key::End => {
+            set_help_scroll(app, max_help_scroll(app));
+            None
+        }
         _ => None,
+    }
+}
+
+/// Move the help table by whole pages. One page is exactly the rows the box
+/// shows, so a press moves what the reader can see and the position always
+/// lands on a screen boundary; the result is clamped, never past the ends.
+fn scroll_help(app: &mut App, pages: isize) {
+    let window = help_window(app.size.1).max(1);
+    let max = max_help_scroll(app);
+    let step = window.saturating_mul(pages.unsigned_abs());
+    let Screen::Help { scroll } = &mut app.screen else {
+        return;
+    };
+    let current = (*scroll).min(max);
+    *scroll = if pages >= 0 {
+        current.saturating_add(step).min(max)
+    } else {
+        current.saturating_sub(step)
+    };
+}
+
+/// Park the help table on a row, clamped to the last screen. `End` uses this,
+/// so the last row of the table is always reachable on a box that clips it.
+fn set_help_scroll(app: &mut App, to: usize) {
+    let max = max_help_scroll(app);
+    if let Screen::Help { scroll } = &mut app.screen {
+        *scroll = to.min(max);
     }
 }

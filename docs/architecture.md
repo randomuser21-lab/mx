@@ -220,6 +220,17 @@ repaint what did not change.
   `Line::push` clips through `util::push_display` — the same cluster walk as
   `display_width` — and `wrap` breaks long tokens with `util::boundary_at`
   instead of indexing characters.
+- **A text field measures the same way the row does.**
+  `paint::forms::field_line` scrolls its window, snaps the cursor and cuts
+  `before`/`cur`/`after` on *rendered cluster* boundaries
+  (`util::cluster_len` + `util::display_width`). Measuring per character made a
+  ZWJ sequence count 6 columns where the row draws 2 and put a reverse-video
+  cursor block on a zero-width combining mark; both split a cluster the
+  terminal then draws as two glyphs.
+- **The new-worker form asks for four things.** Name, harness, model, task —
+  `NewAgentForm` has no tool-policy field and the dashboard sends no allowlist,
+  so `FORM_MIN_SIZE` is 50x21 for a 19-row box. Anything the box would need to
+  say about policy is gone with the MCP support.
 - **Captured pane text cannot move the cursor.** Worker output is untrusted, so
   `sanitize_terminal_text` / `display_safe` / `push_display` strip every control
   character except a kept newline, expand a tab to four spaces (a terminal
@@ -265,7 +276,21 @@ repaint what did not change.
   on an idle pass and exactly one open for the delta when a file grows.
 - **`?` is a real overlay.** The help box composes over dimmed rows, every
   dismiss key (`?`, `q`, `esc`) returns to Browse, and none of them may quit
-  the dashboard.
+  the dashboard. Its key table (`tui::HELP_ROWS`, 14 rows) is taller than any
+  small terminal, so the overlay is a *window* on it: the scroll position lives
+  in `Screen::Help { scroll }` — not in `App`, and `screen_id` stays 5 so a page
+  only repaints — and `pgup`/`pgdn`/`home`/`end` walk it. `tui::help_window`
+  sizes both the window the keys move and the rows `draw_help` stamps, so a
+  press and the painter cannot disagree; the title then reads `1-10 of 14` and
+  the action row announces the keys. Nothing is out of reach at the 48x12
+  minimum.
+- **A held `ESC` has its own deadline.** `KeyParser` holds a lone trailing
+  `ESC` for `ESC_TIMEOUT` (50 ms) so a split `ESC[A` still reassembles, and only
+  `flush_expired` resolves it. The loop therefore asks
+  `KeyParser::esc_deadline` how long it may sleep and caps the wait with it
+  (`draw::next_wait`, the same minimum the toast deadline uses), instead of
+  leaving `Esc` to the 1 s resize cap. Leaving typing mode or dismissing an
+  overlay lands in ~50 ms, not a second.
 - **No forks in the loop.** Window size comes from `TIOCGWINSZ` on the tty fd
   and the loop parks in `poll(2)` (`Terminal::wait_readable`) rather than
   polling with `stty`. `stty` is still used to save/restore termios (`-g`,

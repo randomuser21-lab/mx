@@ -65,7 +65,7 @@ fn every_box_row_keeps_its_sides() {
 
 #[test]
 fn help_overlay_renders_within_the_frame_at_all_sizes() {
-    let app = app_with(Screen::Help);
+    let app = app_with(Screen::Help { scroll: 0 });
     for (width, height) in [(48, 12), (80, 24), (100, 30), (200, 50)] {
         let frame = compose(&app, width, height);
         let plain: Vec<String> = frame.rows().iter().map(|row| strip_escapes(row)).collect();
@@ -86,6 +86,84 @@ fn help_overlay_renders_within_the_frame_at_all_sizes() {
             );
         }
     }
+}
+
+/// The help table is taller than a small terminal. The box used to clip its
+/// tail for good, because nothing scrolled: this pins that the windowed box
+/// starts at the top, says there is more, and that `End` reaches the last key
+/// the table lists.
+#[test]
+fn help_overlay_scrolls_to_the_last_key_on_a_short_terminal() {
+    for (width, height) in [(48, 12), (80, 15)] {
+        let mut app = app_with(Screen::Help { scroll: 0 });
+        // The keys read `App::size`, the painter the frame it is handed: both
+        // have to name the same terminal or the test scrolls a different box.
+        app.size = (width, height);
+        let rows = |app: &App| -> Vec<String> {
+            compose(app, width, height)
+                .rows()
+                .iter()
+                .map(|row| strip_escapes(row))
+                .collect()
+        };
+        let top = rows(&app);
+        let shown = HELP_ROWS
+            .iter()
+            .filter(|(_, meaning)| top.iter().any(|row| row.contains(meaning)))
+            .count();
+        assert!(
+            shown < HELP_ROWS.len(),
+            "{width}x{height} drew the whole table: {top:?}"
+        );
+        assert!(
+            !top.iter().any(|row| row.contains("quit the dashboard")),
+            "an out-of-window row was drawn at {width}x{height}: {top:?}"
+        );
+        assert!(
+            top.iter().any(|row| row.contains("pgup/pgdn")),
+            "the clipped box does not say how to scroll at {width}x{height}: {top:?}"
+        );
+        assert_rows_exact(&app, "help top", width, height);
+
+        assert!(handle_key(&mut app, Key::End).is_none());
+        let bottom = rows(&app);
+        assert!(
+            bottom.iter().any(|row| row.contains("quit the dashboard")),
+            "end never reached the last key at {width}x{height}: {bottom:?}"
+        );
+        assert_rows_exact(&app, "help end", width, height);
+        // Scrolling is a repaint of the overlay, not a screen change: a new id
+        // would clear the screen and flash on every page press.
+        assert_eq!(screen_id(&app), 5, "scrolling changed the id");
+    }
+}
+
+/// At 100x30 the box is taller than the table: every key is drawn, and the
+/// box's own action line must not claim there is something to scroll to.
+#[test]
+fn help_overlay_does_not_announce_scrolling_when_the_table_fits() {
+    let app = app_with(Screen::Help { scroll: 0 });
+    let plain: Vec<String> = compose(&app, 100, 30)
+        .rows()
+        .iter()
+        .map(|row| strip_escapes(row))
+        .collect();
+    for (key, meaning) in HELP_ROWS {
+        assert!(
+            plain.iter().any(|row| row.contains(key) && row.contains(meaning)),
+            "{key:?} missing at 100x30: {plain:?}"
+        );
+    }
+    // Only the box rows are the claim: the footer bar advertises the scroll
+    // keys on every help frame, which is fine.
+    assert!(
+        !plain
+            .iter()
+            .filter(|row| row.contains('│'))
+            .any(|row| row.contains("pgup/pgdn")),
+        "the box claims scrolling with nothing to scroll: {plain:?}"
+    );
+    assert_rows_exact(&app, "help full", 100, 30);
 }
 
 #[test]
@@ -136,7 +214,7 @@ fn every_row_is_exactly_the_frame_width() {
         ("filter prompt", filtering),
         ("filter applied", applied),
         ("filter empty", empty),
-        ("help", app_with(Screen::Help)),
+        ("help", app_with(Screen::Help { scroll: 0 })),
         ("new form", new_form),
         // Confirm titles are built with `push`, the trusted path, from a
         // worker name: the dialog must survive clusters whose rendered
@@ -215,5 +293,34 @@ fn a_deep_chain_at_48_cols_never_exceeds_the_frame() {
             );
         }
         assert_rows_exact(&app, &format!("deep chain depth {depth}"), 48, 12);
+    }
+}
+
+/// The new-worker form asks for a name, a harness, a model and a task — and
+/// nothing else: the tool policy the dashboard used to edit is gone with MCP
+/// support, so no label may offer it and the box is two rows shorter.
+#[test]
+fn the_new_form_asks_for_four_fields_and_no_tool_policy() {
+    let app = app_with(Screen::New(NewAgentForm::new(&Config::default())));
+    // Its own documented minimum, then a roomy terminal.
+    for (width, height) in [(50, 21), (80, 24), (120, 40)] {
+        let frame = compose(&app, width, height);
+        let all: String = (0..height)
+            .map(|row| strip_escapes(frame.row(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for label in ["name", "harness", "model", "task"] {
+            assert!(
+                all.contains(label),
+                "the {label} field is missing at {width}x{height}: {all}"
+            );
+        }
+        for gone in ["mx tools", "mx-tools", "parent-only", "policy"] {
+            assert!(
+                !all.contains(gone),
+                "the form still offers {gone:?} at {width}x{height}: {all}"
+            );
+        }
+        assert_rows_exact(&app, "new form", width, height);
     }
 }

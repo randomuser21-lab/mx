@@ -6,7 +6,7 @@
 //! [`overlays`], and the word-wrap helper in [`text`]. Everything the rest of
 //! the crate reaches through `paint::*` is re-exported here.
 
-use super::{Frame, App, NewAgentForm, FORM_MIN_SIZE, BG_DIM, YELLOW, FAINT, RED, ACCENT, BOLD, MUTED, FG, Field, GREEN, LOG_LINES, tree_rows_filtered, objective_count, TreeRow, SEL_BG, unread_for, tree_rows, build_tree_index, Screen, shown_indices, BG_BAR, RESET, log_scrollable, BG_TOAST, BG_BOX, BLUE};
+use super::{Frame, App, NewAgentForm, FORM_MIN_SIZE, BG_DIM, YELLOW, FAINT, RED, ACCENT, BOLD, MUTED, FG, Field, GREEN, LOG_LINES, tree_rows_filtered, objective_count, TreeRow, SEL_BG, unread_for, tree_rows, build_tree_index, Screen, shown_indices, BG_BAR, RESET, log_scrollable, BG_TOAST, BG_BOX, BLUE, HELP_ROWS, help_window};
 pub(super) use crate::util::{cluster_len, display_width, human_age, shorten_path};
 use std::fmt::Write as _;
 
@@ -102,7 +102,7 @@ pub(crate) fn compose_into(app: &App, width: usize, height: usize, frame: &mut F
         }
         Screen::ConfirmKill(name) => forms::draw_confirm(frame, name, width, height),
         Screen::ConfirmDelete(name) => forms::draw_delete_confirm(frame, name, width, height),
-        Screen::Help => overlays::draw_help(frame, width, height),
+        Screen::Help { scroll } => overlays::draw_help(frame, width, height, *scroll),
         Screen::Log => overlays::draw_log(frame, app, width, height),
     }
     // Footer last: an overlay is drawn over the body, so the key bar and the
@@ -160,13 +160,15 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
     let full = match &app.screen {
         Screen::Browse if app.filtering => "enter apply  esc clear cancel",
         Screen::Browse => {
-            "j/k move  enter jump  / filter  ? help  n new  r restart  d done  P pause  x kill  X delete  q quit"
+            // `enter` attaches to the session (and `o` does the same), so the
+            // bar must not call it a jump: nothing here scrolls a view.
+            "j/k move  enter attach  / filter  ? help  n new  r restart  d done  P pause  x kill  X delete  q quit"
         }
         Screen::New(_) => "tab field  h/l harness  enter create  esc cancel",
         Screen::ConfirmRestart(_) => "y restart  esc cancel",
         Screen::ConfirmKill(_) => "y confirm  esc cancel",
         Screen::ConfirmDelete(_) => "y delete permanently  esc cancel",
-        Screen::Help => "? toggle  esc close",
+        Screen::Help { .. } => "? toggle  esc close  pgup/pgdn scroll",
         Screen::Log if log_scrollable(app) => {
             "pgup/pgdn scroll  home/end oldest/newest  L / esc close"
         }
@@ -182,7 +184,8 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::New(_) if width >= 24 => "tab  enter  esc",
         Screen::New(_) => "enter esc",
         Screen::ConfirmRestart(_) | Screen::ConfirmKill(_) | Screen::ConfirmDelete(_) => "y  esc",
-        Screen::Help => "?  esc",
+        Screen::Help { .. } if width >= 24 => "?  esc  pgup/pgdn",
+        Screen::Help { .. } => "?  esc",
         Screen::Log if log_scrollable(app) && width >= 40 => "pgup/pgdn  L / esc  close",
         Screen::Log => "esc close",
     }
