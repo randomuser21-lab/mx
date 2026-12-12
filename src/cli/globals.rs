@@ -296,7 +296,6 @@ mod value_flag_tests {
             &["worker", "capture", "someone", "--lines", "--socket"][..],
             &["log", "--lines", "--root"][..],
             &["history", "-n", "--socket=foo"][..],
-            &["mcp", "--self", "--root", "--parent", "lead"][..],
             // Strip-safe verbs whose value flags the old hand-written list had
             // drifted away from the table on.
             &["worker", "messages", "x", "--since", "--root", "--json"][..],

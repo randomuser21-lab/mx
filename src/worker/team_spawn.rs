@@ -261,9 +261,8 @@ pub(crate) fn spawn_team(
 }
 
 /// How long a stream waits for members to settle before it stops and reports
-/// the rest as deferred. A CLI caller gets a generous default — a batch run
-/// can take an hour — while an MCP caller passes its own, bounded by the tool
-/// timeout.
+/// the rest as deferred. A batch run can take an hour, so the default is
+/// generous; `--stream-timeout` is the caller's own bound.
 pub(crate) const DEFAULT_SETTLE_SECS: u64 = 3600;
 /// Upper bound on one settle wait, so a typo cannot wedge a caller for a day.
 pub(crate) const MAX_SETTLE_SECS: u64 = 86_400;
@@ -318,7 +317,7 @@ pub(crate) fn launch_streaming(
         // The settle budget is a deadline, not a "no progress" signal: once it
         // passed, the members that never started are `deferred`, whatever the
         // last poll also settled. Starting another wave here overran the
-        // caller's budget by a whole spawn (the MCP tool's own timeout).
+        // caller's budget by a whole spawn.
         if hit_timeout {
             break;
         }

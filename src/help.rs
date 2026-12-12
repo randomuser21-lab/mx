@@ -28,7 +28,6 @@
 const INDEX_MARKER: &str = "<!--MX_INDEX-->";
 const ALIASES_MARKER: &str = "<!--MX_ALIASES-->";
 const WORKER_INDEX_MARKER: &str = "<!--MX_WORKER_INDEX-->";
-const MCP_INDEX_MARKER: &str = "<!--MX_MCP_INDEX-->";
 
 pub(crate) const HELP: &str = r#"mx — workers in isolated harness sessions
 
@@ -54,7 +53,6 @@ Exit codes:
                              warnings alone still exit 0
   mx restore              1 when some workers could not be restored (the
                              report is still printed)
-  mx mcp install          1 when a harness could not be configured
   mx lock acquire -- CMD  mx exits with CMD's own exit code
 
 Global options:
@@ -135,9 +133,9 @@ Usage:
   mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]
   mx feedback path
 
-`report_feedback` (MCP) and `mx feedback report` (CLI) are the same channel: one
-JSON line appended to a single file on this machine. Reports from every project
-land there, so they survive a worktree being removed. Each line carries what
+`mx feedback report` appends one JSON line to a single file on this machine.
+Reports from every project land there, so they survive a worktree being
+removed. Each line carries what
 went wrong, the context the worker supplied, and the worker, parent, project,
 session and harness mx already knows.
 
@@ -269,8 +267,8 @@ Usage:
   mx log [--lines|-n N] [--json] [--path]
 
 Every failure mx reports — a command that exits non-zero, a warning from a
-spawn or an inbox read, a dashboard action that did not stick, an MCP tool
-error — is appended to mx.log in the project state directory (`mx log --path`
+spawn or an inbox read, a dashboard action that did not stick — is appended
+to mx.log in the project state directory (`mx log --path`
 prints the exact path), one line per event:
 
   2026-11-15T14:57:06Z pid=4242 v=0.1.0 cmd=worker spawn error spawn tmux ...
@@ -348,28 +346,6 @@ pending, denied and killed records are skipped, and sessions that are still
 alive are left untouched. Parents are restored before their children, so the
 dashboard tree is rebuilt in order. Set general.restore_on_start to run it with
 the dashboard.
-";
-
-pub(crate) const MCP_HELP: &str = r"mx mcp — run the MCP server or prepare its harness wiring
-
-Usage:
-<!--MX_MCP_INDEX-->
-
-The tools are `spawn_worker`, `spawn_team`, `wait_workers`, `list_workers`,
-`list_models`, `read_worker`, `message_worker`, `message_parent`,
-`message_children`, `message_objective` and `set_worker_status`.
-`report_feedback` is always available, even under a restricted tool policy.
-`spawn_worker` accepts name, task, harness, model, directory, mx_tools and
-objective; `list_models` returns the model names a harness offers, so a worker
-can pick one before spawning. `spawn_team` accepts the same spec-level
-arguments (including a top-level harness, the default for members that name
-none) plus a workers array, at most 12 members, and starts the whole team in
-one call; max_in_flight, memory_budget_mb and stream_timeout_secs stream it
-instead of starting everyone at once, and a member may declare its own
-memory_mb. `read_worker` also takes since, messages and response_format, and
-inbox: true reads a worker's reports instead of its terminal. `wait_workers`
-takes names, objective, parent, idle_settle and timeout_seconds to join a whole
-group, and `list_workers` takes objective, parent, limit and view.
 ";
 
 pub(crate) const MASTER_HELP: &str = r"mx master — browse every project's workers
@@ -556,9 +532,8 @@ Usage:
                        [--stream-timeout SECS]
   mx worker spawn-team SPEC.json
 
-The spec is the same object the MCP `spawn_team` tool accepts, so a team that
-a worker describes can be replayed by hand and a team written by hand can be
-handed to a worker unchanged:
+The spec is a plain JSON object, so a team a worker describes can be replayed
+by hand and a team written by hand can be handed back unchanged:
 
   {
     "objective": "de-risk-mx",
@@ -602,11 +577,9 @@ member that has not settled by then stops the stream, and the members that
 never started are listed in "deferred" instead of blocking forever. A team that
 was never fully started exits 1.
 
-Budget values are positive integers. The CLI flags refuse a non-number
-outright, and through MCP a non-null "max_in_flight"/"memory_budget_mb" that
-is not a positive integer is rejected; in a spec file an absent, null, zero
-or otherwise non-positive-integer budget field is treated as unset for that
-field.
+Budget values are positive integers: the CLI flags refuse a non-number
+outright, and in a spec file an absent, null, zero or otherwise
+non-positive-integer budget field is treated as unset for that field.
 
 Every member is checked before the first tmux session starts, so a bad name, a
 repeated name, two names that map to the same session, an unknown harness fails
@@ -787,8 +760,7 @@ Usage:
 
 --objective addresses every live worker spawned for that objective;
 --parent addresses every live direct child of that worker. Give one scope:
-on this CLI, if both are given --objective wins; the MCP `message_objective`
-tool instead refuses `objective` and `parent` together. There is no `-O`
+if both are given --objective wins. There is no `-O`
 alias on this verb (unlike `wait`, `list` and `spawn`): `-O` in option
 position is refused as an unknown option. The caller and its ancestors are never targets (run
 from a worker, its whole caller chain is excluded; the orchestrator's
@@ -1092,7 +1064,7 @@ fn alias_block() -> String {
 }
 
 /// Substitute the runtime markers a page carries. Pages are static text; the
-/// index, the alias lines and the MCP usage are the only parts built from
+/// index and alias lines are the only parts built from
 /// [`crate::cli::surface`], so a page with none is returned untouched.
 fn render(page: &'static str) -> &'static str {
     if page.contains(INDEX_MARKER) || page.contains(ALIASES_MARKER) {
@@ -1105,19 +1077,6 @@ fn render(page: &'static str) -> &'static str {
                 WORKER_INDEX_MARKER,
                 &crate::cli::surface::worker_index_lines().join("\n"),
             )
-        });
-    }
-    if page.contains(MCP_INDEX_MARKER) {
-        static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        return PAGE.get_or_init(|| {
-            let lines: Vec<String> = crate::cli::surface::VERBS
-                .iter()
-                .filter(|v| v.path == "mcp" || v.path == "mcp install")
-                .flat_map(|v| v.usage.iter())
-                .flat_map(|l| l.split('\n'))
-                .map(|l| format!("  mx {l}"))
-                .collect();
-            page.replace(MCP_INDEX_MARKER, &lines.join("\n"))
         });
     }
     page
@@ -1288,7 +1247,6 @@ mod tests {
             "mx doctor",
             "mx log",
             "mx config",
-            "mx mcp",
             "mx install",
             "mx restore",
             "mx orchestrator-prompt",
@@ -1441,7 +1399,6 @@ mod tests {
             ("CONFIG_HELP", CONFIG_HELP),
             ("MODELS_HELP", MODELS_HELP),
             ("RESTORE_HELP", RESTORE_HELP),
-            ("MCP_HELP", render(MCP_HELP)),
             ("MASTER_HELP", MASTER_HELP),
             ("DASHBOARD_HELP", DASHBOARD_HELP),
             ("BACK_HELP", BACK_HELP),

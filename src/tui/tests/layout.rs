@@ -31,7 +31,6 @@ fn every_box_row_keeps_its_sides() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        mx_tools: None,
         model: "".into(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,

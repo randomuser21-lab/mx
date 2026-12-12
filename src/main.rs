@@ -48,7 +48,6 @@ mod inbox;
 mod lock;
 mod log;
 mod master;
-mod mcp;
 mod mcpconfig;
 mod messages;
 mod objective;

@@ -17,8 +17,8 @@ pub(crate) fn cmd_spawn(
     tmux: &Tmux,
     args: &[String],
 ) -> Result<i32, String> {
-    // A restricted worker drives mx through the CLI as well as through MCP.
-    // Refuse the command here so the policy is not just a prompt hint. The
+    // A restricted worker drives mx through the CLI. Refuse the command here
+    // so the policy is not just a prompt hint. The
     // caller is resolved once (pane first, SPEC-02) and reused below as the
     // child's parent: the environment alone must not reparent a grandchild
     // to the root when the pane names a restricted caller (ID-01).
@@ -82,8 +82,7 @@ pub(crate) fn cmd_spawn(
                 if caller_restricted {
                     // Filtered, not refused: leave `approve` untouched so
                     // the config default (or an explicit `--approve`)
-                    // decides, exactly as MCP `spawn_worker` records the
-                    // same caller. The warning after parsing names it.
+                    // decides. The warning after parsing names it.
                     no_approve_filtered = true;
                 } else {
                     approve = Some(false);
@@ -297,9 +296,8 @@ pub(crate) fn cmd_deny(root: &Path, args: &[String]) -> Result<i32, String> {
 }
 /// Start several workers from one JSON specification.
 ///
-/// The file is the same shape the MCP `spawn_team` tool takes, so a spec a
-/// harness writes can be replayed by hand, and a spec debugged by hand can be
-/// handed to a harness unchanged.
+/// The spec is a plain JSON object, so a spec a harness writes can be replayed
+/// by hand, and a spec debugged by hand can be handed to a harness unchanged.
 pub(crate) fn cmd_spawn_team(
     root: &Path,
     cfg: &Config,
@@ -416,14 +414,14 @@ pub(crate) fn cmd_spawn_team(
         settle_secs: settle_secs.unwrap_or(spec_budget.settle_secs),
     };
     let mut requests = spec.requests(Some(parent.as_str()), &cfg.general.default_harness);
-    // Parity with single `spawn` (and MCP `spawn_team`): `TeamSpec::requests`
+    // Parity with single `spawn`: `TeamSpec::requests`
     // leaves `pending` at the `SpawnRequest` default (`false`), so every
     // member would launch under `general.default_approve = true` unless the
     // surface applies the config here. There is no team `--no-approve`.
     for request in &mut requests {
         request.pending = cfg.general.default_approve;
     }
-    // Same streaming caveat as MCP `spawn_team`: pending records hold no
+    // Same streaming caveat as a started team: pending records hold no
     // in-flight slot and never settle, so keep none of the budget when
     // every member is only being recorded for approval.
     let budget = if cfg.general.default_approve {

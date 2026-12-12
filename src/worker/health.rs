@@ -306,7 +306,6 @@ mod tests {
             parent: parent.into(),
             depth: usize::from(!parent.is_empty()),
             socket: "".into(),
-            mx_tools: None,
             model: "".into(),
             objective: crate::objective::slug(objective).into(),
             health: Health::Unknown,

@@ -423,7 +423,6 @@ mod tests {
                 "",
                 0,
                 "",
-                &crate::policy::ToolPolicy::all(),
                 "",
                 100,
             )

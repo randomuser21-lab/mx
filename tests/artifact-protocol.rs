@@ -140,35 +140,6 @@ fn an_artifact_line_round_trips_through_the_inbox() {
     assert_eq!(out.matches("\"line\":").count(), 0, "{out}");
 }
 
-/// The same read through the MCP tool: the extra key flows through the text
-/// payload untouched, and a second call is still empty.
-#[test]
-fn an_artifact_line_is_visible_to_the_mcp_reader() {
-    let p = Project::new("artifact-mcp");
-    write_config(&p.dir);
-    spawn_one(&p, "reporter");
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "submit-result",
-        "reporter",
-        "--summary",
-        "see the file",
-        "--artifact",
-        "notes.md",
-    ]);
-    assert!(ok, "{err}");
-    let request = concat!(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
-        "\"name\":\"read_worker\",\"arguments\":{\"name\":\"reporter\",\"inbox\":true}}}\n"
-    );
-    let out = mcp_call(&p, &[], request);
-    assert!(out.contains("\"isError\":false"), "{out}");
-    assert!(out.contains("notes.md"), "{out}");
-    assert!(out.contains("see the file"), "{out}");
-    let out = mcp_call(&p, &[], request);
-    assert!(out.contains("\\n\\n[]"), "second read must be empty: {out}");
-}
-
 /// Backward compatibility on the READ side: a result line written by an older
 /// mx has no `artifact` key at all, and the inbox must return it byte-for-byte
 /// the same as any other line. The reader never requires the field, so an old

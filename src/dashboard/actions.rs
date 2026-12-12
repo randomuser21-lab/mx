@@ -1008,7 +1008,6 @@ mod tests {
             parent: "".into(),
             depth: 0,
             socket: "".into(),
-            mx_tools: None,
             model: "".into(),
             objective: "".into(),
             health: crate::worker::Health::Unknown,

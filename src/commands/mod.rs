@@ -296,7 +296,6 @@ mod cli_tests {
             (&["help", "worker", "spawn"], "--harness, -H HARNESS"),
             (&["init", "--help"], "config.toml.invalid"),
             (&["restore", "--help"], "restore_on_start"),
-            (&["mcp", "--help"], "spawn_worker"),
             (&["orchestrator-skill", "--help"], "--checklist"),
         ];
         for (args, needle) in cases {
@@ -392,7 +391,6 @@ mod cli_tests {
             parent: "".into(),
             depth: 0,
             socket: "".into(),
-            mx_tools: None,
             model: "".into(),
             objective: "".into(),
             health: crate::worker::Health::Unknown,

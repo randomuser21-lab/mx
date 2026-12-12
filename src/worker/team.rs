@@ -1,6 +1,50 @@
 use super::{Spawned, SpawnRequest};
-use crate::mcp::args::{allowed_args, check_unknown_fields, SPAWN_TEAM_MEMBER_ARGS};
 use std::path::PathBuf;
+
+/// Fields a `spawn-team` member may carry (`workers[i]` in the spec). The
+/// top-level entry in [`SPAWN_TEAM_ARGS`] is the other half of the schema;
+/// `team_spec_from_json` reads both lists from here so the two levels cannot
+/// drift apart.
+const SPAWN_TEAM_MEMBER_ARGS: &[&str] =
+    &["name", "task", "harness", "model", "memory_mb", "mx_tools"];
+
+/// The fields a `spawn-team` specification may carry at the top level.
+const SPAWN_TEAM_ARGS: &[&str] = &[
+    "objective",
+    "directory",
+    "mx_tools",
+    "harness",
+    "max_in_flight",
+    "memory_budget_mb",
+    "stream_timeout_secs",
+    "workers",
+];
+
+/// Reject the first key outside `allowed`, naming the offending field as
+/// `display(key)` renders it and suggesting the closest allowed field when
+/// one is plausibly the word the caller meant. Only names are checked: an
+/// explicit null on a known key stays an absent optional.
+fn check_unknown_fields<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    allowed: &[&str],
+    context: &str,
+    display: impl Fn(&str) -> String,
+) -> Result<(), String> {
+    for key in keys {
+        if allowed.contains(&key) {
+            continue;
+        }
+        let suggestion = crate::util::did_you_mean(key, allowed).map_or_else(
+            String::new,
+            |candidate| format!("; did you mean `{}`?", display(candidate)),
+        );
+        return Err(format!(
+            "unknown argument `{}` {context}{suggestion}",
+            display(key)
+        ));
+    }
+    Ok(())
+}
 
 /// One team spawn: the workers created, the ones that failed, and — when a
 /// streaming budget stopped the batch early — the ones that never started.
@@ -15,9 +59,8 @@ pub(crate) struct TeamSpawned {
 }
 
 impl TeamSpawned {
-    /// The report both surfaces return: the MCP tool and `mx worker
-    /// spawn-team` must answer the same thing, or a caller cannot switch
-    /// between them without re-reading its own parsing code.
+    /// The report `mx worker spawn-team` returns; the JSON shape is part of
+    /// the CLI contract callers parse.
     pub(crate) fn to_json(&self) -> String {
         let created: Vec<String> = self
             .created
@@ -216,9 +259,8 @@ pub(crate) struct TeamMember {
     pub memory_mb: Option<u64>,
 }
 
-/// A parsed `spawn_team` specification: the fields shared by every member,
-/// plus one entry per worker. Parsing lives here rather than in each caller
-/// so the MCP tool and the CLI accept exactly the same shape.
+/// A parsed `spawn-team` specification: the fields shared by every member,
+/// plus one entry per worker.
 pub(crate) struct TeamSpec {
     pub objective: String,
     pub directory: Option<PathBuf>,
@@ -289,22 +331,19 @@ fn narrow_to_team(member: Option<String>, team: Option<&str>) -> Option<String> 
 /// `{"objective":…,"directory":…,"mx_tools":…,"workers":[…]}`
 /// where each worker is `{"name":…,"task":…,"harness":…,"mx_tools":…}`.
 /// Unknown fields are refused at both levels — a member error names
-/// `workers[i].field` — because this parser is shared with the CLI
-/// `spawn-team --file` surface, where a typo would otherwise vanish.
+/// `workers[i].field` — because this parser backs the CLI `spawn-team --file`
+/// surface, where a typo would otherwise vanish.
 pub(crate) fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSpec, String> {
     let object = spec
         .as_object()
         .ok_or("the team spec must be a JSON object")?;
-    // Strict top level, against the same table the MCP gate enforces for
-    // `spawn_team` (its schema properties, budget keys included).
-    if let Some(allowed) = allowed_args("spawn_team") {
-        check_unknown_fields(
-            object.iter().map(|(key, _)| key.as_str()),
-            allowed,
-            "in the team spec",
-            std::string::ToString::to_string,
-        )?;
-    }
+    // Strict top level: the spec's own keys, budget keys included.
+    check_unknown_fields(
+        object.iter().map(|(key, _)| key.as_str()),
+        SPAWN_TEAM_ARGS,
+        "in the team spec",
+        std::string::ToString::to_string,
+    )?;
     let field = |key: &str| object.iter().find(|(k, _)| k == key).map(|(_, v)| v);
     let text = |key: &str| match field(key) {
         None | Some(crate::registry::Json::Null) => Ok(None),
