@@ -5,7 +5,7 @@ use crate::config::Config;
 use std::path::Path;
 
 #[must_use]
-pub fn socket_for(cfg: &Config, root: &Path, explicit: Option<String>) -> String {
+pub(crate) fn socket_for(cfg: &Config, root: &Path, explicit: Option<String>) -> String {
     if let Some(socket) = explicit {
         return socket;
     }
