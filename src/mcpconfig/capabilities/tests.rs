@@ -92,6 +92,64 @@ fn the_brief_names_only_the_tools_the_worker_may_call() {
     assert!(!none.contains("`spawn_worker("), "{none}");
 }
 
+/// The harness list in the CLI brief is the registry's, never a second copy of
+/// it: adding or removing a built-in has to move this line, because a stale
+/// list is exactly what let the brief name a harness mx no longer ships.
+#[test]
+fn the_harness_list_in_the_brief_comes_from_the_registry() {
+    let lines = capability_cli_lines();
+    let start = lines
+        .iter()
+        .position(|l| l.starts_with("- HARNESS is "))
+        .unwrap_or_else(|| panic!("no harness bullet in {lines:#?}"));
+    // The bullet may wrap: take it up to the next one.
+    let bullet: Vec<&str> = std::iter::once(lines[start].as_str())
+        .chain(
+            lines[start + 1..]
+                .iter()
+                .map(|l| l.as_str())
+                .take_while(|l| !l.starts_with("- ")),
+        )
+        .collect();
+    let flat = bullet
+        .iter()
+        .map(|l| l.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let flat = flat.strip_prefix("- ").unwrap().to_string();
+    // Every rendered line stays inside the width the rest of the block uses.
+    for line in &bullet {
+        assert!(
+            line.chars().count() <= CLI_LINE_WIDTH,
+            "harness line is {} columns: {line}",
+            line.chars().count()
+        );
+    }
+    // The listed names, in order, must be exactly the registry's: a name that
+    // left the registry may not linger, and one that joined must appear.
+    let (listed, tail) = flat
+        .split_once("; NAME is ")
+        .unwrap_or_else(|| panic!("unexpected shape: {flat}"));
+    assert_eq!(tail, "a short role name.");
+    let listed: Vec<&str> = listed
+        .strip_prefix("HARNESS is ")
+        .expect("the bullet states the harness list")
+        .split(", ")
+        .flat_map(|part| part.split(" or "))
+        .collect();
+    let registry_names = crate::harness::builtin_names();
+    let registry: Vec<&str> = registry_names.split(", ").collect();
+    assert_eq!(
+        listed, registry,
+        "the brief and the harness registry disagree:\n{flat}"
+    );
+    // Belt and braces: the joined form a reader sees names every built-in.
+    let rendered = lines.join("\n");
+    for name in &registry {
+        assert!(rendered.contains(name), "the brief omits {name}");
+    }
+}
+
 /// Every advertised tool has a prompt entry, in the same order: a tool
 /// added to `TOOL_NAMES` without one would be callable and undocumented.
 #[test]

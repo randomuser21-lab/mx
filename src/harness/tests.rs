@@ -169,7 +169,16 @@ fn every_builtin_receives_the_brief_through_its_channel() {
     let handled: Vec<&str> = BUILTINS.iter().map(|b| b.spec.name).collect();
     assert_eq!(
         handled,
-        ["claude", "codex", "omp", "pi", "freepi", "opencode", "unharnessed"]
+        [
+            "claude",
+            "codex",
+            "freebuff",
+            "omp",
+            "pi",
+            "freepi",
+            "opencode",
+            "unharnessed"
+        ]
     );
 
     let cfg = crate::config::Config::default();
@@ -379,6 +388,119 @@ fn every_builtin_is_fully_wired() {
         if std::ptr::eq(kind, &raw const omp::BUILTIN) {
             assert!(resumed.args.contains(&"--continue".to_string()), "{name}");
             assert!(!fresh.args.contains(&"--continue".to_string()), "{name}");
+        }
+    }
+}
+
+/// Compare one configured `Vec<String>` field against the registry's
+/// `&'static [&'static str]`: same values, same order. A list that is merely
+/// the right length is exactly how a dropped argument hides.
+fn assert_same_list(name: &str, field: &str, configured: &[String], spec: &[&str]) {
+    let configured: Vec<&str> = configured.iter().map(String::as_str).collect();
+    assert_eq!(
+        configured, spec,
+        "{name}: config `{field}` drifted from the built-in spec"
+    );
+}
+
+#[test]
+fn every_builtin_matches_its_default_config_entry() {
+    // `Config::default().harnesses` is copied out of `BUILTINS`
+    // (`config::spec::builtin_harnesses`), but nothing made the two tables
+    // agree: a built-in added, renamed or re-flagged only under
+    // `src/harness/builtins/` silently drops out of `mx config`, `mx doctor`,
+    // `mx models` and `mx worker spawn --harness` without a red test. Pin
+    // every field the copy carries, iterating the registry so a new harness is
+    // covered without editing this test.
+    let cfg = crate::config::Config::default();
+    for builtin in BUILTINS {
+        let spec = builtin.spec;
+        let h = cfg
+            .harnesses
+            .iter()
+            .find(|h| h.name == spec.name)
+            .unwrap_or_else(|| panic!("{}: missing from the default config", spec.name));
+        assert!(h.enabled, "{}: disabled in the default config", spec.name);
+        assert_eq!(h.label, spec.label, "{}: label", spec.name);
+        assert_eq!(h.command, spec.command, "{}: command", spec.name);
+        assert_eq!(h.prompt, spec.prompt, "{}: prompt", spec.name);
+        assert_eq!(
+            h.models_json_key, spec.models_json_key,
+            "{}: models_json_key",
+            spec.name
+        );
+        assert_eq!(
+            h.models_column, spec.models_column,
+            "{}: models_column",
+            spec.name
+        );
+        assert_eq!(
+            h.models_skip_lines, spec.models_skip_lines,
+            "{}: models_skip_lines",
+            spec.name
+        );
+        assert_same_list(spec.name, "args", &h.args, spec.args);
+        assert_same_list(spec.name, "brief_args", &h.brief_args, spec.brief_args);
+        assert_same_list(spec.name, "resume_args", &h.resume_args, spec.resume_args);
+        assert_same_list(spec.name, "model_args", &h.model_args, spec.model_args);
+        assert_same_list(spec.name, "models", &h.models, spec.models);
+        assert_same_list(
+            spec.name,
+            "models_command",
+            &h.models_command,
+            spec.models_command,
+        );
+        // And the config the rest of mx reads sees it as enabled: `harness()`
+        // filters on the flag, so a disabled copy looks like a missing one.
+        assert!(
+            cfg.harness(spec.name).is_some(),
+            "{}: not reachable through Config::harness",
+            spec.name
+        );
+    }
+}
+
+#[test]
+fn builtin_names_lists_the_registry_in_order() {
+    // `mx install <unknown>` prints `builtin_names()`. Derive the expected
+    // list from the registry (a hand-copied one would need editing on every
+    // new harness and would protect nothing), and compare as a list so an
+    // order change — which reorders `mx config` and the spawn form — is caught.
+    let expected: Vec<&str> = BUILTINS.iter().map(|b| b.spec.name).collect();
+    let listed = builtin_names();
+    let printed: Vec<&str> = listed.split(", ").collect();
+    assert_eq!(printed, expected);
+}
+
+#[test]
+fn every_builtin_name_and_alias_is_unique_and_resolves() {
+    // A name or alias declared twice makes `from_name` return whichever entry
+    // comes first in `BUILTINS`, so a worker silently gets the wrong driver,
+    // flags and status source. Fold to lowercase because the exact lookup is
+    // ASCII-case-insensitive.
+    let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for &builtin in BUILTINS {
+        for declared in std::iter::once(builtin.spec.name).chain(builtin.aliases.iter().copied()) {
+            let lower = declared.to_ascii_lowercase();
+            if let Some(previous) = seen.insert(lower, builtin.spec.name) {
+                panic!(
+                    "`{declared}` is declared by both `{previous}` and `{}`",
+                    builtin.spec.name
+                );
+            }
+            // Both spellings the lookup accepts must land on this exact entry,
+            // not on a namesake further down the table.
+            assert!(
+                std::ptr::eq(from_name(declared), builtin),
+                "{declared} resolves to `{}`",
+                from_name(declared).as_str()
+            );
+            let upper = declared.to_ascii_uppercase();
+            assert!(
+                std::ptr::eq(from_name(&upper), builtin),
+                "{upper} resolves to `{}`",
+                from_name(&upper).as_str()
+            );
         }
     }
 }
