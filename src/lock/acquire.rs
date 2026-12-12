@@ -5,7 +5,10 @@ use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::tickets::{create_ticket, held_path, lock_dir, reap_tickets, slot_path, tickets};
+use super::tickets::{
+    create_ticket, declared_slots, held_path, lock_dir, reap_tickets, record_slots, slot_path,
+    tickets,
+};
 use super::{Token, HELD};
 
 #[cfg(unix)]
@@ -45,6 +48,11 @@ pub(crate) fn acquire(
     if slots == 0 {
         return Err("--slots needs at least one token".to_string());
     }
+    // Declare the capacity before anything can fail: it belongs to the lock,
+    // not to this attempt, so a caller that times out (or a waiter still
+    // queued) must not leave `status` under-reporting the tokens the lock
+    // really offers.
+    record_slots(&dir, slots)?;
     let pid = std::process::id();
     // Canonicalise so two spellings of the same directory share one depth entry;
     // otherwise a nested call would not recognise the slot it already holds.
@@ -128,11 +136,16 @@ pub(crate) fn acquire(
             if started.elapsed() >= wait {
                 let waiting = live.len();
                 let _ = fs::remove_file(&ticket);
+                // Report the lock's capacity, not this caller's `--slots`: a
+                // process asking for 1 token of a 4-token lock used to be told
+                // the lock had one token, which reads as a bug in the lock
+                // rather than as contention on a bigger one.
+                let capacity = declared_slots(&dir).unwrap_or(slots);
                 return Err(format!(
                     "timed out after {}s waiting for `{}` ({} token(s), {} waiting)",
                     wait.as_secs(),
                     display_safe(name, false),
-                    slots,
+                    capacity,
                     waiting
                 ));
             }
@@ -192,6 +205,72 @@ mod tests {
         assert_eq!(status.held.len(), 2);
         drop(a);
         drop(b);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acquire_records_the_declared_capacity_even_when_one_slot_is_taken() {
+        let root = root("capacity");
+        let token = acquire(&root, "wide", 4, None, "one").unwrap();
+        assert_eq!(token.slot, 0);
+        let status = status(&root, "wide").unwrap();
+        // One slot file exists, but the lock was declared with four tokens.
+        assert_eq!(status.slots, 4);
+        assert_eq!(status.held.len(), 1);
+        drop(token);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_smaller_slots_does_not_shrink_a_grown_lock() {
+        let root = root("capacity-grow");
+        let first = acquire(&root, "wide", 4, None, "one").unwrap();
+        // Asking for fewer tokens than the lock has takes a token of the
+        // existing lock; it must never rewrite the capacity down.
+        let second = acquire(&root, "wide", 2, None, "two").unwrap();
+        assert_eq!(status(&root, "wide").unwrap().slots, 4);
+        drop(second);
+        drop(first);
+        let grown = acquire(&root, "wide", 8, None, "three").unwrap();
+        assert_eq!(status(&root, "wide").unwrap().slots, 8);
+        drop(grown);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_lock_without_a_capacity_file_reports_the_highest_slot_index() {
+        let root = root("legacy");
+        let dir = lock_dir(&root, "legacy").unwrap();
+        // The state a lock made before the capacity file leaves behind: two
+        // slot files, no `slots`.
+        fs::write(slot_path(&dir, 0), b"").unwrap();
+        fs::write(slot_path(&dir, 1), b"").unwrap();
+        assert_eq!(status(&root, "legacy").unwrap().slots, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_timeout_names_the_locks_real_capacity_not_the_ask() {
+        let root = root("capacity-timeout");
+        let held = acquire(&root, "busy", 3, None, "one").unwrap();
+        // This thread already holds a slot of `busy`, so the reentrant path
+        // would answer it; a fresh thread waits instead and times out.
+        let waiter_root = root.clone();
+        let err = std::thread::spawn(move || {
+            acquire(
+                &waiter_root,
+                "busy",
+                1,
+                Some(Duration::from_millis(80)),
+                "two",
+            )
+        })
+        .join()
+        .unwrap()
+        .err()
+        .expect("a lock with every slot taken must time out");
+        assert!(err.contains("3 token(s)"), "{err}");
+        drop(held);
         let _ = fs::remove_dir_all(&root);
     }
 

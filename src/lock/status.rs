@@ -4,13 +4,20 @@ use std::fs::{self, OpenOptions};
 use std::path::Path;
 
 use super::acquire::try_lock;
-use super::tickets::{age_secs, held_path, lock_dir, pid_alive, slot_path, tickets};
+use super::tickets::{
+    age_secs, declared_slots, held_path, lock_dir, pid_alive, slot_path, tickets,
+};
 use super::{Holder, Status, Waiter};
 
 /// What `mx lock status` reports.
 pub(crate) fn status(root: &Path, name: &str) -> Result<Status, String> {
     let dir = lock_dir(root, name)?;
-    let slots = fs::read_dir(&dir)
+    // The recorded capacity is the truth; the largest slot file is only what
+    // someone has actually taken, and a lock whose slots are all free has no
+    // slot file at all. A lock created before the capacity file existed (or a
+    // damaged one) falls back to index + 1, which is exactly the old
+    // behaviour.
+    let highest_used = fs::read_dir(&dir)
         .ok()
         .map_or(0, |entries| {
             entries
@@ -25,6 +32,7 @@ pub(crate) fn status(root: &Path, name: &str) -> Result<Status, String> {
                 .max()
                 .map_or(0, |max| max + 1)
         });
+    let slots = declared_slots(&dir).unwrap_or(0).max(highest_used);
     let mut held = Vec::new();
     for slot in 0..slots {
         let path = slot_path(&dir, slot);

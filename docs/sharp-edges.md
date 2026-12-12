@@ -167,7 +167,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   reporting it forever, and resets a cursor that does not sit on a newline
   boundary, and `objective::read` reads at most 64 KiB from a regular file
   (bytes, then a lossy decode, so a cut inside a multibyte character keeps the
-  rest instead of dropping the objective). The dashboard
+  rest instead of dropping the objective). `objective::write` refuses a
+  document over that same 64 KiB (`MAX_OBJECTIVE_BYTES`) instead of storing
+  one whose tail no worker would ever see; an oversized file that predates
+  the bound is still read, cut and marked. The dashboard
   must never let a worker-chosen path turn a 2 s pass into an unbounded read.
   `inbox::append_line_path` also refuses a symlinked parent or grandparent
   under a worker's `sandbox/` tree: a worker could otherwise point
@@ -199,6 +202,11 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   on it, and a name that cannot be represented (it slugifies to the fallback
   without being literally `worker`, or it truncates) gets a `-<4 hex>` session
   suffix so two such names cannot share one session.
+- A project's root is persisted in the store: `registry::ensure_state` writes
+  `<state dir>/root` (the canonical project path, global mode only), and
+  `mx master` reads it. A worker record's `dir` is that worker's cwd, not the
+  project root — `--directory` may point it at another project entirely — so it
+  is only the fallback, recovered by walking up from `dir` to the store.
 - Anything rendered from a record or config passes through
   `util::sanitize_terminal_text` / `display_safe`; `clip` and `display_width` share one
   cluster walk (emoji, ZWJ, flags).

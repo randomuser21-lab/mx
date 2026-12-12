@@ -5,8 +5,9 @@
 //! instead of going through [`crate::registry::list`], which needs a project
 //! root it does not have. A record's own `dir` is the worker's working
 //! directory, not the project root (`--directory` can point it anywhere), so
-//! the store directory is what groups the records and the root is recovered
-//! from it.
+//! the store directory is what groups the records and the root comes from the
+//! `root` marker written beside them — falling back to a walk up from the
+//! records' `dir` only for a store that has no marker.
 //!
 //! The interactive screen is deliberately simpler than the project dashboard:
 //! it lists a snapshot, redraws the whole thing on each key (there are only a
@@ -51,10 +52,14 @@ pub(crate) fn scan() -> Vec<Group> {
         return groups;
     };
     for project in projects.flatten() {
-        let workers_dir = project.path().join("workers");
+        // The store directory says which project this is; the record's `dir`
+        // is only the worker's cwd, so it can never group anything.
+        let key = project.path();
+        let workers_dir = key.join("workers");
         let Ok(files) = fs::read_dir(&workers_dir) else {
             continue;
         };
+        let mut workers: Vec<Worker> = Vec::new();
         for file in files.flatten() {
             let path = file.path();
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
@@ -63,21 +68,21 @@ pub(crate) fn scan() -> Vec<Group> {
             let Ok(worker) = registry::read_record(&path) else {
                 continue;
             };
-            // The store directory says which project this is; the record's
-            // `dir` is only the worker's cwd, so it cannot group anything.
-            let key = project.path();
-            if let Some(group) = groups.iter_mut().find(|g| g.key == key) {
-                group.workers.push(worker);
-                continue;
-            }
-            // Resolved once per project, not once per record.
-            let root = project_root(&worker.dir, &key);
-            groups.push(Group {
-                key,
-                root,
-                workers: vec![worker],
-            });
+            workers.push(worker);
         }
+        if workers.is_empty() {
+            continue;
+        }
+        // Resolved once per project, from the store's own marker when it has
+        // one, so the group's name and order do not depend on which record
+        // `read_dir` yielded first.
+        let dirs: Vec<&Path> = workers.iter().map(|w| &*w.dir).collect();
+        let root = stored_root(&key).unwrap_or_else(|| project_root(&dirs, &key));
+        groups.push(Group {
+            key,
+            root,
+            workers,
+        });
     }
     for group in &mut groups {
         group
@@ -88,27 +93,84 @@ pub(crate) fn scan() -> Vec<Group> {
     groups
 }
 
-/// The project root a record's project stands for.
+/// The project root a store stands for, recovered from its records.
 ///
-/// `dir` is the worker's working directory: the project root unless the worker
+/// This is the fallback for a store that carries no [`ROOT_MARKER`] (written
+/// by a build older than the marker, or by a store a test planted by hand).
+/// `dir` is a worker's working directory: the project root unless the worker
 /// was spawned with `--directory`, which may name any directory. The store
 /// directory is what the registry keys on, so walk up from `dir` to the
-/// directory whose store is this one. A `dir` outside the project has no such
-/// ancestor, and is then all there is to report.
-fn project_root(dir: &Path, store: &Path) -> PathBuf {
-    let original = dir;
+/// directory whose store is this one; a `dir` with no such ancestor cannot
+/// supply a root.
+///
+/// The candidate directories are visited in sorted order rather than in the
+/// order `read_dir` happened to yield them, so two scans of the same store
+/// agree: a `dir` with no ancestor in the store can never win over one that
+/// has, and the last resort — no candidate has one — is the smallest `dir` of
+/// the group, not whichever record was read first. It takes the directories
+/// rather than the records because they are all it needs, which is also what
+/// makes it testable without building a record.
+fn project_root(candidates: &[&Path], store: &Path) -> PathBuf {
+    let mut dirs: Vec<&Path> = candidates
+        .iter()
+        .copied()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    if dirs.is_empty() {
+        return store.to_path_buf();
+    }
+    dirs.sort_unstable();
+    for dir in &dirs {
+        if let Some(root) = ancestor_in_store(dir, store) {
+            return root;
+        }
+    }
+    dirs[0].to_path_buf()
+}
+
+/// The outermost-free walk from `dir` up to the directory whose store is
+/// `store`: that directory is the project root.
+fn ancestor_in_store(dir: &Path, store: &Path) -> Option<PathBuf> {
     let mut dir = dir;
     loop {
         if project_store_dir(dir).as_path() == store {
-            return dir.to_path_buf();
+            return Some(dir.to_path_buf());
         }
-        match dir.parent() {
-            Some(parent) => dir = parent,
-            // No ancestor's store matches: `dir` is all there is to report,
-            // not the filesystem root the walk happened to end on.
-            None => return original.to_path_buf(),
-        }
+        dir = dir.parent()?;
     }
+}
+
+/// The project root recorded beside a store's records.
+///
+/// [`crate::registry::ensure_state`] writes `<store>/root` once per store, so
+/// `master` does not have to recover a root from a worker's `dir` at all. The
+/// file is a hint, never an authority: a marker that is missing, not a regular
+/// file, empty, oversized, unreadable, relative, `"/"` or NUL-carrying is
+/// ignored in favour of [`project_root`], because a store on disk is
+/// user-controlled data and must not be able to make `master` fail.
+fn stored_root(store: &Path) -> Option<PathBuf> {
+    // Longest path a filesystem accepts (`PATH_MAX`); anything bigger is not
+    // one, and reading it would be a trap rather than a lookup.
+    const MAX_MARKER_BYTES: u64 = 4096;
+    let path = store.join(registry::ROOT_MARKER);
+    // `symlink_metadata`: a planted symlink is not a marker, and following one
+    // would read whatever it points at.
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_MARKER_BYTES {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let text = text.trim();
+    if text.is_empty() || text.contains('\0') {
+        return None;
+    }
+    let root = Path::new(text);
+    // A relative marker would be resolved against this process's cwd, which is
+    // not the project, and `/` names no project at all.
+    if !root.is_absolute() || root == Path::new("/") {
+        return None;
+    }
+    Some(root.to_path_buf())
 }
 
 /// A selectable row: a project header, or one of its workers.
@@ -483,9 +545,26 @@ mod tests {
     fn project_root_falls_back_to_the_dir_when_no_ancestor_matches() {
         // A store no ancestor of `dir` maps to: the walk must report `dir`
         // itself, never the filesystem root it ends on.
-        let dir = Path::new("/nonexistent-mx-probe/a/b");
+        let dirs: [&Path; 1] = [Path::new("/nonexistent-mx-probe/a/b")];
         let store = Path::new("/nonexistent-mx-probe/store");
-        assert_eq!(project_root(dir, store), dir);
+        assert_eq!(project_root(&dirs, store), dirs[0]);
+    }
+
+    #[test]
+    fn project_root_prefers_a_dir_with_an_ancestor_in_the_store() {
+        // Two candidates, one of which cannot name the store at all: the walk
+        // must pick the one that can, whatever order they arrive in, so a
+        // group's root never depends on the directory enumeration.
+        let store = crate::util::project_store_dir(Path::new("/tmp"));
+        let stray = Path::new("/nonexistent-mx-probe/zzz");
+        let inside = Path::new("/tmp/mx-probe-inside");
+        assert_eq!(project_root(&[stray, inside], &store), Path::new("/tmp"));
+        assert_eq!(project_root(&[inside, stray], &store), Path::new("/tmp"));
+        // No candidate reaches the store: the smallest, not the first.
+        assert_eq!(
+            project_root(&[stray, Path::new("/nonexistent-mx-probe/aaa")], &store),
+            Path::new("/nonexistent-mx-probe/aaa")
+        );
     }
 
     #[test]

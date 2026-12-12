@@ -1,4 +1,4 @@
-use crate::util::{display_safe, ensure_dir, project_state_dir};
+use crate::util::{atomic_write, display_safe, ensure_dir, project_state_dir, state_mode_is_local};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
@@ -59,9 +59,24 @@ pub(crate) fn reset_temp_sweep_for_test() {
     LAST_TMP_SWEEP.store(0, Ordering::Relaxed);
 }
 
+/// The file beside a project's records that names the project root.
+///
+/// `mx master` groups records by store directory and needs a project root to
+/// name that group and to re-execute `mx` against it on `enter`. A record's
+/// own `dir` is the worker's cwd (`--directory` may point it at any other
+/// project), so the store carries the answer instead: one small file written
+/// once per store by [`ensure_state`] and read by `master::scan`.
+pub(crate) const ROOT_MARKER: &str = "root";
+
 pub(crate) fn ensure_state(root: &Path) -> Result<(), String> {
     let dir = workers_dir(root);
     ensure_dir(&dir).map_err(|e| format!("cannot create state directory: {e}"))?;
+    // Record the project root this store belongs to. Skipped in local mode,
+    // where the state directory is `<root>/.mx` inside the user's own repo: a
+    // marker there would pollute the checkout and `master` never reads it.
+    if !state_mode_is_local() {
+        ensure_root_marker(root, &project_state_dir(root));
+    }
     // Hygiene: reap temp files a crashed writer left behind — in the
     // workers directory and in the legacy `agents/` directory alike
     // (RG-06), periodically rather than only once per process, so a
@@ -74,6 +89,24 @@ pub(crate) fn ensure_state(root: &Path) -> Result<(), String> {
         sweep_temp_files(&legacy_agents_dir(root));
     }
     Ok(())
+}
+
+/// Write `<state>/root`: the canonical path of the project this store holds.
+///
+/// Best effort, and rewritten only when the content differs — `ensure_state`
+/// runs before every save and every lock, so an unconditional write would be
+/// one extra write per record. A store that cannot hold the marker still works
+/// for everything else; `master` then recovers the root from the records.
+fn ensure_root_marker(root: &Path, state_dir: &Path) {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let wanted = canonical.display().to_string();
+    let path = state_dir.join(ROOT_MARKER);
+    // One short read is cheaper than the write it prevents. A file that does
+    // not exist yet, cannot be read, or holds anything else is rewritten.
+    if fs::read_to_string(&path).is_ok_and(|current| current == wanted) {
+        return;
+    }
+    let _ = atomic_write(&path, &wanted);
 }
 
 /// Remove `<stem>.tmp.<pid>.<rand>` files older than [`TMP_STALE_SECS`]. The

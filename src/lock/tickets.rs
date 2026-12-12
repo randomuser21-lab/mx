@@ -12,8 +12,14 @@
 //!   whoever notices, so a crashed waiter cannot block the queue.
 //! * `held-<slot>` — presentation only (`<owner> <pid>`), rewritten on every
 //!   acquisition. `status` trusts the kernel, not this file.
+//! * `slots` — the capacity the lock was declared with. A slot file only
+//!   exists once someone has actually taken that token, so the largest
+//!   `slot-<i>` index is a lower bound on the capacity and never the capacity
+//!   itself: a lock declared with `--slots 4` where one holder sits on slot 0
+//!   would otherwise report one token. Recorded growth-only, see
+//!   [`record_slots`].
 
-use crate::util::{display_safe, project_state_dir};
+use crate::util::{atomic_write, display_safe, project_state_dir};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -129,6 +135,41 @@ pub(super) fn create_ticket(dir: &Path, pid: u32) -> Result<(u64, PathBuf), Stri
             }
         }
     }
+}
+
+pub(super) fn slots_path(dir: &Path) -> PathBuf {
+    dir.join("slots")
+}
+
+/// The capacity recorded by a previous `acquire`, or `None` for a lock made
+/// before the file existed (or whose file is unreadable/unparseable — a
+/// damaged capacity must not make `status` fail, the slot files still answer).
+pub(super) fn declared_slots(dir: &Path) -> Option<usize> {
+    let text = fs::read_to_string(slots_path(dir)).ok()?;
+    let slots = text.trim().parse::<usize>().ok()?;
+    (slots > 0).then_some(slots)
+}
+
+/// Record that the lock has at least `slots` tokens.
+///
+/// Growth only: a caller asking for fewer tokens than the lock already has
+/// takes a token of the existing lock, it does not shrink it. Shrinking would
+/// strand holders on slots the new capacity no longer covers and would let a
+/// second process squeeze a token into a lock a holder believes is saturated.
+/// The write is atomic so a concurrent `status` reads either the old or the new
+/// number, never a truncated file.
+pub(super) fn record_slots(dir: &Path, slots: usize) -> Result<(), String> {
+    if declared_slots(dir).is_some_and(|recorded| recorded >= slots) {
+        return Ok(());
+    }
+    let path = slots_path(dir);
+    atomic_write(&path, &format!("{slots}\n")).map_err(|e| {
+        format!(
+            "cannot record slot capacity in {}: {}",
+            display_safe(&path.display().to_string(), false),
+            e
+        )
+    })
 }
 
 pub(super) fn slot_path(dir: &Path, slot: usize) -> PathBuf {
