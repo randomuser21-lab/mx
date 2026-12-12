@@ -13,10 +13,7 @@ use crate::commands::{
 };
 use crate::config::{self, Config};
 use crate::dashboard::run_tui;
-use crate::help::{
-    command_help, command_path, help_flag_error, help_request, unimplemented_worker_hint,
-    unknown_help_error, unknown_mcp_arg, HELP, MCP_HELP, ORCHESTRATOR_SKILL_HELP,
-};
+use crate::help::{flag_page, page_for, HELP, MCP_HELP, ORCHESTRATOR_SKILL_HELP};
 use crate::tmux::Tmux;
 use crate::{log, master, mcp, skill, util};
 use std::path::{Path, PathBuf};
@@ -38,16 +35,41 @@ fn reject_extra_args(tail: &[String], usage: &str) -> Result<(), String> {
 
 /// `mx help COMMAND`: the one implementation shared by the bare invocation
 /// and the form after global options (`mx --root DIR help COMMAND`).
-fn answer_help(path: &[&str]) -> Result<i32, String> {
-    // CLI-02: `mx help typo` is an error on stderr (exit 1 via main),
-    // not the overview at exit 0. The bare prefix (`mx help`) and known
-    // paths keep their page.
-    if let Some(err) = unknown_help_error(path) {
-        return Err(err);
-    }
-    let page = command_help(path).unwrap_or_else(|| HELP.to_string());
-    print!("{page}");
+fn answer_help(path: &[String]) -> Result<i32, String> {
+    // CLI-02: `mx help typo` is an error on stderr (exit 1 via main), not the
+    // overview at exit 0. The bare prefix (`mx help`) and known paths keep
+    // their page.
+    print!("{}", page_for(path)?);
     Ok(0)
+}
+
+/// `mx mcp` consumes only `--self NAME` and `--parent NAME`; anything else is a
+/// typo, and starting a stdio server for `mx mcp installl` would look like a
+/// success while doing nothing.
+fn unknown_mcp_arg(tail: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--self" | "--parent" => {
+                if i + 1 >= tail.len() {
+                    return Some(tail[i].clone());
+                }
+                i += 2;
+            }
+            _ => return Some(tail[i].clone()),
+        }
+    }
+    None
+}
+
+/// Explain the subcommands agents expect from the broader mx specification.
+/// Answering "unknown subcommand" alone reads like a typo; naming the feature
+/// as not-yet-implemented is what stops a source dive.
+pub(crate) fn unimplemented_worker_hint(sub: &str) -> &'static str {
+    match sub {
+        "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
+        _ => "",
+    }
 }
 
 /// The one table of accepted worker spellings: both the legacy top-level
@@ -93,7 +115,7 @@ fn top_level_worker_alias(command: &str) -> Option<&'static str> {
 
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     if args.first().is_some_and(|a| a == "help") {
-        return answer_help(&command_path(&args[1..]));
+        return answer_help(&args[1..]);
     }
     let Globals {
         root: root_arg,
@@ -114,15 +136,12 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     if rest.first().is_some_and(|a| a == "help") {
-        return answer_help(&command_path(&rest[1..]));
+        return answer_help(&rest[1..]);
     }
     let (root_arg, socket_arg, rest) = strip_if_safe(root_arg, socket_arg, rest);
     // Help is static text: answer before anything touches the filesystem.
     // CLI-02: `mx worker typo --help` is the unknown-path error, not a page.
-    if let Some(err) = help_flag_error(&rest) {
-        return Err(err);
-    }
-    if let Some(page) = help_request(&rest) {
+    if let Some(page) = flag_page(&rest)? {
         print!("{page}");
         return Ok(0);
     }

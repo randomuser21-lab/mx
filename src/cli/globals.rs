@@ -313,7 +313,7 @@ pub(super) fn extract_globals(args: &[String]) -> Result<Globals, String> {
 #[cfg(test)]
 mod allowlist_tests {
     use super::{SAFE_COMMANDS, SAFE_WORKER_SUBCOMMANDS};
-    use crate::help::command_help;
+    use crate::help::page_for;
 
     // The dispatch in `run` is the source of truth for which commands exist;
     // `help.rs` mirrors it as the authoritative interface. These two guards
@@ -324,7 +324,7 @@ mod allowlist_tests {
     fn safe_commands_are_real_dispatch_commands() {
         for cmd in SAFE_COMMANDS {
             assert!(
-                command_help(&[cmd]).is_some(),
+                page_for(&[String::from(*cmd)]).is_ok(),
                 "SAFE_COMMANDS lists `{cmd}`, which no dispatch/help arm knows",
             );
         }
@@ -332,15 +332,21 @@ mod allowlist_tests {
 
     #[test]
     fn safe_worker_subcommands_are_real_dispatch_commands() {
-        // An unknown worker subcommand falls through to the generic worker
-        // overview; a real one resolves to its own page.
-        let generic = command_help(&["worker", "zzz-not-a-subcommand"])
+        // A worker subcommand mx knows has its own page; an unknown one is
+        // refused by name (CLI-02), so the sentinel below cannot be mistaken
+        // for a page that happens to exist.
+        let sentinel = ["worker", "zzz-not-a-subcommand"].map(String::from);
+        assert!(
+            page_for(&sentinel).is_err(),
+            "an unknown worker subcommand must not resolve to a page",
+        );
+        let overview = page_for(&[String::from("worker")])
             .expect("the generic worker help page exists");
         for sub in SAFE_WORKER_SUBCOMMANDS {
-            let page = command_help(&["worker", sub])
-                .unwrap_or_else(|| panic!("worker subcommand `{sub}` has no help page"));
+            let page = page_for(&[String::from("worker"), String::from(*sub)])
+                .unwrap_or_else(|e| panic!("worker subcommand `{sub}` has no help page: {e}"));
             assert_ne!(
-                page, generic,
+                page, overview,
                 "SAFE_WORKER_SUBCOMMANDS lists `{sub}`, which the worker dispatch does not know",
             );
         }

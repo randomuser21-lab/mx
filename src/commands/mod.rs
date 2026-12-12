@@ -215,7 +215,8 @@ fn named_in(listed: &mut Option<Vec<Worker>>, root: &Path, arg: &str) -> bool {
 mod cli_tests {
     use super::status::{submit_ok_value, STATUS_USAGE};
     use super::*;
-    use crate::help::{command_help, command_path, help_request, unimplemented_worker_hint, HELP};
+    use crate::cli::unimplemented_worker_hint;
+    use crate::help::{flag_page, page_for};
     use std::collections::HashSet;
 
     #[test]
@@ -292,9 +293,11 @@ mod cli_tests {
         for (args, needle) in cases {
             let args = strings(args);
             let page = if args.first().map(String::as_str) == Some("help") {
-                command_help(&command_path(&args[1..])).unwrap_or_else(|| HELP.to_string())
+                page_for(&args[1..]).unwrap_or_else(|e| panic!("{args:?} was refused: {e}"))
             } else {
-                help_request(&args).unwrap_or_else(|| panic!("{args:?} was not answered"))
+                flag_page(&args)
+                    .unwrap_or_else(|e| panic!("{args:?} was refused: {e}"))
+                    .unwrap_or_else(|| panic!("{args:?} was not answered"))
             };
             assert!(page.contains(needle), "{args:?} lacks {needle}:\n{page}");
         }
@@ -309,7 +312,7 @@ mod cli_tests {
             strings(&["worker", "capture", "reviewer", "-h"]),
             strings(&["worker", "spawn", "--name", "x", "--task", "fix --help"]),
         ] {
-            assert!(help_request(&args).is_none(), "{args:?} was hijacked");
+            assert_eq!(flag_page(&args), Ok(None), "{args:?} was hijacked");
         }
     }
 

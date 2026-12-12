@@ -246,9 +246,7 @@ impl TeamSpec {
                 task: member.task,
                 dir: self.directory.clone(),
                 parent: parent.map(str::to_string),
-                // A member may narrow the team policy; a member that names
-                // none inherits the team's.
-                mx_tools: member.mx_tools.or_else(|| self.mx_tools.clone()),
+                mx_tools: narrow_to_team(member.mx_tools, self.mx_tools.as_deref()),
                 objective: self.objective.clone(),
                 model: member.model.unwrap_or_default(),
                 memory_mb: member.memory_mb,
@@ -256,6 +254,35 @@ impl TeamSpec {
             })
             .collect()
     }
+}
+
+/// A member may narrow the team policy, never widen it: a member that names
+/// no policy inherits the team's, and one that names its own is intersected
+/// with the team's before it becomes a spawn request (coherence F3 — a team
+/// that restricted its members must not be escaped by a member declaring
+/// `all` for itself). A spec either side cannot parse is passed through
+/// untouched, so the per-member pre-flight still reports the typo against the
+/// worker that wrote it.
+fn narrow_to_team(member: Option<String>, team: Option<&str>) -> Option<String> {
+    // A member that names no policy inherits the team's.
+    let Some(member) = member else {
+        return team.map(str::to_string);
+    };
+    let Some(team) = team else {
+        return Some(member);
+    };
+    let (Ok(member_policy), Ok(team_policy)) = (
+        crate::policy::ToolPolicy::parse(&member),
+        crate::policy::ToolPolicy::parse(team),
+    ) else {
+        return Some(member);
+    };
+    // An already-narrower spelling is kept verbatim; anything wider is
+    // replaced by the intersection, in canonical spelling.
+    if member_policy.is_subset_of(&team_policy) {
+        return Some(member);
+    }
+    Some(member_policy.intersect(&team_policy).spec())
 }
 
 /// Read a team specification from the JSON shape both surfaces accept:
@@ -362,6 +389,59 @@ mod tests {
                 settle_secs: 0,
             },
         )
+    }
+
+    /// Coherence F3: a member's `mx_tools` used to replace the team's, so a
+    /// member declaring `all` under a `parent-only` team ran unrestricted.
+    #[test]
+    fn a_member_policy_never_widens_the_team_policy() {
+        let member = |mx_tools: Option<&str>| TeamMember {
+            name: String::new(),
+            task: String::new(),
+            harness: None,
+            mx_tools: mx_tools.map(String::from),
+            model: None,
+            memory_mb: None,
+        };
+        let spec = |team_tools: Option<&str>, members: Vec<TeamMember>| TeamSpec {
+            objective: String::new(),
+            directory: None,
+            mx_tools: team_tools.map(String::from),
+            harness: None,
+            budget: StreamBudget::default(),
+            members,
+        };
+        let policies = |spec: TeamSpec| -> Vec<Option<String>> {
+            spec.requests(None, "pi").into_iter().map(|r| r.mx_tools).collect()
+        };
+        // A wider member policy is cut down to the team's.
+        assert_eq!(
+            policies(spec(Some("parent-only"), vec![member(Some("all"))])),
+            vec![Some("message_parent".to_string())]
+        );
+        // A member without a policy inherits the team's, unchanged.
+        assert_eq!(
+            policies(spec(Some("parent-only"), vec![member(None)])),
+            vec![Some("parent-only".to_string())]
+        );
+        // A narrower member policy is kept exactly as written.
+        assert_eq!(
+            policies(spec(
+                Some("message_parent,list_workers"),
+                vec![member(Some("list_workers"))]
+            )),
+            vec![Some("list_workers".to_string())]
+        );
+        // An unparseable spec is left for the pre-flight to report per worker.
+        assert_eq!(
+            policies(spec(Some("parent-only"), vec![member(Some("bogus"))])),
+            vec![Some("bogus".to_string())]
+        );
+        // No team policy: the member's own stands.
+        assert_eq!(
+            policies(spec(None, vec![member(Some("all"))])),
+            vec![Some("all".to_string())]
+        );
     }
 
     #[test]

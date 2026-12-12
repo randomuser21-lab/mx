@@ -163,7 +163,7 @@ pub(crate) fn check_unknown_fields<'a>(
         if allowed.contains(&key) {
             continue;
         }
-        let suggestion = suggest_field(key, allowed).map_or_else(
+        let suggestion = crate::util::did_you_mean(key, allowed).map_or_else(
             String::new,
             |candidate| format!("; did you mean `{}`?", display(candidate)),
         );
@@ -197,39 +197,3 @@ pub(crate) fn validate_tool_args(
     )
 }
 
-/// The closest candidate to `token`, by edit distance, when it is plausibly
-/// the word the caller meant (distance at most 2, or one is a prefix of the
-/// other). Mirrors the private helper in `help` rather than importing it:
-/// that one is module-private and speaks in command names, not fields.
-fn suggest_field<'a>(token: &str, candidates: &[&'a str]) -> Option<&'a str> {
-    let mut best: Option<(&'a str, usize)> = None;
-    for &candidate in candidates {
-        let distance = edit_distance(token, candidate);
-        let plausible = distance <= 2
-            || (token.len() >= 2 && candidate.starts_with(token))
-            || token.starts_with(candidate);
-        if plausible && best.is_none_or(|(_, d)| distance < d) {
-            best = Some((candidate, distance));
-        }
-    }
-    best.map(|(candidate, _)| candidate)
-}
-
-/// Levenshtein distance over characters.
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut next = vec![i + 1];
-        for (j, cb) in b.iter().enumerate() {
-            next.push(
-                (next[j] + 1)
-                    .min(row[j + 1] + 1)
-                    .min(row[j] + usize::from(ca != cb)),
-            );
-        }
-        row = next;
-    }
-    row[b.len()]
-}
