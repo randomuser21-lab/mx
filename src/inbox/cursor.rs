@@ -36,8 +36,8 @@ pub(crate) struct Cursor {
 /// Who is reading a channel: the identity a persisted cursor is keyed by,
 /// alongside the emitting worker.
 ///
-/// The legacy reader (`None` caller, e.g. the pre-per-reader CLI and MCP
-/// surfaces) deliberately keeps the historical per-worker cursor file, so
+/// The legacy reader (`None` caller, e.g. a read made before per-reader
+/// cursors) deliberately keeps the historical per-worker cursor file, so
 /// upgrading moves no existing position. A named reader is the resolved
 /// caller worker name (see `ReaderKey::resolved`, which the channel surfaces
 /// pass their resolved caller through); an orchestrator with no worker
@@ -365,13 +365,25 @@ fn cursor_is_stale(path: &Path) -> bool {
         .and_then(|m| m.modified())
         .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > MAX_AGE))
 }
-/// The emitting worker's file stem a cursor filename belongs to, for the
+/// The emitting worker's file stem a channel file name belongs to, for the
 /// orphan sweep: `<stem>.inbox.cursor` and `<stem>.inbox.<reader>.cursor`
-/// (plus `.lock` companions) all belong to `<stem>`, and likewise for
-/// `.messages.`. File stems contain no `.` (slug, dash, hex hash), so the
-/// first `.inbox.` / `.messages.` separator is unambiguous.
-fn cursor_emitter_stem(file_name: &str) -> Option<&str> {
+/// (plus `.lock` companions) all belong to `<stem>`, likewise for
+/// `.messages.`, and so do the message log and its rotated tail
+/// (`<stem>.messages.jsonl` / `<stem>.messages.jsonl.1`). File stems contain
+/// no `.` (slug, dash, hex hash), so the first `.inbox.` / `.messages.`
+/// separator is unambiguous.
+fn channel_file_stem(file_name: &str) -> Option<&str> {
     let base = file_name.strip_suffix(".lock").unwrap_or(file_name);
+    // The log and its rotated tail first: they share the `.messages.`
+    // separator with the cursors below, so the whole suffix is stripped
+    // instead of searching for the separator. `.1` is tried first, else the
+    // live log's shorter suffix would match it and leave a trailing ".1".
+    if let Some(stem) = base
+        .strip_suffix(".messages.jsonl.1")
+        .or_else(|| base.strip_suffix(".messages.jsonl"))
+    {
+        return Some(stem);
+    }
     for suffix in [".inbox.cursor", ".messages.cursor"] {
         if let Some(stem) = base.strip_suffix(suffix) {
             return Some(stem);
@@ -387,11 +399,21 @@ fn cursor_emitter_stem(file_name: &str) -> Option<&str> {
     None
 }
 
-/// Drop `.inbox.cursor` / `.messages.cursor` files whose stem has no matching
-/// record. A crash between `kill --forget` and the cursor removal (or a record
-/// removed by an older version) otherwise leaves a cursor no reader will ever
-/// consult. The live stems come from one listing; anything not in that set is
-/// an orphan.
+/// Drop the channel files whose stem has no matching record: the cursors
+/// (`.inbox.cursor`, `.messages.cursor`, per-reader variants, `.lock`
+/// companions) and the message log with its rotated tail. A crash between
+/// `kill --forget` and the file removal (or a record removed by an older
+/// version) otherwise leaves host state no reader will ever consult -- a
+/// forgotten worker's log costs up to 8 MiB live plus 8 MiB in `.1`. The live
+/// stems come from one listing; anything not in that set is an orphan. Scope
+/// stays `.mx/workers/`: a worker's `sandbox/` and its `OUTBOX.jsonl` are
+/// user-visible workspace mx never truncates or deletes (LC-07).
+///
+/// Removing a log is not a delivery loss: the at-least-once rule covers
+/// readers that exist, and a log whose stem has no record has no possible
+/// reader by construction -- the channel surfaces refuse an unknown worker
+/// name before they ever open a log. Nothing here can drop a line a worker
+/// could still read.
 pub(crate) fn gc_cursors(root: &Path) {
     if CURSORS_GC.swap(true, Ordering::Relaxed) {
         return;
@@ -419,7 +441,7 @@ pub(crate) fn gc_cursors(root: &Path) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if let Some(stem) = cursor_emitter_stem(name) {
+        if let Some(stem) = channel_file_stem(name) {
             if !live.contains(stem) && cursor_is_stale(path) {
                 let _ = fs::remove_file(path);
             }
@@ -708,4 +730,114 @@ fn save_cursor_inner(
             display_safe(&e.to_string(), false)
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::log_path;
+    use crate::registry::save;
+    use crate::util::TempRoot;
+    use crate::worker::Health;
+
+    fn worker(root: &Path, name: &str) -> Worker {
+        Worker {
+            incarnation: "".into(),
+            name: name.into(),
+            harness: "claude".into(),
+            task: "".into(),
+            dir: root.into(),
+            session: format!("mx-{name}").into(),
+            created: 1,
+            updated: 1,
+            status: "running".into(),
+            orchestrator: "".into(),
+            parent: "".into(),
+            depth: 0,
+            socket: "".into(),
+            mx_tools: None,
+            model: "".into(),
+            objective: "".into(),
+            health: Health::Unknown,
+            last_output_secs: None,
+            turn_failures: 0,
+            turn_retry_at: None,
+            idle: false,
+        }
+    }
+
+    /// The rotated message log, `<stem>.messages.jsonl.1`.
+    fn rotated(path: &Path) -> PathBuf {
+        let mut rotated = path.as_os_str().to_owned();
+        rotated.push(".1");
+        PathBuf::from(rotated)
+    }
+
+    /// Age a file past [`cursor_is_stale`]'s one-hour bar, so the sweep can
+    /// treat it as an orphan without the test waiting an hour.
+    fn backdate(path: &Path) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_sweep_reaps_a_dead_stems_message_logs_and_keeps_a_live_one() {
+        let root = TempRoot::new("inbox-gc-log");
+        fs::create_dir_all(registry::workers_dir(&root)).unwrap();
+        // `gc_cursors` runs at most once per process; other inbox tests may
+        // already have spent that turn in this binary.
+        CURSORS_GC.store(false, Ordering::Relaxed);
+
+        // A live worker: its record exists, so its channel files are not
+        // orphans however old they are.
+        save(&root, &worker(&root, "live")).unwrap();
+        let live_log = log_path(&root, "live");
+        fs::write(&live_log, "{\"text\":\"kept\"}\n").unwrap();
+        fs::write(rotated(&live_log), "{\"text\":\"kept too\"}\n").unwrap();
+        backdate(&live_log);
+        backdate(&rotated(&live_log));
+
+        // A stem with no record at all: nothing can ever read its log again,
+        // so the live log and its up-to-8-MiB rotated tail are dead weight.
+        let gone_log = log_path(&root, "gone");
+        fs::write(&gone_log, "{\"text\":\"orphan\"}\n").unwrap();
+        fs::write(rotated(&gone_log), "{\"text\":\"rotated orphan\"}\n").unwrap();
+        backdate(&gone_log);
+        backdate(&rotated(&gone_log));
+        // The forgotten worker's sandbox is user-visible workspace: the sweep
+        // must never touch it (LC-07), not the outbox either.
+        let orphan = worker(&root, "gone");
+        let outbox = crate::inbox::outbox_path(&orphan);
+        fs::create_dir_all(outbox.parent().unwrap()).unwrap();
+        fs::write(&outbox, "{\"summary\":\"mine\"}\n").unwrap();
+
+        // A fresh log of an unlisted stem is *not* swept: a record written
+        // after the listing (or by a concurrent spawn) must not be reaped as
+        // an orphan.
+        let fresh_log = log_path(&root, "fresh");
+        fs::write(&fresh_log, "{\"text\":\"racing spawn\"}\n").unwrap();
+
+        gc_cursors(&root);
+
+        assert!(live_log.is_file(), "a live worker keeps its log");
+        assert!(
+            rotated(&live_log).is_file(),
+            "a live worker keeps its rotated log"
+        );
+        assert!(!gone_log.exists(), "a dead stem's log is swept");
+        assert!(
+            !rotated(&gone_log).exists(),
+            "a dead stem's rotated log is swept"
+        );
+        assert!(outbox.is_file(), "the sandbox outbox is never swept");
+        assert!(
+            fresh_log.is_file(),
+            "the one-hour age bar protects a fresh log"
+        );
+    }
 }

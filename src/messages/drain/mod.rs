@@ -13,6 +13,7 @@ use crate::messages::reclaim::{
 use crate::messages::route::{route, warn_once, Routed};
 use crate::registry::{self, Worker};
 use crate::util::display_safe;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, Write};
@@ -66,7 +67,24 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         // dashboard's 2 s path, contending with every concurrent spawn, kill
         // and save for a queue that does not exist.
         if fs::symlink_metadata(&path).is_err() {
-            continue;
+            // No live queue is not the same as nothing to do. A drain killed
+            // between its claim rename and its publication leaves a
+            // `.<queue>.draining-<pid>-<idx>` file holding undelivered lines;
+            // when the worker has stopped writing, nothing ever recreates the
+            // queue, so that claim used to stay stranded for good with no
+            // word about it. Reclaim it here too - on a budget: this pass runs
+            // over every worker every 2 s, so the walk is paid for with one
+            // `stat` of the sandbox directory and only when that directory
+            // changed (see `reclaim_when_dir_changed`).
+            if let Some(dir) = path.parent() {
+                reclaim_when_dir_changed(root, dir);
+            }
+            // A reclaim may just have published the claim at the queue path:
+            // fall through and deliver it in this pass rather than waiting for
+            // the next one.
+            if fs::symlink_metadata(&path).is_err() {
+                continue;
+            }
         }
         // Two hosts (dashboard plus a CLI) must not deliver the same line
         // twice, so the lock is taken per worker rather than held across the
@@ -103,11 +121,11 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         // A crash mid-drain leaves the claimed `.<queue>.draining-<pid>-<idx>`
         // file behind with no live owner; the lines in it would never be
         // delivered. Under the lock no other drainer is live, so reclaim any
-        // stale claim back to the queue path before reading it. Only a live
-        // queue needs it: with no queue there is nothing to deliver, so an
-        // orphaned claim waits here until a queue exists again.
+        // stale claim back to the queue path before reading it. The walk is
+        // skipped unless the sandbox directory changed since the last one, so a
+        // live queue does not buy a `read_dir` per worker per pass either.
         if let Some(dir) = path.parent() {
-            reclaim_stale_draining(dir);
+            reclaim_when_dir_changed(root, dir);
         }
         if meta.len() > MAILDROP_MAX {
             warn_once(
@@ -258,7 +276,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             if complete == 0 {
                 if (buffer.len() as u64) < cap {
                     // EOF on an unterminated line: the sender is mid-write.
-                    requeue_bytes(&mut requeue_file, &mut requeued, &buffer);
+                    requeue_unterminated(&mut requeue_file, &mut requeued, &buffer);
                     offset += buffer.len() as u64;
                     read_tail = false;
                     break;
@@ -315,8 +333,19 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             offset += complete as u64;
             if complete < buffer.len() {
                 // A partial line at the end of this window: buffer it and let
-                // the unread tail follow it.
-                requeue_bytes(&mut requeue_file, &mut requeued, &buffer[complete..]);
+                // the unread tail follow it. When that tail exists, the
+                // fragment's continuation is copied right after it below, so
+                // the fragment is streamed verbatim; terminating it there would
+                // split one line into two invalid ones and lose the message.
+                // Only a fragment that ends the whole batch (EOF, sender
+                // mid-write) is unterminated for good, and is terminated so the
+                // sender's next line cannot be glued onto it.
+                let at_eof = offset + (buffer.len() - complete) as u64 >= size;
+                if at_eof {
+                    requeue_unterminated(&mut requeue_file, &mut requeued, &buffer[complete..]);
+                } else {
+                    requeue_bytes(&mut requeue_file, &mut requeued, &buffer[complete..]);
+                }
                 offset += (buffer.len() - complete) as u64;
                 break;
             }
@@ -392,6 +421,88 @@ fn requeue_bytes(file: &mut fs::File, ok: &mut bool, bytes: &[u8]) {
     if *ok && file.write_all(bytes).is_err() {
         *ok = false;
     }
+}
+
+/// Stream a line fragment that has no terminating newline to the requeue temp
+/// file, and terminate it there.
+///
+/// A fragment is a line whose writer stopped mid-`write_all` (or was killed).
+/// Published back at the queue path byte for byte, its unterminated tail gets
+/// glued onto the next line the sender appends - `fragment{"to":...}` - which
+/// is a single invalid line the next drain drops, losing a whole message with
+/// no trace naming it. Terminating the fragment instead lets the parser judge
+/// the fragment on its own: one that cannot be completed is dropped on the next
+/// pass, counted in `dropped` and warned about like any other invalid line, and
+/// it can no longer corrupt the record that follows it. That is the right
+/// compromise: the loss of a fragment that is already unusable rather than the
+/// loss of the message queued behind it.
+fn requeue_unterminated(file: &mut fs::File, ok: &mut bool, bytes: &[u8]) {
+    requeue_bytes(file, ok, bytes);
+    requeue_bytes(file, ok, b"\n");
+}
+
+/// Identity of a sandbox directory: `(dev, ino, mtime_nsec)`.
+type DirStamp = (u64, u64, i64);
+
+// Sandbox directories already walked for stale claims, with the identity each
+// had when it was walked.
+//
+// A drain pass runs over every worker every 2 s on the dashboard path, where a
+// `read_dir` per worker per pass is what this memo exists to avoid. A
+// directory's mtime moves exactly when an entry is created, renamed or removed
+// in it, and a claim only ever appears through a rename, so a claim cannot be
+// invisible to a pass that compares the identity.
+thread_local! {
+    static RECLAIMED_DIRS: RefCell<HashMap<PathBuf, DirStamp>> = RefCell::new(HashMap::new());
+}
+
+/// Reclaim stale `.draining-` claims in `dir`, walking the directory only when
+/// it changed since the last walk here.
+///
+/// One `stat` per worker per pass is the whole budget: the walk and the
+/// registry lock are paid for only when the directory's identity moved. The
+/// identity is stored before the walk, so a walk that itself moves the
+/// directory (it publishes a claim back) only costs one more walk on the next
+/// pass - harmless - while a claim created after the stamp is always seen.
+fn reclaim_when_dir_changed(root: &Path, dir: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        // No sandbox directory, so no claim can live there. Nothing is
+        // remembered, so a later `mkdir` is a change the next pass sees.
+        return;
+    };
+    if !meta.is_dir() {
+        // A planted non-directory holds no claim and a walk would only fail;
+        // leave it exactly as found.
+        return;
+    }
+    let stamp: DirStamp = (meta.dev(), meta.ino(), meta.mtime_nsec());
+    let changed = RECLAIMED_DIRS.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.get(dir) == Some(&stamp) {
+            return false;
+        }
+        // Bound the memo like `LOSS_WARNED`: a long-lived dashboard over many
+        // workers must not grow it forever. Clearing wholesale only costs one
+        // extra walk per live directory.
+        const SEEN_MAX: usize = 1024;
+        if seen.len() >= SEEN_MAX {
+            seen.clear();
+        }
+        seen.insert(dir.to_path_buf(), stamp);
+        true
+    });
+    if !changed {
+        return;
+    }
+    // The same lock discipline as the drain itself: under the registry lock no
+    // other drainer can be claiming or publishing, so this walk cannot race
+    // one. A read-only caller cannot take the lock and has no queue to drain,
+    // so it skips, exactly as the drain does.
+    let Ok(_lock) = registry::lock(root) else {
+        return;
+    };
+    reclaim_stale_draining(dir);
 }
 
 /// Publish a claimed batch back at the queue path, before any queue a

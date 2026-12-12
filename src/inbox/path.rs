@@ -64,7 +64,7 @@ pub(crate) fn outbox_path_into_buf(name: &str, dir: &Path, out: &mut PathBuf) {
 }
 
 /// True when the worker has an outbox file, even an empty one. Reported as
-/// `has_outbox` by `mx worker list --json` and the MCP `list_workers` tool.
+/// `has_outbox` by `mx worker list --json`.
 pub(crate) fn has_outbox(worker: &Worker) -> bool {
     // `symlink_metadata` (not `is_file`, which follows symlinks) for parity with
     // `read_channel` and `append_line_path`: a worker that planted a dangling

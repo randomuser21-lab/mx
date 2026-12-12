@@ -55,8 +55,12 @@ fn a_queue_past_the_read_cap_drains_in_batches() {
     assert_eq!(log.lines().count(), 3, "no line lost or duplicated");
 }
 
+/// A fragment (a line whose writer stopped mid-`write_all`, or was killed) is
+/// requeued *terminated*. Published back byte for byte it would be glued onto
+/// the next line the sender appends, fusing the two into one invalid line.
+/// Red before the fix, which requeued the fragment untouched.
 #[test]
-fn an_unfinished_queue_line_waits_for_its_newline() {
+fn an_unfinished_queue_line_is_requeued_terminated() {
     let root = temp_root("maildrop-partial");
     let child = worker_in(&root, "child");
     let lead = worker_in(&root, "lead");
@@ -69,12 +73,100 @@ fn an_unfinished_queue_line_waits_for_its_newline() {
         drain_maildrops(&root, &[child.clone(), lead.clone()], true),
         0
     );
-    assert_eq!(fs::read_to_string(&path).unwrap(), complete);
-    // The writer finishes the line: now it is a message.
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{complete}\n"),
+        "the fragment is back in the queue, terminated by a newline"
+    );
+    // The writer resumes and appends the rest of the line. The fragment was
+    // already published as its own (unusable) line, so this one is dropped - and
+    // the sender's next complete line is delivered instead of being fused into
+    // it by the unterminated tail.
     let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
     file.write_all(format!("{partial}\n").as_bytes()).unwrap();
+    let next = line("lead", "child", "next one");
+    file.write_all(format!("{next}\n").as_bytes()).unwrap();
+    drop(file);
     assert_eq!(drain_maildrops(&root, &[child, lead], true), 1);
     assert!(!path.exists());
+    let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+    assert!(log.contains("\"next one\""), "{log}");
+}
+
+/// Regression for the fragment/append fusion: a queue ending in a partial
+/// line has that fragment requeued, and the message the sender appends after
+/// it must still be delivered. Before the fix the fragment went back with no
+/// newline, so the append produced one invalid line `frag{"to":...}` that the
+/// next pass dropped: the message vanished with no trace naming it.
+#[test]
+fn a_requeued_fragment_cannot_swallow_the_next_queued_message() {
+    let root = temp_root("maildrop-fragment-swallow");
+    let child = worker_in(&root, "child");
+    let lead = worker_in(&root, "lead");
+    let path = maildrop_path(&child);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let first = line("lead", "child", "first");
+    let next = line("lead", "child", "second");
+    // One complete line the drain can deliver, then a fragment whose writer
+    // stopped mid-`write_all` (no newline).
+    fs::write(&path, format!("{first}\n{{\"kind\":\"mess")).unwrap();
+
+    // Pass 1: the complete line is delivered, the fragment stays queued.
+    assert_eq!(
+        drain_maildrops(&root, &[child.clone(), lead.clone()], true),
+        1
+    );
+    assert!(path.exists(), "the fragment stays queued");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "{\"kind\":\"mess\n",
+        "the fragment is requeued terminated, not as a bare tail"
+    );
+
+    // The sender's next line lands at the end of the queue, O_APPEND style.
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(format!("{next}\n").as_bytes()).unwrap();
+    drop(file);
+
+    // Pass 2: the fragment is dropped as one invalid line (counted, warned) and
+    // the message queued behind it is delivered.
+    assert_eq!(drain_maildrops(&root, &[child, lead], true), 1);
+    assert!(!path.exists());
+    let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+    assert!(log.contains("\"first\""), "{log}");
+    assert!(
+        log.contains("\"second\""),
+        "the message queued behind the fragment survives: {log}"
+    );
+}
+
+/// A drain killed between its claim rename and its publication leaves the only
+/// copy of a line in `.<queue>.draining-<pid>-<idx>`. When the worker has
+/// stopped writing, no queue path ever reappears to trigger the reclaim, so the
+/// claim used to stay stranded forever. Red before the fix: 0 delivered and the
+/// claim still on disk.
+#[test]
+fn a_stale_claim_is_recovered_with_no_live_queue() {
+    let root = temp_root("maildrop-claim-no-queue");
+    let child = worker_in(&root, "child");
+    let lead = worker_in(&root, "lead");
+    let path = maildrop_path(&child);
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    let claimed = dir.join(format!(
+        ".{}.draining-{}-0",
+        path.file_name().unwrap().to_string_lossy(),
+        999_999_999u32
+    ));
+    fs::write(&claimed, format!("{}\n", line("lead", "child", "stranded"))).unwrap();
+    assert!(!path.exists(), "there is no live queue to trigger a reclaim");
+
+    // The claim is reclaimed and its line delivered, though nothing was queued.
+    assert_eq!(drain_maildrops(&root, &[child, lead], true), 1);
+    assert!(!claimed.exists(), "the recovered claim is consumed");
+    assert!(!path.exists(), "a fully delivered queue is removed");
+    let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+    assert!(log.contains("\"stranded\""), "{log}");
 }
 
 #[test]

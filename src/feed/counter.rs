@@ -23,6 +23,18 @@ pub(super) struct Counted {
     /// at a different outbox; a differing identity forces a recount instead of
     /// resuming the old file's byte offset in the new one.
     pub(super) id: Option<(u64, u64)>,
+    /// Modification time of the file these counts came from, as
+    /// `(seconds, nanoseconds)`. Part of the identity, not decoration: with
+    /// `bytes` alone a same-inode, same-length rewrite in place (an operator
+    /// eliding records, an `fs::write` over the channel) looked unchanged and
+    /// kept a stale badge until the file grew. `mtime` unchanged with `bytes`
+    /// unchanged is what makes a pass a single `stat` and no open.
+    pub(super) mtime: (i64, i64),
+    /// `true` when `bytes` is only a sample of the head of a channel that is
+    /// over `count::MAX_RECOUNT`: the bytes behind it were never counted, so the
+    /// memo is reported as a badge but is never used as a delta base. The next
+    /// pass recounts as soon as the channel is back under the cap.
+    pub(super) partial: bool,
 }
 
 #[derive(Clone, Default)]
