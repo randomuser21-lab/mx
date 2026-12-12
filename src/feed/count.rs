@@ -4,6 +4,11 @@
 //! the number of `\n` bytes is the number of records. A file that shrank
 //! (rotated, truncated, replaced) is recounted from the start rather than
 //! silently keeping its high-water mark.
+//!
+//! Every path out of [`count`] is bounded: a pass reads at most
+//! [`MAX_RECOUNT`] bytes in a recount and at most [`MAX_DELTA`] on top of that
+//! for growth, no matter what the channel looks like. The channel is written by
+//! the worker, not by mx, so its size is not a promise.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -18,8 +23,12 @@ use super::Cost;
 /// on the next pass, so a sustained writer never forces a full recount (nor
 /// stalls the refresh thread) — the badge catches up over ticks.
 pub(super) const MAX_DELTA: u64 = 1 << 20;
-/// A recount walks the whole file; beyond this it is not a feed.
-const MAX_RECOUNT: u64 = 64 << 20;
+/// Cap on the bytes one recount will read. A recount is a whole-file walk, and
+/// a worker's first sight (`previous.id == None`) and a shrink both route
+/// through it, so without this cap a single 10 GiB outbox — a channel mx never
+/// wrote, but a worker can leave behind — was read end to end on the
+/// dashboard's 2 s pass.
+pub(super) const MAX_RECOUNT: u64 = 64 << 20;
 
 /// Extend a count to the file's current length.
 ///
@@ -41,29 +50,53 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     }
     let len = meta.len();
     let id = Some((meta.dev(), meta.ino()));
+    let mtime = (meta.mtime(), meta.mtime_nsec());
     // A different file (a reused name in another dir, or a replacement) must
     // not resume from the previous file's byte offset: that would skip the
     // first `previous.bytes` of the new file and undercount its lines.
     if id != previous.id {
-        return recount(path, previous, id, cost);
-    }
-    if len == previous.bytes {
-        return (previous, cost);
+        return recount(path, previous, len, id, mtime, cost);
     }
     // A file this large is not a feed mx wrote; refuse to walk it on a 2 s
-    // pass rather than stall the dashboard on a 10 GiB log.
+    // pass rather than stall the dashboard on a 10 GiB log. The refused file
+    // keeps the count the last bounded pass established — never a zero, which
+    // would read as "channel empty" — and nothing is memoised for this stat,
+    // so the next pass takes the same one-stat decision. This branch sits
+    // above the stat-only one on purpose: an over-cap channel stays refused
+    // whether or not its size and mtime happen to match what was sampled.
     if len > MAX_RECOUNT {
         return (previous, cost);
     }
+    // A `partial` memo is only a sample of the head of a file that was over
+    // the cap; it is not a delta base, because the bytes behind it were never
+    // counted. Now that the file is under the cap it is recounted in full.
+    if previous.partial {
+        return recount(path, previous, len, id, mtime, cost);
+    }
+    // The stat-only path: the same file, the same length and the same
+    // modification time is the same count, so nothing is opened. `mtime` is
+    // part of that identity and not a decoration — see the branch below.
+    if len == previous.bytes && mtime == previous.mtime {
+        return (previous, cost);
+    }
+    // Same length, newer mtime: a rewrite in place. The channels are
+    // append-only by contract, but an operator eliding records, or an
+    // `fs::write` over the file, produces exactly a same-length, same-inode
+    // file with a new mtime; comparing only `len` left the badge wrong until
+    // the channel happened to grow. A recount is the only correct answer, and
+    // it is bounded by `MAX_RECOUNT` like every other one.
+    if len == previous.bytes {
+        return recount(path, previous, len, id, mtime, cost);
+    }
     if len < previous.bytes {
-        return recount(path, previous, id, cost);
+        return recount(path, previous, len, id, mtime, cost);
     }
     let Ok(mut file) = fs::File::open(path) else {
         return (previous, cost);
     };
     cost.opened += 1;
     if file.seek(SeekFrom::Start(previous.bytes)).is_err() {
-        return recount(path, previous, id, cost);
+        return recount(path, previous, len, id, mtime, cost);
     }
     // Stream the delta through a stack buffer: counting newlines needs no
     // heap allocation of `delta` bytes (up to `MAX_DELTA`), and no BufReader
@@ -95,6 +128,8 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
             bytes: previous.bytes + read,
             lines: previous.lines + added,
             id,
+            mtime,
+            partial: false,
         },
         cost,
     )
@@ -103,7 +138,9 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
 fn recount(
     path: &Path,
     previous: Counted,
+    len: u64,
     id: Option<(u64, u64)>,
+    mtime: (i64, i64),
     mut cost: Cost,
 ) -> (Counted, Cost) {
     // A failed open or read must not be memoised: caching `len` with zero
@@ -112,11 +149,26 @@ fn recount(
         return (previous, cost);
     };
     cost.opened += 1;
+    // Bound the walk itself. This is the path a worker takes on its *first*
+    // sight (there is no previous identity to resume from) and on a shrink, so
+    // it is the one place a channel mx never wrote could hold the 2 s pass for
+    // as long as its size suggests. Two cases:
+    //
+    // - the file is at or under `MAX_RECOUNT`: walk it whole, as before;
+    // - the file is over it: sample at most `MAX_DELTA` bytes of the head and
+    //   mark the memo `partial`. That keeps the pass as cheap as a growth
+    //   pass, and keeps the badge honest rather than zero — it reports the
+    //   lines of the head instead of claiming an empty channel. A partial memo
+    //   is never a delta base (the bytes behind it were never counted): the
+    //   caller recounts as soon as the channel is back under the cap, so the
+    //   sample cannot be served as a real count for ever.
     // Stream, never buffer: the file is worker-controlled and may be large.
     // Read the file straight into the stack buffer; a BufReader here would only
     // add a 64 KiB heap allocation and, when the read is smaller than its
     // capacity, a second copy of every byte.
-    let mut file = file;
+    let partial = len > MAX_RECOUNT;
+    let cap = if partial { MAX_DELTA } else { MAX_RECOUNT };
+    let mut file = file.take(cap);
     let mut buf = [0u8; 64 * 1024];
     let mut bytes = 0u64;
     let mut lines = 0u64;
@@ -135,5 +187,14 @@ fn recount(
     // Trust the bytes actually read over the `stat` that preceded them: the
     // file can grow between the two calls.
     cost.bytes_read = bytes;
-    (Counted { bytes, lines, id }, cost)
+    (
+        Counted {
+            bytes,
+            lines,
+            id,
+            mtime,
+            partial,
+        },
+        cost,
+    )
 }

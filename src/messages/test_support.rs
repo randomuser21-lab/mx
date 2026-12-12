@@ -72,8 +72,8 @@ pub(crate) fn append_two(root: &Path, name: &str) {
     append(root, name, "lead", "second").unwrap();
 }
 
-/// A consuming read: advance the stored cursor, as the CLI and MCP
-/// surfaces do for a plain read with no `--since`.
+/// A consuming read: advance the stored cursor, as `mx worker messages`
+/// does for a plain read with no `--since`.
 pub(crate) fn read_now(root: &Path, worker: &Worker) -> Outcome {
     let mut pending = read_pending_for_reader(
         root,

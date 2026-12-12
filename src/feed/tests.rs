@@ -1,5 +1,5 @@
 use std::io::Write as _;
-use super::count::MAX_DELTA;
+use super::count::{MAX_DELTA, MAX_RECOUNT};
 use super::*;
 use crate::inbox;
 use crate::messages;
@@ -335,6 +335,114 @@ fn a_delta_over_the_cap_is_bounded_and_catches_up() {
 
     let caught = counter.scan(&tmp, std::slice::from_ref(&w));
     assert_eq!(caught[0].lines, 3, "the rest is picked up on the next pass");
+}
+
+/// A channel past `MAX_RECOUNT` must not be walked on the 2 s pass, and that
+/// has to hold on a worker's *first* sight too: `previous.id` is `None` there,
+/// so the identity check used to route every new worker straight into a
+/// whole-file recount and one 10 GiB outbox froze the dashboard. Such a file
+/// is sampled (`MAX_DELTA` of its head at most, never a full walk), the badge
+/// reports the lines of that head rather than a zero that reads as "channel
+/// empty", later passes refuse it on the stat alone, and a channel that comes
+/// back under the cap is recounted from the start instead of keeping the
+/// sample for ever.
+#[test]
+fn a_channel_over_the_recount_cap_is_not_walked_in_full() {
+    let tmp = crate::util::TempRoot::new("overcap");
+    let w = worker(&tmp, "alpha");
+    let outbox = outbox_of(&tmp, "alpha");
+    // Two real lines, then a hole out past the cap: the file is `MAX_RECOUNT +
+    // 1` long without 64 MiB of pages behind it.
+    let mut file = fs::File::create(&outbox).unwrap();
+    file.write_all(b"one\ntwo\n").unwrap();
+    file.set_len(MAX_RECOUNT + 1).unwrap();
+    drop(file);
+
+    let mut counter = Counter::default();
+    let first = counter.scan(&tmp, std::slice::from_ref(&w));
+    assert_eq!(
+        first[0].lines, 2,
+        "the badge reports the lines it could read, not a zero that says the channel is empty"
+    );
+    assert!(
+        counter.cost().bytes_read <= MAX_DELTA,
+        "a first sight of an over-cap channel read {} bytes, more than the {MAX_DELTA} byte sample",
+        counter.cost().bytes_read
+    );
+
+    let idle = counter.scan(&tmp, std::slice::from_ref(&w));
+    assert_eq!(
+        idle[0].lines, 2,
+        "refusing an over-cap file must not zero its badge"
+    );
+    assert_eq!(
+        counter.cost(),
+        Cost {
+            stats: 2,
+            opened: 0,
+            bytes_read: 0
+        },
+        "an over-cap channel costs one stat per channel and no read"
+    );
+
+    // Back under the cap: recounted from the start, so the head sample
+    // memoised above cannot outlive the over-cap file.
+    fs::write(&outbox, "a\nb\nc\n").unwrap();
+    let back = counter.scan(&tmp, std::slice::from_ref(&w));
+    assert_eq!(back[0].lines, 3, "a shrunk channel is recounted in full");
+}
+
+/// `docs/architecture.md` promises a `stat`-only pass "when size and mtime are
+/// unchanged", but only `len` and `(dev, ino)` were compared. A rewrite in
+/// place of the same length — an operator eliding records, or an `fs::write`
+/// over the channel — kept the old badge until the file happened to grow. The
+/// mtime is bumped explicitly because some filesystems have a coarse clock and
+/// the two writes here are microseconds apart.
+#[test]
+fn a_same_length_rewrite_is_seen_through_mtime() {
+    let tmp = crate::util::TempRoot::new("mtime");
+    let w = worker(&tmp, "alpha");
+    let outbox = outbox_of(&tmp, "alpha");
+    fs::write(&outbox, "a\nb\nc\n").unwrap();
+    let mut counter = Counter::default();
+    assert_eq!(counter.scan(&tmp, std::slice::from_ref(&w))[0].lines, 3);
+
+    // Same six bytes, one line instead of three.
+    fs::write(&outbox, "a\nbcde").unwrap();
+    let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&outbox)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(bumped))
+        .unwrap();
+
+    let after = counter.scan(&tmp, std::slice::from_ref(&w));
+    assert_eq!(
+        after[0].lines, 1,
+        "a same-length rewrite must follow the new content"
+    );
+    assert_eq!(
+        counter.cost(),
+        Cost {
+            stats: 2,
+            opened: 1,
+            bytes_read: 6
+        },
+        "only the rewritten channel is reopened, and only for its six bytes"
+    );
+
+    // ... and once the new stat matches the memo, the pass is a stat again.
+    counter.scan(&tmp, std::slice::from_ref(&w));
+    assert_eq!(
+        counter.cost(),
+        Cost {
+            stats: 2,
+            opened: 0,
+            bytes_read: 0
+        },
+        "the new mtime is memoised, so the next pass reads nothing"
+    );
 }
 
 /// A registry of constant size with name churn (kill one, spawn one) keeps

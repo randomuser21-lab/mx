@@ -58,6 +58,15 @@ pub(crate) fn log_path_into_dir(dir: &Path, name: &str, stem: &mut String, out: 
     out.push(stem.as_str());
 }
 
+/// `<root>/.mx/workers/<stem>.messages.jsonl.1`: the log [`crate::inbox::rotate_past`]
+/// renamed aside when it reached `append::MESSAGE_LOG_MAX`, append-to-the-whole-name
+/// style, the same way `crate::log` keeps one old diagnostics file.
+pub(crate) fn rotated_log_path(root: &Path, name: &str) -> PathBuf {
+    let mut rotated = log_path(root, name).as_os_str().to_owned();
+    rotated.push(".1");
+    PathBuf::from(rotated)
+}
+
 /// `<root>/.mx/workers/<stem>.messages.cursor`.
 pub(crate) fn cursor_path(root: &Path, name: &str) -> PathBuf {
     registry::workers_dir(root).join(format!("{}.messages.cursor", registry::file_stem(name)))

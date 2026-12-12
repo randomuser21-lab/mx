@@ -3,7 +3,7 @@
 use crate::inbox;
 use crate::messages::line;
 use crate::messages::maildrop_path;
-use crate::messages::paths::{cursor_path, log_path};
+use crate::messages::paths::{cursor_path, log_path, rotated_log_path};
 use crate::registry;
 use crate::util::display_safe;
 use std::fs;
@@ -42,6 +42,10 @@ pub(crate) fn forget(root: &Path, name: &str) -> Result<(), String> {
         }
     }
     ignore_missing(&log_path(root, name), "messages log")?;
+    // The rotated tail is host state too, up to `MESSAGE_LOG_MAX` of it:
+    // forgetting a worker that ever filled its log would otherwise leave the
+    // whole `.1` behind, unbounded disk growth per forgotten worker.
+    ignore_missing(&rotated_log_path(root, name), "rotated messages log")?;
     Ok(())
 }
 
@@ -152,6 +156,29 @@ mod tests {
         let outcome = read_now(&root, &w);
         assert_eq!(outcome.lines.len(), 1, "{:?}", outcome.lines);
         assert_eq!(fields(&outcome.lines[0])["text"], "\"after rotate\"");
+    }
+
+    #[test]
+    fn forget_removes_the_rotated_log_too() {
+        let root = temp_root("forget-rotated");
+        // Same shape the rotation test uses: fill the log to the cap, then
+        // append once more so the full file becomes `.1`.
+        let filler = "x".repeat(MESSAGE_LOG_MAX as usize - 40);
+        append(&root, "kid", "lead", &filler).unwrap();
+        append(&root, "kid", "lead", "after rotate").unwrap();
+        assert!(
+            rotated_log_path(&root, "kid").is_file(),
+            "the fixture must have rotated the log to `.1`"
+        );
+        forget(&root, "kid").unwrap();
+        assert!(!log_path(&root, "kid").exists());
+        assert!(
+            !crate::messages::paths::rotated_log_path(&root, "kid").exists(),
+            "forget must drop the rotated log: it is host state, up to MESSAGE_LOG_MAX"
+        );
+        // A forget with nothing left stays a success: kill --forget must not
+        // fail because a worker wrote little or nothing.
+        forget(&root, "kid").unwrap();
     }
 
     #[test]
