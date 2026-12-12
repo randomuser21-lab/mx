@@ -2,13 +2,13 @@
 //! access, so a broken project cannot hide the documentation an agent asked
 //! for.
 //!
-//! The pages are hand-wrapped text, one constant per topic. Under them sit the
-//! two tables that name every topic — [`TOP`] for `mx <command>`, [`SUBS`] for
-//! `mx worker <sub>` — and the one resolver that turns an argument path into a
-//! page ([`page_for`]) or into the unknown-topic refusal. The lookup, the
-//! validation of a group's second word and the "did you mean" candidates all
-//! read those tables, so adding a command is one table line plus one page: no
-//! second list can drift out of step.
+//! The pages are hand-wrapped text, one constant per topic. The vocabulary
+//! above them lives in one place: [`crate::cli::surface`], whose `VERBS`,
+//! `GROUPS` and alias fields name every topic, render the index and the alias
+//! paragraph, and answer the "did you mean" candidates. This module only
+//! resolves a path to a page ([`page_for`], [`flag_page`]) or to the
+//! unknown-topic refusal ([`unknown_topic`]), so adding a command is one table
+//! row plus one page: no second list can drift out of step.
 //!
 //! Pure string matching, no I/O: that is the property this module exists for.
 //!
