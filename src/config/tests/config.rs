@@ -92,9 +92,10 @@ fn generated_config_does_not_append_the_brief_to_omp() {
     assert!(!omp.contains("--append-system-prompt"), "{omp}");
 }
 
-#[test]
-fn brief_and_instructions_name_every_tool() {
-    let vars = Vars {
+/// The brief fixture: one worker, no parent, no objective, so the completion
+/// and capability sections are the only variable parts.
+fn test_vars() -> Vars<'static> {
+    Vars {
         name: "r",
         task: "x",
         dir: "/tmp",
@@ -110,7 +111,51 @@ fn brief_and_instructions_name_every_tool() {
         objective: "",
         objective_text: "",
         model: "",
-    };
+    }
+}
+
+#[test]
+fn brief_names_one_completion_protocol() {
+    let vars = test_vars();
+    let text = brief(&vars, &crate::policy::ToolPolicy::all());
+    // One writer, one step: the outbox line and the status.
+    assert!(
+        text.contains("Finish with mx worker submit-result"),
+        "brief was:\n{text}"
+    );
+    assert!(!text.contains("mx worker status done"), "{text}");
+    assert!(!text.contains("set your status to done"), "{text}");
+    // The inbox contract is at-least-once, never "consumed after one read".
+    assert!(!text.contains("then it is consumed"), "{text}");
+    assert!(text.contains("at-least-once"), "{text}");
+    // No claim that `--help` advertises unimplemented capabilities: an
+    // unimplemented flag is refused, not listed.
+    assert!(!text.contains("not implemented"), "{text}");
+    assert!(!text.contains("not-yet-implemented"), "{text}");
+    // `killed` is not a writable state (`worker/status.rs` refuses it).
+    assert!(!text.contains("paused|killed"), "{text}");
+    // A restricted worker still reads the one completion path, even though
+    // everything else in the report channel is narrowed away.
+    let restricted = brief(
+        &vars,
+        &crate::policy::ToolPolicy::parse("parent-only").unwrap(),
+    );
+    assert!(
+        restricted.contains("mx worker submit-result"),
+        "{restricted}"
+    );
+    // The orchestrator half points at the same protocol.
+    let notes = orchestrator_instructions();
+    assert!(notes.contains("mx worker submit-result"), "{notes}");
+    assert!(notes.contains("mx worker inbox"), "{notes}");
+    assert!(!notes.contains("mx worker status done"), "{notes}");
+    assert!(!notes.contains("not implemented"), "{notes}");
+    assert!(!notes.contains("paused|killed"), "{notes}");
+}
+
+#[test]
+fn brief_and_instructions_name_every_tool() {
+    let vars = test_vars();
     let brief_text = brief(&vars, &crate::policy::ToolPolicy::all());
     let instructions = orchestrator_instructions();
     for name in crate::mcpconfig::TOOL_NAMES

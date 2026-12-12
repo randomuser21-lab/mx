@@ -910,14 +910,15 @@ The read is one line, e.g.
 and it adds the health clause only when the harness is not healthy, so a wedged
 worker (status still `running`) is distinguishable from a working one.
 
-A worker reports completion with `mx worker status done`.
+This sets a status and nothing else: it is a plain state write for a human,
+the dashboard or the parent. A worker finishes with `mx worker submit-result`
+instead, which records the status and appends one structured line to its
+outbox in one step; from inside a worker a self-write of `done` prints one
+hint saying so and still exits 0.
 
-This sets a status and nothing else. The new status is affirmed only once
-the persisted record carries it: when the call could only queue the report
-in the status channel, the output says `queued` until the host merge lands.
-To record a result your parent can read back, use `mx worker submit-result`
-instead: it records the status and appends
-one structured line to your outbox.
+The new status is affirmed only once the persisted record carries it: when
+the call could only queue the report in the status channel, the output says
+`queued` until the host merge lands.
 
 `killed` is not a status you can write: it is the record of a closed tmux
 session, so use `mx worker kill NAME`.
@@ -1061,8 +1062,8 @@ Children of the worker are closed with it.
 A caller running inside the target's own session — the worker itself, or a
 descendant of it — is refused: the kill would end that session before it can
 report, and the parent would wait out its timeout with no result. Finish with
-`mx worker submit-result` or `mx worker status done` and let the parent close
-the session. --force closes it anyway.
+`mx worker submit-result` and let the parent close the session. --force closes
+it anyway.
 ";
 
 const WORKER_PRUNE_HELP: &str = r"mx worker prune — bulk-remove finished workers

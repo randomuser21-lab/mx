@@ -189,24 +189,6 @@ impl ToolPolicy {
         }
     }
 
-    /// The redirect appended to a `set_worker_status` denial.
-    ///
-    /// A restricted worker is told to end with `mx worker status done`, which
-    /// needs exactly the capability the policy denies. Without this sentence
-    /// the denial reads as a dead end and the worker retries it; the completion
-    /// channel (`submit-result`) is mapped to `message_parent`, so a worker that
-    /// may report to its parent may always finish. `None` when the tool is
-    /// allowed, so `mx worker status done` is only named when it works.
-    pub(crate) fn status_denial_hint(&self) -> Option<String> {
-        if self.allows(STATUS_TOOL) {
-            return None;
-        }
-        Some(format!(
-            "to end this worker use `mx worker submit-result --ok --summary \"...\"`: \
-             `mx worker status done` needs the `{STATUS_TOOL}` capability, which this policy denies"
-        ))
-    }
-
     /// What the caller *may* do under this policy, as one redirect line.
     ///
     /// Naming the allowlist turns a refusal into a redirect, and the
@@ -237,14 +219,10 @@ impl ToolPolicy {
         if self.allows(tool) {
             return None;
         }
-        let allowed = self.allowlist_hint();
-        let hint = match self.status_denial_hint() {
-            // The status write has its own, more specific redirect; keep it
-            // and append the allowlist instead of replacing it.
-            Some(status) if tool == STATUS_TOOL => format!("{status}; {allowed}"),
-            _ => allowed,
-        };
-        Some((DenialCode::ToolNotAllowed, hint))
+        // One plain denial per capability, including the status write: there is
+        // no completion path through the policy, so no refusal pretends a
+        // denied `set_worker_status` can be swapped for `status done`.
+        Some((DenialCode::ToolNotAllowed, self.allowlist_hint()))
     }
 
     /// One line appended to a capability denial: what the caller *may* do.
@@ -380,28 +358,16 @@ mod tests {
     }
 
     #[test]
-    fn status_denial_hint_names_the_completion_channel_only_when_denied() {
+    fn a_denied_status_write_gets_no_completion_redirect() {
+        // `mx worker status done` is a plain state write, not a way to finish:
+        // the refusal for it is an ordinary capability denial and never names
+        // the status write as an alternative to `submit-result`.
         let parent_only = ToolPolicy::parse("parent-only").unwrap();
-        let hint = parent_only.status_denial_hint().unwrap();
-        assert!(hint.contains("mx worker submit-result"), "{hint}");
-        assert!(hint.contains("set_worker_status"), "{hint}");
-        // Allowed (plain or `:self`): no redirect, `mx worker status done` is
-        // not offered as a fallback the worker cannot use.
-        assert!(ToolPolicy::all().status_denial_hint().is_none());
-        assert!(ToolPolicy::parse("set_worker_status")
-            .unwrap()
-            .status_denial_hint()
-            .is_none());
-        assert!(ToolPolicy::parse(STATUS_SELF)
-            .unwrap()
-            .status_denial_hint()
-            .is_none());
-        // A worker with no tools at all is the `none` case: it still gets the
-        // completion channel named.
-        assert!(ToolPolicy::parse("none")
-            .unwrap()
-            .status_denial_hint()
-            .is_some());
+        let hint = parent_only.denial_hint("set_worker_status").unwrap();
+        assert!(hint.contains("allowed: message_parent"), "{hint}");
+        assert!(!hint.contains("mx worker status done"), "{hint}");
+        // The same refusal as any other denied capability.
+        assert_eq!(Some(hint), parent_only.denial_hint("list_workers"));
     }
 
     #[test]
@@ -426,11 +392,12 @@ mod tests {
         let hint = none.denial_hint("list_workers").unwrap();
         assert!(hint.contains("allowed: none"), "{hint}");
         assert!(hint.contains("report_feedback"), "{hint}");
-        // The status write keeps its own, more specific redirect and gains the
-        // allowlist rather than losing it.
+        // The status write is denied like any other capability: no
+        // status-specific redirect survives, so `mx worker status done` is
+        // never offered as a completion path.
         let hint = parent_only.denial_hint("set_worker_status").unwrap();
-        assert!(hint.contains("mx worker status done"), "{hint}");
         assert!(hint.contains("allowed: message_parent"), "{hint}");
+        assert!(!hint.contains("mx worker status done"), "{hint}");
         // Unrestricted callers are never denied, so they get no hint.
         assert!(ToolPolicy::all().denial_hint("spawn_worker").is_none());
     }

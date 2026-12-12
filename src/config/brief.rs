@@ -129,13 +129,14 @@ Restrict a worker:
     mx worker spawn --name audit --mx-tools parent-only \
         --task "Read the config and report back"
 
-`--mx-tools parent-only` lets the worker call only `message_parent`; the mx
-MCP server refuses every other tool.
+`--mx-tools parent-only` gives the worker `message_parent` alone: spawning and
+`report_feedback` are refused under it, but `mx worker submit-result` and
+`mx feedback report` always work, so a restricted worker can always finish.
 
 Useful commands:
 
     mx worker list --json         machine-readable worker list
-    mx worker status reviewer running   running|waiting|done|error|paused|killed
+    mx worker status reviewer running   running|waiting|done|error|paused
     mx worker send reviewer "message"   type a message into the worker
     mx worker wait [NAME...]      wait for workers to finish
     mx back                      return to the orchestrator session
@@ -143,11 +144,12 @@ Useful commands:
     mx worker kill reviewer       close the session
 
 The interface documents itself: `mx worker spawn --help` lists the exact
-spawn options and names the capabilities that are not implemented yet, so
-prefer it over reconstructing behaviour from the mx source tree.
+spawn options, so prefer it over reconstructing behaviour from the mx source
+tree.
 
-Keep one task per worker, name workers by role, and ask them to report completion
-with `mx worker status done` from inside their session. Inspect them with `mx worker open`.
+Keep one task per worker, name workers by role, and ask them to finish with
+`mx worker submit-result`, then read the result with `mx worker inbox`. Inspect
+them with `mx worker open`.
 
 Native tools: {}.
 
@@ -242,22 +244,22 @@ pub(crate) fn brief(vars: &Vars<'_>, policy: &crate::policy::ToolPolicy) -> Stri
     for l in crate::mcpconfig::capability_lines_for(policy) {
         line!(l);
     }
-    // The report channel is the way a worker finishes, so it is only useful to a
-    // policy that can actually reach the parent; `submit-result` is gated as
-    // `message_parent`, and the reader's half names `read_worker`.
-    if policy.allows("message_parent") {
-        line!("- Finish by reporting a result your parent can read back:");
-        line!("    mx worker submit-result --summary \"what you did\" [--files a,b] [--fail]");
-        line!("  It appends one structured line to your outbox and sets your status, so");
-        line!("  your parent stops waiting for you and gets your answer. `mx worker status");
-        line!("  done` sets the status alone; use it when there is no result to report.");
-        if policy.allows("read_worker") {
-            line!("  Your parent reads the line with `mx worker inbox NAME`, or the");
-            line!("  `read_worker` tool with inbox:true - one read, then it is consumed.");
-        }
-    }
     line!(objective_block(vars));
-    line!("- When your own task is finished, set your status to done and stop.");
+    // One completion protocol for every worker: the line and the status write
+    // are one step, and `submit-result` is exempt from the tool policy, so it
+    // is named even for a worker whose policy closes everything else.
+    line!("- Finish with mx worker submit-result --summary \"...\" [--files a,b] [--fail];");
+    line!("  it writes the line your parent reads and sets your status in one step, and no");
+    line!("  --mx-tools restriction can block it.");
+    // The read half of the same channel is only useful to a policy that can
+    // actually reach the parent (gated as `message_parent`) and read a worker
+    // (`read_worker`).
+    if policy.allows("message_parent") && policy.allows("read_worker") {
+        line!("  Your parent reads that line with `mx worker inbox NAME`, or the");
+        line!("  `read_worker` tool with inbox:true. Delivery is at-least-once, never");
+        line!("  exactly-once: a crash between delivery and commit can replay a line, so");
+        line!("  a repeat is the same result, not a reason to drop it unread.");
+    }
     line!("");
     line!(format!(
         "Project root: {}. mx state: {}",

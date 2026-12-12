@@ -837,8 +837,15 @@ fn set_worker_status_self_is_enforced_on_both_surfaces() {
     ]);
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "child")];
-    let (ok, _, err) = p.run_env(&["worker", "status", "done"], &env);
-    assert!(ok, "a worker may still report itself: {err}");
+    let (ok, out, err) = p.run_env(&["worker", "status", "done"], &env);
+    assert!(ok, "a worker may still write its own status: {err}");
+    // The write lands and exits 0, and the one completion protocol is named
+    // once: `status done` reports no result, so it is not a way to finish.
+    assert!(out.contains("child done"), "{out}");
+    assert!(
+        out.contains("to report a result use `mx worker submit-result`"),
+        "{out}"
+    );
     let (ok, _, err) = p.run_env(&["worker", "status", "lead", "done"], &env);
     assert!(!ok, "another target must be refused");
     assert!(
@@ -2146,9 +2153,9 @@ fn denial_code_in(text: &str) -> &'static str {
 /// and the same server-formulated alternative on the CLI (stderr) and
 /// over MCP (tool error text). Three representative refusals: a plain
 /// capability denial (`list_workers`), another capability on a write
-/// verb (`spawn_worker`), the status denial with its completion-channel
-/// redirect (`set_worker_status` under `parent-only`), and the
-/// `:self`-only status refusal.
+/// verb (`spawn_worker`), the status denial (`set_worker_status` under
+/// `parent-only`, which is now a plain denial with no status redirect),
+/// and the `:self`-only status refusal.
 #[test]
 fn mcp_and_cli_policy_refusals_share_denial_codes() {
     let p = Project::new("policy-denial-parity");
@@ -2209,8 +2216,10 @@ fn mcp_and_cli_policy_refusals_share_denial_codes() {
     assert_eq!(denial_code_in(&mcp_err), denial_code_in(&cli_err), "{mcp_err}");
     assert_eq!(denial_code_in(&cli_err), "tool_not_allowed", "{cli_err}");
 
-    // `set_worker_status` denied outright: both surfaces keep the
-    // submit-result redirect (the status-specific alternative).
+    // `set_worker_status` denied outright: an ordinary capability denial on
+    // both surfaces. There is no status-specific redirect any more, so
+    // `mx worker status done` is never offered as the way to finish; the
+    // completion channel is named by the allowlist alone.
     let (ok, _, cli_err) = p.run_env(&["worker", "status", "child", "done"], &env);
     assert!(!ok, "CLI status write must be refused under parent-only");
     assert!(
@@ -2218,7 +2227,7 @@ fn mcp_and_cli_policy_refusals_share_denial_codes() {
         "{cli_err}"
     );
     assert!(cli_err.contains("mx worker submit-result"), "{cli_err}");
-    assert!(cli_err.contains("mx worker status done"), "{cli_err}");
+    assert!(!cli_err.contains("mx worker status done"), "{cli_err}");
     let mcp_err = mcp_call(
         &p,
         &env,
@@ -2226,7 +2235,7 @@ fn mcp_and_cli_policy_refusals_share_denial_codes() {
     );
     assert_eq!(denial_code_in(&mcp_err), denial_code_in(&cli_err), "{mcp_err}");
     assert!(mcp_err.contains("mx worker submit-result"), "{mcp_err}");
-    assert!(mcp_err.contains("mx worker status done"), "{mcp_err}");
+    assert!(!mcp_err.contains("mx worker status done"), "{mcp_err}");
 
     // `set_worker_status:self` on another worker: same code and same
     // correction on both surfaces, and no submit-result redirect.

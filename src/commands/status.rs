@@ -107,16 +107,20 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     // worker's status (ID-06).
     let caller = worker::resolve_caller(root);
     let resolved_agent = caller.effective_worker_name(root);
-    let write = match (
+    // `self_write` records the shorthand form: the caller wrote its own record
+    // with a bare state word. That is a state write, not a completion, so it
+    // gets one hint towards the one completion protocol - and keeps exit 0,
+    // because the write itself did happen.
+    let (write, self_write) = match (
         positionals.first(),
         positionals.get(1),
         resolved_agent.as_deref(),
     ) {
-        (Some(a), Some(s), _) if positionals.len() == 2 => Some((a.clone(), s.clone())),
+        (Some(a), Some(s), _) if positionals.len() == 2 => (Some((a.clone(), s.clone())), false),
         (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => {
-            Some((a.to_string(), s.clone()))
+            (Some((a.to_string(), s.clone())), true)
         }
-        _ => None,
+        _ => (None, false),
     };
     let Some((name, status)) = write else {
         match positionals.len() {
@@ -159,6 +163,12 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
                 util::display_safe(&agent.status, false)
             );
         }
+    }
+    // A worker that wrote its own `done` has not reported anything: no outbox
+    // line exists, so its parent's wait returns with an empty inbox. Say once
+    // how to finish properly instead of failing a write that already landed.
+    if self_write && status == "done" {
+        println!("recorded; to report a result use `mx worker submit-result`");
     }
     Ok(0)
 }

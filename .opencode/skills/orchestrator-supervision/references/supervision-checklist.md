@@ -17,7 +17,7 @@ every worker's context.
       workers might edit the same file.
 - [ ] Which harness fits the difficulty? Reserve the strongest one for planning
       and hard implementation; use a cheaper one for triage and summaries.
-- [ ] Which sandbox and tool policy are the narrowest that still let it finish?
+- [ ] Which tool policy is the narrowest that still lets it finish?
 - [ ] If several workers share a goal, is the objective document written already?
 
 ## Delegation quality
@@ -38,8 +38,9 @@ every worker's context.
 - `wait_workers` with names or an `objective` / `parent` selector is the only
       blocking primitive. A scoped wait ignores the idle-settle rule because a
       silent worker in a wave is usually still thinking.
-- Read results from `read_worker` with `inbox: true` — a cursor makes each result
-      readable exactly once. `messages: true` does the same for messages you sent.
+- Read results from `read_worker` with `inbox: true`; the cursor is per reader
+      and at-least-once, so a crash between delivery and commit replays a line
+      instead of losing it. `messages: true` does the same for messages you sent.
 - `message_worker` is a live correction; it also marks the worker `running`.
       Send it early rather than waiting for a full timeout.
 - Check the dashboard tree (`mx worker list --json`) for unexpected depth or

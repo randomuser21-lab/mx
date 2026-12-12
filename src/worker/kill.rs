@@ -14,8 +14,8 @@ use std::path::Path;
 /// that is the caller itself (`hit == target`) or a descendant of the target
 /// the caller runs inside.
 fn self_kill_refusal(target: &str, hit: &str) -> String {
-    let hint = "finish with `mx worker submit-result` or `mx worker status done` and let \
-                your parent close the session"
+    let hint = "finish with `mx worker submit-result` and let your parent close \
+                the session"
         .to_string();
     if hit == target {
         format!(
