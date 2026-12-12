@@ -165,14 +165,98 @@ fn a_tiny_screen_dismissal_clears_the_log_overlay_state() {
 fn help_overlay_opens_and_dismisses_without_quitting() {
     let mut app = app_with(Screen::Browse);
     assert!(handle_key(&mut app, Key::Char('?')).is_none());
-    assert!(matches!(app.screen, Screen::Help));
+    assert!(matches!(app.screen, Screen::Help { .. }));
     assert_eq!(screen_id(&app), 5, "the help overlay must own the screen");
     // Every dismiss key closes the overlay without quitting.
     for key in [Key::Char('?'), Key::Char('q'), Key::Esc, Key::CtrlC] {
-        app.screen = Screen::Help;
+        app.screen = Screen::Help { scroll: 0 };
         assert!(handle_key(&mut app, key).is_none());
         assert!(matches!(app.screen, Screen::Browse));
         assert!(!app.quit);
+    }
+}
+
+/// The `?` overlay hands out its scroll through the screen that carries it.
+fn help_scroll(app: &App) -> usize {
+    match app.screen {
+        Screen::Help { scroll } => scroll,
+        _ => panic!("not on the help overlay"),
+    }
+}
+
+#[test]
+fn help_overlay_scrolls_by_pages_within_bounds() {
+    let mut app = app_with(Screen::Help { scroll: 0 });
+    // The box at 48x12 shows less than the whole table, so the scroll keys
+    // have somewhere to go and `App::size` has to match the frame.
+    app.size = (48, 12);
+    let window = help_window(app.size.1);
+    let max = max_help_scroll(&app);
+    assert!(max > 0, "the 48x12 box must clip the help table");
+
+    // One press moves exactly one window, and repeated presses stop there.
+    assert!(handle_key(&mut app, Key::PageDown).is_none());
+    assert_eq!(help_scroll(&app), window.min(max));
+    for _ in 0..(max / window + 3) {
+        assert!(handle_key(&mut app, Key::PageDown).is_none());
+    }
+    assert_eq!(help_scroll(&app), max, "pgdn went past the last row");
+    assert!(handle_key(&mut app, Key::PageUp).is_none());
+    assert_eq!(help_scroll(&app), max.saturating_sub(window));
+    for _ in 0..(max / window + 3) {
+        assert!(handle_key(&mut app, Key::PageUp).is_none());
+    }
+    assert_eq!(help_scroll(&app), 0, "pgup went past the first row");
+
+    // Home and End park on the ends, and pressing them again changes nothing.
+    assert!(handle_key(&mut app, Key::End).is_none());
+    assert_eq!(help_scroll(&app), max);
+    assert!(handle_key(&mut app, Key::End).is_none());
+    assert_eq!(help_scroll(&app), max);
+    assert!(handle_key(&mut app, Key::Home).is_none());
+    assert_eq!(help_scroll(&app), 0);
+    assert!(handle_key(&mut app, Key::Home).is_none());
+    assert_eq!(help_scroll(&app), 0);
+
+    assert!(!app.quit, "a scroll key quit the dashboard");
+    assert_eq!(
+        screen_id(&app),
+        5,
+        "scrolling must not change the screen id"
+    );
+}
+
+#[test]
+fn help_overlay_does_not_scroll_when_the_table_fits() {
+    // At 100x30 the box is taller than the table: nothing to scroll.
+    assert_eq!(help_window(30), HELP_ROWS.len());
+    let mut app = app_with(Screen::Help { scroll: 0 });
+    for key in [Key::PageDown, Key::PageUp, Key::End, Key::Home] {
+        assert!(handle_key(&mut app, key).is_none());
+        assert_eq!(help_scroll(&app), 0, "a table that fits scrolled");
+    }
+    assert!(!app.quit);
+}
+
+#[test]
+fn every_way_out_of_the_help_overlay_resets_the_scroll() {
+    for key in [Key::Char('?'), Key::Char('q'), Key::Esc, Key::CtrlC] {
+        let mut app = app_with(Screen::Help { scroll: 0 });
+        app.size = (48, 12);
+        assert!(handle_key(&mut app, Key::End).is_none());
+        assert!(help_scroll(&app) > 0, "fixture must scroll first");
+        assert!(
+            handle_key(&mut app, key.clone()).is_none(),
+            "{key:?} returned an action"
+        );
+        assert!(
+            matches!(app.screen, Screen::Browse),
+            "{key:?} did not close the overlay"
+        );
+        assert!(!app.quit, "{key:?} quit the dashboard");
+        // Reopening starts at the top: a dismissed overlay keeps no position.
+        assert!(handle_key(&mut app, Key::Char('?')).is_none());
+        assert_eq!(help_scroll(&app), 0, "{key:?} left a stale scroll");
     }
 }
 

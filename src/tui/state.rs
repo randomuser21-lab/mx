@@ -23,7 +23,10 @@ pub(crate) fn screen_id(app: &App) -> u8 {
         Screen::ConfirmKill(_) => 2,
         Screen::ConfirmDelete(_) => 3,
         Screen::ConfirmRestart(_) => 4,
-        Screen::Help => 5,
+        // The help overlay owns the screen, but its scroll position must not
+        // change the id: page-down is a repaint of the same overlay, and a
+        // changing id would clear the whole screen on every press.
+        Screen::Help { .. } => 5,
         // The log overlay owns the screen like the help box, so the loop has
         // to clear on open and on close instead of diffing across both.
         Screen::Log => 8,

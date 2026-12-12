@@ -58,7 +58,7 @@ fn the_log_overlay_dismisses_without_quitting() {
 #[test]
 fn the_log_overlay_has_its_own_screen_id() {
     let browse = app_with(Screen::Browse);
-    let help = app_with(Screen::Help);
+    let help = app_with(Screen::Help { scroll: 0 });
     let log = app_with(Screen::Log);
     let ids = [screen_id(&browse), screen_id(&help), screen_id(&log)];
     assert_ne!(ids[2], ids[0], "the log must clear the screen on open");

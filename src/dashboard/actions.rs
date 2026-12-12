@@ -745,7 +745,6 @@ fn handle_action(
             name,
             harness,
             task,
-            mx_tools,
             model,
         } => {
             jobs.flush_pending_input(app, root);
@@ -764,7 +763,11 @@ fn handle_action(
                 incarnation: None,
                 orchestrator: None,
                 parent: None,
-                mx_tools,
+                // The dashboard no longer produces a tool policy: the form
+                // asks for a name, a harness, a model and a task, and the
+                // field itself goes with the policy removal in
+                // `src/worker/` + `src/policy/` (the mcp zone's change).
+                mx_tools: None,
                 objective: String::new(),
                 model,
                 memory_mb: None,

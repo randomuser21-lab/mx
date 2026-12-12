@@ -31,11 +31,59 @@ pub(crate) enum Screen {
     ConfirmKill(String),
     ConfirmDelete(String),
     /// The `?` key map. An overlay that owns the screen, like the confirms.
-    Help,
+    ///
+    /// The table is taller than a small terminal, so the overlay carries its
+    /// own scroll position: the first table row it draws. Keeping it in the
+    /// variant, not in `App`, is what lets `screen_id` stay 5 at every
+    /// position — scrolling is a repaint, never a screen change that clears.
+    Help { scroll: usize },
     /// The project's `mx.log`, read once when it opened: the box is a window
     /// on text that is already in memory, so nothing stats or tails the file
     /// while the overlay is up.
     Log,
+}
+
+/// The `?` overlay's table: one `(key, meaning)` pair per row, in the order
+/// `handle_key`'s Browse arm binds them. Order matters: a short terminal shows
+/// the top of the table first, so the keys a new reader needs first (move,
+/// filter, help) come before the destructive ones, which stay last.
+///
+/// `src/help.rs` documents `enter, o` for attaching; the row below has to say
+/// the same thing or the dashboard contradicts the manual.
+pub(crate) const HELP_ROWS: [(&str, &str); 14] = [
+    ("j / k, up / down", "move the selection"),
+    ("g / G", "jump to the top / bottom of the list"),
+    ("enter, o", "attach to the selected session"),
+    ("i", "type into the session (esc stops)"),
+    ("/", "filter the list"),
+    ("?", "this help"),
+    ("L", "open the project log"),
+    ("n", "new worker"),
+    ("r", "restart the selected worker"),
+    ("d", "mark done"),
+    ("P", "pause the selected worker"),
+    ("x", "close the session (history stays)"),
+    ("X, delete", "delete the record permanently"),
+    ("q", "quit the dashboard"),
+];
+
+/// Table rows the `?` box shows at once on a terminal `height` rows tall.
+///
+/// The box is the table plus five rows of chrome — top and bottom borders, the
+/// title, and the action row — and it never grows past the frame. `draw_help`
+/// sizes its box with the same numbers, so the scroll keys and the painter
+/// cannot disagree about the window.
+pub(crate) fn help_window(height: usize) -> usize {
+    (HELP_ROWS.len() + 5)
+        .min(height)
+        .saturating_sub(5)
+        .max(1)
+}
+
+/// Furthest the `?` overlay can scroll: with `End` pressed, the last table row
+/// (`q quit the dashboard`) sits on the box's last content row.
+pub(crate) fn max_help_scroll(app: &App) -> usize {
+    HELP_ROWS.len().saturating_sub(help_window(app.size.1))
 }
 
 pub(crate) struct App {
@@ -180,7 +228,6 @@ pub(crate) struct NewAgentForm {
     pub(crate) harness_idx: usize,
     /// Model pinned on the harness command line, blank for its default.
     pub(crate) model: Field,
-    pub(crate) mx_tools: Field,
     pub(crate) focus: usize,
     pub(crate) error: Option<String>,
 }
@@ -197,7 +244,6 @@ impl NewAgentForm {
                 .position(|h| h.name == cfg.general.default_harness)
                 .unwrap_or(0),
             model: Field::new(""),
-            mx_tools: Field::new(""),
             focus: 0,
             error: None,
         }
@@ -314,7 +360,6 @@ pub(crate) enum Action {
         name: String,
         harness: String,
         task: String,
-        mx_tools: Option<String>,
         model: String,
     },
     Restart(String),

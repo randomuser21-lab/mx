@@ -75,7 +75,7 @@ fn toast_remaining(stamp: u64, wall_now: SystemTime) -> Duration {
 /// the next tick's expiry check removes the cause.
 const MIN_WAIT: Duration = Duration::from_millis(1);
 
-fn clamp_wait(wait: Duration) -> Duration {
+pub(super) fn clamp_wait(wait: Duration) -> Duration {
     if wait.is_zero() {
         MIN_WAIT
     } else {
@@ -154,7 +154,23 @@ pub(super) fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> 
 /// signal landing while drawing latches the pending flag the wait
 /// checks first). Off Linux there is no self-pipe and the cap is the
 /// documented worst case, as it was before.
-pub(super) fn wait_for_input(terminal: &Terminal, app: &App, tick: &LoopState) {
+pub(super) fn wait_for_input(
+    terminal: &Terminal,
+    app: &App,
+    tick: &LoopState,
+    esc_remaining: Option<Duration>,
+) {
+    terminal.wait_readable(clamp_wait(next_wait(app, tick, esc_remaining)));
+}
+
+/// The wait before the next tick, given the state the loop carries and how
+/// long the key parser may still hold a lone `ESC`. Pure so the arithmetic can
+/// be tested without a `Terminal`.
+pub(super) fn next_wait(
+    app: &App,
+    tick: &LoopState,
+    esc_remaining: Option<Duration>,
+) -> Duration {
     let refresh_in = tick
         .refresh_period()
         .saturating_sub(tick.last_refresh.elapsed());
@@ -169,10 +185,14 @@ pub(super) fn wait_for_input(terminal: &Terminal, app: &App, tick: &LoopState) {
         // straight through it (DB-04).
         wait = wait.min(toast_remaining(*stamp, SystemTime::now()));
     }
-    // Never a zero wait: `wait_readable` is the loop's only sleep, and a
-    // zero here (deadline crossed mid-tick) would spin until the next
-    // tick noticed.
-    terminal.wait_readable(clamp_wait(wait));
+    if let Some(remaining) = esc_remaining {
+        // The parser only resolves a held lone `ESC` when the loop calls
+        // `flush_expired`, so that deadline is a wake-up like the toast's:
+        // without it `Esc` waits out the refresh cap instead of
+        // `ESC_TIMEOUT`.
+        wait = wait.min(remaining);
+    }
+    wait
 }
 
 #[cfg(test)]
@@ -215,10 +235,10 @@ mod tests {
         assert_eq!(clamp_wait(Duration::from_millis(25)), Duration::from_millis(25));
     }
 
-    #[test]
-    fn expire_toast_clears_at_deadline_equality() {
-        // Built by hand: the `tui` test helper is private to that module.
-        let mut app = App {
+    /// An `App` built by hand: the `tui` test helper is private to that
+    /// module.
+    fn test_app() -> App {
+        App {
             root: std::path::PathBuf::from("/tmp/project"),
             cfg: crate::config::Config::default(),
             workers: Vec::new(),
@@ -239,11 +259,40 @@ mod tests {
             input: false,
             tree: crate::tui::TreeIndex::default(),
             objective_count: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn expire_toast_clears_at_deadline_equality() {
+        let mut app = test_app();
         app.toast = Some(("saved".to_string(), 100));
         let mut tick = LoopState::new(104);
         expire_toast(&mut app, &mut tick);
         assert!(app.toast.is_none(), "deadline equality must expire in the loop too");
         assert!(tick.dirty);
+    }
+
+    #[test]
+    fn next_wait_keeps_the_refresh_cap_without_an_esc_deadline() {
+        let app = test_app();
+        let mut tick = LoopState::new(100);
+        // A tick whose refresh is due now: the 1 s cap is the whole wait.
+        tick.last_refresh = std::time::Instant::now();
+        assert_eq!(next_wait(&app, &tick, None), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn next_wait_honours_the_esc_deadline() {
+        let app = test_app();
+        let mut tick = LoopState::new(100);
+        tick.last_refresh = std::time::Instant::now();
+        // A held lone ESC caps the wait at the parser's deadline instead
+        // of the 1 s refresh cap.
+        let wait = next_wait(&app, &tick, Some(Duration::from_millis(50)));
+        assert!(wait <= Duration::from_millis(50), "{wait:?} exceeded the ESC deadline");
+        // An already-expired deadline is clamped to a poll, never a spin.
+        let expired = next_wait(&app, &tick, Some(Duration::ZERO));
+        assert!(expired.is_zero());
+        assert!(clamp_wait(expired) > Duration::ZERO);
     }
 }

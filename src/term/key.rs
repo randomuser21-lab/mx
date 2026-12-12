@@ -43,8 +43,9 @@ pub(crate) enum Key {
 /// A terminal sends a whole escape sequence in one write almost
 /// always, so a following read either completes the sequence within
 /// milliseconds or the `ESC` really was the key. The dashboard loop
-/// re-checks on every tick; the tick's own wait (≤1 s) bounds the
-/// worst-case `Esc` latency when nothing else arrives.
+/// asks [`KeyParser::esc_deadline`] how long it may wait and wakes on
+/// that deadline, so the held `ESC` resolves at `ESC_TIMEOUT` rather
+/// than on the next refresh tick.
 pub(crate) const ESC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Default)]
@@ -108,6 +109,19 @@ impl KeyParser {
     /// key the way a bare `ESC` is.
     pub(crate) fn flush_expired(&mut self) -> Vec<Key> {
         self.flush_expired_at(std::time::Instant::now())
+    }
+
+    /// How long the loop may wait before it has to call
+    /// [`KeyParser::flush_expired`], so a held lone `ESC` resolves at
+    /// [`ESC_TIMEOUT`] instead of on the next refresh tick. `None` when
+    /// nothing is held.
+    pub(crate) fn esc_deadline(&self) -> Option<std::time::Duration> {
+        if self.held_esc && self.buf.as_slice() == [0x1b] {
+            if let Some(since) = self.esc_since {
+                return Some(ESC_TIMEOUT.saturating_sub(since.elapsed()));
+            }
+        }
+        None
     }
 
     fn flush_expired_at(&mut self, now: std::time::Instant) -> Vec<Key> {
@@ -573,6 +587,32 @@ mod tests {
         // After the flush, a following `[A` is literal, not a sequence:
         // that is the escape-time tradeoff, documented on ESC_TIMEOUT.
         assert_eq!(p.push(b"[A"), vec![Key::Char('['), Key::Char('A')]);
+    }
+
+    #[test]
+    fn esc_deadline_tracks_a_held_lone_esc() {
+        let mut p = KeyParser::default();
+        // Nothing held: no deadline to wake for.
+        assert_eq!(p.esc_deadline(), None);
+        assert!(p.push(b"\x1b").is_empty());
+        let d = p.esc_deadline().expect("a held lone ESC carries a deadline");
+        assert!(d <= ESC_TIMEOUT, "{d:?} must not exceed the timeout");
+        // Once flush_expired_at resolves it, the deadline is gone.
+        let since = p.esc_since.expect("held ESC carries a timestamp");
+        assert_eq!(p.flush_expired_at(since + ESC_TIMEOUT), vec![Key::Esc]);
+        assert_eq!(p.esc_deadline(), None, "resolved ESC holds no deadline");
+        // An ordinary key leaves nothing held either.
+        assert_eq!(p.push(b"q"), vec![Key::Char('q')]);
+        assert_eq!(p.esc_deadline(), None);
+    }
+
+    #[test]
+    fn esc_deadline_ignores_a_held_csi_introducer() {
+        // `ESC[` is not a lone `ESC` key: it carries the one-read
+        // abandonment, not the timeout flush.
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1b[").is_empty());
+        assert_eq!(p.esc_deadline(), None);
     }
 
     #[test]

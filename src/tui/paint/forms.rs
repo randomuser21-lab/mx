@@ -1,6 +1,8 @@
 //! The modal dialogs: the new-worker form and the three confirm boxes. Each
 //! draws a `draw_box` and stamps its interior rows with [`set_box_row`].
 
+use std::collections::VecDeque;
+
 use super::{Frame, App, NewAgentForm, FORM_MIN_SIZE, Line, BG_DIM, YELLOW, set_overlay_row, FAINT, draw_box, set_box_row, RED, ACCENT, BOLD, MUTED, FG, wrap, Field, GREEN};
 
 /// The new-worker form: a boxed set of labelled fields, a live info line and
@@ -13,8 +15,8 @@ pub(super) fn draw_new_form(
     height: usize,
 ) {
     let fw = frame.width();
-    // The form has rows for the model and mx tools fields; below this the
-    // info line and the error line would overlap the border.
+    // The form has a row pair per field; below this the info line and the
+    // error line would overlap the border.
     if width < FORM_MIN_SIZE.0 || height < FORM_MIN_SIZE.1 {
         let room = width.saturating_sub(4);
         let mut line = Line::new(room);
@@ -40,7 +42,7 @@ pub(super) fn draw_new_form(
         return;
     }
     let w = 78.min(width.saturating_sub(4)).max(50);
-    let h = 21;
+    let h = 19;
     let y = (height.saturating_sub(h)) / 2 + 1;
     let x = (width.saturating_sub(w)) / 2 + 1;
     // The interior is narrower than the box: a border, a space, the text,
@@ -71,7 +73,7 @@ pub(super) fn draw_new_form(
     header.push(&[MUTED], "   isolated harness session");
     stamp(frame, y, header);
 
-    let labels = ["name", "harness", "model", "task", "mx tools"];
+    let labels = ["name", "harness", "model", "task"];
     for (idx, label) in labels.iter().enumerate() {
         let fy = y + 3 + idx * 2;
         let focused = form.focus == idx;
@@ -95,17 +97,11 @@ pub(super) fn draw_new_form(
                 };
                 row.append(&field_line(&form.model, field, focused, placeholder));
             }
-            3 => row.append(&field_line(
+            _ => row.append(&field_line(
                 &form.task,
                 field,
                 focused,
                 "what should it work on?",
-            )),
-            _ => row.append(&field_line(
-                &form.mx_tools,
-                field,
-                focused,
-                "all, parent-only, none, or a list",
             )),
         }
         stamp(frame, fy, row);
@@ -140,7 +136,6 @@ pub(super) fn draw_new_form(
             "model: harness default · configure models = [...] to list choices".to_string()
         }
         2 => format!("models: {}", harness.models.join(" / ")),
-        4 => "mx tools: blank inherits from the parent; parent-only = message_parent".to_string(),
         _ => format!(
             "starts {} in a new tmux session · leave task empty to open it interactively",
             harness.label
@@ -149,13 +144,13 @@ pub(super) fn draw_new_form(
     for (offset, part) in wrap(&info, inner).into_iter().take(2).enumerate() {
         let mut line = Line::new(inner);
         line.push(&[FAINT], &part);
-        stamp(frame, y + 15 + offset, line);
+        stamp(frame, y + 13 + offset, line);
     }
 
     if let Some(err) = &form.error {
         let mut line = Line::new(inner);
         line.push(&[RED], err);
-        stamp(frame, y + 17, line);
+        stamp(frame, y + 15, line);
     }
 
     let mut actions = Line::new(inner);
@@ -166,42 +161,116 @@ pub(super) fn draw_new_form(
     stamp(frame, y + h - 3, actions);
 }
 
-/// One input field, scrolled by columns so a wide glyph never pushes the
-/// cursor off the field.
+/// One input field, scrolled by **rendered clusters** so a wide or multi-code
+/// point glyph never pushes the cursor off the field and is never cut in half.
+///
+/// The columns counted here come from [`crate::util::display_width`], the same
+/// cluster walk `Line::push` uses to clip, so the window never measures text one
+/// way and draws it another.
 pub(super) fn field_line(field: &Field, width: usize, focused: bool, placeholder: &str) -> Line {
     let mut line = Line::new(width);
-    if field.text.is_empty() && !focused {
+    let text = field.text.as_str();
+    if text.is_empty() && !focused {
         line.push(&[FAINT], placeholder);
         return line;
     }
-    let chars: Vec<char> = field.text.chars().collect();
-    let cursor = field.cursor.min(chars.len());
-    // Walk backwards once, accumulating columns, instead of remeasuring the
-    // whole prefix each time the start moves (quadratic on long tasks).
-    let mut start = cursor;
-    let mut used = 0usize;
+    // One column of the row is reserved for the cursor block itself.
     let budget = width.saturating_sub(1);
-    while start > 0 {
-        let w = crate::util::char_width(chars[start - 1]);
-        if used + w > budget {
+    // The visible window is a run of whole clusters ending at the cursor. Its
+    // clusters are queued as `(byte offset, columns)` and dropped from the front
+    // once the run overruns the budget: the text is walked once, no cluster is
+    // measured twice, and the queue never holds more than the columns that fit.
+    let mut window: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut window_w = 0usize;
+    // The cursor is snapped **forward** to a cluster boundary: a cursor lodged
+    // between `e` and its combining accent, or inside a ZWJ sequence, draws
+    // after the whole cluster, so a base never parts from its marks.
+    let mut cursor_at = text.len();
+    let mut off = 0usize;
+    let mut seen = 0usize;
+    while off < text.len() {
+        // On a cluster boundary: the window is everything before it.
+        if field.cursor <= seen {
+            cursor_at = off;
             break;
         }
-        used += w;
-        start -= 1;
+        let clen = crate::util::cluster_len(&text[off..]);
+        let cluster = &text[off..off + clen];
+        let w = crate::util::display_width(cluster);
+        window.push_back((off, w));
+        window_w += w;
+        while window_w > budget {
+            match window.pop_front() {
+                Some((_, dropped)) => window_w -= dropped,
+                None => break,
+            }
+        }
+        let chars = cluster.chars().count();
+        if field.cursor < seen + chars {
+            // Inside this cluster: the cursor draws after it, marks included.
+            cursor_at = off + clen;
+            break;
+        }
+        off += clen;
+        seen += chars;
     }
-    let before: String = chars[start..cursor].iter().collect();
-    let cur = chars.get(cursor).copied().unwrap_or(' ').to_string();
-    let rest: String = chars
-        .iter()
-        .skip(cursor + usize::from(cursor < chars.len()))
-        .take(width)
-        .collect();
+    // The block under the cursor: one cluster, widened over any following
+    // zero-width cluster so it always covers a column, and at the end of the
+    // text a blank cell instead.
+    let mut cur_end = cursor_at;
+    let mut cur_w = 0usize;
+    while cur_end < text.len() && cur_w == 0 {
+        let clen = crate::util::cluster_len(&text[cur_end..]);
+        cur_w += crate::util::display_width(&text[cur_end..cur_end + clen]);
+        cur_end += clen;
+    }
+    // A two-column cursor cluster needs its second column too, or `Line::push`
+    // would clip the whole block away and leave the cursor invisible.
+    let reserve = cur_w.max(1);
+    while window_w + reserve > width {
+        match window.pop_front() {
+            Some((_, dropped)) => window_w -= dropped,
+            None => break,
+        }
+    }
+    let start_at = window.front().map_or(cursor_at, |&(start, _)| start);
+    // The tail only has to fill what the row has left.
+    let mut rest_at = cur_end;
+    let mut cols = window_w + reserve;
+    while rest_at < text.len() {
+        let clen = crate::util::cluster_len(&text[rest_at..]);
+        let w = crate::util::display_width(&text[rest_at..rest_at + clen]);
+        if cols + w > width {
+            break;
+        }
+        cols += w;
+        rest_at += clen;
+    }
+    let before = &text[start_at..cursor_at];
+    let cur = &text[cursor_at..cur_end];
+    let rest = &text[cur_end..rest_at];
     if focused {
-        line.push(&[FG], &before);
-        line.push(&["\x1b[7m"], &cur);
-        line.push(&["\x1b[27m"], &rest);
+        line.push(&[FG], before);
+        if cur_w == 0 {
+            // A zero-width cluster cannot own the block on its own: a blank
+            // cell follows it, so the block always paints one column.
+            let mut block = String::with_capacity(cur.len() + 1);
+            block.push_str(cur);
+            block.push(' ');
+            line.push(&["\x1b[7m"], &block);
+        } else {
+            line.push(&["\x1b[7m"], cur);
+        }
+        line.push(&["\x1b[27m"], rest);
     } else {
-        line.push(&[FG], &format!("{before}{cur}{rest}"));
+        let mut all = String::with_capacity(before.len() + cur.len() + rest.len() + 1);
+        all.push_str(before);
+        all.push_str(cur);
+        if cur_w == 0 {
+            all.push(' ');
+        }
+        all.push_str(rest);
+        line.push(&[FG], &all);
     }
     line
 }
@@ -325,4 +394,140 @@ pub(super) fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, h
             key_style: RED,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The row as it draws: every CSI sequence removed.
+    fn plain(line: &Line) -> String {
+        crate::util::display_safe(&line.text, false)
+    }
+
+    /// The text the row draws before the cursor block.
+    fn before_block(line: &Line) -> String {
+        let head = line.text.split("\x1b[7m").next().unwrap_or("");
+        crate::util::display_safe(head, false)
+    }
+
+    /// What the reverse-video cursor block draws, escapes stripped.
+    fn block(line: &Line) -> String {
+        let Some(tail) = line.text.split("\x1b[7m").nth(1) else {
+            return String::new();
+        };
+        crate::util::display_safe(tail.split("\x1b[27m").next().unwrap_or(""), false)
+    }
+
+    /// Whether `at` falls on a rendered-cluster boundary of `text`.
+    fn is_cluster_boundary(text: &str, at: usize) -> bool {
+        let mut off = 0;
+        while off < at {
+            let len = crate::util::cluster_len(&text[off..]);
+            if len == 0 {
+                return false;
+            }
+            off += len;
+        }
+        off == at
+    }
+
+    /// What the row draws must be a whole-cluster slice of the field's text.
+    fn assert_whole_slice(text: &str, drawn: &str) {
+        let at = text
+            .find(drawn)
+            .unwrap_or_else(|| panic!("{drawn:?} is not a slice of {text:?}"));
+        assert!(
+            is_cluster_boundary(text, at),
+            "{drawn:?} starts inside a cluster"
+        );
+        assert!(
+            is_cluster_boundary(text, at + drawn.len()),
+            "{drawn:?} ends inside a cluster"
+        );
+    }
+
+    /// A row must measure exactly the columns it draws, and never overflow.
+    fn assert_fits(line: &Line, width: usize) -> usize {
+        let drawn = plain(line);
+        let cols = crate::util::display_width(&drawn);
+        assert_eq!(
+            cols, line.used,
+            "drew {drawn:?} but accounted {cols} columns"
+        );
+        assert!(cols <= width, "{drawn:?} is {cols} columns in {width}");
+        cols
+    }
+
+    /// A cursor lodged between `e` and its combining accent belongs to the
+    /// following boundary: the mark stays with its base and the block is drawn.
+    #[test]
+    fn cursor_inside_a_cluster_keeps_the_mark_with_its_base() {
+        let mut field = Field::new("cafe\u{301}");
+        field.cursor = 4; // between `e` and U+0301
+        let line = field_line(&field, 20, true, "");
+        assert_eq!(plain(&line), "cafe\u{301} ", "mark split from its base");
+        assert_eq!(before_block(&line), "cafe\u{301}");
+        assert!(!block(&line).is_empty(), "the cursor block must be drawn");
+        assert_fits(&line, 20);
+        assert!(is_cluster_boundary(
+            "cafe\u{301}",
+            before_block(&line).len()
+        ));
+    }
+
+    /// A flag pair and a ZWJ join are never cut between two pushes, and the
+    /// cursor block always covers a column.
+    #[test]
+    fn flag_and_zwj_sequence_stay_whole() {
+        let text = "🇫🇷🇩🇪👨‍👩‍👧abc";
+        let mut field = Field::new(text);
+        field.cursor = 6; // inside the ZWJ sequence
+        let line = field_line(&field, 8, true, "");
+        let drawn = plain(&line);
+        assert_whole_slice(text, &drawn);
+        assert!(drawn.contains("👨‍👩‍👧"), "ZWJ sequence cut: {drawn:?}");
+        assert!(
+            crate::util::display_width(&block(&line)) >= 1,
+            "cursor lost"
+        );
+        assert!(
+            is_cluster_boundary(text, before_block(&line).len()),
+            "the cursor block starts inside a cluster"
+        );
+        assert_fits(&line, 8);
+
+        // Narrower: the window scrolls, still by whole clusters.
+        let line = field_line(&field, 6, true, "");
+        let drawn = plain(&line);
+        assert_whole_slice(text, &drawn);
+        assert!(drawn.contains("👨‍👩‍👧"), "ZWJ sequence cut: {drawn:?}");
+        assert_fits(&line, 6);
+    }
+
+    /// Columns are counted per cluster, so CJK text scrolls by whole glyphs.
+    #[test]
+    fn wide_text_scrolls_by_columns() {
+        let field = Field::new("中文中文中文");
+        let line = field_line(&field, 10, true, "");
+        let drawn = plain(&line);
+        assert!(drawn.len() < "中文中文中文".len(), "no scroll: {drawn:?}");
+        assert!(drawn.ends_with(' '), "the cursor block must be drawn");
+        assert_fits(&line, 10);
+    }
+
+    /// An empty focused field still shows a cursor; unfocused it shows the
+    /// placeholder.
+    #[test]
+    fn empty_field_keeps_a_cursor() {
+        let empty = Field::new("");
+        let focused = field_line(&empty, 10, true, "hint");
+        assert_eq!(plain(&focused), " ");
+        assert_eq!(crate::util::display_width(&block(&focused)), 1);
+        assert_fits(&focused, 10);
+
+        let idle = field_line(&empty, 10, false, "hint");
+        assert_eq!(plain(&idle), "hint");
+        assert_fits(&idle, 10);
+    }
 }
