@@ -64,10 +64,10 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | Module | ~Lines | Owns | Read when |
 |---|---:|---|---|
 | `src/main.rs` | 109 | crate root: `mod` declarations + `main`; all CLI logic lives in `cli/` | adding a module, or the top-level entry |
-| `src/cli/` | 864 | argv, global options, dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
+| `src/cli/` | 1153 | argv, global options (the post-command strip takes its value flags from the command table), dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
 | `src/cli/surface.rs` | — | the one command table: canonical path, aliases (documented/hidden), flags, free-text arity, capability, usage, page | adding a verb, an alias, a flag, or a command-list line anywhere |
-| `src/commands/` | 4679 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
-| `src/help.rs` | 1313 | the static help pages, the two command tables (`TOP`, `SUBS`) and the one `page_for` resolver; they answer before config loads | adding a command's `--help`, or fixing what an option list promises |
+| `src/commands/` | 4771 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
+| `src/help.rs` | 1786 | the static help pages and the one `page_for` resolver; they answer before config loads, and the command vocabulary itself lives in `cli::surface` | adding a command's `--help`, or fixing what an option list promises |
 | `src/skill.rs` | 52 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
 | `src/dashboard/` | 3077 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw | changing what a tick does or how the list is refreshed |
 | `src/tui/` | 4536 | dashboard `App` state, `handle_key` (`keys`), filter/tree/state, and `tui/paint/` (compose/paint, rows, overlays) | changing keys, state, screen flow, layout or styling |
@@ -363,7 +363,9 @@ the previous dashboard produced no frame at all within 6 s.
   machine-wide (`XDG_DATA_HOME`, else `~/.local/share`, overridable by
   `MX_FEEDBACK_FILE`), never inside a project's `.mx`.
 - **Static help is the interface.** A missing flag is answered by `src/help.rs`
-  help text, not by guessing from the parser. Update both together.
+  help text, not by guessing from the parser. Update both together: the flags a
+  row accepts live in `cli::surface`, and `every_parsed_flag_is_on_its_page`
+  fails the build when a page stops naming one of them.
 - **Status transitions live only in `src/worker/`.** Persisted statuses:
   `pending`, `running`, `waiting`, `done`, `error`, `paused`, `denied`,
   `killed`; `exited` is synthesized by refresh when the session is gone or
