@@ -8,15 +8,15 @@ use super::surface;
 use crate::commands::{
     cmd_approve, cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_deny,
     cmd_doctor, cmd_feedback, cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
-    cmd_lock, cmd_log, cmd_mcp_install, cmd_messages, cmd_models, cmd_objective, cmd_open,
+    cmd_lock, cmd_log, cmd_messages, cmd_models, cmd_objective, cmd_open,
     cmd_prune, cmd_restart, cmd_restore, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
     cmd_submit_result, cmd_wait, enforce_objective_policy, enforce_worker_policy,
 };
 use crate::config::{self, Config};
 use crate::dashboard::run_tui;
-use crate::help::{flag_page, page_for, MCP_HELP, ORCHESTRATOR_SKILL_HELP};
+use crate::help::{flag_page, page_for, ORCHESTRATOR_SKILL_HELP};
 use crate::tmux::Tmux;
-use crate::{log, master, mcp, skill, util};
+use crate::{log, master, skill, util};
 use std::path::{Path, PathBuf};
 
 /// Refuse a tail on a command that takes no argument, with the same
@@ -42,25 +42,6 @@ fn answer_help(path: &[String]) -> Result<i32, String> {
     // their page.
     print!("{}", page_for(path)?);
     Ok(0)
-}
-
-/// `mx mcp` consumes only `--self NAME` and `--parent NAME`; anything else is a
-/// typo, and starting a stdio server for `mx mcp installl` would look like a
-/// success while doing nothing.
-fn unknown_mcp_arg(tail: &[String]) -> Option<String> {
-    let mut i = 0;
-    while i < tail.len() {
-        match tail[i].as_str() {
-            "--self" | "--parent" => {
-                if i + 1 >= tail.len() {
-                    return Some(tail[i].clone());
-                }
-                i += 2;
-            }
-            _ => return Some(tail[i].clone()),
-        }
-    }
-    None
 }
 
 /// Explain the subcommands agents expect from the broader mx specification.
@@ -249,8 +230,7 @@ fn dispatch_after_config(
             cmd_objective(&root, tail)
         }
         // The feedback box is a machine-wide safety valve, not a worker tool:
-        // it is deliberately outside the mx-tools policy so even a restricted
-        // worker can report a broken harness.
+        // even a restricted worker can report a broken harness.
         "feedback" | "feedbacks" => cmd_feedback(&root, tail),
         // Coordination, not a worker tool: a restricted worker may still take
         // a lock, because the lock is what keeps two workers from colliding.
@@ -317,57 +297,6 @@ fn dispatch_after_config(
             // terminal, so it is gated as the `navigate` capability.
             enforce_worker_policy(&root, "back", tail)?;
             cmd_back(&cfg, &tmux, tail)
-        }
-        "mcp" => {
-            if tail.first().is_some_and(|c| c == "install") {
-                if tail.len() != 1 {
-                    return Err("mx mcp install takes no arguments".to_string());
-                }
-                enforce_worker_policy(&root, "install", &[])?;
-                // A harness whose binary is not on PATH is reported `missing`
-                // and never wired (that would write a user-level file for a
-                // harness that cannot run), so `ready` below means real wiring.
-                return cmd_mcp_install(&root, &cfg);
-            } else if let Some(other) = unknown_mcp_arg(tail) {
-                // `mx mcp` with no argument is the stdio server, but a typo
-                // like `mx mcp installl` must not look like a success.
-                Err(format!(
-                    "unknown mcp subcommand `{}`\n\n{}",
-                    util::display_safe(&other, false),
-                    MCP_HELP
-                ))
-            } else {
-                // Codex does not pass the worker environment to MCP children,
-                // so the spawn site states the parent explicitly. Either
-                // way `--parent` is only the claimed parent: `Server`
-                // keeps it as a cross-check and `message_parent` targets
-                // the caller's record parent (T2), so a forged flag is
-                // rejected by name at send time rather than obeyed — and
-                // rather than dropped when no `--self` accompanies it.
-                let opt = |flag: &str| {
-                    tail.iter()
-                        .position(|a| a == flag)
-                        .and_then(|i| tail.get(i + 1))
-                        .cloned()
-                };
-                let mut server = match opt("--self") {
-                    Some(self_name) => mcp::Server::with_identity(
-                        root,
-                        cfg,
-                        tmux,
-                        &self_name,
-                        opt("--parent").unwrap_or_default(),
-                    )?,
-                    None => match opt("--parent") {
-                        Some(claimed_parent) => {
-                            mcp::Server::new_with_claimed_parent(root, cfg, tmux, claimed_parent)
-                        }
-                        None => mcp::Server::new(root, cfg, tmux),
-                    },
-                };
-                server.run()?;
-                Ok(0)
-            }
         }
         "orchestrator-prompt" | "prompt" => {
             reject_extra_args(tail, "mx orchestrator-prompt")?;
