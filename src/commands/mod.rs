@@ -284,7 +284,7 @@ mod cli_tests {
             (&["worker", "list", "--help"], "has_outbox"),
             (&["worker", "inbox", "--help"], "--since CURSOR"),
             (&["worker", "--help"], "mx worker capture NAME"),
-            (&["help", "worker", "spawn"], "--harness, -H NAME"),
+            (&["help", "worker", "spawn"], "--harness, -H HARNESS"),
             (&["init", "--help"], "config.toml.invalid"),
             (&["restore", "--help"], "restore_on_start"),
             (&["mcp", "--help"], "spawn_worker"),

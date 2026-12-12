@@ -11,63 +11,81 @@
 //! second list can drift out of step.
 //!
 //! Pure string matching, no I/O: that is the property this module exists for.
+//!
+//! House style for the text, so the pages stop drifting apart:
+//! - UK spelling (`serialised`, `behaviour`), the variety the rest of the tree
+//!   already uses.
+//! - Backticks around commands, flags and literal values; nothing else is
+//!   quoted.
+//! - A title is a bare command, an em dash, then an imperative one-liner; the
+//!   Usage block below it carries the arguments.
+//! - Option items are fragments without a terminal period; full stops belong
+//!   to prose paragraphs. Parentheticals use an em dash.
+//! - Four canonical placeholders: SECS (seconds), HARNESS (harness name), NAME
+//!   (worker or model name), SPEC (a `--mx-tools` value).
 
 pub(crate) const HELP: &str = r#"mx — workers in isolated harness sessions
 
 Usage:
   mx | mx tui | mx dashboard open the worker dashboard
   mx master                  browse every project's workers from one screen
-  mx init                    create .mx/config.toml
-  mx worker list [--json]    list workers and their sessions
+  mx init                    write the project config and ORCHESTRATOR.md
+  mx worker                  list workers (same as `mx worker list`)
+  mx worker list [--json] [--objective NAME]  list workers and their sessions
   mx worker children [NAME] [--json] [--depth N]  list a worker's children
-  mx worker spawn --name NAME [--harness H] [--task TEXT] [-d DIR]
+  mx worker spawn [--name NAME] [--harness HARNESS] [--task TEXT] [-d DIR]
                     [--model NAME]
-                    [--mx-tools all|parent-only|none|LIST]
-                    [--objective NAME] [--open]
-  mx worker spawn-team --file SPEC.json  start a whole team from one spec
-  mx worker open NAME       jump into a worker session
+                    [--mx-tools all|parent-only|none|SPEC]
+                    [--objective NAME] [--open] [--approve] [--no-approve]
+                    [--approve-timeout SECS]
+  mx worker spawn-team SPEC.json  start a whole team from one spec
+  mx worker open NAME       attach to a worker's tmux session
   mx worker send NAME TEXT  send a prompt to a worker
-  mx worker capture NAME    read a worker terminal
+  mx worker capture NAME [--lines N] [--json]  read a worker terminal
   mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
                              read what workers wrote to their OUTBOX.jsonl
   mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
                              read what callers messaged to workers
-  mx worker broadcast --objective|--parent NAME MESSAGE
-                             one message to every live worker of a scope
+  mx worker broadcast --objective|--parent NAME TEXT
+                             send one message to every live worker of a scope
   mx worker status NAME       read one worker's status, harness and health
   mx worker status NAME STATE  running|waiting|done|error|paused
   mx worker status done     (from a worker: writes its own status)
-  mx worker submit-result [--ok|--fail|--error] [--summary TEXT]
-                             record a result and set the status
-  mx objective list|show|write|rm  the shared goal a team answers to
-  mx feedback report --feedback TEXT [--context TEXT]
+  mx worker submit-result [NAME] [--ok|--fail|--error] [--summary TEXT]
+                             [--files PATHS] [--blocked TEXT] [--artifact PATH]
+                             [--stdin]  record a result and set the status
+  mx objective list|show|write|rm  list, show, write and remove shared goals
+  mx feedback report --feedback TEXT [--context TEXT] [--stdin]
                               save a worker's problem report to the machine
   mx feedback list [--json] [--limit N]  read the machine-wide feedback box
-  mx feedback prune (--before DATE | --worker NAME) [--dry-run]
+  mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]
                              drop old reports from the feedback box
   mx feedback path            print where the feedback box lives
-  mx worker wait [NAME...] [--objective NAME]  wait until they finish
-  mx worker restart NAME [--fresh] [--mx-tools ...]
-                             [--model N]  restart; OMP resumes unless --fresh
+  mx worker wait [NAME...] [--objective NAME] [--parent NAME]
+                             [--idle|--no-idle] [--timeout SECS]
+                             wait until the workers finish
+  mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
+                             restart; OMP resumes unless --fresh
   mx worker kill NAME [--forget] [--force]  close it; --forget deletes the record
   mx worker prune [--done|--failed] [--forget] [--dry-run] [--yes] [--parent NAME]
-                             bulk-remove finished workers, optionally one subtree
+                             bulk-remove finished workers; --parent keeps only
+                             the direct children of NAME
   mx worker approve NAME      start a worker spawned with --approve
   mx worker deny NAME [REASON] refuse one; the record stays as `denied`
-  mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME]
+  mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME] [--json]
                              hold one of N tokens; -- CMD runs under it
   mx lock status NAME [--json]  who holds the tokens, who waits (alias: ls)
   mx lock release NAME --token ID  release a token this process holds
-  mx back                    return to the orchestrator session
+  mx back [SESSION]          return to the orchestrator session
   mx doctor                  check tmux, harness commands and config
-  mx log [--lines N]         read the project diagnostics log
-  mx history [--lines N]     global audit trail of every mx call and error
+  mx log [--lines N] [--json] [--path]  read the project diagnostics log
+  mx history [--lines N] [--json] [--path]  global audit trail of every mx call
   mx config                  show the project root, config files and harnesses
-  mx mcp                     run the MCP server on stdio (used by harnesses)
-  mx mcp install             prepare native MCP wiring for each harness
+  mx mcp [--self NAME|--parent NAME]  run the MCP server on stdio
+  mx mcp install             prepare native MCP wiring for every enabled harness
   mx models [HARNESS] [--json]  list the models a harness offers
   mx install claude|codex|omp|pi|freepi|opencode|unharnessed
-                                        install mx into the harness's own config
+                             install mx into that harness's own configuration
   mx restore                 recreate workers lost to a reboot
   mx orchestrator-prompt     print notes meant for the orchestrator
   mx orchestrator-skill      print the supervision playbook; --checklist
@@ -83,16 +101,37 @@ Exit codes:
                              wedged worker reported under errors:)
   mx worker broadcast     1 when nothing was delivered
   mx worker spawn-team    1 when no member started, any member failed, or a
-                             stream stopped early (members deferred)
+                             stream stopped early (members deferred). Under
+                             general.default_approve no member starts: all are
+                             recorded pending and the exit status is 0
   mx worker submit-result 1 when the recorded result is --fail/--error
                              (the line is still written; --ok exits 0)
-  mx doctor               1 when it found problems ("N problem(s) found")
+  mx doctor               1 when it found problems ("N problem(s) found");
+                             warnings alone still exit 0
+  mx restore              1 when some workers could not be restored (the
+                             report is still printed)
+  mx mcp install          1 when a harness could not be configured
   mx lock acquire -- CMD  mx exits with CMD's own exit code
 
 Global options:
-  --root DIR                 project root (default: current directory)
-  --socket NAME              tmux socket
-  --version, -V              print the build identity
+  --root, -C DIR             project root; --root DIR, -C DIR and --root=DIR
+                             are the same. Default: $MX_PROJECT, else the
+                             nearest project marker at or above the current
+                             directory
+  --socket NAME              tmux socket; --socket=NAME is the same. Default:
+                             general.socket, then $MX_TMUX_SOCKET, then a
+                             per-project name
+  --version, -V              print the build identity (before the command
+                             only)
+  --root and --socket are read before the command. After it they are stripped
+  only from commands whose tail carries no free text: after spawn or send they
+  are payload, not options.
+
+Paths: the project state directory holds config.toml, objectives/, locks/,
+workers/ and mx.log. It is the global per-project store by default, and
+`<root>/.mx` only with MX_STATE_MODE=local. `mx config` prints it, and
+`mx log --path`, `mx history --path` and `mx feedback path` print the file each
+command reads.
 
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
@@ -104,20 +143,26 @@ Examples:
   mx worker open auth
 
 `--mx-tools` limits which mx tools the worker may call: `all`, `parent-only`,
-or a comma-separated list such as `message_parent,read_worker`.
+`none`, or a comma-separated list such as `message_parent,read_worker`. The
+list may also name `navigate` and `set_worker_status:self`.
 
 The old top-level spellings still work as aliases: `mx list` (or `ls`),
 `mx spawn` (or `new`), `mx open` (or `attach`, `go`), `mx send`,
 `mx capture` (or `tail`), `mx read`, `mx message`, `mx wait`, `mx status`,
 `mx restart`, `mx kill` (or `rm`, `delete`) and `mx back` (or `home`).
-`mx inbox`, `mx children`, `mx submit-result` and `mx spawn-team` have no
-top-level alias; use `mx worker inbox|children|submit-result|spawn-team`.
+`mx inbox`, `mx children`, `mx submit-result`, `mx spawn-team`, `mx messages`,
+`mx broadcast`, `mx prune`, `mx approve` and `mx deny` have no top-level
+alias; use `mx worker ...`.
 
-Every command answers --help: mx worker spawn --help prints that command's
-options, and mx help COMMAND prints the same page.
+A bare `mx worker` is `mx worker list`. A verb mx does not know falls back to
+an executable `mx-<verb>` on PATH, so `mx foo` runs `mx-foo`.
+
+Every command answers `--help` directly after its name (`mx worker spawn
+--help`); inside a task or message it is payload text. `mx help COMMAND`
+prints the same page, and `mx help help` prints this overview.
 "#;
 
-pub(crate) const OBJECTIVE_HELP: &str = r"mx objective — the shared goal a set of workers answers to
+pub(crate) const OBJECTIVE_HELP: &str = r"mx objective — list, show, write and remove a team's shared goal
 
 Usage:
   mx objective list [--json]         list objectives and how many workers share them
@@ -125,18 +170,22 @@ Usage:
   mx objective write NAME [TEXT...]  create or replace it (--stdin to pipe, --force|-f)
   mx objective rm NAME               delete the document (workers keep the slug)
 
-An objective is a slug plus one Markdown file:
-  .mx/objectives/<slug>.md
+An objective is a slug plus one Markdown file, <slug>.md in the objectives
+directory of the project state directory (`mx config` prints that directory;
+`<root>/.mx` is used only with MX_STATE_MODE=local).
 
 `mx worker spawn --objective NAME` records the slug on the worker and folds the
 document into its brief, so every worker of a team starts from the same text
 instead of from a task string repeated by hand. The file is written by the
 orchestrator and read at spawn time: rewriting it does not change a team that is
-already running. The slug is lowercased, non-alphanumerics become dashes, and
-`--objective` accepts any spelling of the same name.
+already running. The slug is lowercased, accented letters are folded to ASCII,
+non-alphanumerics become dashes, a name longer than 40 characters is truncated
+and hashed, and an empty name becomes `worker`. `--objective` accepts any
+spelling of the same name. `--stdin` reads the document from standard input and
+ignores any TEXT words given with it.
 ";
 
-pub(crate) const FEEDBACK_HELP: &str = r#"mx feedback — the machine-wide problem box
+pub(crate) const FEEDBACK_HELP: &str = r#"mx feedback — report problems and read the machine-wide feedback box
 
 Usage:
   mx feedback report --feedback TEXT [--context TEXT] [--stdin]
@@ -188,7 +237,7 @@ path and MX_FEEDBACK_FILE overrides it. This channel is always available, even
 to workers with `--mx-tools none`.
 "#;
 
-pub(crate) const LOCK_HELP: &str = r#"mx lock — a named, N-token advisory lock
+pub(crate) const LOCK_HELP: &str = r#"mx lock — hold, inspect and release named advisory lock tokens
 
 Usage:
   mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME] [--json]
@@ -198,28 +247,36 @@ Usage:
   mx lock release NAME --token ID
 
 Acquire takes one of N tokens and holds it. The token is a flock on
-.mx/locks/NAME/slot-I.lock, so a holder that dies releases it in the kernel:
-there is no stale lock to break and no reaper to run.
+slot-N.lock in the locks/NAME/ directory of the project state directory, so a
+holder that dies releases it in the kernel: there is no stale lock to break and
+no reaper to run.
 
+Options for acquire:
   --slots N     how many tokens the lock has (default 1). Two compilations,
-                two GPUs, N concurrent requests: the rest wait.
+                two GPUs, N concurrent requests: the rest wait. Asking for
+                more slots than the lock has grows it
   --wait D      give up after D instead of waiting forever. A duration is
                 a bare number (seconds) or a number with a suffix: s, sec,
                 secs, second, seconds; m, min, mins, minute, minutes; h,
                 hour, hours; or ms, milli, millis, millisecond,
                 milliseconds (e.g. 30, 30s, 15m, 2h, 500ms). Anything else
-                is refused as an invalid duration.
+                is refused as an invalid duration
   --ttl D       hold for at most D (same duration forms), then leave on its
                 own. This is the only way a holder that is wedged but alive
-                stops blocking.
-  --owner NAME  who holds it, for `status`. Defaults to $MX_WORKER, then cli.
+                stops blocking. With `-- CMD` the ttl is never applied: the
+                token is held until CMD exits
+  --owner NAME  who holds it, for `status`. Defaults to $MX_WORKER, then cli
+  --json        print the token line on stdout as JSON (the token always goes
+                to stderr as JSON as well)
   -- CMD ...    run CMD with the token held and release it when CMD exits;
                 mx exits with CMD's exit code (1 if CMD is killed before it
-                can exit with one, or cannot be run at all).
+                can exit with one, or cannot be run at all)
 
-Without --ttl and without -- CMD, acquire parks until the process is killed.
+Without --ttl and without `-- CMD`, acquire parks until the process is killed.
 That is the point: a token printed and dropped at exit would be free before
-the caller started working.
+the caller started working. In a non-interactive shell (stdout not a terminal)
+exactly that invocation is refused instead: it would park holding the token with
+no terminal to stop it. Pass --ttl or `-- CMD` there.
 
 Waiters are served in ticket order, oldest first. A waiter that dies leaves a
 ticket, which is reaped on the next pass, so a crashed process cannot wedge
@@ -234,19 +291,23 @@ Examples:
   mx lock status gpu
 "#;
 
-const INIT_HELP: &str = r"mx init — write .mx/config.toml and .mx/ORCHESTRATOR.md
+const INIT_HELP: &str = r"mx init — write the project config and ORCHESTRATOR.md
 
-An existing valid config is kept. If the file no longer parses, mx saves a
-config.toml.invalid backup and writes a fresh one.
+Writes config.toml and ORCHESTRATOR.md into the project state directory
+(`mx config` prints that directory; `<root>/.mx` is used only with
+MX_STATE_MODE=local). An existing valid config is kept. If the file no longer
+parses, mx saves a config.toml.invalid backup and writes a fresh one.
 ";
 
-const INSTALL_HELP: &str = r"mx install claude|codex|omp|pi|freepi|opencode|unharnessed
+const INSTALL_HELP: &str = r"mx install claude|codex|omp|pi|freepi|opencode|unharnessed — install mx into that harness's own configuration
 
 Writes mx's wiring into that harness's own configuration, so mx works outside
 a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
-for Codex, .pi/ for Pi, .pi/mcp.json plus a free-pi trust entry for free-pi,
-.omp/extensions/ for OMP, opencode.json for OpenCode and
-.unharnessed/settings.json for Unharnessed.
+for Codex, .omp/extensions/ for OMP, .pi/ for Pi, .pi/mcp.json plus a FreePi
+trust entry for FreePi, opencode.json for OpenCode and
+.unharnessed/settings.json for Unharnessed. Every install also writes or
+updates the mx instructions block of the project's AGENTS.md (CLAUDE.md for
+Claude).
 ";
 
 const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login state, host memory and worker state
@@ -254,9 +315,12 @@ const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login st
 Usage:
   mx doctor
 
-Prints the checks, then exits 0 when everything is ready. When it found
-problems it still prints the report, then fails: exit code 1 with
-N problem(s) found.
+Prints the checks, then exits 0 when everything is ready. Warnings — a
+signed-out login, unwired MCP, a stale Codex binary, an old tmux — are reported
+and still leave the exit status at 0. Problems are not: a missing tmux or a
+missing default-harness binary makes it fail, after printing the report, with
+exit code 1 and N problem(s) found. A config that does not parse fails earlier
+with the configuration error and no report.
 ";
 
 const LOG_HELP: &str = r#"mx log — read the project diagnostics log
@@ -266,27 +330,31 @@ Usage:
 
 Every failure mx reports — a command that exits non-zero, a warning from a
 spawn or an inbox read, a dashboard action that did not stick, an MCP tool
-error — is appended to .mx/mx.log, one line per event:
+error — is appended to mx.log in the project state directory (`mx log --path`
+prints the exact path), one line per event:
 
   2026-11-15T14:57:06Z pid=4242 v=0.1.0 cmd=worker spawn error spawn tmux ...
 
 The file rotates to mx.log.1 at 1 MiB, so the newest problems are always the
-ones present. The log is written only when .mx already exists.
+ones present. The log is written only when the project state directory already
+exists.
 
   --lines N (default 40)  how many trailing entries to print
   --json                  {"path": ..., "lines": [...]}
   --path                  print the log file path only
 "#;
 
-const HISTORY_HELP: &str = r#"mx history — the global audit trail
+const HISTORY_HELP: &str = r#"mx history — read the global audit trail
 
 Usage:
   mx history [--lines N] [--json] [--path]
 
-Every mx invocation appends a `call` line to ~/.mx/history.log and a
-matching `exit` line with the exit code and duration; every error mx reports is
-mirrored there too. Unlike `mx log` (per project), this is one cross-project
-trail, so it answers even outside a project and with a broken config.
+Every mx invocation appends a `call` line to the state home's history.log
+(~/.mx/history.log by default; MX_STATE_HOME moves it and `mx history --path`
+prints it) and a matching `exit` line with the exit code and duration; every
+error mx reports is mirrored there too. Unlike `mx log` (per project), this is
+one cross-project trail, so it answers even outside a project and with a broken
+config.
 
   2026-11-15T14:57:06Z pid=4242 call worker spawn --name lead --task ...
   2026-11-15T14:57:07Z pid=4242 exit code=0 ms=812
@@ -298,9 +366,11 @@ trail, so it answers even outside a project and with a broken config.
 
 const CONFIG_HELP: &str = r"mx config — show the project root, the config files and every harness
 
-Prints the project root, the project and global config.toml paths, the default
-harness and session prefix, then one row per configured harness with its
-label, whether its command is installed and that command.
+Prints the project root, the project and global config.toml paths, the state
+mode (global, the default, or local under MX_STATE_MODE=local), any
+<root>/.mx/config.toml that exists but is ignored in global mode, the default
+harness and session prefix, then one row per configured harness with its label,
+whether its command is installed and that command.
 ";
 
 const MODELS_HELP: &str = r#"mx models — list the models a harness offers
@@ -310,15 +380,15 @@ Usage:
 
 Prints the model names for HARNESS (default: general.default_harness), one per
 line. The list comes from the harness's models_command when configured, else
-from its static models list in .mx/config.toml:
+from its static models list in the project config:
 
   [harnesses.claude]
   model_args = ["--model", "{model}"]      # how to pin a model at spawn
   models = ["sonnet", "opus", "haiku"]     # static names for mx models
   models_command = ["some-cli", "models"]  # or ask the harness itself
   models_json_key = "selector"             # when that command prints JSON
-  models_column = 2                         # ... or the name's column in a table
-  models_skip_lines = 1                     # table header rows to drop first
+  models_column = 2                        # ... or the name's column in a table
+  models_skip_lines = 1                    # table header rows to drop first
   enabled = false                          # hide the harness on this machine
 
 models_json_key collects that object key from the command's JSON output, in
@@ -333,62 +403,84 @@ refuses the flag instead of ignoring it.
 
 const RESTORE_HELP: &str = r"mx restore — recreate workers whose tmux session vanished
 
-Sessions that are still alive are left untouched, and done/killed records are
-skipped. Parents are restored before their children, so the dashboard tree is
-rebuilt in order. Set general.restore_on_start to run it with the dashboard.
+Only running, waiting and exited workers are recreated; done, error, paused,
+pending, denied and killed records are skipped, and sessions that are still
+alive are left untouched. Parents are restored before their children, so the
+dashboard tree is rebuilt in order. Set general.restore_on_start to run it with
+the dashboard.
 ";
 
-pub(crate) const MCP_HELP: &str = r"mx mcp — mx's MCP server and its wiring
+pub(crate) const MCP_HELP: &str = r"mx mcp — run the MCP server or prepare its harness wiring
 
 Usage:
-  mx mcp          run the MCP server on stdio (harnesses start this themselves)
-  mx mcp install  prepare the MCP wiring for every configured harness
+  mx mcp              run the MCP server on stdio (harnesses start this
+                      themselves); --self NAME and --parent NAME name the
+                      caller the server reports
+  mx mcp install      prepare the MCP wiring for every enabled harness (a
+                      harness whose binary is missing is skipped)
 
-The tools are spawn_worker, spawn_team, wait_workers, list_workers,
-list_models, read_worker, message_worker, message_parent, message_children,
-message_objective and set_worker_status. report_feedback is always available,
-even under a restricted tool policy.
-spawn_worker accepts name, task, harness, model, directory, mx_tools
-and objective; list_models returns the model names a harness offers, so an
-worker can pick one before spawning. spawn_team accepts the same spec-level
+The tools are `spawn_worker`, `spawn_team`, `wait_workers`, `list_workers`,
+`list_models`, `read_worker`, `message_worker`, `message_parent`,
+`message_children`, `message_objective` and `set_worker_status`.
+`report_feedback` is always available, even under a restricted tool policy.
+`spawn_worker` accepts name, task, harness, model, directory, mx_tools and
+objective; `list_models` returns the model names a harness offers, so a worker
+can pick one before spawning. `spawn_team` accepts the same spec-level
 arguments (including a top-level harness, the default for members that name
 none) plus a workers array, at most 12 members, and starts the whole team in
-one call;
-max_in_flight and memory_budget_mb stream it instead of starting everyone at
-once, and a member may declare its own memory_mb.
-read_worker takes inbox: true to read a worker's reports instead of its
-terminal, and wait_workers takes an objective or a parent to join a whole
-group.
+one call; max_in_flight, memory_budget_mb and stream_timeout_secs stream it
+instead of starting everyone at once, and a member may declare its own
+memory_mb. `read_worker` also takes since, messages and response_format, and
+inbox: true reads a worker's reports instead of its terminal. `wait_workers`
+takes names, objective, parent, idle_settle and timeout_seconds to join a whole
+group, and `list_workers` takes objective, parent, limit and view.
 ";
 
 const MASTER_HELP: &str = r"mx master — browse every project's workers
 
-The global state store (~/.mx/projects) holds every project's workers, so one
-screen can list them all. Select a project and press enter to open its
-dashboard, or select a worker to jump into its session.
+The global state store ($MX_STATE_HOME/projects, ~/.mx/projects by default)
+holds every project's workers, so one screen can list them all. Select a
+project and press enter to open its dashboard, or select a worker to attach to
+its tmux session.
 
 Usage:
-  mx master                 interactive browser (arrows/j/k, enter, q)
+  mx master                 interactive browser (arrows/j/k, enter, q, ctrl-c)
   mx master --list, -l      plain text, one project per block
   mx master --json          one JSON array of {root, workers:[...]}
 
+--json wins when both --json and --list are given; any other positional is
+ignored.
+
 Keys:
   up/down, k/j   move the selection
-  enter          open the selected project dashboard or worker session
+  enter          open the selected project dashboard or worker tmux session
   r              rescan the store
-  q, esc         quit
+  q, esc, ctrl-c quit
 ";
 
-const DASHBOARD_HELP: &str = r"mx — the worker dashboard
+const DASHBOARD_HELP: &str = r"mx tui — open the worker dashboard
 
-j/k move, i types into the selected worker's session (esc leaves typing mode),
-g/G jump to the first/last worker, enter or o attaches to a session, / filters
-the list by name, harness, status or task, enter applies the filter and esc
-clears it, ? shows the keys, n creates a worker, r restarts, d marks done, P
-pauses, x closes the session (history stays listed),
-X deletes the record permanently, q quits. L opens .mx/mx.log, the dashboard's
-own log: pgup/pgdn scroll it a page and home/end jump to the oldest line and
-back to the live tail; L, esc or q closes it. It refreshes every two seconds.
+Keys:
+  j/k, up/down   move the selection
+  g/G            jump to the first/last worker
+  i              type into the selected worker's tmux session (esc leaves
+                 typing mode)
+  enter, o       attach to the selected worker's tmux session
+  /              filter the list by name, harness, status or task; enter
+                 applies the filter and esc clears it
+  n              create a worker
+  r              restart the selected worker (asks first)
+  d              mark it done
+  P              pause it
+  x              close its tmux session, history stays listed (asks first)
+  X              delete the record permanently (asks first; enter dismisses)
+  L              open the project diagnostics log: pgup/pgdn scroll it a page,
+                 home/end jump to the oldest line and back to the live tail;
+                 L, esc or q closes it
+  ?              show the keys
+  q, ctrl-c      quit
+
+The dashboard refreshes every two seconds.
 ";
 
 const BACK_HELP: &str = r"mx back — return to the orchestrator session
@@ -396,9 +488,10 @@ const BACK_HELP: &str = r"mx back — return to the orchestrator session
 Usage:
   mx back [SESSION]
 
-Inside a worker, mx back switches to general.orchestrator_session (or the
-MX_ORCHESTRATOR the worker was launched with). The tmux return key does the
-same.
+SESSION names the tmux session to return to. Without one, `mx back` switches to
+general.orchestrator_session, or to the MX_ORCHESTRATOR the worker was launched
+with when the config names none (the config wins over the environment). The tmux prefix key plus general.return_key
+(default `O`) does the same.
 ";
 
 /// Page for `mx orchestrator-prompt`. Its alias `prompt` had none, so
@@ -413,7 +506,7 @@ Usage:
 Prints the delegation notes mx would give your orchestrator session: how to
 spawn workers, how to read them back, where to find the supervision playbook
 (`mx orchestrator-skill`), and what the dashboard shows. `mx init` writes the
-same text to .mx/ORCHESTRATOR.md.
+same text to ORCHESTRATOR.md in the project state directory.
 ";
 
 /// Page for `mx orchestrator-skill`. Unlike a harness skill, this text ships
@@ -440,36 +533,40 @@ skill, which loads it into the conversation automatically.
 /// Worker overview: `mx worker --help` and `mx help worker`. A named
 /// subcommand has its own page; an unknown one is refused, not answered with
 /// this one.
-const WORKER_HELP: &str = r#"mx worker — manage workers in their own tmux sessions
+const WORKER_HELP: &str = r"mx worker — manage workers in their own tmux sessions
 
 Usage:
-  mx worker list [--json]                    list workers and their sessions
-  mx worker children [NAME] [--json] [--depth N] list a worker's children
-  mx worker spawn ...                        start a worker (see below)
-  mx worker spawn-team --file SPEC.json      start a whole team from one spec
-  mx worker open NAME                        attach to a worker's session
+  mx worker                                  list workers (same as `mx worker list`)
+  mx worker list [--json] [--objective NAME] list workers and their sessions
+  mx worker children [NAME] [--json] [--depth N]  list a worker's children
+  mx worker spawn ...                        start a worker (`mx worker spawn --help`)
+  mx worker spawn-team SPEC.json             start a whole team from one spec
+  mx worker open NAME                        attach to a worker's tmux session
   mx worker send NAME TEXT                   type a message into a worker
   mx worker capture NAME [--lines N] [--json]
                                              read a worker's terminal
-  mx worker inbox [NAME] [--all] [--json]    read what workers reported
-  mx worker messages [NAME] [--all] [--json] read what was messaged to workers
-  mx worker broadcast --objective|--parent NAME MESSAGE
-                                             one message to a whole scope
-  mx worker status NAME                        read status, harness and health
+  mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
+                                             read what workers reported
+  mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
+                                             read what was messaged to workers
+  mx worker broadcast --objective|--parent NAME TEXT
+                                             send one message to a whole scope
+  mx worker status NAME                        read one worker's status, harness and health
   mx worker status NAME STATE                  running|waiting|done|error|paused
-  mx worker submit-result [--ok|--fail|--error] ...  record a result and set the status
-  mx worker wait [NAME...] [--objective NAME] [--parent NAME]
-                                             wait for workers to finish
-  mx worker restart NAME [--fresh] [--mx-tools ...]
-                                             [--model N]  restart; OMP resumes
-  mx worker kill NAME [--forget] [--force]   close it; --forget drops the record
-  mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes]
+  mx worker submit-result [NAME] [--ok|--fail|--error] ...
+                                             record a result and set the status
+  mx worker wait [NAME...] [--objective NAME] [--parent NAME] [--timeout SECS]
+                                             wait until the workers finish
+  mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
+                                             restart; OMP resumes unless --fresh
+  mx worker kill NAME [--forget] [--force]   close it; --forget deletes the record
+  mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes] [--parent NAME]
                                              bulk-remove finished workers
   mx worker approve NAME                     start a worker spawned with --approve
   mx worker deny NAME [REASON]               refuse one; the record stays as `denied`
 
-Run "mx worker <subcommand> --help" for one command's options.
-"#;
+Run `mx worker <subcommand> --help` for one command's options.
+";
 
 /// The page an agent reads before spawning. It must list every option the
 /// parser accepts: the generic index here is what sent agents into mx's
@@ -477,57 +574,63 @@ Run "mx worker <subcommand> --help" for one command's options.
 const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker in its own tmux session
 
 Usage:
-  mx worker spawn --name NAME [--harness HARNESS] [--task TEXT] [-d DIR]
+  mx worker spawn [--name NAME] [--harness HARNESS] [--task TEXT] [-d DIR]
                   [--model NAME]
-                  [--mx-tools all|parent-only|none|LIST]
+                  [--mx-tools all|parent-only|none|SPEC]
                   [--objective NAME] [--open]
-                  [--approve] [--approve-timeout SECS]
+                  [--approve] [--no-approve] [--approve-timeout SECS]
 
 Options:
-  --name, -n NAME      worker name, unique in this project (max 48 characters)
-  --harness, -H NAME   configured harness name; defaults to
+  --name, -n NAME      worker name, unique in this project (max 48
+                       characters); generated when omitted
+  --harness, -H HARNESS
+                       configured harness name; defaults to
                        general.default_harness. Built-ins are claude, codex,
-                       pi, omp, freepi, opencode and unharnessed;
-                       "mx config" lists what is configured.
+                       omp, pi, freepi, opencode and unharnessed;
+                       `mx config` lists what is configured
   --task, -t TEXT      the work to do; also accepted as the first free
-                       argument. Empty opens the harness interactively.
+                       argument. Empty opens the harness interactively
   --dir, -d DIR        working directory (default: the project root)
   --model, -m NAME     pin the model this worker runs, e.g. sonnet or opus.
                        The flag is placed where the harness's model_args
                        template says, and kept on the record so a restart
-                       relaunches the same model. "mx models HARNESS" lists
+                       relaunches the same model. `mx models HARNESS` lists
                        what a harness offers. A harness with no model_args
-                       rejects the flag instead of dropping it.
+                       rejects the flag instead of dropping it
   --mx-tools SPEC      which mx tools the worker may call: all, parent-only,
                        none, or a comma-separated list such as
                        message_parent,read_worker. `set_worker_status:self`
                        allows a worker to report only its own status, and
                        `navigate` allows `mx back` / `mx worker open`. A child
                        can only narrow its parent's policy, never widen it.
-                       "none" still allows `mx worker submit-result`.
+                       `none` still allows `mx worker submit-result`
   --objective, -O NAME shared objective this worker belongs to. The slug goes
-                       on the record and the text of
-                       .mx/objectives/NAME.md is folded into the
-                       brief, so a whole team starts from the same goal.
-                       "mx objective --help" writes and lists them.
-  --open               attach to the new session after starting it
+                       on the record and the objective's document is folded
+                       into the brief, so a whole team starts from the same
+                       goal. `mx objective --help` writes and lists them
+  --open               attach to the new session after starting it. A worker
+                       left `pending` by --approve (or general.default_approve)
+                       has no session yet, so --open does nothing
   --approve            record the worker and stop: the harness starts only
-                       after "mx worker approve NAME". The request is visible
-                       in "mx worker list" as `pending`, and the inbox is not
-                       consumed until it is approved.
+                       after `mx worker approve NAME`. The request is visible
+                       in `mx worker list` as `pending`, and the inbox is not
+                       consumed until it is approved
   --no-approve         the opposite, for a project that sets
                        general.default_approve = true and wants one spawn
-                       without a human.
-  --approve-timeout S  deny the request if nobody answers within S seconds;
-                       0 (the default) waits forever. The deadline is stored
-                       on the record, so it survives a restart.
+                       without a human. A restricted caller gets the flag
+                       ignored, with a warning, and the worker stays pending
+  --approve-timeout SECS
+                       deny the request if nobody answers within SECS seconds.
+                       0 (the default) uses general.approve_timeout_secs,
+                       itself 0 = wait forever. The deadline is stored on the
+                       record, so it survives a restart
 
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
   mx worker spawn --name audit --mx-tools parent-only --task "Read the config"
   mx worker spawn --name api --objective de-risk-mx --task "Harden the spawn path"
   mx worker spawn --name migrate --approve --task "Run the migration"
-  mx worker approve migrate    then, and only then, it starts
+  mx worker approve migrate        # then, and only then, it starts
   mx worker deny migrate "not now"
 
 Afterwards:
@@ -540,10 +643,12 @@ const WORKER_SPAWN_TEAM_HELP: &str = r#"mx worker spawn-team — start several w
 
 Usage:
   mx worker spawn-team --file SPEC.json [--open]
+                       [--max-in-flight N] [--memory-budget MB]
+                       [--stream-timeout SECS]
   mx worker spawn-team SPEC.json
 
-The spec is the same object the MCP `spawn_team` tool accepts, so a team an
-worker describes can be replayed by hand and a team written by hand can be
+The spec is the same object the MCP `spawn_team` tool accepts, so a team that
+a worker describes can be replayed by hand and a team written by hand can be
 handed to a worker unchanged:
 
   {
@@ -572,8 +677,7 @@ on that member's harness command line, refused when the harness config has no
 model_args). A member may also declare "memory_mb", the memory it expects to
 use; the streaming budget reads it.
 
-Streaming
----------
+Streaming:
 By default every member starts at once. --max-in-flight N (spec key
 "max_in_flight") and --memory-budget MB (spec key "memory_budget_mb") turn
 the batch into a stream: members start in spec order, at most N at a
@@ -608,16 +712,21 @@ The report is one JSON object on stdout:
    "warnings":[{"name":…,"warning":…}],
    "deferred":["name",…]}       only when a stream stopped early
 
-Exit status is 0 only when the whole team started. It is 1 when none did,
-when any member failed after preflight (even if the others started), or when
-a stream stopped early and left members deferred.
+Under general.default_approve = true nothing is launched: every member is
+recorded `pending` and listed in `created`, the streaming budget is dropped,
+and the exit status is 0. Approve them with `mx worker approve NAME`.
+
+Exit status is 0 when every member either started or was recorded `pending`
+for approval. It is 1 when no member started, when any member failed after
+preflight (even if the others started), or when a stream stopped early and
+left members deferred.
 
 Options:
   --file, -f PATH      path to the JSON spec
   --open               attach to the first created session
   --max-in-flight N    at most N members running at once
   --memory-budget MB   declared memory the running members may add up to
-  --stream-timeout S   seconds to wait for a member to settle (default 3600)
+  --stream-timeout SECS  seconds to wait for a member to settle (default 3600)
 
 Afterwards:
   mx worker list --objective de-risk-mx     the team and its statuses
@@ -625,7 +734,7 @@ Afterwards:
   mx objective show de-risk-mx              the goal they started from
 "#;
 
-const WORKER_LIST_HELP: &str = r#"mx worker list — list workers in this project
+const WORKER_LIST_HELP: &str = r"mx worker list — list workers in this project
 
 Usage:
   mx worker list [--json] [--objective NAME]
@@ -633,18 +742,18 @@ Usage:
 Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
-mx_tools, has_outbox, objective, model, health, idle and last_output_secs. --objective keeps only the workers of that
-team.
+mx_tools, has_outbox, objective, model, health, idle and last_output_secs.
+--objective keeps only the workers of that team.
 
-health is "ok", "stalled" (the pane is alive but its harness has not written
-for three minutes), "error" (the pane's tail names a cause that will not
+health is `ok`, `stalled` (the pane is alive but its harness has not written
+for three minutes), `error` (the pane's tail names a cause that will not
 recover: a 404 naming a model, an unreachable provider, a read-only mount, an
-exhausted quota) or "unknown" (nothing has looked at tmux yet).
+exhausted quota) or `unknown` (nothing has looked at tmux yet).
 last_output_secs is how long ago the pane last wrote, or null. health never
-changes status: a wedged harness still reads "running".
-"#;
+changes status: a wedged harness still reads `running`.
+";
 
-const WORKER_CHILDREN_HELP: &str = r"mx worker children [NAME] — list the workers below a parent
+const WORKER_CHILDREN_HELP: &str = r"mx worker children — list the workers below a parent
 
 Usage:
   mx worker children [NAME] [--json] [--depth N]
@@ -654,19 +763,22 @@ worker NAME when one is given.
 --depth N walks N parent hops down, so --depth 2 includes grandchildren;
 1 is the direct children and the default.
 
+Inside a worker, naming a worker outside its own subtree is refused as out of
+range, and a caller with no resolvable identity at all is an error.
+
 --json prints the same records as `mx worker list --json`. This is the read
 behind the message_children tool, and it is gated as message_children.
 ";
 
-const WORKER_OPEN_HELP: &str = r#"mx worker open NAME — attach to the worker's tmux session
+const WORKER_OPEN_HELP: &str = r"mx worker open — attach to the worker's tmux session
 
 Usage:
   mx worker open NAME
 
-Use "mx back" inside a worker to return to the orchestrator session.
-"#;
+Use `mx back` inside a worker to return to the orchestrator session.
+";
 
-const WORKER_SEND_HELP: &str = r"mx worker send NAME TEXT — type a message into a worker
+const WORKER_SEND_HELP: &str = r"mx worker send — type a message into a worker
 
 Usage:
   mx worker send NAME TEXT
@@ -677,11 +789,11 @@ and addressed to the located pane incarnation (pane_id), re-verified before
 typing and after the composer check; a lock failure is an error with nothing
 sent, and an incarnation change is an error rather than a delivery to the
 successor pane. If the text is still parked in the composer after a
-re-submit, the send errors as not confirmed delivered (it may still be
-sitting there) instead of reporting success.
+re-submit, the send is reported as not confirmed delivered (it may still be
+sitting there) instead of as a success.
 ";
 
-const WORKER_CAPTURE_HELP: &str = r"mx worker capture NAME [--lines N] [--json] — read a worker's terminal
+const WORKER_CAPTURE_HELP: &str = r"mx worker capture — read a worker's terminal
 
 Usage:
   mx worker capture NAME [--lines N] [--json]
@@ -699,10 +811,11 @@ Usage:
 A worker appends one JSON value per line to its
 <dir>/sandbox/<name>/OUTBOX.jsonl. The inbox returns the complete lines that
 appeared since this reader's last committed read. The cursor is keyed by
-(emitting worker, reader): the legacy (orchestrator) reader keeps
-.mx/workers/<stem>.inbox.cursor, a named resolved-caller reader gets
-.mx/workers/<stem>.inbox.<reader-stem>.cursor, so two parents reading the
-same worker advance independently. Delivery is at-least-once, never
+(emitting worker, reader) and stored in the workers directory of the project
+state directory (`mx config` prints it): the legacy (orchestrator) reader keeps
+<stem>.inbox.cursor, a named resolved-caller reader gets
+<stem>.inbox.<reader-stem>.cursor, so two parents reading the same worker
+advance independently. Delivery is at-least-once, never
 exactly-once: the cursor is committed only after the lines are printed and
 flushed, so a crash between delivery and commit replays those lines on the
 next read by the same reader.
@@ -713,9 +826,11 @@ next read by the same reader.
   --reset   start over from the beginning
 
 Inside a worker, NAME defaults to that worker's own outbox, and both --all and
-NAME stop at its subtree: its own reports and its descendants'. A sibling or an
-uncle is refused by name, with the names that are in range. The orchestrator
-(no worker identity) reads every worker, as before.
+NAME stop at its subtree: its own reports and its descendants' reports. A
+sibling or an uncle is refused by name, with the names that are in range.
+--since cannot be combined with --all, a name cannot be combined with --all,
+and --since and --reset both choose a starting point: give only one of them.
+The orchestrator (no worker identity) reads every worker, as before.
 
 A half-written line (no newline yet) waits. A malformed line comes back with
 "json": null and raises "skipped". A missing file reads as empty, and a
@@ -728,12 +843,13 @@ Usage:
   mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
 
 Every message `mx worker send` (and every mx messaging tool) delivers to a
-worker is appended to .mx/workers/<stem>.messages.jsonl, one JSON
-line per message: {"ts":..., "from":..., "to":..., "text":..., "kind":"message"}.
+worker is appended to <stem>.messages.jsonl in the workers directory of the
+project state directory, one JSON line per message:
+{"ts":..., "from":..., "to":..., "text":..., "kind":"message"}.
 This reads that log back. The cursor discipline is the inbox's, per reader
 and at-least-once: a plain read advances this reader's stored position
-(.mx/workers/<stem>.messages.cursor for the legacy reader,
-.mx/workers/<stem>.messages.<reader-stem>.cursor for a named one) only
+(<stem>.messages.cursor for the legacy reader,
+<stem>.messages.<reader-stem>.cursor for a named one) only
 after delivery, so a crash between delivery and commit replays the lines
 for the same reader; --since replays from a cursor without consuming,
 --reset starts over.
@@ -745,18 +861,20 @@ for the same reader; --since replays from a cursor without consuming,
 
 Inside a worker, NAME defaults to that worker's own log, and both --all and NAME
 stop at its subtree, exactly like the inbox: a sibling's or an uncle's log is
-refused by name, with the names that are in range.
+refused by name, with the names that are in range. The same combinations are
+refused as in the inbox: --since with --all, a name with --all, and --since
+with --reset.
 
-A failed send writes nothing: the log records deliveries, not intents. Run
+A failed send writes nothing: the log records deliveries, not intents. When run
 inside a worker, it is gated like read_worker (the `messages` arm of the
 CLI gate).
 "#;
 
-const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — one message to every live worker of a scope
+const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — send one message to every live worker of a scope
 
 Usage:
-  mx worker broadcast --objective NAME MESSAGE
-  mx worker broadcast --parent NAME MESSAGE
+  mx worker broadcast --objective NAME TEXT
+  mx worker broadcast --parent NAME TEXT
 
 --objective addresses every live worker spawned for that objective;
 --parent addresses every live direct child of that worker. Give one scope:
@@ -774,28 +892,30 @@ The per-worker sends run concurrently (at most 8 at a time), so a
 wide fan-out does not pay the per-message Enter gap serially.
 
 The report is "Delivered to: ... Failed: ..."; exit code 1 when nothing was
-delivered. Run inside a worker, it is gated like message_objective.
+delivered. When run inside a worker, it is gated like message_objective.
 "#;
 
-const WORKER_STATUS_HELP: &str = r#"mx worker status NAME [STATE] — read or update a worker's status
+const WORKER_STATUS_HELP: &str = r"mx worker status — read or update a worker's status
 
 Usage:
-  mx worker status NAME           print one worker's status, harness and health
-  mx worker status                inside a worker: print this worker's status
+  mx worker status NAME           read one worker's status, harness and health
+  mx worker status                inside a worker: read this worker's status
   mx worker status NAME STATE     running|waiting|done|error|paused
-  mx worker status STATE          from inside a worker: uses MX_AGENT/MX_WORKER
+  mx worker status STATE          from inside a worker: the caller is resolved
+                                  first (pane tty, then MX_AGENT/MX_WORKER for
+                                  a process with no controlling tty)
 
 The read is one line, e.g.
   p2-inbox running (3m old), harness omp, health error (model `x` does not exist for the provider)
 and it adds the health clause only when the harness is not healthy, so a wedged
-worker (status still "running") is distinguishable from a working one.
+worker (status still `running`) is distinguishable from a working one.
 
-A worker reports completion with: mx worker status done
+A worker reports completion with `mx worker status done`.
 
 This sets a status and nothing else. The new status is affirmed only once
 the persisted record carries it: when the call could only queue the report
-in the status channel, the output says "queued" until the host merge lands.
-To report a result your parent can read back, use `mx worker submit-result`
+in the status channel, the output says `queued` until the host merge lands.
+To record a result your parent can read back, use `mx worker submit-result`
 instead: it records the status and appends
 one structured line to your outbox.
 
@@ -805,12 +925,12 @@ session, so use `mx worker kill NAME`.
 Inside a worker a one-word argument is the self-write shorthand, so a worker
 literally named `done` cannot be read as `mx worker status done`: use
 `mx worker list --json` for that one.
-"#;
+";
 
-const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — report a result to your parent
+const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — record a result and set the status
 
 Usage:
-  mx worker submit-result [--ok|--fail|--error] [--summary TEXT] [--files A,B]
+  mx worker submit-result [--ok|--fail|--error] [--summary TEXT] [--files PATHS]
                           [--blocked TEXT] [--artifact PATH] [--stdin]
   mx worker submit_result ...             alias of submit-result
   mx worker submit ...                    alias of submit-result
@@ -833,7 +953,7 @@ Options:
                        and --fail=true|false are accepted too (only true or
                        false, any case; --fail=false means the work succeeded)
   --summary TEXT       what you did, in one line
-  --files A,B          files you changed, comma separated
+  --files PATHS        files you changed, comma-separated
   --blocked TEXT       what stopped you, if anything
   --artifact PATH      pass the path of the long report here (repeatable), or
                        --artifact=PATH; the line stays one short record. The
@@ -842,14 +962,15 @@ Options:
   --stdin              read --summary from standard input (multiline allowed)
 
 The line is JSON: {"kind":"result","ok":true,"status":"done","summary":...,
-"files":[...],"blocked":"","at":<epoch>[,"artifact":[...]]}. A newline in the
-summary or blocked text is folded to a space, so --stdin collapses line breaks;
+"files":[...],"blocked":"","at":...[, "artifact":[...]]}, where at is the
+report time in epoch seconds. A newline in the summary or blocked text is
+folded to a space, so --stdin collapses line breaks;
 a newline inside an --artifact path is escaped, keeping the line single-line.
-"artifact" is absent unless --artifact was given.
+`artifact` is absent unless --artifact was given.
 
 From inside a worker the name is optional: the resolved caller is used
 (pane tty first; MX_AGENT/MX_WORKER only for a process with no controlling
-tty whose claimed name a record backs).
+tty whose claimed name matches a record).
 
 This is the completion channel: every tool policy may run it, even
 `--mx-tools none`, provided the caller resolves to a record-backed worker,
@@ -867,16 +988,16 @@ code reports the task outcome, so a caller branching on $? never reads a
 failed task as a success.
 "#;
 
-const WORKER_WAIT_HELP: &str = r#"mx worker wait [NAME...] [--objective NAME] [--parent NAME]
-                [--idle|--no-idle] [--timeout SEC] — wait until workers finish
+const WORKER_WAIT_HELP: &str = r#"mx worker wait — wait until the workers finish
 
 Usage:
-  mx worker wait [NAME...] [--objective NAME] [--parent NAME] [--timeout SEC]
+  mx worker wait [NAME...] [--objective NAME] [--parent NAME]
+                 [--idle|--no-idle] [--timeout SECS]
 
 Waits for the named workers (all workers when none are named). A worker counts
 as finished when its status is done/error/killed. With --idle, six seconds of
 unchanged terminal output also ends the wait early, but an idle worker is still
-reported as pending, never as finished: its status is still running. SEC
+reported as pending, never as finished: its status is still running. SECS
 is a whole number of seconds (no suffixes), defaults to 45, and is clamped
 to 1..120.
 
@@ -886,8 +1007,9 @@ to 1..120.
   --parent NAME          wait for the direct children of that worker; an empty
                          string waits for the root workers
   --idle / --no-idle     allow or forbid the six-second idle rule
+  --timeout SECS         give up after SECS seconds
 
-Every explicit scope - named workers, --objective or --parent - starts with
+Every explicit scope — named workers, --objective or --parent — starts with
 --no-idle: a quiet worker is usually one that is thinking, and reporting it as
 finished while it is still running invites a second wave over live workers.
 Pass --idle to get the idle rule back. A scope that matches no worker at all
@@ -899,24 +1021,24 @@ errors: with its reason. It is never counted as finished, because its harness
 is still running. The report line is
 "finished: ... . pending: ... . errors: ... . statuses: ...".
 
-A worker seen during the wait that is no longer there at the end -- or
+A worker seen during the wait that is no longer there at the end — or
 that came back under a different incarnation (a restart under the same
-name) -- is named under disappeared: ...: a vanished worker is reported,
+name) — is named under disappeared: ...: a vanished worker is reported,
 never silently dropped from the verdict.
 
-Exit code: 0 when the wait completed -- every selected worker finished, or
+Exit code: 0 when the wait completed — every selected worker finished, or
 it ended early under your own rule (--idle settle, or a wedged pane under
 errors:). 1 when the timeout was reached with work still unfinished
 (pending or pending_approval is not none), when a seen worker disappeared,
 and 1 on an error such as an unknown name or an empty scope.
 "#;
 
-const WORKER_RESTART_HELP: &str = r"mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
+const WORKER_RESTART_HELP: &str = r"mx worker restart — restart a worker in the same tmux session
 
 Usage:
   mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
 
-Restarts the worker's harness in the same session. An OMP worker resumes its
+Restarts the worker's harness in the same tmux session. An OMP worker resumes its
 last conversation; --fresh starts a new conversation instead. Omitted options
 keep the recorded tool policy, as
 does the pinned model; `--mx-tools all` restores an unrestricted policy where
@@ -928,28 +1050,28 @@ the worker no gated mx tools; it can still report its result and use the
 feedback box.
 ";
 
-const WORKER_KILL_HELP: &str = r"mx worker kill NAME [--forget] [--force] — close a worker's session
+const WORKER_KILL_HELP: &str = r"mx worker kill — close a worker's tmux session
 
 Usage:
   mx worker kill NAME [--forget] [--force]
 
-Closes the tmux session; the record stays listed until --forget removes it.
+Closes the tmux session; the record stays listed until --forget deletes it.
 Children of the worker are closed with it.
 
-A caller running inside the target's own session - the worker itself, or a
-descendant of it - is refused: the kill would end that session before it can
+A caller running inside the target's own session — the worker itself, or a
+descendant of it — is refused: the kill would end that session before it can
 report, and the parent would wait out its timeout with no result. Finish with
 `mx worker submit-result` or `mx worker status done` and let the parent close
 the session. --force closes it anyway.
 ";
 
-const WORKER_PRUNE_HELP: &str = r"mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes] [--parent NAME] — bulk-remove finished workers
+const WORKER_PRUNE_HELP: &str = r"mx worker prune — bulk-remove finished workers
 
 Usage:
   mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes] [--parent NAME]
 
 Kills the tmux session and forgets the record of every selected worker in one
-pass, the same kill+forget `mx worker kill NAME --forget` does, children
+pass — the same kill+forget `mx worker kill NAME --forget` does, children
 included. The selection is by status:
 
   (no flag)   done workers only (the safe default)
@@ -957,15 +1079,17 @@ included. The selection is by status:
   --failed    error workers (a run that failed)
   --dry-run   list what would be removed, remove nothing
   --yes       remove the selected workers; required unless --dry-run
-  --parent    only the subtree of NAME: its children, which kill takes with it
+  --parent    only the direct children of NAME (grandchildren are named as
+              skipped), which kill takes with it
   --forget    accepted for symmetry with kill; prune forgets by default
 
 Without --yes and without --dry-run, prune refuses and removes nothing.
 
 Examples:
-  mx worker prune --dry-run          preview the done workers
-  mx worker prune --yes              remove every done worker
-  mx worker prune --failed --forget --yes  also clear the failed ones
+  mx worker prune --dry-run        # preview the done workers
+  mx worker prune --yes            # remove every done worker
+  mx worker prune --failed --yes   # clear only the failed ones
+  mx worker prune --done --failed --yes  # clear the done and the failed ones
 ";
 
 const WORKER_APPROVE_HELP: &str = r#"mx worker approve|deny — decide a worker spawned with --approve
@@ -1320,4 +1444,22 @@ mod tests {
             Ok(None)
         );
     }
+    /// Editorial conventions of the index (see the module docs): the four
+    /// canonical placeholders, and no `an worker`. Pinned so an index edit
+    /// cannot drift back to a second spelling.
+    #[test]
+    fn the_index_keeps_the_help_conventions() {
+        assert!(!HELP.contains("an worker"), "`an worker` is not English");
+        assert!(HELP.contains("--harness HARNESS"), "harness placeholder");
+        assert!(HELP.contains("--model NAME"), "model placeholder");
+        assert!(
+            HELP.contains("[--mx-tools all|parent-only|none|SPEC]"),
+            "mx-tools placeholder"
+        );
+        assert!(
+            HELP.contains("[--approve-timeout SECS]"),
+            "seconds placeholder"
+        );
+    }
+
 }
