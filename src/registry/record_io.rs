@@ -90,6 +90,10 @@ const KNOWN_RECORD_KEYS: &[&str] = &[
     "parent",
     "depth",
     "socket",
+    // Retired: the per-worker tool allowlist went with the MCP surface. The
+    // key stays known so a record written by an older mx still parses and a
+    // rewrite drops it, instead of preserving it as an unknown field and
+    // re-emitting a policy nothing reads.
     "mx_tools",
     "objective",
     "model",
@@ -217,8 +221,6 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     let mut parent = None;
     let mut depth = None;
     let mut socket = None;
-    let mut mx_tools = None;
-    let mut mx_tools_seen = false;
     let mut objective = None;
     let mut model = None;
     // Schema version: absent means a legacy v0 record, which is tolerated
@@ -268,10 +270,6 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
             "parent" if parent.is_none() => parent = Some(scan.string()?),
             "depth" if depth.is_none() => depth = scan.u64()?,
             "socket" if socket.is_none() => socket = Some(scan.string()?),
-            "mx_tools" if !mx_tools_seen => {
-                mx_tools_seen = true;
-                mx_tools = scan.string_array()?;
-            }
             "objective" if objective.is_none() => objective = Some(scan.string()?),
             "model" if model.is_none() => model = Some(scan.string()?),
             "version" if !version_seen => {
@@ -359,7 +357,6 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
         parent: parent.unwrap_or_default().into(),
         depth: depth.unwrap_or(0) as usize,
         socket: intern(&socket.unwrap_or_default()),
-        mx_tools,
         objective: objective.unwrap_or_default().into(),
         model: intern(&model.unwrap_or_default()),
         // Not in the record: a parsed worker has not been judged yet.
@@ -423,50 +420,6 @@ impl<'a> Scan<'a> {
 
     fn string(&mut self) -> Result<String, String> {
         scan_string(self.b, &mut self.pos)
-    }
-
-    /// `mx_tools`: an array of strings, or `None` for an explicit `null` (how
-    /// `write_json` spells "no policy", which means every tool). Any other
-    /// non-array is an error: a present key that is neither an array nor `null`
-    /// is a corrupt policy, not an absent one, and `None` is unrestricted, so
-    /// reading `"mx_tools": "none"` as `None` would let a hand-edited record
-    /// widen a restricted worker's policy instead of failing the record.
-    /// Non-string members are dropped, matching the old
-    /// `filter_map(Json::as_str)` behaviour.
-    fn string_array(&mut self) -> Result<Option<Vec<String>>, String> {
-        if self.peek() == Some(b'n') {
-            self.skip_value(0)?;
-            return Ok(None);
-        }
-        if self.peek() != Some(b'[') {
-            return Err("mx_tools must be an array or null".to_string());
-        }
-        self.pos += 1;
-        let mut items = Vec::new();
-        self.ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(Some(items));
-        }
-        loop {
-            self.ws();
-            if self.peek() == Some(b'"') {
-                items.push(self.string()?);
-            } else {
-                self.skip_value(0)?;
-            }
-            self.ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(Some(items));
-                }
-                _ => return Err("expected `,` or `]` in array".to_string()),
-            }
-        }
     }
 
     /// A JSON integer as `u64`. Floats, exponents and negatives are valid JSON

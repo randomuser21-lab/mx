@@ -14,9 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Per-worker file a worker may write to report its own status.
-/// Worker records (and the `mx_tools` policy inside them) are mounted
-/// read-only to the worker, so a self-report travels through this channel
-/// and the host merges it into the record.
+/// Worker records are mounted read-only to the worker, so a self-report
+/// travels through this channel and the host merges it into the record.
 pub(crate) fn status_channel(root: &Path, name: &str) -> PathBuf {
     project_state_dir(root)
         .join("status")

@@ -23,7 +23,6 @@ fn nested_locks_are_reentrant_on_one_thread() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        mx_tools: None,
         model: "".into(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
@@ -99,7 +98,6 @@ fn a_status_channel_is_merged_without_touching_the_policy() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        mx_tools: Some(vec!["message_parent".into()]),
         model: "".into(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
@@ -114,9 +112,9 @@ fn a_status_channel_is_merged_without_touching_the_policy() {
     merge_status_channels_into(&root, &mut workers, true);
     let merged = find(&root, "sandboxed").unwrap().unwrap();
     assert_eq!(merged.status, "done".into());
-    // The channel carries a status only: the policy in the record is not
-    // something the worker can rewrite.
-    assert_eq!(merged.mx_tools, Some(vec!["message_parent".into()]));
+    // The channel carries a status only: the worker's own task is not
+    // something it can rewrite.
+    assert_eq!(&*merged.task, "blocked on the channel");
     assert!(!status_channel(&root, "sandboxed").exists());
 }
 
@@ -138,7 +136,6 @@ fn merge_status_channels_into_applies_a_channel_once() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        mx_tools: None,
         model: "".into(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
@@ -182,7 +179,6 @@ fn saves_from_two_threads_do_not_lose_records() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        mx_tools: None,
         model: "".into(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
@@ -222,7 +218,6 @@ fn update_rereads_under_lock_and_never_resurrects() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        mx_tools: None,
         model: "".into(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
@@ -455,7 +450,6 @@ fn tree_order_puts_children_under_their_parent() {
         parent: parent.into(),
         depth: 0,
         socket: "".into(),
-        mx_tools: None,
         model: "".into(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
@@ -831,7 +825,6 @@ fn a_record_with_only_a_name_and_a_session_gets_the_current_defaults() {
     assert_eq!(&*worker.parent, "");
     assert_eq!(worker.depth, 0);
     assert_eq!(&*worker.socket, "");
-    assert_eq!(worker.mx_tools, None);
     assert_eq!(&*worker.objective, "");
     assert_eq!(&*worker.model, "");
     assert!(
@@ -877,28 +870,7 @@ fn duplicate_keys_keep_the_first_occurrence() {
     assert_eq!(&*worker.name, "t02duptype");
     assert_eq!(&*worker.status, "running");
     assert_eq!(worker.created, 730_102);
-    assert_eq!(worker.mx_tools, None);
     assert_eq!(&*worker.session, "mx-t02duptype");
-
-    // `mx_tools` first wins in both directions, even when the first is
-    // `null` (seen flag, not the `Option` slot, decides).
-    let base = t02_replaced(
-        &t02_record("t02duptools", 730_103),
-        "\"mx_tools\":null",
-        "\"mx_tools\":[\"list_workers\"]",
-    );
-    let text = t02_with_extra(&base, ",\"mx_tools\":null,\"mx_tools\":[\"spawn_worker\"]");
-    let worker = t02_scan(&root, "toolsfirst.json", text.as_str()).unwrap();
-    assert_eq!(
-        worker.mx_tools,
-        Some(vec!["list_workers".to_string()]),
-        "a later null must not widen a restrictive first policy"
-    );
-
-    let base = t02_record("t02dupnull", 730_104);
-    let text = t02_with_extra(&base, ",\"mx_tools\":[\"spawn_worker\"]");
-    let worker = t02_scan(&root, "nullfirst.json", text.as_str()).unwrap();
-    assert_eq!(worker.mx_tools, None);
 
     // An unknown key's first occurrence is the one preserved (RG-01).
     let base = t02_record("t02dupunknown", 730_105);
@@ -1121,99 +1093,42 @@ fn string_record_fields_with_a_wrong_type_are_rejected() {
     }
 }
 
-/// `mx_tools` present but neither an array nor `null` is a corrupt policy,
-/// not an absent one: the whole record is rejected (no file is too kind
-/// to a hand edit that widens or invents a policy).
+/// The per-worker tool allowlist is gone from the record, and a record that
+/// still carries `mx_tools` must keep working: the key is known, so the reader
+/// discards its value however it is shaped (a list, `null`, or the string a
+/// hand edit invents) instead of refusing the record or preserving the value as
+/// an unknown field, and the writer no longer emits it. A downgrade rewrite
+/// therefore *drops* a policy nothing reads any more rather than carrying it
+/// forward.
 #[test]
-fn mx_tools_with_a_non_array_value_rejects_the_whole_record() {
-    let root = TempRoot::new("t02toolsbad");
+fn a_retired_mx_tools_field_is_discarded_on_read_and_dropped_on_write() {
+    let root = TempRoot::new("t02retired");
     ensure_state(&root).unwrap();
-    let bad_values = [
+    let shapes = [
+        "null",
+        "[]",
+        "[\"list_workers\",\"spawn_worker\"]",
+        "[\"list_workers\",1,true,null,[\"nested\"],{\"k\":1}]",
         "\"none\"",
-        "\"all\"",
-        "\"null\"",
         "42",
-        "1.5",
-        "true",
-        "false",
-        "{}",
         "{\"spawn_worker\":true}",
     ];
-    for (index, bad) in bad_values.iter().enumerate() {
-        let name = format!("t02badtools{index}");
-        let base = t02_record(&name, 730_501 + index as u64);
-        let text = t02_replaced(&base, "\"mx_tools\":null", &format!("\"mx_tools\":{bad}"));
-        let err = t02_scan(&root, &format!("bad{index}.json"), text.as_str()).unwrap_err();
+    for (index, shape) in shapes.iter().enumerate() {
+        let name = format!("t02retired{index}");
+        let text = t02_replaced(
+            &t02_record(&name, 730_401 + index as u64),
+            "\"mx_tools\":null",
+            &format!("\"mx_tools\":{shape}"),
+        );
+        let worker = t02_scan(&root, &format!("retired{index}.json"), text.as_str())
+            .unwrap_or_else(|e| panic!("mx_tools:{shape} must not refuse the record: {e}"));
+        assert_eq!(&*worker.name, name.as_str());
+        let written = to_json(&worker);
         assert!(
-            err.contains("mx_tools must be an array or null"),
-            "mx_tools:{bad}: {err}"
+            !written.contains("mx_tools"),
+            "a dropped policy was re-emitted: {written}"
         );
     }
-
-    // A value starting with `n` takes the `null` branch of the array
-    // reader, so a near-miss literal is rejected there instead.
-    for (label, bad) in [("nul", "nul"), ("nope", "nope")] {
-        let base = t02_record("t02badnull", 730_520);
-        let text = t02_replaced(&base, "\"mx_tools\":null", &format!("\"mx_tools\":{bad}"));
-        assert!(
-            t02_scan(&root, &format!("{label}.json"), text.as_str()).is_err(),
-            "mx_tools:{bad} must be rejected"
-        );
-    }
-}
-
-#[test]
-fn mx_tools_null_empty_and_mixed_arrays_keep_distinct_meanings() {
-    let root = TempRoot::new("t02toolsok");
-    ensure_state(&root).unwrap();
-
-    // `null` (what the writer emits for "no policy") parses to `None`.
-    let base = t02_record("t02toolsnull", 730_601);
-    let worker = t02_scan(&root, "null.json", base.as_str()).unwrap();
-    assert_eq!(worker.mx_tools, None);
-
-    // `[]` is a present, empty allowlist: `Some(vec![])`, not `None`.
-    // Downstream these differ (`all()` vs deny-everything); see the
-    // policy-chain test below.
-    let text = t02_replaced(&base, "\"mx_tools\":null", "\"mx_tools\":[]");
-    let text = t02_replaced(&text, "\"name\":\"t02toolsnull\"", "\"name\":\"t02toolsempty\"");
-    let text = t02_replaced(
-        &text,
-        "\"session\":\"mx-t02toolsnull\"",
-        "\"session\":\"mx-t02toolsempty\"",
-    );
-    let worker = t02_scan(&root, "empty.json", text.as_str()).unwrap();
-    assert_eq!(worker.mx_tools, Some(Vec::<String>::new()));
-
-    let text = t02_replaced(
-        &t02_record("t02toolslist", 730_602),
-        "\"mx_tools\":null",
-        "\"mx_tools\":[\"list_workers\",\"spawn_worker\"]",
-    );
-    let worker = t02_scan(&root, "list.json", text.as_str()).unwrap();
-    assert_eq!(
-        worker.mx_tools,
-        Some(vec![
-            "list_workers".to_string(),
-            "spawn_worker".to_string()
-        ])
-    );
-
-    // Non-string members are skipped (validated, then dropped), matching
-    // the documented `filter_map(as_str)` behaviour of the old reader.
-    let text = t02_replaced(
-        &t02_record("t02toolsmixed", 730_603),
-        "\"mx_tools\":null",
-        "\"mx_tools\":[\"list_workers\",1,true,null,[\"nested\"],{\"k\":1},\"spawn_worker\"]",
-    );
-    let worker = t02_scan(&root, "mixed.json", text.as_str()).unwrap();
-    assert_eq!(
-        worker.mx_tools,
-        Some(vec![
-            "list_workers".to_string(),
-            "spawn_worker".to_string()
-        ])
-    );
 }
 
 /// RG-01 follow-up: `version` is tolerated in any shape (the reader asks
@@ -1241,89 +1156,6 @@ fn a_version_field_of_any_shape_is_tolerated_and_rewritten_once_as_1() {
     let written = to_json(&worker);
     assert_eq!(written.matches("\"version\"").count(), 1, "{written}");
 }
-
-/// The critical fail-closed chain, pinned as far as the registry reaches:
-///
-/// `read_worker` rejects a corrupt `mx_tools` (string/number/object) →
-/// the listing pass skips the unreadable file (`snapshot.rs`) →
-/// `find` therefore returns `Ok(None)`, never a widened `Some` →
-/// `mcp/policy.rs:16-23` maps `Err(_) | Ok(None)` to an empty
-/// `ToolPolicy`, and `commands/policy.rs:80-84` does the same for the
-/// CLI verbs. `policy_for` itself is `pub(super)` inside `mcp`, so it
-/// cannot be called from this registry test; the last step is asserted
-/// here through the exact empty-policy value those lines construct,
-/// and recorded as a limit in the task report.
-#[test]
-fn a_corrupt_mx_tools_record_is_ignored_by_find_and_list_so_policy_lookup_denies() {
-    let root = TempRoot::new("t02corrupt");
-    ensure_state(&root).unwrap();
-
-    // A healthy sibling proves the corrupt files do not poison the listing.
-    write_raw_record(&root, "t02sibling", &raw_record("t02sibling", 730_801, ""));
-    // A legitimately empty allowlist parses to `Some(vec![])`.
-    let empty = t02_replaced(
-        &raw_record("t02emptytools", 730_802, ""),
-        "\"mx_tools\":null",
-        "\"mx_tools\":[]",
-    );
-    write_raw_record(&root, "t02emptytools", &empty);
-
-    let cases: [(&str, u64, &str); 4] = [
-        ("t02corruptstr", 730_803, "\"none\""),
-        ("t02corruptstr2", 730_804, "\"all\""),
-        ("t02corruptnum", 730_805, "42"),
-        ("t02corruptobj", 730_806, "{\"spawn_worker\":true}"),
-    ];
-    for (name, created, bad) in cases {
-        let raw = t02_replaced(
-            &raw_record(name, created, ""),
-            "\"mx_tools\":null",
-            &format!("\"mx_tools\":{bad}"),
-        );
-        let path = write_raw_record(&root, name, &raw);
-        let err = read_worker(&path).unwrap_err();
-        assert!(err.contains("mx_tools must be an array or null"), "{err}");
-        // Absent, not widened: `Ok(None)` is what both policy gates deny on.
-        assert!(
-            find(&root, name).unwrap().is_none(),
-            "{name} with mx_tools:{bad} must not resolve to a record"
-        );
-    }
-
-    let listed = list(&root).unwrap();
-    let names: Vec<&str> = listed.iter().map(|w| &*w.name).collect();
-    assert!(names.contains(&"t02sibling"), "{names:?}");
-    assert!(names.contains(&"t02emptytools"), "{names:?}");
-    for (name, _, _) in cases {
-        assert!(!names.contains(&name), "{name} must be skipped by list");
-    }
-
-    // Inputs to the policy gates stay distinct: sibling `None` (no policy
-    // -> `all()` by design, `mcp/policy.rs:17-20`), empty-tools
-    // `Some(empty)` (explicit deny-all), corrupt `Ok(None)` above
-    // (deny-all by the `Err(_) | Ok(None)` arm).
-    let sibling = find(&root, "t02sibling").unwrap().unwrap();
-    assert_eq!(sibling.mx_tools, None);
-    let empty_tools = find(&root, "t02emptytools").unwrap().unwrap();
-    assert_eq!(empty_tools.mx_tools, Some(Vec::<String>::new()));
-
-    // The exact value `mcp/policy.rs:23` builds for `Err(_) | Ok(None)`:
-    // restricted (not `all()`), allowing nothing.
-    let denied = crate::policy::ToolPolicy::from_names(Vec::<String>::new());
-    assert!(!denied.is_unrestricted());
-    for tool in [
-        "list_workers",
-        "spawn_worker",
-        "spawn_team",
-        "message_parent",
-        "set_worker_status",
-        "navigate",
-    ] {
-        assert!(!denied.allows(tool), "{tool} must be denied");
-    }
-    assert!(denied.names().is_empty());
-}
-
 
 // ---------------------------------------------------------------------------
 // RG-04/RG-05/RG-06 (Phases 4): deterministic order, real-path writes,
