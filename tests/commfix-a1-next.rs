@@ -243,10 +243,12 @@ fn list_healthy_running_carries_no_next_action() {
     assert_no_next_action(&out);
 }
 
-/// Policy filter: a caller allowed `list_workers` but not `read_worker`
-/// gets no suggestion naming `read_worker`, even on a hard state.
+/// MCP is gone, so a `--mx-tools` the spawn still accepts no longer narrows
+/// the caller: a done worker with an unread outbox keeps the inbox-read
+/// suggestion instead of being filtered out of it, and the record carries no
+/// policy at all.
 #[test]
-fn list_restricted_without_read_worker_carries_no_next_action() {
+fn list_suggests_the_inbox_read_whatever_policy_was_requested() {
     let p = Project::new("a1-next-list-restricted");
     write_config(&p.dir);
     spawn_with_tools(&p, "viewer", "list_workers");
@@ -260,7 +262,11 @@ fn list_restricted_without_read_worker_carries_no_next_action() {
     assert!(out.contains("\"isError\":false"), "{out}");
     let record = record_slice(&out, "finisher");
     assert!(record.contains("\"attention\":\"read_inbox\""), "{record}");
-    assert_no_next_action(&out);
+    assert!(record.contains("\"mx_tools\":null"), "{record}");
+    assert!(
+        out.contains("\"next_action\":{\"tool\":\"read_worker\""),
+        "the suggestion is not filtered by a tool policy any more: {out}"
+    );
 }
 
 /// An empty inbox for a done worker suggests listing the siblings
@@ -300,14 +306,14 @@ fn read_empty_inbox_done_suggests_list_under_parent() {
     );
 }
 
-/// Policy filter: a caller allowed `read_worker` but not `list_workers`
-/// gets no suggestion naming `list_workers`, even on an empty inbox.
+/// The same for the empty-inbox fallback: no allowlist drops the
+/// `list_workers` suggestion any more.
 #[test]
-fn read_empty_inbox_done_restricted_without_list_carries_no_next_action() {
+fn read_empty_inbox_done_suggests_the_list_whatever_policy_was_requested() {
     let p = Project::new("a1-next-read-restricted");
     write_config(&p.dir);
-    // The reader may spawn (so `kid` lands in its subtree, readable)
-    // and read, but it has no list_workers capability.
+    // The requested allowlist is accepted and ignored: the reader may
+    // spawn (so `kid` lands in its subtree, readable).
     spawn_with_tools(&p, "reader", "read_worker,spawn_worker");
     let (ok, _, err) = p.run_env(
         &["worker", "spawn", "--name", "kid", "--task", "x"],
@@ -321,7 +327,10 @@ fn read_empty_inbox_done_restricted_without_list_carries_no_next_action() {
     let out = plain(&read_call(&p, envs, "\"name\":\"kid\",\"inbox\":true"));
     assert!(out.contains("\"isError\":false"), "{out}");
     assert!(out.contains("\"lines\":[]"), "{out}");
-    assert_no_next_action(&out);
+    assert!(
+        out.contains("\"next_action\":{\"tool\":\"list_workers\",\"args\":{\"parent\":\"reader\"}"),
+        "the suggestion is not filtered by a tool policy any more: {out}"
+    );
 }
 
 /// Healthy channel reads carry no field: a non-empty inbox read that

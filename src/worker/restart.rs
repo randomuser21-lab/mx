@@ -1,4 +1,4 @@
-use super::{unknown_worker_error, inherited_tools, policy_for_record, tmux_for, spawn, SpawnRequest, is_terminal_status, combined_error, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_tools, resolve_objective, build_brief, build_envs, check_spawn_collisions, launch_vars, MachineVars};
+use super::{unknown_worker_error, tmux_for, spawn, SpawnRequest, is_terminal_status, combined_error, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_objective, build_brief, build_envs, check_spawn_collisions, launch_vars, MachineVars};
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
@@ -8,6 +8,8 @@ use std::path::Path;
 /// What a restart may replace. `None`/`false` keeps the recorded value.
 pub(crate) struct RestartOptions {
     pub fresh: bool,
+    /// Accepted for CLI compatibility and deliberately ignored: MCP removed,
+    /// so a restart derives no tool policy from the request any more.
     pub mx_tools: Option<String>,
     pub model: Option<String>,
 }
@@ -25,9 +27,9 @@ pub(crate) fn restart(root: &Path, cfg: &Config, name: &str, fresh: bool) -> Res
 /// the recorded value.
 ///
 /// Everything that can be prepared without stopping the harness is
-/// prepared first (LC-03): MCP wiring, the driver's spawn plan, the
-/// modeled launch command, name/session collisions, and the
-/// dir/harness/model/lineage/policy validation `spawn` will run. A
+/// prepared first (LC-03): the driver's spawn plan, the modeled launch
+/// command, name/session collisions, and the dir/harness/model/lineage
+/// validation `spawn` will run. A
 /// failure there leaves the live harness running and its record
 /// untouched. Once the old session has been stopped, a relaunch
 /// failure — tmux refusing the new session, the record changing under
@@ -41,11 +43,14 @@ pub(crate) fn restart_with(
     name: &str,
     options: RestartOptions,
 ) -> Result<Worker, String> {
+    // MCP removed: `mx_tools` is accepted by the CLI and ignored, so no tool
+    // policy is derived from the request any more.
     let RestartOptions {
         fresh,
         mx_tools,
         model,
     } = options;
+    let _ = mx_tools;
     let lock = crate::registry::lock(root)?;
     let original = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
     // SPEC-01 Restart column, judged BEFORE any session is killed (LC-02):
@@ -70,14 +75,6 @@ pub(crate) fn restart_with(
         ));
     }
     let mut candidate = original.clone();
-    if let Some(spec) = mx_tools {
-        let policy = crate::policy::ToolPolicy::parse(&spec)?;
-        candidate.mx_tools = if policy.is_unrestricted() {
-            None
-        } else {
-            Some(policy.names().iter().map(std::string::ToString::to_string).collect())
-        };
-    }
     // Validate everything that can fail before stopping a live harness. A
     // failed restart must leave the worker running and its record untouched.
     if !candidate.dir.is_dir() {
@@ -108,20 +105,11 @@ pub(crate) fn restart_with(
         }
         candidate.model = model.trim().into();
     }
-    let inherited = inherited_tools(root, &candidate.parent)?;
-    let requested = policy_for_record(&candidate);
-    if !requested.is_subset_of(&inherited) {
-        return Err(format!(
-            "tool policy `{}` widens what this worker's parent allows (allowed: {})",
-            display_safe(&requested.spec(), false),
-            display_safe(&inherited.describe(), false)
-        ));
-    }
     let target = tmux_for(&candidate);
     // LC-03 preflight: prepare everything that can fail without
-    // stopping the harness. It runs without the flock — the MCP writes
-    // must not queue registry writers behind them, the same rule
-    // `spawn` follows for its wiring — so the record is re-read under
+    // stopping the harness. It runs without the flock — preparing the
+    // launch plan must not queue registry writers behind it, the same
+    // rule `spawn` follows — so the record is re-read under
     // the lock afterwards and must still be identical to `original`
     // before anything is stopped. A record changed during preflight
     // aborts the restart with the harness untouched.
@@ -180,12 +168,9 @@ pub(crate) fn restart_with(
 /// (against every record but this incarnation, which the relaunch
 /// removes first), an untracked session already occupying the new
 /// name, working-directory and harness/model resolution, lineage and
-/// depth, the tool-policy subset check, MCP wiring, the driver's
-/// spawn plan, and the modeled launch command and environment. The
-/// writes MCP wiring and spawn plans make are the same idempotent
-/// files the relaunch itself writes, so preparing them early changes
-/// nothing the still-running harness reads. What preflight cannot
-/// prove is the relaunch itself — tmux accepting the new session —
+/// depth, the driver's spawn plan, and the modeled launch command and
+/// environment. The plan prepared here is discarded; `spawn` rebuilds it
+/// for the real launch. What preflight cannot prove is the relaunch itself — tmux accepting the new session —
 /// which is why a failure after the kill is reported as such by
 /// `restart_with` instead of claiming the old harness survived.
 fn preflight_restart_launch(
@@ -249,10 +234,8 @@ fn preflight_restart_launch(
         incarnation: None,
         orchestrator: Some(candidate.orchestrator.to_string()),
         parent: Some(candidate.parent.to_string()),
-        mx_tools: Some(match candidate.mx_tools.as_ref() {
-            Some(names) => crate::policy::ToolPolicy::from_names(names.iter().cloned()).spec(),
-            None => "all".to_string(),
-        }),
+        // MCP removed: the relaunch derives no tool policy from the request.
+        mx_tools: None,
         objective: candidate.objective.to_string(),
         model: candidate.model.to_string(),
         memory_mb: None,
@@ -261,7 +244,8 @@ fn preflight_restart_launch(
     };
     let task = request.task.trim().to_string();
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, &request, name, &others)?;
-    let mx_tools = resolve_tools(root, request.mx_tools.as_deref(), &parent)?;
+    // MCP removed: no tool policy is derived from the request any more.
+    let mx_tools = crate::policy::ToolPolicy::all();
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
     // One `MachineVars` for the brief and the command it predicts: a
     // placeholder has a single source, so the two cannot expand differently.
@@ -280,15 +264,6 @@ fn preflight_restart_launch(
         &mx_tools,
         &machine,
     );
-    let mcp = crate::mcpconfig::setup_in(
-        root,
-        &harness.name,
-        name,
-        &parent,
-        &dir,
-        &tmux.socket,
-        &mx_tools,
-    )?;
     let plan = kind.driver.spawn_plan(&crate::harness::HarnessCtx {
         worker: name,
         parent: &parent,
@@ -300,7 +275,7 @@ fn preflight_restart_launch(
         resume: true,
         fresh,
     })?;
-    let command_args = [mcp.args, plan.args].concat();
+    let command_args = plan.args;
     let vars = launch_vars(
         name,
         &task,
@@ -440,15 +415,9 @@ pub(crate) fn respawn_record(
             },
             orchestrator: Some(old.orchestrator.to_string()),
             parent: Some(old.parent.to_string()),
-            // Restart and restore keep the recorded restrictions. Go through
-            // `spec()` so an empty allowlist becomes `none` instead of the
-            // empty string, which every consumer reads as unrestricted.
-            mx_tools: Some(match old.mx_tools.as_ref() {
-                Some(names) => crate::policy::ToolPolicy::from_names(names.iter().cloned()).spec(),
-                // `None` means unrestricted. Passing `None` here would mean
-                // "inherit from the parent" and silently narrow a worker.
-                None => "all".to_string(),
-            }),
+            // MCP removed: the relaunch derives no tool policy from the
+            // request, and `None` leaves the record's own value alone.
+            mx_tools: None,
             objective: old.objective.to_string(),
             model: old.model.to_string(),
             memory_mb: None,
