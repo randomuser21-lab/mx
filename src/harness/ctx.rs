@@ -2,7 +2,6 @@
 //! capability enums, plus the [`HarnessDriver`] trait itself.
 
 use super::builtins::builtin_names;
-use crate::mcpconfig::McpSetup;
 use crate::policy::ToolPolicy;
 use std::path::{Path, PathBuf};
 
@@ -30,44 +29,12 @@ pub(crate) struct HarnessCtx<'a> {
     pub fresh: bool,
 }
 
-impl HarnessCtx<'_> {
-    /// The context MCP wiring needs. `session`, `resume` and `fresh` are only
-    /// meaningful while launching, so they stay empty here.
-    pub(crate) fn new<'a>(
-        root: &'a Path,
-        worker: &'a str,
-        parent: &'a str,
-        dir: &'a Path,
-        socket: &'a str,
-        policy: &'a ToolPolicy,
-    ) -> HarnessCtx<'a> {
-        HarnessCtx {
-            worker,
-            parent,
-            root,
-            dir,
-            socket,
-            policy,
-            session: "",
-            resume: false,
-            fresh: false,
-        }
-    }
-
-    /// The mx binary path. Resolved lazily so a driver that does not need it
-    /// never pays for `current_exe`. An associated function on purpose: the
-    /// context carries nothing it reads, so a method would only pretend to.
-    pub(crate) fn mx() -> String {
-        crate::mcpconfig::mx_binary().display().to_string()
-    }
-}
-
 /// The argv a driver contributes to a spawn. A driver that must also write a
 /// file does so while building the plan (Codex writes its trust profile, OMP
 /// creates its session directory): a spawn owns those writes.
 #[derive(Default)]
 pub(crate) struct SpawnPlan {
-    /// Placed after the MCP arguments and before the brief: `resume_args`
+    /// Placed after the model flags and before the brief: `resume_args`
     /// replace the task prompt, so anything that must precede the prompt has to
     /// ride here.
     pub args: Vec<String>,
@@ -99,17 +66,9 @@ pub(crate) struct LoginCheck {
 ///
 /// `Sync` is required to hand out `&'static dyn HarnessDriver`.
 pub(crate) trait HarnessDriver: Sync {
-    /// Arguments and files this harness needs to start, beyond MCP wiring.
+    /// Arguments and files this harness needs to start.
     fn spawn_plan(&self, _ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
         Ok(SpawnPlan::default())
-    }
-
-    /// Prepare the MCP wiring for one session of this harness.
-    fn setup_mcp(&self, _ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
-        Ok(McpSetup {
-            args: vec![],
-            files: vec![],
-        })
     }
 
     /// Write the integration into the harness's own configuration.

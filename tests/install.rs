@@ -25,8 +25,6 @@ fn install_writes_only_the_instruction_block() {
     let configs = [
         ".mcp.json",
         ".agents/mcp.json",
-        ".omp/extensions/mx-omp.ts",
-        ".pi/extensions/mx-pi.ts",
         ".pi/mcp.json",
         ".unharnessed/settings.json",
         ".opencode/opencode.json",
@@ -148,9 +146,6 @@ fn spawn_writes_no_harness_config_into_the_project() {
         ".unharnessed/settings.json",
         ".opencode/opencode.json",
         "opencode.json",
-        // Neither the discoverable extension nor the private spawn fallback.
-        ".omp/extensions/mx-omp.ts",
-        ".mx/omp/mx-omp.ts",
     ] {
         assert!(!p.dir.join(rel).exists(), "a spawn wrote {rel}");
     }

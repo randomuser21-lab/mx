@@ -182,9 +182,9 @@ pub(crate) fn enforce_worker_policy_for(
     let describe = || util::display_safe(&policy.describe(), false);
     let tool = crate::policy::tool_for_command(sub, args.first().map(String::as_str), parent);
     let Some(tool) = tool else {
-        // A1-3: same `[code] alternative` segment the MCP surface prints
-        // for a refusal, appended after the historical sentence (tests
-        // pin `is not allowed` / `may use:`), exit status unchanged.
+        // A1-3: same `[code] alternative` segment every refusal carries,
+        // appended after the historical sentence (tests pin
+        // `is not allowed` / `may use:`), exit status unchanged.
         return Err(format!(
             "mx worker {} is not allowed: it is not part of the mx tool surface (this worker may use: {}); {}",
             util::display_safe(sub, false),
@@ -194,7 +194,7 @@ pub(crate) fn enforce_worker_policy_for(
         ));
     };
     if !policy.allows(tool) {
-        // The coded segment is the MCP gate's verbatim: same code, same
+        // The coded segment is the policy gate's verbatim: same code, same
         // alternative (allowlist, completion channel, status redirect).
         let hint = policy
             .denial_hint(tool)

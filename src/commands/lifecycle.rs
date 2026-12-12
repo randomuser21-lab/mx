@@ -167,8 +167,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     // The report names workers and their statuses, both read from records.
     println!("{}", util::display_safe(&outcome.report, false));
     // CLI-04 exit codes for `wait`, read off the structured outcome
-    // `worker::wait` produces (the same outcome the MCP `wait_workers`
-    // tool consumes): 0 when the wait completed -- every selected
+    // `worker::wait` produces: 0 when the wait completed -- every selected
     // worker finished, or the wait ended early under the caller's own
     // completion rule (an `--idle` settle, or a wedged pane reported
     // under `errors:`). 1 when the deadline was reached with work

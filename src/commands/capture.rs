@@ -72,8 +72,7 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
     }
     let target = worker::tmux_for(&agent);
     // remain-on-exit keeps the pane after the harness exits, and that final
-    // output is exactly what an orchestrator wants to read. Refusing here
-    // made the CLI disagree with the MCP `read_worker` tool.
+    // output is exactly what an orchestrator wants to read.
     if !target.has_session(&agent.session) {
         return Err(format!(
             "worker `{}` has no session",

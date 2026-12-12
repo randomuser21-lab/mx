@@ -1,0 +1,270 @@
+//! The project instructions block `mx install <harness>` writes, and the
+//! capability text every surface renders.
+//!
+//! A worker is steered through the mx CLI alone, so this text describes the
+//! verbs (`mx worker spawn|list|wait|inbox|submit-result`) and nothing else:
+//! there is no tool list, no server and no allowlist to advertise. The system
+//! brief ([`crate::config::brief`]), the project context file and `mx init`'s
+//! orchestrator notes all render the functions here, so the three cannot
+//! contradict each other.
+use std::path::{Path, PathBuf};
+
+use crate::util::{atomic_write, display_safe};
+
+/// Marker so re-installing updates our block instead of duplicating it.
+const INSTRUCTIONS_BEGIN: &str = "<!-- mx:begin -->";
+const INSTRUCTIONS_END: &str = "<!-- mx:end -->";
+
+/// Opening line of the canonical capability text.
+pub(crate) const CAPABILITY_TITLE: &str =
+    "mx workers (an extra capability, alongside your normal subagents):";
+
+/// The decision rule the brief and the project block both state.
+pub(crate) fn capability_rule_lines() -> Vec<String> {
+    vec![
+        "- A subagent is your harness's own helper: the harness runs it for a task".to_string(),
+        "  and hands you the result. Use one for exploration, search, mechanical".to_string(),
+        "  edits and fan-out.".to_string(),
+        "- A worker is an isolated tmux session with its own harness, context window and"
+            .to_string(),
+        "  terminal: it keeps running after your turn, mx tracks it and the user can".to_string(),
+        "  watch or steer it in the dashboard, and `--harness` can run a different".to_string(),
+        "  harness. Use one when the work must outlive this turn, when the user should".to_string(),
+        "  watch or steer it, or when it needs its own context window.".to_string(),
+    ]
+}
+
+/// Width the harness list wraps at. The other bullets in this block sit within
+/// 69–74 columns; wrapping the list here keeps it in the same measure and, with
+/// the built-ins the registry ships today, breaks after `or` as the hand-written
+/// line did.
+const CLI_LINE_WIDTH: usize = 68;
+
+/// `- HARNESS is <registry>; NAME is a short role name.`, wrapped at
+/// [`CLI_LINE_WIDTH`] with a two-space continuation indent.
+///
+/// The names come from `crate::harness::builtin_names()` so that adding or
+/// removing a built-in moves this line with it: a second hand-written list is
+/// exactly what let the brief advertise a harness mx no longer ships.
+fn harness_line() -> Vec<String> {
+    let names = crate::harness::builtin_names();
+    let names = match names.rsplit_once(", ") {
+        Some((head, last)) => format!("{head} or {last}"),
+        // A one-harness build has no comma to turn into `or`.
+        None => names,
+    };
+    wrap_words(
+        &format!("- HARNESS is {names}; NAME is a short role name."),
+        CLI_LINE_WIDTH,
+    )
+}
+
+/// Greedy word wrap: a continuation line is indented by two spaces. A single
+/// word longer than `width` gets its own line rather than being cut.
+fn wrap_words(sentence: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in sentence.split(' ').filter(|w| !w.is_empty()) {
+        let fits = current.chars().count() + 1 + word.chars().count() <= width;
+        if current.is_empty() {
+            current.push_str(word);
+        } else if fits {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(current);
+            current = format!("  {word}");
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// How to run a worker from a shell. Every harness reads this block or the
+/// brief, so the shell form is the only form it needs.
+pub(crate) fn capability_cli_lines() -> Vec<String> {
+    // The spellings come from the command table, so this text cannot name a
+    // verb or a flag the parser does not accept.
+    let example = |path: &str| {
+        crate::cli::surface::verb(path)
+            .map(|v| v.example)
+            .unwrap_or_default()
+    };
+    let command = |path: &str| {
+        crate::cli::surface::verb(path)
+            .map(|v| format!("mx {}", v.path))
+            .unwrap_or_default()
+    };
+    let mut lines = vec![
+        "- Start one with:".to_string(),
+        format!("    {}", example("worker spawn")),
+    ];
+    lines.extend(harness_line());
+    lines.push(format!(
+        "- Watch them with `{} --json` and block with `{}`;",
+        command("worker list"),
+        command("worker wait"),
+    ));
+    lines.push(format!(
+        "  a worker finishes with `{} --summary ...`, and you read the line",
+        command("worker submit-result"),
+    ));
+    lines.push(format!("  with `{} NAME`.", command("worker inbox")));
+    lines.push("- mx documents itself: `mx worker spawn --help` and".to_string());
+    lines.push("  `mx worker --help` print the exact options, so read them before".to_string());
+    lines.push("  working around a missing feature.".to_string());
+    // The playbook is compiled into mx, so this pointer reaches every harness
+    // through the brief and the project context file. A harness skill ID would
+    // only work in OpenCode.
+    lines.push(
+        "- Before spawning your first worker, run `mx orchestrator-skill` to read".to_string(),
+    );
+    lines.push(
+        "  the supervision playbook (`mx orchestrator-skill --checklist` for the".to_string(),
+    );
+    lines.push("  full reference). It ships inside mx, so it works in any harness.".to_string());
+    lines
+}
+
+/// The complete canonical text for `policy`. The shell form is dropped for a
+/// worker whose policy closes `spawn_worker`: telling it to run
+/// `mx worker spawn` is advice the CLI gate refuses.
+pub(crate) fn capability_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
+    let mut lines = vec![CAPABILITY_TITLE.to_string()];
+    lines.extend(capability_rule_lines());
+    if policy.allows("spawn_worker") {
+        lines.extend(capability_cli_lines());
+    }
+    lines
+}
+
+pub(crate) fn instructions_text() -> String {
+    let mut out = String::new();
+    out.push_str(INSTRUCTIONS_BEGIN);
+    out.push('\n');
+    out.push_str(&instructions_body());
+    out.push_str(INSTRUCTIONS_END);
+    out.push('\n');
+    out
+}
+
+/// Instruction prose for the project context file, without the file markers.
+/// It renders the canonical parts, so a worker told how to choose between a
+/// worker and a subagent does not read two different answers: the system
+/// prompt (the brief) and this file say the same thing.
+pub(crate) fn instructions_body() -> String {
+    let mut out = String::new();
+    out.push_str("## mx workers\n\n");
+    out.push_str(
+        "This project uses `mx` to run workers: isolated tmux sessions, each with its own\n",
+    );
+    out.push_str("harness.\n\n");
+    for line in capability_rule_lines() {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for line in capability_cli_lines() {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str("- Each worker records its parent, so the dashboard shows the tree.\n");
+    out
+}
+
+/// Read a file the project owns, treating a missing file as empty but
+/// propagating any other I/O or UTF-8 error. `unwrap_or_default()` would turn a
+/// read failure into an empty file, which the caller then overwrites — total
+/// loss of whatever the project had written there.
+fn read_or_empty(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!(
+            "cannot read {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )),
+    }
+}
+
+/// Advisory lock guarding one instructions file's read-merge-write. Returned as
+/// the held lock file: it releases on drop. The sidecar is a separate inode
+/// from the file, so the atomic rename that writes the instructions never swaps
+/// the locked file out from under a waiter.
+fn lock_instructions(path: &Path) -> Result<std::fs::File, String> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let lock_path = PathBuf::from(name);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            format!(
+                "cannot open {}: {}",
+                display_safe(&lock_path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    crate::registry::lock_file(&file).map_err(|e| {
+        format!(
+            "cannot lock {}: {}",
+            display_safe(&lock_path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(file)
+}
+
+/// Write (or update in place) the `<!-- mx:begin -->` block of `file_name`
+/// under `root`, keeping whatever the project wrote outside it.
+pub(crate) fn write_instructions(root: &Path, file_name: &str) -> Result<PathBuf, String> {
+    let path = root.join(file_name);
+    // Hold the per-file lock across the read-merge-write so two concurrent
+    // installs cannot clobber each other's block.
+    let _lock = lock_instructions(&path)?;
+    let existing = read_or_empty(&path)?;
+    let block = instructions_text();
+    let body = if let (Some(start), Some(end)) = (
+        existing.find(INSTRUCTIONS_BEGIN),
+        existing.find(INSTRUCTIONS_END),
+    ) {
+        let end = end + INSTRUCTIONS_END.len();
+        // The block already ends with one newline; the remainder's leading
+        // newlines are the old separator. Keeping them would add a blank line
+        // on every run, so rebuild the separator from scratch.
+        let rest = existing[end..].trim_start_matches('\n');
+        let separator = if rest.is_empty() { "" } else { "\n" };
+        format!("{}{}{}{}", &existing[..start], block, separator, rest)
+    } else if existing.trim().is_empty() {
+        block
+    } else {
+        format!("{}\n\n{}", existing.trim_end(), block)
+    };
+    atomic_write(&path, &body).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    Ok(path)
+}
+
+/// The shared tail of every driver's `install`: append the project instructions
+/// file (`AGENTS.md`, or `CLAUDE.md` for Claude Code) to the files a driver
+/// already produced and wrap the list for return.
+pub(crate) fn install_result(
+    root: &Path,
+    mut files: Vec<PathBuf>,
+    instructions: &str,
+) -> Result<Vec<PathBuf>, String> {
+    files.push(write_instructions(root, instructions)?);
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests;

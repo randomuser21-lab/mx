@@ -42,9 +42,8 @@ pub(crate) fn within_mapped(
 /// The workers below `ancestor`, at most `depth` parent hops down.
 ///
 /// depth 1 is the direct children. A larger value reaches a subtree, which is
-/// what lets a team leader address its squad with one broadcast. Both the MCP
-/// `message_children` tool and `mx worker children --depth` read this, so the
-/// two surfaces cannot disagree about who is in the subtree.
+/// what lets a team leader address its squad with one broadcast and what
+/// `mx worker children --depth` prints.
 pub(crate) fn subtree(root: &Path, ancestor: &str, depth: u64) -> Result<Vec<Worker>, String> {
     let all = crate::registry::list(root)?;
     Ok(subtree_from(&all, ancestor, depth))

@@ -226,3 +226,39 @@ fn is_executable(path: &Path) -> bool {
     fs::metadata(path)
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
+
+/// The mx binary this process is running from, for the places that must name it
+/// outside a spawn (`MX_BIN`, a per-worker profile the harness loads later).
+pub(crate) fn mx_binary() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mx"))
+}
+
+/// Key identifying one worker incarnation in the per-worker files a harness
+/// loads later (the Codex profile layer, Claude's per-worker json).
+///
+/// A named worker is scoped by the project root: a bare worker name let two
+/// projects running a `reviewer` share one global Codex profile
+/// (`mx-reviewer`), so whichever spawned last owned the trust entry and
+/// forgetting one purged the other's profile. The root is canonicalised
+/// (falling back to the path as given), like [`project_key`], so two spellings
+/// of the same project keep one key; distinct roots collide only on an FNV-1a
+/// 64-bit hash collision, the same accepted risk as every other project key in
+/// this codebase. Downstream `slugify` never truncates, so the fixed-width hex
+/// suffix reaches the filename intact.
+///
+/// The blank-worker branch is the legacy spelling and is kept byte-for-byte:
+/// unnamed Claude files already derive from it, and real roots reach this
+/// function canonicalised (`cli::resolve_root`), so moving it would only orphan
+/// those files.
+pub(crate) fn session_key(worker: &str, root: &Path) -> String {
+    if worker.trim().is_empty() {
+        format!("project-{}", fnv1a(&root.display().to_string()))
+    } else {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        format!(
+            "{}-{:016x}",
+            worker,
+            fnv1a(&canonical.display().to_string())
+        )
+    }
+}

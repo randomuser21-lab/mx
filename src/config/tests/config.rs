@@ -104,7 +104,7 @@ fn test_vars() -> Vars<'static> {
         parent: "",
         root: "/tmp",
         brief: "",
-        mcp_args: &[],
+        plan_args: &[],
         home: "",
         uid: "",
         runtime: "",
@@ -154,19 +154,22 @@ fn brief_names_one_completion_protocol() {
 }
 
 #[test]
-fn brief_and_instructions_name_every_tool() {
+fn brief_and_instructions_name_the_cli_verbs() {
     let vars = test_vars();
     let brief_text = brief(&vars, &crate::policy::ToolPolicy::all());
     let instructions = orchestrator_instructions();
-    for name in crate::mcpconfig::TOOL_NAMES
-        .iter()
-        .copied()
-        .chain(std::iter::once(crate::mcpconfig::FEEDBACK_TOOL))
-    {
-        assert!(brief_text.contains(name), "{name} missing from brief");
+    for command in [
+        "mx worker spawn",
+        "mx worker submit-result",
+        "mx worker inbox",
+    ] {
         assert!(
-            instructions.contains(name),
-            "{name} missing from orchestrator instructions"
+            brief_text.contains(command),
+            "{command} missing from brief"
+        );
+        assert!(
+            instructions.contains(command),
+            "{command} missing from orchestrator instructions"
         );
     }
     assert!(!brief_text.contains("mx status done"));

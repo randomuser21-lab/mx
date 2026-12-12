@@ -65,9 +65,9 @@ impl Health {
     }
 }
 
-/// What a supervisor should do next with one worker, as reported by the
-/// MCP `list_workers` tool (both views). Computed server-side so a caller
-/// never has to re-derive it from status/health/idle combinations.
+/// What a supervisor should do next with one worker, as reported by
+/// `mx worker list` (both views). Computed once so a caller never has to
+/// re-derive it from status/health/idle combinations.
 ///
 /// Presentation only, like [`Health`]: it never writes back into `status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

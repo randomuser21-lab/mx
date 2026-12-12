@@ -1,10 +1,9 @@
 //! Parsing a policy from `--mx-tools`, the environment or a registry record.
 use std::collections::BTreeSet;
 
-use crate::mcpconfig::TOOL_NAMES;
 use crate::util::display_safe;
 
-use super::{known_tools, ToolPolicy, NAVIGATE, PARENT_ONLY, STATUS_SELF, STATUS_TOOL};
+use super::{known_tools, ToolPolicy, NAVIGATE, PARENT_ONLY, STATUS_SELF, STATUS_TOOL, TOOL_NAMES};
 
 pub(super) fn is_known_tool(name: &str) -> bool {
     TOOL_NAMES.contains(&name) || name == NAVIGATE

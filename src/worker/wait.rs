@@ -38,14 +38,11 @@ impl Default for WaitRequest {
     }
 }
 
-/// The structured result of a wait that produced a report. This is
-/// the one shape both callers consume — the CLI (`worker wait`) and
-/// the MCP `wait_workers` tool are the only callers — so the
-/// completion verdict is decided here, once, instead of each surface
-/// re-deriving it from the report text (the CLI used to parse
+/// The structured result of a wait that produced a report. The
+/// completion verdict is decided here, once, instead of each caller
+/// re-deriving it from the report text (`mx worker wait` used to parse
 /// `pending:` out of the string and compare elapsed time with the
-/// timeout; the MCP surface did not check at all and reported a
-/// timeout as success).
+/// timeout).
 ///
 /// `timed_out` is set only when the deadline was reached with work
 /// still unfinished *and unsettled*: a worker the idle rule settled,
@@ -101,16 +98,13 @@ pub(crate) struct WaitOutcome {
 }
 
 impl WaitOutcome {
-    /// The structured form served as MCP `structuredContent`: the buckets
-    /// above by name, `statuses` as a `name -> status_label` object, and
-    /// the two verdict words. Purely additive beside `report` -- the text
-    /// is unchanged and serialising it is the MCP surface's business.
-    /// This is the prototype's `to_json` kernel, adapted: `disappeared`,
-    /// `statuses`, `timed_out` and the CLI-coherent `complete` are added,
-    /// and an optional already-built `next_action` object (raw JSON) is
-    /// inserted verbatim when `Some`. Building that object is the
-    /// caller's job: which tool may be suggested depends on the MCP
-    /// caller's policy, which this layer does not know.
+    /// The structured form: the buckets above by name, `statuses` as a
+    /// `name -> status_label` object, and the two verdict words. Purely
+    /// additive beside `report`, whose text is unchanged. An optional
+    /// already-built `next_action` object (raw JSON) is inserted verbatim
+    /// when `Some`; building it is the caller's job, because which command
+    /// may be suggested depends on the caller's policy, which this layer
+    /// does not know.
     pub(crate) fn to_json_with(&self, next_action: Option<&str>) -> String {
         let list = |items: &[String]| {
             items
@@ -151,12 +145,11 @@ impl WaitOutcome {
     }
 }
 
-/// Wait for workers to finish. Shared by the MCP tool and `mx worker wait`,
-/// so both surfaces behave identically.
+/// Wait for workers to finish, for `mx worker wait`.
 pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, String> {
     use std::collections::{HashMap, HashSet};
     let timeout = request.timeout_secs.clamp(1, 120);
-    // An empty list means "all workers", matching the CLI and the tool schema.
+    // An empty list means "all workers".
     let names = request.names.clone().filter(|n| !n.is_empty());
     // A scoped wait: the selector resolves on every iteration, so a member
     // spawned while we wait is picked up rather than silently ignored.

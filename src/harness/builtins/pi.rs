@@ -1,17 +1,16 @@
 //! Pi launches as a plain CLI: the brief rides in argv ahead of the task
 //! (`brief_args`), the task itself is the positional `prompt`.
 //!
-//! mx has no MCP support, so there is no project `.pi/mcp.json` to merge and no
-//! `-e` extension to load: per-worker wiring is gone, `wiring_path` is `None`,
-//! and `mx install pi` writes nothing but the project instructions block in
-//! `AGENTS.md`, which Pi reads on its own.
+//! A worker is controlled through the mx CLI only: there is no `.pi/` wiring to
+//! write and no `-e` extension to load, and `mx install pi` writes nothing but
+//! the project instructions block in `AGENTS.md`, which Pi reads on its own.
 //!
 //! Everything Pi-specific lives here: the launch spec and the `mx install`
 //! driver.
 use std::path::{Path, PathBuf};
 
+use crate::config::instructions::install_result;
 use crate::harness::ctx::HarnessDriver;
-use crate::mcpconfig::install::install_result;
 
 use super::{Builtin, HarnessSpec};
 
@@ -40,7 +39,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &[],
     driver: &Driver,
-    wiring_path: None,
 };
 
 struct Driver;

@@ -193,7 +193,7 @@ pub(crate) fn acquire_pane_send_lock(
 
 /// Send a prompt to a worker and mark it running, as one locked sequence.
 ///
-/// Both the CLI `send` and the MCP message tools call this: doing
+/// `mx worker send` and `mx worker broadcast` both call this: doing
 /// `find` + `send_text` + `save` by hand could resurrect a record that a
 /// concurrent kill removed in between. `from` names the sender (empty for an
 /// unattributed caller) so the message log tells children apart.
@@ -300,9 +300,9 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     // retype: retyping would duplicate the message when the guess is wrong.
     // Its result is propagated, not only logged: still parked after the
     // recovery Enter means delivery is not confirmed, so this `Err`
-    // reaches the caller (CLI exit, MCP `isError`, broadcast failure
-    // list) before the status save or message-log append below can
-    // claim the send landed. The text may remain in the composer.
+    // reaches the caller (CLI exit, broadcast failure list) before the
+    // status save or message-log append below can claim the send landed.
+    // The text may remain in the composer.
     confirm_submitted_pane(&target, &located.pane_id, &session, &text)?;
     // Post-send verify: the incarnation that received the text is
     // still the pane on the server. A respawn during the typing

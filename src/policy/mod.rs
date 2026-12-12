@@ -40,11 +40,26 @@ pub(crate) use tool_for_command::tool_for_command;
 
 use std::collections::BTreeSet;
 
-use crate::mcpconfig::TOOL_NAMES;
+/// Capability names accepted by `--mx-tools`, in canonical order. They name the
+/// CLI verbs a policy grants ([`tool_for_command`] is the map), so a name here
+/// is a verb a restricted worker may run rather than a tool a server serves.
+pub(crate) const TOOL_NAMES: &[&str] = &[
+    "spawn_worker",
+    "spawn_team",
+    "wait_workers",
+    "list_workers",
+    "list_models",
+    "read_worker",
+    "message_worker",
+    "message_parent",
+    "message_children",
+    "message_objective",
+    "set_worker_status",
+];
 
-/// Names accepted by `--mx-tools` in canonical order. `TOOL_NAMES` stays the
-/// ten MCP tools so `tools/list` and per-harness wiring do not advertise a
-/// tool the server cannot serve.
+/// Every name `--mx-tools` accepts: the capabilities above plus the two
+/// policy-only names ([`NAVIGATE`] and the `set_worker_status` variants
+/// handled by [`parse`]).
 pub(crate) fn known_tools() -> Vec<&'static str> {
     TOOL_NAMES
         .iter()
@@ -332,12 +347,12 @@ mod tests {
     }
 
     #[test]
-    fn navigate_is_a_policy_name_but_not_an_mcp_tool() {
+    fn navigate_is_a_policy_name_but_not_a_tool_capability() {
         let policy = ToolPolicy::parse("set_worker_status,navigate").unwrap();
         assert!(policy.allows(NAVIGATE));
         assert_eq!(policy.names(), vec!["set_worker_status", "navigate"]);
         assert_eq!(policy.spec(), "set_worker_status,navigate");
-        assert!(!crate::mcpconfig::TOOL_NAMES.contains(&NAVIGATE));
+        assert!(!TOOL_NAMES.contains(&NAVIGATE));
     }
 
     #[test]

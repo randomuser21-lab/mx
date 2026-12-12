@@ -1,5 +1,6 @@
 mod brief;
 mod build;
+pub(crate) mod instructions;
 mod parse;
 mod spec;
 mod value;
@@ -8,6 +9,7 @@ pub(crate) use brief::{brief, default_config_text, orchestrator_instructions};
 pub(crate) use build::expand;
 #[cfg(test)]
 pub(crate) use value::unquote;
+pub(crate) use value::toml_string;
 
 use self::parse::parse_file;
 use self::spec::builtin_harnesses;
@@ -444,7 +446,10 @@ pub struct Vars<'a> {
     /// `model_args` only; `{model}` in other templates stays literal so a
     /// task text can never leak the model name.
     pub model: &'a str,
-    pub mcp_args: &'a [String],
+    /// Session-scoped arguments the spawn plan contributes (`--profile` for
+    /// Codex, `--session-dir` for OMP): placed before the brief and the
+    /// prompt, never inside the harness's configured `args`.
+    pub plan_args: &'a [String],
     /// User home directory, for the `{home}` placeholder.
     pub home: &'a str,
     /// Effective uid, for the `{uid}` placeholder.

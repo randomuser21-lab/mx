@@ -1,13 +1,13 @@
 //! `OpenCode`: the launch spec and the driver.
 //!
-//! mx registers no MCP server and writes no MCP configuration for `OpenCode`:
-//! a worker is controlled through the CLI only. What remains here is the
-//! launch spec (`--prompt`/`--session`, which keep the task out of the TUI
-//! composer), the login check, and the `mx install` hook.
+//! A worker is controlled through the mx CLI only and mx writes no
+//! configuration for `OpenCode`. What lives here is the launch spec
+//! (`--prompt`/`--session`, which keep the task out of the TUI composer), the
+//! login check, and the `mx install` hook.
 use std::path::{Path, PathBuf};
 
+use crate::config::instructions::install_result;
 use crate::harness::ctx::{HarnessDriver, LoginCheck};
-use crate::mcpconfig::install::install_result;
 
 use super::{Builtin, HarnessSpec};
 
@@ -59,28 +59,13 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &["open-code", "open_code"],
     driver: &Driver,
-    wiring_path: None,
 };
-
-/// The project locations `OpenCode` loads configuration from. mx writes
-/// neither of them any more, so this is a doctor probe surface only, kept
-/// until the doctor wiring check goes away with the rest of the MCP support.
-pub(crate) fn wiring_paths(root: &Path) -> (&'static str, Vec<PathBuf>) {
-    (
-        "project",
-        vec![
-            root.join("opencode.json"),
-            root.join(OPENCODE_PROJECT_CONFIG),
-        ],
-    )
-}
 
 struct Driver;
 
 impl HarnessDriver for Driver {
     fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        // The project instruction block and nothing else: `OpenCode` gets no
-        // server entry, so a worker exposes no mx tools.
+        // The project instruction block and nothing else.
         install_result(root, vec![], "AGENTS.md")
     }
 
@@ -109,6 +94,3 @@ pub(crate) fn opencode_config_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".config"));
     base.join("opencode")
 }
-
-/// The project config `OpenCode` loads with the highest precedence.
-const OPENCODE_PROJECT_CONFIG: &str = ".opencode/opencode.json";

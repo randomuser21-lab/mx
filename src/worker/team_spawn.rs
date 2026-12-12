@@ -215,9 +215,8 @@ pub(crate) fn spawn_team(
                 cfg.general.max_depth
             ));
         }
-        // MCP removed: `--mx-tools` is accepted by the CLI and changes
-        // nothing here, so a member is no longer validated against a policy
-        // its parent allows.
+        // `--mx-tools` is accepted by the CLI and changes nothing here, so a
+        // member is no longer validated against a policy its parent allows.
     }
     drop(lock);
     let mut launch = TeamSpawned::default();

@@ -2,16 +2,16 @@
 //! refuses anything but its documented flags, so mx types the task into its TUI
 //! after the pane paints (`TaskDelivery::Keys`).
 //!
-//! mx has no MCP support: there is no `.pi/mcp.json` to merge, no project trust
-//! entry to write for one, and `wiring_path` is `None`. `mx install freepi`
-//! writes only the project instructions block in `AGENTS.md`.
+//! A worker is controlled through the mx CLI only: there is no `.pi/` wiring to
+//! merge and no project trust entry to write. `mx install freepi` writes only
+//! the project instructions block in `AGENTS.md`.
 //!
 //! Everything free-pi-specific lives here: the launch spec and the driver (task
 //! delivery, `mx install`, login check).
 use std::path::PathBuf;
 
+use crate::config::instructions::install_result;
 use crate::harness::ctx::{HarnessDriver, LoginCheck, TaskDelivery};
-use crate::mcpconfig::install::install_result;
 
 use super::{Builtin, HarnessSpec};
 
@@ -40,7 +40,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &["free-pi", "free_pi"],
     driver: &Driver,
-    wiring_path: None,
 };
 
 struct Driver;

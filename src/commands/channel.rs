@@ -35,12 +35,11 @@ fn inbox_caller(root: &Path) -> Option<String> {
 /// before this one did. `None` means unrestricted.
 ///
 /// One helper for the three channel readers - `mx worker inbox`, `mx worker
-/// messages` and the MCP `read_worker` tool - so the CLI and the tool cannot
-/// disagree about which workers a caller may read. The caller is a parameter
-/// rather than something this reads from the environment: the MCP server is
-/// started with `--self` precisely because a harness need not forward the
-/// worker environment to it, so an env-only helper would silently stop
-/// scoping the tool.
+/// messages` and `mx worker capture` - so they cannot disagree about which
+/// workers a caller may read. The caller is a parameter rather than something
+/// this reads from the environment: `MX_PARENT` is exported by mx and can be
+/// stale or scrubbed, so an env-only helper would silently stop scoping the
+/// read.
 ///
 /// The registry is listed here because the scope needs its size to bound the
 /// walk: `worker::subtree` follows parent links one hop at a time and a broken
@@ -425,9 +424,8 @@ pub(crate) fn cmd_messages(root: &Path, args: &[String]) -> Result<i32, String> 
     cmd_channel(Channel::Messages, root, args)
 }
 
-/// `mx worker broadcast`: one message to every live worker of a scope, with
-/// the same exclusion rule as the MCP tool (the caller and its ancestors are
-/// never targets) and the same report.
+/// `mx worker broadcast`: one message to every live worker of a scope,
+/// excluding the caller and its ancestors.
 pub(crate) fn cmd_broadcast(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut objective: Option<String> = None;
     let mut parent: Option<String> = None;

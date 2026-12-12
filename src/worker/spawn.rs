@@ -93,10 +93,10 @@ pub(crate) fn spawn_with_existing(
     // tracking and resume for every alias.
     let kind = crate::harness::from_name(&harness.name);
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, request, name, existing)?;
-    // MCP removed: no tool policy is derived from the request any more. The
-    // type survives in `build_brief`, `HarnessCtx`, `build_envs` and
-    // `build_record`, whose signatures belong to the config/harness zones; the
-    // record therefore always carries `mx_tools: None`.
+    // No tool policy is derived from the request any more. The type survives
+    // in `build_brief`, `HarnessCtx`, `build_envs` and `build_record`, whose
+    // signatures belong to the config/harness zones; the record therefore
+    // always carries `mx_tools: None`.
     let mx_tools = crate::policy::ToolPolicy::all();
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
     // A missing objective document is not a spawn failure (the brief says

@@ -29,8 +29,8 @@ impl Tmux {
     /// (`worker/spawn.rs`, `worker/team_spawn.rs`): a failed probe there must
     /// not be read as "name taken", and `new-session` right after it surfaces
     /// the real transport or duplicate-session error. The capture/read guards
-    /// (`commands/capture.rs`, `commands/lifecycle.rs` `back`, `mcp/tools.rs`
-    /// `read_worker`) are outside this module's perimeter and are not migrated
+    /// (`commands/capture.rs`, `commands/lifecycle.rs` `back`) are outside this
+    /// module's perimeter and are not migrated
     /// yet: their refusal decision is unchanged by a transport failure, only
     /// the diagnostic text is less precise. Every decision where mistaking a
     /// dead server for an absent session changes the outcome - kill, restart,

@@ -93,8 +93,8 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
 /// `mx worker list`, so a `message_children`-only policy does not need the
 /// broader `list_workers` capability.
 ///
-/// The walk is `worker::subtree`, the same one the MCP `message_children` tool
-/// uses, so both surfaces answer identically at every depth.
+/// The walk is `worker::subtree`, so `mx worker children` answers the same at
+/// every depth as the rest of the tree commands.
 pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
     let mut json = false;
     let mut depth: u64 = 1;

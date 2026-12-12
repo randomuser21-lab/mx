@@ -1,9 +1,9 @@
-//! `mx install`, `mx mcp install`, `mx init` and `mx config`: the wiring and
-//! configuration surfaces. The setup itself goes through `mcpconfig`; these
-//! commands own the CLI shape and the advice.
+//! `mx install`, `mx init` and `mx config`: the installation and configuration
+//! surfaces. The per-harness work lives with the harness (`mx install` writes
+//! the project instructions block there); these commands own the CLI shape and
+//! the advice.
 
 use crate::config::{self, Config};
-use crate::mcpconfig;
 use crate::util::{self, ensure_dir, project_config_path, project_state_dir, which};
 use std::fs;
 use std::path::Path;
@@ -28,7 +28,7 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
             crate::harness::builtin_names()
         ));
     }
-    match mcpconfig::install_into_harness(root, harness.as_str()) {
+    match crate::harness::install(root, harness.as_str()) {
         Ok(files) => {
             println!(
                 "{} integration installed for {}",
@@ -41,85 +41,14 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
                     util::display_safe(&file.display().to_string(), false)
                 );
             }
-            match crate::harness::from_name(harness).as_str() {
-                "codex" => println!("  restart codex, then check with `codex mcp list`"),
-                "claude" => println!("  restart claude in this project, then check with `/mcp`"),
-                "pi" => println!("  restart pi in this project, then check with `pi mcp list`"),
-                "freepi" => println!(
-                    "  restart free-pi in this project, then check with `/mcp` (the project is trusted)"
-                ),
-                "opencode" => println!(
-                    "  restart opencode in this project, then check with `opencode mcp list`"
-                ),
-                "unharnessed" => println!(
-                    "  restart unharnessed in this project, then check with `unharnessed mcp list`"
-                ),
-                _ => println!(
-                    "  restart {} in this project, then check its MCP server list",
-                    util::display_safe(harness, false)
-                ),
-            }
+            println!(
+                "  restart {} in this project to pick up the instructions",
+                util::display_safe(harness, false)
+            );
             Ok(0)
         }
         Err(e) => Err(e),
     }
-}
-
-/// `mx mcp install`: explicit setup of every enabled harness.
-pub(crate) fn cmd_mcp_install(root: &Path, cfg: &Config) -> Result<i32, String> {
-    let mut failed = 0;
-    for h in cfg.enabled_harnesses() {
-        let name = util::display_safe(&h.name, false);
-        // A missing binary is checked before the setup runs: a setup writes
-        // real files, so deciding
-        // afterwards would still leave a user-level file behind for a harness
-        // that cannot run.
-        let result = match crate::worker::harness_binary(h, root) {
-            Some(bin) if util::which(&bin).is_none() => Err(format!(
-                "binary `{}` is not on PATH (skipped)",
-                util::display_safe(&bin, false)
-            )),
-            _ => crate::mcpconfig::setup_in(
-                root,
-                &h.name,
-                "",
-                "",
-                root,
-                "",
-                &crate::policy::ToolPolicy::all(),
-            ),
-        };
-        match result {
-            Ok(setup) if setup.args.is_empty() && setup.files.is_empty() => {
-                println!("mcp         {name:<8} not supported yet");
-            }
-            Ok(setup) => println!(
-                "mcp         {:<8} ready{} ({} file(s))",
-                name,
-                if setup.args.is_empty() {
-                    " via project config"
-                } else {
-                    " via launch args"
-                },
-                setup.files.len()
-            ),
-            Err(e) if e.ends_with("(skipped)") => {
-                println!("mcp         {name:<8} missing (skipped)");
-            }
-            Err(e) => {
-                println!(
-                    "mcp         {:<8} failed: {}",
-                    name,
-                    util::display_safe(&e, false)
-                );
-                failed += 1;
-            }
-        }
-    }
-    if failed > 0 {
-        return Err(format!("{failed} harness(es) could not be configured"));
-    }
-    Ok(0)
 }
 
 pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
@@ -242,8 +171,8 @@ pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> i32 {
     for h in &cfg.harnesses {
         let mark = if !h.enabled {
             "disabled"
-        // Same resolution as `doctor` and `mx mcp install`: the whole
-        // command, expanded with the spawn's machine Vars, as one executable.
+        // Same resolution as `doctor`: the whole command, expanded with the
+        // spawn's machine Vars, as one executable.
         } else if crate::worker::harness_binary(h, root).is_some_and(|bin| which(&bin).is_some()) {
             "ok"
         } else {

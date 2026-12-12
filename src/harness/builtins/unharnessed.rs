@@ -1,13 +1,13 @@
 //! Unharnessed: the launch spec and the driver.
 //!
-//! mx registers no MCP server and writes no `.unharnessed/settings.json`
-//! wiring: a worker is controlled through the CLI only. What remains here is
-//! the launch spec, the per-worker session directory the spawn plan creates,
-//! the login check and the `mx install` hook.
+//! A worker is controlled through the mx CLI only and mx writes no
+//! `.unharnessed/settings.json`. What lives here is the launch spec, the
+//! per-worker session directory the spawn plan creates, the login check and the
+//! `mx install` hook.
 use std::path::{Path, PathBuf};
 
+use crate::config::instructions::install_result;
 use crate::harness::ctx::{HarnessCtx, HarnessDriver, LoginCheck, SpawnPlan};
-use crate::mcpconfig::install::install_result;
 
 use super::{Builtin, HarnessSpec};
 
@@ -42,7 +42,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &["un-harnessed", "un_harnessed"],
     driver: &Driver,
-    wiring_path: None,
 };
 
 /// Directory holding one worker's Unharnessed conversations, keyed by its tmux
@@ -75,8 +74,7 @@ impl HarnessDriver for Driver {
     }
 
     fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        // The project instruction block and nothing else: no server entry is
-        // written, so a worker exposes no mx tools.
+        // The project instruction block and nothing else.
         install_result(root, vec![], "AGENTS.md")
     }
 

@@ -25,14 +25,13 @@
 //!   the status line (`… · /model to change · …`). `model_args`, `models` and
 //!   `models_command` stay empty, so `mx worker spawn --model` is refused for
 //!   this harness instead of silently dropped.
-//! * **No MCP wiring, and no `--trust-agents`.** mx supports no MCP server, so
-//!   nothing writes `.agents/mcp.json` any more and the launch no longer needs
-//!   `--trust-agents` ("Load this repository's .agents files and mcp.json
+//! * **No `--trust-agents`.** mx writes nothing into `.agents/`, so the launch
+//!   does not need it ("Load this repository's .agents files and mcp.json
 //!   without asking (for CI)"). Proven that the TUI still comes up without it:
 //!   `script -qec "freebuff --cwd /tmp/fbprobe" /tmp/fbprobe/out.log` in a
 //!   repository with no `.agents/` paints the banner, the model status line and
 //!   the `Enter a coding task or / for commands` composer. (A repository whose
-//!   own `.agents/mcp.json` already exists still asks for trust; that is the
+//!   own `.agents/` files already exist still asks for trust; that is the
 //!   user's file, and freebuff's prompt for it is not something mx answers.)
 //! * **Login marker** is `<config dir>/credentials.json`, where the config dir
 //!   is `$FREEBUFF_CONFIG_DIR` when set and `~/.config/manicode` otherwise. It
@@ -48,8 +47,8 @@
 //! (`multiline_keys`) stands.
 use std::path::{Path, PathBuf};
 
+use crate::config::instructions::install_result;
 use crate::harness::ctx::{HarnessDriver, LoginCheck, TaskDelivery};
-use crate::mcpconfig::install::install_result;
 
 use super::{Builtin, HarnessSpec};
 
@@ -77,7 +76,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &["freebuff-cli"],
     driver: &Driver,
-    wiring_path: None,
 };
 
 struct Driver;

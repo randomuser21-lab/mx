@@ -43,7 +43,7 @@ pub(crate) fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Res
         // `Some("")` is an explicit root: the environment the approver runs
         // in must not reparent the worker to whoever typed the command.
         parent: Some(pending.parent.to_string()),
-        // MCP removed: an approved worker inherits no policy from the request.
+        // An approved worker inherits no policy from the request.
         mx_tools: None,
         objective: pending.objective.to_string(),
         model: pending.model.to_string(),

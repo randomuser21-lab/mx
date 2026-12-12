@@ -254,8 +254,8 @@ Usage:
   mx doctor
 
 Prints the checks, then exits 0 when everything is ready. Warnings — a
-signed-out login, unwired MCP, a stale Codex binary, an old tmux — are reported
-and still leave the exit status at 0. Problems are not: a missing tmux or a
+signed-out login, an old tmux, a Codex launched with an approval prompt — are
+reported and still leave the exit status at 0. Problems are not: a missing tmux or a
 missing default-harness binary makes it fail, after printing the report, with
 exit code 1 and N problem(s) found. A config that does not parse fails earlier
 with the configuration error and no report.
@@ -1431,7 +1431,7 @@ mod tests {
             (
                 "capability_cli_lines",
                 Box::leak(
-                    crate::mcpconfig::capabilities::capability_cli_lines()
+                    crate::config::instructions::capability_cli_lines()
                         .join("\n")
                         .into_boxed_str(),
                 ),
@@ -1730,7 +1730,7 @@ mod tests {
             root: "/tmp/project",
             brief: "",
             model: "",
-            mcp_args: &[],
+            plan_args: &[],
             home: "/home/user",
             uid: "1000",
             runtime: "/run/user/1000",

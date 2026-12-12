@@ -15,9 +15,9 @@ type RefreshFull = (
 );
 
 /// Recompute statuses from tmux snapshots and, when a config is given, the
-/// Prime daemon roster. The CLI, the dashboard and the MCP server all call
-/// this, so the same record does not read "running" on one surface and
-/// "exited" on another.
+/// Prime daemon roster. The CLI, the dashboard and the feed all call this, so
+/// the same record does not read "running" on one surface and "exited" on
+/// another.
 pub(crate) fn refresh_statuses(
     root: &Path,
     cfg: Option<&Config>,

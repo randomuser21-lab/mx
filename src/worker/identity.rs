@@ -483,9 +483,9 @@ pub(crate) fn controlling_tty() -> Option<String> {
 /// verbatim, and falling back to the environment there turned a root record
 /// into a child of the restoring worker, creating a cycle. Only an absent
 /// parent means "infer it from the environment". That inference is legacy
-/// plumbing for the internal restart/restore paths: the spawn surfaces
-/// (CLI single/team, MCP) pass `Some(caller.spawn_parent(..))` instead, so
-/// the environment alone no longer decides a new worker's parent (ID-01/02).
+/// plumbing for the internal restart/restore paths: the spawn surfaces (CLI
+/// single and team) pass `Some(caller.spawn_parent(..))` instead, so the
+/// environment alone no longer decides a new worker's parent (ID-01/02).
 pub(crate) fn infer_parent(requested: Option<&str>) -> String {
     match requested {
         Some(p) => p.trim().to_string(),

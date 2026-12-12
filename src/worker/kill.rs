@@ -218,14 +218,13 @@ fn kill_impl(
             // No record means no worker directory and no harness: a
             // custom-directory incarnation's outbox cannot be seeded at
             // EOF here (the recorded path does exactly that), but the
-            // name-keyed channel state and both per-worker MCP files can
-            // still be purged by their derived names -- each is a no-op
-            // when absent and neither touches shared wiring (LC-07/LC-10
-            // limits).
+            // name-keyed channel state and the per-worker Codex trust
+            // profile can still be purged by their derived names -- each
+            // is a no-op when absent and neither touches the user's shared
+            // config (LC-07/LC-10 limits).
             crate::inbox::remove_cursor(root, name)?;
             crate::messages::forget(root, name)?;
             crate::harness::builtins::codex::purge_codex_profile(root, name)?;
-            crate::harness::builtins::claude::purge_claude_mcp_config(root, name)?;
             set_approval_deadline(root, name, None)?;
             crate::registry::remove(root, name)?;
             return Ok(());
@@ -367,13 +366,13 @@ fn remove_status_channel(root: &Path, name: &str, forget: bool) -> Result<(), St
 /// the registry lock.
 ///
 /// Order is retry-shaped: the incarnation bound (cursor seeded at the
-/// outbox EOF, LC-07) and the per-worker MCP purge (LC-10) run *before*
+/// outbox EOF, LC-07) and the per-worker file purge (LC-10) run *before*
 /// the record is removed,
 /// so a failure there propagates with the record still present to retry
 /// from instead of stranding a live session behind a removed record.
 fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
     Cursor::forget_incarnation(root, worker)?;
-    purge_per_worker_mcp_files(root, worker)?;
+    purge_per_worker_files(root, worker)?;
     // No record survives to be pending again, and a same-name successor
     // must not inherit this incarnation's approval deadline (LC-08).
     // Cleared before the record is removed so a failure propagates with
@@ -391,16 +390,13 @@ fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
     Ok(())
 }
 
-/// Purge exactly the MCP files created for this one worker (LC-10): the
-/// Codex profile layer and the Claude per-worker json, each derived from
-/// worker + root. Shared wiring (`~/.codex/config.toml`, project
-/// `.mcp.json`) is never named here, let alone removed.
-fn purge_per_worker_mcp_files(root: &Path, worker: &Worker) -> Result<(), String> {
-    let kind = crate::harness::from_name(&worker.harness);
-    if kind.is_codex() {
+/// Purge exactly the per-worker files mx created for this one worker
+/// (LC-10): the Codex trust profile layer, derived from worker + root. The
+/// user's shared `~/.codex/config.toml` is never named here, let alone
+/// removed.
+fn purge_per_worker_files(root: &Path, worker: &Worker) -> Result<(), String> {
+    if crate::harness::from_name(&worker.harness).is_codex() {
         crate::harness::builtins::codex::purge_codex_profile(root, &worker.name)?;
-    } else if kind.as_str() == "claude" {
-        crate::harness::builtins::claude::purge_claude_mcp_config(root, &worker.name)?;
     }
     Ok(())
 }

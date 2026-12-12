@@ -1,15 +1,12 @@
 //! Claude Code: the launch spec and the driver.
 //!
-//! mx registers no MCP server and installs no MCP wiring: a worker is
-//! controlled through the CLI only. What remains here is the launch spec
-//! (`claude` argv, brief, model aliases), the `mx install` hook, which writes
-//! the project instruction block and nothing else, and the purge of the
-//! per-worker wiring file an older mx left behind.
+//! A worker is controlled through the mx CLI only. What lives here is the
+//! launch spec (`claude` argv, brief, model aliases) and the `mx install` hook,
+//! which writes the project instruction block and nothing else.
 use std::path::{Path, PathBuf};
 
+use crate::config::instructions::install_result;
 use crate::harness::ctx::HarnessDriver;
-use crate::mcpconfig::install::install_result;
-use crate::util::display_safe;
 
 use super::{Builtin, HarnessSpec};
 
@@ -35,81 +32,27 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &[],
     driver: &Driver,
-    wiring_path: None,
 };
 
 struct Driver;
 
 impl HarnessDriver for Driver {
     fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        // Claude Code reads CLAUDE.md as its project memory file. No MCP
-        // entry is written anywhere: the worker exposes no mx tools.
+        // Claude Code reads CLAUDE.md as its project memory file.
         install_result(root, vec![], "CLAUDE.md")
-    }
-}
-
-/// The per-worker Claude Code MCP file a pre-removal mx wrote for `worker`
-/// under `root`: `<state>/mcp/claude-<slug>.json`. One derivation for the
-/// purger, so forget removes exactly the file an older spawn created, never a
-/// neighbour.
-fn claude_mcp_file(root: &Path, worker: &str) -> PathBuf {
-    crate::util::project_state_dir(root).join("mcp").join(format!(
-        "claude-{}.json",
-        crate::util::slugify(&crate::mcpconfig::session_key(worker, root))
-    ))
-}
-
-/// Remove the per-worker Claude MCP json an older mx wrote for this worker
-/// under this root (LC-10).
-///
-/// mx writes no MCP wiring any more, but a file left by an upgraded binary
-/// must still disappear on forget. Ownership is the derived filename alone: it
-/// embeds the worker/root session key, so it can only be the file mx wrote for
-/// this incarnation. A missing file is already the purged state; any other
-/// removal failure is propagated so a forget never reports success over a
-/// surviving file.
-pub(crate) fn purge_claude_mcp_config(root: &Path, worker: &str) -> Result<(), String> {
-    let file = claude_mcp_file(root, worker);
-    match std::fs::remove_file(&file) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
-            "cannot remove {}: {}",
-            display_safe(&file.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::purge_claude_mcp_config;
-
     #[test]
-    fn purge_claude_mcp_config_removes_only_the_per_worker_file() {
-        let root = crate::util::TempRoot::new("mcpcl-purge");
-        let file = super::claude_mcp_file(&root, "reviewer");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "{\"mcpServers\":{}}").unwrap();
-        assert!(file.is_file(), "the fixture must exist");
-        // Shared project wiring in the same root must survive the purge.
-        let shared = root.join(".mcp.json");
-        std::fs::write(&shared, "{\"mcpServers\":{}}").unwrap();
-        purge_claude_mcp_config(&root, "reviewer").unwrap();
-        assert!(!file.exists(), "the per-worker json survived the purge");
-        assert!(shared.is_file(), "shared .mcp.json was purged");
-        // Idempotent: a second forget of the same name is already clean.
-        purge_claude_mcp_config(&root, "reviewer").unwrap();
-    }
-
-    #[test]
-    fn install_claude_writes_instructions_and_no_mcp_entry() {
-        let root = crate::util::TempRoot::new("cl-mcp-none");
-        crate::mcpconfig::install::install_into_harness(&root, "claude").unwrap();
+    fn install_claude_writes_the_instructions_block_only() {
+        let root = crate::util::TempRoot::new("cl-install");
+        crate::harness::install(&root, "claude").unwrap();
         assert!(root.join("CLAUDE.md").exists());
         assert!(
             !root.join(".mcp.json").exists(),
-            "install must not write MCP wiring"
+            "install must write nothing but the instructions block"
         );
     }
 }
