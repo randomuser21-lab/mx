@@ -1,9 +1,12 @@
 use super::PaneInfo;
 use super::Tmux;
-use super::run::stderr_of;
+use super::run::{stderr_of, tmux_error};
 
 impl Tmux {
     pub(crate) fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
+        if let Err(e) = Tmux::checked_session_name(session) {
+            return Err(e);
+        }
         // capture-pane addresses a pane, so target the session's active pane.
         let target = format!("={session}:");
         self.capture_target(&target, lines)
@@ -35,18 +38,18 @@ impl Tmux {
     /// One `capture-pane` probe as text-or-error: a spawn failure and a
     /// non-zero exit (no such session, no alternate screen) are both errors
     /// for this probe, so the caller can fall back to the other screen
-    /// instead of mistaking a failed capture for an empty pane.
+    /// instead of mistaking a failed capture for an empty pane. The stdout
+    /// is the pane's raw screen: the caller renders it or matches text
+    /// against it, so it is sanitized here at the source (`*_raw` would be
+    /// the alternative contract; this keeps every caller safe by default).
     fn capture_probe(&self, args: Vec<&str>) -> Result<String, String> {
         let out = self.run(args)?;
         if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+            Ok(crate::util::sanitize_terminal_text(
+                &String::from_utf8_lossy(&out.stdout),
+            ))
         } else {
-            let err = stderr_of(&out);
-            Err(if err.is_empty() {
-                "capture-pane failed".to_string()
-            } else {
-                err
-            })
+            Err(tmux_error("capture-pane", &out))
         }
     }
 
@@ -78,8 +81,7 @@ impl Tmux {
     /// it; any other failure is an `Err`, never an empty list a caller can
     /// mistake for "no sessions exist".
     pub(crate) fn sessions_state(&self) -> Result<Vec<String>, String> {
-        let format = "#{session_name}";
-        let out = self.run(["list-sessions", "-F", format])?;
+        let out = self.run(["list-sessions", "-F", "#{session_name}"])?;
         Self::classify_sessions_probe(
             out.status.success(),
             &String::from_utf8_lossy(&out.stdout),
@@ -110,15 +112,18 @@ impl Tmux {
         }
     }
 
-    /// Boolean-listing form retained (TM-03) for the two callers outside
-    /// this module whose semantics are "error = no sessions": `doctor`'s
-    /// live-worker count (a diagnostic listing - its owner can switch it to
-    /// `sessions_state` and warn, not yet migrated) and identity's
-    /// unmanaged-session heuristic (`worker/identity.rs`), where a listing
-    /// failure must fall through to "unknown orchestrator", never guess.
-    /// Listing decisions that change outcomes use `sessions_state`.
+    /// Best-effort session listing for callers whose semantics are "error =
+    /// no sessions": a transport failure reads as an empty list on purpose.
+    /// `doctor`'s live-worker count is a diagnostic listing (its owner can
+    /// switch it to `sessions_state` and warn, not yet migrated) and
+    /// identity's unmanaged-session heuristic must fall through to "unknown
+    /// orchestrator", never guess. Listing decisions that change outcomes
+    /// use `sessions_state`.
     pub(crate) fn sessions(&self) -> Vec<String> {
-        self.sessions_state().unwrap_or_default()
+        self.sessions_state().unwrap_or_else(|e| {
+            crate::log::warning("tmux", &format!("listing sessions failed: {e}"));
+            Vec::new()
+        })
     }
 
     /// Pane snapshot with transport failures preserved. Collapsing a missing
@@ -126,9 +131,16 @@ impl Tmux {
     /// live workers as exited.
     ///
     /// The liveness columns ride along in the same format string rather than
-    /// costing a second `list-panes` per refresh.
+    /// costing a second `list-panes` per refresh. Columns, tab-separated, in
+    /// order: `#{session_name}`, `#{pane_dead}`, `#{pane_current_command}`,
+    /// `#{window_activity}`, `#{pane_id}` (the pane's stable `%N`, empty
+    /// when a tmux does not answer it). Parsing is positional and defensive:
+    /// a missing trailing column degrades to its default, and the pane id
+    /// keys the caller's per-incarnation bookkeeping. Names and commands
+    /// come from tmux and can carry anything, so the pane_id and the
+    /// command are sanitized here, at the source.
     pub(crate) fn panes_state(&self) -> Result<Vec<(String, PaneInfo)>, String> {
-        let format = "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{window_activity}";
+        let format = "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{window_activity}\t#{pane_id}";
         let out = self.run(["list-panes", "-a", "-F", format])?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
@@ -150,19 +162,20 @@ impl Tmux {
             if session.is_empty() {
                 continue;
             }
+            let dead = columns.next().is_some_and(|s| s.trim() == "1");
+            let command = columns.next().unwrap_or("");
+            let activity = columns
+                .next()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            let pane_id = columns.next().unwrap_or("").trim();
             panes.push((
                 session.to_string(),
                 PaneInfo {
-                    // This sweep's format carries no `pane_id` column, so
-                    // the id stays empty here; `locate_pane` is the query
-                    // that fills it.
-                    pane_id: String::new(),
-                    dead: columns.next().is_some_and(|s| s.trim() == "1"),
-                    command: columns.next().unwrap_or("").to_string(),
-                    activity: columns
-                        .next()
-                        .and_then(|s| s.trim().parse().ok())
-                        .unwrap_or(0),
+                    pane_id: crate::util::display_safe(pane_id, false),
+                    dead,
+                    command: crate::util::display_safe(command, false),
+                    activity,
                 },
             ));
         }
@@ -185,19 +198,15 @@ impl Tmux {
     /// dead (the fake's absent sentinel is `%0` with `dead=1`; a real
     /// `%0` with `dead=0` is a live first pane and is accepted).
     pub(crate) fn locate_pane(&self, session: &str) -> Result<PaneInfo, String> {
+        Tmux::checked_session_name(session)?;
         let target = format!("={session}:");
         let out = self.run(["list-panes", "-t", &target, "-F", "#{pane_id}\t#{pane_dead}"])?;
         if !out.status.success() {
-            let err = stderr_of(&out);
-            return Err(if err.is_empty() {
-                format!(
-                    "cannot locate the pane of session `{}`",
-                    crate::util::display_safe(session, false)
-                )
-            } else {
-                err
-            });
+            return Err(tmux_error("list-panes", &out));
         }
+        // Split on the raw tabs first: sanitize_terminal_text would turn them
+        // into spaces and hide the columns. Each field is sanitized in the
+        // parser instead.
         let stdout = String::from_utf8_lossy(&out.stdout);
         match Self::parse_pane_locator(&stdout) {
             Some(pane) if !pane.dead => Ok(pane),
@@ -233,7 +242,9 @@ impl Tmux {
     /// Parse one targeted `#{pane_id}\t#{pane_dead}` listing: the
     /// first line whose first column is a `%N` pane id. `dead` rides
     /// along so the caller can refuse a dead pane instead of typing
-    /// into a corpse; `None` when no line parses.
+    /// into a corpse. `None` when no line parses - including the empty
+    /// answer, which the caller reports as an unknown state rather than
+    /// "no live pane" evidence.
     fn parse_pane_locator(stdout: &str) -> Option<PaneInfo> {
         stdout.lines().find_map(|line| {
             let mut columns = line.split('\t');
@@ -243,7 +254,7 @@ impl Tmux {
                 return None;
             }
             Some(PaneInfo {
-                pane_id: pane_id.to_string(),
+                pane_id: crate::util::display_safe(pane_id, false),
                 dead: columns.next().is_some_and(|s| s.trim() == "1"),
                 command: String::new(),
                 activity: 0,
@@ -251,38 +262,38 @@ impl Tmux {
         })
     }
 
-    /// Best-effort probe: a transport failure reads as "no current session"
-    /// on purpose. Its callers only record a return target on the pressing
-    /// session (`bind_return_key`) or feed the orchestrator-name heuristic
-    /// (`worker/identity.rs`); both degrade safely to no recording / the
-    /// next fallback when tmux cannot answer, so no `Result` variant here.
-    pub(crate) fn current_session(&self) -> Option<String> {
-        let out = self.run(["display-message", "-p", "#S"]).ok()?;
+    /// Best-effort `display-message -p FORMAT` probe: a transport failure or
+    /// an empty answer reads as "absent" on purpose. Its callers only record
+    /// a return target on the pressing session (`bind_return_key`), feed the
+    /// orchestrator-name heuristic (`worker/identity.rs`, `#S`) or pick the
+    /// client `switch_client` moves (`#{client_tty}`); all degrade safely to
+    /// no recording / the next fallback when tmux cannot answer, so no
+    /// `Result` variant here.
+    fn display_message(&self, format: &str) -> Option<String> {
+        let out = self.run(["display-message", "-p", format]).ok()?;
         if !out.status.success() {
             return None;
         }
-        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if name.is_empty() {
+        let value =
+            crate::util::display_safe(String::from_utf8_lossy(&out.stdout).trim(), false);
+        if value.is_empty() {
             None
         } else {
-            Some(name)
+            Some(value)
         }
     }
 
-    /// Best-effort probe like `current_session`: `switch_client` falls
-    /// back to switching the server's current client when this cannot be
-    /// determined, so a transport failure is "absent", not an error.
+    /// The session `display-message -p '#S'` names: the attached client's
+    /// session, or the server's most recent one without a client (that
+    /// best-effort shape is the identity heuristic's contract).
+    pub(crate) fn current_session(&self) -> Option<String> {
+        self.display_message("#S")
+    }
+
+    /// The tty of the current client, `#{client_tty}`: `switch_client`
+    /// retargets that client instead of guessing.
     pub(crate) fn current_client_tty(&self) -> Option<String> {
-        let out = self.run(["display-message", "-p", "#{client_tty}"]).ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let tty = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if tty.is_empty() {
-            None
-        } else {
-            Some(tty)
-        }
+        self.display_message("#{client_tty}")
     }
 
     /// Every pane of every session on this server as `(tty, session name)`,

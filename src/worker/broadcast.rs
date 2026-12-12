@@ -208,13 +208,25 @@ pub(crate) fn broadcast(
         }
         let socket = tmux_for(w).socket;
         if let std::collections::hash_map::Entry::Vacant(e) = live_panes.entry(socket) {
-            let listed = Tmux::new(e.key())
-                .panes_state()
-                .map_or_default(|rows| {
-                    rows.into_iter()
-                        .map(|(session, pane)| (session.into_boxed_str(), !pane.dead))
-                        .collect()
-                });
+            // A socket that cannot be listed reads as "no live pane" (the
+            // send re-checks the pane anyway), but the failure is logged:
+            // a broadcast that delivered to nobody must say why.
+            let listed = Tmux::new(e.key()).panes_state();
+            if let Err(err) = &listed {
+                crate::log::warning(
+                    "broadcast",
+                    &format!(
+                        "cannot list panes on socket `{}`: {}",
+                        display_safe(e.key(), false),
+                        display_safe(err, false)
+                    ),
+                );
+            }
+            let listed = listed.map_or_default(|rows| {
+                rows.into_iter()
+                    .map(|(session, pane)| (session.into_boxed_str(), !pane.dead))
+                    .collect()
+            });
             e.insert(listed);
         }
     }

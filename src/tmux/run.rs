@@ -13,6 +13,19 @@ pub(super) fn stderr_of(out: &Output) -> String {
     crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
 }
 
+/// The error for one failed tmux call named by its subcommand: the sanitized
+/// stderr when the server answered one, otherwise a non-empty fallback so a
+/// caller's `?` never surfaces an empty message (`Err("")` printed nothing at
+/// all, the worst diagnostic a failure can have).
+pub(super) fn tmux_error(op: &str, out: &Output) -> String {
+    let err = stderr_of(out);
+    if err.is_empty() {
+        format!("tmux {op} failed (no error reported)")
+    } else {
+        err
+    }
+}
+
 /// Read one child pipe to EOF on its own thread, so a command that writes more
 /// than the ~64 KiB pipe buffer cannot wedge itself on a full pipe. The bytes
 /// arrive on the returned channel.
@@ -49,25 +62,22 @@ fn collect(rx: &std::sync::mpsc::Receiver<Vec<u8>>, timeout: Duration) -> Vec<u8
 /// killed at the deadline; a child emitting more than a pipe buffer is read
 /// without being killed.
 pub(super) fn drive(child: std::process::Child) -> Result<Output, String> {
-    drive_until(child, TMUX_TIMEOUT)
+    drive_until(child, TMUX_TIMEOUT, "")
 }
 
 /// Drive an already-spawned child to completion within `timeout`, draining
 /// stdout and stderr concurrently while polling. A wedged server is killed at
 /// the deadline; a child emitting more than a pipe buffer is read without being
 /// killed. Split out from [`drive`] so the deadline path is testable without a
-/// 5 s wait.
-fn drive_until(mut child: std::process::Child, timeout: Duration) -> Result<Output, String> {
+/// 5 s wait. `first_arg` is the subcommand the timeout message names
+/// (`tmux capture-pane timed out after 5s`), so the operator knows which call
+/// wedged; empty when the caller spawned no argv (never in production).
+fn drive_until(mut child: std::process::Child, timeout: Duration, first_arg: &str) -> Result<Output, String> {
     let stdout_rx = spawn_reader(child.stdout.take());
     let stderr_rx = spawn_reader(child.stderr.take());
     // Bound every round-trip: a wedged server must not hang the caller
     // forever. Poll instead of a blocking `wait_with_output` so the child
     // can be killed at the deadline while the reader threads drain the pipes.
-    //
-    // A tmux subcommand normally exits within a millisecond, so the first
-    // rounds spin instead of sleeping: a flat 10 ms nap put that floor on every
-    // single call, and `worker spawn` makes seven of them. The backoff keeps the
-    // syscall rate negligible for a child that really is slow.
     let deadline = std::time::Instant::now() + timeout;
     let mut spin = 0u32;
     let status = loop {
@@ -79,7 +89,14 @@ fn drive_until(mut child: std::process::Child, timeout: Duration) -> Result<Outp
                 // dashboard), so an un-waited corpse would linger as a zombie
                 // on every timed-out call.
                 let _ = child.wait();
-                return Err(format!("tmux timed out after {}s", timeout.as_secs()));
+                return Err(if first_arg.is_empty() {
+                    format!("tmux timed out after {}s", timeout.as_secs())
+                } else {
+                    format!(
+                        "tmux {first_arg} timed out after {}s",
+                        timeout.as_secs()
+                    )
+                });
             }
             Ok(None) => {
                 // Back off instead of napping a flat 10 ms: a fast child exits
@@ -111,8 +128,8 @@ fn drive_until(mut child: std::process::Child, timeout: Duration) -> Result<Outp
     })
 }
 
-/// Parse the `major.minor` out of a `tmux -V` line such as `tmux 3.8`.
-/// `None` when the line does not carry a parseable version.
+/// `(major, minor)` out of a `tmux -V` line such as `tmux 3.8`, via the
+/// shared parser. `None` when the line carries no parseable version.
 fn parse_version(raw: &str) -> Option<(u32, u32)> {
     let (major, minor, _) = crate::util::parse_version(raw)?;
     Some((major, minor))
@@ -123,27 +140,35 @@ impl Tmux {
         self.version_string().is_some()
     }
 
-    /// The raw `-V` output, probed once per handle and cached. `None` when the
-    /// binary could not be run or answered a non-zero status, which is exactly
-    /// what `available()` reports as "no tmux".
-    fn version_string(&self) -> Option<&str> {
-        self.version
-            .get_or_init(|| {
-                self.run(["-V"])
+    /// The raw `-V` output, probed once per handle and cached *only when it
+    /// answered*: a failed probe (a server still starting, a transient spawn
+    /// failure) would otherwise be remembered forever and `available()` would
+    /// report "no tmux" for the life of the handle. `None` after a failed
+    /// probe, so the next call re-probes.
+    fn version_string(&self) -> Option<String> {
+        match self.version.get() {
+            Some(cached) => cached.clone(),
+            None => {
+                let probed = self
+                    .run(["-V"])
                     .ok()
                     .filter(|o| o.status.success())
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            })
-            .as_deref()
+                    .filter(|v| !v.is_empty());
+                if let Some(v) = &probed {
+                    let _ = self.version.set(Some(v.clone()));
+                }
+                probed
+            }
+        }
     }
 
     /// `(major, minor)` of the server, parsed once from `-V`. `None` when the
     /// version could not be read or parsed.
     pub(crate) fn version(&self) -> Option<(u32, u32)> {
-        parse_version(self.version_string()?)
+        parse_version(&self.version_string()?)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::drive;
@@ -192,8 +217,12 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let res = super::drive_until(child, std::time::Duration::from_millis(150));
+        let res = super::drive_until(child, std::time::Duration::from_millis(150), "sleep");
         assert!(res.is_err(), "the wedged child must time out");
+        assert!(
+            res.unwrap_err().contains("tmux sleep timed out"),
+            "the timeout must name the subcommand"
+        );
         // Once reaped, /proc/<pid> is gone; a zombie would still be there in
         // state Z. Poll briefly to let the kill land.
         let mut gone = false;
@@ -205,5 +234,33 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(gone, "killed child {pid} was not reaped (zombie)");
+    }
+
+    /// The empty-stderr fallback of `tmux_error`: a failure with no server
+    /// answer must still carry a non-empty, operation-named message.
+    #[test]
+    fn tmux_error_names_the_operation_when_stderr_is_empty() {
+        let mut out = std::process::Command::new("true").output().unwrap();
+        out.stderr = Vec::new();
+        assert_eq!(
+            super::tmux_error("capture-pane", &out),
+            "tmux capture-pane failed (no error reported)"
+        );
+    }
+
+    /// `stderr_of` on invalid UTF-8 and raw control bytes: lossy conversion
+    /// gives replacement characters, the sanitizer drops the ESC sequence.
+    #[test]
+    fn stderr_of_sanitizes_invalid_bytes_and_escapes() {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf '\\xff\\x1b[31mred\\x1b[0m plain' 1>&2")
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let err = super::stderr_of(&out);
+        assert!(err.contains("red") && err.contains("plain"), "{err:?}");
+        assert!(!err.contains('\x1b'), "ESC survived: {err:?}");
+        assert!(err.contains('\u{fffd}'), "0xff lossy marker expected: {err:?}");
     }
 }

@@ -141,7 +141,7 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
                     // End of this read batch: a trailing input burst goes
                     // out as one coalesced send instead of waiting for a
                     // following key to flush it.
-                    jobs.flush_pending_input(&mut app);
+                    jobs.flush_pending_input(&mut app, &root);
                 }
             }
         }

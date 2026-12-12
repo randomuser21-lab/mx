@@ -3267,7 +3267,7 @@ prompt = "{task}"
         "status hint missing: {log}"
     );
     assert!(
-        log.contains("bind-key -T prefix O run-shell")
+        log.contains("bind-key -- -T prefix O run-shell")
             && log.contains("switch-client -t =#{@mx_return}"),
         "return-key binding missing: {log}"
     );
@@ -4181,4 +4181,111 @@ fn invalid_status_message_does_not_list_killed() {
     let (ok, _, err) = p.run(&["worker", "status", "w", "killed"]);
     assert!(!ok);
     assert!(err.contains("mx worker kill"), "{err}");
+}
+
+/// P2-8 (legacy socket): a record written before per-project sockets
+/// carries `socket: ""`. Every tmux call for it must drive the server
+/// the same way `Tmux::for_record` resolves it: `-L default`, never a
+/// bare argv that would land on a different (unnamed) server and read
+/// the worker as gone.
+#[test]
+fn legacy_socket_record_drives_the_default_socket_explicitly() {
+    let p = Project::new("legacy-socket");
+    write_config(&p.dir);
+    write_record(
+        &p.dir,
+        "old.json",
+        "old",
+        "mx-old",
+        "claude",
+        "waiting",
+        "x",
+        "",
+    );
+    // The legacy server holds the session: a capture that answered "no
+    // session" would prove the call landed somewhere else.
+    fs::write(p.dir.join("sessions"), "mx-old\n").unwrap();
+    let (ok, out, err) = p.run(&["worker", "capture", "old"]);
+    assert!(ok, "{err}");
+    let _ = out;
+    let timeline = p.timeline();
+    assert!(
+        timeline
+            .lines()
+            .any(|l| l.starts_with("tmux -L default ") && l.contains("has-session")),
+        "the legacy record's tmux calls must carry `-L default`: {timeline}"
+    );
+}
+
+/// P2-9 (parked-task probes): the composer check reads the pane twice per
+/// probe — the tail (`-S -<n>`) and the alternate screen (`-a`) — so a
+/// probe that fired only one shape could never see a transcript that
+/// scrolled or a TUI that paints the other screen. The parked-task
+/// recovery must show both shapes against the pane id.
+#[test]
+fn parked_task_recovery_probes_both_capture_shapes() {
+    let p = Project::new("parked-probes");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["spawn", "--name", "lead", "--task", "x"]);
+    assert!(ok, "{err}");
+    // The pane still shows the payload after the burst: the task is
+    // parked, the retry path runs, both capture shapes must appear.
+    let (ok, _, err) = p.run_env(
+        &["worker", "send", "lead", "ping"],
+        &[("MX_FAKE_PANE", "ping")],
+    );
+    assert!(!ok, "a parked message must fail the send: {err}");
+    let log = p.logged();
+    let is_probe =
+        |l: &str| l.starts_with("capture-pane") && l.contains("-t %");
+    let tail_probes = log
+        .lines()
+        .filter(|l| is_probe(l) && l.contains("-S -"));
+    let alt_probes = log
+        .lines()
+        .filter(|l| is_probe(l) && l.split_whitespace().any(|t| t == "-a"));
+    assert!(
+        tail_probes.clone().count() > 0,
+        "the parked-task probe must read the tail: {log}"
+    );
+    assert!(
+        alt_probes.clone().count() > 0,
+        "the parked-task probe must read the alternate screen: {log}"
+    );
+}
+
+/// P2-10 (defensive sweep parsing): a tmux that drops columns — the fake's
+/// `MX_FAKE_LIST_PANES_TRUNCATED`, or an older tmux missing `pane_id` —
+/// must still yield the session with defaults, never a misparse that
+/// flips a live worker to `exited`. Combined with `MX_FAKE_PANE_DEAD`
+/// the dead flag must still be read from its true column position.
+#[test]
+fn list_sweep_survives_a_truncated_row_and_still_reads_pane_dead() {
+    let p = Project::new("sweep-truncated");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "w", "--task", "x"]);
+    assert!(ok, "{err}");
+    // A truncated sweep row (session column only) leaves the worker as
+    // it stands: no pane detail, no exit synthesis.
+    let (ok, out, err) = p.run_env(
+        &["worker", "list"],
+        &[("MX_FAKE_LIST_PANES_TRUNCATED", "1")],
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("w "), "{out}");
+    // A full-width row that reports dead=1 flips a running worker to
+    // exited: the flag must ride the true column, not a positional
+    // guess off a truncated row.
+    let dead = [
+        ("MX_FAKE_PANE_DEAD", "1"),
+        ("MX_FAKE_NO_PANE_ID", "1"),
+    ];
+    let (ok, out, err) = p.run_env(&["worker", "list"], &dead);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("exited"),
+        "a dead pane must be visible in the listing: {out}"
+    );
+    let (_, json, _) = p.run_env(&["worker", "list", "--json"], &dead);
+    assert!(json.contains("\"status\":\"exited\""), "{json}");
 }

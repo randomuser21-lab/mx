@@ -284,6 +284,7 @@ pub(crate) fn spawn_with_existing(
         root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent,
     )?;
     warnings.extend(post_session_warnings(
+        root,
         cfg,
         tmux,
         &session,
@@ -294,6 +295,7 @@ pub(crate) fn spawn_with_existing(
         request.fresh,
         &brief_text,
         &harness.name,
+        &agent.name,
     ));
     Ok(Spawned { agent, warnings })
 }

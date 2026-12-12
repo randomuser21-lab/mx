@@ -121,10 +121,12 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   another name and is gated as `spawn_worker`.
 - `util::atomic_write` keeps the target's mode. Harness config files mx rewrites
   can hold provider keys at 0600: a rewrite must not turn one into 0644.
-- `tmux::set_status_hint` assigns `status-right` (never `-a`, which grew it by
+- `tmux::configure_session` assigns `status-right` (never `-a`, which grew it by
   one fragment per restart) and runs its text through `escape_status_text`: tmux
   expands `#(...)` in an option value, and the hint embeds a config-supplied
-  orchestrator name.
+  orchestrator name. The same chained invocation binds the prefix return key
+  (`bind-key --`, so a `-`-led key name is data, not an option) and, for
+  harnesses that need it, turns tmux's `extended-keys` on per session.
 - `tmux::new_session` sets `history-limit 2000` on the server *before* the
   session exists: tmux reads the option when a pane is created, so a later call
   leaves the first pane at the server default (50000 lines, ~15-68 MB RSS).
@@ -237,7 +239,8 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   press after a successful submit is a no-op because the editor discards an
   unbound control character and an empty composer ignores Enter. This is why a
   `freepi` spawn takes ~12 s. mx also turns tmux's
-  `extended-keys` on for the pane (best effort: older tmux rejects it) because
+  `extended-keys` on for the spawn's session (best effort: older tmux rejects
+  it) because
   free-pi warns that modified Enter keys are lost otherwise. If the task is
   still on the input line after the whole burst, mx logs a warning and retypes
   it once: that is the recovery an operator used to apply by hand with

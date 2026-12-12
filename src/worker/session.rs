@@ -5,6 +5,7 @@ use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
 use std::time::Duration;
+use super::is_terminal_status;
 
 /// Combine a primary failure with a rollback that could not complete.
 ///
@@ -75,12 +76,33 @@ pub(crate) fn start_session(
     }
     // The record was written before the lock was released, so a concurrent
     // `kill` may have removed it while the session was starting. A session no
-    // record tracks is worse than a failed spawn: close it and say so.
+    // record tracks is worse than a failed spawn: close it and say so. A
+    // record that is still ours but already terminal (a kill that only marked
+    // it, a denied approval) is the same leak in a quieter form: the harness
+    // is live behind a record that says the worker is finished.
     match crate::registry::find(root, &agent.name) {
         // A registry read error says nothing about the record: keep the session.
         Err(_) => {}
+        // Same incarnation and not terminal: the ordinary spawn, keep going.
         Ok(Some(current))
-            if current.same_incarnation(agent) => {}
+            if current.same_incarnation(agent)
+                && !is_terminal_status(&current.status) => {}
+        Ok(Some(current)) if current.same_incarnation(agent) => {
+            let primary = format!(
+                "worker `{}` was settled ({}) while it was starting",
+                display_safe(&agent.name, false),
+                display_safe(&current.status, false)
+            );
+            return Err(match tmux.kill_session(session) {
+                Ok(()) => primary,
+                Err(rb) => combined_error(
+                    "launch rollback",
+                    "close the settled session",
+                    &primary,
+                    &format!("failed: {}", display_safe(&rb, false)),
+                ),
+            });
+        }
         Ok(_) => {
             let primary = format!(
                 "worker `{}` was removed while it was starting",
@@ -111,6 +133,7 @@ pub(crate) fn start_session(
 /// task, and typing it again would duplicate it.
 #[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
 pub(crate) fn post_session_warnings(
+    root: &Path,
     cfg: &Config,
     tmux: &Tmux,
     session: &str,
@@ -121,6 +144,7 @@ pub(crate) fn post_session_warnings(
     fresh: bool,
     brief_text: &str,
     harness_name: &str,
+    worker_name: &str,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     // The status hint, the prefix return-key binding and (for free-pi) extended
@@ -163,7 +187,7 @@ pub(crate) fn post_session_warnings(
         } else {
             format!("{}\n\nYour first task:\n{}", brief_text.trim_end(), task)
         };
-        match deliver_task_by_keys(tmux, session, &text, kind) {
+        match deliver_task_by_keys(root, tmux, session, &text, kind, worker_name) {
             Ok(mut notes) => warnings.append(&mut notes),
             Err(e) => warnings.push(format!(
                 "could not type the task into `{}`: {}",
@@ -187,12 +211,37 @@ pub(crate) fn post_session_warnings(
 /// paste asynchronously and dropped the Enter that followed one, so the task
 /// stayed parked in the composer; the wide gap and the confirming second Enter
 /// (an empty composer ignores it) are what make the launch deliver itself.
+///
+/// The typing window runs under the same per-pane flock the message path
+/// (`send_as`) holds, keyed by socket + session: a concurrent send to the
+/// newborn pane would otherwise merge its text into the task's composer line.
+/// On acquiring the lock the record is re-read: a worker that was killed or
+/// settled while this launch waited must not receive the task behind a
+/// success report about the worker that was located.
 pub(crate) fn deliver_task_by_keys(
+    root: &Path,
     tmux: &Tmux,
     session: &str,
     text: &str,
     kind: &'static crate::harness::Builtin,
+    worker_name: &str,
 ) -> Result<Vec<String>, String> {
+    let _pane_guard = super::acquire_pane_send_lock(root, &tmux.socket, session)?;
+    // Re-read the record under the pane lock: while this launch waited for
+    // it, the worker may have been killed or settled; the fresh record is
+    // also the same-incarnation gate (`send_as` re-reads the same way).
+    match crate::registry::find(root, worker_name) {
+        Ok(Some(current)) if is_terminal_status(&current.status) => {
+            return Err(format!(
+                "worker `{}` was settled ({}) while its task was being typed; nothing typed",
+                display_safe(worker_name, false),
+                display_safe(&current.status, false)
+            ));
+        }
+        // A removed record or a read error says nothing new: the task goes
+        // to the pane that was just created for it either way.
+        _ => {}
+    }
     wait_for_pane_ready(tmux, session);
     // free-pi's `extended-keys` is set by `configure_session` at launch (it is
     // best-effort and only needs to be on before the TUI paints), so it is not

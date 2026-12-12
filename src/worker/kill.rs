@@ -132,7 +132,11 @@ fn check_self_kill_without_record(
 /// before the lock -- a concurrent spawn, restart or status change -- must
 /// never decide which session is closed or which record is removed. There is
 /// deliberately no list-passing variant any more; prune revalidates through
-/// [`kill_for_prune`] instead.
+/// [`kill_for_prune`] instead. The lock covers the read-check-judge and the
+/// record writes, not the `tmux kill-session` forks: the sessions close in
+/// the unlocked window between them, and every write re-validates the
+/// incarnation it was judged on, so a concurrent spawn/restart is seen,
+/// never clobbered.
 ///
 /// A plain kill (no `--forget`) is a status *write*, so SPEC-01 §4 judges
 /// it by [`can_transition`] with [`TransitionVia::Kill`] on that fresh
@@ -249,8 +253,18 @@ fn kill_impl(
             }
         }
     }
+    // The registry lock guards the read-check-write, not the tmux forks:
+    // closing each session forks `tmux kill-session` and can queue every
+    // other registry writer behind the slowest kill. The lock is dropped
+    // for the closes and retaken for the writes; every record write
+    // re-validates the incarnation it was judged on, so a concurrent
+    // spawn/restart in the unlocked window is seen, never clobbered.
+    drop(_lock);
+    for worker in &subtree {
+        close_worker_session(worker)?;
+    }
+    let _lock = crate::registry::lock(root)?;
     for worker in subtree {
-        close_worker_session(&worker)?;
         // A status report that raced the kill must not resurrect a live
         // status on the next refresh. On the forget path a channel that
         // cannot be removed is an error (it would otherwise merge into a
@@ -258,34 +272,50 @@ fn kill_impl(
         // channel is logged and the kill still lands on the record.
         remove_status_channel(root, &worker.name, forget)?;
         if forget {
-            forget_worker(root, &worker)?;
-        } else {
-            let mut worker = worker;
-            // Pre-validated above the loop under this same lock. A member
-            // already `killed` reaches here as a no-op: no status write
-            // and no save (the session close and channel removal above
-            // still ran); every other member writes `killed` exactly once.
-            if &*worker.status != "killed" {
-                worker.status = "killed".into();
-                worker.updated = crate::util::now_secs();
-                crate::registry::save(root, &worker)?;
+            // A concurrent forget of the same member may have removed the
+            // record in the unlocked window; a gone record is the other
+            // killer's done work, and `remove` on a missing name would
+            // error, so re-check before the purge.
+            if crate::registry::find(root, &worker.name)?.is_some() {
+                forget_worker(root, &worker)?;
             }
-            // The approval deadline only means anything while pending; a
-            // killed record must not leave one for a later incarnation to
-            // be swept by (LC-08). The kill has landed (session closed,
-            // and the record saved unless it was already `killed`), so a
-            // failed clear is logged — like the
-            // status channel above — instead of aborting the rest of the
-            // subtree, but it must not vanish either (LC-09).
-            if let Err(e) = set_approval_deadline(root, &worker.name, None) {
-                crate::log::warning(
-                    "kill",
-                    &format!(
-                        "worker `{}` is killed but its approval deadline could not be cleared: {}",
-                        display_safe(&worker.name, false),
-                        display_safe(&e, false)
-                    ),
-                );
+        } else {
+            // The session is closed; the record write re-validates the
+            // identity under the lock: a concurrent kill/forget that
+            // already removed the record, or a same-name successor that
+            // respawned in the unlocked window, must not be clobbered
+            // with `killed` from this stale snapshot. A gone record is
+            // the other killer's done work, not this call's failure; a
+            // successor is left exactly as it is.
+            let live = crate::registry::find(root, &worker.name)?;
+            if live.is_none_or(|current| current.same_incarnation(&worker)) {
+                let mut worker = worker;
+                // Pre-validated above the loop under this same lock. A member
+                // already `killed` reaches here as a no-op: no status write
+                // and no save (the session close and channel removal above
+                // still ran); every other member writes `killed` exactly once.
+                if &*worker.status != "killed" {
+                    worker.status = "killed".into();
+                    worker.updated = crate::util::now_secs();
+                    crate::registry::save(root, &worker)?;
+                }
+                // The approval deadline only means anything while pending; a
+                // killed record must not leave one for a later incarnation to
+                // be swept by (LC-08). The kill has landed (session closed,
+                // and the record saved unless it was already `killed`), so a
+                // failed clear is logged — like the
+                // status channel above — instead of aborting the rest of the
+                // subtree, but it must not vanish either (LC-09).
+                if let Err(e) = set_approval_deadline(root, &worker.name, None) {
+                    crate::log::warning(
+                        "kill",
+                        &format!(
+                            "worker `{}` is killed but its approval deadline could not be cleared: {}",
+                            display_safe(&worker.name, false),
+                            display_safe(&e, false)
+                        ),
+                    );
+                }
             }
         }
     }

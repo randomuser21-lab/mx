@@ -80,7 +80,7 @@ pub(super) fn dispatch_key(
         // No dashboard action (navigation, filter edit, or Esc leaving
         // pane-input mode): a buffered input burst must still go out,
         // intact and in order, before whatever the user does next.
-        jobs.flush_pending_input(app);
+        jobs.flush_pending_input(app, root);
         return false;
     };
     match handle_action(app, root, tmux, terminal, jobs, action) {
@@ -152,7 +152,12 @@ struct RefreshedList {
 
 /// One coalesced unit of pane input: a burst of printable characters sent
 /// as a single `type_text`, or one non-character key sent as before.
+/// The typing runs under the same per-pane flock the message path holds
+/// (`worker::acquire_pane_send_lock`, keyed by socket + session), so a
+/// dashboard keystroke can never merge into a concurrent CLI/MCP send's
+/// composer line.
 struct InputJob {
+    root: PathBuf,
     target: Tmux,
     session: String,
     payload: InputPayload,
@@ -320,7 +325,14 @@ impl ActionJobs {
     /// characters accumulate; any other key flushes the burst first and
     /// then goes out itself, preserving the exact key order the pane
     /// would have seen one character at a time.
-    fn buffer_input_key(&mut self, app: &mut App, target: Tmux, session: String, key: Key) {
+    fn buffer_input_key(
+        &mut self,
+        app: &mut App,
+        root: &Path,
+        target: Tmux,
+        session: String,
+        key: Key,
+    ) {
         match key {
             Key::Char(ch) => {
                 let retarget = matches!(
@@ -328,7 +340,7 @@ impl ActionJobs {
                     Some(p) if p.session != session
                 );
                 if retarget {
-                    self.flush_pending_input(app);
+                    self.flush_pending_input(app, root);
                 }
                 let full = {
                     let pending = self.pending_input.get_or_insert_with(|| PendingInput {
@@ -340,14 +352,15 @@ impl ActionJobs {
                     pending.text.len() >= INPUT_FLUSH_CHARS
                 };
                 if full {
-                    self.flush_pending_input(app);
+                    self.flush_pending_input(app, root);
                 }
             }
             other => {
-                self.flush_pending_input(app);
+                self.flush_pending_input(app, root);
                 self.enqueue_input(
                     app,
                     InputJob {
+                        root: root.to_path_buf(),
                         target,
                         session,
                         payload: InputPayload::Key(other),
@@ -361,7 +374,7 @@ impl ActionJobs {
     /// point where ordering or visibility demands it: batch end, before a
     /// non-character key, on leaving input mode, and before any
     /// lifecycle, attach or quit action.
-    pub(super) fn flush_pending_input(&mut self, app: &mut App) {
+    pub(super) fn flush_pending_input(&mut self, app: &mut App, root: &Path) {
         let Some(pending) = self.pending_input.take() else {
             return;
         };
@@ -371,6 +384,7 @@ impl ActionJobs {
         self.enqueue_input(
             app,
             InputJob {
+                root: root.to_path_buf(),
                 target: pending.target,
                 session: pending.session,
                 payload: InputPayload::Text(pending.text),
@@ -458,7 +472,20 @@ fn lifecycle_loop(rx: Receiver<LifecycleJob>, tx: Sender<Completion>) {
 fn input_loop(rx: Receiver<InputJob>, tx: Sender<Completion>) {
     while let Ok(job) = rx.recv() {
         let result = match &job.payload {
-            InputPayload::Text(text) => job.target.type_text(&job.session, text),
+            // Same serialisation as the message path: take the per-pane
+            // flock before typing, so a dashboard keystroke cannot merge
+            // into a concurrent CLI/MCP send's composer line. A lock
+            // failure is an honest `Err`; nothing is typed.
+            InputPayload::Text(text) => {
+                match crate::worker::acquire_pane_send_lock(
+                    &job.root,
+                    &job.target.socket,
+                    &job.session,
+                ) {
+                    Ok(_guard) => job.target.type_text(&job.session, text),
+                    Err(e) => Err(e),
+                }
+            }
             InputPayload::Key(key) => job.target.send_key(&job.session, key.clone()),
         };
         if tx.send(Completion::Input(result)).is_err() {
@@ -657,18 +684,18 @@ fn handle_action(
 ) -> ActionFlow {
     match action {
         Action::None => {
-            jobs.flush_pending_input(app);
+            jobs.flush_pending_input(app, root);
             ActionFlow::Continue
         }
         Action::Quit => {
-            jobs.flush_pending_input(app);
+            jobs.flush_pending_input(app, root);
             ActionFlow::Quit
         }
         Action::Open(session) => {
             // DB-06 boundary (see module doc): attach stays synchronous
             // because it owns the terminal. Buffered input goes out
             // first, on the input thread, before the tty is handed over.
-            jobs.flush_pending_input(app);
+            jobs.flush_pending_input(app, root);
             // Resolve the worker's own socket: a session created before the
             // move to per-project servers lives on the shared one.
             let worker = app
@@ -721,7 +748,7 @@ fn handle_action(
             mx_tools,
             model,
         } => {
-            jobs.flush_pending_input(app);
+            jobs.flush_pending_input(app, root);
             let job_root: PathBuf = root.to_path_buf();
             let job_cfg: Config = app.cfg.clone();
             let job_tmux = tmux.clone();
@@ -774,7 +801,7 @@ fn handle_action(
             ActionFlow::Continue
         }
         Action::Restart(name) => {
-            jobs.flush_pending_input(app);
+            jobs.flush_pending_input(app, root);
             let job_root: PathBuf = root.to_path_buf();
             let job_cfg: Config = app.cfg.clone();
             // The confirm screen already gated this keypress
@@ -800,7 +827,7 @@ fn handle_action(
             ActionFlow::Continue
         }
         Action::Kill(name) => {
-            jobs.flush_pending_input(app);
+            jobs.flush_pending_input(app, root);
             let job_root: PathBuf = root.to_path_buf();
             let job_cfg: Config = app.cfg.clone();
             let job_tmux = tmux.clone();
@@ -822,7 +849,7 @@ fn handle_action(
             ActionFlow::Continue
         }
         Action::Delete(name) => {
-            jobs.flush_pending_input(app);
+            jobs.flush_pending_input(app, root);
             // As restart: the delete confirmation already happened
             // synchronously in `tui` key handling; the kill-with-forget
             // plus registry re-read go async.
@@ -847,7 +874,7 @@ fn handle_action(
             ActionFlow::Continue
         }
         Action::OpenLog => {
-            jobs.flush_pending_input(app);
+            jobs.flush_pending_input(app, root);
             // Read the tail once, off-thread, and hand the overlay text
             // that is already sanitized: `draw_log` and the scroll keys
             // work on a `Vec<String>` and never touch the file again.
@@ -873,19 +900,24 @@ fn handle_action(
             // TUI-03 (minimal hook, see submit-result): one paste goes
             // to the pane as text via `type_text` — multiline pastes
             // travel as a single bracketed block, nothing is submitted.
+            // Routed through the input worker like any other paste so
+            // the per-pane flock serialises it against a concurrent
+            // send; the buffered burst goes out first, in order.
             let Some(worker) = app.workers.get(app.selected).cloned() else {
                 app.input = false;
                 return ActionFlow::Continue;
             };
+            jobs.flush_pending_input(app, root);
             let target = crate::worker::tmux_for(&worker);
-            match target.type_text(&worker.session, &text) {
-                Ok(()) => {}
-                Err(e) => {
-                    log::error("dashboard input paste", &e);
-                    app.toast = Some((format!("paste: {e}"), now_secs()));
-                    app.input = false;
-                }
-            }
+            jobs.enqueue_input(
+                app,
+                InputJob {
+                    root: root.to_path_buf(),
+                    target,
+                    session: worker.session.to_string(),
+                    payload: InputPayload::Text(text),
+                },
+            );
             ActionFlow::Continue
         }
         Action::Input(key) => {
@@ -897,11 +929,11 @@ fn handle_action(
                 return ActionFlow::Continue;
             };
             let target = crate::worker::tmux_for(&worker);
-            jobs.buffer_input_key(app, target, worker.session.to_string(), key);
+            jobs.buffer_input_key(app, root, target, worker.session.to_string(), key);
             ActionFlow::Continue
         }
         Action::Status(name, status) => {
-            jobs.flush_pending_input(app);
+            jobs.flush_pending_input(app, root);
             let job_root: PathBuf = root.to_path_buf();
             let outcome_name = name.clone();
             let outcome_status = status.clone();
@@ -1113,14 +1145,21 @@ mod tests {
         let (mut jobs, _lifecycle_rx, input_rx, _completion_tx) = test_jobs(4, 64);
         let mut app = test_app(vec![worker_named("w1")]);
         let target = Tmux::new("default");
+        let root = std::path::PathBuf::from("test-root");
         for ch in ['l', 's'] {
-            jobs.buffer_input_key(&mut app, target.clone(), "mx-w1".to_string(), Key::Char(ch));
+            jobs.buffer_input_key(
+                &mut app,
+                &root,
+                target.clone(),
+                "mx-w1".to_string(),
+                Key::Char(ch),
+            );
         }
         assert!(
             input_rx.try_recv().is_err(),
             "nothing is sent per character"
         );
-        jobs.flush_pending_input(&mut app);
+        jobs.flush_pending_input(&mut app, &root);
         let job = input_rx.try_recv().expect("one coalesced job on flush");
         assert_eq!(job.session, "mx-w1");
         match job.payload {
@@ -1139,10 +1178,17 @@ mod tests {
         let (mut jobs, _lifecycle_rx, input_rx, _completion_tx) = test_jobs(4, 64);
         let mut app = test_app(vec![worker_named("w1")]);
         let target = Tmux::new("default");
+        let root = std::path::PathBuf::from("test-root");
         for ch in ['a', 'b'] {
-            jobs.buffer_input_key(&mut app, target.clone(), "mx-w1".to_string(), Key::Char(ch));
+            jobs.buffer_input_key(
+                &mut app,
+                &root,
+                target.clone(),
+                "mx-w1".to_string(),
+                Key::Char(ch),
+            );
         }
-        jobs.buffer_input_key(&mut app, target, "mx-w1".to_string(), Key::Enter);
+        jobs.buffer_input_key(&mut app, &root, target, "mx-w1".to_string(), Key::Enter);
         let first = input_rx.try_recv().expect("burst first");
         match first.payload {
             InputPayload::Text(text) => assert_eq!(text, "ab"),

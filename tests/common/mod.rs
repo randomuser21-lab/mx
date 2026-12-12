@@ -72,12 +72,14 @@ pub(crate) fn scrub_worker_env(command: &mut Command) {
 /// the `-a` sweep), `MX_FAKE_PANE_TTY` (`1` = caller's tty, a `/dev/pts/N`
 /// value = that tty for every session; the per-session map wins),
 /// `MX_FAKE_PANE`, `MX_FAKE_ALT`, `MX_FAKE_CMD`, `MX_FAKE_ACTIVITY`,
-/// `MX_FAKE_TMUX_VERSION`, `MX_FAKE_CLIENT_TTY`, and the new
-/// `MX_FAKE_LIST_PANES_TRUNCATED` (four-column sweep emits the session
-/// column only). Pane ids: every session gets a stable `%N` pane id in
-/// list-panes formats asking for `pane_id` (`session<TAB>%N<TAB>dead` for a
-/// sweep, `%N<TAB>dead` for a targeted pane; `%0`/dead=1 when absent), a new
-/// id is assigned on new-session and respawn-pane and dropped on
+/// `MX_FAKE_TMUX_VERSION`, `MX_FAKE_CLIENT_TTY`, `MX_FAKE_NO_PANE_ID` (the
+/// sweep's 5th `pane_id` column is emitted empty, as an older tmux would),
+/// and `MX_FAKE_LIST_PANES_TRUNCATED` (the sweep emits the session column
+/// only). Pane ids: every session gets a stable `%N` pane id in
+/// list-panes formats asking for `pane_id` (the five-column sweep ends
+/// with `pane_id`; the targeted locate is `%N<TAB>dead`; `%0`/dead=1 when
+/// absent), a new id is assigned on new-session and respawn-pane and
+/// dropped on
 /// kill-session, and `-t %N` targets resolve back to their session. The
 /// assign/respawn churn is how a restart between locate and send is faked.
 /// Unknown verbs exit 1 like real tmux.
@@ -353,7 +355,7 @@ case $verb in
       *) truncated=1 ;;
     esac
     case $format in
-      *pane_id*)
+      *pane_id*pane_dead*)
         if [ -n "$list_target" ]; then
           pid=$(pane_id_for "$list_target")
           if [ -z "$pid" ] && session_exists "$list_target"; then
@@ -409,7 +411,9 @@ case $verb in
           if [ "$truncated" = 1 ]; then
             printf '%s\n' "$list_target"
           elif session_exists "$list_target"; then
-            printf '%s\t%s\t%s\t%s\n' "$list_target" "$dead_val" "$cmd" "$act"
+            pid=$(pane_id_for "$list_target")
+            if [ "$MX_FAKE_NO_PANE_ID" = 1 ]; then pid=""; fi
+            printf '%s\t%s\t%s\t%s\t%s\n' "$list_target" "$dead_val" "$cmd" "$act" "$pid"
           else
             printf '%s\t1\t%s\t%s\n' "$list_target" "$cmd" "$act"
           fi
@@ -419,7 +423,10 @@ case $verb in
             if [ "$truncated" = 1 ]; then
               printf '%s\n' "$s"
             else
-              printf '%s\t%s\t%s\t%s\n' "$s" "$dead_val" "$cmd" "$act"
+              pid=$(pane_id_for "$s")
+              if [ -z "$pid" ]; then assign_pane_id "$s"; pid=$(pane_id_for "$s"); fi
+              if [ "$MX_FAKE_NO_PANE_ID" = 1 ]; then pid=""; fi
+              printf '%s\t%s\t%s\t%s\t%s\n' "$s" "$dead_val" "$cmd" "$act" "$pid"
             fi
           done < "$state"
         fi

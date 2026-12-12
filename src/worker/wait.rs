@@ -305,12 +305,17 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         }
         let mut alive: HashSet<(String, String)> = HashSet::new();
         for (socket, by_session) in &panes {
-            for (session, pane) in by_session {
+            for ((session, _pane_id), pane) in by_session {
                 if pane.alive {
-                    alive.insert((socket.clone(), session.to_string()));
+                    alive.insert((socket.clone(), session.clone()));
                 }
             }
         }
+        // The set above is keyed by session, not by pane id: a worker's
+        // record does not carry a pane id, so "some live pane on this
+        // session" is the liveness the wait rules judge — the id keying
+        // inside the snapshot only stops two incarnations of one session
+        // from aliasing into a single stale entry.
         // A socket the status pass could not reach is a transport failure, not
         // an empty world: `refresh_statuses_full` leaves an unreachable socket
         // out of `panes`, so a selected worker on it must fail the wait rather

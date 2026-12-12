@@ -131,19 +131,33 @@ fn pane_lock_name(session: &str) -> String {
 
 /// Directory holding the per-session pane send locks, beside the
 /// registry lock under the project state dir, so every sender to a
-/// pane (host, CLI, worker) contends on the same flock.
+/// pane (host, CLI, worker, dashboard) contends on the same flock.
 fn pane_send_lock_dir(root: &Path) -> PathBuf {
     crate::util::project_state_dir(root).join("send-locks")
 }
 
-/// Take the flock serialising sends to `session`'s pane. The returned
-/// file is the guard: dropping it releases the lock. Acquisition is
-/// bounded by `registry::lock_file` (10 s), and every failure is an
-/// `Err` saying the message was not sent — there is no lock-free
-/// fallback, because typing without the lock is exactly the merge
-/// this lock exists to prevent.
-fn acquire_pane_send_lock(root: &Path, session: &str) -> Result<std::fs::File, String> {
-    let shown = display_safe(session, false);
+/// Take the flock serialising sends to one pane, keyed by
+/// `socket + session`: the same tmux session name exists on several
+/// servers, and typing must not cross them. The returned file is the
+/// guard: dropping it releases the lock. Acquisition is bounded by
+/// `registry::lock_file` (10 s), and every failure is an `Err` saying
+/// the message was not sent — there is no lock-free fallback, because
+/// typing without the lock is exactly the merge this lock exists to
+/// prevent.
+pub(crate) fn acquire_pane_send_lock(
+    root: &Path,
+    socket: &str,
+    session: &str,
+) -> Result<std::fs::File, String> {
+    // An empty socket is the pre-migration shared server, which every
+    // tmux call drives as `-L default` (`Tmux::for_record`); keying the
+    // lock the same way keeps one lock per effective server.
+    let socket = if socket.trim().is_empty() {
+        "default"
+    } else {
+        socket.trim()
+    };
+    let shown = display_safe(&format!("{socket}/{session}"), false);
     let dir = pane_send_lock_dir(root);
     crate::util::ensure_dir(&dir).map_err(|e| {
         format!(
@@ -152,7 +166,10 @@ fn acquire_pane_send_lock(root: &Path, session: &str) -> Result<std::fs::File, S
             display_safe(&e.to_string(), false)
         )
     })?;
-    let path = dir.join(format!("{}.lock", pane_lock_name(session)));
+    let path = dir.join(format!(
+        "{}.lock",
+        pane_lock_name(&format!("{socket}\t{session}"))
+    ));
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -245,7 +262,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     // Held until the save below completes: locate, type+Enter, the
     // composer confirm, the post-send verify and the status save are
     // one serialised sequence for this pane.
-    let _pane_guard = acquire_pane_send_lock(root, &session)?;
+    let _pane_guard = acquire_pane_send_lock(root, &target.socket, &session)?;
     // Re-read the identity under the pane lock: while this sender
     // waited for the lock, the record may have been killed or the
     // name reused by a successor. Reads are atomic renames, so this
@@ -348,5 +365,11 @@ mod tests {
         assert_eq!(pane_lock_name("a/b"), "a%2Fb");
         assert_eq!(pane_lock_name("a b:c"), "a%20b%3Ac");
         assert_ne!(pane_lock_name("a/b"), pane_lock_name("a%2Fb"));
+        // The lock key is `socket\tsession`: the tab is escaped, so the
+        // same session name on two servers never shares one lock file.
+        assert_ne!(
+            pane_lock_name("s1\tmx-lead"),
+            pane_lock_name("s2\tmx-lead")
+        );
     }
 }

@@ -410,3 +410,22 @@ fn doctor_codex_global_wiring_and_stale_mx_binary() {
         "the current binary must not warn: {out}"
     );
 }
+
+/// P2-11: the version probe is the literal `-V` argv on the default
+/// server — the fake answers it and doctor's verdict follows
+/// `MX_FAKE_TMUX_VERSION`. Pinning the argv keeps a future probe shape
+/// (`display-message -p` or a config-driven one) from silently bypassing
+/// the knob every doctor fixture relies on.
+#[test]
+fn doctor_probes_the_version_with_the_literal_dash_v() {
+    let p = Project::new("doctor-dash-v");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run_env(&["doctor"], &[("MX_FAKE_TMUX_VERSION", "tmux 3.5")]);
+    assert!(ok, "{err}");
+    assert!(!out.contains("older than 2.4"), "{out}");
+    let log = p.logged();
+    assert!(
+        log.lines().any(|l| l.trim() == "-V"),
+        "doctor must ask the server with a bare `-V`: {log}"
+    );
+}

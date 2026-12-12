@@ -28,8 +28,8 @@ pub(crate) struct PaneInfo {
 #[derive(Debug)]
 pub(crate) struct Tmux {
     pub socket: String,
-    /// The server version, parsed once from `-V` and cached on the handle.
-    /// `None` until the first probe (or when the probe failed). A `OnceLock`
+    /// The server version, parsed from `-V`. `None` until a probe succeeds
+    /// (a failed probe is not cached: the next call re-probes). A `OnceLock`
     /// rather than a cell is what keeps `Tmux` `Sync`, and so shareable as a
     /// `dyn Backend`.
     version: std::sync::OnceLock<Option<String>>,
@@ -91,14 +91,20 @@ impl Tmux {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| {
-                format!(
-                    "cannot run tmux: {}",
-                    crate::util::display_safe(&e.to_string(), false)
-                )
-            })?;
+            .map_err(spawn_error)?;
         run::drive(child)
     }
+}
+
+/// One shared message for every tmux spawn failure (`mod.rs` and `send.rs`
+/// used to format it twice, drifting). `send.rs` keeps a module-level twin
+/// (its `load-buffer` child carries a piped stdin the shared `run` cannot
+/// express); the message shape is pinned by both definitions.
+fn spawn_error(e: std::io::Error) -> String {
+    format!(
+        "cannot run tmux: {}",
+        crate::util::display_safe(&e.to_string(), false)
+    )
 }
 
 /// Make a status-right fragment literal.
