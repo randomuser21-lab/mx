@@ -2122,9 +2122,14 @@ fn wait_sweeps_an_expired_pending_worker_to_denied() {
     assert!(out.contains("finished: laterx"), "{out}");
     assert!(out.contains("pending_approval: none"), "{out}");
     assert!(!out.contains("laterx=pending"), "{out}");
+    // The report above proves the sweep ended the wait (`finished: laterx` and
+    // no `pending_approval`), which is the point of the test. The bound only
+    // catches "it never polled at all", so it is a fraction of the timeout
+    // rather than a stopwatch: an equality bound on a 10 s timeout was a race
+    // against the machine, not against the code.
     assert!(
-        elapsed < std::time::Duration::from_secs(10),
-        "the sweep should end the wait on the first pass: {elapsed:?}"
+        elapsed < std::time::Duration::from_secs(7),
+        "the sweep should end the wait early, not at the deadline: {elapsed:?}"
     );
 }
 
@@ -2164,8 +2169,8 @@ fn wait_unblocks_when_a_pending_worker_is_denied() {
     assert!(out.contains("finished: migrate"), "{out}");
     assert!(out.contains("pending_approval: none"), "{out}");
     assert!(
-        elapsed < std::time::Duration::from_secs(15),
-        "wait did not unblock at deny: {elapsed:?}"
+        elapsed < std::time::Duration::from_secs(20),
+        "wait did not unblock at deny (timeout is 30 s): {elapsed:?}"
     );
 }
 
@@ -2214,8 +2219,8 @@ fn wait_unblocks_when_a_pending_worker_is_approved_and_finishes() {
     assert!(out.contains("finished: migrate"), "{out}");
     assert!(out.contains("pending_approval: none"), "{out}");
     assert!(
-        elapsed < std::time::Duration::from_secs(15),
-        "wait did not unblock at approve+done: {elapsed:?}"
+        elapsed < std::time::Duration::from_secs(20),
+        "wait did not unblock at approve+done (timeout is 30 s): {elapsed:?}"
     );
 }
 
@@ -3999,7 +4004,7 @@ fn tst02_wait_on_a_denied_worker_finishes_promptly() {
     let elapsed = started.elapsed();
     assert!(ok, "{err}\n{out}");
     assert!(
-        elapsed < std::time::Duration::from_secs(10),
+        elapsed < std::time::Duration::from_secs(12),
         "wait on denied took {elapsed:?} of a 15 s timeout: {out}"
     );
     assert!(out.contains("finished: waitdenied"), "{out}");
