@@ -570,3 +570,49 @@ fn messages_two_parents_read_the_same_worker_independently() {
         assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
     }
 }
+
+/// The read boundary, from both sides in one test: `worker list` is the
+/// project-wide view (an orchestrator needs to see every worker to avoid
+/// spawning a duplicate), and `worker children` is the scoped one (a child has
+/// no business enumerating its cousins). `mx worker children` refuses a name
+/// outside the caller's subtree; `list` never asks who is calling.
+#[test]
+fn list_is_project_wide_where_children_is_scoped() {
+    let p = Project::new("read-boundary");
+    write_config(&p.dir);
+    // Two independent roots, each with one child.
+    spawn_one(&p, "alpha");
+    spawn_one(&p, "beta");
+    // The parent is whoever is calling: MX_AGENT, exactly as a worker's own
+    // shell sees it.
+    let (ok, out, err) = p.run_env(
+        &["worker", "spawn", "--name", "alpha-kid", "--task", "x"],
+        &[("MX_AGENT", "alpha"), ("MX_ACTOR", "alpha")],
+    );
+    assert!(ok, "{err}");
+    // The parent is whoever is calling: MX_AGENT, exactly as a worker's own
+    // shell sees it.
+    let (ok, out, err) = p.run_env(
+        &["worker", "spawn", "--name", "beta-kid", "--task", "x"],
+        &[("MX_AGENT", "beta"), ("MX_ACTOR", "beta")],
+    );
+    assert!(ok, "{err}");
+
+    // From inside alpha's subtree, `list` still sees beta's branch.
+    let (ok, out, _err) = p.run_env(&["worker", "list"], &[("MX_AGENT", "alpha")]);
+    assert!(ok);
+    for name in ["alpha", "alpha-kid", "beta", "beta-kid"] {
+        assert!(out.contains(name), "list hid {name} from a worker: {out}");
+    }
+
+    // `children` on its own parent answers the subtree...
+    let (ok, out, _err) = p.run_env(&["worker", "children", "alpha"], &[("MX_AGENT", "alpha")]);
+    assert!(ok);
+    assert!(out.contains("alpha-kid"), "{out}");
+    assert!(!out.contains("beta-kid"), "children escaped the subtree: {out}");
+
+    // ...and refuses to name another branch at all.
+    let (ok, _out, err) = p.run_env(&["worker", "children", "beta"], &[("MX_AGENT", "alpha")]);
+    assert!(!ok, "children answered for a foreign branch");
+    assert!(err.contains("subtree") || err.contains("out of range"), "{err}");
+}

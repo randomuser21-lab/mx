@@ -53,11 +53,42 @@ Fixed since the audits:
   `unimplemented_worker_hint` moved next to the pages. `socket_for` moved to
   `config`, so nothing outside `cli` imports `cli` any more.
 
+- **tests: the attach path** (commit `e78dc2f`). `tests/attach.rs` drives all
+  five spellings of the one `attach-session` (`open`, `open --print`, `back`,
+  `spawn --open`) and pins that a refused attach is an error, not a silent
+  success. The fake tmux had modelled that failure since it was written and
+  nothing had ever set the knob.
+- **tests: tmux failures** (`e78dc2f`, and four more later). Six of the
+  nineteen branches now have a behavioural test: send, kill, capture, restart
+  and session setup each name what failed and leave the record matching what
+  tmux actually did. The session-setup case is the interesting one: mx kills the
+  session and fails the spawn rather than leaving an unconfigured pane with no
+  record — `remain-on-exit` and the identity environment are not cosmetic.
+- **tests: JSON shapes.** `tests/json-shape.rs` parses every `--json` answer
+  with a small structural JSON reader in `tests/common`, empty listings
+  included. Substring assertions could not tell a key from the same characters
+  inside a task string; a task containing a quote, a backslash and a newline now
+  proves the escaping.
+- **tests: the `wait` timing rule.** The idle-settle decision is a pure
+  function (`stamp_settles`) with the four boundary cases unit-tested, and the
+  two integration bounds that raced a stopwatch against the timeout they were
+  bounding now sit at two thirds of it.
+- **commands §5.1**: the dashboard's new-agent action honours
+  `general.default_approve`, so `n` in the TUI and `mx worker spawn` agree on
+  whether a spawn is gated.
+- **state §2.5**: abandoned `.tmp.<pid>.<id>` siblings are swept by the write
+  primitive itself, which covers `objectives/`, `approvals/` and `locks/<name>/`
+  (the record store already swept its own directory).
+- **surface §7 (read boundary)**: documented and pinned from both sides —
+  `worker list` is the project-wide view, `worker children` the scoped one.
+
 Open, in the order the audits recommend:
 
-1. The architecture moves are done (M1–M5). What is left is the tests slice:
-   a clock seam for `worker wait` (the largest flake reduction), the attach
-   path, and the 19 unexercised tmux failure branches.
+1. The architecture moves are done (M1–M5), and the test gaps that mattered are
+   closed. What is left is the long tail: thirteen more tmux failure branches
+   (each needs a decision about the contract it should enforce, which is where
+   the real cost is), and a parser↔table test, which needs a dry-run seam in the
+   dispatcher.
 2. `state` C6 (`remove_cursor` without the pair lock). **Deliberately not
    fixed**: every caller already holds the registry lock, and the reader takes
    the pair lock first, so adding it here would invert the documented order and
@@ -65,9 +96,7 @@ Open, in the order the audits recommend:
    seed them at EOF instead — which changes what `kill --forget` leaves behind.
 3. `commands` §6: a test that every `Verb.flags` entry is accepted by the
    parser and that an unknown flag is refused.
-4. `tests`: a clock seam for `worker wait` (the largest flake reduction),
-   behavioural tests for the attach path, and the 19 unexercised tmux failures.
-5. `harness` F1 (per-worker file purge as a driver hook) and F2–F5.
+4. `harness` F2–F5 (F1, the per-worker file purge hook, is done).
 
 ## Caveat
 

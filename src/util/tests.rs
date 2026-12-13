@@ -523,3 +523,29 @@ fn session_key_scopes_a_named_worker_by_project_root() {
     );
     assert_ne!(session_key("", &root_a), session_key("", &root_b));
 }
+
+/// A crashed write leaves a `.tmp.<pid>.<id>` sibling; the next write into the
+/// same directory clears it. A fresh temp belongs to a live writer and must
+/// survive, or two concurrent writes would delete each other's file.
+#[test]
+fn atomic_write_sweeps_abandoned_temporaries_only() {
+    use std::time::{Duration, SystemTime};
+    let root = TempRoot::new("atomic-sweep");
+    let target = root.join("goal.md");
+    let stale = root.join("goal.md.tmp.123.456");
+    let fresh = root.join("goal.md.tmp.789.012");
+    std::fs::write(&stale, "abandoned").unwrap();
+    std::fs::write(&fresh, "in flight").unwrap();
+    // Age the abandoned one past the one-minute threshold.
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    let file = std::fs::OpenOptions::new().write(true).open(&stale).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(old))
+        .unwrap();
+    drop(file);
+
+    atomic_write(&target, "done").unwrap();
+
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "done");
+    assert!(!stale.exists(), "the abandoned temp survived the write");
+    assert!(fresh.exists(), "a live writer's temp was removed");
+}

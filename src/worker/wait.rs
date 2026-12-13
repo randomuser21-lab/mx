@@ -316,12 +316,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                 // the wait's own clock can end; a younger age is quiet that
                 // began inside the window and settles on its own age.
                 let watched = now.saturating_duration_since(started).as_secs();
-                let stamp_settles = match w.last_output_secs {
-                    Some(quiet) if quiet >= watched => watched >= IDLE_SETTLE_SECS,
-                    Some(quiet) => quiet >= IDLE_SETTLE_SECS,
-                    None => false,
-                };
-                if stamp_settles {
+                if stamp_settles(w.last_output_secs, watched) {
                     settled.push(w.name.clone());
                     continue;
                 }
@@ -546,4 +541,57 @@ fn wait_digest(workers: &[crate::registry::Worker], selected: &dyn Fn(&crate::re
         mix(&mut hash, &[u8::from(worker.idle)]);
     }
     hash
+}
+
+/// Whether a pane's activity stamp says its quiet period is over.
+///
+/// The rule is one sentence: a pane has settled once it has been quiet for
+/// [`IDLE_SETTLE_SECS`], measured either from the wait's own clock (quiet that
+/// began *before* the call, which only the wait can end) or from the pane's own
+/// age (quiet that began inside the window, which settles on its own).
+///
+/// It is a function so the boundary is testable without a clock: `watched` is
+/// how long the wait has been running, in whole seconds, and a test can pass
+/// any pair. The two arms used to be written out at the call site, where the
+/// only way to exercise them was to sleep through a real quiet period.
+fn stamp_settles(last_output_secs: Option<u64>, watched: u64) -> bool {
+    match last_output_secs {
+        // Quiet began before the wait started: hold it for the whole window,
+        // so an already-quiet pane cannot settle on the first tick.
+        Some(quiet) if quiet >= watched => watched >= IDLE_SETTLE_SECS,
+        // Quiet began inside the window: it settles on its own age.
+        Some(quiet) => quiet >= IDLE_SETTLE_SECS,
+        // No activity stamp at all: the text-hash fallback decides.
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::{stamp_settles, IDLE_SETTLE_SECS};
+
+    #[test]
+    fn a_pane_quiet_before_the_wait_is_held_for_the_whole_window() {
+        // Quiet for an hour already, wait just started: not settled, then
+        // settled exactly at the window boundary.
+        assert!(!stamp_settles(Some(3600), 0));
+        assert!(!stamp_settles(Some(3600), IDLE_SETTLE_SECS - 1));
+        assert!(stamp_settles(Some(3600), IDLE_SETTLE_SECS));
+    }
+
+    #[test]
+    fn a_pane_that_went_quiet_inside_the_window_settles_on_its_own_age() {
+        // The wait is older than the quiet period, so the pane's own age is the
+        // one that counts.
+        assert!(!stamp_settles(Some(IDLE_SETTLE_SECS - 1), IDLE_SETTLE_SECS + 10));
+        assert!(stamp_settles(Some(IDLE_SETTLE_SECS), IDLE_SETTLE_SECS + 10));
+    }
+
+    #[test]
+    fn no_activity_stamp_never_settles_here() {
+        // A backend that reports no activity leaves the decision to the text
+        // hash, never to this rule.
+        assert!(!stamp_settles(None, 0));
+        assert!(!stamp_settles(None, 10 * IDLE_SETTLE_SECS));
+    }
 }

@@ -288,6 +288,11 @@ argument therefore picks the *file*, not an integration:
 A name mx does not ship is refused, so a typo cannot look like a successful
 install. Re-running it updates the block in place and keeps the rest of the
 file: the text outside `<!-- mx:begin -->`/`<!-- mx:end -->` is yours.
+
+The read-modify-write of the file is serialised by a `AGENTS.md.lock` sidecar
+next to it (`CLAUDE.md.lock` for Claude Code), so two installs running at once
+cannot lose each other's block. It is a lock file, not state: it stays behind
+empty, and deleting it is safe.
 "#;
 
 pub(crate) const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login state, host memory and worker state
@@ -690,6 +695,9 @@ name instead of printing an empty table: it is the one-record read, so
 `mx worker list --name NAME` answers what `mx worker status NAME` reads.
 --objective, -O NAME keeps only the workers of that team; a filter that matches
 nothing says which filter matched nothing.
+This reads the whole project, from anywhere, inside a worker included: it is
+the view an orchestrator needs to avoid spawning a duplicate. `worker children`
+is the one read that is scoped, to the caller's own subtree.
 
 health is `ok`, `stalled` (the pane is alive but its harness has not written
 for three minutes), `error` (the pane's tail names a cause that will not

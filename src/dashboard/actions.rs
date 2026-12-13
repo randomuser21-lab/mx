@@ -763,7 +763,11 @@ fn handle_action(
                 objective: String::new(),
                 model,
                 memory_mb: None,
-                pending: false,
+                // The dashboard is a supervisor over the same command layer, not
+                // a second policy: `default_approve` decides for both, so a
+                // project that wants every spawn gated gets it from `n` too
+                // (audit commands §5.1 — the dashboard hardcoded `false`).
+                pending: app.cfg.general.default_approve,
                 approve_timeout_secs: 0,
             };
             jobs.enqueue_lifecycle(app, &format!("spawning {name}"), move || {

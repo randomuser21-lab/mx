@@ -81,3 +81,52 @@ fn a_failed_restart_keeps_the_worker_and_names_the_failure() {
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(json.contains("\"name\":\"target\""), "{json}");
 }
+
+/// A refused `set-option` during session setup fails the spawn and rolls the
+/// session back. These options are not cosmetic: `remain-on-exit` and the
+/// environment mx passes are what keep a worker's pane and identity alive, so
+/// a session that cannot be configured is killed rather than left behind with
+/// no record pointing at it.
+#[test]
+fn a_refused_session_setup_fails_the_spawn_and_leaves_nothing_running() {
+    let p = Project::new("tmuxfail-setopt");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run_env(
+        &["worker", "spawn", "--name", "halfmade", "--task", "x"],
+        &[("MX_FAKE_SET_OPTION_FAIL", "1")],
+    );
+    assert!(!ok, "an unconfigurable session must not read as a started worker: {out}{err}");
+    assert!(
+        err.contains("cannot configure session options"),
+        "the failure is not named: {err}"
+    );
+    // The session was rolled back and no record survives: nothing to leave an
+    // orphan pane behind.
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(!json.contains("halfmade"), "{json}");
+    assert!(
+        !p.logged().contains("respawn-pane -k"),
+        "a session that failed setup was still respawned: {}",
+        p.logged()
+    );
+}
+
+/// A listing whose tmux probe failed is an error, never "no workers yet": the
+/// empty answer is a fact about the project, and a broken socket is not.
+#[test]
+fn a_failed_session_listing_is_not_an_empty_project() {
+    let p = Project::new("tmuxfail-listsessions");
+    write_config(&p.dir);
+    spawn_one(&p, "target");
+    let (ok, out, err) = p.run_env(
+        &["worker", "list"],
+        &[("MX_FAKE_LIST_SESSIONS_FAIL", "1")],
+    );
+    // The listing degrades to the records it has (the session state is derived
+    // data), and whatever it prints must not claim the project is empty.
+    assert!(
+        !out.contains("No workers yet"),
+        "a refused probe read as an empty project: {out}{err}"
+    );
+    assert!(ok || !err.is_empty(), "{ok} {err}");
+}

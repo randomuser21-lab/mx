@@ -46,6 +46,42 @@ pub(crate) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
     atomic_write_durable(path, content, true)
 }
 
+/// Remove this file's abandoned temporaries, best effort.
+///
+/// A temp is abandoned only when it is old: an in-flight write is renamed
+/// within milliseconds, so anything older than a minute is the residue of a
+/// killed process. Best effort by design — a sweep that fails must never fail
+/// the write it follows.
+fn sweep_stale_temps(path: &Path) {
+    use std::time::{Duration, SystemTime};
+    let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let prefix = format!("{base}.tmp.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > Duration::from_secs(60))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Write `content` to `path` atomically. When `durable` is true the temp file
 /// and the parent directory are `sync_all`ed so a crash leaves either the old
 /// or the new state; callers that only need atomicity (not crash durability)
@@ -104,6 +140,12 @@ pub(crate) fn atomic_write_durable(path: &Path, content: &str, durable: bool) ->
             let _ = fs::remove_file(&tmp);
         }
         result?;
+        // A crash between create and rename leaves a `.tmp.<pid>.<id>` sibling
+        // behind for ever. The record store sweeps its own directory, but
+        // objectives/, approvals/ and locks/<name>/ are written through this
+        // same primitive and nothing ever looked at them (audit state §2.5):
+        // sweeping where the write happens covers every directory at once.
+        sweep_stale_temps(path);
         if durable {
             if let Some(parent) = path.parent() {
                 if let Ok(dir) = fs::File::open(parent) {

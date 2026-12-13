@@ -1050,3 +1050,177 @@ pub(crate) fn sent_texts(p: &Project) -> String {
     let buffers = fs::read_to_string(p.dir.join("buffers.log")).unwrap_or_default();
     format!("{stamps}\n{buffers}")
 }
+
+/// Assert that `text` is one well-formed JSON value, and fail with the offset
+/// where it stops being one.
+///
+/// Substring assertions (`out.contains("\"name\":\"x\"")`) survive a key moving
+/// somewhere it does not belong, an unescaped quote inside a task string, or a
+/// trailing comma that makes every consumer of `--json` break; a structural
+/// check does not. This is a parser, not a schema: it says the bytes are JSON,
+/// which is the floor every `--json` output owes its callers.
+pub(crate) fn assert_json_wellformed(what: &str, text: &str) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    skip_ws(bytes, &mut i);
+    if let Err(e) = json_value(bytes, &mut i, 0) {
+        panic!("{what}: not well-formed JSON at byte {i}: {e}\n---\n{text}\n---");
+    }
+    skip_ws(bytes, &mut i);
+    if i != bytes.len() {
+        panic!("{what}: trailing bytes after the JSON value at {i}\n---\n{text}\n---");
+    }
+}
+
+fn skip_ws(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\n' | b'\r') {
+        *i += 1;
+    }
+}
+
+fn json_value(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+    if depth > 64 {
+        return Err("nested too deeply".to_string());
+    }
+    match bytes.get(*i) {
+        None => Err("unexpected end".to_string()),
+        Some(b'{') => {
+            *i += 1;
+            skip_ws(bytes, i);
+            if bytes.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Ok(());
+            }
+            loop {
+                skip_ws(bytes, i);
+                if bytes.get(*i) != Some(&b'"') {
+                    return Err("object key is not a string".to_string());
+                }
+                json_string(bytes, i)?;
+                skip_ws(bytes, i);
+                if bytes.get(*i) != Some(&b':') {
+                    return Err("missing `:` after object key".to_string());
+                }
+                *i += 1;
+                skip_ws(bytes, i);
+                json_value(bytes, i, depth + 1)?;
+                skip_ws(bytes, i);
+                match bytes.get(*i) {
+                    Some(b',') => *i += 1,
+                    Some(b'}') => {
+                        *i += 1;
+                        return Ok(());
+                    }
+                    _ => return Err("expected `,` or `}` in object".to_string()),
+                }
+            }
+        }
+        Some(b'[') => {
+            *i += 1;
+            skip_ws(bytes, i);
+            if bytes.get(*i) == Some(&b']') {
+                *i += 1;
+                return Ok(());
+            }
+            loop {
+                skip_ws(bytes, i);
+                json_value(bytes, i, depth + 1)?;
+                skip_ws(bytes, i);
+                match bytes.get(*i) {
+                    Some(b',') => *i += 1,
+                    Some(b']') => {
+                        *i += 1;
+                        return Ok(());
+                    }
+                    _ => return Err("expected `,` or `]` in array".to_string()),
+                }
+            }
+        }
+        Some(b'"') => json_string(bytes, i),
+        Some(b't') => literal(bytes, i, "true"),
+        Some(b'f') => literal(bytes, i, "false"),
+        Some(b'n') => literal(bytes, i, "null"),
+        Some(c) if matches!(c, b'-' | b'0'..=b'9') => json_number(bytes, i),
+        Some(c) => Err(format!("unexpected byte {:?}", *c as char)),
+    }
+}
+
+fn literal(bytes: &[u8], i: &mut usize, word: &str) -> Result<(), String> {
+    if bytes[*i..].starts_with(word.as_bytes()) {
+        *i += word.len();
+        Ok(())
+    } else {
+        Err(format!("expected `{word}`"))
+    }
+}
+
+fn json_string(bytes: &[u8], i: &mut usize) -> Result<(), String> {
+    if bytes.get(*i) != Some(&b'"') {
+        return Err("expected a string".to_string());
+    }
+    *i += 1;
+    loop {
+        match bytes.get(*i) {
+            None => return Err("unterminated string".to_string()),
+            Some(b'"') => {
+                *i += 1;
+                return Ok(());
+            }
+            Some(b'\\') => {
+                *i += 1;
+                match bytes.get(*i) {
+                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => *i += 1,
+                    Some(b'u') => {
+                        *i += 1;
+                        for _ in 0..4 {
+                            match bytes.get(*i) {
+                                Some(c) if c.is_ascii_hexdigit() => *i += 1,
+                                _ => return Err("bad \\u escape".to_string()),
+                            }
+                        }
+                    }
+                    _ => return Err("bad escape".to_string()),
+                }
+            }
+            Some(c) if *c < 0x20 => return Err("raw control character in a string".to_string()),
+            Some(_) => *i += 1,
+        }
+    }
+}
+
+fn json_number(bytes: &[u8], i: &mut usize) -> Result<(), String> {
+    if bytes.get(*i) == Some(&b'-') {
+        *i += 1;
+    }
+    let start = *i;
+    while matches!(bytes.get(*i), Some(b'0'..=b'9')) {
+        *i += 1;
+    }
+    if *i == start {
+        return Err("a minus with no digits".to_string());
+    }
+    if bytes.get(*i) == Some(&b'.') {
+        *i += 1;
+        let frac = *i;
+        while matches!(bytes.get(*i), Some(b'0'..=b'9')) {
+            *i += 1;
+        }
+        if *i == frac {
+            return Err("a `.` with no digits".to_string());
+        }
+    }
+    if matches!(bytes.get(*i), Some(b'e' | b'E')) {
+        *i += 1;
+        if matches!(bytes.get(*i), Some(b'+' | b'-')) {
+            *i += 1;
+        }
+        let exp = *i;
+        while matches!(bytes.get(*i), Some(b'0'..=b'9')) {
+            *i += 1;
+        }
+        if *i == exp {
+            return Err("an exponent with no digits".to_string());
+        }
+    }
+    Ok(())
+}
