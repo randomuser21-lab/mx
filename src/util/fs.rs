@@ -5,6 +5,26 @@ use super::sanitize::display_safe;
 use std::fs;
 use std::path::Path;
 
+/// `O_NOFOLLOW`: refuse to follow a symlink planted at a path mx owns.
+///
+/// The crate stays zero-dependency (no `libc`), so the flag is spelled here —
+/// and it is **not** one number: x86 and x86_64 use `00400000`, while the
+/// asm-generic architectures (aarch64, arm, powerpc, riscv, s390x,
+/// loongarch64) use `00100000`, where `00400000` means `O_DIRECTORY` instead.
+/// This used to be copied per module, and the copies that kept the x86 literal
+/// made the symlink guard a silent no-op on every aarch64 machine (a planted
+/// link was followed instead of refused). One definition, one place to get it
+/// wrong. Exotic layouts (mips, sparc, alpha) differ again and are not covered.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+pub(crate) const O_NOFOLLOW: i32 = 0o100_000;
+
+/// `O_NONBLOCK` (`00004000` on every architecture mx supports): keeps an open
+/// of something substituted for a regular file — a FIFO — from blocking before
+/// the caller's `fstat` can refuse it. No effect on reads from a regular file.
+pub(crate) const O_NONBLOCK: i32 = 0o4_000;
+
 pub(crate) fn ensure_dir(path: &Path) -> std::io::Result<()> {
     match fs::metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(()),

@@ -5,7 +5,7 @@
 //! the project lock no other drainer is live, so a claim whose owner is gone (or
 //! too old to trust a recycled pid) is folded back into the queue path.
 
-use crate::util::display_safe;
+use crate::util::{display_safe, O_NOFOLLOW, O_NONBLOCK};
 use std::cell::RefCell;
 #[cfg(test)]
 use std::cell::Cell;
@@ -260,12 +260,6 @@ pub(crate) fn publish_claim(src: &Path, dst: &Path) -> bool {
 fn merge_before_existing(src: &Path, dst: &Path) -> PublishMerge {
     use std::io::{Read, Seek, Write};
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-    // `O_NOFOLLOW` (Linux asm-generic value `00400000`) and `O_NONBLOCK`
-    // (`00004000`), as in `inbox::append_line_path`: a swapped-in symlink
-    // fails the open with `ELOOP`, and a FIFO never blocks it before the
-    // `fstat` below can refuse the inode.
-    const O_NOFOLLOW: i32 = 0o400_000;
-    const O_NONBLOCK: i32 = 0o4_000;
     let Ok(mut dst_file) = fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)

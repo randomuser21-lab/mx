@@ -39,6 +39,17 @@ fn fold_latin(ch: char) -> char {
     }
 }
 
+/// True when [`slugify`] had to fall back because the input carries no usable
+/// character at all (`日本`, `---`, the empty string). Two such names fold to
+/// the same fallback slug, so a caller that keys storage on the slug must add
+/// something of the original name to keep them apart.
+pub(crate) fn slug_fell_back(input: &str) -> bool {
+    !input
+        .chars()
+        .map(fold_latin)
+        .any(|ch| ch.is_ascii_alphanumeric())
+}
+
 pub(crate) fn truncate_slug(input: &str, max: usize) -> String {
     let s = slugify(input);
     if s.chars().count() <= max {
