@@ -498,10 +498,10 @@ resolves the tmux socket recorded on the worker (`socket` empty means the
 pre-migration shared server), so older sessions stay killable and restartable
 after the move to per-project servers.
 
-Tool policies (`--mx-tools all|parent-only|none|LIST`) are documented by the
-CLI: `mx worker spawn --help`. A worker can narrow a child's policy but never
-widen it. A worker that cannot write its own record reports through a status
-channel, which the host merges into the record.
+A worker that cannot write its own record reports through a status channel,
+which the host merges into the record (`src/registry/status.rs`). Control of a
+worker is CLI-only: `mx worker spawn`, `mx list`, `mx worker wait`, `mx worker
+inbox`, `mx messages`, `mx worker submit-result`.
 
 ## Testing
 
