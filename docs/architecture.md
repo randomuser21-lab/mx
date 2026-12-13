@@ -15,10 +15,11 @@ end to find where a change belongs.
   git worktree is its own root and therefore its own dashboard world.
 - **CLI text is the interface.** The static help pages in `src/help.rs` are
   authoritative and answer before config loading.
-- **The CLI is the whole control surface.** mx used to also ship an MCP server
-  (`mx mcp`, `src/mcp/`, `src/mcpconfig/`, `src/policy/`); the owner removed it
-  on purpose, so a worker is driven by `mx` on its PATH and nothing else. Do
-  not add a server, a tool list or an allowlist back on top of it.
+- **The CLI is the whole control surface.** mx once also shipped a stdio tool
+  server and a per-harness tool allowlist; the project owner had both removed,
+  with their wiring, on purpose. A worker is driven by `mx` on its PATH and
+  nothing else, so do not add a server, a tool list or an allowlist back on top
+  of it.
 - **Tests pin the wire format.** `tests/` drives a per-socket fake tmux script
   and asserts on the argv log. Changing a command line is changing a contract.
 
