@@ -130,6 +130,10 @@ fn dispatch_before_config(
         // The log is what you read when the config is the broken thing, so it
         // must answer before Config::load can fail.
         "log" | "logs" => Ok(Some(cmd_log(root, &rest[1..])?)),
+        // The feedback box is the one human channel: a report about a broken
+        // project must go out even when that project's config is the thing
+        // that is broken, so it answers before Config::load like the log does.
+        "feedback" | "feedbacks" => Ok(Some(cmd_feedback(root, &rest[1..])?)),
         // Global audit trail; needs no project state, so it answers before
         // Config::load like the log does.
         "history" => Ok(Some(cmd_history(&rest[1..])?)),
@@ -220,9 +224,6 @@ fn dispatch_after_config(
         "objective" | "objectives" => {
             cmd_objective(&root, tail)
         }
-        // The feedback box is a machine-wide safety valve: any caller can
-        // report a broken harness, and only the orchestrator reads it back.
-        "feedback" | "feedbacks" => cmd_feedback(&root, tail),
         // Coordination: any worker may take a lock, because the lock is what
         // keeps two workers from colliding.
         "lock" => cmd_lock(&root, tail),
@@ -233,6 +234,12 @@ fn dispatch_after_config(
             let Some(sub) = tail.first() else {
                 return cmd_list(&root, &cfg, &[]);
             };
+            // `mx worker --json` is the bare form with a flag: the index
+            // promises `mx worker` is `mx worker list`, and a leading option
+            // carries no subcommand word to resolve, so it belongs to `list`.
+            if sub.starts_with('-') {
+                return cmd_list(&root, &cfg, tail);
+            }
             let sub_args = &tail[1..];
             // Canonicalise the spelling: every alias runs the same verb.
             let canonical = surface::canonical_worker_sub(sub);

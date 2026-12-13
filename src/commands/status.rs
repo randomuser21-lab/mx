@@ -12,8 +12,11 @@ use crate::registry::{self, Worker};
 use crate::util::{self, human_age};
 use crate::worker::{self, Caller};
 use std::path::Path;
-// The record-status vocabulary has one definition, in `registry::record`.
-pub(crate) use crate::registry::RECORD_STATUSES as STATES;
+// The vocabulary a worker may write: `SETTABLE_STATUSES`, not
+// `RECORD_STATUSES`. The two differ by `killed`, which only `mx worker kill`
+// writes, so keeping the shorthand on the wider list let `mx worker status
+// killed` through the parser to be refused later by the registry.
+pub(crate) use crate::registry::SETTABLE_STATUSES as STATES;
 /// The usage of `mx worker status`, printed for the shapes that are still
 /// ambiguous: no argument from the orchestrator, or an option in a positional
 /// slot.

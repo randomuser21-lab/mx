@@ -97,7 +97,7 @@ That isolation is intended. If you want a worker to appear in a dashboard, start
 that dashboard inside the same worktree.
 
 A worker spawned by the local binary inherits `MX_BIN` pointing at
-`target/debug/mx`, so a nested `spawn_worker` runs the same build. A harness
+`target/debug/mx`, so a nested `mx worker spawn` runs the same build. A harness
 started directly (`codex`, `claude`, ...) uses whatever mx wiring is already
 installed (global or project-level); do not "fix" that during feature work by
 re-running `mx install`.

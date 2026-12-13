@@ -209,7 +209,11 @@ fn print_list(groups: &[Group]) {
     }
 }
 
-/// `mx master --json`: the same data as a single JSON array of projects.
+/// `mx master --json`: the same data as a single JSON array of projects, each
+/// worker rendered through the registry's `--json` view (`to_json_line`, the
+/// one `mx worker list --json` uses). The raw record used to be emitted here,
+/// which reported `running` where every other surface reports the derived
+/// `waiting`, and carried fields the view deliberately hides.
 fn print_json(groups: &[Group]) {
     let mut out = String::from("[");
     for (gi, group) in groups.iter().enumerate() {
@@ -223,7 +227,7 @@ fn print_json(groups: &[Group]) {
             if wi > 0 {
                 out.push(',');
             }
-            out.push_str(&registry::to_json(worker));
+            out.push_str(&registry::to_json_line(worker));
         }
         out.push_str("]}");
     }

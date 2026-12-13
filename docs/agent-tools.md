@@ -243,9 +243,15 @@ A read returns the complete lines that appeared since *this reader's* last
 committed read. Human output is `name:LINE  <json>` per line, with a malformed
 line printed as `name:LINE  invalid JSON: <text>` instead of swallowed. `--json`
 returns `{"name":…,"cursor":…,"lines":[{"line":N,"json":VALUE}],"skipped":N}`;
+a malformed line carries its bytes as `{"line":N,"json":null,"text":RAW}`, so
+`null` means "not JSON" and never "the value null".
 `--all --json` returns `{"workers":{"<name>":{"cursor":…,"lines":[…],"skipped":N}}}`
 and only for workers that actually have an outbox. A worker with no outbox yet
 prints `NAME: no OUTBOX.jsonl yet (path)` rather than an error.
+
+One read reads at most 4 MiB of complete lines. A file bigger than that is
+read in several passes: the cursor stops at the last complete line and the
+rest arrives on the next read, with a stderr warning when a pass was capped.
 
 - Inside a worker, `NAME` defaults to that worker's own outbox.
 - `--all` reads every worker in your subtree that has an outbox.

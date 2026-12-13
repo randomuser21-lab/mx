@@ -86,7 +86,11 @@ Exit codes:
                              warnings alone still exit 0
   mx restore              1 when some workers could not be restored (the
                              report is still printed)
-  mx lock acquire -- CMD  mx exits with CMD's own exit code
+  mx lock acquire NAME -- CMD
+                           mx exits with CMD's own exit code; a CMD killed by
+                           a signal has no exit code, so mx exits 1
+  mx-<verb>               an external `mx-<verb>` on PATH is run as-is, and mx
+                           exits with the code it returns (42 stays 42)
 
 Global options:
   --root, -C DIR             project root; --root DIR, -C DIR and --root=DIR
@@ -390,8 +394,8 @@ Usage:
   mx master --list, -l      plain text, one project per block
   mx master --json          one JSON array of {root, workers:[...]}
 
---json wins when both --json and --list are given; any other positional is
-ignored.
+--json wins when both --json and --list are given. A positional argument is
+refused: `mx master list` is a usage error, not a silent listing.
 
 Keys:
   up/down, k/j   move the selection
@@ -669,7 +673,9 @@ worker NAME when one is given.
 Inside a worker, naming a worker outside its own subtree is refused as out of
 range, and a caller with no resolvable identity at all is an error.
 
---json prints the same records as `mx worker list --json`.
+--json prints the same records as `mx worker list --json`. The read is scoped
+to the caller: a parent reads its descendants, and a worker cannot read outside
+its own subtree.
 ";
 
 pub(crate) const WORKER_OPEN_HELP: &str = r"mx worker open — attach to the worker's tmux session
@@ -767,8 +773,8 @@ refused by name, with the names that are in range. The same combinations are
 refused as in the inbox: --since with --all, a name with --all, and --since
 with --reset.
 
-A failed send writes nothing: the log records deliveries, not intents. When run
-inside a worker, the read is scoped to that worker's own subtree.
+A failed send writes nothing: the log records deliveries, not intents. Run
+inside a worker, the read stops at its own subtree, exactly like the inbox.
 "#;
 
 pub(crate) const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — send one message to every live worker of a scope
@@ -784,7 +790,7 @@ alias on this verb (unlike `wait`, `list` and `spawn`): `-O` in option
 position is refused as an unknown option. The caller and its ancestors are never targets (run
 from a worker, its whole caller chain is excluded; the orchestrator's
 plain CLI, with no resolved caller name, excludes nothing). A scope that
-matches nothing is an error. Dead workers are
+matches nothing is an error, matching `mx worker wait`. Dead workers are
 reported as "NAME: not running" in the Failed list instead of being
 skipped. A lock failure, an incarnation change, or a text still parked in
 the composer after re-submit likewise lands in Failed:, not Delivered:.
@@ -792,7 +798,7 @@ The per-worker sends run concurrently (at most 8 at a time), so a
 wide fan-out does not pay the per-message Enter gap serially.
 
 The report is "Delivered to: ... Failed: ..."; exit code 1 when nothing was
-delivered.
+delivered. Run from a worker, the caller chain above it is never a target.
 "#;
 
 pub(crate) const WORKER_STATUS_HELP: &str = r"mx worker status — read or update a worker's status
@@ -840,8 +846,7 @@ Usage:
 Appends one line to the worker's outbox
 (<dir>/sandbox/<name>/OUTBOX.jsonl) and sets the status: `--ok` (the default)
 sets `done`, `--fail` (or its alias `--error`) sets `error`. The parent reads it with
-`mx worker inbox NAME`, whose
-cursor is per reader and at-least-once: a crash between delivery and commit
+`mx worker inbox NAME`, whose cursor is per reader and at-least-once: a crash between delivery and commit
 replays a line for the same reader instead of losing it.
 
 A long write-up belongs in a file: pass its path with --artifact (repeatable) so the
@@ -1135,18 +1140,17 @@ pub(crate) fn page_for(path: &[String]) -> Result<&'static str, String> {
     let rest = &path[1..];
     if let Some(group) = crate::cli::surface::group_name(first) {
         return match rest {
-            [] => Ok(render(crate::cli::surface::group_page(group).unwrap_or(HELP))),
-            [sub] => {
-                if group == "worker" {
-                    if let Some(page) = crate::cli::surface::worker_page(sub) {
-                        return Ok(render(page));
-                    }
-                }
-                let full = format!("{group} {sub}");
-                crate::cli::surface::verb(&full)
-                    .map(|v| render(v.page))
-                    .ok_or_else(|| unknown_topic(path))
-            }
+            // A group word always has a page: `GROUPS` carries the const it
+            // prints, so the `unwrap_or` fallback could never be taken.
+            [] => Ok(render(
+                crate::cli::surface::group_page(group).expect("a group has a page"),
+            )),
+            // One lookup for both groups: a worker subcommand is the row
+            // `worker <sub>`, which `verb` resolves through the table's own
+            // aliases, so the worker branch this replaces restated it.
+            [sub] => crate::cli::surface::verb(&format!("{group} {sub}"))
+                .map(|v| render(v.page))
+                .ok_or_else(|| unknown_topic(path)),
             _ => Err(unknown_topic(path)),
         };
     }
@@ -1300,7 +1304,20 @@ mod tests {
     #[test]
     fn the_harness_pages_read_the_registry() {
         let (names, piped) = harness_names();
-        assert_eq!(piped, names.replace(", ", "|"), "one list, two spellings");
+        // `piped` is derived from `names`, so asserting the derivation back at
+        // itself could never fail. Check what the pages need from each form.
+        assert!(!piped.contains(", "), "the piped form kept a comma: {piped}");
+        assert_eq!(
+            piped.matches('|').count(),
+            names.matches(", ").count(),
+            "one separator per name: {piped}"
+        );
+        for name in crate::harness::builtin_names().split(", ") {
+            assert!(
+                piped.split('|').any(|piped_name| piped_name == name),
+                "`{name}` is missing from the piped form: {piped}"
+            );
+        }
 
         let install = page_for(&path(&["install"])).expect("the install page exists");
         assert!(
@@ -1457,6 +1474,24 @@ mod tests {
         );
     }
 
+    /// The `STATE` word list on the index and on the status page is a second
+    /// copy of `registry::SETTABLE_STATUSES`, the only definition. Pin both to
+    /// it: adding a settable state otherwise leaves the two texts advertising
+    /// fewer states than the parser accepts, and nothing noticed.
+    #[test]
+    fn the_status_word_lists_match_the_registry() {
+        let words = crate::registry::SETTABLE_STATUSES.join("|");
+        assert!(
+            index().contains(&words),
+            "the index lost a settable state: {words}"
+        );
+        let page = page_for(&path(&["worker", "status"])).expect("the status page exists");
+        assert!(
+            page.contains(&words),
+            "the status page lost a settable state: {words}"
+        );
+    }
+
     /// Every `mx <verb>` and `--flag` named in compiled text must resolve
     /// through the command table (`cli::surface`). This is the class of bug
     /// the audits found in three different places: the compiled playbook
@@ -1465,7 +1500,41 @@ mod tests {
     /// inside the binary catches the next one.
     #[test]
     fn compiled_text_only_names_commands_the_surface_has() {
-        let mut texts: Vec<(&str, &'static str)> = vec![
+        let texts = shipped_texts();
+        let mut problems = Vec::new();
+        for (name, text) in texts {
+            problems.extend(text_problems(name, text));
+        }
+        assert!(
+            problems.is_empty(),
+            "compiled text advertises:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    /// Names of the control surfaces mx used to ship and no longer does. A page
+    /// or a doc that names one sends an agent to a call that cannot work, and a
+    /// plain token scan is enough to keep them out: extend the list when a
+    /// surface is removed, never when one is added.
+    const REMOVED_SURFACES: &[&str] = &[
+        "--mx-tools",
+        "mx_tools",
+        "read_worker",
+        "list_workers",
+        "message_children",
+        "message_objective",
+        "report_feedback",
+        "wait_workers",
+        "spawn_worker",
+        "messages: true",
+    ];
+
+    /// Every shipped text, compiled or not: the pages the binary prints, the
+    /// playbook baked in with `include_str!`, and the docs an agent reads in
+    /// the tree. The command/flag walk below and the removed-surface scan share
+    /// this one list, so a new page is covered by both the moment it is added.
+    fn shipped_texts() -> Vec<(&'static str, &'static str)> {
+        vec![
             ("HELP", index()),
             ("OBJECTIVE_HELP", OBJECTIVE_HELP),
             ("FEEDBACK_HELP", FEEDBACK_HELP),
@@ -1516,14 +1585,44 @@ mod tests {
                 ),
             ),
             ("brief", Box::leak(brief_text().into_boxed_str())),
-        ];
+        ]
+    }
+
+    /// The docs an agent reads in the tree. They are not compiled into the
+    /// binary, so the command walk above cannot check them line by line, but
+    /// they are user-facing text and are scanned for removed surfaces.
+    fn doc_texts() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("docs/agent-tools.md", include_str!("../docs/agent-tools.md")),
+            ("docs/architecture.md", include_str!("../docs/architecture.md")),
+            ("docs/dev-workflow.md", include_str!("../docs/dev-workflow.md")),
+            ("docs/sharp-edges.md", include_str!("../docs/sharp-edges.md")),
+            ("AGENTS.md", include_str!("../AGENTS.md")),
+        ]
+    }
+
+    /// The inverse guard: a shipped text must not name a control surface mx
+    /// removed. `compiled_text_only_names_commands_the_surface_has` only checks
+    /// tokens that follow `mx `, so a bare tool name (`read_worker`,
+    /// `message_children`, `wait_workers`) passed every sweep until this test.
+    #[test]
+    fn no_shipped_text_names_a_removed_control_surface() {
         let mut problems = Vec::new();
-        for (name, text) in texts.drain(..) {
-            problems.extend(text_problems(name, text));
+        for (name, text) in shipped_texts().into_iter().chain(doc_texts()) {
+            for (line_no, line) in text.lines().enumerate() {
+                for removed in REMOVED_SURFACES {
+                    if line.contains(removed) {
+                        problems.push(format!(
+                            "{name}:{}: `{removed}` was removed from mx",
+                            line_no + 1
+                        ));
+                    }
+                }
+            }
         }
         assert!(
             problems.is_empty(),
-            "compiled text advertises:\n{}",
+            "shipped text names a removed control surface:\n{}",
             problems.join("\n")
         );
     }
@@ -1792,7 +1891,12 @@ mod tests {
     /// refused, a correct one passes, and a `--help` is always allowed.
     #[test]
     fn the_text_checker_pins_a_flag_from_another_verb() {
-        assert!(text_problems("t", "  mx worker list --parent").is_empty() == false);
+        let problems = text_problems("t", "  mx worker list --parent");
+        assert!(!problems.is_empty(), "another verb's flag passed the checker");
+        assert!(
+            problems.iter().any(|p| p.contains("--parent")),
+            "the checker complained about something else: {problems:?}"
+        );
         assert!(text_problems("t", "  mx worker list --json").is_empty());
         assert!(text_problems("t", "  mx worker prune --parent NAME").is_empty());
         assert!(text_problems("t", "  mx worker list --json --help").is_empty());

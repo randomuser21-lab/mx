@@ -5,16 +5,12 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-/// Every status a record may carry, in canonical order. `exited` is
-/// synthesized by refresh and never persisted; `pending` (approval) is set at
-/// spawn and never through a status write. This is the one definition of the
-/// vocabulary; every other list derives from it.
-pub(crate) const RECORD_STATUSES: &[&str] =
-    &["running", "waiting", "done", "error", "paused", "killed"];
-
-/// The statuses a worker may set itself: everything except `killed`, which is
-/// the record of a closed session and only `mx worker kill` may write it. The
-/// `mx worker status` accepts exactly this list.
+/// The statuses a worker may set itself, in canonical order: everything except
+/// `killed`, which is the record of a closed session and only `mx worker kill`
+/// may write it. This is the one definition of the writable vocabulary, and
+/// `mx worker status` accepts exactly this list. (`exited` is synthesized by a
+/// refresh and never persisted; `pending` is set at spawn, not by a status
+/// write.)
 pub(crate) const SETTABLE_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
 
 /// How a status write reaches a record. Frozen by SPEC-01

@@ -35,7 +35,8 @@ impl InboxLine {
         self.parsed.as_ref().map(Json::to_json)
     }
 
-    /// `{"line":N,"json":VALUE}`; `json` is null on a malformed line. The
+    /// `{"line":N,"json":VALUE}`, or `{"line":N,"json":null,"text":RAW}` on
+    /// a malformed line, so the bytes the worker wrote are still readable. The
     /// production paths render into the caller's buffer (see `render_json`);
     /// this owned form is what the unit tests pin the bytes with, so it only
     /// exists in the test build.
@@ -69,7 +70,14 @@ impl InboxLine {
             // foreign one it normalizes, so no `to_json` `String` is allocated
             // just to compare against `text`.
             Some(value) => value.write_into(out),
-            None => out.push_str("null"),
+            None => {
+                // `json:null` alone is indistinguishable from a literal `null`
+                // payload and threw the text away, while the human output and
+                // docs/agent-tools.md both promise `invalid JSON: <text>`. The
+                // raw line travels with it instead of being dropped.
+                out.push_str("null,\"text\":");
+                crate::registry::json_string_into(out, &self.text);
+            }
         }
         out.push('}');
     }
@@ -162,16 +170,16 @@ pub(crate) fn result_line(result: &ResultLine<'_>) -> String {
     out.push_str("],\"blocked\":");
     json_string_into(&mut out, result.blocked);
     let _ = write!(out, ",\"at\":{}", crate::util::now_secs());
-    if !result.artifact.is_empty() {
-        out.push_str(",\"artifact\":[");
-        for (i, path) in result.artifact.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            json_string_into(&mut out, path);
+    // `artifact` is written even when empty, like every other field above: a
+    // key that disappears turns a read into a presence check.
+    out.push_str(",\"artifact\":[");
+    for (i, path) in result.artifact.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
         }
-        out.push(']');
+        json_string_into(&mut out, path);
     }
+    out.push(']');
     out.push('}');
     out
 }

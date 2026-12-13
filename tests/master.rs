@@ -76,6 +76,12 @@ fn master_lists_workers_from_every_project() {
     assert!(json.contains("alpha"), "alpha missing: {json}");
     assert!(json.contains("项目"), "项目 missing: {json}");
     assert!(json.contains("\"root\""), "no root key: {json}");
+    // The worker objects are the `mx worker list --json` view, not the raw
+    // record: the derived fields are present and the on-disk ones are not, so
+    // `master --json` cannot report `running` where every other surface says
+    // the derived `waiting`.
+    assert!(json.contains("\"has_outbox\""), "raw record leaked: {json}");
+    assert!(!json.contains("\"version\""), "raw record leaked: {json}");
 
     // --list is the human view and also carries both.
     let (ok, list, err) = a.run_global(&["master", "--list"], &state, &[]);

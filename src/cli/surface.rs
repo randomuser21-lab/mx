@@ -317,7 +317,7 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "worker status",
-        aliases: &[],
+        aliases: &["status"],
         top_level_aliases: &["status"],
         hidden_aliases: &[],
         flags: &[],
@@ -367,7 +367,7 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "worker wait",
-        aliases: &[],
+        aliases: &["wait"],
         top_level_aliases: &["wait"],
         hidden_aliases: &[],
         flags: &[
@@ -392,7 +392,7 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "worker restart",
-        aliases: &[],
+        aliases: &["restart"],
         top_level_aliases: &["restart"],
         hidden_aliases: &[],
         flags: &[flag("--fresh", false), flag("--model", true)],
@@ -920,15 +920,6 @@ pub(crate) fn top_level_worker_alias(command: &str) -> Option<&'static str> {
         .and_then(|v| v.path.strip_prefix("worker "))
 }
 
-/// The page of a `mx worker <word>` spelling.
-pub(crate) fn worker_page(word: &str) -> Option<&'static str> {
-    let full = format!("worker {word}");
-    VERBS
-        .iter()
-        .find(|v| v.path == full || v.aliases.contains(&full.as_str()))
-        .map(|v| v.page)
-}
-
 /// Every top-level spelling a suggestion may name.
 pub(crate) fn top_level_spellings() -> Vec<&'static str> {
     let mut out = Vec::new();
@@ -1229,10 +1220,21 @@ mod tests {
         assert_eq!(top_level_worker_alias("ls"), Some("list"));
         assert_eq!(top_level_worker_alias("team"), None);
         assert_eq!(top_level_worker_alias("children"), None);
-        // Every worker verb is reachable both ways it is supposed to be.
+        // Every worker verb is reachable both ways it is supposed to be. The
+        // loop this replaces asked `canonical_worker_sub(path)` to reproduce the
+        // `sub` it was handed, which could only fail on a duplicate path.
         for verb in VERBS.iter().filter(|v| v.path.starts_with("worker ")) {
             let sub = verb.path.strip_prefix("worker ").expect("worker path");
             assert_eq!(canonical_worker_sub(sub), Some(sub));
+            // A top-level spelling must also be a listed alias, or `mx <word>`
+            // runs while the alias paragraph and `verb(word)` miss it.
+            for word in verb.top_level_aliases {
+                assert!(
+                    verb.aliases.contains(word),
+                    "`mx {word}` runs but `{}` does not list it in aliases",
+                    verb.path
+                );
+            }
         }
     }
 
@@ -1241,32 +1243,21 @@ mod tests {
     /// spawn-team included) keeps its post-command globals.
     #[test]
     fn the_strip_rule_covers_every_no_free_text_verb() {
-        for sub in [
-            "list",
-            "children",
-            "open",
-            "capture",
-            "inbox",
-            "messages",
-            "broadcast",
-            "status",
-            "submit-result",
-            "wait",
-            "restart",
-            "kill",
-            "prune",
-            "approve",
-            "deny",
-            "spawn-team",
-        ] {
-            if sub == "broadcast" {
-                assert!(!strip_safe_worker(sub), "broadcast carries a message");
+        // Iterate the table: the hand-copied list this replaces stayed green for
+        // a row it never named, which is the drift the test exists to stop.
+        let mut covered = 0;
+        for verb in VERBS.iter().filter(|v| v.path.starts_with("worker ")) {
+            if verb.takes_free_text {
                 continue;
             }
+            let sub = verb.path.strip_prefix("worker ").expect("worker path");
             assert!(strip_safe_worker(sub), "`{sub}` should keep globals");
+            covered += 1;
         }
+        assert_eq!(covered, 15, "every no-free-text worker row is covered");
         assert!(!strip_safe_worker("spawn"), "spawn takes a task");
         assert!(!strip_safe_worker("send"), "send takes a message");
+        assert!(!strip_safe_worker("broadcast"), "broadcast carries a message");
         assert!(strip_safe_command("log"));
         assert!(!strip_safe_command("objective"), "the group is narrowed");
         assert!(strip_safe_group_sub("objective", "list"));

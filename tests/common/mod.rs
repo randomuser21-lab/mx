@@ -718,12 +718,12 @@ impl Project {
             command.env(key, value);
         }
         let mut child = command.spawn().unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        // A child that refuses its arguments exits without reading stdin (the
+        // refusal this helper exists to observe), so a broken pipe is expected
+        // there. Any other write error is still a failure.
+        if let Err(e) = child.stdin.as_mut().unwrap().write_all(input.as_bytes()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
         let out = child.wait_with_output().unwrap();
         (
             out.status.success(),
