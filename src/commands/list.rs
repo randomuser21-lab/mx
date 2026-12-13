@@ -4,7 +4,7 @@
 
 use super::{unknown_option, write_json_array, ArgCursor};
 use crate::config::Config;
-use crate::dashboard::refresh_statuses;
+use crate::worker::refresh_statuses;
 use crate::log;
 use crate::registry;
 use crate::util::{self, human_age, shorten_path};

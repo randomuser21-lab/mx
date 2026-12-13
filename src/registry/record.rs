@@ -16,6 +16,24 @@ pub(crate) const RECORD_STATUSES: &[&str] = &[
     "pending", "running", "waiting", "done", "error", "paused", "denied", "killed",
 ];
 
+/// Statuses that must not be overwritten by a refresh or counted as pending.
+///
+/// `denied` is terminal because a refused request never starts: a `wait` that
+/// counted it as pending would block for the whole timeout on a worker that
+/// will never run.
+///
+/// It classifies a record, so it lives beside [`RECORD_STATUSES`] rather than
+/// in `worker`, where it used to force `registry -> worker` for a test.
+/// `worker` re-exports both names, so the call sites are unchanged.
+pub(crate) fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "killed" | "done" | "error" | "paused" | "denied")
+}
+
+/// Terminal statuses plus the synthesized `exited` state.
+pub(crate) fn is_finished_status(status: &str) -> bool {
+    is_terminal_status(status) || status == "exited"
+}
+
 /// [`RECORD_STATUSES`] plus the one status this build synthesizes and never
 /// writes (`exited`, see `worker::refresh`). A record may be *read* with any of
 /// these, so the transition matrix accepts them as a `from`.
@@ -160,7 +178,7 @@ pub(crate) struct Worker {
     /// the on-disk bytes stay identical and `respawn_record`'s record compare
     /// is unaffected. A wedged harness keeps `status: "running"`; this is what
     /// tells the two apart.
-    pub health: crate::worker::Health,
+    pub health: crate::registry::Health,
     /// Seconds since the pane last wrote, `None` when tmux reported no
     /// activity timestamp or this thread never refreshed.
     pub last_output_secs: Option<u64>,

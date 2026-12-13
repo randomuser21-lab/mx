@@ -17,6 +17,10 @@ pub(crate) fn append(path: &Path, entry: &Entry) -> Result<(), String> {
             display_safe(&e.to_string(), false)
         )
     })?;
+    // Rotation and the append are one critical section: without the lock a
+    // concurrent appender keeps writing to the inode that just became `.1`,
+    // and `read` never looks there again.
+    super::with_box_lock(path, || {
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() >= MAX_BYTES {
             let rotated = path.with_extension("jsonl.1");
@@ -43,4 +47,5 @@ pub(crate) fn append(path: &Path, entry: &Entry) -> Result<(), String> {
                 display_safe(&e.to_string(), false)
             )
         })
+    })
 }

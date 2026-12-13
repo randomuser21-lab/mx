@@ -159,11 +159,6 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     }
 }
 
-/// The topic list, for the pages that advertise the command.
-pub(crate) fn topic_names() -> String {
-    topics_line()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

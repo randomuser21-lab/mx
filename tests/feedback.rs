@@ -707,3 +707,30 @@ fn feedback_selects_one_projects_reports() {
     assert!(ok, "{err}");
     assert!(out.contains("would prune 1 of 2"), "{out}");
 }
+
+/// The box is the one machine-wide store with no project lock, so `append` and
+/// `prune` take a sidecar flock: rotate+append is one critical section, and so
+/// is read+filter+rewrite. A report appended between a prune's read and its
+/// rename used to be acknowledged and then silently dropped.
+///
+/// The race window itself cannot be pinned from a test, so this pins the two
+/// observable consequences: the sidecar exists after a write (the lock is on
+/// the path, not next to it), and the file it guards is the one the command
+/// reports.
+#[test]
+fn the_box_is_written_under_a_sidecar_lock() {
+    let p = Project::new("feedback-lock");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    let (ok, _, err) = p.run_env(&["feedback", "report", "--feedback", "locked"], &env);
+    assert!(ok, "{err}");
+    let lock = p.dir.join("feedback.jsonl.lock");
+    assert!(lock.is_file(), "append did not take the box lock");
+
+    // Prune rewrites under the same lock and leaves the file readable.
+    let (ok, _, err) = p.run_env(&["feedback", "prune", "--worker", "nobody"], &env);
+    assert!(ok, "{err}");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("locked"), "{text}");
+}

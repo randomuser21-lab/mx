@@ -25,8 +25,45 @@ pub(crate) use prune::prune;
 pub(crate) use report::append;
 
 use crate::registry::{json_string, Json};
-use crate::util::{home_dir, now_secs};
+use crate::util::{display_safe, home_dir, now_secs};
 use std::path::{Path, PathBuf};
+
+/// The box's cross-process lock, held across (rotate + append) and across
+/// (read + filter + rewrite).
+///
+/// The box is the one machine-wide store with no project lock: two `mx`
+/// processes could append while a prune rewrote the file, and a report
+/// acknowledged to an agent was then silently dropped. A rotation had the same
+/// hole — a line written into the inode that became `.1` was never read again.
+/// The lock lives on a sidecar that is never renamed, so every process
+/// serialises on the same inode across a rotation. Failing to take it fails the
+/// write, exactly as `log.rs` does: an unlocked fallback would reopen the race
+/// the lock exists to close.
+fn lock_box(path: &Path) -> Result<std::fs::File, String> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let lock_path = PathBuf::from(name);
+    let shown = |p: &Path| display_safe(&p.display().to_string(), false);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("cannot open {}: {}", shown(&lock_path), display_safe(&e.to_string(), false)))?;
+    crate::registry::lock_file(&file)
+        .map_err(|e| format!("cannot lock {}: {}", shown(&lock_path), display_safe(&e.to_string(), false)))?;
+    Ok(file)
+}
+
+/// Run `body` with the box locked. Returns the held lock file as the guard: it
+/// releases on drop, including on the error path.
+pub(crate) fn with_box_lock<T>(
+    path: &Path,
+    body: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = lock_box(path)?;
+    body()
+}
 
 /// Rotate before the file grows past this. A global box must not grow without
 /// bound; the previous generation keeps the earlier reports.

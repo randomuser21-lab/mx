@@ -20,7 +20,7 @@ fn record(name: &str) -> Worker {
         socket: String::new().into(),
         model: String::new().into(),
         objective: String::new().into(),
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,

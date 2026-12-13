@@ -25,7 +25,7 @@ fn nested_locks_are_reentrant_on_one_thread() {
         socket: "".into(),
         model: "".into(),
         objective: "".into(),
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,
@@ -100,7 +100,7 @@ fn a_status_channel_merge_leaves_the_rest_of_the_record_alone() {
         socket: "".into(),
         model: "".into(),
         objective: "".into(),
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,
@@ -138,7 +138,7 @@ fn merge_status_channels_into_applies_a_channel_once() {
         socket: "".into(),
         model: "".into(),
         objective: "".into(),
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,
@@ -181,7 +181,7 @@ fn saves_from_two_threads_do_not_lose_records() {
         socket: "".into(),
         model: "".into(),
         objective: "".into(),
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,
@@ -220,7 +220,7 @@ fn update_rereads_under_lock_and_never_resurrects() {
         socket: "".into(),
         model: "".into(),
         objective: "".into(),
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,
@@ -232,7 +232,7 @@ fn update_rereads_under_lock_and_never_resurrects() {
     save(&root, &make("killed")).unwrap();
     let stale = make("running");
     let wrote = update(&root, &stale, |live| {
-        if crate::worker::is_terminal_status(&live.status) {
+        if crate::registry::is_terminal_status(&live.status) {
             return false;
         }
         live.status = "error".into();
@@ -452,7 +452,7 @@ fn tree_order_puts_children_under_their_parent() {
         socket: "".into(),
         model: "".into(),
         objective: "".into(),
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,

@@ -1,6 +1,13 @@
 use crate::tmux::Tmux;
-use super::{is_terminal_status, tmux_for, turn_failure_reason};
+use super::{tmux_for, turn_failure_reason};
 use crate::registry::Worker;
+// `Health` used to be defined here; the record field owns it now
+// (`registry/health.rs`), and this re-export keeps every `worker::Health`
+// spelling in the tree — and `super::Health` inside `worker` — unchanged.
+pub(crate) use crate::registry::Health;
+// Moved with `Health`: both classify a record, so they live in `registry` and
+// keep their `worker::` spelling here.
+pub(crate) use crate::registry::{is_finished_status, is_terminal_status};
 use std::time::Duration;
 
 /// How long a pane may go without writing before mx calls it stalled.
@@ -33,37 +40,6 @@ pub(crate) const IDLE_SAMPLE: Duration = Duration::from_secs(2);
 /// late-spawn delay from it instead of sleeping a number kept in sync by hand.
 pub(crate) const UNKNOWN_NAME_GRACE_SECS: u64 = 2;
 pub(crate) const UNKNOWN_NAME_GRACE: Duration = Duration::from_secs(UNKNOWN_NAME_GRACE_SECS);
-
-/// Liveness of one worker's harness, derived from its pane.
-///
-/// Presentation only: it never writes back into `status`. A harness whose
-/// provider answers 404 on every request keeps `status: "running"`, and a
-/// transient 404 while a model list loads must not relabel a live worker.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Health {
-    /// Nothing wrong mx can see: the pane is quiet, dead, or too young to
-    /// judge.
-    Ok,
-    /// The pane is alive and its harness has not written for
-    /// [`STALL_AFTER_SECS`].
-    Stalled,
-    /// The pane's tail names a cause the harness will not recover from.
-    Error(String),
-    /// mx could not look at the pane at all: tmux is unreachable.
-    Unknown,
-}
-
-impl Health {
-    /// The word `mx worker list --json` reports.
-    pub(crate) fn as_str(&self) -> &'static str {
-        match self {
-            Health::Ok => "ok",
-            Health::Stalled => "stalled",
-            Health::Error(_) => "error",
-            Health::Unknown => "unknown",
-        }
-    }
-}
 
 /// One pane as the liveness rules see it, taken from the single
 /// `list-panes -a` snapshot. Indexing panes by session keeps the per-worker

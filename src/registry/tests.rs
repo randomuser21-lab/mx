@@ -20,7 +20,7 @@ fn json_round_trip() {
         socket: "".into(),
         model: "".into(),
         objective: "".into(),
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,
@@ -58,7 +58,7 @@ fn a_write_read_write_round_trip_is_byte_identical() {
     let root = TempRoot::new("regroundtrip");
     ensure_state(&root).unwrap();
     let mut worker = sample("round trip", 7);
-    worker.health = crate::worker::Health::Stalled;
+    worker.health = crate::registry::Health::Stalled;
     worker.last_output_secs = Some(320);
     save(&root, &worker).unwrap();
     let loaded = find(&root, "round trip").unwrap().unwrap();
@@ -81,7 +81,7 @@ fn liveness_is_presentation_only() {
         "{}",
         to_json_line(&worker)
     );
-    worker.health = crate::worker::Health::Stalled;
+    worker.health = crate::registry::Health::Stalled;
     worker.last_output_secs = Some(320);
     let line = to_json_line(&worker);
     assert!(line.contains("\"health\":\"stalled\""), "{line}");
@@ -220,7 +220,7 @@ pub(crate) fn sample(name: &str, updated: u64) -> Worker {
         socket: "".into(),
         model: "".into(),
         objective: "".into(),
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,

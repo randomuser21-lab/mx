@@ -56,19 +56,6 @@ pub(crate) fn socket_ref(worker: &Worker) -> &str {
     }
 }
 
-/// Statuses that must not be overwritten by a refresh or counted as pending.
-///
-/// `denied` is terminal because a refused request never starts: a `wait` that
-/// counted it as pending would block for the whole timeout on a worker that
-/// will never run.
-pub(crate) fn is_terminal_status(status: &str) -> bool {
-    matches!(status, "killed" | "done" | "error" | "paused" | "denied")
-}
-
-/// Terminal statuses plus the synthesized `exited` state.
-pub(crate) fn is_finished_status(status: &str) -> bool {
-    is_terminal_status(status) || status == "exited"
-}
 /// Session slugs must stay unique after truncation, otherwise two distinct
 /// agent names silently map to the same tmux session.
 pub(crate) fn session_slug(name: &str, max: usize) -> String {

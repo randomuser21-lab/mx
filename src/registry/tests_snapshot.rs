@@ -153,7 +153,7 @@ fn workers_directory_wins_over_a_legacy_duplicate() {
         socket: "".into(),
         model: "".into(),
         objective: "".into(),
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,

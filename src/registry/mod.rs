@@ -15,6 +15,7 @@
 
 mod json;
 mod lock;
+mod health;
 mod record;
 mod record_io;
 mod scan;
@@ -28,9 +29,10 @@ pub(crate) use json::{json_string, json_string_into, Json};
 pub(crate) use lock::{ensure_state, lock, workers_dir, RegistryLock, ROOT_MARKER};
 #[cfg(test)]
 pub(crate) use lock::{reset_workers_dir_calls, workers_dir_calls};
+pub(crate) use health::Health;
 pub(crate) use record::{
-    can_transition, new_incarnation_token, TransitionVia, Worker, KNOWN_STATUSES,
-    SETTABLE_STATUSES,
+    can_transition, is_finished_status, is_terminal_status, new_incarnation_token, TransitionVia,
+    Worker, KNOWN_STATUSES, SETTABLE_STATUSES,
 };
 pub(crate) use record_io::{file_stem, file_stem_into, read_record};
 #[cfg(test)]

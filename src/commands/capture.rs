@@ -6,7 +6,7 @@ use super::lifecycle::find_agent;
 use super::named_in;
 use super::{unknown_option, ArgCursor};
 use crate::config::Config;
-use crate::dashboard::refresh_statuses;
+use crate::worker::refresh_statuses;
 use crate::registry::{self, Worker};
 use crate::tmux::Tmux;
 use crate::util::{self, sanitize_terminal_text};

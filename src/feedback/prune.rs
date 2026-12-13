@@ -17,6 +17,10 @@ use std::path::Path;
 /// would be dropped the file is left alone rather than rewritten with the same
 /// bytes.
 pub(crate) fn prune<F: Fn(&Entry) -> bool>(path: &Path, keep: F) -> Result<(usize, usize), String> {
+    // The read-filter-rewrite is one transaction. Unlocked, a report appended
+    // between the read and the rename was acknowledged to its agent and then
+    // silently dropped, because the rewrite writes back only what it read.
+    super::with_box_lock(path, || {
     let entries = read(path);
     let kept: Vec<&Entry> = entries.iter().filter(|entry| keep(entry)).collect();
     let dropped = entries.len() - kept.len();
@@ -36,4 +40,5 @@ pub(crate) fn prune<F: Fn(&Entry) -> bool>(path: &Path, keep: F) -> Result<(usiz
         )
     })?;
     Ok((kept.len(), dropped))
+    })
 }

@@ -402,7 +402,7 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
         objective: objective.unwrap_or_default().into(),
         model: intern(&model.unwrap_or_default()),
         // Not in the record: a parsed worker has not been judged yet.
-        health: crate::worker::Health::Unknown,
+        health: crate::registry::Health::Unknown,
         last_output_secs: None,
         turn_failures: 0,
         turn_retry_at: None,

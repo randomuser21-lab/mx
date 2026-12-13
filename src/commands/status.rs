@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use super::named_in;
 use super::ArgCursor;
 use crate::config::Config;
-use crate::dashboard::refresh_statuses;
+use crate::worker::refresh_statuses;
 use crate::inbox;
 use crate::registry::{self, Worker};
 use crate::util::{self, human_age};
