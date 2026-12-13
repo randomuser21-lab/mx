@@ -77,7 +77,13 @@ fn feedback_value_that_looks_like_a_global_flag_stays_payload() {
     assert!(ok, "{err}\n{out}");
     let raw = fs::read_to_string(&file).unwrap();
     assert!(raw.contains("\"feedback\":\"plain\""), "{raw}");
-    assert_eq!(raw.lines().count(), 7, "{raw}");
+    // Count the reports this test writes, not the whole file: a hard 7 broke
+    // whenever a case was added above without telling this line.
+    let reports = raw
+        .lines()
+        .filter(|line| line.contains("\"feedback\":\"plain\""))
+        .count();
+    assert_eq!(reports, 1, "one report per invocation: {raw}");
 }
 
 /// P2-B: a worker literally named `--root`, named as the value of
@@ -337,4 +343,74 @@ fn feedback_path_and_master_refuse_an_extra_positional() {
     assert!(list.contains("alpha"), "master --list empty: {list:?}");
     assert!(!list.contains("interactive terminal"), "{list}");
     let _ = fs::remove_dir_all(&state);
+}
+
+/// The index promises "a bare `mx worker` is `mx worker list`". A flag in the
+/// subcommand slot is the bare form too: it used to be read as a subcommand
+/// name and refused as `unknown worker subcommand `--json``.
+#[test]
+fn a_bare_worker_with_a_flag_is_the_list_command() {
+    let p = Project::new("cli-parsing-bare-worker-flag");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run(&["worker", "--json"]);
+    assert!(ok, "`mx worker --json` must list: {err}");
+    assert_eq!(out.trim(), "[]", "{out}");
+    // The group alias takes the same route, and a value flag still works.
+    let (ok, out, err) = p.run(&["workers", "--json"]);
+    assert!(ok, "`mx workers --json` must list: {err}");
+    assert_eq!(out.trim(), "[]", "{out}");
+    let (ok, _, err) = p.run(&["worker", "--objective", "nothing", "--json"]);
+    assert!(ok, "a value flag in the bare form must reach `list`: {err}");
+    // A real misspelling is still a misspelling, not a listing.
+    let (ok, _, err) = p.run(&["worker", "spawnx"]);
+    assert!(!ok, "`spawnx` must stay unknown");
+    assert!(err.contains("unknown worker subcommand `spawnx`"), "{err}");
+}
+
+/// The unknown-subcommand refusal is the only caller of
+/// `surface::canonical_worker_verbs`: if it ever stops naming the verbs, the
+/// error reads like a typo with no way out.
+#[test]
+fn the_unknown_subcommand_refusal_names_every_verb() {
+    let p = Project::new("cli-parsing-unknown-subcommand");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawnx"]);
+    assert!(!ok);
+    // One pinned line, in table order: a verb added to `surface::VERBS` has to
+    // reach this refusal, and the refusal is the only caller that builds it.
+    assert!(
+        err.contains(
+            "  mx worker list|children|spawn|spawn-team|open|send|capture|inbox|messages|\
+broadcast|status|submit-result|wait|restart|kill|prune|approve|deny"
+        ),
+        "the verb list drifted:\n{err}"
+    );
+}
+
+/// The feedback box is the one human channel: a report about a broken project
+/// must go out even when that project's config is what is broken. It used to
+/// sit behind `Config::load`, so the inbox died with the config it reported on.
+#[test]
+fn feedback_answers_with_a_broken_config() {
+    let p = Project::new("cli-parsing-feedback-broken-config");
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::write(p.dir.join(".mx/config.toml"), "this is = not toml [[\n").unwrap();
+    let box_file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", box_file.to_str().unwrap())];
+
+    let (ok, out, err) = p.run_env(
+        &["feedback", "report", "--feedback", "config is broken"],
+        &env,
+    );
+    assert!(ok, "the one human channel must survive a broken config: {err}\n{out}");
+    let raw = fs::read_to_string(&box_file).unwrap();
+    assert!(raw.contains("config is broken"), "{raw}");
+    // The read side answers too, so the owner can still inspect the box.
+    let (ok, out, err) = p.run_env(&["feedback", "path"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("feedback.jsonl"), "{out}");
+    // Anything that genuinely needs the config still refuses it.
+    let (ok, _, err) = p.run(&["worker", "list"]);
+    assert!(!ok, "a broken config must still stop the commands that need it");
+    assert!(err.contains("config.toml"), "{err}");
 }

@@ -16,7 +16,6 @@ mod common;
 
 use common::*;
 use std::fs;
-use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
 
 /// Spawn `mx worker wait` as a child with the same scrubbed

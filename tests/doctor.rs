@@ -135,8 +135,17 @@ fn doctor_expands_the_root_placeholder_in_a_harness_command() {
     doctor_config(&p, "agent", "{root}/agent");
     let (ok, out, err) = p.run(&["doctor"]);
     assert!(ok, "{{root}} must expand as at spawn: {err}\n{out}");
-    // The root may be canonicalised, so pin the resolved suffix, not `p.dir`.
-    assert!(out.contains("/agent"), "{out}");
+    // The root may be canonicalised, so pin the resolved path, not `p.dir`
+    // alone -- and pin that the placeholder is gone: `contains("/agent")`
+    // passed just as well when doctor printed the unexpanded `{root}/agent`.
+    assert!(
+        out.contains(&agent.display().to_string()),
+        "doctor printed no resolved path: {out}"
+    );
+    assert!(
+        !out.contains("{root}"),
+        "doctor printed the raw placeholder: {out}"
+    );
 }
 
 /// CF-02: `command = "echo --foo"` is ONE executable literally named
