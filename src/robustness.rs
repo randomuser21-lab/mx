@@ -1,7 +1,7 @@
 //! Robustness pass: hostile inputs must never panic mx nor break fail-soft.
 //!
 //! Every worker-controlled channel (records, inbox/message lines, cursors,
-//! displayed text, MCP args) is fed malformed, truncated, oversized or
+//! displayed text, CLI argv) is fed malformed, truncated, oversized or
 //! deeply-nested data. The contract is only that the call returns (Ok or Err)
 //! without panicking and without an unbounded read; the exact error text is
 //! not pinned here (the per-module tests do that).

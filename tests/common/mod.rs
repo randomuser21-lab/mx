@@ -754,8 +754,9 @@ impl Project {
         )
     }
 
-    /// Run mx and feed one line to its stdin. The MCP server is line-framed,
-    /// so this exercises the real dispatch instead of a stubbed tool call.
+    /// Run mx with `input` on stdin and read it to EOF: the commands that
+    /// take a document (a task, a report, a team spec) read it whole, so
+    /// this exercises the real dispatch instead of a stubbed helper.
     pub(crate) fn run_stdin(
         &self,
         args: &[&str],

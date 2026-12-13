@@ -7,8 +7,8 @@
 //! already `done` submitting `--fail` got its refusal from `set_status`
 //! *after* a contradictory `error` line had landed in its outbox. The
 //! repli-canal cases pin the second half: when `set_status` can only
-//! queue the report in the status channel, the CLI/MCP surfaces used to
-//! print the requested status as already applied.
+//! queue the report in the status channel, the CLI used to print the
+//! requested status as already applied.
 
 mod common;
 
@@ -188,8 +188,8 @@ fn submit_result_accepted_transition_is_unchanged() {
     assert!(text.contains("\"summary\":\"again\""), "{text}");
 }
 
-/// Channel fallback (read-only caller): the report is queued, not
-/// merged, so the CLI must say so instead of printing `done` as fact.
+/// Status-channel fallback: the report is queued, not merged, so the CLI
+/// must say so instead of printing `done` as fact.
 /// The next listing merges the channel and only then is `done` true.
 #[test]
 fn queued_status_fallback_is_not_affirmed_until_the_merge() {

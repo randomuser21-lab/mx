@@ -1,5 +1,5 @@
 use crate::registry::Worker;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Default)]
 pub(crate) struct SpawnRequest {

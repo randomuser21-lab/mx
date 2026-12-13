@@ -100,7 +100,7 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     }
     // Stream the delta through a stack buffer: counting newlines needs no
     // heap allocation of `delta` bytes (up to `MAX_DELTA`), and no BufReader
-    // memcpy on top of the read. A delta larger than the cap is read up to the
+    // copy on top of the read. A delta larger than the cap is read up to the
     // cap and the rest is picked up next pass, so a sustained writer never
     // forces a full recount; `bytes` advances by what was actually read.
     let delta = (len - previous.bytes).min(MAX_DELTA);

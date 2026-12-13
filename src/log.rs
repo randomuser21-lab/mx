@@ -91,8 +91,9 @@ fn event_line(level: &str, scope: &str, message: &str, command: &str) -> String 
     line.push(' ');
     line.push_str(level);
     line.push(' ');
-    // `scope` is display data too: `mcp {name}` puts an arbitrary tool name
-    // here, so it goes through `display_safe` at write time, not just at read.
+    // `scope` is display data too: `worker {name}` can carry an arbitrary
+    // record name here, so it goes through `display_safe` at write time, not
+    // just at read.
     line.push_str(&crate::util::display_safe(scope, false));
     line.push(' ');
     // One event per line: `display_safe` drops escapes and folds newlines, so

@@ -55,7 +55,6 @@ fn root_keys_in_a_config_are_rejected() {
         "description",
         "command",
         "enabled",
-        "mcp",
         "interval",
     ] {
         let text = format!("{key} = \"x\"\n[general]\ndefault_harness = \"claude\"\n");

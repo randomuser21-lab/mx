@@ -1,5 +1,5 @@
 //! "Did you mean …" suggestions for a mistyped word: one implementation for
-//! the help lookup and the MCP argument check, which kept byte-identical
+//! the help lookup and the flag/argument check, which kept byte-identical
 //! private copies of it.
 
 /// The closest candidate to `token`, by edit distance, when it is plausibly

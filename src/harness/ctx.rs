@@ -7,19 +7,14 @@ use std::path::{Path, PathBuf};
 /// Everything a driver may read about the worker it is wiring. Borrowed: a
 /// spawn builds one and passes it to each hook.
 pub(crate) struct HarnessCtx<'a> {
-    /// This worker's own name; `parent` is the worker that spawned it. They
-    /// must stay distinct: `message_parent` targets the parent, `spawn_worker`
-    /// records this worker as the parent of its children.
+    /// This worker's own name. The parent link and the tmux socket are not
+    /// here: a driver contributes argv to a launch, and both of those reach
+    /// the worker through its environment, not through its command line.
     pub worker: &'a str,
-    pub parent: &'a str,
     pub root: &'a Path,
     /// The worker's working directory, for harnesses that resolve
     /// configuration relative to where they start.
     pub dir: &'a Path,
-    /// The tmux socket the worker lives on. Harnesses that do not document
-    /// environment inheritance get it in argv so nested calls cannot drift to
-    /// another server.
-    pub socket: &'a str,
     /// Durable tmux session name, used to isolate per-worker state.
     pub session: &'a str,
     pub resume: bool,

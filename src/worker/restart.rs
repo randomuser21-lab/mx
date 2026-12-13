@@ -247,10 +247,8 @@ fn preflight_restart_launch(
     );
     let plan = kind.driver.spawn_plan(&crate::harness::HarnessCtx {
         worker: name,
-        parent: &parent,
         root,
         dir: &dir,
-        socket: &tmux.socket,
         session: &session,
         resume: true,
         fresh,

@@ -50,9 +50,15 @@ mod tests {
         let root = crate::util::TempRoot::new("cl-install");
         crate::harness::install(&root, "claude").unwrap();
         assert!(root.join("CLAUDE.md").exists());
+        let written: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "CLAUDE.md" && name != "CLAUDE.md.lock")
+            .collect();
         assert!(
-            !root.join(".mcp.json").exists(),
-            "install must write nothing but the instructions block"
+            written.is_empty(),
+            "install must write nothing but the instructions block: {written:?}"
         );
     }
 }

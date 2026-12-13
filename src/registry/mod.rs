@@ -45,7 +45,7 @@ pub(crate) use store::{find, find_with_listing, remove, remove_if_identity, save
 // in the shipped binary.
 #[cfg(test)]
 pub(crate) use store::save_if_identity;
-pub(crate) use write::{to_json, to_json_line, to_json_line_compact, to_json_line_mcp};
+pub(crate) use write::{to_json, to_json_line};
 
 #[cfg(test)]
 pub(crate) use lock::legacy_agents_dir;

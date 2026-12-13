@@ -1,6 +1,6 @@
 //! Build identity and version-string parsing.
 
-/// Build identity for `mx --version` and the MCP `serverInfo`. The build
+/// Build identity for `mx --version`. The build
 /// script derives `MX_VERSION` from the checkout (Cargo version plus the
 /// commit count and short hash), so the number changes with every commit;
 /// a build without git falls back to the Cargo version alone.

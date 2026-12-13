@@ -85,10 +85,8 @@ mod tests {
         let root = crate::util::TempRoot::new("omp-plan");
         let ctx = HarnessCtx {
             worker: "w",
-            parent: "p",
             root: root.path(),
             dir: root.path(),
-            socket: "mx",
             session: "mx-w",
             resume: false,
             fresh: false,

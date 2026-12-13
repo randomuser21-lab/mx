@@ -299,10 +299,8 @@ fn unharnessed_gets_a_private_session_directory_on_every_launch() {
     let root = crate::util::TempRoot::new("huh");
     let ctx = HarnessCtx {
         worker: "w",
-        parent: "p",
         root: root.path(),
         dir: root.path(),
-        socket: "mx",
         session: "mx-w",
         resume: false,
         fresh: false,
@@ -356,10 +354,8 @@ fn every_builtin_is_fully_wired() {
         let root = crate::util::TempRoot::new("wire");
         let base = HarnessCtx {
             worker: "w",
-            parent: "p",
             root: root.path(),
             dir: root.path(),
-            socket: "mx",
             session: "mx-w",
             resume: false,
             fresh: false,

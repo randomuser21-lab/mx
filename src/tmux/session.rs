@@ -358,21 +358,6 @@ impl Tmux {
         }
     }
 
-    /// Escape a return key for tmux's command parser. A bare `;` in a tmux
-    /// argv is read as a command separator, not as data: on tmux 3.8
-    /// `bind-key -T prefix ';' run-shell ...` fails with "too few arguments"
-    /// and binds nothing, and even `C-;` is split into the unknown key `C-`
-    /// (a `--` before the key does not help: tmux's argv parser still splits
-    /// on the bare `;`; probed on tmux 3.8). `\;` is the literal key in both
-    /// shapes. Config loading refuses `;` outright; this keeps any other
-    /// caller (the dashboard binds through the same helper, and `send_key`
-    /// names through `escape_key_name`) from ever handing tmux a separator
-    /// as a key. Thin wrapper over the module-level [`escape_return_key`]
-    /// so every existing `Self::`-free call site keeps resolving.
-    pub(super) fn escape_return_key(key: &str) -> String {
-        escape_return_key(key)
-    }
-
     /// Escape a trailing `;` in a tmux command word so the parser stores it
     /// as data. Probed on tmux 3.8: a bare `;` argv element is a command
     /// separator even in a single invocation (`set-option ... status-right

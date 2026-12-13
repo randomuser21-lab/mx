@@ -20,46 +20,21 @@ use std::path::Path;
 /// read as the worker whose name happens to be exported there. That is right
 /// for a person and wrong for a test harness driving the real binary, so
 /// `MX_AGENT/MX_WORKER` decides when the pane did not. A stale name no record
-/// owns is dropped by `readable_workers`, which leaves that caller
+/// owns is dropped by `readable_workers_from`, which leaves that caller
 /// unrestricted.
 fn inbox_caller(root: &Path) -> Option<String> {
     caller_name(root).or_else(env_agent)
 }
 
-/// The workers whose channel `caller` may read: itself and its whole subtree.
-///
-/// `read_worker` used to reach any record, so a child could read a sibling's
-/// message log and `--all` listed every outbox in the project. A worker's
-/// business is its own reports and its descendants'; the orchestrator, and a
-/// caller no record owns, keep reading everything, which is what every build
-/// before this one did. `None` means unrestricted.
-///
-/// One helper for the three channel readers - `mx worker inbox`, `mx worker
-/// messages` and `mx worker capture` - so they cannot disagree about which
-/// workers a caller may read. The caller is a parameter rather than something
-/// this reads from the environment: `MX_PARENT` is exported by mx and can be
-/// stale or scrubbed, so an env-only helper would silently stop scoping the
-/// read.
-///
-/// The registry is listed here because the scope needs its size to bound the
-/// walk: `worker::subtree` follows parent links one hop at a time and a broken
-/// or cyclic chain would otherwise spin, and no chain can be longer than the
-/// records it is drawn from.
-pub(crate) fn readable_workers(
-    root: &Path,
-    caller: &str,
-) -> Result<Option<HashSet<String>>, String> {
-    let all = registry::list(root)?;
-    Ok(readable_workers_from(&all, caller))
-}
-
-/// [`readable_workers`] over a registry listing the caller already parsed.
+/// The workers whose channel `caller` may read: itself and its whole
+/// subtree, over a registry listing the caller already parsed.
 ///
 /// `mx worker inbox --all` needs the records twice: once to decide what the
 /// caller may read and once to drain each channel. Handing the snapshot in
-/// keeps that to the single parse [`readable_workers`] does, instead of the
-/// three a `--all` invocation used to make (`readable_workers`, `subtree`,
-/// then the drain loop).
+/// keeps that to the single parse the command makes, instead of the three a
+/// `--all` invocation used to make (the scope walk, `subtree`, then the
+/// drain loop). `None` means unrestricted: the orchestrator and a caller no
+/// record owns keep reading everything.
 pub(crate) fn readable_workers_from(
     all: &[Worker],
     caller: &str,

@@ -392,9 +392,8 @@ fn inbox_reads_are_scoped_to_the_callers_subtree() {
     assert!(!out.contains("other"), "{out}");
 }
 
-/// `mx worker messages` is the CLI twin of `read_worker messages: true`, so it
-/// stops at the same subtree: a child reading a sibling's message log is the
-/// leak the MCP tool now refuses, with a different reader.
+/// `mx worker messages` stops at the caller's subtree: a child reading a
+/// sibling's message log is a leak the CLI refuses.
 #[test]
 fn messages_reads_are_scoped_to_the_callers_subtree() {
     let p = Project::new("messages-scope");

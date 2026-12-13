@@ -1,23 +1,16 @@
-//! `wait` MCP/CLI parity (T8 / comm07 P2-2 + comm03): a wait that did
-//! not complete must not read as a success on either surface.
+//! `wait` exit codes (T8 / comm07 P2-2 + comm03): a wait that did not
+//! complete must not read as a success.
 //!
-//! RED on the pre-fix tree, by reading `worker::wait` and its callers:
-//! `wait` returned one text report, the MCP `wait_workers` handler
-//! returned it as `Ok` (so `isError:false`) even at the deadline with
-//! workers still pending, while the CLI printed the same report and
-//! exited 1. And a worker killed with `--forget` mid-wait simply
-//! vanished from the next listing: `finished: none. pending: none`
-//! and a quiet success (or, for an objective/parent scope, a false
-//! `no worker matches` error). The CLI also re-derived its exit code
-//! by parsing `pending:` out of the report text and comparing elapsed
-//! wall time with the timeout.
+//! RED on the pre-fix tree, by reading `worker::wait` and its caller: a
+//! worker killed with `--forget` mid-wait simply vanished from the next
+//! listing: `finished: none. pending: none` and a quiet success (or, for
+//! an objective/parent scope, a false `no worker matches` error). The CLI
+//! also re-derived its exit code by parsing `pending:` out of the report
+//! text and comparing elapsed wall time with the timeout.
 //!
-//! The pins below: MCP timeout and mid-wait disappearance are
-//! `isError:true` with the report as the error text; the CLI exits 1
-//! for both and prints the report (now naming the disappeared);
-//! idle-settled and wedged (`errors:`) waits stay successes on the
-//! MCP surface exactly as they are on the CLI; a pending-approval
-//! worker at the deadline is a timeout.
+//! The pins below: a worker that disappears or is respawned mid-wait is
+//! named under `disappeared:` and the CLI exits 1; a matched-then-
+//! disappeared scope is reported as such, never as an empty scope.
 
 mod common;
 

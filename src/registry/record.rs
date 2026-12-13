@@ -14,7 +14,7 @@ pub(crate) const RECORD_STATUSES: &[&str] =
 
 /// The statuses a worker may set itself: everything except `killed`, which is
 /// the record of a closed session and only `mx worker kill` may write it. The
-/// MCP `set_worker_status` schema enumerates exactly this list.
+/// `mx worker status` accepts exactly this list.
 pub(crate) const SETTABLE_STATUSES: &[&str] = &["running", "waiting", "done", "error", "paused"];
 
 /// How a status write reaches a record. Frozen by SPEC-01
@@ -26,7 +26,7 @@ pub(crate) const SETTABLE_STATUSES: &[&str] = &["running", "waiting", "done", "e
 // production callers in this one.
 #[allow(dead_code)]
 pub(crate) enum TransitionVia {
-    /// `set_status` (CLI / MCP / dashboard / submit-result).
+    /// `set_status` (CLI / dashboard / submit-result).
     Direct,
     /// Merge of the per-worker status channel (`registry::status`).
     Channel,

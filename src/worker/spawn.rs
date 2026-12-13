@@ -174,10 +174,8 @@ pub(crate) fn spawn_with_existing(
 
     let plan = kind.driver.spawn_plan(&crate::harness::HarnessCtx {
         worker: name,
-        parent: &parent,
         root,
         dir: &dir,
-        socket: &tmux.socket,
         session: &session,
         resume: request.resume,
         fresh: request.fresh,

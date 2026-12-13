@@ -26,8 +26,8 @@
 //!   `models_command` stay empty, so `mx worker spawn --model` is refused for
 //!   this harness instead of silently dropped.
 //! * **No `--trust-agents`.** mx writes nothing into `.agents/`, so the launch
-//!   does not need it ("Load this repository's .agents files and mcp.json
-//!   without asking (for CI)"). Proven that the TUI still comes up without it:
+//!   does not need it ("Load this repository's .agents files without asking
+//!   (for CI)"). Proven that the TUI still comes up without it:
 //!   `script -qec "freebuff --cwd /tmp/fbprobe" /tmp/fbprobe/out.log` in a
 //!   repository with no `.agents/` paints the banner, the model status line and
 //!   the `Enter a coding task or / for commands` composer. (A repository whose

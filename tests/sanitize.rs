@@ -521,8 +521,8 @@ fn argv_and_root_paths_cannot_forge_or_leak() {
                 "the root path forged an mx line: {err:?}"
             );
         }
-        // A poisoned path also reaches the io error messages of the registry
-        // and of the MCP wiring, which used to interpolate the raw Path.
+        // A poisoned path also reaches the io error messages of the registry,
+        // which used to interpolate the raw Path.
         // `workers` as a regular file forces `cannot read <path>`.
         let bad = root.join(".mx/workers");
         let _ = fs::remove_dir_all(&bad);

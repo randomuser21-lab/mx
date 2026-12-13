@@ -437,6 +437,49 @@ fn a_controls_only_message_is_rejected_without_pressing_enter() {
     assert!(out.contains("\"lines\":[]"), "{out}");
 }
 
+/// T4 (comm04/comm10): `confirm_submitted` used to return `()` and only
+/// log, so `send_as` returned `Ok` for a text still sitting in the
+/// recipient composer. The result must propagate: the CLI exits non-zero,
+/// no message-log line claims delivery, and the recovery Enter is the
+/// only extra keystroke.
+///
+/// Red on the base by code reading: `confirm_submitted(...);` was called
+/// for its log line and its outcome discarded.
+#[test]
+fn a_message_still_parked_in_the_composer_is_not_a_success() {
+    let p = Project::new("send-parked-honest");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
+    assert!(ok, "{err}");
+    // The fake pane capture is static, so the payload still shows on the
+    // input line after the recovery Enter as well.
+    let pane = [("MX_FAKE_PANE", "composer: parked-tail")];
+    let stamp_lines = || {
+        fs::read_to_string(p.dir.join("stamps.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let before = stamp_lines();
+
+    let (ok, _, err) = p.run_env(&["worker", "send", "kid", "parked-tail"], &pane);
+    assert!(
+        !ok,
+        "CLI must not affirm a parked message was delivered: {err}"
+    );
+    assert!(err.contains("parked"), "{err}");
+    assert_eq!(
+        stamp_lines() - before,
+        3,
+        "text, first Enter, one recovery Enter"
+    );
+
+    // No message-log line claims the parked text was delivered.
+    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"lines\":[]"), "{out}");
+}
+
 /// Locate one worker's on-disk record file (<stem>.json under the local
 /// workers dir), by content rather than by guessing the stem.
 fn record_file_for(p: &Project, victim: &str) -> std::path::PathBuf {

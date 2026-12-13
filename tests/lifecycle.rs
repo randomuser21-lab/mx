@@ -1709,8 +1709,8 @@ fn worker_children_returns_only_direct_children() {
     assert!(ok, "{err}");
     assert!(json.contains("\"name\":\"child\""), "{json}");
     assert!(!json.contains("\"name\":\"grand\""), "{json}");
-    // MCP is gone: there is no tool allowlist left to gate `children`, so the
-    // same read answers for a worker as for the orchestrator.
+    // There is no tool allowlist left to gate `children`, so the same read
+    // answers for a worker as for the orchestrator.
     let (ok, _, err) = p.run_env(&["worker", "children"], &[("MX_AGENT", "child")]);
     assert!(ok, "{err}");
 }
@@ -1737,8 +1737,8 @@ fn a_worker_drives_the_cli_before_and_after_a_restart() {
     assert!(ok, "a worker may write its own status: {err}");
 }
 
-/// The launch wiring must pin the tmux socket for Claude (inside its generated
-/// MCP file) and Codex (inline in `-c`), so a non-default `--socket` works.
+/// The launch wiring must pin the tmux socket for Claude (inside its spawned
+/// environment) and Codex (inline in `-c`), so a non-default `--socket` works.
 #[test]
 fn failed_restart_validates_before_stopping_and_keeps_the_record() {
     let p = Project::new("restart-validate");
@@ -2672,9 +2672,8 @@ fn status_writes_cannot_revive_terminal_or_pending_workers() {
 
 /// `mx worker children` took no name, so the only parent it could ever list
 /// was the caller's: a human at the orchestrator prompt had no way to ask for
-/// another worker's subtree while `message_children(parent=…)` could. The name
-/// is optional, the default is still the caller, and the walk is the one the
-/// MCP tool already uses.
+/// another worker's subtree. The name is optional and the default is still
+/// the caller.
 #[test]
 fn worker_children_named_parent_reaches_a_grandchild() {
     let p = Project::new("children-named");
@@ -2776,8 +2775,8 @@ fn worker_status_name_reads_a_diagnosis() {
     assert!(err.contains("usage: mx worker status"), "{err}");
 }
 
-/// Reading a status is not writing one, and neither form is gated any more:
-/// MCP and its allowlist are gone, so control is CLI-only.
+/// Reading a status is not writing one, and neither form is gated: control is
+/// CLI-only.
 #[test]
 fn a_worker_reads_and_writes_a_status_without_a_tool_policy() {
     let p = Project::new("status-read-policy");

@@ -1,5 +1,4 @@
 use crate::registry::Worker;
-use std::path::Path;
 
 /// name → parent for the whole registry, built once per subtree query.
 ///
@@ -39,18 +38,9 @@ pub(crate) fn within_mapped(
     }
     false
 }
-/// The workers below `ancestor`, at most `depth` parent hops down.
-///
-/// depth 1 is the direct children. A larger value reaches a subtree, which is
-/// what lets a team leader address its squad with one broadcast and what
-/// `mx worker children --depth` prints.
-pub(crate) fn subtree(root: &Path, ancestor: &str, depth: u64) -> Result<Vec<Worker>, String> {
-    let all = crate::registry::list(root)?;
-    Ok(subtree_from(&all, ancestor, depth))
-}
-
-/// [`subtree`] over a registry listing the caller already parsed, so a command
-/// that needs the records itself does not make the walk re-read the store.
+/// The workers below `ancestor`, at most `depth` parent hops down, over a
+/// registry listing the caller already parsed, so a command that needs the
+/// records itself does not make the walk re-read the store.
 pub(crate) fn subtree_from(all: &[Worker], ancestor: &str, depth: u64) -> Vec<Worker> {
     if ancestor.trim().is_empty() || depth == 0 {
         return Vec::new();

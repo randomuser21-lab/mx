@@ -21,9 +21,7 @@ mod spawn;
 mod status;
 
 pub(crate) use capture::cmd_capture;
-pub(crate) use channel::{
-    cmd_broadcast, cmd_inbox, cmd_messages, outside_channel_scope, readable_workers,
-};
+pub(crate) use channel::{cmd_broadcast, cmd_inbox, cmd_messages};
 pub(crate) use doctor::cmd_doctor;
 pub(crate) use feedback::cmd_feedback;
 pub(crate) use install::{cmd_config, cmd_init, cmd_install};
@@ -33,7 +31,7 @@ pub(crate) use lifecycle::{
 pub(crate) use list::{cmd_children, cmd_list};
 pub(crate) use lock::cmd_lock;
 pub(crate) use logcmd::{cmd_history, cmd_log};
-pub(crate) use models::{cmd_models, harness_models, resolve_harness};
+pub(crate) use models::cmd_models;
 pub(crate) use objective::cmd_objective;
 pub(crate) use spawn::{cmd_approve, cmd_deny, cmd_spawn, cmd_spawn_team};
 pub(crate) use status::{cmd_status, cmd_submit_result};
@@ -221,6 +219,7 @@ fn named_in(listed: &mut Option<Vec<Worker>>, root: &Path, arg: &str) -> bool {
 
 #[cfg(test)]
 mod cli_tests {
+    use super::channel::outside_channel_scope;
     use super::status::{submit_ok_value, STATUS_USAGE};
     use super::*;
     use crate::cli::unimplemented_worker_hint;

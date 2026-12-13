@@ -134,8 +134,6 @@ fn no_surface_advertises_a_tool_control_surface() {
             "wait_workers",
             "read_worker",
             "message_parent(",
-            "MCP",
-            "mcp",
         ] {
             assert!(
                 !text.contains(banned),
