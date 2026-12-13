@@ -17,7 +17,15 @@ pub(crate) fn json_string_into(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+            // C0, DEL/C1 and the bidi overrides `util::sanitize` already treats
+            // as dangerous: a record's text is a worker's to write, and JSON is
+            // printed to terminals (`mx worker inbox --json`), where a raw
+            // U+202E reorders the line around it. Escaping keeps the value equal
+            // and the bytes harmless.
+            c if (c as u32) < 0x20
+                || (0x7f..=0x9f).contains(&(c as u32))
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),

@@ -521,6 +521,20 @@ fn scan_complete_lines(mut file: fs::File, path: &Path, start: Cursor) -> Result
             CHANNEL_READ_CAP
         ));
     }
+    // A pass that filled the buffer is capped, not complete: the cursor stops at
+    // the last complete line and the rest arrives on the next read. Say so, or a
+    // caller cannot tell a full read from a capped one -- the JSON has no field
+    // for it, so the warning is the only honest signal.
+    if complete as u64 == CHANNEL_READ_CAP {
+        let len = file.metadata().map(|m| m.len()).unwrap_or(start.byte_offset);
+        if len > start.byte_offset.saturating_add(complete as u64) {
+            warnings.push(format!(
+                "{}: read capped at {} bytes; the remaining lines wait for the next read",
+                display_safe(&path.display().to_string(), false),
+                CHANNEL_READ_CAP
+            ));
+        }
+    }
     let mut lines = Vec::new();
     let mut number = start.last_line + 1;
     // Each line is parsed straight out of the read buffer and its text is built

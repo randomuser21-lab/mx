@@ -49,10 +49,10 @@ fn submit_result_writes_an_artifact_pointer() {
     assert!(line.contains("\"summary\":\"see the file\""), "{line}");
 }
 
-/// Absent, not empty: no `--artifact` means no key at all, so an old line is
-/// byte-identical to what it was before the field existed.
+/// Every field is always written, even empty: no `--artifact` writes `[]`, so a
+/// parent's read never becomes a presence check on a key.
 #[test]
-fn submit_result_omits_artifact_when_none_is_given() {
+fn submit_result_writes_an_empty_artifact_list_when_none_is_given() {
     let p = Project::new("artifact-absent");
     write_config(&p.dir);
     spawn_one(&p, "reporter");
@@ -66,7 +66,9 @@ fn submit_result_omits_artifact_when_none_is_given() {
     assert!(ok, "{err}");
     let text = fs::read_to_string(p.dir.join("sandbox/reporter/OUTBOX.jsonl")).unwrap();
     let line = text.trim_end();
-    assert!(!line.contains("artifact"), "{line}");
+    // Every field is always written, even empty: a key that disappears when it
+    // is empty turns a parent's read into a presence check (`inbox/line.rs`).
+    assert!(line.contains("\"artifact\":[]"), "{line}");
     assert!(line.ends_with('}'), "{line}");
 }
 

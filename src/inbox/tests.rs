@@ -146,7 +146,12 @@ fn malformed_lines_are_returned_and_counted() {
     assert_eq!(outcome.lines.len(), 2);
     assert_eq!(outcome.skipped, 1);
     assert!(outcome.lines[0].parsed.is_none());
-    assert_eq!(outcome.lines[0].to_json(), "{\"line\":1,\"json\":null}");
+    // A malformed line keeps its bytes: `json:null` alone read the same as a
+    // literal `null` payload and lost the text the worker wrote.
+    assert_eq!(
+        outcome.lines[0].to_json(),
+        "{\"line\":1,\"json\":null,\"text\":\"not json\"}"
+    );
     assert_eq!(
         outcome.lines[1].to_json(),
         "{\"line\":2,\"json\":{\"ok\":true}}"

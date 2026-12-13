@@ -93,7 +93,9 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
             "{{\"name\":{},\"session\":{},\"status\":{},\"output\":{}}}",
             registry::json_string(&agent.name),
             registry::json_string(&agent.session),
-            registry::json_string(&agent.status),
+            // `status_label`, not the raw record status: an idle worker reads
+            // `waiting` here exactly as `mx worker list --json` reports it.
+            registry::json_string(agent.status_label()),
             registry::json_string(clean)
         );
     } else {
