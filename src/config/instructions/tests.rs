@@ -69,6 +69,27 @@ fn the_harness_list_in_the_brief_comes_from_the_registry() {
     }
 }
 
+/// Every rendered line stays inside the block's measure. The harness bullet was
+/// the only width-checked line while a rewritten sentence grew past 80 columns
+/// unnoticed.
+#[test]
+fn every_block_line_stays_inside_the_measure() {
+    for line in capability_lines_for() {
+        assert!(
+            line.chars().count() <= BLOCK_MAX_WIDTH,
+            "{} columns: {line}",
+            line.chars().count()
+        );
+    }
+    for line in instructions_text().lines() {
+        assert!(
+            line.chars().count() <= BLOCK_MAX_WIDTH,
+            "{} columns: {line}",
+            line.chars().count()
+        );
+    }
+}
+
 /// The decision rule is the one thing every surface must state identically:
 /// the system brief and the project block. Wording them separately is what let
 /// them contradict each other.
@@ -103,11 +124,19 @@ fn every_surface_states_the_same_rule() {
         );
     }
     // The retired wording said the opposite of the rule ("built-in subagents
-    // remain available" without a criterion).
+    // remain available" without a criterion). It is checked on every surface,
+    // including the config `mx init` writes: that file is the first place a user
+    // reads the rule, and it carried the retired sentence for longer than the
+    // brief did.
     for banned in ["built-in subagents", "Built-in subagents", "shares your context"] {
         for (surface, text) in [
             ("brief", crate::config::brief(&vars())),
             ("project block", instructions_body()),
+            (
+                "orchestrator notes",
+                crate::config::orchestrator_instructions(),
+            ),
+            ("generated config", crate::config::default_config_text()),
         ] {
             assert!(
                 !text.contains(banned),
@@ -128,6 +157,7 @@ fn no_surface_advertises_a_tool_control_surface() {
             "orchestrator notes",
             crate::config::orchestrator_instructions(),
         ),
+        ("generated config", crate::config::default_config_text()),
     ] {
         for banned in [
             "spawn_worker(",

@@ -219,10 +219,13 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   text cannot leak it. `{uid}` is the effective uid and `{runtime}` is
   `XDG_RUNTIME_DIR`. `{objective}` is the shared objective slug, empty for a worker
   that belongs to no objective. Expansion is single-pass, and unknown placeholders stay literal.
-- OMP receives the brief only through MX_BRIEF (`brief_args` stays `[]`; the legacy
-  vector is auto-cleared at load).
-- Editing `tools/mx-omp.ts` changes the extension fingerprint and refreshes installed
-  copies on spawn; keep the `__MX_BIN__` first-occurrence replacement semantics.
+- OMP has no argv brief channel: `brief_args` stays `[]` (the legacy vector is
+  auto-cleared at load) because `--append-system-prompt` replaces
+  `.omp/APPEND_SYSTEM.md`. The capability text reaches OMP through the
+  `<!-- mx:begin -->` block `mx install omp` writes into `AGENTS.md`; MX_BRIEF is
+  exported for a harness-side reader a user may add, and nothing in mx reads it.
+- mx installs no OMP extension: there is no `tools/mx-omp.ts` and nothing to
+  refresh at spawn, so an OMP worker is driven by the `mx` CLI on PATH alone.
 
 ## Free-pi
 

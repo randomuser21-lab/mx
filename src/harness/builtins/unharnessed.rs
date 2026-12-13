@@ -73,6 +73,12 @@ impl HarnessDriver for Driver {
         })
     }
 
+    fn session_state_dir(&self, root: &Path, session: &str) -> Option<PathBuf> {
+        // The directory the plan above creates, so `kill --forget` can drop it
+        // and a successor reusing the session name cannot resume it.
+        Some(unharnessed_session_dir(root, session))
+    }
+
     fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
         // The project instruction block and nothing else.
         install_result(root, vec![], "AGENTS.md")

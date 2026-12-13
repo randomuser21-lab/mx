@@ -17,8 +17,8 @@ harness.
 - HARNESS is claude, codex, freebuff, omp, pi, freepi, opencode or
   unharnessed; NAME is a short role name.
 - Watch them with `mx worker list --json` and block with `mx worker wait`;
-  a worker finishes with `mx worker submit-result --summary ...`, and you read the line
-  with `mx worker inbox NAME`.
+  a worker finishes with `mx worker submit-result --summary ...` and you
+  read the line with `mx worker inbox NAME`.
 - mx documents itself: `mx worker spawn --help` and
   `mx worker --help` print the exact options, so read them before
   working around a missing feature.
@@ -53,7 +53,7 @@ contract. Detail lives in `docs/`; read only the page your task names.
 
 Do not explore `target/`, `.git/`, `~/.codex`, `~/.claude`, the home directory or
 sibling checkouts unless the task is explicitly about global wiring. Source plus
-tests are ~68.6k lines (52.5k in `src/`, 16.1k in `tests/`): a targeted `rg` plus the
+tests are ~62.6k lines (50.3k in `src/`, 12.3k in `tests/`): a targeted `rg` plus the
 module map beats reading files end to end.
 
 ## Commands

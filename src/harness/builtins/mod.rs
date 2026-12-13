@@ -149,11 +149,20 @@ fn exact(name: &str) -> Option<&'static Builtin> {
 }
 
 impl Builtin {
-    /// True for OMP only, alias included. Kept exact: OMP is the built-in whose
-    /// conversations live in a directory of their own, so a resume must not
-    /// resend the task and a forgotten worker must drop that directory.
-    pub(crate) fn is_omp(self) -> bool {
-        self.spec.name == "omp"
+    /// Whether a restart continues this harness's conversation, so the task
+    /// must not be delivered twice (see the driver hook).
+    pub(crate) fn continues_conversation(self) -> bool {
+        self.driver.continues_conversation()
+    }
+
+    /// The per-worker conversation directory this harness owns, if any: created
+    /// by its spawn plan, removed by `mx worker kill --forget`.
+    pub(crate) fn session_state_dir(
+        self,
+        root: &std::path::Path,
+        session: &str,
+    ) -> Option<std::path::PathBuf> {
+        self.driver.session_state_dir(root, session)
     }
 
     /// True for Codex only, alias included. Used where the Codex UI itself is
@@ -171,12 +180,6 @@ impl Builtin {
     /// Whether the harness's pane needs tmux extended keys (see the driver).
     pub(crate) fn needs_extended_keys(self) -> bool {
         self.driver.needs_extended_keys()
-    }
-
-    /// Whether a restart must hand the task over again because the harness
-    /// cannot be trusted to have restored its conversation.
-    pub(crate) fn retypes_task_on_resume(self) -> bool {
-        self.driver.retypes_task_on_resume()
     }
 
     /// Whether a typed task may keep its newlines.

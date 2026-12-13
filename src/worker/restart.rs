@@ -205,8 +205,7 @@ fn preflight_restart_launch(
         name: candidate.name.to_string(),
         harness: harness.name.clone(),
         task: if !fresh
-            && !kind.retypes_task_on_resume()
-            && (kind.is_omp() || !harness.resume_args.is_empty())
+            && (kind.continues_conversation() || !harness.resume_args.is_empty())
         {
             String::new()
         } else {
@@ -250,8 +249,6 @@ fn preflight_restart_launch(
         root,
         dir: &dir,
         session: &session,
-        resume: true,
-        fresh,
     })?;
     let command_args = plan.args;
     let vars = launch_vars(
@@ -374,8 +371,7 @@ pub(crate) fn respawn_record(
             // typed again.
             task: if resume
                 && !fresh
-                && !kind.retypes_task_on_resume()
-                && (kind.is_omp() || !harness.resume_args.is_empty())
+                && (kind.continues_conversation() || !harness.resume_args.is_empty())
             {
                 String::new()
             } else {

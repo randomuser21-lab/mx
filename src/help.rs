@@ -767,7 +767,8 @@ refused by name, with the names that are in range. The same combinations are
 refused as in the inbox: --since with --all, a name with --all, and --since
 with --reset.
 
-A failed send writes nothing: the log records deliveries, not intents.
+A failed send writes nothing: the log records deliveries, not intents. When run
+inside a worker, the read is scoped to that worker's own subtree.
 "#;
 
 pub(crate) const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — send one message to every live worker of a scope

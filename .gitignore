@@ -16,13 +16,12 @@
 /.opencode/skills/orchestrator-supervision/references/*
 !/.opencode/skills/orchestrator-supervision/references/supervision-checklist.md
 /.pi/
-/.omp/*
-!/.omp/extensions/
-/.omp/extensions/*
-!/.omp/extensions/mx-omp.ts
+/.omp/
 /.freebuff/
 /.unharnessed/
 
-# Written into the project by `mx install <harness>`.
+# Written into the project by `mx install <harness>`, and the lock sidecar its
+# read-merge-write leaves next to the file.
 /CLAUDE.md
-/opencode.json
+/AGENTS.md.lock
+/CLAUDE.md.lock

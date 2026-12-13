@@ -1,5 +1,5 @@
 use super::builtins::unharnessed::unharnessed_session_dir;
-use super::builtins::{claude, codex, freepi, omp, opencode, pi, unharnessed};
+use super::builtins::{claude, codex, freebuff, freepi, omp, opencode, pi, unharnessed};
 use super::*;
 
 #[test]
@@ -44,16 +44,24 @@ fn a_custom_harness_stays_custom() {
     for name in ["company", "pilot", "pix", "code", "primes"] {
         assert_eq!(from_name(name).spec.name, "", "{name}");
     }
-    assert!(!from_name("company").is_omp());
-    assert!(from_name("omp").is_omp());
+    assert!(!from_name("company").continues_conversation());
+    assert!(from_name("omp").continues_conversation());
 }
 
 #[test]
 fn a_harness_without_a_prompt_argument_receives_keys() {
-    // free-pi rejects a positional prompt, so the spawn has to type the task;
-    // every other built-in keeps it in argv (OpenCode takes it through
-    // `--prompt`).
-    assert_eq!(freepi::BUILTIN.task_delivery(), TaskDelivery::Keys);
+    // free-pi and freebuff reject a positional prompt, so the spawn types the
+    // task into their TUI; every other built-in keeps it in argv (OpenCode
+    // takes it through `--prompt`).
+    for builtin in [&freepi::BUILTIN, &freebuff::BUILTIN] {
+        assert_eq!(
+            builtin.task_delivery(),
+            TaskDelivery::Keys,
+            "{}",
+            builtin.spec.name
+        );
+        assert_eq!(builtin.spec.prompt, "", "{}", builtin.spec.name);
+    }
     for builtin in [
         &claude::BUILTIN,
         &codex::BUILTIN,
@@ -72,22 +80,30 @@ fn a_harness_without_a_prompt_argument_receives_keys() {
 }
 
 #[test]
-fn freepi_keeps_its_conversation_across_a_restart() {
-    // free-pi keeps sessions on disk (`--continue` reloads the newest one
-    // for the directory), so re-typing the task there would duplicate it.
-    assert!(!freepi::BUILTIN.retypes_task_on_resume());
-    // OpenCode resumes its own session through `--session` and re-sends the
-    // task from argv.
-    assert!(!opencode::BUILTIN.retypes_task_on_resume());
-    for builtin in [
-        &claude::BUILTIN,
-        &codex::BUILTIN,
-        &omp::BUILTIN,
-        &pi::BUILTIN,
-        &opencode::BUILTIN,
-        &unharnessed::BUILTIN,
+fn every_builtin_declares_whether_a_restart_keeps_its_conversation() {
+    // The rule `restart` applies is exactly this one: a harness with resume
+    // arguments, or a driver that says it continues its conversation, must not
+    // be handed the task again. Pinning the answer per built-in here keeps a
+    // new driver from inheriting the wrong side silently (a duplicated task on
+    // one side, an empty conversation on the other).
+    let continues = |b: &Builtin| b.continues_conversation() || !b.spec.resume_args.is_empty();
+    for (builtin, expected) in [
+        (&claude::BUILTIN, false),
+        (&codex::BUILTIN, false),
+        (&freebuff::BUILTIN, true),
+        (&omp::BUILTIN, true),
+        (&pi::BUILTIN, false),
+        (&freepi::BUILTIN, true),
+        (&opencode::BUILTIN, false),
+        (&unharnessed::BUILTIN, true),
     ] {
-        assert!(!builtin.retypes_task_on_resume(), "{}", builtin.spec.name);
+        assert_eq!(
+            continues(builtin),
+            expected,
+            "{}: restart {} resend the task",
+            builtin.spec.name,
+            if expected { "must not" } else { "must" }
+        );
     }
 }
 
@@ -109,7 +125,10 @@ fn opencode_delivers_its_task_in_argv_without_typing() {
     // `--session`, so nothing is typed and no Enter is pressed.
     assert_eq!(opencode::BUILTIN.task_delivery(), TaskDelivery::Argv);
     assert_eq!(opencode::BUILTIN.submit_presses(), 0);
-    assert!(!opencode::BUILTIN.retypes_task_on_resume());
+    // A restart re-sends the task from argv (`resume_args` is empty and the
+    // driver does not claim to continue the conversation).
+    assert!(opencode::BUILTIN.spec.resume_args.is_empty());
+    assert!(!opencode::BUILTIN.continues_conversation());
 }
 
 fn brief_vars(brief: &str) -> crate::config::Vars<'_> {
@@ -302,8 +321,6 @@ fn unharnessed_gets_a_private_session_directory_on_every_launch() {
         root: root.path(),
         dir: root.path(),
         session: "mx-w",
-        resume: false,
-        fresh: false,
     };
     let plan = unharnessed::BUILTIN.driver.spawn_plan(&ctx).unwrap();
     assert_eq!(plan.args[0], "--session-dir");
@@ -320,13 +337,9 @@ fn unharnessed_gets_a_private_session_directory_on_every_launch() {
         "{:?}",
         plan.args
     );
-    // A resume sets the same private directory, so --continue reloads only
-    // this worker's conversation.
-    let resumed = HarnessCtx {
-        resume: true,
-        ..ctx
-    };
-    let plan = unharnessed::BUILTIN.driver.spawn_plan(&resumed).unwrap();
+    // A resume sets the same private directory, so --continue (the configured
+    // resume_args) reloads only this worker's conversation.
+    let plan = unharnessed::BUILTIN.driver.spawn_plan(&ctx).unwrap();
     assert_eq!(
         plan.args[1],
         unharnessed_session_dir(root.path(), "mx-w")
@@ -357,8 +370,6 @@ fn every_builtin_is_fully_wired() {
             root: root.path(),
             dir: root.path(),
             session: "mx-w",
-            resume: false,
-            fresh: false,
         };
         // Codex's spawn plan writes a trust profile under CODEX_HOME (the
         // real home); the isolated integration suite covers it, so the
@@ -367,17 +378,21 @@ fn every_builtin_is_fully_wired() {
             continue;
         }
         let fresh = driver.spawn_plan(&base).expect("fresh spawn plan");
-        let resumed = driver
-            .spawn_plan(&HarnessCtx {
-                resume: true,
-                ..base
-            })
-            .expect("resume spawn plan");
-        // A resume that isolates a worker's conversation carries --continue
-        // (OMP via the plan; the configured-resume harnesses via argv).
-        if std::ptr::eq(kind, &raw const omp::BUILTIN) {
-            assert!(resumed.args.contains(&"--continue".to_string()), "{name}");
-            assert!(!fresh.args.contains(&"--continue".to_string()), "{name}");
+        let resumed = driver.spawn_plan(&base).expect("resume spawn plan");
+        // The plan is the same either way: a resume is expressed by
+        // `resume_args` (or `continues_conversation`), never by plan arguments.
+        assert_eq!(fresh.args, resumed.args, "{name} plan differs on a resume");
+        assert!(
+            !fresh.args.contains(&"--continue".to_string()),
+            "{name}: --continue belongs to resume_args, not the plan"
+        );
+        // A harness that isolates a worker's conversation owns a directory the
+        // forget path can remove, and says so through the driver.
+        if std::ptr::eq(kind, &raw const omp::BUILTIN) || std::ptr::eq(kind, &raw const unharnessed::BUILTIN) {
+            assert!(
+                kind.session_state_dir(root.path(), "mx-w").is_some(),
+                "{name} isolates a directory but reports none"
+            );
         }
     }
 }

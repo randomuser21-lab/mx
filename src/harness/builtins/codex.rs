@@ -27,9 +27,9 @@ const SPEC: HarnessSpec = HarnessSpec {
     args: &["-a", "never", "-s", "workspace-write", "--no-alt-screen"],
     prompt: "{task}",
     // A worker launched by mx needs the brief in its own argv: the installed
-    // config is shared, while the brief names the worker and the project.
-    // --no-daemon makes the -c explicit so Codex does not warn about embedded
-    // mode.
+    // config is shared, while the brief names the worker and the project. It
+    // rides in a `-c` override, which needs no flag to be honored: this spec
+    // passes none, and Codex applies `-c` from the command line directly.
     brief_args: &["-c", "developer_instructions={brief}"],
     resume_args: &[],
     // Codex takes -m/--model on the command line; it lists no models itself, so

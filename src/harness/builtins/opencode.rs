@@ -84,8 +84,9 @@ impl HarnessDriver for Driver {
 
 /// `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`.
 ///
-/// The one directory `OpenCode` reads both `opencode.json` and `auth.json` from,
-/// so the install path and the doctor login check cannot disagree.
+/// The directory OpenCode keeps its own `auth.json` in, which is the whole use
+/// of this path: `mx install opencode` writes no config any more, so only the
+/// doctor login check reads it.
 pub(crate) fn opencode_config_home() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
