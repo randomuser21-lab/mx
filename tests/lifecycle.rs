@@ -2891,14 +2891,17 @@ fn idle_timeout_surfaces_a_stuck_worker_as_waiting() {
     let (ok, _, err) = p.run(&["spawn", "--name", "stuck", "--task", "x"]);
     assert!(ok, "{err}");
 
-    // A worker whose pane just wrote is not idle, even with the check on. Pin
-    // the activity stamp to "now" explicitly rather than relying on the
-    // spawn->list gap staying under the 1 s threshold, so a slow/loaded
-    // machine cannot flip this to idle and flake the test.
+    // A worker whose pane just wrote is not idle, even with the check on. The
+    // stamp is put slightly in the *future* rather than at "now": pinning it to
+    // now still raced the 1 s threshold against the subprocess spawn under load
+    // (observed once in a full-suite run), while a future stamp cannot age out
+    // at all. mx reads "no activity since T" as a saturating subtraction, so a
+    // clock a few seconds ahead is simply not idle.
     let fresh = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_secs())
+        .as_secs()
+        + 30)
     .to_string();
     let (_, out, err) = p.run_env(
         &["worker", "list", "--json"],
