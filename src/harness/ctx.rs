@@ -72,11 +72,14 @@ pub(crate) trait HarnessDriver: Sync {
         TaskDelivery::Argv
     }
 
-    /// Whether the harness's pane needs tmux extended keys: a harness that
-    /// receives its task as keystrokes loses a modified Enter without them.
+    /// Whether the harness's pane needs tmux extended keys. It is exactly the
+    /// delivery axis: a harness that receives its task as keystrokes loses a
+    /// modified Enter without them, and one that gets the task in argv pays for
+    /// keys it never uses. Derived rather than declared, because two bits kept
+    /// in step by hand is the one place where being wrong is silent.
     /// The default is false; a keys-delivery driver overrides it.
     fn needs_extended_keys(&self) -> bool {
-        false
+        self.task_delivery() == TaskDelivery::Keys
     }
 
     /// Whether a restart of this harness continues the conversation it already
@@ -86,6 +89,17 @@ pub(crate) trait HarnessDriver: Sync {
     /// is then a new conversation and the task is delivered again.
     fn continues_conversation(&self) -> bool {
         false
+    }
+
+    /// Remove the per-worker files this harness owns, by their derived names.
+    ///
+    /// The sibling of [`session_state_dir`](Self::session_state_dir) for files
+    /// rather than directories, and the reason `worker/kill.rs` does not need a
+    /// `match` on the harness name: a forget asks the driver whose files they
+    /// are. Every implementation must be a no-op when the file is absent, and
+    /// must never touch a shared config the user owns.
+    fn purge_per_worker(&self, _root: &Path, _worker: &str) -> Result<(), String> {
+        Ok(())
     }
 
     /// The per-worker directory this harness keeps conversations in, when it

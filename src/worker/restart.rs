@@ -205,7 +205,7 @@ fn preflight_restart_launch(
         name: candidate.name.to_string(),
         harness: harness.name.clone(),
         task: if !fresh
-            && (kind.continues_conversation() || !harness.resume_args.is_empty())
+            && kind.continues_task(&harness.resume_args)
         {
             String::new()
         } else {
@@ -371,7 +371,7 @@ pub(crate) fn respawn_record(
             // typed again.
             task: if resume
                 && !fresh
-                && (kind.continues_conversation() || !harness.resume_args.is_empty())
+                && kind.continues_task(&harness.resume_args)
             {
                 String::new()
             } else {

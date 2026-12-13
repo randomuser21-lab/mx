@@ -1,0 +1,28 @@
+# nextest settings for `cargo nextest run`, which is what CI uses.
+#
+# The suite has two kinds of slow test: end-to-end ones that spawn the mx
+# binary (~800 fork+exec of a multi-MB debug build) and a handful of
+# deliberately timed ones (`worker wait` asserts a quiet period, the lock tests
+# hold a token). A hung wait with a 30 s timeout used to burn the job's whole
+# 30-minute budget, and a load-sensitive test failed the run with no retry.
+[profile.default]
+# A single test that takes longer than a minute is a bug or a hang, not a slow
+# machine: fail it so the report names it instead of the job timing out.
+slow-timeout = { period = "60s", terminate-after = 2 }
+# Two retries, but only for tests that are known to be timing-sensitive: a
+# retry on a deterministic failure hides a real bug.
+retries = 0
+fail-fast = false
+
+[[profile.default.overrides]]
+# The waits poll a real clock: `wait_idle_*` measures a six-second quiet period,
+# the `commfix-w3` trio races a mutating thread, and the lock tests hold a token
+# for a fixed ttl. Under -j oversubscription they can miss their bound by a
+# scheduling delay, never by a logic error.
+filter = "test(/wait|lock::|dashboard_repaint|repaint/)"
+retries = 2
+
+[[profile.default.overrides]]
+# The dashboard repaint test needs `script`, `stty` and a writable pty.
+filter = "test(/dashboard_repaint|repaint/)"
+slow-timeout = { period = "120s", terminate-after = 1 }

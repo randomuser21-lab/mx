@@ -359,7 +359,11 @@ impl Config {
             // Older mx versions passed the brief to OMP through
             // --append-system-prompt, which masked .omp/APPEND_SYSTEM.md.
             // Migrate only that exact historical value; a custom vector stays.
-            if h.name == "omp"
+            // The name is resolved through the registry, not compared to the
+            // literal "omp": a configured `[harnesses.OMP]` or `omp-local` is
+            // the same harness, and a case-sensitive compare left it writing the
+            // old masked argument (audit harness F5).
+            if crate::harness::from_name(&h.name).is_omp()
                 && h.brief_args == ["--append-system-prompt".to_string(), "{brief}".to_string()]
             {
                 h.brief_args.clear();

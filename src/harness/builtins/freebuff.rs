@@ -87,10 +87,6 @@ impl HarnessDriver for Driver {
         TaskDelivery::Keys
     }
 
-    fn needs_extended_keys(&self) -> bool {
-        // Keys delivery: without extended keys a modified Enter is lost.
-        true
-    }
 
     fn login_check(&self) -> Option<LoginCheck> {
         Some(LoginCheck {

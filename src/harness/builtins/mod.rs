@@ -157,7 +157,10 @@ fn exact(name: &str) -> Option<&'static Builtin> {
 
 impl Builtin {
     /// Whether a restart continues this harness's conversation, so the task
-    /// must not be delivered twice (see the driver hook).
+    /// must not be delivered twice (see the driver hook). Production code asks
+    /// [`continues_task`](Self::continues_task), which folds the config half in;
+    /// this is the driver's answer alone, which the harness tests pin.
+    #[cfg(test)]
     pub(crate) fn continues_conversation(self) -> bool {
         self.driver.continues_conversation()
     }
@@ -172,11 +175,35 @@ impl Builtin {
         self.driver.session_state_dir(root, session)
     }
 
+    /// Remove the per-worker files this harness owns.
+    pub(crate) fn purge_per_worker(self, root: &std::path::Path, worker: &str) -> Result<(), String> {
+        self.driver.purge_per_worker(root, worker)
+    }
+
     /// True for Codex only, alias included. Used where the Codex UI itself is
     /// the concern (doctor checks the flags that keep its pane observable),
     /// never for status decisions.
+    /// Whether a restart of this harness keeps the conversation, i.e. the
+    /// restarted worker does not need the task retyped. It is one rule with two
+    /// sources — the driver's `continues_conversation` hook and the spec's
+    /// `resume_args` — and callers must not spell the disjunction themselves:
+    /// `worker/restart.rs` had it twice and `harness/tests.rs` a third time, so
+    /// adding a harness that resumes one way but not the other could pass all
+    /// three by luck.
+    pub(crate) fn continues_task(self, resume_args: &[String]) -> bool {
+        self.driver.continues_conversation() || !resume_args.is_empty()
+    }
+
+
     pub(crate) fn is_codex(self) -> bool {
         self.spec.name == "codex"
+    }
+
+    /// True for OMP, alias included: the one harness whose brief channel is the
+    /// project instructions block, and so the one a legacy `brief_args` had to
+    /// migrate.
+    pub(crate) fn is_omp(self) -> bool {
+        self.spec.name == "omp"
     }
 
     /// True for Claude Code, which reads `CLAUDE.md` instead of `AGENTS.md`.

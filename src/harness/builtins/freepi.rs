@@ -46,9 +46,6 @@ struct Driver;
 
 impl HarnessDriver for Driver {
 
-    fn needs_extended_keys(&self) -> bool {
-        true
-    }
 
     fn task_delivery(&self) -> TaskDelivery {
         // free-pi's own argv parser treats anything but its documented flags as

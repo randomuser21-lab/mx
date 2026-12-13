@@ -51,6 +51,10 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
+    fn purge_per_worker(&self, root: &Path, worker: &str) -> Result<(), String> {
+        purge_codex_profile(root, worker)
+    }
+
     fn spawn_plan(&self, ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
         // Codex asks "Trust this folder?" on a directory it has not seen and
         // stops there. The prompt only disappears when the trust entry is in an

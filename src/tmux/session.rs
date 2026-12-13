@@ -442,17 +442,20 @@ impl Tmux {
     /// The `bind-key` argv that makes the prefix key jump to the pressing
     /// session's own `@mx_return` target. `run-shell` expands `#{@mx_return}`
     /// at press time (a `switch-client -t` argument does not), and the child
-    /// inherits `TMUX`, so bare `tmux` reaches the right server. The `--`
-    /// ends tmux's option parsing before the key, so a `return_key`
-    /// starting with `-` cannot shift into the flags (tmux 3.8 honours
-    /// `--` for bind-key; a key whose trouble is `;` is separately escaped
-    /// by `escape_return_key`, which `--` does not cover).
+    /// inherits `TMUX`, so bare `tmux` reaches the right server.
+    ///
+    /// `--` goes *after* `-T prefix`, not before it: tmux ends option parsing
+    /// at `--`, so `bind-key -- -T prefix O …` binds a key literally named
+    /// `-T` and fails with "unknown key: -T" — which is exactly what every
+    /// spawn on tmux 3.5a reported while the return key silently did nothing.
+    /// A key whose trouble is `;` is escaped by `escape_return_key`, which
+    /// `--` does not cover.
     fn return_key_argv(key: &str) -> Vec<String> {
         vec![
             "bind-key".to_string(),
-            "--".to_string(),
             "-T".to_string(),
             "prefix".to_string(),
+            "--".to_string(),
             escape_return_key(key),
             "run-shell".to_string(),
             "tmux switch-client -t =#{@mx_return}".to_string(),
@@ -678,9 +681,9 @@ mod tests {
             Tmux::return_key_argv("O"),
             [
                 "bind-key",
-                "--",
                 "-T",
                 "prefix",
+                "--",
                 "O",
                 "run-shell",
                 "tmux switch-client -t =#{@mx_return}",
@@ -697,7 +700,9 @@ mod tests {
         assert_eq!(escape_return_key(";"), "\\;");
         assert_eq!(escape_return_key("C-;"), "C-\\;");
         let argv = Tmux::return_key_argv(";");
-        assert_eq!(argv[1], "--", "the key must sit after an end-of-options");
+        // `--` follows `-T prefix`: before it, tmux would bind a key named
+        // `-T` ("unknown key: -T" on 3.5a) and the return key never worked.
+        assert_eq!(argv[3], "--", "the key must sit after an end-of-options");
         assert_eq!(argv[4], "\\;");
         assert!(
             !argv.iter().any(|arg| arg == ";"),
@@ -706,12 +711,15 @@ mod tests {
     }
 
     /// A `return_key` starting with `-` must not shift into bind-key's
-    /// flags: the argv carries `--` before the key.
+    /// flags: the argv carries `--` before the key. It sits after `-T prefix`
+    /// because `--` ends option parsing for tmux too, and a `-T` on the far
+    /// side of it becomes the key name.
     #[test]
     fn return_key_argv_protects_a_key_starting_with_a_dash() {
         let argv = Tmux::return_key_argv("-x");
         assert_eq!(argv[4], "-x");
-        assert_eq!(argv[1], "--");
+        assert_eq!(argv[3], "--");
+        assert_eq!(argv[1], "-T");
         assert_eq!(escape_return_key("-x"), "-x");
     }
 
@@ -799,7 +807,7 @@ mod tests {
         let expected: Vec<String> = [
             "set-option", "-t", "=mx-w:", "status-right", "hint", ";",
             "set-option", "-t", "=mx-w:", "@mx_return", "work", ";",
-            "bind-key", "--", "-T", "prefix", "O", "run-shell",
+            "bind-key", "-T", "prefix", "--", "O", "run-shell",
             "tmux switch-client -t =#{@mx_return}", ";",
             "set-option", "-w", "-t", "=mx-w:", "extended-keys", "on",
         ]
@@ -823,7 +831,7 @@ mod tests {
         let expected: Vec<String> = [
             "set-option", "-t", "=mx-w:", "status-right", "\\;", ";",
             "set-option", "-t", "=mx-w:", "@mx_return", "';'", ";",
-            "bind-key", "--", "-T", "prefix", "\\;", "run-shell",
+            "bind-key", "-T", "prefix", "--", "\\;", "run-shell",
             "tmux switch-client -t =#{@mx_return}",
         ]
         .iter()

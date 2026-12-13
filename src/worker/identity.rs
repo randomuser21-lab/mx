@@ -622,15 +622,30 @@ pub(crate) fn unmanaged_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    /// One lock for every test that mutates the process environment.
+    ///
+    /// These tests used four separate `static ENV: Mutex<()>` declarations —
+    /// which is four separate locks, i.e. no mutual exclusion between the tests
+    /// that need it. Harmless under nextest (a process per test) and live under
+    /// `cargo test`, where the same binary runs them in threads: one test sets
+    /// `PATH` while another reads it. A poisoned mutex is still a held one, so
+    /// the guard is taken through this helper rather than unwrapped at each
+    /// call site.
+    fn env_guard() -> MutexGuard<'static, ()> {
+        static ENV: OnceLock<Mutex<()>> = OnceLock::new();
+        ENV.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// CF-04: a config that breaks mid-session must neither silently
     /// reset the configured orchestrator session to the default nor
     /// lose the last valid config the dashboard was using.
     #[test]
     fn tui_config_lookup_keeps_the_last_valid_config_on_a_broken_load() {
-        static ENV: Mutex<()> = Mutex::new(());
-        let _guard = ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_guard();
         let mut good = Config::default();
         good.general.orchestrator_session = "main-orch".to_string();
         assert_eq!(
@@ -697,8 +712,7 @@ mod tests {
     #[test]
     fn the_slow_path_matches_the_callers_tty_across_socket_dirs() {
         use std::os::unix::fs::PermissionsExt;
-        static ENV: Mutex<()> = Mutex::new(());
-        let _guard = ENV.lock().unwrap();
+        let _guard = env_guard();
 
         let Some(tty) = controlling_tty() else {
             return;
@@ -786,8 +800,7 @@ mod tests {
     /// the tty as a parameter, so no controlling tty is needed here.
     #[test]
     fn enumeration_failure_is_not_a_no_match_pane_lookup() {
-        static ENV: Mutex<()> = Mutex::new(());
-        let _guard = ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_guard();
 
         let root = std::env::temp_dir().join(format!("mx-ident-enum-{}", random_id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -859,8 +872,7 @@ mod tests {
     fn a_spoofed_env_pane_does_not_borrow_a_siblings_identity() {
         // Serialise the process-global env mutation against any other test.
         use std::os::unix::fs::PermissionsExt;
-        static ENV: Mutex<()> = Mutex::new(());
-        let _guard = ENV.lock().unwrap();
+        let _guard = env_guard();
 
         let root = std::env::temp_dir().join(format!("mx-ident-{}", random_id()));
         let _ = std::fs::remove_dir_all(&root);

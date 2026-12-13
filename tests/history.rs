@@ -84,3 +84,56 @@ fn a_closed_stdout_pipe_is_not_a_failure() {
     );
     assert!(!err.contains("Broken pipe"), "the panic leaked: {err}");
 }
+
+/// The log readers are a report surface an agent parses: `--json` has a shape
+/// and `-n` is a cap, and neither had a behavioural test (only the usage
+/// refusals were pinned).
+#[test]
+fn log_and_history_json_have_a_shape_and_lines_is_a_cap() {
+    let p = Project::new("log-json");
+    write_config(&p.dir);
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    let body: String = (0..50)
+        .map(|i| format!("2026-01-01T00:00:{:02}Z pid=1 info line {i}\n", i % 60))
+        .collect();
+    fs::write(p.dir.join(".mx/mx.log"), &body).unwrap();
+
+    let (ok, out, err) = p.run(&["log", "--json", "--lines", "3"]);
+    assert!(ok, "{err}");
+    let out = out.trim();
+    assert!(out.starts_with('{') && out.ends_with('}'), "{out}");
+    assert!(out.contains("\"path\":"), "{out}");
+    assert!(out.contains("\"lines\":["), "{out}");
+    // Three lines asked for, three delivered: the cap is real.
+    assert_eq!(out.matches("line ").count(), 3, "{out}");
+    assert!(out.contains("line 49"), "the tail, not the head: {out}");
+
+    // The bare form and `-n` agree with it.
+    let (ok, plain, err) = p.run(&["log", "-n", "2"]);
+    assert!(ok, "{err}");
+    assert_eq!(plain.lines().count(), 2, "{plain}");
+
+    // `--path` prints only the location, and `--json` with it is a refusal.
+    let (ok, path, err) = p.run(&["log", "--path"]);
+    assert!(ok, "{err}");
+    assert!(path.trim_end().ends_with("mx.log"), "{path}");
+    let (ok, _, err) = p.run(&["log", "--json", "--path"]);
+    assert!(!ok, "the two are exclusive");
+    assert!(err.contains("exclusive"), "{err}");
+}
+
+/// `mx back` names its refusals: no configured orchestrator session is an
+/// error, and a surplus argument is not silently dropped.
+#[test]
+fn back_refuses_a_missing_target_and_a_surplus_argument() {
+    let p = Project::new("back-refuse");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["back", "one", "two"]);
+    assert!(!ok);
+    assert!(err.contains("unexpected argument `two`"), "{err}");
+
+    // No session configured and none exported: the message says how to pass one.
+    let (ok, _, err) = p.run_env(&["back"], &[("MX_ORCHESTRATOR", "")]);
+    assert!(!ok);
+    assert!(err.contains("mx back SESSION"), "{err}");
+}

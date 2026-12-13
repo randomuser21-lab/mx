@@ -3240,7 +3240,7 @@ prompt = "{task}"
         "status hint missing: {log}"
     );
     assert!(
-        log.contains("bind-key -- -T prefix O run-shell")
+        log.contains("bind-key -T prefix -- O run-shell")
             && log.contains("switch-client -t =#{@mx_return}"),
         "return-key binding missing: {log}"
     );

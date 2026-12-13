@@ -39,6 +39,9 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
+    fn purge_per_worker(&self, root: &Path, worker: &str) -> Result<(), String> {
+        purge_claude_mcp_config(root, worker)
+    }
 }
 
 /// The per-worker Claude Code MCP file a pre-removal mx wrote for `worker`

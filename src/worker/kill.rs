@@ -427,13 +427,11 @@ fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
 /// `~/.codex/config.toml` and project `.mcp.json` are never named here, let
 /// alone removed.
 fn purge_per_worker_files(root: &Path, worker: &Worker) -> Result<(), String> {
-    let kind = crate::harness::from_name(&worker.harness);
-    if kind.is_codex() {
-        crate::harness::builtins::codex::purge_codex_profile(root, &worker.name)?;
-    } else if kind.spec.name == "claude" {
-        crate::harness::builtins::claude::purge_claude_mcp_config(root, &worker.name)?;
-    }
-    Ok(())
+    // The driver whose files they are removes them: the same shape as the
+    // session-directory purge next to it. Comparing names here put a second
+    // spelling of every harness in `worker/`, next to the hook that already
+    // existed for directories.
+    crate::harness::from_name(&worker.harness).purge_per_worker(root, &worker.name)
 }
 
 /// Why a record that is absent from the listing must still block a forget:
