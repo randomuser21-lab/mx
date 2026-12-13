@@ -378,8 +378,13 @@ fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
     // Cleared before the record is removed so a failure propagates with
     // the record still present to retry from (LC-09).
     set_approval_deadline(root, &worker.name, None)?;
-    crate::registry::remove(root, &worker.name)?;
+    // The message-log purge runs *before* the record goes, like every other step
+    // above: `messages::forget` can fail (an `EISDIR` or `EPERM` log), and a
+    // failure after the record was removed left files no listing would ever name
+    // again, so nothing could retry the purge. This is the order the
+    // record-absent purge below already uses.
     crate::messages::forget(root, &worker.name)?;
+    crate::registry::remove(root, &worker.name)?;
     let kind = crate::harness::from_name(&worker.harness);
     if kind.is_omp() {
         // Keep the transcript on plain kill so restart can resume it,
