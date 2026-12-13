@@ -34,6 +34,7 @@ const SPEC: HarnessSpec = HarnessSpec {
     models_json_key: "",
     models_column: 0,
     models_skip_lines: 0,
+    instructions_file: "AGENTS.md",
 };
 
 pub(crate) static BUILTIN: Builtin = Builtin {
@@ -45,11 +46,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn install(&self, _name: &str, root: &std::path::Path) -> Result<Vec<PathBuf>, String> {
-        // free-pi refuses `-e` and mx wires nothing into it, so the project
-        // instructions block is the whole install.
-        install_result(root, vec![], "AGENTS.md")
-    }
 
     fn needs_extended_keys(&self) -> bool {
         true

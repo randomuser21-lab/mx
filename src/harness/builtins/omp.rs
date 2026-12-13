@@ -33,6 +33,7 @@ const SPEC: HarnessSpec = HarnessSpec {
     models_json_key: "selector",
     models_column: 0,
     models_skip_lines: 0,
+    instructions_file: "AGENTS.md",
 };
 
 pub(crate) static BUILTIN: Builtin = Builtin {
@@ -83,10 +84,6 @@ impl HarnessDriver for Driver {
         Some(omp_session_dir(root, session))
     }
 
-    fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        // The project instruction block and nothing else.
-        install_result(root, vec![], "AGENTS.md")
-    }
 }
 
 #[cfg(test)]

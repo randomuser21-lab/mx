@@ -70,6 +70,7 @@ const SPEC: HarnessSpec = HarnessSpec {
     models_json_key: "",
     models_column: 0,
     models_skip_lines: 0,
+    instructions_file: "AGENTS.md",
 };
 
 pub(crate) static BUILTIN: Builtin = Builtin {
@@ -81,12 +82,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        // No harness config file to write: mx wires nothing into freebuff, and
-        // freebuff reads `AGENTS.md` as project instructions by itself, so the
-        // instructions block is the install.
-        install_result(root, vec![], "AGENTS.md")
-    }
 
     fn task_delivery(&self) -> TaskDelivery {
         // Proven above: a positional task is rejected by freebuff's own parser.

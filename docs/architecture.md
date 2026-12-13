@@ -31,7 +31,8 @@ argv
   -> dispatch
        |-- static help page                        (src/help.rs)
        |-- worker / registry / tmux verbs          (src/worker/ et al.)
-       |-- mx install: the project instructions block (src/config/instructions.rs)
+       |-- mx install: the project instructions block (src/config/instructions.rs,
+       |               file chosen by HarnessSpec::instructions_file)
        `-- dashboard: render -> key -> tmux attach (src/tui/ + src/term/)
 ```
 
@@ -81,7 +82,7 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/tmux/` | 2138 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/docs.rs` | 200 | the documentation compiled into the binary: `mx docs [TOPIC]` prints `docs/*.md` with no checkout, no config and no network | adding a doc topic, or changing what `mx docs` prints |
 | `src/config/` | 3013 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, the worker brief and the project instructions block (`instructions.rs`), built-in harness names in that block | adding an arg, placeholder, or config key, or changing what `mx install` writes |
-| `src/harness/` | 1946 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, `mx install`, login marker) + the `BUILTINS` registry, the single source of the harness list every surface renders; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
+| `src/harness/` | 1946 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, the instructions file it reads, login marker) + the `BUILTINS` registry, the single source of the harness list every surface renders; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
 | `src/feedback/` | 468 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record; the only human channel left | changing what a problem report stores or where it lands |
 | `src/lock/` | 826 | `mx lock`: a named, N-token advisory lock with a FIFO wait queue over `flock`ed slots under `.mx/locks/` | changing lock acquisition, release, or the `mx lock` surface |
 | `src/inbox/` | 3055 | worker `OUTBOX.jsonl` reader, result-line writer, persisted per-reader cursor (at-least-once), path-safe channel names | changing worker reporting or cursor semantics |
@@ -180,7 +181,7 @@ same list minus `objective`) -- still cycles, still not a DAG.
 | Change worker inbox or a result report | `src/inbox/` | `src/commands/` `submit-result`, `src/registry/` `has_outbox` field | inbox and submit-result tests |
 | Change the shared objective | `src/objective.rs` | `src/worker/` spawn/restart, `src/config/` `brief`/`Vars`, `src/commands/` `cmd_objective` | objective tests |
 | Add a logged failure or warning | `src/log.rs` `error`/`warning` | the failing call site in `src/commands/`, `src/worker/` | the log integration test |
-| Change what `mx install` writes | `src/config/instructions.rs` | `src/commands/install.rs`, the `INSTALL_HELP` page, the `<!-- mx:begin -->` block in `AGENTS.md` | `config::instructions` tests |
+| Change what `mx install` writes | `src/config/instructions.rs` | `src/commands/install.rs`, `harness::install`, `HarnessSpec::instructions_file`, the `INSTALL_HELP` page, the `<!-- mx:begin -->` block in `AGENTS.md` | `config::instructions` and `tests/install.rs` |
 | Change `mx lock` or advisory locking | `src/lock/` | the call site that needs the lock | lock tests |
 
 ## The dashboard

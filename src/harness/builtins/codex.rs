@@ -40,6 +40,7 @@ const SPEC: HarnessSpec = HarnessSpec {
     models_json_key: "",
     models_column: 0,
     models_skip_lines: 0,
+    instructions_file: "AGENTS.md",
 };
 
 pub(crate) static BUILTIN: Builtin = Builtin {
@@ -62,11 +63,6 @@ impl HarnessDriver for Driver {
         })
     }
 
-    fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        // The project instruction block and nothing else. The shared
-        // `~/.codex/config.toml` is never touched: it is the user's.
-        install_result(root, vec![], "AGENTS.md")
-    }
 }
 
 /// The `--profile` arguments that load the per-worker trust layer, empty when

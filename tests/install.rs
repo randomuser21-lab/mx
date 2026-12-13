@@ -404,28 +404,24 @@ fn opencode_worker_in_another_directory_writes_no_config() {
     assert!(!p.dir.join("opencode.json").exists());
 }
 
-/// The static `install --help` page names every harness and the file an
-/// install writes, so an agent can discover the wiring without loading config.
+/// The static `install --help` page states the file-only contract: an agent can
+/// discover where the block goes without loading config, and the page does not
+/// pretend there is a per-harness integration to install.
 #[test]
-fn install_help_names_every_harness() {
+fn install_help_states_the_file_only_contract() {
     let p = Project::new("install-help");
     let (ok, out, err) = p.run(&["install", "--help"]);
     assert!(ok, "{err}");
-    for harness in [
-        "claude",
-        "codex",
-        "freebuff",
-        "freepi",
-        "omp",
-        "opencode",
-        "pi",
-        "unharnessed",
-    ] {
-        assert!(out.contains(harness), "{harness} missing from:\n{out}");
-    }
-    // The page names the only file an install writes, per harness flavour.
+    assert!(out.contains("mx install [HARNESS]"), "{out}");
     assert!(out.contains("AGENTS.md"), "AGENTS.md missing from:\n{out}");
     assert!(out.contains("CLAUDE.md"), "CLAUDE.md missing from:\n{out}");
+    // The one harness whose file differs is named with it.
+    assert!(out.contains("mx install claude"), "{out}");
+    // Nothing is installed per harness any more, so the full list belongs on
+    // the spawn page, not here.
+    for harness in ["freebuff", "freepi", "opencode", "unharnessed"] {
+        assert!(!out.contains(harness), "{harness} is still listed:\n{out}");
+    }
 }
 
 /// A worker of this harness passes the task positionally, and a restart resumes
@@ -528,4 +524,24 @@ fn init_backs_up_invalid_config_on_copy_success() {
     assert_eq!(fs::read_to_string(&backup).unwrap(), broken);
     assert!(out.contains("backup: "), "{out}");
     assert_ne!(fs::read_to_string(&config).unwrap(), broken);
+}
+
+/// There is nothing harness-specific to install any more, so the harness
+/// argument only picks the file: bare `mx install` writes AGENTS.md, the one
+/// every built-in but Claude Code reads, and says where CLAUDE.md comes from.
+#[test]
+fn install_with_no_harness_writes_agents_md() {
+    let p = Project::new("inst-bare");
+    let (ok, out, err) = p.run(&["install"]);
+    assert!(ok, "{err}");
+    let text = fs::read_to_string(p.dir.join("AGENTS.md")).unwrap();
+    assert!(text.contains("<!-- mx:begin -->"), "{text}");
+    assert!(!p.dir.join("CLAUDE.md").exists(), "no second file");
+    assert!(out.contains("mx install claude"), "{out}");
+    // Every built-in's file is a field on its spec, so the mapping cannot drift
+    // from the harness it belongs to.
+    let (ok, out, err) = p.run(&["install", "claude"]);
+    assert!(ok, "{err}");
+    assert!(p.dir.join("CLAUDE.md").is_file());
+    assert!(out.contains("CLAUDE.md"), "{out}");
 }

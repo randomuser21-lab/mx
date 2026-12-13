@@ -47,6 +47,12 @@ pub(crate) struct HarnessSpec {
     pub models_json_key: &'static str,
     pub models_column: usize,
     pub models_skip_lines: usize,
+    /// The project file this harness reads as instructions, and the only thing
+    /// `mx install` writes. A worker is controlled through the CLI alone, so
+    /// nothing harness-specific is installed any more: the field is data, not a
+    /// driver hook, because eight of the nine harnesses answer `AGENTS.md` and
+    /// the ninth (`claude`) answers `CLAUDE.md`.
+    pub instructions_file: &'static str,
 }
 
 /// One built-in integration: its launch spec, its driver and any name aliases.
@@ -88,6 +94,7 @@ pub(crate) static CUSTOM: Builtin = Builtin {
         models_json_key: "",
         models_column: 0,
         models_skip_lines: 0,
+        instructions_file: "AGENTS.md",
     },
     aliases: &[],
     driver: &CUSTOM_DRIVER,

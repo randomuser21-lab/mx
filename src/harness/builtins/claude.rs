@@ -28,6 +28,7 @@ const SPEC: HarnessSpec = HarnessSpec {
     models_json_key: "",
     models_column: 0,
     models_skip_lines: 0,
+    instructions_file: "CLAUDE.md",
 };
 
 pub(crate) static BUILTIN: Builtin = Builtin {
@@ -39,10 +40,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        // Claude Code reads CLAUDE.md as its project memory file.
-        install_result(root, vec![], "CLAUDE.md")
-    }
 }
 
 /// The per-worker Claude Code MCP file a pre-removal mx wrote for `worker`
@@ -103,7 +100,7 @@ mod tests {
     #[test]
     fn install_claude_writes_the_instructions_block_only() {
         let root = crate::util::TempRoot::new("cl-install");
-        crate::harness::install(&root, "claude").unwrap();
+        crate::harness::install(&root, Some("claude")).unwrap();
         assert!(root.join("CLAUDE.md").exists());
         let written: Vec<String> = std::fs::read_dir(root.path())
             .unwrap()

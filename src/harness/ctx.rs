@@ -66,14 +66,6 @@ pub(crate) trait HarnessDriver: Sync {
         Ok(SpawnPlan::default())
     }
 
-    /// Write the integration into the harness's own configuration.
-    fn install(&self, name: &str, _root: &Path) -> Result<Vec<PathBuf>, String> {
-        Err(format!(
-            "`mx install {}` is not supported yet ({} only)",
-            crate::util::display_safe(&name.to_ascii_lowercase(), false),
-            builtin_names()
-        ))
-    }
 
     /// How the spawn hands the task over. The default is the task as an
     /// argument; a driver overrides it for a harness with no prompt argument.

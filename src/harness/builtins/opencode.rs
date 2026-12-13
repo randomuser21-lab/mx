@@ -53,6 +53,7 @@ const SPEC: HarnessSpec = HarnessSpec {
     models_json_key: "",
     models_column: 0,
     models_skip_lines: 0,
+    instructions_file: "AGENTS.md",
 };
 
 pub(crate) static BUILTIN: Builtin = Builtin {
@@ -64,10 +65,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        // The project instruction block and nothing else.
-        install_result(root, vec![], "AGENTS.md")
-    }
 
     fn submit_presses(&self) -> u8 {
         // Unused: the task is delivered in argv, so no Enter is pressed.

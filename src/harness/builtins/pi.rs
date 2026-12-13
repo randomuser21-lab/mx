@@ -33,6 +33,7 @@ const SPEC: HarnessSpec = HarnessSpec {
     models_json_key: "",
     models_column: 2,
     models_skip_lines: 1,
+    instructions_file: "AGENTS.md",
 };
 
 pub(crate) static BUILTIN: Builtin = Builtin {
@@ -44,9 +45,4 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
-    fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
-        // No harness config file to write: Pi reads `AGENTS.md` as project
-        // instructions by itself, so the instructions block is the install.
-        install_result(root, vec![], "AGENTS.md")
-    }
 }

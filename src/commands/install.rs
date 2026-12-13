@@ -7,48 +7,54 @@ use crate::config::{self, Config};
 use crate::util::{self, ensure_dir, project_config_path, project_state_dir, which};
 use std::fs;
 use std::path::Path;
+/// `mx install [HARNESS]`.
+///
+/// A worker is controlled through the CLI alone, so there is no harness
+/// integration left to write: every built-in but Claude Code reads `AGENTS.md`,
+/// and the only thing the command does is put mx's block into that file
+/// (CLAUDE.md for Claude Code). The harness argument therefore chooses a file,
+/// not an integration — and with no argument the universal one is written.
 pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
-    let Some(harness) = args.first() else {
-        return Err(format!(
-            "usage: mx install {}",
-            crate::harness::builtin_names()
-        ));
-    };
     if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
         return Err(format!(
-            "unknown option '{}' for mx install\n\nusage: mx install {}",
-            util::display_safe(option, false),
-            crate::harness::builtin_names()
+            "unknown option '{}' for mx install\n\nusage: mx install [HARNESS]",
+            util::display_safe(option, false)
         ));
     }
     if let Some(extra) = args.get(1) {
         return Err(format!(
-            "unexpected argument '{}' for mx install\n\nusage: mx install {}",
-            util::display_safe(extra, false),
-            crate::harness::builtin_names()
+            "unexpected argument '{}' for mx install\n\nusage: mx install [HARNESS]",
+            util::display_safe(extra, false)
         ));
     }
-    match crate::harness::install(root, harness.as_str()) {
-        Ok(files) => {
-            println!(
-                "{} integration installed for {}",
-                util::display_safe(harness, false),
-                util::display_safe(&root.display().to_string(), false)
-            );
-            for file in files {
-                println!(
-                    "  {}",
-                    util::display_safe(&file.display().to_string(), false)
-                );
-            }
-            println!(
-                "  restart {} in this project to pick up the instructions",
-                util::display_safe(harness, false)
-            );
-            Ok(0)
-        }
-        Err(e) => Err(e),
+    let harness = args.first().map(String::as_str);
+    let (file, path) = crate::harness::install(root, harness)?;
+    match harness {
+        Some(name) => println!(
+            "{} integration installed for {}",
+            util::display_safe(name, false),
+            util::display_safe(&root.display().to_string(), false)
+        ),
+        None => println!(
+            "instructions installed for {}",
+            util::display_safe(&root.display().to_string(), false)
+        ),
     }
+    println!(
+        "  {}",
+        util::display_safe(&path.display().to_string(), false)
+    );
+    match harness {
+        Some(name) => println!(
+            "  restart {} in this project to pick up the instructions",
+            util::display_safe(name, false)
+        ),
+        None => println!(
+            "  {} is what every harness but Claude Code reads; `mx install claude` writes CLAUDE.md",
+            util::display_safe(&file, false)
+        ),
+    }
+    Ok(0)
 }
 
 pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {

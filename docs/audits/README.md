@@ -25,9 +25,11 @@ Fixed since the audits:
 - **state C1/C2**: `feedback` append (rotate + append) and prune
   (read + filter + rewrite) run under one sidecar flock — a report could be
   acknowledged and then silently dropped, or stranded in a rotated generation.
-- **state C5** (adjacent): the surface-level defects named in
-  `docs/audits/commands.md` (§ a flag in three places) are pinned by the CLI
-  guards; the audit's suggested parser↔table test is still open.
+- **layering M4 / harness §3.1**: `mx install` is data now, not a driver hook.
+  Every built-in declares the one file it reads (`HarnessSpec::instructions_file`),
+  the driver `install` hook is gone, and bare `mx install` writes `AGENTS.md`.
+  The install command had no harness-specific integration left to write: a
+  worker is controlled through the CLI alone.
 - Surface and bug waves from `a999fb6` and `bda06b7`: dead aliases, one table
   renderer, `list --name`, `log --path`, `config` on a broken file, EPIPE,
   `--approve-timeout`, `spawn-team --open`, `prune --worker ""`, `--project`,

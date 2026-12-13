@@ -268,19 +268,27 @@ MX_STATE_MODE=local). An existing valid config is kept. If the file no longer
 parses, mx saves a config.toml.invalid backup and writes a fresh one.
 ";
 
-pub(crate) const INSTALL_HELP: &str = r"mx install — write the project's mx instructions block for a harness
+pub(crate) const INSTALL_HELP: &str = r#"mx install — write the project's mx instructions block
 
 Usage:
-  mx install <!--MX_HARNESSES_PIPED-->
+  mx install [HARNESS]
 
 Writes or updates the mx instructions block of the project: `<!-- mx:begin -->`
 in AGENTS.md, or in CLAUDE.md for Claude Code. Nothing else is written — no
 server configuration, no harness-specific directory, no extension.
 
-A worker is controlled from the CLI alone: `mx worker spawn` starts it,
-`mx worker wait` blocks until it settles, `mx worker inbox NAME` reads its
-result and `mx worker submit-result` writes one.
-";
+There is nothing harness-specific left to install: a worker is controlled from
+the CLI alone (`mx worker spawn`, `mx worker wait`, `mx worker inbox NAME`,
+`mx worker submit-result`), so every built-in reads the same block. The harness
+argument therefore picks the *file*, not an integration:
+
+  mx install           AGENTS.md — what every harness but Claude Code reads
+  mx install claude    CLAUDE.md — Claude Code's project memory file
+
+A name mx does not ship is refused, so a typo cannot look like a successful
+install. Re-running it updates the block in place and keeps the rest of the
+file: the text outside `<!-- mx:begin -->`/`<!-- mx:end -->` is yours.
+"#;
 
 pub(crate) const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login state, host memory and worker state
 
@@ -1453,9 +1461,21 @@ mod tests {
         }
 
         let install = page_for(&path(&["install"])).expect("the install page exists");
+        // The install page names no harness list any more: there is nothing
+        // harness-specific to install, so `[HARNESS]` only picks the file. It
+        // must still name the one harness whose file differs, and the old
+        // `mx install <every built-in>` form must be gone.
         assert!(
-            install.contains(&format!("mx install {piped}")),
-            "the `mx install` usage lost a built-in:\n{install}"
+            install.contains("mx install [HARNESS]"),
+            "the install usage is not the file-only form:\n{install}"
+        );
+        assert!(
+            install.contains("mx install claude") && install.contains("CLAUDE.md"),
+            "the install page does not name the one file that differs:\n{install}"
+        );
+        assert!(
+            !install.contains(&piped),
+            "the install page still pastes the harness list:\n{install}"
         );
 
         let spawn = page_for(&path(&["worker", "spawn"])).expect("the spawn page exists");
@@ -1466,8 +1486,8 @@ mod tests {
 
         // The overview prints the same usage line through `index_line`.
         assert!(
-            index().contains(&format!("mx install {piped}")),
-            "the index lost the `mx install` harness list"
+            index().contains("mx install [HARNESS]"),
+            "the index lost the `mx install` usage"
         );
     }
 
