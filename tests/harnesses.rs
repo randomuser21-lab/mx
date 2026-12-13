@@ -12,8 +12,9 @@ mod common;
 // The harness command is overridden to a harmless executable that exists, so
 // the test never needs the real agent installed; the driver (spawn plan,
 // resume flags) is chosen by harness *name* and is exercised unchanged.
-// HOME/XDG/CODEX/OPENCODE/UNHARNESSED are redirected into the temp project so a
-// run leaves no residue in the real home directory.
+// HOME/XDG/CODEX/UNHARNESSED are redirected into the temp project so a run
+// leaves no residue in the real home directory; the harnesses that keep their
+// login marker under XDG_CONFIG_HOME (OpenCode, freebuff via HOME) follow it.
 
 use common::*;
 use std::fs;
@@ -36,8 +37,9 @@ struct Expect {
     /// A resume restart puts `--continue` in argv.
     resume_continue: bool,
     /// A resume restart delivers the task again. For Argv this means the task
-    /// is re-sent (empty `resume_args`); for Keys it means the task is re-typed
-    /// (`retypes_task_on_resume`). Harnesses that restore their own conversation
+    /// is re-sent (the harness has no resume channel: empty `resume_args` and a
+    /// driver that does not continue its conversation); for Keys it means the
+    /// task is re-typed. Harnesses whose restart continues its own conversation
     /// set this false.
     retypes: bool,
 }
@@ -128,10 +130,6 @@ fn iso_env(p: &Project) -> Vec<(String, String)> {
         (
             "CODEX_HOME".to_string(),
             p.dir.join("codex-home").display().to_string(),
-        ),
-        (
-            "OPENCODE_CONFIG_HOME".to_string(),
-            p.dir.join("opencode-home").display().to_string(),
         ),
         (
             "UNHARNESSED_CODING_AGENT_DIR".to_string(),
@@ -325,6 +323,73 @@ fn freebuff_spawns_resumes_and_reinstalls() {
 #[test]
 fn unharnessed_spawns_resumes_and_reinstalls() {
     check_spawnable(expect("unharnessed"));
+}
+
+/// A harness that isolates each worker's conversation in a per-worker directory
+/// must not leak it into a successor that reuses the worker name: `kill
+/// --forget` removes the directory its driver reports, for every harness that
+/// has one, not only for OMP (Unharnessed gained the same isolation later).
+#[test]
+fn forget_removes_the_conversation_directory_of_every_isolating_harness() {
+    for (harness, dir) in [
+        ("omp", ".mx/omp/sessions/mx-alpha"),
+        ("unharnessed", ".mx/unharnessed/sessions/mx-alpha"),
+    ] {
+        let p = Project::new(&format!("forget-dir-{harness}"));
+        fs::create_dir_all(p.dir.join(".mx")).unwrap();
+        fs::write(
+            p.dir.join(".mx/config.toml"),
+            format!(
+                "[general]\ndefault_harness = \"{harness}\"\nbrief = false\nstatus_hint = false\n\n[harnesses.{harness}]\ncommand = \"echo\"\nargs = []\nprompt = \"{{task}}\"\n"
+            ),
+        )
+        .unwrap();
+        let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alpha", "--task", "x"]);
+        assert!(ok, "[{harness}] spawn failed: {err}");
+        let session_dir = p.dir.join(dir);
+        assert!(
+            session_dir.is_dir(),
+            "[{harness}] the spawn plan created no per-worker directory"
+        );
+        let (ok, _, err) = p.run(&["worker", "kill", "alpha", "--forget"]);
+        assert!(ok, "[{harness}] forget failed: {err}");
+        assert!(
+            !session_dir.exists(),
+            "[{harness}] the conversation directory survived --forget"
+        );
+    }
+}
+
+/// A declared alias has to work on every surface, not only on `mx install`:
+/// `mx models free-pi`, `--harness free-pi` and `default_harness = "Free-Pi"`
+/// name the same built-in, and an unknown name is still refused.
+#[test]
+fn a_declared_alias_names_the_harness() {
+    let p = Project::new("harness-alias");
+    for alias in ["free-pi", "Free_Pi", "un-harnessed"] {
+        let (ok, out, err) = p.run(&["models", alias]);
+        assert!(ok, "[{alias}] mx models refused a declared alias: {err}");
+        assert!(
+            !out.contains("no harness"),
+            "[{alias}] not resolved: {out}"
+        );
+    }
+    // A name the registry does not know is still an error that lists the
+    // configured harnesses, so a typo stays visible.
+    let (ok, _out, err) = p.run(&["models", "nosuchharness"]);
+    assert!(!ok, "an unknown harness must be refused");
+    assert!(err.contains("known:"), "{err}");
+    // The default harness written as an alias loads and is rewritten to the
+    // configured spelling.
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::write(
+        p.dir.join(".mx/config.toml"),
+        "[general]\ndefault_harness = \"Free-Pi\"\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["config"]);
+    assert!(ok, "[Free-Pi] the config did not load: {err}");
+    assert!(out.contains("freepi"), "{out}");
 }
 
 #[test]
