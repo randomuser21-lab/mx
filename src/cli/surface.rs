@@ -11,8 +11,9 @@
 //! - the alias tables ([`canonical_worker_sub`], [`top_level_worker_alias`]),
 //! - the post-command `--root`/`--socket` rule ([`strip_safe_worker`],
 //!   [`strip_safe_command`]),
-//! - the brief's command list ([`brief_lines`]) and
-//!   `capabilities::capability_cli_lines`,
+//! - the brief's command list ([`brief_lines`]) and the harness instructions'
+//!   capability lines (`crate::config::instructions::capability_cli_lines`,
+//!   printed through the `capability_cli_lines` render slot in `help.rs`),
 //! - `--help` position scanning ([`help_query`], which needs
 //!   `takes_free_text` to know where payload begins).
 //!
@@ -43,6 +44,16 @@ pub(crate) struct Verb {
     /// The single-word spellings that work as `mx <word>` (empty for a
     /// non-worker verb, and for a worker alias that is only valid after
     /// `worker`).
+    ///
+    /// Rule, pinned by the test `top_level_aliases_are_listed_aliases` below:
+    /// this is always a **subset of `aliases`**, and every entry is one word.
+    /// The parser rewrites a leading word into `worker <verb>` only when it is
+    /// in this list, while the alias paragraph of `mx --help` skips a row whose
+    /// `aliases` is empty and prints `mx <word>` only for the words in this
+    /// list — so a word here that `aliases` omits runs while no page names it
+    /// (`mx wait` was exactly that). A non-worker verb leaves the field empty:
+    /// its single-word aliases are top-level through the dispatcher's own match
+    /// arm, not through this rewrite.
     pub(crate) top_level_aliases: &'static [&'static str],
     /// Parsed options, long and short forms, with `takes_value`.
     pub(crate) flags: &'static [Flag],
@@ -1226,12 +1237,40 @@ mod tests {
         for verb in VERBS.iter().filter(|v| v.path.starts_with("worker ")) {
             let sub = verb.path.strip_prefix("worker ").expect("worker path");
             assert_eq!(canonical_worker_sub(sub), Some(sub));
-            // A top-level spelling must also be a listed alias, or `mx <word>`
-            // runs while the alias paragraph and `verb(word)` miss it.
-            for word in verb.top_level_aliases {
+        }
+    }
+
+    /// The alias paragraph and the parser read the same two fields, so they
+    /// must agree: every `top_level_aliases` word is one word, is listed in
+    /// `aliases`, and really resolves to its own verb. The reverse rule — a
+    /// non-worker verb declares no top-level alias — is part of the same
+    /// invariant, because those words reach the top level through the
+    /// dispatcher instead.
+    #[test]
+    fn top_level_aliases_are_listed_aliases() {
+        for verb in VERBS {
+            let top_level: Vec<&str> = verb.top_level_aliases.to_vec();
+            if !verb.path.starts_with("worker ") {
                 assert!(
-                    verb.aliases.contains(word),
+                    top_level.is_empty(),
+                    "`{}` is not a worker verb, so it declares no top-level alias",
+                    verb.path
+                );
+            }
+            for word in top_level {
+                assert!(
+                    !word.contains(' '),
+                    "`{word}` is not a single word, so `mx {word}` cannot be a spelling"
+                );
+                assert!(
+                    verb.aliases.contains(&word),
                     "`mx {word}` runs but `{}` does not list it in aliases",
+                    verb.path
+                );
+                assert_eq!(
+                    top_level_worker_alias(word),
+                    verb.path.strip_prefix("worker "),
+                    "`mx {word}` does not resolve to `{}`",
                     verb.path
                 );
             }

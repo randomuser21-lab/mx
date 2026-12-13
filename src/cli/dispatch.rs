@@ -282,9 +282,11 @@ fn dispatch_after_config(
         // `mx back` is navigation, not a worker verb; worker aliases never
         // rewrite it into the `worker` arm.
         "back" | "home" => {
-            // `mx back` attaches the caller to the orchestrator session. A
-            // worker that can call it can take over the orchestrator's
-            // terminal, so it is gated as the `navigate` capability.
+            // `mx back` attaches the caller to the orchestrator session, so a
+            // worker that runs it takes over the orchestrator's terminal. There
+            // is no capability gate in front of it: the `--mx-tools` barrier
+            // that once held a `navigate` permission is gone, and this verb has
+            // no other guard.
             cmd_back(&cfg, &tmux, tail)
         }
         "orchestrator-prompt" | "prompt" => {
