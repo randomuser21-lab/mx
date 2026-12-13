@@ -1,4 +1,3 @@
-use std::io::Write as _;
 use super::lock::{lock, workers_dir};
 use super::record::{can_transition, TransitionVia, Worker, SETTABLE_STATUSES};
 use super::record_io::read_worker;
@@ -35,9 +34,9 @@ pub(crate) fn status_channel(root: &Path, name: &str) -> PathBuf {
 /// file cannot tear the new one — and vice versa. The old
 /// bind-mounted-channel shape (a writable file in a read-only directory,
 /// where no rename is possible) died with the sandbox subsystem that
-/// created it; should a directory ever refuse the rename again, the
-/// fallback below writes in place through `O_NOFOLLOW` on the existing
-/// regular file only, so a planted symlink is still never followed.
+/// created it. A directory that refuses the rename is an error, never an
+/// in-place write: truncating the live channel while a merge samples it hands
+/// that merge half a report.
 pub(crate) fn write_status_channel(root: &Path, name: &str, status: &str) -> Result<(), String> {
     let path = status_channel(root, name);
     if let Some(parent) = path.parent() {
@@ -52,35 +51,17 @@ pub(crate) fn write_status_channel(root: &Path, name: &str, status: &str) -> Res
     let content = format!("{}\n{}\n", status, now_secs());
     match atomic_write_durable(&path, &content, false) {
         Ok(()) => Ok(()),
-        Err(primary) => {
-            // Rename refused (read-only directory over a writable file):
-            // fall back to truncating the existing regular file in place.
-            // A symlink or non-regular channel is never followed or
-            // truncated — the rename above would have replaced a symlink
-            // outright, so reaching here with one means both paths failed.
-            let regular = fs::symlink_metadata(&path)
-                .is_ok_and(|meta| meta.file_type().is_file());
-            if !regular {
-                return Err(format!(
-                    "cannot write {}: {}",
-                    display_safe(&path.display().to_string(), false),
-                    display_safe(&primary.to_string(), false)
-                ));
-            }
-            fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .custom_flags(O_NOFOLLOW)
-                .open(&path)
-                .and_then(|mut file| file.write_all(content.as_bytes()))
-                .map_err(|e| {
-                    format!(
-                        "cannot write {}: {}",
-                        display_safe(&path.display().to_string(), false),
-                        display_safe(&e.to_string(), false)
-                    )
-                })
-        }
+        // Rename refused. There used to be an in-place truncate fallback for
+        // one bind-mounted shape (a writable file in a read-only directory);
+        // the sandbox subsystem that produced it is gone, and the fallback was
+        // a torn write: a merge that sampled the channel while it was being
+        // truncated read half a report (audit C5). Publishing a status report
+        // is one atomic rename or nothing.
+        Err(primary) => Err(format!(
+            "cannot write {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&primary.to_string(), false)
+        )),
     }
 }
 
