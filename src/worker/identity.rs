@@ -110,6 +110,18 @@ pub(crate) fn check_name(name: &str) -> Result<(), String> {
             bad.escape_default()
         ));
     }
+    // `/` is allowed so a role name can read like a branch name, which means a
+    // path segment can be `..`: `--name ../../../tmp/x` used to write (and let
+    // `kill` delete) an arbitrary file through the approval sidecar. The
+    // sidecar also refuses to build such a path on its own
+    // (`approval_file`), so this is the first of two layers, not the only one.
+    if name.starts_with('/')
+        || name
+            .split(['/', '\\'])
+            .any(|segment| segment == "..")
+    {
+        return Err("worker name must not be absolute or contain a `..` segment".to_string());
+    }
     Ok(())
 }
 
@@ -643,6 +655,36 @@ mod tests {
             kept.general.orchestrator_session, "main-orch",
             "a broken reload must keep the last valid config, not the default"
         );
+    }
+
+    /// `check_name` allows `/` so a role name can read like a branch name, and
+    /// that made `..` a path segment. The approval sidecar joins the raw name,
+    /// so `--name ../../../tmp/x --approve` wrote a file outside the project
+    /// state directory, and `kill`/`deny` deleted it. Validation refuses the
+    /// traversal; `approval_file` folds the separators as the second layer.
+    #[test]
+    fn a_worker_name_cannot_address_a_path_outside_its_store() {
+        assert!(check_name("good-name").is_ok());
+        assert!(check_name("fix/cli").is_ok(), "a role name may read like a branch");
+        assert!(check_name("a..b").is_ok(), "only a whole `..` segment escapes");
+        for bad in ["../escape", "a/../../escape", "..", "/abs/path"] {
+            assert!(
+                check_name(bad).is_err(),
+                "`{bad}` must not be a worker name"
+            );
+        }
+        // The sidecar is the file that gets written and deleted, so it must
+        // stay under `approvals/` even for a name validation would pass.
+        let root = Path::new("/tmp/mx-approval-root");
+        for name in ["../escape", "a/b", "/abs", "plain"] {
+            let path = super::super::approve::approval_file(root, name);
+            let approvals = crate::util::project_state_dir(root).join("approvals");
+            assert!(
+                path.parent() == Some(approvals.as_path()),
+                "{name} escaped to {}",
+                path.display()
+            );
+        }
     }
 
     #[test]

@@ -196,7 +196,21 @@ pub(crate) fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, Stri
 /// it out of the record keeps the on-disk shape (and every `Worker` literal)
 /// untouched. The file is one decimal u64, removed by approve and deny.
 pub(crate) fn approval_file(root: &Path, name: &str) -> PathBuf {
-    project_state_dir(root).join("approvals").join(name)
+    project_state_dir(root)
+        .join("approvals")
+        .join(sidecar_name(name))
+}
+
+/// One file name for one worker name. `check_name` refuses `..` and absolute
+/// names, but the sidecar is the only name-keyed file that joins the raw name
+/// instead of a hashed stem, and it is both written and deleted: one bad name
+/// would be an arbitrary file write. Folding the separators keeps every name
+/// inside `approvals/` even if validation ever loosens, and leaves the common
+/// `fix/cli`-style name unchanged in the file system (`fix-cli`).
+fn sidecar_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c == '/' || c == '\\' { '-' } else { c })
+        .collect()
 }
 
 /// Write or clear one deadline sidecar, reporting failure to the caller

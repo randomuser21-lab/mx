@@ -393,7 +393,11 @@ pub(crate) const VERBS: &[Verb] = &[
         takes_free_text: false,
         fixed_positionals: 0,
         one_line: "wait until the workers finish",
-        example: "mx worker wait --objective de-risk --timeout 600",
+        // The page clamps --timeout to 1..=120, so an example above the ceiling
+        // would teach a value `wait` silently ignores. It is rendered into
+        // `mx orchestrator-prompt` and `ORCHESTRATOR.md`, so a wrong number here
+        // is wrong in every copy an orchestrator reads.
+        example: "mx worker wait --objective de-risk --timeout 110",
         usage: &[
             "worker wait [NAME...] [--objective NAME] [--parent NAME]",
             "             [--idle|--no-idle] [--timeout SECS]  wait until the workers finish",
