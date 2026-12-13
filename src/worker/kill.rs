@@ -380,12 +380,15 @@ fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
     set_approval_deadline(root, &worker.name, None)?;
     crate::registry::remove(root, &worker.name)?;
     crate::messages::forget(root, &worker.name)?;
-    let kind = crate::harness::from_name(&worker.harness);
-    if kind.is_omp() {
-        // Keep the transcript on plain kill so restart can resume it,
-        // but a forgotten worker must not leak a conversation into a
-        // future worker that reuses the session name.
-        let _ = std::fs::remove_dir_all(crate::harness::omp_session_dir(root, &worker.session));
+    // Keep the transcript on a plain kill so restart can resume it, but a
+    // forgotten worker must not leak a conversation into a future worker that
+    // reuses the worker (and session) name. The driver owns the directory, so
+    // every harness that isolates one is covered by the same rule instead of a
+    // special case per name.
+    if let Some(dir) = crate::harness::from_name(&worker.harness)
+        .session_state_dir(root, &worker.session)
+    {
+        let _ = std::fs::remove_dir_all(dir);
     }
     Ok(())
 }

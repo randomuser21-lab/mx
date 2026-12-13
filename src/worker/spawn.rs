@@ -177,8 +177,6 @@ pub(crate) fn spawn_with_existing(
         root,
         dir: &dir,
         session: &session,
-        resume: request.resume,
-        fresh: request.fresh,
     })?;
     // Nothing is prepended any more: the command line is exactly the plan.
     let command_args = plan.args;

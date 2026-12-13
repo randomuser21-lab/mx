@@ -180,7 +180,7 @@ pub(crate) fn post_session_warnings(
     // contains the original task, and typing it again would duplicate it.
     if kind.task_delivery() == crate::harness::TaskDelivery::Keys
         && !task.is_empty()
-        && (!resume || fresh || kind.retypes_task_on_resume())
+        && (!resume || fresh)
     {
         let text = if brief_text.trim().is_empty() {
             task.to_string()

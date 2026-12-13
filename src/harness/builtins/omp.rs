@@ -18,9 +18,13 @@ const SPEC: HarnessSpec = HarnessSpec {
     args: &[],
     prompt: "{task}",
     // OMP's --append-system-prompt replaces .omp/APPEND_SYSTEM.md instead of
-    // adding to it. Its extension receives the brief through MX_BRIEF.
+    // adding to it, and mx installs no extension that could read `MX_BRIEF`:
+    // the brief reaches an OMP worker through the `<!-- mx:begin -->` block
+    // `mx install omp` writes into AGENTS.md, which OMP reads itself.
     brief_args: &[],
-    resume_args: &[],
+    // A restart resumes this worker's own session directory (set by the
+    // driver's spawn plan) with --continue.
+    resume_args: &["--continue"],
     // OMP takes `--model=<value>` (fuzzy names, or provider/name) and prints
     // its catalog as JSON.
     model_args: &["--model={model}"],
@@ -62,11 +66,21 @@ impl HarnessDriver for Driver {
                 crate::util::display_safe(&e.to_string(), false)
             )
         })?;
-        let mut args = vec!["--session-dir".to_string(), dir.display().to_string()];
-        if ctx.resume && !ctx.fresh {
-            args.push("--continue".to_string());
-        }
+        let args = vec!["--session-dir".to_string(), dir.display().to_string()];
+        // `--continue` is OMP's configured `resume_args`, not a plan argument:
+        // the resume rule then lives in one place (the config table every
+        // harness shares) instead of being a special case keyed on the name.
         Ok(SpawnPlan { args })
+    }
+
+    fn continues_conversation(&self) -> bool {
+        // The per-worker session directory plus `resume_args`' `--continue`
+        // reloads this worker's last conversation.
+        true
+    }
+
+    fn session_state_dir(&self, root: &Path, session: &str) -> Option<PathBuf> {
+        Some(omp_session_dir(root, session))
     }
 
     fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
@@ -88,8 +102,6 @@ mod tests {
             root: root.path(),
             dir: root.path(),
             session: "mx-w",
-            resume: false,
-            fresh: false,
         };
         let plan = Driver.spawn_plan(&ctx).unwrap();
         assert_eq!(plan.args.first().map(String::as_str), Some("--session-dir"));
@@ -98,16 +110,14 @@ mod tests {
             omp_session_dir(root.path(), "mx-w").display().to_string()
         );
         assert!(!plan.args.contains(&"--continue".to_string()), "{:?}", plan.args);
-        let resumed = Driver
-            .spawn_plan(&HarnessCtx {
-                resume: true,
-                ..ctx
-            })
-            .unwrap();
-        assert!(
-            resumed.args.contains(&"--continue".to_string()),
-            "{:?}",
-            resumed.args
+        // --continue is the configured resume_args, so the plan stays the same
+        // on a resume: one source for the resume rule.
+        assert_eq!(Driver.spawn_plan(&ctx).unwrap().args, plan.args);
+        assert_eq!(SPEC.resume_args, ["--continue"]);
+        assert!(Driver.continues_conversation());
+        assert_eq!(
+            Driver.session_state_dir(root.path(), "mx-w"),
+            Some(omp_session_dir(root.path(), "mx-w"))
         );
     }
 }

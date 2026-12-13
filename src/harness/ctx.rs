@@ -16,10 +16,12 @@ pub(crate) struct HarnessCtx<'a> {
     /// configuration relative to where they start.
     pub dir: &'a Path,
     /// Durable tmux session name, used to isolate per-worker state.
+    ///
+    /// Whether this launch resumes or starts fresh is not here: a driver never
+    /// decides it. `resume_args` (config) or [`HarnessDriver::continues_conversation`]
+    /// answers it for the whole spawn path, so a driver that gains a resume
+    /// channel does not also have to duplicate the rule.
     pub session: &'a str,
-    pub resume: bool,
-    /// A resume that must not reuse the saved conversation.
-    pub fresh: bool,
 }
 
 /// The argv a driver contributes to a spawn. A driver that must also write a
@@ -86,11 +88,22 @@ pub(crate) trait HarnessDriver: Sync {
         false
     }
 
-    /// A resume normally relies on the harness restoring its own conversation,
-    /// so the task is not sent twice. A harness whose `--continue` opens a new
-    /// chat when its history is not local has to be re-tasked on restart.
-    fn retypes_task_on_resume(&self) -> bool {
+    /// Whether a restart of this harness continues the conversation it already
+    /// has, so the task must not be sent twice. `resume_args` covers the
+    /// harnesses that resume through their own command line; OMP resumes through
+    /// a spawn-plan argument and overrides this. The default is false: a restart
+    /// is then a new conversation and the task is delivered again.
+    fn continues_conversation(&self) -> bool {
         false
+    }
+
+    /// The per-worker directory this harness keeps conversations in, when it
+    /// isolates one directory per worker. The spawn plan creates it and
+    /// `mx worker kill --forget` removes it, so a successor reusing the worker
+    /// (and session) name cannot resume its predecessor's conversation. The
+    /// default is `None`: the harness has no directory of its own.
+    fn session_state_dir(&self, _root: &Path, _session: &str) -> Option<PathBuf> {
+        None
     }
 
     /// A typed task keeps its newlines by default; mx sends it as one bracketed
