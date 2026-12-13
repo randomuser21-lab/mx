@@ -223,6 +223,14 @@ pub(crate) fn set_approval_deadline(
     name: &str,
     deadline: Option<u64>,
 ) -> Result<(), String> {
+    // The deadline and the record are one fact: a request is pending until this
+    // instant. Record writers hold the project registry lock, so the sidecar
+    // takes the same lock — otherwise the sweep could expire a request by a
+    // deadline another process had just replaced, leaving a pending worker with
+    // no expiration, or an expired one still counted as pending (audit C3:
+    // "split state, no shared lock"). The lock is reentrant per thread, so the
+    // callers that already hold it (`spawn`, `approve`, `kill`) are unaffected.
+    let _lock = crate::registry::lock(root)?;
     let path = approval_file(root, name);
     match deadline {
         Some(deadline) => {

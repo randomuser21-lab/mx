@@ -6,7 +6,6 @@
 //! directory, and the `mx install` hook.
 use std::path::{Path, PathBuf};
 
-use crate::config::instructions::install_result;
 use crate::harness::ctx::{HarnessCtx, HarnessDriver, SpawnPlan};
 
 use super::{Builtin, HarnessSpec};

@@ -1,6 +1,7 @@
 use super::lock::{legacy_agents_dir, lock, workers_dir};
 use super::record::Worker;
-use super::record_io::{file_stem, read_worker};
+use super::record_io::read_worker;
+use crate::util::file_stem;
 use super::snapshot::list;
 use super::write::to_json;
 use crate::util::{atomic_write, display_safe};

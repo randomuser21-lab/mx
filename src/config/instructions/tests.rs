@@ -306,10 +306,3 @@ fn an_unreadable_instructions_file_is_left_alone() {
     assert_eq!(std::fs::read(&path).unwrap(), before, "the file was overwritten");
 }
 
-#[test]
-fn install_result_reports_the_instructions_file_it_wrote() {
-    let root = crate::util::TempRoot::new("instr-install");
-    let files = install_result(&root, vec![], "AGENTS.md").unwrap();
-    assert_eq!(files, vec![root.join("AGENTS.md")]);
-    assert!(root.join("AGENTS.md").is_file());
-}

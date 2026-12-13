@@ -176,6 +176,32 @@ pub(super) fn declared_slots(dir: &Path) -> Option<usize> {
 /// The write is atomic so a concurrent `status` reads either the old or the new
 /// number, never a truncated file.
 pub(super) fn record_slots(dir: &Path, slots: usize) -> Result<(), String> {
+    // The capacity is a read-check-write, and two `mx lock acquire` calls on
+    // one lock are exactly the case it is for: without a lock, the process that
+    // read the old value last can write the smaller capacity back after the
+    // other grew it. The rendezvous is a sidecar, not slot-0: a holder of
+    // slot-0 already has its flock, and `flock` is per open file description,
+    // so re-opening it here would block on ourselves until the acquire timeout.
+    let sidecar = slots_lock_path(dir);
+    let guard = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&sidecar)
+        .map_err(|e| {
+            format!(
+                "cannot open {}: {}",
+                display_safe(&sidecar.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    crate::registry::lock_file(&guard).map_err(|e| {
+        format!(
+            "cannot lock {}: {}",
+            display_safe(&sidecar.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
     if declared_slots(dir).is_some_and(|recorded| recorded >= slots) {
         return Ok(());
     }
@@ -187,6 +213,14 @@ pub(super) fn record_slots(dir: &Path, slots: usize) -> Result<(), String> {
             e
         )
     })
+}
+
+/// The sidecar that serialises capacity writers (`record_slots`). Never renamed,
+/// and distinct from every slot file, so it cannot collide with a holder.
+fn slots_lock_path(dir: &Path) -> PathBuf {
+    let mut name = slots_path(dir).into_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
 }
 
 pub(super) fn slot_path(dir: &Path, slot: usize) -> PathBuf {

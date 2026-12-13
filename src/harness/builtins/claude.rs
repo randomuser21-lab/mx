@@ -6,7 +6,6 @@
 //! of the per-worker wiring file an older mx left behind.
 use std::path::{Path, PathBuf};
 
-use crate::config::instructions::install_result;
 use crate::harness::ctx::HarnessDriver;
 use crate::util::display_safe;
 

@@ -4,9 +4,8 @@
 //! configuration for `OpenCode`. What lives here is the launch spec
 //! (`--prompt`/`--session`, which keep the task out of the TUI composer), the
 //! login check, and the `mx install` hook.
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::config::instructions::install_result;
 use crate::harness::ctx::{HarnessDriver, LoginCheck};
 
 use super::{Builtin, HarnessSpec};

@@ -34,9 +34,12 @@ pub(crate) use record::{
     can_transition, is_finished_status, is_terminal_status, new_incarnation_token, TransitionVia,
     Worker, KNOWN_STATUSES, SETTABLE_STATUSES,
 };
-pub(crate) use record_io::{file_stem, file_stem_into, read_record};
+// Re-exported so every existing `registry::file_stem` call site keeps its
+// spelling; the derivation itself lives in `util` (`src/util/file_stem.rs`).
+pub(crate) use crate::util::{file_stem, file_stem_into};
+pub(crate) use record_io::read_record;
 #[cfg(test)]
-pub(crate) use record_io::{file_stem_derivations, reset_file_stem_derivations};
+pub(crate) use crate::util::{file_stem_derivations, reset_file_stem_derivations};
 pub(crate) use snapshot::{list, list_snapshot, Listing};
 pub(crate) use status::{merge_status_channels_into, status_channel, write_status_channel};
 pub(crate) use store::{find, find_with_listing, remove, remove_if_identity, save, save_if_absent, update};

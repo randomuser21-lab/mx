@@ -7,9 +7,8 @@
 //!
 //! Everything Pi-specific lives here: the launch spec and the `mx install`
 //! driver.
-use std::path::{Path, PathBuf};
 
-use crate::config::instructions::install_result;
+
 use crate::harness::ctx::HarnessDriver;
 
 use super::{Builtin, HarnessSpec};

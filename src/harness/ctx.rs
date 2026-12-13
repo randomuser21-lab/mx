@@ -1,7 +1,6 @@
 //! The types a driver reads and returns: the spawn context, the plan, and the
 //! capability enums, plus the [`HarnessDriver`] trait itself.
 
-use super::builtins::builtin_names;
 use std::path::{Path, PathBuf};
 
 /// Everything a driver may read about the worker it is wiring. Borrowed: a

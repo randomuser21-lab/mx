@@ -1,6 +1,7 @@
 use super::lock::{legacy_agents_dir, workers_dir};
 use super::record::Worker;
-use super::record_io::{file_stem, read_worker};
+use super::record_io::read_worker;
+use crate::util::file_stem;
 use super::tree::tree_order;
 use crate::util::display_safe;
 use std::cell::{Cell, RefCell};

@@ -10,7 +10,6 @@
 //! delivery, `mx install`, login check).
 use std::path::PathBuf;
 
-use crate::config::instructions::install_result;
 use crate::harness::ctx::{HarnessDriver, LoginCheck, TaskDelivery};
 
 use super::{Builtin, HarnessSpec};

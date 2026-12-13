@@ -262,3 +262,54 @@ pub(crate) fn session_key(worker: &str, root: &Path) -> String {
         )
     }
 }
+
+/// `<worker dir>/sandbox/<component>/OUTBOX.jsonl`.
+///
+/// The component is a path component, and a worker name deliberately allows `/`
+/// (a team may name members `api/v1`), so anything that is not already a single
+/// safe component is replaced by the derived file stem: unique per name and
+/// free of separators, so the inbox and `submit-result` cannot read or write
+/// outside the worker's directory.
+///
+/// It lives here rather than in `inbox` because the registry has to answer
+/// `has_outbox` for a record it is serialising, and a data module asking the
+/// outbox reader about a path was the `registry -> inbox` back-edge the
+/// architecture audit named.
+pub(crate) fn outbox_path_into(name: &str, dir: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    outbox_path_into_buf(name, dir, &mut out);
+    out
+}
+
+/// [`outbox_path_into`] into a caller-owned buffer, reusing its allocation.
+/// A caller that builds one path per worker per pass clears and refills one
+/// scratch `PathBuf` instead of allocating a fresh one per worker.
+pub(crate) fn outbox_path_into_buf(
+    name: &str,
+    dir: &std::path::Path,
+    out: &mut std::path::PathBuf,
+) {
+    let component = if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\'])
+    {
+        std::borrow::Cow::Owned(super::file_stem::file_stem(name))
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
+    out.clear();
+    out.push(dir);
+    out.push("sandbox");
+    out.push(component.as_ref());
+    out.push("OUTBOX.jsonl");
+}
+
+/// True when an outbox file exists, even an empty one.
+///
+/// `symlink_metadata`, not `is_file` (which follows symlinks), for parity with
+/// the channel reader and appender: a worker that planted a dangling symlink
+/// must not report `has_outbox:true` while read and append refuse it.
+pub(crate) fn has_outbox_at(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_file(),
+        Err(_) => false,
+    }
+}

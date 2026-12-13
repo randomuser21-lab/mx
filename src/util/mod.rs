@@ -5,6 +5,7 @@
 //! The implementation lives in submodules; everything is re-exported here so
 //! call sites keep using `crate::util::X`.
 
+mod file_stem;
 mod fs;
 mod id;
 mod memory;
@@ -17,13 +18,17 @@ mod time;
 mod version;
 mod width;
 
+pub(crate) use file_stem::{file_stem, file_stem_into};
+#[cfg(test)]
+pub(crate) use file_stem::{file_stem_derivations, reset_file_stem_derivations};
 pub(crate) use fs::{atomic_write, atomic_write_durable, ensure_dir, O_NOFOLLOW, O_NONBLOCK};
 pub(crate) use id::random_id;
 pub(crate) use memory::{limit_malloc_arenas, release_free_memory};
 pub(crate) use paths::{
-    global_config_path, home_dir, ignored_local_project_config_path, mx_binary,
-    project_config_path, project_state_dir, project_store_dir, runtime_dir, session_key,
-    shorten_path, socket_dir, state_home, state_mode_is_local, uid, which,
+    global_config_path, has_outbox_at, home_dir, ignored_local_project_config_path, mx_binary,
+    outbox_path_into, outbox_path_into_buf, project_config_path, project_state_dir,
+    project_store_dir, runtime_dir, session_key, shorten_path, socket_dir, state_home,
+    state_mode_is_local, uid, which,
 };
 pub(crate) use sanitize::{display_safe, sanitize_terminal_text};
 pub(crate) use shell::shell_quote;

@@ -68,7 +68,12 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
     if presentation {
         // Lets `mx worker inbox --all` and its consumers see which workers
         // have an outbox without probing the filesystem per record.
-        field!("has_outbox", crate::inbox::has_outbox(w).to_string());
+        // The path helper lives in `util`, so serialising a record does not
+        // ask the outbox reader anything (`registry -> inbox` must not exist).
+        field!(
+            "has_outbox",
+            crate::util::has_outbox_at(&crate::util::outbox_path_into(&w.name, &w.dir)).to_string()
+        );
     }
     field!("objective", json_string(&w.objective));
     field!("model", json_string(&w.model));

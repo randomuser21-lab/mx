@@ -45,9 +45,8 @@
 //! once). A multi-line bracketed paste was pasted into the pane by hand and
 //! kept both lines without submitting, so the default single paste
 //! (`multiline_keys`) stands.
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::config::instructions::install_result;
 use crate::harness::ctx::{HarnessDriver, LoginCheck, TaskDelivery};
 
 use super::{Builtin, HarnessSpec};

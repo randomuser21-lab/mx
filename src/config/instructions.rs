@@ -273,17 +273,5 @@ pub(crate) fn write_instructions(root: &Path, file_name: &str) -> Result<PathBuf
     Ok(path)
 }
 
-/// The shared tail of every driver's `install`: append the project instructions
-/// file (`AGENTS.md`, or `CLAUDE.md` for Claude Code) to the files a driver
-/// already produced and wrap the list for return.
-pub(crate) fn install_result(
-    root: &Path,
-    mut files: Vec<PathBuf>,
-    instructions: &str,
-) -> Result<Vec<PathBuf>, String> {
-    files.push(write_instructions(root, instructions)?);
-    Ok(files)
-}
-
 #[cfg(test)]
 mod tests;

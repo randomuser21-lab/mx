@@ -35,13 +35,27 @@ Fixed since the audits:
   `--approve-timeout`, `spawn-team --open`, `prune --worker ""`, `--project`,
   `lock status`, `open --print`, `wait --json`, `capture --lines`, `doctor`.
 
+- **layering M5 + the `util` cleanup**: `file_stem` (and its instrumentation)
+  moved to `util/file_stem.rs`; the outbox path builders and the `has_outbox`
+  stat moved to `util/paths.rs`. `registry -> inbox` is gone (a record
+  serialises its own `has_outbox`), and `registry` no longer references
+  `worker` at all.
+- **state C3**: the approval deadline sidecar takes the project registry lock —
+  the deadline and the record are one fact, and the sweep could expire a
+  request by a deadline another process had just replaced.
+- **state C4**: `mx lock` capacity is recorded under a `slots.lock` sidecar (not
+  slot-0: a holder already has that flock, and `flock` is per open file
+  description, so re-opening it blocks on ourselves until the acquire timeout).
+
 Open, in the order the audits recommend:
 
-1. `layering` M5 (`inbox::outbox_path`/`has_outbox` → `state`), M4 (install as
-   data, not a driver hook), M3 (`surface.rs` + `help.rs` as a `vocabulary`
-   level).
-2. `state` C3/C4/C6 (approval sidecar vs record, lock capacity read-check-write,
-   `remove_cursor` under the pair lock).
+1. `layering` M3 (`surface.rs` + `help.rs` as a `vocabulary` level) — the last
+   move, and the only one that touches the pinned help/flag tests.
+2. `state` C6 (`remove_cursor` without the pair lock). **Deliberately not
+   fixed**: every caller already holds the registry lock, and the reader takes
+   the pair lock first, so adding it here would invert the documented order and
+   deadlock. The real fix is behavioural — stop deleting cursors on `forget` and
+   seed them at EOF instead — which changes what `kill --forget` leaves behind.
 3. `commands` §6: a test that every `Verb.flags` entry is accepted by the
    parser and that an unknown flag is refused.
 4. `tests`: a clock seam for `worker wait` (the largest flake reduction),
