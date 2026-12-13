@@ -86,8 +86,18 @@ Fixed since the audits:
 
 Open, in the order the audits recommend:
 
-1. The architecture moves are done (M1–M5), and the test gaps are closed. What
-   is left is a parser↔table test, which needs a dry-run seam in the dispatcher.
+- **commands §6: the parser↔table pin**, without the dry-run seam it wanted.
+  Two in-crate tests close the loop the audit described: every flag a page's
+  synopsis advertises is declared in `Verb.flags` (the synopsis is a subset of
+  the parser's contract, per verb, not per page — several verbs share one page),
+  and every declared flag is read by the `--help` scanner with a value. In the
+  other direction, `tests/surface.rs` reads the `mx --help` index, walks all 51
+  advertised verbs and asserts each refuses an unknown flag by name. That last
+  one found a real hole: `mx worker send --json x` read `--json` as the worker
+  name and answered "needs a message"; it now names the option and `--` is the
+  documented escape.
+
+Nothing from the five reports is open.
 2. `state` C6 (`remove_cursor` without the pair lock). **Deliberately not
    fixed**: every caller already holds the registry lock, and the reader takes
    the pair lock first, so adding it here would invert the documented order and

@@ -86,6 +86,19 @@ pub(crate) fn cmd_open(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
 }
 
 pub(crate) fn cmd_send(root: &Path, args: &[String]) -> Result<i32, String> {
+    // `send` parses no options, so a leading `--flag` is a user asking for one
+    // that does not exist: reading it as the worker name answered "needs a
+    // message" or "unknown worker" instead of naming the flag. `--` is the
+    // documented way to say the next word is the name.
+    let args = match args.first().map(String::as_str) {
+        Some("--") => &args[1..],
+        Some(first) if first.starts_with('-') && first.len() > 1 => {
+            return Err(format!(
+                "`{first}` is an option, not a worker name (mx worker send NAME TEXT)"
+            ));
+        }
+        _ => args,
+    };
     let name = args.first().ok_or("mx send needs a worker name")?;
     let text = args[1..].join(" ");
     if text.trim().is_empty() {

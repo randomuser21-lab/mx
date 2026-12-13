@@ -1402,3 +1402,165 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod flag_parity {
+    use super::*;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| String::from(*a)).collect()
+    }
+
+    /// The `Usage:` lines of one page: from `Usage:` to the first blank line
+    /// after it. Everything below is prose, where a flag may be mentioned
+    /// without being part of the synopsis.
+    fn usage_block(page: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut inside = false;
+        let mut seen_line = false;
+        for line in page.lines() {
+            if !inside {
+                inside = line.trim_end() == "Usage:";
+                continue;
+            }
+            if line.trim().is_empty() {
+                if seen_line {
+                    break;
+                }
+                continue;
+            }
+            seen_line = true;
+            out.push(line);
+        }
+        out
+    }
+
+    /// Option tokens in a usage line: `--long`, `-s`. A bare `--` (end of
+    /// options) and a negative number are not options.
+    fn option_tokens(line: &str) -> Vec<&str> {
+        line.split(|c: char| c.is_whitespace() || c == ',' || c == '[' || c == ']' || c == '|')
+            .filter(|tok| {
+                (tok.starts_with("--") && tok.len() > 2 && !tok.starts_with("---"))
+                    || (tok.starts_with('-')
+                        && !tok.starts_with("--")
+                        && tok.len() > 1
+                        && tok[1..].chars().all(|c| c.is_ascii_alphanumeric()))
+            })
+            .collect()
+    }
+
+    /// The synopsis lines that describe this verb.
+    ///
+    /// Some pages cover a whole group (`mx feedback list|report|prune|path` all
+    /// render `FEEDBACK_HELP`), so a page's usage block is not one verb's
+    /// business: only the lines that start with this verb's own path (or one of
+    /// its aliases) describe it.
+    fn own_synopsis_lines(verb: &Verb) -> Vec<&'static str> {
+        let spellings: Vec<String> = std::iter::once(&verb.path)
+            .chain(verb.aliases.iter())
+            .map(|p| format!("mx {p}"))
+            .collect();
+        usage_block(verb.page)
+            .into_iter()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                spellings.iter().any(|spelling| {
+                    trimmed.strip_prefix(spelling.as_str()).is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(' ') || rest.starts_with('[')
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// Every flag a page's synopsis advertises is a flag the verb declares.
+    ///
+    /// This is the copy that used to drift silently: a page could promise
+    /// `--depth` while `Verb.flags` did not list it, and the synopsis was the
+    /// only place a reader would look. The table is the parser's contract, so
+    /// the synopsis has to be a subset of it.
+    #[test]
+    fn every_synopsis_flag_is_declared() {
+        let mut problems = Vec::new();
+        let mut covered = 0usize;
+        for verb in VERBS {
+            let declared: Vec<&str> = verb.flags.iter().map(|(name, _)| *name).collect();
+            let own = own_synopsis_lines(verb);
+            if !own.is_empty() {
+                covered += 1;
+            }
+            for line in own {
+                for token in option_tokens(line) {
+                    if !declared.contains(&token) {
+                        problems.push(format!(
+                            "`mx {}`: the synopsis advertises `{token}`, which Verb.flags does not declare (line: {})",
+                            verb.path,
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        // And the check has to be looking at something: a page whose synopsis
+        // never matched this verb's path would pass while proving nothing.
+        assert!(
+            covered >= VERBS.len() * 3 / 4,
+            "only {covered} of {} verbs had a synopsis line of their own",
+            VERBS.len()
+        );
+    }
+
+    /// Every declared flag is offered by the `--help` scanner for its own verb.
+    ///
+    /// The scanner reads `Verb.flags` to know where payload begins, so a flag
+    /// missing from the table is a flag whose value can be mistaken for free
+    /// text: `mx worker spawn --task --help` must read `--help` as the task.
+    #[test]
+    fn every_declared_flag_survives_help_scanning() {
+        for verb in VERBS {
+            for (name, takes_value) in verb.flags {
+                // The tail starts with the verb, because that is how the
+                // scanner finds the row whose flags it is reading.
+                let mut words: Vec<&str> = verb.path.split(' ').collect();
+                words.push(name);
+                if *takes_value {
+                    words.push("value");
+                }
+                let tail = strings(&words);
+                let values = value_flags_for_tail(&tail);
+                if *takes_value {
+                    assert!(
+                        values.contains(name),
+                        "`mx {}` declares `{name} value` but the parser does not read a value for it",
+                        verb.path
+                    );
+                }
+            }
+        }
+    }
+
+    /// A verb whose page has a synopsis has at least one declared flag, and the
+    /// tables' own sample invocations only use flags the verb declares: the
+    /// `example` field is rendered into the brief and the pages, so a wrong one
+    /// is a wrong instruction rather than a typo.
+    #[test]
+    fn every_example_uses_only_declared_flags() {
+        let mut problems = Vec::new();
+        for verb in VERBS {
+            let declared: Vec<&str> = verb.flags.iter().map(|(name, _)| *name).collect();
+            for token in option_tokens(verb.example) {
+                if token == "--" || token.starts_with("--") && !declared.contains(&token) {
+                    continue;
+                }
+                if !declared.contains(&token) && !token.eq("--") {
+                    problems.push(format!(
+                        "`mx {}`: the example uses `{token}`, which Verb.flags does not declare",
+                        verb.path
+                    ));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+}

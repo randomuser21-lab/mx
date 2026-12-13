@@ -745,6 +745,11 @@ pub(crate) const WORKER_SEND_HELP: &str = r"mx worker send — type a message in
 Usage:
   mx worker send NAME TEXT
 
+`send` parses no options: TEXT is everything after the name, dashes included.
+A leading `--name` is therefore refused as an option that does not exist rather
+than read as a worker name, and `--` before the name forces the reading
+(`mx worker send -- -weird-name hi`).
+
 TEXT is sent as keys followed by enter, so it can answer a harness that is
 waiting on a prompt. Sends to one pane are serialised by a per-pane lock
 and addressed to the located pane incarnation (pane_id), re-verified before
