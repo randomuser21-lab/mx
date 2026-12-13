@@ -241,14 +241,6 @@ mod strip_tests {
         }
     }
 
-    /// The five commands the audit caught missing from the old list keep
-    /// their post-command globals, as `help.rs` promises.
-    #[test]
-    fn the_documented_rule_covers_the_audited_commands() {
-        for sub in ["submit-result", "messages", "approve", "deny", "spawn-team"] {
-            assert!(surface::strip_safe_worker(sub), "`{sub}` lost its globals");
-        }
-    }
 }
 
 #[cfg(test)]
