@@ -397,7 +397,7 @@ fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
     if let Some(dir) = crate::harness::from_name(&worker.harness)
         .session_state_dir(root, &worker.session)
     {
-        if let Err(e) = std::fs::remove_dir_all(dir) {
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(format!(
                     "worker forgotten, but cannot remove the transcript {}: {}",
