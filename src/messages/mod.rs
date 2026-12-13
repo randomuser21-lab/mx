@@ -49,6 +49,11 @@ pub(crate) fn read_pending_for_reader(
     options: &Options,
     reader: &ReaderKey,
 ) -> Result<PendingRead, String> {
+    // The orphan sweep lives in the inbox reader, so a project that only ever
+    // reads `mx worker messages` never ran it: dead message logs and their `.1`
+    // stayed for ever. It is one-shot per process, so calling it from either
+    // channel costs one listing whichever surface is used first.
+    crate::inbox::gc_cursors(root);
     crate::inbox::read_channel_pending(
         root,
         &log_path(root, &worker.name),

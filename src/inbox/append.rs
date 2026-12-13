@@ -49,8 +49,47 @@ pub(crate) fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String
 /// fresh file can appear without a harness running. Shared by the outbox
 /// and the message log: both are append-only because a stored cursor
 /// points into the file by byte offset.
+/// Refuse to append through a symlinked directory inside a worker's sandbox.
+///
+/// A worker controls its own `sandbox/<component>` directory and could point it
+/// at another worker's channel with a directory symlink: the final path would
+/// then be a regular file and every other guard would pass. Refuse that shape
+/// only: `<root>/.mx/workers` is host-owned, and an operator who relocated the
+/// state directory with a symlink must keep a working message log.
+///
+/// This runs *before* `ensure_dir` as well as after it: `create_dir_all`
+/// happily creates the missing leaf through an existing symlinked parent, so a
+/// check that only ran afterwards left a real directory outside the sandbox
+/// behind on top of the refusal.
+fn refuse_symlinked_sandbox_dir(path: &Path) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let in_worker_sandbox = parent
+        .parent()
+        .and_then(|grand| grand.file_name())
+        .is_some_and(|name| name == "sandbox");
+    if !in_worker_sandbox {
+        return Ok(());
+    }
+    for dir in [Some(parent), parent.parent()].into_iter().flatten() {
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to append through the symlinked directory {}",
+                    display_safe(&dir.display().to_string(), false)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
+    // Before creating anything: a symlinked parent would make `ensure_dir`
+    // build the rest of the path outside the sandbox.
+    refuse_symlinked_sandbox_dir(path)?;
     if let Some(parent) = path.parent() {
         ensure_dir(parent).map_err(|e| {
             format!(
@@ -60,30 +99,9 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
             )
         })?;
     }
-    // A worker controls its own `sandbox/<component>` directory and could
-    // point it at another worker's channel with a directory symlink: the
-    // final path would then be a regular file and every other guard would
-    // pass. Refuse that shape only: `<root>/.mx/workers` is
-    // host-owned, and an operator who relocated the state directory with a
-    // symlink must keep a working message log.
-    if let Some(parent) = path.parent() {
-        let in_worker_sandbox = parent
-            .parent()
-            .and_then(|grand| grand.file_name())
-            .is_some_and(|name| name == "sandbox");
-        if in_worker_sandbox {
-            for dir in [Some(parent), parent.parent()].into_iter().flatten() {
-                if let Ok(meta) = fs::symlink_metadata(dir) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "refusing to append through the symlinked directory {}",
-                            display_safe(&dir.display().to_string(), false)
-                        ));
-                    }
-                }
-            }
-        }
-    }
+    // Again after it, so a swap between the check and the creation is caught
+    // too.
+    refuse_symlinked_sandbox_dir(path)?;
     // A worker controls its outbox directory. Refuse a symlink or any other
     // non-regular entry instead of appending through it. This pre-check
     // names the refusal; the `O_NOFOLLOW` open below is what closes the
@@ -179,10 +197,13 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
 /// The message log is append-only for the same reason the outbox is: a stored
 /// cursor points into it by byte offset, so it cannot be truncated in place.
 /// Rotation bounds it without rewriting the live file - the previous file is
-/// one rename away. A reader whose cursor now sits past the fresh file resets
-/// to the start, exactly as `read_channel` already does for a truncated log,
-/// so no reader code changes and no new line is lost. A non-regular path (a
-/// symlink a worker planted) is left untouched rather than renamed.
+/// one rename away. A reader whose stored generation no longer matches drains
+/// the unread tail of `.1` and then reads the fresh file from its start (see
+/// the delivery contract in `crate::inbox::read`). It is not free: with a
+/// single `.1` slot, a second rotation between two reads overwrites the middle
+/// generation and those lines are lost, and a legacy cursor with no generation
+/// fingerprint is not drained at all. A non-regular path (a symlink a worker
+/// planted) is left untouched rather than renamed.
 pub(crate) fn rotate_past(path: &Path, limit: u64) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_file() && meta.len() >= limit {

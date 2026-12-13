@@ -14,9 +14,12 @@ pub(crate) fn log_path(root: &Path, name: &str) -> PathBuf {
 /// [`log_path`] into a caller-owned buffer, reusing its allocation.
 ///
 /// The borrowed form of the same path: the file stem is hashed into a scratch
-/// `String` and pushed, so a caller that builds one path per worker per pass
-/// (the dashboard's feed scan) allocates no `String` and no second `PathBuf`
-/// per worker. The bytes are exactly [`log_path`]'s.
+/// `String` and pushed, so a caller that builds one path per worker keeps its
+/// `PathBuf` instead of allocating a new one. It still allocates that scratch
+/// `String` and resolves the workers directory per call; a caller doing this per
+/// worker per pass (the dashboard's feed scan) uses [`log_component`] with
+/// [`log_path_into_component`] instead, which allocates neither. The bytes are
+/// exactly [`log_path`]'s.
 pub(crate) fn log_path_into(root: &Path, name: &str, out: &mut PathBuf) {
     log_path_into_dir(&registry::workers_dir(root), name, &mut String::new(), out);
 }

@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use super::base64::base64_encode;
+use super::base64::{base64_decode, base64_encode};
 use super::cursor::{
     cursor_path, load_cursor, save_cursor, save_cursor_after_generation_reset,
     MAX_CURSOR_FILE_BYTES,
@@ -505,6 +505,21 @@ fn a_symlinked_cursor_file_is_refused() {
     let warning = warning.expect("a symlinked cursor must warn");
     assert!(warning.contains("not a regular file"), "{warning}");
     assert!(warning.contains("reading from the start"), "{warning}");
+}
+
+#[test]
+fn base64_refuses_non_canonical_input() {
+    // The decoder used to skip every `=` and every ASCII space, so `Q=Q`, `Q` and
+    // `=` alone all "decoded" (to bytes, or to nothing at all) and a truncated
+    // cursor was reported as "not JSON" instead of "not base64".
+    assert!(base64_decode("QQ").is_ok(), "unpadded canonical base64 stays legal");
+    assert!(base64_decode("QQ==").is_ok());
+    for bad in ["Q=Q", "=", "Q", "QQQ===", "QQQQ==", "QQ= ", "Q Q"] {
+        assert!(
+            base64_decode(bad).is_err(),
+            "`{bad}` must be refused as base64"
+        );
+    }
 }
 
 #[test]
@@ -1015,6 +1030,36 @@ fn rotation_between_reads_drains_the_rotated_tail_then_the_fresh_file() {
     // drain `.1` against, so he reads only the fresh file, from its start.
     let bob = read_for_reader_named(&root, &w, "bob");
     assert_eq!(texts(&bob), vec!["{\"f\":1}", "{\"f\":2}", "{\"f\":3}"]);
+}
+
+/// The `.1` drain is the last chance to read that generation: the commit right
+/// after it moves the reader on to the fresh file. One scan reaches at most
+/// `CHANNEL_READ_CAP`, while the message log rotates at twice that, so a tail
+/// longer than the cap used to be dropped with no warning at all.
+#[test]
+fn a_rotated_tail_longer_than_the_read_cap_is_drained_completely() {
+    let root = project("rotate-big-tail");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":0}\n");
+    assert_eq!(read_now(&root, &w).lines.len(), 1);
+    // Enough complete lines behind the stored cursor to pass the read cap.
+    let line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1000));
+    let count = (CHANNEL_READ_CAP / line.len() as u64) as usize + 64;
+    let mut tail = String::new();
+    for _ in 0..count {
+        tail.push_str(&line);
+    }
+    append(&w, &tail);
+    rotate_past(&outbox_path(&w), 1);
+    append(&w, "{\"fresh\":true}\n");
+    let outcome = read_now(&root, &w);
+    assert_eq!(
+        outcome.lines.len(),
+        count + 1,
+        "the whole .1 tail plus the fresh line (warnings: {:?})",
+        outcome.warnings
+    );
+    assert_eq!(outcome.lines.last().unwrap().text, "{\"fresh\":true}");
 }
 
 /// Forgetting a worker removes every reader's cursor file (and its lock

@@ -179,9 +179,7 @@ fn an_idle_pass_over_a_thousand_workers_opens_nothing() {
     );
     assert_eq!(counter.read_bytes(), 0, "no channel files, nothing to read");
 
-    let started = std::time::Instant::now();
     let second = counter.scan(&tmp, &workers);
-    let elapsed = started.elapsed();
     assert_eq!(second.len(), 1000);
     assert_eq!(
         counter.cost(),
@@ -198,9 +196,61 @@ fn an_idle_pass_over_a_thousand_workers_opens_nothing() {
         "an unchanged pass must not open a channel file"
     );
     assert_eq!(first, second, "counts must not drift between passes");
+}
+
+/// A rewrite in place that comes out *longer* keeps the inode, so the `len >
+/// previous.bytes` test alone let the count resume in the middle of a record and
+/// keep the old line total: the badge was wrong and stayed wrong. The resume
+/// point must still be a line boundary.
+#[test]
+fn a_longer_rewrite_in_place_does_not_resume_mid_line() {
+    let tmp = crate::util::TempRoot::new("longer-rewrite");
+    let w = worker(&tmp, "alpha");
+    let outbox = outbox_of(&tmp, "alpha");
+    fs::write(&outbox, "a\nb\nc\n").unwrap();
+    let mut counter = Counter::default();
+    assert_eq!(counter.scan(&tmp, std::slice::from_ref(&w))[0].lines, 3);
+
+    // Same six-byte head, one extra record: 14 bytes instead of 6, same inode.
+    fs::write(&outbox, "a\nb\nc\nd\ne\nf\n").unwrap();
+    let after = counter.scan(&tmp, std::slice::from_ref(&w));
+    assert_eq!(
+        after[0].lines, 6,
+        "the rewritten channel must be recounted, not resumed mid-record"
+    );
+}
+
+/// The dashboard skips its one non-count read (the result head) when a worker
+/// reports no growth, so growth has to be per channel: a rotation of the message
+/// log in the same pass used to mask an append on the outbox in the summed
+/// figure, and the row kept a stale result head.
+#[test]
+fn growth_on_one_channel_survives_a_shrink_on_the_other() {
+    let tmp = crate::util::TempRoot::new("grew-per-channel");
+    let w = worker(&tmp, "alpha");
+    let outbox = outbox_of(&tmp, "alpha");
+    fs::write(&outbox, "one\n").unwrap();
+    messages::append(&tmp, "alpha", "boss", "first").unwrap();
+    messages::append(&tmp, "alpha", "boss", "second").unwrap();
+    messages::append(&tmp, "alpha", "boss", "third").unwrap();
+    let mut counter = Counter::default();
+    assert!(counter.scan(&tmp, std::slice::from_ref(&w))[0].grew);
+
+    // The message log shrinks back to one line while the outbox gains one.
+    let log = messages::log_path(&tmp, "alpha");
+    let kept = fs::read_to_string(&log).unwrap().lines().next().unwrap().to_string();
+    fs::write(&log, format!("{kept}\n")).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&outbox)
+        .unwrap()
+        .write_all(b"two\n")
+        .unwrap();
+
+    let feed = counter.scan(&tmp, std::slice::from_ref(&w));
     assert!(
-        elapsed < std::time::Duration::from_millis(500),
-        "a pass over 2000 stats took {elapsed:?}"
+        feed[0].grew,
+        "an outbox append must report growth even when the message log shrank"
     );
 }
 

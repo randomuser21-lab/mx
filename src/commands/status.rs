@@ -19,7 +19,7 @@ pub(crate) use crate::registry::RECORD_STATUSES as STATES;
 /// slot.
 pub(crate) const STATUS_USAGE: &str = "usage: mx worker status NAME (read) | mx worker status NAME STATE (write) | inside a worker: mx worker status [STATE]";
 
-const USAGE: &str = "usage: mx worker submit-result [--ok|--fail] [--summary TEXT] [--files A,B] [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]";
+const USAGE: &str = "usage: mx worker submit-result [--ok|--fail|--error] [--summary TEXT] [--files A,B] [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]";
 /// Print one worker's state, its harness, and — when something is wrong — the
 /// liveness the record already carries. Refreshing that one record first is
 /// what makes the line true in a fresh process instead of `unknown`.

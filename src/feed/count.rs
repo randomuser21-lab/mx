@@ -98,6 +98,15 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     if file.seek(SeekFrom::Start(previous.bytes)).is_err() {
         return recount(path, previous, len, id, mtime, cost);
     }
+    // The delta is only a continuation if the byte before the resume point is
+    // still a newline. A rewrite in place that came out *longer* keeps the same
+    // inode and passes the `len > previous.bytes` test, so resuming there counted
+    // newlines from the middle of a record and kept the old line total: the
+    // badge was wrong, and stayed wrong until the channel happened to grow past
+    // the phantom offset. A recount is the only correct answer.
+    if previous.bytes > 0 && !byte_before_is_newline(&mut file, previous.bytes) {
+        return recount(path, previous, len, id, mtime, cost);
+    }
     // Stream the delta through a stack buffer: counting newlines needs no
     // heap allocation of `delta` bytes (up to `MAX_DELTA`), and no BufReader
     // copy on top of the read. A delta larger than the cap is read up to the
@@ -115,9 +124,9 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
                 read += n as u64;
                 added += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
             }
-            // A signal is not a failure: retry the read rather than
-            // dropping this pass's delta.
-            // A signal is not a failure: fall through to the next read.
+            // A signal is not a failure: fall through to the next read. Any
+            // other error does drop this pass's delta -- the next pass rebuilds
+            // it from the same `previous.bytes`, so nothing is lost for good.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {},
             Err(_) => return (previous, cost),
         }
@@ -133,6 +142,16 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
         },
         cost,
     )
+}
+
+/// Whether the byte at `offset - 1` is a newline, i.e. whether `offset` is a
+/// line boundary a delta may resume from.
+fn byte_before_is_newline(file: &mut fs::File, offset: u64) -> bool {
+    let mut probe = [0u8; 1];
+    offset > 0
+        && file.seek(SeekFrom::Start(offset - 1)).is_ok()
+        && file.read_exact(&mut probe).is_ok()
+        && probe[0] == b'\n'
 }
 
 fn recount(

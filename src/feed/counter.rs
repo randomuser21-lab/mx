@@ -111,7 +111,12 @@ impl Counter {
             let name = &*worker.name;
             let (lines, grew, label);
             if let Some(slot) = self.counted.get_mut(name) {
-                let before = slot.outbox.lines + slot.messages.lines;
+                // Growth is per channel, never the sum: a channel that shrank in
+                // the same pass (the message log rotating at 8 MiB is mx's own
+                // doing) hid an append on the other one, and `grew == false` is
+                // what tells the dashboard it may skip the result-head read. A
+                // masked append therefore left a stale result head on the row.
+                let (before_outbox, before_messages) = (slot.outbox.lines, slot.messages.lines);
                 let (channels, channel_cost) = scan_one(
                     worker,
                     slot.clone(),
@@ -122,7 +127,8 @@ impl Counter {
                 add(&mut cost, channel_cost);
                 label = Arc::clone(&channels.name);
                 lines = channels.outbox.lines + channels.messages.lines;
-                grew = lines > before;
+                grew = channels.outbox.lines > before_outbox
+                    || channels.messages.lines > before_messages;
                 *slot = Channels {
                     seen: generation,
                     ..channels

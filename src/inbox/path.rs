@@ -80,7 +80,11 @@ pub(crate) fn has_outbox(worker: &Worker) -> bool {
 /// `None` means there is no outbox file to bound. A non-regular entry --
 /// the symlink `has_outbox` also refuses -- is an error rather than a seed
 /// through a link, and the line count streams in fixed chunks so a large
-/// outbox is never loaded whole to count it.
+/// outbox is never loaded whole to count it. The `stat` above cannot close the
+/// window on its own, so the open repeats the `O_NOFOLLOW`/`O_NONBLOCK`
+/// hardening of `append_line_path` and `registry::record_io`: a worker owns its
+/// sandbox and could swap the file for a symlink (seeding from a host file) or
+/// a FIFO (blocking the forget) between the two calls.
 pub(super) fn outbox_eof(worker: &Worker) -> Result<Option<(u64, u64)>, String> {
     use std::io::Read as _;
     let path = outbox_path(worker);
@@ -101,13 +105,29 @@ pub(super) fn outbox_eof(worker: &Worker) -> Result<Option<(u64, u64)>, String> 
             display_safe(&path.display().to_string(), false)
         ));
     }
-    let mut file = fs::File::open(&path).map_err(|e| {
-        format!(
-            "cannot read {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
+    // Same spelling as `append_line_path` / `registry::record_io` (no `libc`
+    // in a zero-dependency crate): `O_NOFOLLOW` (`00400000`) fails the open
+    // with `ELOOP` instead of following a swapped-in link, and `O_NONBLOCK`
+    // (`00004000`) keeps a swapped-in FIFO from blocking before the inode
+    // check below can refuse it.
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0o400_000 | 0o4_000)
+        .open(&path)
+        .map_err(|e| {
+            format!(
+                "cannot read {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(format!(
+            "refusing to seed an inbox cursor from the non-regular outbox {}",
+            display_safe(&path.display().to_string(), false)
+        ));
+    }
     let mut lines: u64 = 0;
     let mut buf = [0u8; 8192];
     loop {

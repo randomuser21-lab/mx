@@ -744,10 +744,10 @@ pub(crate) const WORKER_MESSAGES_HELP: &str = r#"mx worker messages — read wha
 Usage:
   mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
 
-Every message `mx worker send` (and every mx messaging tool) delivers to a
+Every message `mx worker send` delivers to a
 worker is appended to <stem>.messages.jsonl in the workers directory of the
 project state directory, one JSON line per message:
-{"ts":..., "from":..., "to":..., "text":..., "kind":"message"}.
+{"kind":"message", "ts":..., "from":..., "to":..., "text":...}.
 This reads that log back. The cursor discipline is the inbox's, per reader
 and at-least-once: a plain read advances this reader's stored position
 (<stem>.messages.cursor for the legacy reader,
