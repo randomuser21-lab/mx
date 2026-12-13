@@ -35,12 +35,12 @@ every worker's context.
 
 ## While workers run
 
-- `wait_workers` with names or an `objective` / `parent` selector is the only
+- `mx worker wait` with names or an `objective` / `parent` selector is the only
       blocking primitive. A scoped wait ignores the idle-settle rule because a
       silent worker in a wave is usually still thinking.
 - Read results with `mx worker inbox`; the cursor is per reader
       and at-least-once, so a crash between delivery and commit replays a line
-      instead of losing it. `messages: true` does the same for messages you sent.
+      instead of losing it. `mx worker messages` does the same for messages you sent.
 - `mx worker send` is a live correction; it also marks the worker `running`.
       Send it early rather than waiting for a full timeout.
 - Check the dashboard tree (`mx worker list --json`) for unexpected depth or

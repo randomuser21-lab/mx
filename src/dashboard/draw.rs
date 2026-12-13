@@ -244,7 +244,6 @@ mod tests {
             workers: Vec::new(),
             selected: 0,
             screen: crate::tui::Screen::Browse,
-            pane_activity: std::collections::HashMap::new(),
             toast: None,
             orchestrator: String::new(),
             quit: false,

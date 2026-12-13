@@ -2,7 +2,7 @@
 //! has already dimmed the rows under the box, so these only stamp the box;
 //! every row they leave alone stays a full-width blank.
 
-use super::{LOG_LINES, Frame, App, draw_box, Line, BOLD, display_width, FAINT, set_box_row, MUTED, FG, ACCENT, HELP_ROWS, help_window};
+use super::{Frame, App, draw_box, Line, BOLD, display_width, FAINT, set_box_row, MUTED, FG, ACCENT, HELP_ROWS, help_window};
 
 /// `lines 25-48 of 120`, or empty when the whole log already fits.
 fn log_note(available: usize, scroll: usize, len: usize) -> String {
@@ -11,9 +11,12 @@ fn log_note(available: usize, scroll: usize, len: usize) -> String {
     }
     let start = len.saturating_sub(available.saturating_add(scroll));
     let end = (start + available).min(len);
+    // Count the rows this box actually draws, not `LOG_LINES`: that is the
+    // read budget for one `read_tail` call, so on a short file it would claim
+    // lines that were never loaded and contradict the window readout.
     format!(
         "last {} lines  ·  {}-{} of {}",
-        LOG_LINES,
+        end.saturating_sub(start).max(1),
         start + 1,
         end.max(start + 1),
         len

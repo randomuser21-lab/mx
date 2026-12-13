@@ -353,7 +353,7 @@ fn list_rows_show_the_status_word() {
 #[test]
 fn a_result_summary_cannot_inject_escape_sequences() {
     // The selected row's sub-line is the one place external result text is
-    // drawn. It goes through `push_data2`, the same sanitising path as the
+    // drawn. It goes through `push_data`, the same sanitising path as the
     // task line, so a hostile summary or artifact must not survive.
     let mut app = app_with(Screen::Browse);
     app.workers.push(crate::registry::Worker {

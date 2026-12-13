@@ -64,7 +64,7 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
         let cfg = Config::load(root).ok();
         // Same as `status`: the refresh is best-effort, its warning is
         // surfaced, not swallowed.
-        let (warning, _) =
+        let warning =
             refresh_statuses(root, cfg.as_ref(), std::slice::from_mut(&mut agent), false);
         if let Some(warning) = warning {
             crate::log::warning("capture", &warning);

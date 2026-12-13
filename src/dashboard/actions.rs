@@ -42,7 +42,6 @@ use crate::tmux::{self, Tmux};
 use crate::tui::{self, Action, App, Screen};
 use crate::util::{now_secs, sanitize_terminal_text};
 use crate::worker::{self, SpawnRequest};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::time::Duration;
@@ -142,12 +141,11 @@ enum LifecycleOutcome {
 }
 
 /// The post-kill/delete list as the old inline handler built it: registry
-/// list after a full `refresh_statuses` sweep, with its warning and the
-/// pane-activity map to install alongside.
+/// list after a full `refresh_statuses` sweep, with its warning to install
+/// alongside.
 struct RefreshedList {
     workers: Vec<Worker>,
     warning: Option<String>,
-    activity: HashMap<String, u64>,
 }
 
 /// One coalesced unit of pane input: a burst of printable characters sent
@@ -666,7 +664,6 @@ fn apply_refreshed_list(
     if let Some(warning) = refreshed.warning {
         app.toast = Some((warning, now_secs()));
     }
-    app.pane_activity = refreshed.activity;
     replace_workers(app, refreshed.workers);
     if clamp_selection && app.selected >= app.workers.len() && !app.workers.is_empty() {
         app.selected = app.workers.len() - 1;
@@ -969,11 +966,10 @@ fn handle_action(
 fn refreshed_list(root: &Path, cfg: &Config) -> Result<RefreshedList, String> {
     match registry::list(root) {
         Ok(mut list) => {
-            let (warning, activity) = refresh_statuses(root, Some(cfg), &mut list, true);
+            let warning = refresh_statuses(root, Some(cfg), &mut list, true);
             Ok(RefreshedList {
                 workers: list,
                 warning,
-                activity,
             })
         }
         Err(e) => {
@@ -986,6 +982,7 @@ fn refreshed_list(root: &Path, cfg: &Config) -> Result<RefreshedList, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::time::Instant;
 
     fn worker_named(name: &str) -> Worker {
@@ -1020,7 +1017,6 @@ mod tests {
             workers,
             selected: 0,
             screen: Screen::Browse,
-            pane_activity: HashMap::new(),
             toast: None,
             orchestrator: String::new(),
             quit: false,

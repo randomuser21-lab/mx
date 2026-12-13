@@ -169,7 +169,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         // dashboard and `list` show; a dead pane must not read "running". The
         // pane snapshot comes back too, so the liveness pass below does not
         // fork a second `list-panes -a` per socket.
-        let (_, _, panes) = refresh_statuses_full(root, cfg.as_ref(), &mut workers, true);
+        let (_, panes) = refresh_statuses_full(root, cfg.as_ref(), &mut workers, true);
         // Fold this tick into the disappearance tracking. Present
         // names record their first incarnation (a respawned
         // replacement keeps the original in `first_seen`, so it

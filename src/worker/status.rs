@@ -294,7 +294,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     // spawn path already re-checks its composer because a TUI that repaints
     // can swallow the Enter and leave the prompt parked while mx reports
     // success. The message path had no such check, so a send that landed in
-    // the composer looked delivered in `message_worker`, in the message log
+    // the composer looked delivered in `mx worker send`, in the message log
     // and in the sender's own transcript. One extra Enter is a no-op on an
     // empty composer, which is why the recovery is a re-press and not a
     // retype: retyping would duplicate the message when the guess is wrong.

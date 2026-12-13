@@ -353,7 +353,7 @@ pub(super) fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: 
             title: "Close ",
             action: "close",
             verb_style: None,
-            body: "The tmux session is killed. History stays listed.",
+            body: "The tmux session is closed. History stays listed.",
             wrap_body: false,
             key_style: GREEN,
         },

@@ -36,7 +36,7 @@ pub(crate) fn refresh_statuses(
     cfg: Option<&Config>,
     workers: &mut [Worker],
     complete: bool,
-) -> (Option<String>, std::collections::HashMap<String, u64>) {
+) -> Option<String> {
     worker::refresh_statuses(root, cfg, workers, complete)
 }
 
@@ -273,7 +273,7 @@ fn bootstrap(
         None
     };
     let mut workers = registry::list(root)?;
-    let (warning, activity) = refresh_statuses(root, Some(&cfg), &mut workers, true);
+    let warning = refresh_statuses(root, Some(&cfg), &mut workers, true);
     let orchestrator = worker::orchestrator_session_for_tui(tmux, root);
     let mut app = App {
         root: root.to_path_buf(),
@@ -281,7 +281,6 @@ fn bootstrap(
         workers,
         selected: 0,
         screen: Screen::Browse,
-        pane_activity: activity,
         toast: None,
         orchestrator,
         quit: false,

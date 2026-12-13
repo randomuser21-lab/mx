@@ -42,7 +42,7 @@ pub(crate) fn settle_any(
         };
         // The wait deadline is the contract here; a refresh warning is
         // logged where the project log can find it, never swallowed.
-        let (warning, _) = refresh_statuses(root, Some(cfg), &mut workers, true);
+        let warning = refresh_statuses(root, Some(cfg), &mut workers, true);
         if let Some(warning) = warning {
             crate::log::warning("team settle", &warning);
         }
@@ -103,7 +103,7 @@ pub(crate) fn spawn_team(
     }
     if requests.len() > MAX_TEAM {
         return Err(format!(
-            "a team is at most {MAX_TEAM} workers; split it or spawn the rest with spawn_worker"
+            "a team is at most {MAX_TEAM} workers; split it or spawn the rest with `mx worker spawn`"
         ));
     }
     for (i, request) in requests.iter().enumerate() {

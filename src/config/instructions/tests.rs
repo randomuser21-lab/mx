@@ -119,28 +119,58 @@ fn every_surface_states_the_same_rule() {
 
 /// Nothing in the text a harness reads may advertise a control surface mx no
 /// longer has: a worker is steered through the CLI alone.
+///
+/// The surfaces are the three mx writes into a harness's context *and* every
+/// page compiled into the binary (`help::compiled_texts`). The pages were the
+/// hole: `mx worker submit-result --help` still offered a tool call and a
+/// ``CLI gate`` that the MCP removal had deleted, because this test only read
+/// the brief and the notes.
 #[test]
 fn no_surface_advertises_a_tool_control_surface() {
-    for (surface, text) in [
-        ("brief", crate::config::brief(&vars())),
-        ("project block", instructions_body()),
+    // The tool table as the removed server served it, plus the mechanism that
+    // gated it. A name must not survive anywhere, not even in a sentence
+    // saying it is gone: a reader who finds it will try to call it.
+    // `spawn_team` is deliberately absent: the same spelling is a live
+    // top-level alias of `mx worker spawn-team`, so the index advertises it.
+    const REMOVED: [&str; 11] = [
+        "spawn_worker",
+        "list_workers",
+        "list_models",
+        "read_worker",
+        "message_worker",
+        "message_parent",
+        "message_children",
+        "message_objective",
+        "set_worker_status",
+        "wait_workers",
+        "CLI gate",
+    ];
+    let mut surfaces: Vec<(String, String)> = vec![
+        ("brief".to_string(), crate::config::brief(&vars())),
+        ("project block".to_string(), instructions_body().to_string()),
         (
-            "orchestrator notes",
+            "orchestrator notes".to_string(),
             crate::config::orchestrator_instructions(),
         ),
-    ] {
-        for banned in [
-            "spawn_worker(",
-            "wait_workers",
-            "read_worker",
-            "message_parent(",
-        ] {
-            assert!(
-                !text.contains(banned),
-                "{surface} still advertises `{banned}`:\n{text}"
-            );
+    ];
+    surfaces.extend(
+        crate::help::compiled_texts()
+            .into_iter()
+            .map(|(name, text)| (name.to_string(), text.to_string())),
+    );
+    let mut problems = Vec::new();
+    for (surface, text) in &surfaces {
+        for banned in REMOVED {
+            if text.contains(banned) {
+                problems.push(format!("{surface} still advertises `{banned}`"));
+            }
         }
     }
+    assert!(
+        problems.is_empty(),
+        "a harness can read text mx no longer does:\n{}",
+        problems.join("\n")
+    );
 }
 
 fn vars() -> crate::config::Vars<'static> {

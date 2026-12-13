@@ -41,7 +41,7 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
     // run() already loaded and validated the config; thread it in instead of
     // loading a second time. A hard config error already aborted before we get
     // here, so the listing always has a valid config to refresh against.
-    let (warning, _) = refresh_statuses(root, Some(cfg), &mut workers, false);
+    let warning = refresh_statuses(root, Some(cfg), &mut workers, false);
     if let Some(warning) = warning {
         log::warning("status", &warning);
     }
@@ -89,9 +89,8 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
 }
 
 /// List the workers below a parent: the calling worker by default, or the one
-/// named on the command line. The native extensions use this instead of
-/// `mx worker list`, so a caller reading children does not need the
-/// broader `list_workers` capability.
+/// named on the command line, one level down unless `--depth` widens the
+/// walk.
 ///
 /// The walk is `worker::subtree_from`, so `mx worker children` answers the same at
 /// every depth as the rest of the tree commands.
@@ -210,7 +209,7 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
     // The same config `list` refreshes against: a Prime child's real state
     // lives in the daemon roster, so passing `None` here left `mx worker
     // children` showing a stale status the other surfaces already corrected.
-    let (warning, _) = refresh_statuses(root, Some(cfg), &mut children, false);
+    let warning = refresh_statuses(root, Some(cfg), &mut children, false);
     if let Some(warning) = warning {
         log::warning("status", &warning);
     }

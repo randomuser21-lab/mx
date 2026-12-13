@@ -33,7 +33,7 @@ fn print_status(root: &Path, name: &str) -> Result<i32, String> {
     // A tmux failure degrades the line, it does not fail it: the refresh
     // already synthesizes `exited`/unknown from what it could see, and the
     // warning is printed and logged rather than dropped.
-    let (warning, _) = refresh_statuses(root, cfg.as_ref(), &mut workers, false);
+    let warning = refresh_statuses(root, cfg.as_ref(), &mut workers, false);
     if let Some(warning) = warning {
         crate::log::warning("status", &warning);
     }
@@ -246,7 +246,7 @@ fn gate_direct_transition(from: &str, to: &str) -> Result<(), String> {
 /// `mx worker submit-result`: record a structured result and set the status.
 ///
 /// Two writes, in this order: the outbox line first, then the status. A
-/// status without a line would make `wait_workers` return a worker whose
+/// status without a line would make `mx worker wait` return a worker whose
 /// result a parent can never read. The transition is gated *before* the
 /// append (under the registry lock when this caller can take it), so a
 /// refused transition leaves no orphan line; the status is only printed

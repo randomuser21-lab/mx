@@ -69,7 +69,7 @@ pub(crate) fn in_scope(scope: &BroadcastScope, w: &Worker) -> bool {
     }
 }
 
-/// The scope rendered the way `wait_workers` names one, so the two share
+/// The scope rendered the way `mx worker wait` names one, so the two share
 /// a phrase for the same mistake. The scope is the (objective, parent) pair
 /// both `broadcast` and `wait` resolve a selection from, so the combined
 /// objective+parent case reads the same in both.
@@ -153,7 +153,7 @@ fn snapshot_stale_reason(snapshot: &Worker, fresh: Option<&Worker>) -> Option<St
 /// addressing its own team must not message itself, and a worker that
 /// includes its own parent chain would talk to the conversation it is
 /// already inside. A scope whose only matches are the caller or its
-/// ancestors matches nothing, and `wait_workers`'s precedent applies: an
+/// ancestors matches nothing, and `mx worker wait`'s precedent applies: an
 /// error, not a quiet success a caller could read as "all done".
 ///
 /// The sends run on bounded worker threads — at most 8, never more than
@@ -386,8 +386,8 @@ mod tests {
             .filter(|w| in_scope(&scope, w))
             .map(|w| &*w.name)
             .collect();
-        // Only depth-1 children: a deeper subtree is `message_children`'s
-        // depth knob, not this scope.
+        // Only depth-1 children: a deeper subtree is `mx worker children
+        // --depth`'s job, not this scope.
         assert_eq!(names, vec!["kid"]);
     }
 
@@ -500,7 +500,7 @@ mod tests {
 
     #[test]
     fn a_no_match_scope_label_reads_like_waits() {
-        // The exact phrase wait_workers already prints for an empty scope,
+        // The exact phrase `mx worker wait` already prints for an empty scope,
         // so one mistake has one message everywhere.
         assert_eq!(
             scope_label(Some("Ship It!"), None),

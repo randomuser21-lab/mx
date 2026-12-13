@@ -267,10 +267,12 @@ impl Terminal {
         }
     }
 
-    /// Erase the screen and home the cursor, matching what
-    /// [`crate::tui::render`] emits when `full_clear` is true: the caller must
-    /// forget its cached frame whenever this is used, or the next diff would
-    /// be drawn against content that is no longer on screen.
+    /// Erase the screen and home the cursor: the whole-screen form of what
+    /// [`crate::tui::paint`] writes row by row. The caller must drop its
+    /// cached frame (`paint`'s `prev`) whenever this is used, so the next
+    /// frame is painted in full; a diff against the stale frame would redraw
+    /// only the rows that happen to differ and leave the rest of the cleared
+    /// screen empty.
     pub(crate) fn clear_screen(&mut self) -> io::Result<()> {
         self.output.write_all(b"\x1b[2J\x1b[H\x1b[0m")?;
         self.output.flush()

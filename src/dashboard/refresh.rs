@@ -235,6 +235,15 @@ fn merge_results(
 /// to 10 s / 30 s around a visibly changed screen. Fields that move on
 /// every pass by construction (the pane-output age) are deliberately
 /// absent: comparing them would never let the cadence back off at all.
+///
+/// `health` and `idle` are compared because the row draws both — as a
+/// ` · stalled` / ` · error` suffix and a ` · idle` marker — and both are
+/// derived from the pane sweep on every pass, so a flip between two
+/// passes is exactly the kind of change that must repaint. Their
+/// underlying input, the raw pane `window_activity` stamp, is not
+/// compared and no longer stored: it moves on every byte a harness
+/// writes, which would reset the idle backoff forever for a worker that
+/// is merely talking to nobody visible.
 fn workers_unchanged(
     old: &[crate::registry::Worker],
     new: &[crate::registry::Worker],
@@ -244,6 +253,11 @@ fn workers_unchanged(
             a.name == b.name
                 && a.status == b.status
                 && a.updated == b.updated
+                // Both are drawn on the row — `idle` relabels the status
+                // `waiting` and adds `· idle`, `health` adds `· stalled` /
+                // `· error` — so leaving them out called a visible change idle.
+                && a.idle == b.idle
+                && a.health == b.health
                 && a.task == b.task
                 && a.harness == b.harness
                 && a.parent == b.parent
@@ -340,7 +354,7 @@ fn spawn_helper(
                 crate::util::release_free_memory();
             }
             let outcome = snapshot.map(|mut listing| {
-                    let (warning, activity) =
+                    let warning =
                         refresh_statuses(&root, Some(&cfg), &mut listing.workers, true);
                     let feed = counter.scan(&root, &listing.workers);
                     // The one read that is not a count: the last
@@ -366,7 +380,6 @@ fn spawn_helper(
                         workers: listing.workers,
                         warning,
                         feed,
-                        activity,
                         results,
                     }
                 });
@@ -540,17 +553,16 @@ impl RefreshThread {
                                 let old = std::mem::replace(&mut app.workers, refresh.workers);
                                 // Judged before the handoff below moves `old` into
                                 // the recycle channel, and before `feed` /
-                                // `activity` / `results` are absorbed below:
-                                // a pass that changed nothing the dashboard
-                                // draws — records (incl. task), channel
-                                // counts, pane activity or result heads —
-                                // is one more reason to believe the screen
-                                // is idle (DB-07). Judging only the records
-                                // backed the cadence off around a changed
-                                // badge, preview clock or result line.
+                                // `results` are absorbed below: a pass that
+                                // changed nothing the dashboard draws —
+                                // records (incl. task, health, idle),
+                                // channel counts or result heads — is one
+                                // more reason to believe the screen is idle
+                                // (DB-07). Judging only the records backed the
+                                // cadence off around a changed badge or
+                                // result line.
                                 let unchanged = workers_unchanged(&old, &app.workers)
-                                    && feed_unchanged(&app.feed, &refresh.feed)
-                                    && app.pane_activity == refresh.activity;
+                                    && feed_unchanged(&app.feed, &refresh.feed);
                                 if !old.is_empty() {
                                     if let Some(recycle) = recycle.as_ref() {
                                         let _ = recycle.try_send(registry::Listing {
@@ -572,7 +584,6 @@ impl RefreshThread {
                                         app.selected = pos;
                                     }
                                 }
-                                app.pane_activity = refresh.activity;
                                 // Counts arrive with the list they describe: a
                                 // badge is a subtraction between these two maps,
                                 // done at paint time, so nothing here touches the
@@ -789,7 +800,6 @@ mod tests {
             workers,
             warning: None,
             feed: Vec::new(),
-            activity: std::collections::HashMap::new(),
             results,
         }))
     }
@@ -826,7 +836,6 @@ mod tests {
             workers,
             selected: 0,
             screen: crate::tui::Screen::Browse,
-            pane_activity: std::collections::HashMap::new(),
             toast: None,
             orchestrator: String::new(),
             quit: false,
@@ -1008,10 +1017,9 @@ mod tests {
         assert!(read_result_head(&fifo).is_none());
     }
 
-    fn pass_outcome_feed_activity(
+    fn pass_outcome_feed(
         workers: Vec<crate::registry::Worker>,
         feed: Vec<crate::feed::Feed>,
-        activity: std::collections::HashMap<String, u64>,
         results: Vec<(String, ResultHead)>,
     ) -> Outcome {
         Outcome::Pass(Ok(tui::Refresh {
@@ -1019,7 +1027,6 @@ mod tests {
             workers,
             warning: None,
             feed,
-            activity,
             results,
         }))
     }
@@ -1032,12 +1039,11 @@ mod tests {
         }
     }
 
-    /// An app one pass away from idle backoff, displaying a known badge,
-    /// preview clock and result head for `w1`.
+    /// An app one pass away from idle backoff, displaying a known badge
+    /// and result head for `w1`.
     fn backed_off_app() -> (App, LoopState) {
         let mut app = test_app(vec![worker_named("w1")]);
         app.feed.insert("w1".to_string(), 3);
-        app.pane_activity.insert("mx-w1".to_string(), 42);
         app.results.insert("w1".to_string(), head("same"));
         let mut tick = LoopState::new(0);
         tick.idle_passes = 2;
@@ -1053,18 +1059,17 @@ mod tests {
     }
 
     fn same_pass(results: Vec<(String, ResultHead)>) -> Outcome {
-        pass_outcome_feed_activity(
+        pass_outcome_feed(
             vec![worker_named("w1")],
             vec![feed_entry("w1", 3)],
-            std::collections::HashMap::from([("mx-w1".to_string(), 42)]),
             results,
         )
     }
 
     #[test]
     fn unchanged_pass_backs_off_and_does_not_paint() {
-        // DB-07 control: a pass identical in records, feed, activity and
-        // result heads is idle — the cadence backs off and no repaint is
+        // DB-07 control: a pass identical in records, feed and result
+        // heads is idle — the cadence backs off and no repaint is
         // forced around an unchanged screen.
         let (mut app, mut tick) = backed_off_app();
         drain_one(&mut app, &mut tick, same_pass(vec![("w1".to_string(), head("same"))]));
@@ -1091,10 +1096,9 @@ mod tests {
         drain_one(
             &mut app,
             &mut tick,
-            pass_outcome_feed_activity(
+            pass_outcome_feed(
                 vec![worker_named("w1")],
                 vec![feed_entry("w1", 4)],
-                std::collections::HashMap::from([("mx-w1".to_string(), 42)]),
                 vec![("w1".to_string(), head("same"))],
             ),
         );
@@ -1103,21 +1107,44 @@ mod tests {
     }
 
     #[test]
-    fn activity_change_alone_resets_backoff_and_paints() {
-        // DB-07: only the pane-activity clock moves.
+    fn health_change_alone_resets_backoff_and_paints() {
+        // DB-07: only `health` moves — the row's ` · stalled` suffix. The
+        // raw pane-activity stamp that produced it is neither drawn nor
+        // compared (it is no longer stored): it moves on every byte the
+        // harness writes, which pinned the cadence at 2 s forever.
         let (mut app, mut tick) = backed_off_app();
+        let mut stalled = worker_named("w1");
+        stalled.health = crate::worker::Health::Stalled;
         drain_one(
             &mut app,
             &mut tick,
-            pass_outcome_feed_activity(
-                vec![worker_named("w1")],
+            pass_outcome_feed(
+                vec![stalled],
                 vec![feed_entry("w1", 3)],
-                std::collections::HashMap::from([("mx-w1".to_string(), 43)]),
                 vec![("w1".to_string(), head("same"))],
             ),
         );
-        assert_eq!(tick.idle_passes, 0);
-        assert!(tick.dirty);
+        assert_eq!(tick.idle_passes, 0, "a health change is a change");
+        assert!(tick.dirty, "a health change repaints");
+    }
+
+    #[test]
+    fn idle_flag_change_alone_resets_backoff_and_paints() {
+        // DB-07: only `idle` moves — the row's ` · idle` marker.
+        let (mut app, mut tick) = backed_off_app();
+        let mut idle = worker_named("w1");
+        idle.idle = true;
+        drain_one(
+            &mut app,
+            &mut tick,
+            pass_outcome_feed(
+                vec![idle],
+                vec![feed_entry("w1", 3)],
+                vec![("w1".to_string(), head("same"))],
+            ),
+        );
+        assert_eq!(tick.idle_passes, 0, "an idle-flag change is a change");
+        assert!(tick.dirty, "an idle-flag change repaints");
     }
 
     #[test]
@@ -1129,10 +1156,9 @@ mod tests {
         drain_one(
             &mut app,
             &mut tick,
-            pass_outcome_feed_activity(
+            pass_outcome_feed(
                 vec![changed],
                 vec![feed_entry("w1", 3)],
-                std::collections::HashMap::from([("mx-w1".to_string(), 42)]),
                 vec![("w1".to_string(), head("same"))],
             ),
         );

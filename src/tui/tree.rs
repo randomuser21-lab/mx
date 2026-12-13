@@ -314,7 +314,6 @@ mod tests {
             workers,
             selected: 0,
             screen: super::super::Screen::Browse,
-            pane_activity: std::collections::HashMap::new(),
             toast: None,
             orchestrator: String::new(),
             quit: false,

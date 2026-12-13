@@ -462,8 +462,8 @@ Usage:
   mx supervision                     alias
 
 Prints the playbook for supervising mx workers: one concern per worker,
-shallow lead hierarchy, least privilege at spawn, wait_workers instead of
-polling, steering with messages and results read from the inbox. The text is
+shallow lead hierarchy, least privilege at spawn, `mx worker wait` instead
+of polling, steering with messages and results read from the inbox. The text is
 compiled into mx, so it is available in every harness and every project,
 with no harness-specific skill file to install. `--checklist` prints the
 deeper reference (delegation, failure recovery, anti-patterns).
@@ -667,8 +667,8 @@ worker NAME when one is given.
 Inside a worker, naming a worker outside its own subtree is refused as out of
 range, and a caller with no resolvable identity at all is an error.
 
---json prints the same records as `mx worker list --json`. This is the read
-behind the message_children tool, and it is gated as message_children.
+--json prints the same records as `mx worker list --json`. A worker may read
+its own subtree and nothing above it.
 ";
 
 pub(crate) const WORKER_OPEN_HELP: &str = r"mx worker open — attach to the worker's tmux session
@@ -766,9 +766,9 @@ refused by name, with the names that are in range. The same combinations are
 refused as in the inbox: --since with --all, a name with --all, and --since
 with --reset.
 
-A failed send writes nothing: the log records deliveries, not intents. When run
-inside a worker, it is gated like read_worker (the `messages` arm of the
-CLI gate).
+A failed send writes nothing: the log records deliveries, not intents. Inside
+a worker the read is confined to that worker's subtree, exactly like the
+inbox.
 "#;
 
 pub(crate) const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — send one message to every live worker of a scope
@@ -784,15 +784,16 @@ alias on this verb (unlike `wait`, `list` and `spawn`): `-O` in option
 position is refused as an unknown option. The caller and its ancestors are never targets (run
 from a worker, its whole caller chain is excluded; the orchestrator's
 plain CLI, with no resolved caller name, excludes nothing). A scope that
-matches nothing is an error, matching wait_workers. Dead workers are
-reported as "NAME: not running" in the Failed list instead of being
-skipped. A lock failure, an incarnation change, or a text still parked in
+matches nothing is an error, exactly as `mx worker wait` refuses one. Dead
+workers are reported as "NAME: not running" in the Failed list instead of
+being skipped. A lock failure, an incarnation change, or a text still parked in
 the composer after re-submit likewise lands in Failed:, not Delivered:.
 The per-worker sends run concurrently (at most 8 at a time), so a
 wide fan-out does not pay the per-message Enter gap serially.
 
 The report is "Delivered to: ... Failed: ..."; exit code 1 when nothing was
-delivered. When run inside a worker, it is gated like message_objective.
+delivered. Every caller may broadcast; being a worker only removes the caller
+chain from the targets.
 "#;
 
 pub(crate) const WORKER_STATUS_HELP: &str = r"mx worker status — read or update a worker's status
@@ -839,10 +840,10 @@ Usage:
 
 Appends one line to the worker's outbox
 (<dir>/sandbox/<name>/OUTBOX.jsonl) and sets the status: `--ok` (the default)
-sets `done`, `--fail` (or its alias `--error`) sets `error`. The parent reads it with
-`mx worker inbox NAME` (or the `read_worker` tool with `inbox: true`), whose
-cursor is per reader and at-least-once: a crash between delivery and commit
-replays a line for the same reader instead of losing it.
+sets `done`, `--fail` (or its alias `--error`) sets `error`. The parent reads
+it with `mx worker inbox NAME`, whose cursor is per reader and at-least-once:
+a crash between delivery and commit replays a line for the same reader
+instead of losing it.
 
 A long write-up belongs in a file: pass its path with --artifact (repeatable) so the
 line stays a short record your parent can read in one go.
@@ -1236,6 +1237,93 @@ pub(crate) fn flag_page(args: &[String]) -> Result<Option<&'static str>, String>
         .and_then(|_| page_for(&args[..1]).ok()))
 }
 
+/// Every piece of text compiled into the binary, keyed by the name the guards
+/// report it under: each page as it ships (markers expanded), the embedded
+/// playbooks, the orchestrator notes and the harness brief.
+///
+/// One list, so a new page cannot be missing from the checks that walk all of
+/// them: the command/flag guard in this module and the removed-tool guard in
+/// `config::instructions`. `Box::leak` keeps the `&'static str` shape callers
+/// assert on; the list is built at most once per test.
+#[cfg(test)]
+pub(crate) fn compiled_texts() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("HELP", index()),
+        ("OBJECTIVE_HELP", OBJECTIVE_HELP),
+        ("FEEDBACK_HELP", FEEDBACK_HELP),
+        ("LOCK_HELP", LOCK_HELP),
+        ("INIT_HELP", INIT_HELP),
+        ("INSTALL_HELP", render(INSTALL_HELP)),
+        ("DOCTOR_HELP", DOCTOR_HELP),
+        ("LOG_HELP", LOG_HELP),
+        ("HISTORY_HELP", HISTORY_HELP),
+        ("CONFIG_HELP", CONFIG_HELP),
+        ("MODELS_HELP", MODELS_HELP),
+        ("RESTORE_HELP", RESTORE_HELP),
+        ("MASTER_HELP", MASTER_HELP),
+        ("DASHBOARD_HELP", DASHBOARD_HELP),
+        ("BACK_HELP", BACK_HELP),
+        ("ORCHESTRATOR_PROMPT_HELP", ORCHESTRATOR_PROMPT_HELP),
+        ("ORCHESTRATOR_SKILL_HELP", ORCHESTRATOR_SKILL_HELP),
+        ("WORKER_HELP", render(WORKER_HELP)),
+        ("WORKER_SPAWN_HELP", render(WORKER_SPAWN_HELP)),
+        ("WORKER_SPAWN_TEAM_HELP", WORKER_SPAWN_TEAM_HELP),
+        ("WORKER_LIST_HELP", WORKER_LIST_HELP),
+        ("WORKER_CHILDREN_HELP", WORKER_CHILDREN_HELP),
+        ("WORKER_OPEN_HELP", WORKER_OPEN_HELP),
+        ("WORKER_SEND_HELP", WORKER_SEND_HELP),
+        ("WORKER_CAPTURE_HELP", WORKER_CAPTURE_HELP),
+        ("WORKER_INBOX_HELP", WORKER_INBOX_HELP),
+        ("WORKER_MESSAGES_HELP", WORKER_MESSAGES_HELP),
+        ("WORKER_BROADCAST_HELP", WORKER_BROADCAST_HELP),
+        ("WORKER_STATUS_HELP", WORKER_STATUS_HELP),
+        ("WORKER_SUBMIT_HELP", WORKER_SUBMIT_HELP),
+        ("WORKER_WAIT_HELP", WORKER_WAIT_HELP),
+        ("WORKER_RESTART_HELP", WORKER_RESTART_HELP),
+        ("WORKER_KILL_HELP", WORKER_KILL_HELP),
+        ("WORKER_PRUNE_HELP", WORKER_PRUNE_HELP),
+        ("WORKER_APPROVE_HELP", WORKER_APPROVE_HELP),
+        ("SKILL.md", crate::skill::playbook()),
+        ("supervision-checklist.md", crate::skill::checklist()),
+        (
+            "ORCHESTRATOR.md",
+            Box::leak(crate::config::orchestrator_instructions().into_boxed_str()),
+        ),
+        (
+            "capability_cli_lines",
+            Box::leak(
+                crate::config::instructions::capability_cli_lines()
+                    .join("\n")
+                    .into_boxed_str(),
+            ),
+        ),
+        ("brief", Box::leak(brief_text().into_boxed_str())),
+    ]
+}
+
+/// The harness brief as a worker receives it, with fixed placeholder values.
+#[cfg(test)]
+fn brief_text() -> String {
+    let vars = crate::config::Vars {
+        name: "worker",
+        task: "task",
+        dir: "/tmp/project",
+        session: "mx-worker",
+        orchestrator: "main",
+        parent: "",
+        root: "/tmp/project",
+        brief: "",
+        model: "",
+        plan_args: &[],
+        home: "/home/user",
+        uid: "1000",
+        runtime: "/run/user/1000",
+        objective: "",
+        objective_text: "",
+    };
+    crate::config::brief(&vars)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1465,58 +1553,9 @@ mod tests {
     /// inside the binary catches the next one.
     #[test]
     fn compiled_text_only_names_commands_the_surface_has() {
-        let mut texts: Vec<(&str, &'static str)> = vec![
-            ("HELP", index()),
-            ("OBJECTIVE_HELP", OBJECTIVE_HELP),
-            ("FEEDBACK_HELP", FEEDBACK_HELP),
-            ("LOCK_HELP", LOCK_HELP),
-            ("INIT_HELP", INIT_HELP),
-            ("INSTALL_HELP", render(INSTALL_HELP)),
-            ("DOCTOR_HELP", DOCTOR_HELP),
-            ("LOG_HELP", LOG_HELP),
-            ("HISTORY_HELP", HISTORY_HELP),
-            ("CONFIG_HELP", CONFIG_HELP),
-            ("MODELS_HELP", MODELS_HELP),
-            ("RESTORE_HELP", RESTORE_HELP),
-            ("MASTER_HELP", MASTER_HELP),
-            ("DASHBOARD_HELP", DASHBOARD_HELP),
-            ("BACK_HELP", BACK_HELP),
-            ("ORCHESTRATOR_PROMPT_HELP", ORCHESTRATOR_PROMPT_HELP),
-            ("ORCHESTRATOR_SKILL_HELP", ORCHESTRATOR_SKILL_HELP),
-            ("WORKER_HELP", render(WORKER_HELP)),
-            ("WORKER_SPAWN_HELP", render(WORKER_SPAWN_HELP)),
-            ("WORKER_SPAWN_TEAM_HELP", WORKER_SPAWN_TEAM_HELP),
-            ("WORKER_LIST_HELP", WORKER_LIST_HELP),
-            ("WORKER_CHILDREN_HELP", WORKER_CHILDREN_HELP),
-            ("WORKER_OPEN_HELP", WORKER_OPEN_HELP),
-            ("WORKER_SEND_HELP", WORKER_SEND_HELP),
-            ("WORKER_CAPTURE_HELP", WORKER_CAPTURE_HELP),
-            ("WORKER_INBOX_HELP", WORKER_INBOX_HELP),
-            ("WORKER_MESSAGES_HELP", WORKER_MESSAGES_HELP),
-            ("WORKER_BROADCAST_HELP", WORKER_BROADCAST_HELP),
-            ("WORKER_STATUS_HELP", WORKER_STATUS_HELP),
-            ("WORKER_SUBMIT_HELP", WORKER_SUBMIT_HELP),
-            ("WORKER_WAIT_HELP", WORKER_WAIT_HELP),
-            ("WORKER_RESTART_HELP", WORKER_RESTART_HELP),
-            ("WORKER_KILL_HELP", WORKER_KILL_HELP),
-            ("WORKER_PRUNE_HELP", WORKER_PRUNE_HELP),
-            ("WORKER_APPROVE_HELP", WORKER_APPROVE_HELP),
-            ("SKILL.md", crate::skill::playbook()),
-            ("supervision-checklist.md", crate::skill::checklist()),
-            (
-                "ORCHESTRATOR.md",
-                Box::leak(crate::config::orchestrator_instructions().into_boxed_str()),
-            ),
-            (
-                "capability_cli_lines",
-                Box::leak(
-                    crate::config::instructions::capability_cli_lines()
-                        .join("\n")
-                        .into_boxed_str(),
-                ),
-            ),
-            ("brief", Box::leak(brief_text().into_boxed_str())),
-        ];
+        // The same list every guard walks: a page that is not here is a page
+        // no test reads.
+        let mut texts = compiled_texts();
         let mut problems = Vec::new();
         for (name, text) in texts.drain(..) {
             problems.extend(text_problems(name, text));
@@ -1796,27 +1835,6 @@ mod tests {
         assert!(text_problems("t", "  mx worker list --json").is_empty());
         assert!(text_problems("t", "  mx worker prune --parent NAME").is_empty());
         assert!(text_problems("t", "  mx worker list --json --help").is_empty());
-    }
-
-    fn brief_text() -> String {
-        let vars = crate::config::Vars {
-            name: "worker",
-            task: "task",
-            dir: "/tmp/project",
-            session: "mx-worker",
-            orchestrator: "main",
-            parent: "",
-            root: "/tmp/project",
-            brief: "",
-            model: "",
-            plan_args: &[],
-            home: "/home/user",
-            uid: "1000",
-            runtime: "/run/user/1000",
-            objective: "",
-            objective_text: "",
-        };
-        crate::config::brief(&vars)
     }
 
 }

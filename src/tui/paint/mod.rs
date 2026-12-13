@@ -6,7 +6,7 @@
 //! [`overlays`], and the word-wrap helper in [`text`]. Everything the rest of
 //! the crate reaches through `paint::*` is re-exported here.
 
-use super::{Frame, App, NewAgentForm, FORM_MIN_SIZE, BG_DIM, YELLOW, FAINT, RED, ACCENT, BOLD, MUTED, FG, Field, GREEN, LOG_LINES, tree_rows_filtered, objective_count, TreeRow, SEL_BG, unread_for, tree_rows, build_tree_index, Screen, shown_indices, BG_BAR, RESET, log_scrollable, BG_TOAST, BG_BOX, BLUE, HELP_ROWS, help_window};
+use super::{Frame, App, NewAgentForm, FORM_MIN_SIZE, BG_DIM, YELLOW, FAINT, RED, ACCENT, BOLD, MUTED, FG, Field, GREEN, tree_rows_filtered, objective_count, TreeRow, SEL_BG, unread_for, tree_rows, build_tree_index, Screen, shown_indices, BG_BAR, RESET, log_scrollable, BG_TOAST, BG_BOX, BLUE, HELP_ROWS, help_window};
 pub(super) use crate::util::{cluster_len, display_width, human_age, shorten_path};
 use std::fmt::Write as _;
 
@@ -162,7 +162,7 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::Browse => {
             // `enter` attaches to the session (and `o` does the same), so the
             // bar must not call it a jump: nothing here scrolls a view.
-            "j/k move  enter attach  / filter  ? help  n new  r restart  d done  P pause  x kill  X delete  q quit"
+            "j/k move  enter attach  / filter  ? help  n new  r restart  d done  P pause  x close  X delete  q quit"
         }
         Screen::New(_) => "tab field  h/l harness  enter create  esc cancel",
         Screen::ConfirmRestart(_) => "y restart  esc cancel",

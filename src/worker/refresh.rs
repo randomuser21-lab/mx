@@ -7,12 +7,8 @@ use std::path::Path;
 
 /// Per-socket pane liveness snapshot: socket -> (session, pane id) -> pane.
 type PaneSnapshot = std::collections::HashMap<String, std::collections::HashMap<(String, String), Pane>>;
-/// Full refresh result: warning, per-worker activity, and the pane snapshot.
-type RefreshFull = (
-    Option<String>,
-    std::collections::HashMap<String, u64>,
-    PaneSnapshot,
-);
+/// Full refresh result: warning and the pane snapshot.
+type RefreshFull = (Option<String>, PaneSnapshot);
 
 /// Recompute statuses from tmux snapshots and, when a config is given, the
 /// Prime daemon roster. The CLI, the dashboard and the feed all call this, so
@@ -23,9 +19,9 @@ pub(crate) fn refresh_statuses(
     cfg: Option<&Config>,
     workers: &mut [Worker],
     complete: bool,
-) -> (Option<String>, std::collections::HashMap<String, u64>) {
-    let (warning, activity, _panes) = refresh_statuses_full(root, cfg, workers, complete);
-    (warning, activity)
+) -> Option<String> {
+    let (warning, _panes) = refresh_statuses_full(root, cfg, workers, complete);
+    warning
 }
 
 /// Like [`refresh_statuses`], but also hands back the per-socket pane snapshot
@@ -160,32 +156,5 @@ pub(crate) fn refresh_statuses_full(
     for worker in workers.iter_mut() {
         worker.idle = is_idle(worker, idle_timeout_secs, now);
     }
-    let activity = pane_activity(workers, &panes);
-    (warning, activity, panes)
-}
-
-/// `window_activity` per session, taken from the same `list-panes -a` sweep
-/// the status pass already makes, so the dashboard preview reads a stamp
-/// without forking `display-message` of its own.
-pub(crate) fn pane_activity(
-    workers: &[Worker],
-    panes: &std::collections::HashMap<String, std::collections::HashMap<(String, String), Pane>>,
-) -> std::collections::HashMap<String, u64> {
-    let mut activity = std::collections::HashMap::with_capacity(workers.len());
-    for worker in workers {
-        let socket = socket_ref(worker);
-        let Some(stamp) = panes
-            .get(socket)
-            .and_then(|by| {
-                by.iter()
-                    .filter(|((session, _), _)| **session == *worker.session)
-                    .map(|(_, pane)| pane.activity)
-                    .max()
-            })
-        else {
-            continue;
-        };
-        activity.insert(worker.session.to_string(), stamp);
-    }
-    activity
+    (warning, panes)
 }
