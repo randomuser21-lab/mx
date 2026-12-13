@@ -385,7 +385,10 @@ pub(crate) fn respawn_record(
             resume,
             fresh,
             created: Some(old.created),
-            incarnation: if preserve_incarnation && !old.incarnation.is_empty() {
+            // Resume/restore/approve rewrite the SAME incarnation, empty legacy
+            // token included: keeping ours is what holds the record's identity
+            // (session + created + token) stable across the relaunch.
+            incarnation: if preserve_incarnation {
                 Some(old.incarnation.to_string())
             } else {
                 None

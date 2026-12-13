@@ -143,12 +143,24 @@ pub(crate) fn resolve_working_dir(dir: &Path) -> Result<PathBuf, String> {
             display_safe(&dir.display().to_string(), false)
         ));
     }
-    dir.canonicalize().map_err(|e| {
+    let resolved = dir.canonicalize().map_err(|e| {
         format!(
             "cannot resolve working directory: {}",
             display_safe(&e.to_string(), false)
         )
-    })
+    })?;
+    // A record stores `dir` as a JSON string, so a path that is not valid UTF-8
+    // cannot survive the round trip: it would be written lossily and read back
+    // as a different directory, which the next restart reports as "working
+    // directory no longer exists". Refuse it at spawn, where the user can act
+    // on it, instead of corrupting the record.
+    if resolved.to_str().is_none() {
+        return Err(format!(
+            "working directory is not valid UTF-8, which a worker record cannot store: {}",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
 }
 
 /// Resolve the harness and reject a model request it cannot carry on its
@@ -342,9 +354,16 @@ pub(crate) fn build_record(
         task: task.into(),
         dir: dir.into(),
         session: session.into(),
+        // `None` is a birth: a fresh spawn or an explicit restart, which mints
+        // the token that tells a same-second successor from its predecessor.
+        // `Some("")` is a legacy record (written before tokens existed) being
+        // rewritten under the same incarnation by approve/restore; minting there
+        // changed the record's identity mid-flight, and `same_incarnation`
+        // treats a token/legacy pair as two different workers, so a `wait` in
+        // flight reported a respawn that never happened.
         incarnation: match request.incarnation.as_deref() {
-            Some(token) if !token.is_empty() => token.into(),
-            _ => crate::registry::new_incarnation_token(),
+            Some(token) => token.into(),
+            None => crate::registry::new_incarnation_token(),
         },
         created: request.created.unwrap_or(now),
         updated: now,
