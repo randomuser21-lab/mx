@@ -86,7 +86,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - The tmux socket recorded on the worker is the lifecycle target, not the socket
   the current command resolved. An empty recorded socket means the shared
   `default` server, so pre-migration workers stay killable and restartable.
-- `spawn_worker` records the calling worker as the new record's parent; that link is
+- `mx worker spawn` records the calling worker as the new record's parent; that link is
   what the dashboard tree, `depth` and `MX_PARENT` are drawn from.
 - `mx worker wait` treats six seconds of unchanged output as an early end to
   the wait, not as completion: the worker stays in `pending` with an `(idle)`
@@ -95,7 +95,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `--timeout` is clamped to 1..120s.
 - `send_text` always waits 100 ms between the text keys and Enter: codex 0.169
   lost 1 in 6 back-to-back sends below 50 ms, so the gap is load-bearing. A
-  `message_objective` broadcast therefore fans its sends out on at most 8
+  `mx worker broadcast` therefore fans its sends out on at most 8
   threads - the gap is per-target, and a serial fan-out over a wide team would
   spend most of its time sleeping. The registry lock is held per send around
   find and save only; the tmux round-trip runs outside it, and the re-find

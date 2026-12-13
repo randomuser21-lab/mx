@@ -154,7 +154,7 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                 out.flush().map_err(|e| e.to_string())?;
             } else if entries.is_empty() {
                 println!(
-                    "No feedback yet. Agents can report with the `report_feedback` tool or\n`mx feedback report --feedback TEXT --context TEXT`."
+                    "No feedback yet. Agents can report with\n`mx feedback report --feedback TEXT --context TEXT`."
                 );
             } else {
                 for entry in &entries {
