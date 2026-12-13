@@ -167,6 +167,45 @@ fn number<T: std::str::FromStr>(value: &str, line_no: usize, what: &str) -> Resu
         .map_err(|_| format!("line {line_no}: {what}"))
 }
 
+/// The keys each section accepts, in the order the error message lists them.
+/// The match arms below are the parser; these arrays are the diagnostic. They
+/// live side by side so a new key is one edit, not a format string nobody
+/// reads, and the test below probes every advertised name back through the
+/// parser.
+const GENERAL_KEYS: &[&str] = &[
+    "default_harness",
+    "return_key",
+    "status_hint",
+    "session_prefix",
+    "orchestrator_session",
+    "socket",
+    "brief",
+    "brief_extra",
+    "max_depth",
+    "restore_on_start",
+    "turn_retry_max",
+    "turn_retry_backoff_ms",
+    "idle_timeout_secs",
+    "default_approve",
+    "approve_timeout_secs",
+];
+
+const HARNESS_KEYS: &[&str] = &[
+    "label",
+    "command",
+    "args",
+    "prompt",
+    "brief_args",
+    "resume_args",
+    "model_args",
+    "models",
+    "models_command",
+    "models_json_key",
+    "models_column",
+    "models_skip_lines",
+    "enabled",
+];
+
 fn apply_value(
     layer: &mut Layer,
     section: &Section,
@@ -259,8 +298,10 @@ fn apply_value(
                 }
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in [general] (known: default_harness, return_key, status_hint, session_prefix, orchestrator_session, socket, brief, brief_extra, max_depth, restore_on_start, turn_retry_max, turn_retry_backoff_ms, idle_timeout_secs, default_approve, approve_timeout_secs)",
-                        line_no, display_safe(other, false)
+                        "line {}: unknown key `{}` in [general] (known: {})",
+                        line_no,
+                        display_safe(other, false),
+                        GENERAL_KEYS.join(", ")
                     ))
                 }
             }
@@ -287,8 +328,11 @@ fn apply_value(
                 "enabled" => h.enabled = Some(boolean(value)?),
                 other => {
                     return Err(format!(
-                        "line {}: unknown key `{}` in harness `{}` (known: label, command, args, prompt, brief_args, resume_args, model_args, models, models_command, models_json_key, models_column, models_skip_lines, enabled)",
-                        line_no, display_safe(other, false), display_safe(name, false)
+                        "line {}: unknown key `{}` in harness `{}` (known: {})",
+                        line_no,
+                        display_safe(other, false),
+                        display_safe(name, false),
+                        HARNESS_KEYS.join(", ")
                     ))
                 }
             }

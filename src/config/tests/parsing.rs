@@ -141,6 +141,20 @@ fn generated_config_round_trips_through_the_parser() {
         cfg.harness("freepi").unwrap().args,
         vec!["-y", "free-pi-cli@latest"]
     );
+    // The generated file carries every harness field mx reads, so a key the
+    // built-in sets is visible (and editable) in the file `mx init` writes
+    // instead of being inherited in silence.
+    let omp = cfg.harness("omp").unwrap();
+    assert_eq!(omp.model_args, vec!["--model={model}"]);
+    assert_eq!(omp.models_command, vec!["omp", "models", "--json"]);
+    assert_eq!(omp.models_json_key, "selector");
+    assert!(omp.enabled);
+    // A general key the file writes is the value that comes back.
+    assert!(cfg.general.default_approve == crate::config::Config::default().general.default_approve);
+    assert_eq!(
+        cfg.general.max_depth,
+        crate::config::Config::default().general.max_depth
+    );
     // unharnessed prints a table: the model is the second column, after
     // the header row.
     let unharnessed = cfg.harness("unharnessed").unwrap();
@@ -230,6 +244,97 @@ fn toml_string_escapes_newlines_and_control_chars() {
     // Nominal values are unchanged.
     assert_eq!(toml_string("/plain/path"), "\"/plain/path\"");
     assert_eq!(toml_string("a\\\"b"), "\"a\\\\\\\"b\"");
+}
+
+/// The writer half ([`toml_string`]) and the reader half ([`unquote`] through
+/// the parser) must agree on every escape. They did not: `\b`, `\f` and
+/// `\uXXXX` were written and read back as literal backslash sequences, so a
+/// config `mx init` produced could carry different bytes from the one it wrote.
+#[test]
+fn every_escape_the_writer_emits_reads_back() {
+    use crate::config::toml_string;
+    // One value carrying every escape `toml_string` can emit, plus the two
+    // quote/backslash cases.
+    let nasty = "a\nb\rc\td\u{8}e\u{c}f\u{1}g\u{7f}h\"q\"\\z";
+    let text = format!("[harnesses.x]\nargs = [{}]\n", toml_string(nasty));
+    let layer = parse(&text).unwrap();
+    assert_eq!(
+        layer.harnesses[0].args.as_deref(),
+        Some(&[nasty.to_string()][..]),
+        "a control character did not survive the round trip"
+    );
+    // A lone `\u` that is not a full escape stays literal, as before.
+    let literal = format!("[harnesses.x]\nargs = [{}]\n", toml_string("a\\u12"));
+    let layer = parse(&literal).unwrap();
+    assert_eq!(layer.harnesses[0].args.as_deref(), Some(&["a\\u12".to_string()][..]));
+}
+
+/// The `unknown key` message is the only place a user learns the key names, and
+/// it used to be a format string besides the match arms. Probe every advertised
+/// name back through the parser: a name the message prints must be accepted.
+#[test]
+fn the_unknown_key_message_lists_keys_the_parser_accepts() {
+    for (section, keys) in [
+        ("[general]", "general"),
+        ("[harnesses.x]", "harness"),
+    ] {
+        let err = parse(&format!("{section}\nnot_a_key = 1\n")).unwrap_err();
+        let (_, known) = err.split_once("(known: ").expect("a known list");
+        let known = known.trim_end_matches(')');
+        assert!(!known.is_empty(), "{section}: empty known list");
+        for key in known.split(", ") {
+            // A value of the wrong *type* is a different error; the point here
+            // is only that the key itself is recognized.
+            let probe = parse(&format!("{section}\n{key} = 1\n"));
+            let unknown = probe
+                .err()
+                .is_some_and(|e| e.contains("unknown key"));
+            assert!(!unknown, "{keys}: `{key}` is advertised but rejected");
+        }
+    }
+}
+
+/// `--harness`, `mx models` and `default_harness` must accept every name the
+/// registry accepts, not only the canonical one: `mx install free-pi` always
+/// did, while a spawn or a model lookup of the same name was refused.
+#[test]
+fn a_declared_alias_names_the_configured_harness() {
+    let cfg = Config::default();
+    for (alias, canonical) in [
+        ("free-pi", "freepi"),
+        ("Free_Pi", "freepi"),
+        ("open-code", "opencode"),
+        ("freebuff-cli", "freebuff"),
+        ("un-harnessed", "unharnessed"),
+        ("Claude", "claude"),
+    ] {
+        let h = cfg.harness(alias).unwrap_or_else(|| panic!("{alias} not found"));
+        assert_eq!(h.name, canonical, "{alias}");
+    }
+    // A custom entry keeps its own identity, even when a built-in naming
+    // convention would otherwise match it.
+    let layer = parse("[harnesses.codex_fast]\ncommand = \"/opt/x\"\n").unwrap();
+    let mut cfg = Config::default();
+    cfg.apply(layer);
+    cfg.normalize().unwrap();
+    assert_eq!(cfg.harness("codex_fast").unwrap().command, "/opt/x");
+    assert_eq!(cfg.harness("codex-fast").unwrap().name, "codex");
+
+    // An alias-named section overlays the built-in instead of pushing a ghost.
+    let layer = parse("[harnesses.free-pi]\nlabel = \"FP\"\n").unwrap();
+    let mut cfg = Config::default();
+    let count = cfg.harnesses.len();
+    cfg.apply(layer);
+    cfg.normalize().unwrap();
+    assert_eq!(cfg.harnesses.len(), count, "a ghost entry was pushed");
+    assert_eq!(cfg.harness("freepi").unwrap().label, "FP");
+
+    // `default_harness` written as an alias is rewritten to the configured
+    // spelling, so the enabled check and every label agree.
+    let mut cfg = Config::default();
+    cfg.general.default_harness = "Free-Pi".to_string();
+    cfg.normalize().unwrap();
+    assert_eq!(cfg.general.default_harness, "freepi");
 }
 
 #[test]

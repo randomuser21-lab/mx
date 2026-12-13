@@ -27,7 +27,7 @@ pub(crate) fn default_config_text() -> String {
         cfg.general.return_key
     );
     out.push_str("status_hint = true      # show a return hint in worker status bars\n");
-    out.push_str("brief = true            # introduce mx workers alongside built-in subagents\n");
+    out.push_str("brief = true            # tell each worker it is an mx worker, and how to report\n");
     out.push_str("# brief_extra = \"Project-specific rules for every worker.\"\n");
     out.push_str("# restore_on_start = true   # recreate workers after a reboot\n");
     out.push_str("# orchestrator_session = \"main\"\n");
@@ -40,7 +40,22 @@ pub(crate) fn default_config_text() -> String {
         "turn_retry_backoff_ms = {}   # base backoff between re-checks (1s, 2s, 4s, capped at 30s)\n",
         cfg.general.turn_retry_backoff_ms
     );
-    out.push_str("# idle_timeout_secs = 1800   # surface a stuck `running` worker as `waiting` (0 = off)\n\n");
+    out.push_str("# idle_timeout_secs = 1800   # surface a stuck `running` worker as `waiting` (0 = off)\n");
+    let _ = writeln!(
+        out,
+        "max_depth = {}             # how deep workers may spawn workers (0 = off)",
+        cfg.general.max_depth
+    );
+    let _ = writeln!(
+        out,
+        "default_approve = {}    # record every spawn as `pending` until approved",
+        cfg.general.default_approve
+    );
+    let _ = writeln!(
+        out,
+        "approve_timeout_secs = {}   # deny an unanswered approval request (0 = wait forever)\n",
+        cfg.general.approve_timeout_secs
+    );
     for h in &cfg.harnesses {
         let _ = writeln!(out, "[harnesses.{}]", h.name);
         let _ = writeln!(out, "label = \"{}\"", h.label);
@@ -78,6 +93,21 @@ pub(crate) fn default_config_text() -> String {
                 .join(", ");
             let _ = writeln!(out, "resume_args = [{args}]");
         }
+        // The model fields are part of the same contract: a generated file that
+        // omitted them silently pinned `command`/`args`/`prompt` while
+        // inheriting these from the built-in, so a user who edited one list had
+        // no way to see the others existed.
+        let _ = writeln!(out, "model_args = {}", toml_string_array(&h.model_args));
+        let _ = writeln!(out, "models = {}", toml_string_array(&h.models));
+        let _ = writeln!(
+            out,
+            "models_command = {}",
+            toml_string_array(&h.models_command)
+        );
+        let _ = writeln!(out, "models_json_key = {}", toml_string(&h.models_json_key));
+        let _ = writeln!(out, "models_column = {}", h.models_column);
+        let _ = writeln!(out, "models_skip_lines = {}", h.models_skip_lines);
+        let _ = writeln!(out, "enabled = {}", h.enabled);
         out.push('\n');
     }
     out
@@ -165,9 +195,12 @@ fn objective_block(vars: &Vars<'_>) -> String {
 }
 
 /// The brief passed to every harness started by mx. Most harnesses receive it
-/// through `brief_args`; OMP receives it through `MX_BRIEF`. It introduces mx
-/// workers as an additional capability; built-in subagents remain available.
-/// The capability section comes from
+/// through `brief_args` (or a `{brief}` placeholder in `args`); OMP has no argv
+/// channel that does not mask `.omp/APPEND_SYSTEM.md`, so it reads the same
+/// capability text from the `<!-- mx:begin -->` block `mx install omp` writes,
+/// and `MX_BRIEF` carries it only for a harness-side reader a user may add. It
+/// introduces mx workers as an additional capability. The capability section
+/// comes from
 /// [`crate::config::instructions::capability_lines_for`], so the system prompt
 /// and the project context file cannot drift apart again.
 pub(crate) fn brief(vars: &Vars<'_>) -> String {

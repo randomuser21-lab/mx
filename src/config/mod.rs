@@ -7,8 +7,6 @@ mod value;
 
 pub(crate) use brief::{brief, default_config_text, orchestrator_instructions};
 pub(crate) use build::expand;
-#[cfg(test)]
-pub(crate) use value::unquote;
 pub(crate) use value::toml_string;
 
 use self::parse::parse_file;
@@ -26,7 +24,9 @@ pub(crate) struct Harness {
     pub args: Vec<String>,
     pub prompt: String,
     /// Arguments that receive the mx system brief via the {brief} placeholder.
-    /// OMP leaves this empty because its extension reads `MX_BRIEF` instead.
+    /// OMP leaves this empty: its `--append-system-prompt` would replace
+    /// `.omp/APPEND_SYSTEM.md`, so it reads the same capability text from the
+    /// project instructions block instead.
     pub brief_args: Vec<String>,
     /// Arguments used instead of the task prompt when resuming a saved
     /// conversation. Empty means the harness has no resume mode.
@@ -281,16 +281,18 @@ impl Config {
             layer.general.approve_timeout_secs,
         );
         for h in layer.harnesses {
-            // Match like `harness::from_name`: case-insensitively, so a
-            // layer naming `Claude` overlays the built-in `claude` instead
-            // of pushing a ghost. The parser preserves the written casing
-            // (custom names are display data), so this merge is where a
-            // built-in identity is matched without regard to case.
-            if let Some(existing) = self
-                .harnesses
-                .iter_mut()
-                .find(|x| x.name.eq_ignore_ascii_case(&h.name))
-            {
+            // Match like `harness::from_name`: case-insensitively, and through
+            // the registry's declared aliases, so a layer naming `Claude` or
+            // `free-pi` overlays the built-in it names instead of pushing a
+            // ghost that inherits that built-in's driver in silence. The
+            // parser preserves the written casing (custom names are display
+            // data), so this merge is where a built-in identity is matched
+            // without regard to case or alias.
+            let canonical = crate::harness::from_name(&h.name).spec.name;
+            if let Some(existing) = self.harnesses.iter_mut().find(|x| {
+                x.name.eq_ignore_ascii_case(&h.name)
+                    || (!canonical.is_empty() && x.name == canonical)
+            }) {
                 overlay(&mut existing.label, h.label);
                 overlay(&mut existing.command, h.command);
                 overlay(&mut existing.args, h.args);
@@ -361,6 +363,23 @@ impl Config {
                 h.brief_args.clear();
             }
         }
+        // `default_harness` may name a built-in by one of its declared aliases
+        // or in another case (`Free-Pi`); `harness()` resolves those, but the
+        // check below and every label compare exact names, so rewrite the value
+        // to the configured spelling once, here.
+        let default_alias = crate::harness::from_name(&self.general.default_harness)
+            .spec
+            .name;
+        if !default_alias.is_empty() {
+            if let Some(name) = self
+                .harnesses
+                .iter()
+                .find(|h| h.name == default_alias)
+                .map(|h| h.name.clone())
+            {
+                self.general.default_harness = name;
+            }
+        }
         // A disabled harness is absent everywhere (see `harness`), so it cannot
         // be the default either: such a config would load and then fail on
         // every spawn, restart and `mx models`.
@@ -419,10 +438,27 @@ impl Config {
         Ok(())
     }
 
-    /// A configured, enabled harness. A harness disabled in config is treated
-    /// as absent everywhere: spawn, restart, `mx models` and `mx doctor`.
+    /// A configured, enabled harness, resolved the way the registry resolves a
+    /// name: a configured entry whose name matches (case-insensitively) first,
+    /// then the built-in a declared alias names, so `--harness free-pi`,
+    /// `mx models open-code` and `default_harness = "Free-Pi"` reach the entry
+    /// `mx install free-pi` already accepts. A custom entry keeps its own
+    /// identity: `[harnesses.codex_fast]` is not collapsed into `codex`. A
+    /// harness disabled in config is treated as absent everywhere: spawn,
+    /// restart, `mx models` and `mx doctor`.
     pub(crate) fn harness(&self, name: &str) -> Option<&Harness> {
-        self.harnesses.iter().find(|h| h.name == name && h.enabled)
+        let canonical = crate::harness::from_name(name).spec.name;
+        self.harnesses
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                if canonical.is_empty() {
+                    None
+                } else {
+                    self.harnesses.iter().find(|h| h.name == canonical)
+                }
+            })
+            .filter(|h| h.enabled)
     }
 
     /// Every harness a user can pick, in config order. The new-worker form

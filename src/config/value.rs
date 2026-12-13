@@ -61,8 +61,28 @@ fn unescape(s: &str) -> String {
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
             Some('r') => out.push('\r'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
             // `\"` and `\\` push the escaped character itself.
             Some(escaped @ ('"' | '\\')) => out.push(escaped),
+            // `toml_string` writes every other control character as `\uXXXX`;
+            // without this arm a config `mx init` wrote read back with a
+            // literal backslash-u sequence. Anything that is not four hex
+            // digits stays literal, as before.
+            Some('u') => {
+                let digits: String = chars.by_ref().take(4).collect();
+                match u32::from_str_radix(&digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|_| digits.len() == 4)
+                {
+                    Some(c) => out.push(c),
+                    None => {
+                        out.push_str("\\u");
+                        out.push_str(&digits);
+                    }
+                }
+            }
             Some(other) => {
                 out.push('\\');
                 out.push(other);
