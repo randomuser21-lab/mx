@@ -169,3 +169,31 @@ fn an_old_result_line_without_an_artifact_reads_back_identically() {
         "an absent artifact was fabricated: {out}"
     );
 }
+
+/// `--files` carries paths, so it takes the same shape as `--artifact`:
+/// comma-separated, repeatable, and `--files=a`. It used to overwrite instead of
+/// accumulate, so `--files a --files b` silently kept only `b`.
+#[test]
+fn submit_result_files_accepts_every_path_spelling() {
+    let p = Project::new("files-spellings");
+    write_config(&p.dir);
+    spawn_one(&p, "writer");
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "submit-result",
+        "writer",
+        "--summary",
+        "touch three files",
+        "--files",
+        "a.rs,b.rs",
+        "--files",
+        "c.rs",
+        "--files=d.rs",
+    ]);
+    assert!(ok, "{err}");
+    let text = fs::read_to_string(p.dir.join("sandbox/writer/OUTBOX.jsonl")).unwrap();
+    let line = text.trim_end();
+    for expected in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+        assert!(line.contains(expected), "{expected} missing from {line}");
+    }
+}

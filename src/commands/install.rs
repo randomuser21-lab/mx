@@ -130,7 +130,12 @@ pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
     Ok(0)
 }
 
-pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> i32 {
+/// Every path `mx config` can resolve without parsing a file, plus the state
+/// mode. Split out because it is also printed when the config will not parse:
+/// the reader still needs to know which file to fix, and the state directory is
+/// the one path the old page never printed (`mx log`, `mx objective` and the
+/// brief all point into it).
+pub(crate) fn print_config_header(root: &Path) {
     println!(
         "project root  {}",
         util::display_safe(&root.display().to_string(), false)
@@ -151,12 +156,23 @@ pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> i32 {
             "global (default)"
         }
     );
+    println!(
+        "state dir     {}",
+        util::display_safe(
+            &util::project_state_dir(root).display().to_string(),
+            false
+        )
+    );
     if let Some(ignored) = util::ignored_local_project_config_path(root) {
         println!(
             "ignored       {} (exists but ignored in global mode; set MX_STATE_MODE=local to use it)",
             util::display_safe(&ignored.display().to_string(), false)
         );
     }
+}
+
+pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> i32 {
+    print_config_header(root);
     // Harness names, labels and commands come from config, so a file with
     // escapes must not reach the terminal verbatim.
     println!(

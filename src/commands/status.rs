@@ -24,6 +24,14 @@ use crate::registry::SETTABLE_STATUSES;
 pub(crate) const STATUS_USAGE: &str = "usage: mx worker status NAME (read) | mx worker status NAME STATE (write) | inside a worker: mx worker status [STATE]";
 
 const USAGE: &str = "usage: mx worker submit-result [--ok|--fail|--error] [--summary TEXT] [--files A,B] [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]";
+
+/// Append one `--files` value: a comma list, repeatable, so `--files a,b` and
+/// `--files a --files b` and `--files=a` all mean the same three-or-two paths.
+fn push_files(files: &mut Vec<String>, value: &str) {
+    for path in value.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+        files.push(path.to_string());
+    }
+}
 /// Print one worker's state, its harness, and — when something is wrong — the
 /// liveness the record already carries. Refreshing that one record first is
 /// what makes the line true in a fresh process instead of `unknown`.
@@ -299,14 +307,16 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             "--summary" => {
                 summary = Some(cursor.flag_value("--summary needs text")?.clone());
             }
+            // `--files` carries paths, so it takes the shape `--artifact`
+            // already has: repeatable, `--files=a`, and a comma list in one
+            // value. Two path flags that disagreed about how to carry several
+            // paths was a trap: a repeat silently dropped the earlier value.
             "--files" => {
                 let value = cursor.flag_value("--files needs a list")?;
-                files = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|f| !f.is_empty())
-                    .map(std::string::ToString::to_string)
-                    .collect();
+                push_files(&mut files, value);
+            }
+            other if other.starts_with("--files=") => {
+                push_files(&mut files, &other["--files=".len()..]);
             }
             "--blocked" => {
                 blocked = Some(cursor.flag_value("--blocked needs text")?.clone());

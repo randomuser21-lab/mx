@@ -26,3 +26,24 @@ fn history_records_calls_exits_and_errors() {
     assert!(ok);
     assert!(path.contains("state-home"), "{path}");
 }
+
+/// `--path` is the one form that needs no file, so it must answer before the
+/// existence check: it used to be the only form that failed in a project that
+/// was never initialised, while `mx history --path` printed a path that did not
+/// exist yet. The two pages state the same contract.
+#[test]
+fn log_path_answers_before_the_log_exists() {
+    let p = Project::new("log-path");
+    // Deliberately no write_config: this is a project with no state directory
+    // at all, the case where `log --path` used to be the only form that failed.
+    assert!(!p.dir.join(".mx").exists(), "fixture must start uninitialised");
+    let (ok, out, err) = p.run(&["log", "--path"]);
+    assert!(ok, "{err}");
+    assert!(out.trim_end().ends_with("mx.log"), "{out}");
+    // The read itself still says there is nothing to read, and no longer calls
+    // the *directory* "no log".
+    let (ok, _, err) = p.run(&["log"]);
+    assert!(!ok);
+    assert!(err.contains("no log yet"), "{err}");
+    assert!(err.contains("mx.log") || err.contains("state"), "{err}");
+}

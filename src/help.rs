@@ -646,13 +646,17 @@ Afterwards:
 pub(crate) const WORKER_LIST_HELP: &str = r"mx worker list — list workers in this project
 
 Usage:
-  mx worker list [--json] [--objective|-O NAME]
+  mx worker list [--json] [--name|-n NAME] [--objective|-O NAME]
 
 Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
 has_outbox, objective, model, health, idle and last_output_secs.
---objective, -O NAME keeps only the workers of that team.
+--name, -n NAME keeps only that worker, and says so when no record carries the
+name instead of printing an empty table: it is the one-record read, so
+`mx worker list --name NAME` answers what `mx worker status NAME` reads.
+--objective, -O NAME keeps only the workers of that team; a filter that matches
+nothing says which filter matched nothing.
 
 health is `ok`, `stalled` (the pane is alive but its harness has not written
 for three minutes), `error` (the pane's tail names a cause that will not
@@ -833,8 +837,9 @@ the call could only queue the report in the status channel, the output says
 session, so use `mx worker kill NAME`.
 
 Inside a worker a one-word argument is the self-write shorthand, so a worker
-literally named `done` cannot be read as `mx worker status done`: use
-`mx worker list --json` for that one.
+literally named `done` cannot be read as `mx worker status done`: the read half
+of this verb is a convenience, and `mx worker list --name NAME` (with or without
+`--json`) is the same answer with a filter that has no arity ambiguity.
 ";
 
 pub(crate) const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — record a result and set the status
@@ -863,7 +868,8 @@ Options:
                        and --fail=true|false are accepted too (only true or
                        false, any case; --fail=false means the work succeeded)
   --summary TEXT       what you did, in one line
-  --files PATHS        files you changed, comma-separated
+  --files PATHS        files you changed: comma-separated, repeatable, or
+                       --files=PATHS — the same shape as --artifact
   --blocked TEXT       what stopped you, if anything
   --artifact PATH      pass the path of the long report here (repeatable), or
                        --artifact=PATH; the line stays one short record. The

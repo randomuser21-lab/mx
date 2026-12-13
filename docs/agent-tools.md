@@ -143,14 +143,19 @@ exit status is 0.
 ## mx worker list
 
 ```
-mx worker list [--json] [--objective|-O NAME]
+mx worker list [--json] [--name|-n NAME] [--objective|-O NAME]
 ```
 
 Without `--json`: one line per worker, `NAME HARNESS STATUS AGE TASK`. With
 `--json`: one array with every field per worker — `name`, `harness`, `task`,
 `dir`, `session`, `created`, `updated`, `status`, `orchestrator`, `parent`,
 `depth`, `socket`, `has_outbox`, `objective`, `model`, `health`, `idle` and
-`last_output_secs`. `--objective` keeps only the workers of that team.
+`last_output_secs`. `--objective` keeps only the workers of that team;
+`--name` keeps only that worker and is the one-record read (the same answer as
+`mx worker status NAME`, with a filter that has no arity ambiguity).
+The three empty answers stay distinct: `No workers yet` for an empty project,
+`No worker matches --objective X` for a filter that matched nothing, and an
+`unknown worker` error for a name no record carries.
 
 Statuses are refreshed against tmux before printing, so `status` and `health`
 describe the pane now and not what was last written. `health` is `ok`,
@@ -173,8 +178,8 @@ walks that many parent hops down — `1` (the default) is the direct children,
 
 Inside a worker, naming a worker outside its own subtree is refused, with the
 names that are in range; a caller with no resolvable identity at all is an
-error. Without `--json` the output is `NAME STATUS SESSION`, one line per child,
-or `No children.`
+error. Without `--json` the output is the same table as `mx worker list`
+(`NAME HARNESS STATUS AGE TASK`), or `No children.`
 
 ## mx worker wait
 
@@ -371,7 +376,8 @@ The new status is affirmed (`NAME STATE`) only once the persisted record carries
 it: when the call could only queue the report in the worker's status channel,
 the line says `queued` until the host merge lands. Inside a worker a one-word
 argument is the self-write shorthand, so a worker literally named `done` cannot
-be read with `mx worker status done` — use `mx worker list --json` for that one.
+be read with `mx worker status done` — use `mx worker list --name done` (or
+`--json`) for that one.
 
 ## mx worker submit-result
 

@@ -17,6 +17,10 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
     // (the `ArgCursor` payload rule), not also the json flag.
     let mut json = false;
     let mut objective = None;
+    // `--name` is the one-record read: it is what `mx worker status NAME`
+    // answers, so the read half of `status` has a replacement that also takes
+    // `--json`. One listing, one filter set.
+    let mut only: Option<String> = None;
     let mut cursor = ArgCursor::new(args);
     while let Some(arg) = cursor.next() {
         match arg {
@@ -24,11 +28,14 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
             "--objective" | "-O" => {
                 objective = Some(cursor.flag_value("--objective needs a name")?.clone());
             }
+            "--name" | "-n" => {
+                only = Some(cursor.flag_value("--name needs a worker name")?.clone());
+            }
             other => {
                 return Err(unknown_option(
                     "list",
                     other,
-                    "usage: mx worker list [--json] [--objective NAME]",
+                    "usage: mx worker list [--json] [--name NAME] [--objective NAME]",
                 ))
             }
         }
@@ -37,6 +44,9 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
     if let Some(name) = objective.as_deref() {
         let slug = crate::objective::slug(name);
         workers.retain(|w| *w.objective == slug);
+    }
+    if let Some(name) = only.as_deref() {
+        workers.retain(|w| *w.name == *name);
     }
     // run() already loaded and validated the config; thread it in instead of
     // loading a second time. A hard config error already aborted before we get
@@ -60,17 +70,43 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
         return Ok(0);
     }
     if workers.is_empty() {
+        // Three different empty answers, because they mean three different
+        // things. A filter that matched nothing used to print "No workers yet"
+        // while five were running, and pointed at `spawn` instead of the typo.
+        if let Some(name) = only.as_deref() {
+            return Err(format!(
+                "unknown worker `{}`\n\n  `mx worker list` shows the workers that exist",
+                util::display_safe(name, false)
+            ));
+        }
+        if let Some(name) = objective.as_deref() {
+            println!(
+                "No worker matches --objective `{}`.",
+                util::display_safe(name, false)
+            );
+            return Ok(0);
+        }
         println!("No workers yet. Start one with `mx spawn --name auth --task \"...\"`.");
         return Ok(0);
     }
+    print_worker_table(&workers);
+    Ok(0)
+}
+
+/// The one row shape every worker listing renders. `list` and `children` used
+/// to print the same records in two different layouts (five columns, three
+/// columns), so a reader had to re-learn the table between two commands that
+/// answer about the same set, and `children` dropped the harness, the age and
+/// the task for no reason. Status is rendered once, here: `status_label`
+/// already surfaces an idle worker as `waiting`, and the `(idle)` suffix tells
+/// a human the wait is derived, not reported.
+fn print_worker_table(workers: &[crate::registry::Worker]) {
     println!(
         "{:<22} {:<9} {:<20} {:<7} TASK",
         "NAME", "HARNESS", "STATUS", "AGE"
     );
-    for a in &workers {
+    for a in workers {
         let task = a.task.lines().next().unwrap_or("");
-        // `status_label` already surfaces an idle worker as `waiting`; the
-        // `(idle)` suffix tells a human the wait is derived, not reported.
         let status = if a.idle && &*a.status == "running" {
             format!("{} (idle)", a.status_label())
         } else {
@@ -85,7 +121,6 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
             shorten_path(&util::display_safe(task, false), 70)
         );
     }
-    Ok(0)
 }
 
 /// List the workers below a parent: the calling worker by default, or the one
@@ -227,13 +262,6 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
         println!("No children.");
         return Ok(0);
     }
-    for a in &children {
-        println!(
-            "{:<22} {:<9} {}",
-            util::display_safe(&a.name, false),
-            util::display_safe(a.status_label(), false),
-            util::display_safe(&a.session, false)
-        );
-    }
+    print_worker_table(&children);
     Ok(0)
 }

@@ -13,10 +13,20 @@ pub(crate) fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
     // Validate the tail before the missing-log answer, so a malformed
     // invocation (`mx log extra`, `--json --path`) is a usage error even
     // in a project that was never initialised.
-    parse_dump_args(args, "mx log")?;
+    let (_, _, only_path) = parse_dump_args(args, "mx log")?;
     let Some(path) = log::candidate(root) else {
+        // `--path` is the one form that needs no file, so it must answer
+        // before the existence check: it used to be the only form that failed,
+        // and it failed with a message naming the *directory* as "no log".
+        // `mx history --path` has always printed a path that does not exist
+        // yet, and the two pages state the same contract.
+        if only_path {
+            let path = util::project_state_dir(root).join("mx.log");
+            println!("{}", util::display_safe(&path.display().to_string(), false));
+            return Ok(0);
+        }
         return Err(format!(
-            "no log: {} does not exist (run mx init)",
+            "no log yet: {} was never created (mx init creates the state directory)",
             util::display_safe(&project_state_dir(root).display().to_string(), false)
         ));
     };

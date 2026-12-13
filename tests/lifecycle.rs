@@ -4262,3 +4262,71 @@ fn list_sweep_survives_a_truncated_row_and_still_reads_pane_dead() {
     let (_, json, _) = p.run_env(&["worker", "list", "--json"], &dead);
     assert!(json.contains("\"status\":\"exited\""), "{json}");
 }
+
+/// One record read lives in the listing now: `list --name` filters, and the
+/// three empty answers stay distinct — "no workers yet", "no worker matches
+/// --objective X" (which used to say "No workers yet" while five ran, and
+/// pointed at `spawn` instead of the typo), and "unknown worker" for a name.
+#[test]
+fn list_filters_and_says_which_filter_matched_nothing() {
+    let p = Project::new("list-name");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["log", "--path"]);
+    assert!(ok, "{err}");
+
+    // Empty project: the original line, and only for an empty project.
+    let (_, out, _) = p.run(&["worker", "list"]);
+    assert!(out.contains("No workers yet"), "{out}");
+    let (ok, _, err) = p.run(&["worker", "list", "--name", "ghost"]);
+    assert!(!ok, "an unknown name is a typo, not an empty list");
+    assert!(err.contains("unknown worker `ghost`"), "{err}");
+
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alpha", "--task", "x"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "beta", "--task", "y"]);
+    assert!(ok, "{err}");
+
+    // --name is the one-record read (the read half of `worker status`).
+    let (ok, out, err) = p.run(&["worker", "list", "--name", "alpha"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("alpha"), "{out}");
+    assert!(!out.contains("beta"), "{out}");
+    let (ok, out, err) = p.run(&["worker", "list", "--name", "alpha", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"name\":\"alpha\""), "{out}");
+    assert!(!out.contains("\"name\":\"beta\""), "{out}");
+
+    // A filter that matches nothing says so, and names the filter.
+    let (ok, out, err) = p.run(&["worker", "list", "--objective", "nope"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("No worker matches --objective `nope`"), "{out}");
+    assert!(!out.contains("No workers yet"), "{out}");
+}
+
+/// `mx config` is the page a reader opens to find out *which* file to fix, and
+/// the state directory is the path every other command points into (`mx log`,
+/// `mx objective`, the brief). It used to be missing, and the parse error used
+/// to be the end of the command instead of its answer.
+#[test]
+fn config_names_the_state_dir_and_survives_a_broken_config() {
+    let p = Project::new("config-broken");
+    write_config(&p.dir);
+    let (ok, out, err) = p.run(&["config"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("state dir"), "{out}");
+    assert!(out.contains("project file"), "{out}");
+
+    // A config the parser rejects: the paths still print, and the error stays
+    // the one sanitized stderr line every command emits.
+    // An unterminated value: the parser cannot load this file at all.
+    fs::write(
+        p.dir.join(".mx/config.toml"),
+        "[general]\nsession_prefix = \"mx-\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&["config"]);
+    assert!(!ok, "a broken config must not read as healthy");
+    assert!(out.contains("project file"), "{out}");
+    assert!(out.contains("state dir"), "{out}");
+    assert_eq!(err.lines().count(), 1, "one error is one line: {err:?}");
+}

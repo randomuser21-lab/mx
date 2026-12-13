@@ -140,14 +140,20 @@ pub(crate) const VERBS: &[Verb] = &[
         aliases: &["worker ls", "list", "ls"],
         top_level_aliases: &["list", "ls"],
         hidden_aliases: &["worker ls"],
-        flags: &[flag("--json", false), flag("--objective", true), flag("-O", true)],
+        flags: &[
+            flag("--json", false),
+            flag("--name", true),
+            flag("-n", true),
+            flag("--objective", true),
+            flag("-O", true),
+        ],
         takes_free_text: false,
         fixed_positionals: 0,
         one_line: "list workers and their sessions",
         example: "mx worker list --json",
         usage: &[
             "worker   list workers (same as `mx worker list`)",
-            "worker list [--json] [--objective NAME]  list workers and their sessions",
+            "worker list [--json] [--name NAME] [--objective NAME]  list workers and their sessions",
         ],
         page: WORKER_LIST_HELP,
         in_index: true,
@@ -239,9 +245,13 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "worker send",
-        aliases: &["worker message", "message", "send"],
-        top_level_aliases: &["send", "message"],
-        hidden_aliases: &["worker message", "message"],
+        // `mx send` and `mx message` were two more spellings of a verb nothing
+        // in the help pages, the brief or the docs ever named: a user who typed
+        // them was guessing, and every guess kept a third word alive in the
+        // redaction table and the alias paragraph.
+        aliases: &[],
+        top_level_aliases: &[],
+        hidden_aliases: &[],
         flags: &[],
         takes_free_text: true,
         fixed_positionals: 1,

@@ -10,7 +10,7 @@ use crate::commands::{
     cmd_doctor, cmd_feedback, cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
     cmd_lock, cmd_log, cmd_messages, cmd_models, cmd_objective, cmd_open,
     cmd_prune, cmd_restart, cmd_restore, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
-    cmd_submit_result, cmd_wait,
+    cmd_submit_result, cmd_wait, print_config_header,
 };
 use crate::config::{self, Config};
 use crate::dashboard::run_tui;
@@ -127,6 +127,25 @@ fn dispatch_before_config(
             reject_extra_args(&rest[1..], "mx init")?;
             Ok(Some(cmd_init(root)?))
         }
+        // `mx config` answers for a config that will not load: it is the page a
+        // reader opens to find out *which* file is broken, and the parse error
+        // used to be the end of the command instead of its answer.
+        "config" => {
+            reject_extra_args(&rest[1..], "mx config")?;
+            let cfg = match Config::load(root) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    // The paths are the answer to "which file do I fix", so they
+                    // print even when the parse fails; the parse error itself
+                    // stays the one sanitized stderr line every command emits.
+                    print_config_header(root);
+                    println!();
+                    println!("  fix the file above, or run `mx init` to rewrite the project file");
+                    return Err(e);
+                }
+            };
+            Ok(Some(cmd_config(root, &cfg)))
+        }
         // The log is what you read when the config is the broken thing, so it
         // must answer before Config::load can fail.
         "log" | "logs" => Ok(Some(cmd_log(root, &rest[1..])?)),
@@ -213,10 +232,6 @@ fn dispatch_after_config(
         "restore" => {
             reject_extra_args(tail, "mx restore")?;
             cmd_restore(&root, &cfg)
-        }
-        "config" => {
-            reject_extra_args(tail, "mx config")?;
-            Ok(cmd_config(&root, &cfg))
         }
         "models" => cmd_models(&cfg, tail),
         // The objective document is shared state behind plain CLI verbs.

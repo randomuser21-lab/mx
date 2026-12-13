@@ -24,7 +24,7 @@ pub(crate) use capture::cmd_capture;
 pub(crate) use channel::{cmd_broadcast, cmd_inbox, cmd_messages};
 pub(crate) use doctor::cmd_doctor;
 pub(crate) use feedback::cmd_feedback;
-pub(crate) use install::{cmd_config, cmd_init, cmd_install};
+pub(crate) use install::{cmd_config, cmd_init, cmd_install, print_config_header};
 pub(crate) use lifecycle::{
     cmd_back, cmd_kill, cmd_open, cmd_prune, cmd_restart, cmd_restore, cmd_send, cmd_wait,
 };

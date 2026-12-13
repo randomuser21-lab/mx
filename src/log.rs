@@ -265,6 +265,9 @@ pub(crate) fn redact_argv(args: &[String]) -> String {
     let verb = args.get(cmd_at).map_or("", String::as_str);
     let sub = args.get(cmd_at + 1).map_or("", String::as_str);
     let mode = match (verb, sub) {
+        // The `mx send` / `mx message` spellings are gone; a line written
+        // before that (an old script, an old log) still carries the message,
+        // so the redaction rule keeps reading them.
         ("send" | "message", _) | ("worker", "send" | "message") => PositionalMode::Send,
         ("worker", "broadcast") | ("broadcast", _) => PositionalMode::Broadcast,
         ("spawn" | "new" | "start", _) | ("worker", "spawn" | "new" | "start") => {

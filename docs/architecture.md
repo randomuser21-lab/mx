@@ -509,8 +509,10 @@ after the move to per-project servers.
 
 A worker that cannot write its own record reports through a status channel,
 which the host merges into the record (`src/registry/status.rs`). Control of a
-worker is CLI-only: `mx worker spawn`, `mx list`, `mx worker wait`, `mx worker
-inbox`, `mx messages`, `mx worker submit-result`.
+worker is CLI-only: `mx worker spawn`, `mx worker list`, `mx worker wait`, `mx worker
+inbox`, `mx worker messages`, `mx worker submit-result`. Each verb has one
+spelling: `mx send` and `mx message` are gone, and `mx list --name NAME` is the
+one-record read.
 
 ## Testing
 

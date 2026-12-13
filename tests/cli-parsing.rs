@@ -414,3 +414,22 @@ fn feedback_answers_with_a_broken_config() {
     assert!(!ok, "a broken config must still stop the commands that need it");
     assert!(err.contains("config.toml"), "{err}");
 }
+
+/// `mx send` and `mx message` were two spellings of `mx worker send` that no
+/// page, brief or doc ever named: three words for one verb, and the extra two
+/// were guesses. The canonical spelling still runs (and still errors on its
+/// usage, which proves the verb was reached and not the dispatcher).
+#[test]
+fn the_retired_send_spellings_are_gone() {
+    let p = Project::new("cli-parsing-send-aliases");
+    for spelling in ["send", "message"] {
+        let (ok, out, err) = p.run(&[spelling, "worker", "hello"]);
+        assert!(!ok, "`mx {spelling}` must not run");
+        assert!(err.contains("unknown command"), "{spelling}: {err}");
+        assert!(!out.contains("hello"), "{spelling}: {out}");
+    }
+    // The verb itself is unchanged: it asks for its two arguments.
+    let (ok, _, err) = p.run(&["worker", "send"]);
+    assert!(!ok);
+    assert!(err.contains("mx send needs a worker name"), "{err}");
+}
