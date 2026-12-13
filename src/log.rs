@@ -190,7 +190,7 @@ const FREE_VALUE_OPTIONS: &[&str] = &[
 /// whole. (`-t` is deliberately absent: a task for `spawn`, a timeout for
 /// `wait`.) Free-value options above take precedence over this list.
 const VALUE_OPTIONS: &[&str] = &[
-    "--name", "-n", "--harness", "-H", "--dir", "-d", "--mx-tools", "--objective", "-O",
+    "--name", "-n", "--harness", "-H", "--dir", "-d", "--objective", "-O",
     "--model", "-m", "--approve-timeout", "--since", "--parent", "--timeout", "--lines",
     "--file", "--max-in-flight", "--memory-budget", "--stream-timeout", "--worker",
     "--limit", "--before", "--depth", "-D", "--slots", "--ttl", "--owner", "--wait",

@@ -40,7 +40,7 @@ mod tests {
             text.contains("mx orchestrator-skill"),
             "the CLI must be named"
         );
-        assert!(text.contains("wait_workers"));
+        assert!(text.contains("mx worker wait"));
         assert!(text.contains("references/supervision-checklist.md"));
     }
 

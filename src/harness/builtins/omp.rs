@@ -83,14 +83,12 @@ mod tests {
     fn omp_spawn_plan_isolates_the_session_directory() {
         use crate::harness::ctx::HarnessDriver as _;
         let root = crate::util::TempRoot::new("omp-plan");
-        let policy = crate::policy::ToolPolicy::all();
         let ctx = HarnessCtx {
             worker: "w",
             parent: "p",
             root: root.path(),
             dir: root.path(),
             socket: "mx",
-            policy: &policy,
             session: "mx-w",
             resume: false,
             fresh: false,

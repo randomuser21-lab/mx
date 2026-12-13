@@ -32,7 +32,6 @@ pub(crate) fn scrub_worker_env(command: &mut Command) {
         "MX_PARENT",
         "MX_PROJECT",
         "MX_TMUX_SOCKET",
-        "MX_TOOLS",
         "MX_WORKER",
         "TMUX",
         "TMUX_PANE",
@@ -960,39 +959,6 @@ pub(crate) fn respawn_commands(log: &str) -> Vec<String> {
         .collect()
 }
 
-/// Feed one JSON-RPC line to `mx mcp` and return its response.
-pub(crate) fn mcp_call(p: &Project, envs: &[(&str, &str)], request: &str) -> String {
-    use std::io::Write;
-    let path = format!(
-        "{}:{}",
-        p.dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut command = Command::new(mx());
-    command
-        .args(["mcp", "--root", p.dir.to_str().unwrap()])
-        .current_dir(&p.dir)
-        .env("PATH", path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped());
-    scrub_worker_env(&mut command);
-    command.env("MX_STATE_MODE", "local");
-    command.env("MX_STATE_HOME", p.dir.join("state-home"));
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    let mut child = command.spawn().unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(request.as_bytes())
-        .unwrap();
-    drop(child.stdin.take());
-    let out = child.wait_with_output().unwrap();
-    String::from_utf8_lossy(&out.stdout).to_string()
-}
-
 /// Encode a string as a JSON string literal, escaping control bytes the way
 /// `registry::to_json` does, so a record fixture can carry the OSC and BEL
 /// sequences a hostile harness would write.
@@ -1046,7 +1012,7 @@ pub(crate) fn write_record(
 ) {
     fs::create_dir_all(dir.join(".mx/workers")).unwrap();
     let record = format!(
-        "{{\"name\":{},\"harness\":{},\"task\":{},\"dir\":{},\"session\":{},\"created\":1,\"updated\":1,\"status\":{},\"orchestrator\":\"\",\"parent\":{},\"depth\":0,\"socket\":\"\",\"mx_tools\":null}}",
+        "{{\"name\":{},\"harness\":{},\"task\":{},\"dir\":{},\"session\":{},\"created\":1,\"updated\":1,\"status\":{},\"orchestrator\":\"\",\"parent\":{},\"depth\":0,\"socket\":\"\"}}",
         json_lit(name),
         json_lit(harness),
         json_lit(task),

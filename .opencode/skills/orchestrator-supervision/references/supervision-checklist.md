@@ -17,7 +17,7 @@ every worker's context.
       workers might edit the same file.
 - [ ] Which harness fits the difficulty? Reserve the strongest one for planning
       and hard implementation; use a cheaper one for triage and summaries.
-- [ ] Which tool policy is the narrowest that still lets it finish?
+- [ ] Which directory and harness does it need, and no more?
 - [ ] If several workers share a goal, is the objective document written already?
 
 ## Delegation quality
@@ -27,10 +27,10 @@ every worker's context.
 - Prefer two or three lead workers over a flat fan-out of eight. Leads can spawn
       their own children (up to `general.max_depth`, default 4); a child inherits
       its parent's policy and can only be narrowed.
-- Start a wave with `spawn_team` when the members are known up front: validation
+- Start a wave with `mx worker spawn-team` when the members are known up front: validation
       is all-or-nothing before any session is created. A `failed` entry is safe to
       retry on its own.
-- Broadcast with `message_objective` when every member must receive the same
+- Broadcast with `mx worker broadcast` when every member must receive the same
       correction; the caller and its ancestors are never targets.
 
 ## While workers run
@@ -38,10 +38,10 @@ every worker's context.
 - `wait_workers` with names or an `objective` / `parent` selector is the only
       blocking primitive. A scoped wait ignores the idle-settle rule because a
       silent worker in a wave is usually still thinking.
-- Read results from `read_worker` with `inbox: true`; the cursor is per reader
+- Read results with `mx worker inbox`; the cursor is per reader
       and at-least-once, so a crash between delivery and commit replays a line
       instead of losing it. `messages: true` does the same for messages you sent.
-- `message_worker` is a live correction; it also marks the worker `running`.
+- `mx worker send` is a live correction; it also marks the worker `running`.
       Send it early rather than waiting for a full timeout.
 - Check the dashboard tree (`mx worker list --json`) for unexpected depth or
       duplicate roles; kill a redundant worker with `mx worker kill NAME`.
@@ -61,19 +61,19 @@ every worker's context.
 
 ## Failure recovery
 
-- `spawn_team` partial failure: retry only `failed` members; do not respawn the
+- `mx worker spawn-team` partial failure: retry only `failed` members; do not respawn the
       whole team.
-- Stuck or wrong-direction worker: `message_worker` first, `mx worker restart`
+- Stuck or wrong-direction worker: `mx worker send` first, `mx worker restart`
       second, `mx worker kill NAME` last.
 - Sandbox or policy refused an operation: the worker reports it through
       `mx worker submit-result --fail` or `mx worker status error`; widen only by
       respawning from a parent that is allowed to grant it.
-- Broken harness, missing capability or confusing tool: call `report_feedback`
+- Broken harness, missing capability or confusing tool: run `mx feedback report`
       with the task, files, exact error and attempts. It works under any policy.
 
 ## Anti-patterns
 
-- Polling `list_workers` in a loop instead of waiting.
+- Polling `mx worker list` in a loop instead of waiting.
 - One worker with six unrelated responsibilities.
 - A flat swarm of 20 workers when three leads would do.
 - Rewriting the objective after the team has started.

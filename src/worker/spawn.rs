@@ -93,11 +93,6 @@ pub(crate) fn spawn_with_existing(
     // tracking and resume for every alias.
     let kind = crate::harness::from_name(&harness.name);
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, request, name, existing)?;
-    // No tool policy is derived from the request any more. The type survives
-    // in `build_brief`, `HarnessCtx`, `build_envs` and `build_record`, whose
-    // signatures belong to the config/harness zones; the record therefore
-    // always carries `mx_tools: None`.
-    let mx_tools = crate::policy::ToolPolicy::all();
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
     // A missing objective document is not a spawn failure (the brief says
     // so and the record still carries the slug), but the caller must hear
@@ -131,7 +126,6 @@ pub(crate) fn spawn_with_existing(
         root,
         &objective_slug,
         &objective_doc,
-        &mx_tools,
         &machine,
     );
 
@@ -184,7 +178,6 @@ pub(crate) fn spawn_with_existing(
         root,
         dir: &dir,
         socket: &tmux.socket,
-        policy: &mx_tools,
         session: &session,
         resume: request.resume,
         fresh: request.fresh,
@@ -229,7 +222,6 @@ pub(crate) fn spawn_with_existing(
         depth,
         &brief_text,
         &tmux.socket,
-        &mx_tools,
     );
     let now = crate::util::now_secs();
     let agent = build_record(

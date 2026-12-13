@@ -2,7 +2,6 @@
 //! capability enums, plus the [`HarnessDriver`] trait itself.
 
 use super::builtins::builtin_names;
-use crate::policy::ToolPolicy;
 use std::path::{Path, PathBuf};
 
 /// Everything a driver may read about the worker it is wiring. Borrowed: a
@@ -21,7 +20,6 @@ pub(crate) struct HarnessCtx<'a> {
     /// environment inheritance get it in argv so nested calls cannot drift to
     /// another server.
     pub socket: &'a str,
-    pub policy: &'a ToolPolicy,
     /// Durable tmux session name, used to isolate per-worker state.
     pub session: &'a str,
     pub resume: bool,

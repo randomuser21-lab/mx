@@ -206,7 +206,7 @@ impl Caller {
     /// conversion: a pane worker as-is, or a no-tty claimed name a record
     /// backs as `Worker { via: EnvFallback }`. `resolve_caller` never
     /// returns the `EnvFallback` form directly; this conversion is where
-    /// it is made (policy and spawn-parent resolution).
+    /// it is made (spawn-parent resolution).
     pub(crate) fn resolved_worker(&self, root: &Path) -> Option<Caller> {
         match self {
             Caller::Worker { .. } => Some(self.clone()),
@@ -225,13 +225,6 @@ impl Caller {
         }
     }
 
-    /// True for the DEC-C unresolved case: no controlling tty and no env
-    /// claim. Such a caller is treated as the orchestrator, but never
-    /// silently (ID-04): mutations carry a warning.
-    pub(crate) fn is_unresolved_no_tty(&self) -> bool {
-        matches!(self, Caller::NoTty { env_name: None })
-    }
-
     /// The parent to record for a worker this caller spawns (single or
     /// team), as `SpawnRequest.parent`'s `Some(..)` value: the resolved
     /// caller's own name, or `""` for an explicit root. The environment
@@ -245,16 +238,16 @@ impl Caller {
             Caller::Worker { .. } => unreachable!("a pane worker always resolves to itself"),
             Caller::Orchestrator | Caller::NoTty { env_name: None } => Ok(String::new()),
             Caller::PaneWithoutRecord { tty, session } if session.is_empty() => Err(format!(
-                "cannot spawn: this process's tmux pane could not be identified (tmux enumeration failed, tty `{}`); it is restricted to no tools",
+                "cannot spawn: this process's tmux pane could not be identified (tmux enumeration failed, tty `{}`); it cannot spawn a worker",
                 display_safe(tty, false)
             )),
             Caller::PaneWithoutRecord { tty, session } => Err(format!(
-                "cannot spawn: this process runs on tmux pane `{}` (tty `{}`) but no worker record exists for that session; it is restricted to no tools",
+                "cannot spawn: this process runs on tmux pane `{}` (tty `{}`) but no worker record exists for that session; it cannot spawn a worker",
                 display_safe(session, false),
                 display_safe(tty, false)
             )),
             Caller::NoTty { env_name: Some(name) } => Err(format!(
-                "cannot spawn: worker `{}` named by the environment has no worker record; it is restricted to no tools",
+                "cannot spawn: worker `{}` named by the environment has no worker record; it cannot spawn a worker",
                 display_safe(name, false)
             )),
         }
@@ -298,7 +291,7 @@ pub(crate) fn resolve_caller(root: &Path) -> Caller {
 
 /// Legacy claimed-name view of [`resolve_caller`], kept for consumers not
 /// yet migrated to `Caller` (the self-kill guard, message append): a pane
-/// worker or a no-tty claimed name, else `None`. New policy and lineage
+/// worker or a no-tty claimed name, else `None`. New lineage
 /// code must use `resolve_caller`: this wrapper cannot tell a pane without
 /// a record from the orchestrator.
 pub(crate) fn caller_identity(root: &Path) -> Option<String> {
@@ -329,7 +322,7 @@ enum PaneLookup {
 }
 
 /// Warn once per process that caller identity could not be resolved by
-/// enumeration. `resolve_caller` runs several times per command (policy
+/// enumeration. `resolve_caller` runs several times per command (lineage
 /// gate, then the command itself), so an unwarned failure would repeat.
 fn warn_enumeration_failed_once(reason: &str) {
     static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -337,7 +330,7 @@ fn warn_enumeration_failed_once(reason: &str) {
         crate::log::warning(
             "identity",
             &format!(
-                "cannot enumerate tmux panes to identify the caller ({}); restricted to no tools, never the orchestrator",
+                "cannot enumerate tmux panes to identify the caller ({}); it cannot spawn a worker and is never the orchestrator",
                 display_safe(reason, false)
             ),
         );
@@ -347,9 +340,9 @@ fn warn_enumeration_failed_once(reason: &str) {
 fn caller_from_pane_tty(root: &Path, tty: &str) -> PaneLookup {
     // Fast path: `MX_TMUX_SOCKET` only picks which server to ask; the caller is
     // matched by its controlling tty, never by the `TMUX_PANE` it exports. A
-    // restricted worker could otherwise read `list-panes -a`, point `TMUX_PANE`
-    // at a sibling's pane and borrow that sibling's identity - and so its
-    // policy. The controlling tty is the durable link a process cannot fake, so
+    // worker could otherwise read `list-panes -a`, point `TMUX_PANE` at a
+    // sibling's pane and borrow that sibling's identity. The controlling tty is
+    // the durable link a process cannot fake, so
     // a pane is trusted only when its tty is the caller's own. No match falls
     // through to the slow path below, but a match without a record is final:
     // the caller runs on a worker pane, so it is never the orchestrator.
@@ -687,7 +680,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
         std::fs::write(
             root.join(".mx/workers/lead.json"),
-            r#"{"name":"lead","harness":"omp","task":"x","dir":"/tmp","session":"mx-lead","created":1,"updated":1,"status":"running","orchestrator":"","parent":"","depth":0,"socket":"","mx_tools":null}"#,
+            r#"{"name":"lead","harness":"omp","task":"x","dir":"/tmp","session":"mx-lead","created":1,"updated":1,"status":"running","orchestrator":"","parent":"","depth":0,"socket":""}"#,
         )
         .unwrap();
 
@@ -825,8 +818,8 @@ mod tests {
         }
     }
 
-    /// A restricted worker must not borrow a sibling's identity (and so its
-    /// policy) by exporting the sibling's pane: `MX_TMUX_SOCKET` + `TMUX_PANE`
+    /// A worker must not borrow a sibling's identity by exporting the
+    /// sibling's pane: `MX_TMUX_SOCKET` + `TMUX_PANE`
     /// pointing at a pane whose tty is not the caller's own must not resolve.
     ///
     /// The fake `list-panes` reports a pane tty that differs from this test's
@@ -845,7 +838,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
         std::fs::write(
             root.join(".mx/workers/sibling.json"),
-            r#"{"name":"sibling","harness":"omp","task":"x","dir":"/tmp","session":"mx-sibling","created":1,"updated":1,"status":"running","orchestrator":"","parent":"","depth":0,"socket":"","mx_tools":null}"#,
+            r#"{"name":"sibling","harness":"omp","task":"x","dir":"/tmp","session":"mx-sibling","created":1,"updated":1,"status":"running","orchestrator":"","parent":"","depth":0,"socket":""}"#,
         )
         .unwrap();
 

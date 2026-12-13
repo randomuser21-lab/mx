@@ -10,7 +10,7 @@ use crate::commands::{
     cmd_doctor, cmd_feedback, cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
     cmd_lock, cmd_log, cmd_messages, cmd_models, cmd_objective, cmd_open,
     cmd_prune, cmd_restart, cmd_restore, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
-    cmd_submit_result, cmd_wait, enforce_objective_policy, enforce_worker_policy,
+    cmd_submit_result, cmd_wait,
 };
 use crate::config::{self, Config};
 use crate::dashboard::run_tui;
@@ -72,7 +72,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
         mut rest,
     } = extract_globals(args)?;
     // Legacy verb spellings route through the one `worker` arm, so each verb
-    // is parsed and policy-gated in exactly one place.
+    // is parsed in exactly one place.
     if let Some(sub) = rest.first().and_then(|c| surface::top_level_worker_alias(c)) {
         let mut normalized = vec!["worker".to_string(), sub.to_string()];
         normalized.extend_from_slice(&rest[1..]);
@@ -125,7 +125,6 @@ fn dispatch_before_config(
         }
         "init" => {
             reject_extra_args(&rest[1..], "mx init")?;
-            enforce_worker_policy(root, "init", &[])?;
             Ok(Some(cmd_init(root)?))
         }
         // The log is what you read when the config is the broken thing, so it
@@ -135,11 +134,8 @@ fn dispatch_before_config(
         // Config::load like the log does.
         "history" => Ok(Some(cmd_history(&rest[1..])?)),
         // Cross-project browser over the global store: needs no project
-        // config, so it answers before Config::load like history does. Gated
-        // like any worker verb: a restricted worker must not read the whole
-        // machine or attach to a foreign session through it.
+        // config, so it answers before Config::load like history does.
         "master" => {
-            enforce_worker_policy(root, "master", &rest[1..])?;
             // Strict tail: `master` takes options only, so a positional token is
             // a usage mistake. `master::run` names an unknown *option* itself
             // but ignores a bare word, which used to fall through to the
@@ -153,7 +149,6 @@ fn dispatch_before_config(
             Ok(Some(master::run(&rest[1..])?))
         }
         "install" => {
-            enforce_worker_policy(root, "install", &[])?;
             Ok(Some(cmd_install(root, &rest[1..])?))
         }
         // The playbook is baked into the binary, not read from the project:
@@ -213,7 +208,6 @@ fn dispatch_after_config(
         }
         "restore" => {
             reject_extra_args(tail, "mx restore")?;
-            enforce_worker_policy(&root, "restore", tail)?;
             cmd_restore(&root, &cfg)
         }
         "config" => {
@@ -221,38 +215,28 @@ fn dispatch_after_config(
             Ok(cmd_config(&root, &cfg))
         }
         "models" => cmd_models(&cfg, tail),
-        // The objective document is shared state: rewriting it mid-flight
-        // would move the goal under a team that already read it. It belongs
-        // to the orchestrator, so a restricted worker is refused outright
-        // instead of being mapped onto a tool it happens to hold.
+        // The objective document is shared state behind plain CLI verbs.
+        // With the tool allowlist gone there is no gate: the orchestrator and
+        // every worker share it.
         "objective" | "objectives" => {
-            enforce_objective_policy(&root, tail)?;
             cmd_objective(&root, tail)
         }
-        // The feedback box is a machine-wide safety valve, not a worker tool:
-        // even a restricted worker can report a broken harness.
+        // The feedback box is a machine-wide safety valve: any caller can
+        // report a broken harness, and only the orchestrator reads it back.
         "feedback" | "feedbacks" => cmd_feedback(&root, tail),
-        // Coordination, not a worker tool: a restricted worker may still take
-        // a lock, because the lock is what keeps two workers from colliding.
+        // Coordination: any worker may take a lock, because the lock is what
+        // keeps two workers from colliding.
         "lock" => cmd_lock(&root, tail),
         "worker" | "workers" => {
             // Help was already answered above: mx worker --help prints the
             // worker overview and mx worker spawn --help prints that
             // command's own options.
             let Some(sub) = tail.first() else {
-                enforce_worker_policy(&root, "list", &[])?;
                 return cmd_list(&root, &cfg, &[]);
             };
             let sub_args = &tail[1..];
-            // Validate the spelling before the policy gate: a typo used to be
-            // refused as "not part of the mx tool surface", which reads as a
-            // missing capability instead of a misspelled verb.
+            // Canonicalise the spelling: every alias runs the same verb.
             let canonical = surface::canonical_worker_sub(sub);
-            // Only a known verb reaches the gate: a typo must read as a typo,
-            // not as "this worker may not use that capability".
-            if canonical.is_some() {
-                enforce_worker_policy(&root, sub, sub_args)?;
-            }
             match canonical {
                 Some("list") => cmd_list(&root, &cfg, sub_args),
                 Some("children") => cmd_children(&root, &cfg, sub_args),
@@ -295,7 +279,6 @@ fn dispatch_after_config(
             // `mx back` attaches the caller to the orchestrator session. A
             // worker that can call it can take over the orchestrator's
             // terminal, so it is gated as the `navigate` capability.
-            enforce_worker_policy(&root, "back", tail)?;
             cmd_back(&cfg, &tmux, tail)
         }
         "orchestrator-prompt" | "prompt" => {

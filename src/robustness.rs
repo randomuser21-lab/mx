@@ -98,7 +98,7 @@ fn record_truncated_and_invalid_never_panics() {
         b"{\"name\":\"x\",\"session\":\"s\"",
         b"{\"name\": tru",
         b"{\"name\":\"x\",\"session\":\"s\",\"created\": -1}",
-        b"{\"name\":\"x\",\"session\":\"s\",\"mx_tools\": \"none\"}",
+        b"{\"name\":\"x\",\"session\":\"s\",\"future_field\": \"none\"}",
         b"{\"name\":\"x\",\"session\":\"s\"} trailing",
         b"not json at all",
         b"{\"name\":\"\\ud800\"}", // unpaired surrogate

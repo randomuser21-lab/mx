@@ -102,9 +102,8 @@ impl WaitOutcome {
     /// `name -> status_label` object, and the two verdict words. Purely
     /// additive beside `report`, whose text is unchanged. An optional
     /// already-built `next_action` object (raw JSON) is inserted verbatim
-    /// when `Some`; building it is the caller's job, because which command
-    /// may be suggested depends on the caller's policy, which this layer
-    /// does not know.
+    /// when `Some`; building it is the caller's job, because this layer does
+    /// not know which command the caller wants suggested.
     pub(crate) fn to_json_with(&self, next_action: Option<&str>) -> String {
         let list = |items: &[String]| {
             items

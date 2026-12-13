@@ -1,10 +1,11 @@
 //! The user-facing commands behind the dispatch in main.rs; the dispatch
 //! stays there and every command lands in a submodule here, so each file stays
-//! reviewable and the policy gates stay visible next to the commands they guard.
+//! reviewable.
 //!
 //! The submodules are private; the public surface is re-exported below so
 //! `crate::commands::X` keeps resolving to the same items it always did.
 
+mod caller;
 mod capture;
 mod channel;
 mod doctor;
@@ -16,7 +17,6 @@ mod lock;
 mod logcmd;
 mod models;
 mod objective;
-mod policy;
 mod spawn;
 mod status;
 
@@ -35,7 +35,6 @@ pub(crate) use lock::cmd_lock;
 pub(crate) use logcmd::{cmd_history, cmd_log};
 pub(crate) use models::{cmd_models, harness_models, resolve_harness};
 pub(crate) use objective::cmd_objective;
-pub(crate) use policy::{enforce_objective_policy, enforce_worker_policy};
 pub(crate) use spawn::{cmd_approve, cmd_deny, cmd_spawn, cmd_spawn_team};
 pub(crate) use status::{cmd_status, cmd_submit_result};
 
@@ -289,7 +288,7 @@ mod cli_tests {
         // Each pair must reach the command's own page: a generic index here
         // is what made agents read mx's source to find out which flags exist.
         let cases: &[(&[&str], &str)] = &[
-            (&["worker", "spawn", "--help"], "--mx-tools SPEC"),
+            (&["worker", "spawn", "--help"], "--approve-timeout SECS"),
             (&["worker", "list", "--help"], "has_outbox"),
             (&["worker", "inbox", "--help"], "--since CURSOR"),
             (&["worker", "--help"], "mx worker capture NAME"),
@@ -447,13 +446,13 @@ mod cli_tests {
         let err = cursor.flag_value("--name needs a value").unwrap_err();
         assert_eq!(err, "--name needs a value");
 
-        let args = strings(&["--mx-tools"]);
+        let args = strings(&["--approve-timeout"]);
         let mut cursor = ArgCursor::new(&args);
-        assert_eq!(cursor.next(), Some("--mx-tools"));
+        assert_eq!(cursor.next(), Some("--approve-timeout"));
         let err = cursor
-            .flag_value("--mx-tools needs `all`, `parent-only`, `none` or a list")
+            .flag_value("--approve-timeout needs seconds")
             .unwrap_err();
-        assert_eq!(err, "--mx-tools needs `all`, `parent-only`, `none` or a list");
+        assert_eq!(err, "--approve-timeout needs seconds");
     }
 
     /// CLI-01a: the token after a value flag is its value verbatim, even

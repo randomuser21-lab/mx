@@ -8,18 +8,11 @@ use std::path::Path;
 /// What a restart may replace. `None`/`false` keeps the recorded value.
 pub(crate) struct RestartOptions {
     pub fresh: bool,
-    /// Accepted for CLI compatibility and deliberately ignored: a restart
-    /// derives no tool policy from the request.
-    pub mx_tools: Option<String>,
     pub model: Option<String>,
 }
 
 pub(crate) fn restart(root: &Path, cfg: &Config, name: &str, fresh: bool) -> Result<Worker, String> {
-    let options = RestartOptions {
-        fresh,
-        mx_tools: None,
-        model: None,
-    };
+    let options = RestartOptions { fresh, model: None };
     restart_with(root, cfg, name, options)
 }
 
@@ -43,14 +36,7 @@ pub(crate) fn restart_with(
     name: &str,
     options: RestartOptions,
 ) -> Result<Worker, String> {
-    // `mx_tools` is accepted by the CLI and ignored, so no tool policy is
-    // derived from the request.
-    let RestartOptions {
-        fresh,
-        mx_tools,
-        model,
-    } = options;
-    let _ = mx_tools;
+    let RestartOptions { fresh, model } = options;
     let lock = crate::registry::lock(root)?;
     let original = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
     // SPEC-01 Restart column, judged BEFORE any session is killed (LC-02):
@@ -234,8 +220,6 @@ fn preflight_restart_launch(
         incarnation: None,
         orchestrator: Some(candidate.orchestrator.to_string()),
         parent: Some(candidate.parent.to_string()),
-        // The relaunch derives no tool policy from the request.
-        mx_tools: None,
         objective: candidate.objective.to_string(),
         model: candidate.model.to_string(),
         memory_mb: None,
@@ -244,8 +228,6 @@ fn preflight_restart_launch(
     };
     let task = request.task.trim().to_string();
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, &request, name, &others)?;
-    // No tool policy is derived from the request any more.
-    let mx_tools = crate::policy::ToolPolicy::all();
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
     // One `MachineVars` for the brief and the command it predicts: a
     // placeholder has a single source, so the two cannot expand differently.
@@ -261,7 +243,6 @@ fn preflight_restart_launch(
         root,
         &objective_slug,
         &objective_doc,
-        &mx_tools,
         &machine,
     );
     let plan = kind.driver.spawn_plan(&crate::harness::HarnessCtx {
@@ -270,7 +251,6 @@ fn preflight_restart_launch(
         root,
         dir: &dir,
         socket: &tmux.socket,
-        policy: &mx_tools,
         session: &session,
         resume: true,
         fresh,
@@ -308,7 +288,6 @@ fn preflight_restart_launch(
         depth,
         &brief_text,
         &tmux.socket,
-        &mx_tools,
     );
     Ok(())
 }
@@ -415,9 +394,6 @@ pub(crate) fn respawn_record(
             },
             orchestrator: Some(old.orchestrator.to_string()),
             parent: Some(old.parent.to_string()),
-            // The relaunch derives no tool policy from the request, and
-            // `None` leaves the record's own value alone.
-            mx_tools: None,
             objective: old.objective.to_string(),
             model: old.model.to_string(),
             memory_mb: None,

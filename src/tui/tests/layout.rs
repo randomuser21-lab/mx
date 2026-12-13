@@ -314,7 +314,7 @@ fn the_new_form_asks_for_four_fields_and_no_tool_policy() {
                 "the {label} field is missing at {width}x{height}: {all}"
             );
         }
-        for gone in ["mx tools", "mx-tools", "parent-only", "policy"] {
+        for gone in ["mx tools", "parent-only", "tool policy"] {
             assert!(
                 !all.contains(gone),
                 "the form still offers {gone:?} at {width}x{height}: {all}"

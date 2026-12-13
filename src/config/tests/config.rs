@@ -117,7 +117,7 @@ fn test_vars() -> Vars<'static> {
 #[test]
 fn brief_names_one_completion_protocol() {
     let vars = test_vars();
-    let text = brief(&vars, &crate::policy::ToolPolicy::all());
+    let text = brief(&vars);
     // One writer, one step: the outbox line and the status.
     assert!(
         text.contains("Finish with mx worker submit-result"),
@@ -134,16 +134,6 @@ fn brief_names_one_completion_protocol() {
     assert!(!text.contains("not-yet-implemented"), "{text}");
     // `killed` is not a writable state (`worker/status.rs` refuses it).
     assert!(!text.contains("paused|killed"), "{text}");
-    // A restricted worker still reads the one completion path, even though
-    // everything else in the report channel is narrowed away.
-    let restricted = brief(
-        &vars,
-        &crate::policy::ToolPolicy::parse("parent-only").unwrap(),
-    );
-    assert!(
-        restricted.contains("mx worker submit-result"),
-        "{restricted}"
-    );
     // The orchestrator half points at the same protocol.
     let notes = orchestrator_instructions();
     assert!(notes.contains("mx worker submit-result"), "{notes}");
@@ -156,7 +146,7 @@ fn brief_names_one_completion_protocol() {
 #[test]
 fn brief_and_instructions_name_the_cli_verbs() {
     let vars = test_vars();
-    let brief_text = brief(&vars, &crate::policy::ToolPolicy::all());
+    let brief_text = brief(&vars);
     let instructions = orchestrator_instructions();
     for command in [
         "mx worker spawn",
@@ -204,20 +194,20 @@ fn orchestrator_instructions_point_at_the_supervision_skill() {
 }
 
 #[test]
-fn supervision_skill_is_discoverable_and_names_real_tools() {
+fn supervision_skill_is_discoverable_and_names_real_verbs() {
     const SKILL: &str = include_str!("../../../.opencode/skills/orchestrator-supervision/SKILL.md");
     assert!(SKILL.starts_with("---\n"), "skill needs YAML frontmatter");
     assert!(
         SKILL.contains("description:"),
         "skills without a description are not advertised"
     );
-    for tool in [
-        "spawn_worker",
-        "wait_workers",
-        "read_worker",
-        "message_worker",
+    for verb in [
+        "mx worker spawn",
+        "mx worker wait",
+        "mx worker capture",
+        "mx worker send",
     ] {
-        assert!(SKILL.contains(tool), "skill omits the {tool} tool");
+        assert!(SKILL.contains(verb), "skill omits `{verb}`");
     }
     assert!(
         SKILL.contains("references/supervision-checklist.md"),

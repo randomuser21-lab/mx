@@ -221,7 +221,6 @@ fn every_builtin_receives_the_brief_through_its_channel() {
         !omp_cfg.build_command(&brief_vars(BRIEF)).contains(BRIEF),
         "omp argv must not duplicate the MX_BRIEF brief"
     );
-    let policy = crate::policy::ToolPolicy::all();
     let envs = crate::worker::build_envs(
         "w",
         "mx-w",
@@ -231,7 +230,6 @@ fn every_builtin_receives_the_brief_through_its_channel() {
         1,
         BRIEF,
         "mx",
-        &policy,
     );
     assert_eq!(
         envs.iter()
@@ -299,14 +297,12 @@ fn the_free_harnesses_and_opencode_report_a_login_file() {
 #[test]
 fn unharnessed_gets_a_private_session_directory_on_every_launch() {
     let root = crate::util::TempRoot::new("huh");
-    let policy = crate::policy::ToolPolicy::all();
     let ctx = HarnessCtx {
         worker: "w",
         parent: "p",
         root: root.path(),
         dir: root.path(),
         socket: "mx",
-        policy: &policy,
         session: "mx-w",
         resume: false,
         fresh: false,
@@ -358,14 +354,12 @@ fn every_builtin_is_fully_wired() {
         assert!(!h.command.trim().is_empty(), "{name} command");
 
         let root = crate::util::TempRoot::new("wire");
-        let policy = crate::policy::ToolPolicy::all();
         let base = HarnessCtx {
             worker: "w",
             parent: "p",
             root: root.path(),
             dir: root.path(),
             socket: "mx",
-            policy: &policy,
             session: "mx-w",
             resume: false,
             fresh: false,

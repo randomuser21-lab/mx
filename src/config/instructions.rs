@@ -128,15 +128,11 @@ pub(crate) fn capability_cli_lines() -> Vec<String> {
     lines
 }
 
-/// The complete canonical text for `policy`. The shell form is dropped for a
-/// worker whose policy closes `spawn_worker`: telling it to run
-/// `mx worker spawn` is advice the CLI gate refuses.
-pub(crate) fn capability_lines_for(policy: &crate::policy::ToolPolicy) -> Vec<String> {
+/// The complete canonical text.
+pub(crate) fn capability_lines_for() -> Vec<String> {
     let mut lines = vec![CAPABILITY_TITLE.to_string()];
     lines.extend(capability_rule_lines());
-    if policy.allows("spawn_worker") {
-        lines.extend(capability_cli_lines());
-    }
+    lines.extend(capability_cli_lines());
     lines
 }
 

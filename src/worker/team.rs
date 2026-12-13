@@ -5,14 +5,12 @@ use std::path::PathBuf;
 /// top-level entry in [`SPAWN_TEAM_ARGS`] is the other half of the schema;
 /// `team_spec_from_json` reads both lists from here so the two levels cannot
 /// drift apart.
-const SPAWN_TEAM_MEMBER_ARGS: &[&str] =
-    &["name", "task", "harness", "model", "memory_mb", "mx_tools"];
+const SPAWN_TEAM_MEMBER_ARGS: &[&str] = &["name", "task", "harness", "model", "memory_mb"];
 
 /// The fields a `spawn-team` specification may carry at the top level.
 const SPAWN_TEAM_ARGS: &[&str] = &[
     "objective",
     "directory",
-    "mx_tools",
     "harness",
     "max_in_flight",
     "memory_budget_mb",
@@ -251,7 +249,6 @@ pub(crate) struct TeamMember {
     pub name: String,
     pub task: String,
     pub harness: Option<String>,
-    pub mx_tools: Option<String>,
     pub model: Option<String>,
     /// Declared memory footprint in MB, used by the streaming budget. A
     /// member that declares none is assumed to cost an even share of the
@@ -264,7 +261,6 @@ pub(crate) struct TeamMember {
 pub(crate) struct TeamSpec {
     pub objective: String,
     pub directory: Option<PathBuf>,
-    pub mx_tools: Option<String>,
     /// Harness for every member that names none. A team usually runs one
     /// harness, and repeating it in twelve members is how a spec drifts.
     pub harness: Option<String>,
@@ -288,7 +284,6 @@ impl TeamSpec {
                 task: member.task,
                 dir: self.directory.clone(),
                 parent: parent.map(str::to_string),
-                mx_tools: narrow_to_team(member.mx_tools, self.mx_tools.as_deref()),
                 objective: self.objective.clone(),
                 model: member.model.unwrap_or_default(),
                 memory_mb: member.memory_mb,
@@ -298,38 +293,9 @@ impl TeamSpec {
     }
 }
 
-/// A member may narrow the team policy, never widen it: a member that names
-/// no policy inherits the team's, and one that names its own is intersected
-/// with the team's before it becomes a spawn request (coherence F3 — a team
-/// that restricted its members must not be escaped by a member declaring
-/// `all` for itself). A spec either side cannot parse is passed through
-/// untouched, so the per-member pre-flight still reports the typo against the
-/// worker that wrote it.
-fn narrow_to_team(member: Option<String>, team: Option<&str>) -> Option<String> {
-    // A member that names no policy inherits the team's.
-    let Some(member) = member else {
-        return team.map(str::to_string);
-    };
-    let Some(team) = team else {
-        return Some(member);
-    };
-    let (Ok(member_policy), Ok(team_policy)) = (
-        crate::policy::ToolPolicy::parse(&member),
-        crate::policy::ToolPolicy::parse(team),
-    ) else {
-        return Some(member);
-    };
-    // An already-narrower spelling is kept verbatim; anything wider is
-    // replaced by the intersection, in canonical spelling.
-    if member_policy.is_subset_of(&team_policy) {
-        return Some(member);
-    }
-    Some(member_policy.intersect(&team_policy).spec())
-}
-
 /// Read a team specification from the JSON shape both surfaces accept:
-/// `{"objective":…,"directory":…,"mx_tools":…,"workers":[…]}`
-/// where each worker is `{"name":…,"task":…,"harness":…,"mx_tools":…}`.
+/// `{"objective":…,"directory":…,"workers":[…]}`
+/// where each worker is `{"name":…,"task":…,"harness":…}`.
 /// Unknown fields are refused at both levels — a member error names
 /// `workers[i].field` — because this parser backs the CLI `spawn-team --file`
 /// surface, where a typo would otherwise vanish.
@@ -394,7 +360,6 @@ pub(crate) fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSp
             name: name.to_string(),
             task: task.to_string(),
             harness: optional("harness")?,
-            mx_tools: optional("mx_tools")?,
             model: optional("model")?,
             memory_mb,
         });
@@ -402,7 +367,6 @@ pub(crate) fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSp
     Ok(TeamSpec {
         objective: text("objective")?.unwrap_or_default(),
         directory: text("directory")?.map(PathBuf::from),
-        mx_tools: text("mx_tools")?,
         harness: text("harness")?,
         budget: StreamBudget::from_json(object)?,
         members,
@@ -428,59 +392,6 @@ mod tests {
                 settle_secs: 0,
             },
         )
-    }
-
-    /// Coherence F3: a member's `mx_tools` used to replace the team's, so a
-    /// member declaring `all` under a `parent-only` team ran unrestricted.
-    #[test]
-    fn a_member_policy_never_widens_the_team_policy() {
-        let member = |mx_tools: Option<&str>| TeamMember {
-            name: String::new(),
-            task: String::new(),
-            harness: None,
-            mx_tools: mx_tools.map(String::from),
-            model: None,
-            memory_mb: None,
-        };
-        let spec = |team_tools: Option<&str>, members: Vec<TeamMember>| TeamSpec {
-            objective: String::new(),
-            directory: None,
-            mx_tools: team_tools.map(String::from),
-            harness: None,
-            budget: StreamBudget::default(),
-            members,
-        };
-        let policies = |spec: TeamSpec| -> Vec<Option<String>> {
-            spec.requests(None, "pi").into_iter().map(|r| r.mx_tools).collect()
-        };
-        // A wider member policy is cut down to the team's.
-        assert_eq!(
-            policies(spec(Some("parent-only"), vec![member(Some("all"))])),
-            vec![Some("message_parent".to_string())]
-        );
-        // A member without a policy inherits the team's, unchanged.
-        assert_eq!(
-            policies(spec(Some("parent-only"), vec![member(None)])),
-            vec![Some("parent-only".to_string())]
-        );
-        // A narrower member policy is kept exactly as written.
-        assert_eq!(
-            policies(spec(
-                Some("message_parent,list_workers"),
-                vec![member(Some("list_workers"))]
-            )),
-            vec![Some("list_workers".to_string())]
-        );
-        // An unparseable spec is left for the pre-flight to report per worker.
-        assert_eq!(
-            policies(spec(Some("parent-only"), vec![member(Some("bogus"))])),
-            vec![Some("bogus".to_string())]
-        );
-        // No team policy: the member's own stands.
-        assert_eq!(
-            policies(spec(None, vec![member(Some("all"))])),
-            vec![Some("all".to_string())]
-        );
     }
 
     #[test]

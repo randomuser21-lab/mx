@@ -356,13 +356,13 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             )
         }
     };
-    // The completion channel is open to every policy, so it must not become a
-    // way to write another worker's record. A caller with a record may submit
-    // only its own result; the orchestrator has no record and may name one.
+    // The completion channel is always open, so it must not become a way to
+    // write another worker's record. A caller with a record may submit only
+    // its own result; the orchestrator has no record and may name one.
     match &caller {
         Caller::PaneWithoutRecord { session, .. } => {
             return Err(format!(
-                "this process runs on tmux pane `{}` but has no worker record; it is restricted to no tools and may not submit a result",
+                "this process runs on tmux pane `{}` but has no worker record; it may not submit a result",
                 util::display_safe(session, false)
             ));
         }
@@ -370,7 +370,7 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             let Some(agent) = resolved_agent.as_deref() else {
                 let claimed = caller.claimed_name().unwrap_or_default();
                 return Err(format!(
-                    "worker `{}` has no worker record and is restricted to no tools; it may not submit a result",
+                    "worker `{}` has no worker record; it may not submit a result",
                     util::display_safe(claimed, false)
                 ));
             };

@@ -2,7 +2,7 @@
 //! writes and reads. A channel read is bounded by the caller's subtree, and the
 //! inbox and messages surfaces share one body apart from their labels.
 
-use super::policy::{caller_name, env_agent};
+use super::caller::{caller_name, env_agent};
 use super::ArgCursor;
 use crate::inbox;
 use crate::log;

@@ -1623,7 +1623,7 @@ fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
         }
         std::fs::write(
             &record,
-            r#"{"name":"late","harness":"claude","task":"x","dir":"/tmp","session":"mx-late","created":1,"updated":1,"status":"waiting","orchestrator":"","parent":"","depth":0,"socket":"","mx_tools":null}"#,
+            r#"{"name":"late","harness":"claude","task":"x","dir":"/tmp","session":"mx-late","created":1,"updated":1,"status":"waiting","orchestrator":"","parent":"","depth":0,"socket":""}"#,
         )
         .unwrap();
     });
@@ -1715,43 +1715,26 @@ fn worker_children_returns_only_direct_children() {
     assert!(ok, "{err}");
 }
 
-/// MCP is gone, so a `--mx-tools` the CLI still accepts must not reach the
-/// launch (`MX_TOOLS` in the harness env) and must not become a record
-/// policy: the record keeps `mx_tools: null` and a restart keeps it that way.
-/// Control is CLI-only, so the flag no longer takes a command away either.
+/// Control is CLI-only: the launch exports the worker environment and the CLI
+/// answers for any worker, including after a restart.
 #[test]
-fn mx_tools_is_not_propagated_to_the_launch() {
-    let p = Project::new("policy-none");
+fn a_worker_drives_the_cli_before_and_after_a_restart() {
+    let p = Project::new("cli-only-worker");
     write_config(&p.dir);
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "spawn",
-        "--name",
-        "quiet",
-        "--task",
-        "x",
-        "--mx-tools",
-        "none",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "quiet", "--task", "x"]);
     assert!(ok, "{err}");
-    let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    assert!(json.contains("\"mx_tools\":null"), "{json}");
     let log = p.logged();
-    assert!(
-        !log.contains("MX_TOOLS"),
-        "the launch still carries an allowlist: {log}"
-    );
+    assert!(log.contains("MX_AGENT quiet"), "the launch names the worker: {log}");
+    assert!(log.contains("MX_WORKER quiet"), "{log}");
 
-    // The gone allowlist does not gate the CLI either.
     let env = [("MX_AGENT", "quiet")];
     let (ok, _, err) = p.run_env(&["worker", "list"], &env);
-    assert!(ok, "the CLI is not gated by a tool policy any more: {err}");
+    assert!(ok, "a worker may list: {err}");
 
     let (ok, _, err) = p.run(&["worker", "restart", "quiet"]);
     assert!(ok, "{err}");
-    let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    assert!(json.contains("\"mx_tools\":null"), "{json}");
-    assert!(!p.logged().contains("MX_TOOLS"), "{}", p.logged());
+    let (ok, _, err) = p.run_env(&["worker", "status", "done"], &env);
+    assert!(ok, "a worker may write its own status: {err}");
 }
 
 /// The launch wiring must pin the tmux socket for Claude (inside its generated
@@ -2794,27 +2777,15 @@ fn worker_status_name_reads_a_diagnosis() {
 }
 
 /// Reading a status is not writing one, and neither form is gated any more:
-/// MCP and its allowlist are gone, so control is CLI-only and a `--mx-tools`
-/// the spawn still accepts leaves no policy on the record.
+/// MCP and its allowlist are gone, so control is CLI-only.
 #[test]
 fn a_worker_reads_and_writes_a_status_without_a_tool_policy() {
     let p = Project::new("status-read-policy");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "spawn",
-        "--name",
-        "child",
-        "--task",
-        "y",
-        "--mx-tools",
-        "message_parent",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "child", "--task", "y"]);
     assert!(ok, "{err}");
-    let (_, json, _) = p.run(&["worker", "list", "--json"]);
-    assert!(json.contains("\"mx_tools\":null"), "{json}");
     let child = [("MX_AGENT", "child"), ("MX_PARENT", "lead")];
 
     let (ok, out, err) = p.run_env(&["worker", "status", "lead"], &child);

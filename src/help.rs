@@ -21,8 +21,8 @@
 //!   Usage block below it carries the arguments.
 //! - Option items are fragments without a terminal period; full stops belong
 //!   to prose paragraphs. Parentheticals use an em dash.
-//! - Four canonical placeholders: SECS (seconds), HARNESS (harness name), NAME
-//!   (worker or model name), SPEC (a `--mx-tools` value).
+//! - Three canonical placeholders: SECS (seconds), HARNESS (harness name) and
+//!   NAME (worker or model name).
 
 /// Where the runtime index goes in [`HELP`] and [`WORKER_HELP`].
 const INDEX_MARKER: &str = "<!--MX_INDEX-->";
@@ -78,15 +78,9 @@ command reads.
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
   mx worker spawn --name tests --harness codex --task "Add tests for parser.rs"
-  mx worker spawn --name audit --mx-tools parent-only \
-      --task "Read the config and report to me"
   mx objective write de-risk-mx "Harden the spawn path" --force
   mx worker spawn --name api --objective de-risk-mx --task "Audit spawn"
   mx worker open auth
-
-`--mx-tools` limits which mx tools the worker may call: `all`, `parent-only`,
-`none`, or a comma-separated list such as `message_parent,read_worker`. The
-list may also name `navigate` and `set_worker_status:self`.
 
 <!--MX_ALIASES-->
 
@@ -172,7 +166,7 @@ report, never read or erase what other projects filed.
 The file is $XDG_DATA_HOME/mx/feedback.jsonl, or
 ~/.local/share/mx/feedback.jsonl. `mx feedback path` prints the exact
 path and MX_FEEDBACK_FILE overrides it. This channel is always available, even
-to workers with `--mx-tools none`.
+to a worker whose harness misbehaves.
 "#;
 
 pub(crate) const LOCK_HELP: &str = r#"mx lock — hold, inspect and release named advisory lock tokens
@@ -461,7 +455,6 @@ pub(crate) const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker
 Usage:
   mx worker spawn [--name NAME] [--harness HARNESS] [--task TEXT] [-d DIR]
                   [--model NAME]
-                  [--mx-tools all|parent-only|none|SPEC]
                   [--objective NAME] [--open]
                   [--approve] [--no-approve] [--approve-timeout SECS]
 
@@ -482,13 +475,6 @@ Options:
                        relaunches the same model. `mx models HARNESS` lists
                        what a harness offers. A harness with no model_args
                        rejects the flag instead of dropping it
-  --mx-tools SPEC      which mx tools the worker may call: all, parent-only,
-                       none, or a comma-separated list such as
-                       message_parent,read_worker. `set_worker_status:self`
-                       allows a worker to report only its own status, and
-                       `navigate` allows `mx back` / `mx worker open`. A child
-                       can only narrow its parent's policy, never widen it.
-                       `none` still allows `mx worker submit-result`
   --objective, -O NAME shared objective this worker belongs to. The slug goes
                        on the record and the objective's document is folded
                        into the brief, so a whole team starts from the same
@@ -502,8 +488,7 @@ Options:
                        consumed until it is approved
   --no-approve         the opposite, for a project that sets
                        general.default_approve = true and wants one spawn
-                       without a human. A restricted caller gets the flag
-                       ignored, with a warning, and the worker stays pending
+                       without a human
   --approve-timeout SECS
                        deny the request if nobody answers within SECS seconds.
                        0 (the default) uses general.approve_timeout_secs,
@@ -512,7 +497,6 @@ Options:
 
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
-  mx worker spawn --name audit --mx-tools parent-only --task "Read the config"
   mx worker spawn --name api --objective de-risk-mx --task "Harden the spawn path"
   mx worker spawn --name migrate --approve --task "Run the migration"
   mx worker approve migrate        # then, and only then, it starts
@@ -538,14 +522,13 @@ by hand and a team written by hand can be handed back unchanged:
   {
     "objective": "de-risk-mx",
     "directory": "/path/to/tree",
-    "mx_tools": "parent-only",
     "harness": "omp",
     "max_in_flight": 4,
     "memory_budget_mb": 15800,
     "stream_timeout_secs": 600,
     "workers": [
       {"name": "spawn-audit", "task": "Audit the spawn path", "harness": "omp", "model": "opus"},
-      {"name": "protocol", "task": "Check the report channel", "mx_tools": "none"}
+      {"name": "protocol", "task": "Check the report channel"}
     ]
   }
 
@@ -555,10 +538,9 @@ top-level "harness" is the default for every member that names none (a
 member's own "harness" wins; with neither, general.default_harness). The
 top-level budget keys are "max_in_flight", "memory_budget_mb" and
 "stream_timeout_secs"; the --max-in-flight, --memory-budget and
---stream-timeout flags override the spec. A member may set its own
-"mx_tools", which must be narrower than the team's, and its own "model" (pinned
-on that member's harness command line, refused when the harness config has no
-model_args). A member may also declare "memory_mb", the memory it expects to
+--stream-timeout flags override the spec. A member may set its own "model"
+(pinned on that member's harness command line, refused when the harness config
+has no model_args). A member may also declare "memory_mb", the memory it expects to
 use; the streaming budget reads it.
 
 Streaming:
@@ -624,7 +606,7 @@ Usage:
 Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
-mx_tools, has_outbox, objective, model, health, idle and last_output_secs.
+has_outbox, objective, model, health, idle and last_output_secs.
 --objective, -O NAME keeps only the workers of that team.
 
 health is `ok`, `stalled` (the pane is alive but its harness has not written
@@ -854,10 +836,9 @@ From inside a worker the name is optional: the resolved caller is used
 (pane tty first; MX_AGENT/MX_WORKER only for a process with no controlling
 tty whose claimed name matches a record).
 
-This is the completion channel: every tool policy may run it, even
-`--mx-tools none`, provided the caller resolves to a record-backed worker,
-and it only writes that worker's own record (the orchestrator may name a
-worker). A pane, or an env claim, with no record behind it is refused. A
+This is the completion channel: it is always available, provided the caller
+resolves to a record-backed worker, and it only writes that worker's own
+record (the orchestrator may name a worker). A pane, or an env claim, with no record behind it is refused. A
 worker that cannot report can never settle, so a wait on it would block
 forever.
 
@@ -918,18 +899,13 @@ and 1 on an error such as an unknown name or an empty scope.
 pub(crate) const WORKER_RESTART_HELP: &str = r"mx worker restart — restart a worker in the same tmux session
 
 Usage:
-  mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
+  mx worker restart NAME [--fresh] [--model NAME]
 
 Restarts the worker's harness in the same tmux session. An OMP worker resumes its
 last conversation; --fresh starts a new conversation instead. Omitted options
-keep the recorded tool policy, as
-does the pinned model; `--mx-tools all` restores an unrestricted policy where
-the parent allows it.
+keep the recorded values.
 `--model NAME` pins a new model (an empty value clears it) and needs a harness
-with `model_args`. A child can never widen its parent's policy, so a request
-that would do so fails before the worker is stopped. `--mx-tools none` gives
-the worker no gated mx tools; it can still report its result and use the
-feedback box.
+with `model_args`.
 ";
 
 pub(crate) const WORKER_KILL_HELP: &str = r"mx worker kill — close a worker's tmux session
@@ -985,9 +961,9 @@ A worker spawned with `mx worker spawn --approve` (or under
 general.default_approve = true) is recorded as `pending`: it shows up in
 `mx worker list`, its harness has not started, and its inbox is untouched.
 
-  approve   launches it, exactly as if the spawn had not asked. The parent,
-            tool policy and objective are the ones the request
-            recorded, not the ones the approver's environment would imply.
+  approve   launches it, exactly as if the spawn had not asked. The parent
+            and objective are the ones the request recorded, not the ones the
+            approver's environment would imply.
   deny      leaves the record as `denied` with the reason in the log. Nothing
             is launched and nothing is deleted: the request is the audit trail.
             --name NAME (or -n NAME) and --reason TEXT replace the positional
@@ -1359,7 +1335,7 @@ mod tests {
             Ok(None)
         );
     }
-    /// Editorial conventions of the index (see the module docs): the four
+    /// Editorial conventions of the index (see the module docs): the three
     /// canonical placeholders, and no `an worker`. Pinned so an index edit
     /// cannot drift back to a second spelling.
     #[test]
@@ -1368,10 +1344,6 @@ mod tests {
         assert!(!text.contains("an worker"), "`an worker` is not English");
         assert!(text.contains("--harness HARNESS"), "harness placeholder");
         assert!(text.contains("--model NAME"), "model placeholder");
-        assert!(
-            text.contains("[--mx-tools all|parent-only|none|SPEC]"),
-            "mx-tools placeholder"
-        );
         assert!(
             text.contains("[--approve-timeout SECS]"),
             "seconds placeholder"
@@ -1737,7 +1709,7 @@ mod tests {
             objective: "",
             objective_text: "",
         };
-        crate::config::brief(&vars, &crate::policy::ToolPolicy::all())
+        crate::config::brief(&vars)
     }
 
 }

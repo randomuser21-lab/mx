@@ -242,7 +242,6 @@ pub(crate) fn build_brief(
     root: &Path,
     objective_slug: &str,
     objective_doc: &str,
-    mx_tools: &crate::policy::ToolPolicy,
     machine: &MachineVars,
 ) -> String {
     if !cfg.general.brief {
@@ -267,9 +266,6 @@ pub(crate) fn build_brief(
             objective_slug,
             objective_doc,
         ),
-        // The worker's own policy: a restricted worker must not read an
-        // inventory of tools its next call is refused.
-        mx_tools,
     );
     if cfg.general.brief_extra.trim().is_empty() {
         base
@@ -294,9 +290,6 @@ pub(crate) fn build_envs(
     depth: usize,
     brief_text: &str,
     socket: &str,
-    // The launch no longer carries an allowlist, so the policy the callers
-    // still pass (`restart.rs` owns that call site) is unused here.
-    _mx_tools: &crate::policy::ToolPolicy,
 ) -> Vec<(String, String)> {
     vec![
         ("MX_AGENT".to_string(), name.to_string()),

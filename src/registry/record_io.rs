@@ -102,11 +102,6 @@ const KNOWN_RECORD_KEYS: &[&str] = &[
     "parent",
     "depth",
     "socket",
-    // Retired: the per-worker tool allowlist went with the MCP surface. The
-    // key stays known so a record written by an older mx still parses and a
-    // rewrite drops it, instead of preserving it as an unknown field and
-    // re-emitting a policy nothing reads.
-    "mx_tools",
     "objective",
     "model",
     "version",

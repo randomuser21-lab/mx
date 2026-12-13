@@ -108,15 +108,6 @@ Create a worker:
 
     mx worker spawn --name reviewer --harness claude --task "Review the auth changes"
 
-Restrict a worker:
-
-    mx worker spawn --name audit --mx-tools parent-only \
-        --task "Read the config and report back"
-
-`--mx-tools parent-only` gives the worker `message_parent` alone: spawning and
-`report_feedback` are refused under it, but `mx worker submit-result` and
-`mx feedback report` always work, so a restricted worker can always finish.
-
 Useful commands:
 
 {commands}
@@ -178,10 +169,8 @@ fn objective_block(vars: &Vars<'_>) -> String {
 /// workers as an additional capability; built-in subagents remain available.
 /// The capability section comes from
 /// [`crate::config::instructions::capability_lines_for`], so the system prompt
-/// and the project context file cannot drift apart again, and `policy` is the
-/// worker's own: a restricted worker is not told to run a verb the CLI gate
-/// refuses.
-pub(crate) fn brief(vars: &Vars<'_>, policy: &crate::policy::ToolPolicy) -> String {
+/// and the project context file cannot drift apart again.
+pub(crate) fn brief(vars: &Vars<'_>) -> String {
     let parent = if vars.parent.is_empty() {
         "none (root)"
     } else {
@@ -210,28 +199,20 @@ pub(crate) fn brief(vars: &Vars<'_>, policy: &crate::policy::ToolPolicy) -> Stri
         vars.name, vars.dir
     ));
     line!("");
-    // The capability section is one canonical text, narrowed to this worker's
-    // policy: a restricted worker must not be told to run a verb the CLI gate
-    // refuses.
-    for l in super::instructions::capability_lines_for(policy) {
+    // The capability section is one canonical text, shared with the project
+    // context file.
+    for l in super::instructions::capability_lines_for() {
         line!(l);
     }
     line!(objective_block(vars));
     // One completion protocol for every worker: the line and the status write
-    // are one step, and `submit-result` is exempt from the policy, so it is
-    // named even for a worker whose policy closes everything else.
+    // are one step.
     line!("- Finish with mx worker submit-result --summary \"...\" [--files a,b] [--fail];");
-    line!("  it writes the line your parent reads and sets your status in one step, and no");
-    line!("  policy restriction can block it.");
-    // The read half of the same channel is only useful to a policy that can
-    // actually reach the parent (gated as `message_parent`) and read a worker
-    // (`read_worker`).
-    if policy.allows("message_parent") && policy.allows("read_worker") {
-        line!("  Your parent reads that line with `mx worker inbox NAME`. Delivery is");
-        line!("  at-least-once, never exactly-once: a crash between delivery and commit");
-        line!("  can replay a line, so a repeat is the same result, not a reason to");
-        line!("  drop it unread.");
-    }
+    line!("  it writes the line your parent reads and sets your status in one step.");
+    line!("  Your parent reads that line with `mx worker inbox NAME`. Delivery is");
+    line!("  at-least-once, never exactly-once: a crash between delivery and commit");
+    line!("  can replay a line, so a repeat is the same result, not a reason to");
+    line!("  drop it unread.");
     line!("");
     line!(format!(
         "Project root: {}. mx state: {}",

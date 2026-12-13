@@ -90,7 +90,7 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
 
 /// List the workers below a parent: the calling worker by default, or the one
 /// named on the command line. The native extensions use this instead of
-/// `mx worker list`, so a `message_children`-only policy does not need the
+/// `mx worker list`, so a caller reading children does not need the
 /// broader `list_workers` capability.
 ///
 /// The walk is `worker::subtree`, so `mx worker children` answers the same at
@@ -169,7 +169,7 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
     {
         use std::fmt::Write as _;
 
-        use super::policy::{caller_name, env_agent};
+        use super::caller::{caller_name, env_agent};
         let claim = caller_name(root).or_else(env_agent);
         let allowed: Option<Vec<String>> = match claim {
             Some(claim) if claim.is_empty() => Some(Vec::new()),

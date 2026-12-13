@@ -81,7 +81,7 @@ fn forget_removes_a_renamed_copy_alongside_the_canonical_record() {
 }
 
 #[test]
-fn a_status_channel_is_merged_without_touching_the_policy() {
+fn a_status_channel_merge_leaves_the_rest_of_the_record_alone() {
     let root = TempRoot::new("status");
     ensure_state(&root).unwrap();
     let worker = Worker {
@@ -114,7 +114,7 @@ fn a_status_channel_is_merged_without_touching_the_policy() {
     assert_eq!(merged.status, "done".into());
     // The channel carries a status only: the worker's own task is not
     // something it can rewrite.
-    assert_eq!(&*merged.task, "blocked on the channel");
+    assert_eq!(&*merged.task, "x");
     assert!(!status_channel(&root, "sandboxed").exists());
 }
 
@@ -521,7 +521,7 @@ fn raw_record(name: &str, created: u64, extra: &str) -> String {
         "{{\"name\":\"{name}\",\"harness\":\"claude\",\"task\":\"x\",\"dir\":\"/tmp\",\
          \"session\":\"mx-{name}\",\"created\":{created},\"updated\":{created},\
          \"status\":\"running\",\"orchestrator\":\"\",\"parent\":\"\",\"depth\":0,\
-         \"socket\":\"\",\"mx_tools\":null,\"objective\":\"\",\"model\":\"\"{extra}}}"
+         \"socket\":\"\",\"objective\":\"\",\"model\":\"\"{extra}}}"
     )
 }
 
@@ -676,7 +676,7 @@ fn t02_record(name: &str, created: u64) -> String {
         "{{\"name\":\"{name}\",\"harness\":\"claude\",\"task\":\"x\",\"dir\":\"/tmp\",\
          \"session\":\"mx-{name}\",\"created\":{created},\"updated\":{created},\
          \"status\":\"running\",\"orchestrator\":\"\",\"parent\":\"\",\"depth\":0,\
-         \"socket\":\"\",\"mx_tools\":null,\"objective\":\"\",\"model\":\"\"}}"
+         \"socket\":\"\",\"objective\":\"\",\"model\":\"\"}}"
     )
 }
 
@@ -725,7 +725,7 @@ fn truncated_record_json_is_rejected() {
         (
             "array-eof",
             "{\"name\":\"t02array\",\"session\":\"mx-t02array\",\
-             \"mx_tools\":[\"list_workers\""
+             \"model\":[\"list_workers\""
                 .to_string(),
         ),
     ];
@@ -864,7 +864,7 @@ fn duplicate_keys_keep_the_first_occurrence() {
     let text = t02_with_extra(
         &base,
         ",\"name\":123,\"status\":{\"bogus\":true},\"created\":\"nope\",\
-         \"mx_tools\":\"none\",\"session\":[1,2]",
+         \"model\":\"none\",\"session\":[1,2]",
     );
     let worker = t02_scan(&root, "wrongtype.json", text.as_str()).unwrap();
     assert_eq!(&*worker.name, "t02duptype");
@@ -1090,44 +1090,6 @@ fn string_record_fields_with_a_wrong_type_are_rejected() {
         let text = t02_replaced(&base, from, to);
         let err = t02_scan(&root, &format!("{label}.json"), text.as_str()).unwrap_err();
         assert!(err.contains("expected `\"`"), "{label}: {err}");
-    }
-}
-
-/// The per-worker tool allowlist is gone from the record, and a record that
-/// still carries `mx_tools` must keep working: the key is known, so the reader
-/// discards its value however it is shaped (a list, `null`, or the string a
-/// hand edit invents) instead of refusing the record or preserving the value as
-/// an unknown field, and the writer no longer emits it. A downgrade rewrite
-/// therefore *drops* a policy nothing reads any more rather than carrying it
-/// forward.
-#[test]
-fn a_retired_mx_tools_field_is_discarded_on_read_and_dropped_on_write() {
-    let root = TempRoot::new("t02retired");
-    ensure_state(&root).unwrap();
-    let shapes = [
-        "null",
-        "[]",
-        "[\"list_workers\",\"spawn_worker\"]",
-        "[\"list_workers\",1,true,null,[\"nested\"],{\"k\":1}]",
-        "\"none\"",
-        "42",
-        "{\"spawn_worker\":true}",
-    ];
-    for (index, shape) in shapes.iter().enumerate() {
-        let name = format!("t02retired{index}");
-        let text = t02_replaced(
-            &t02_record(&name, 730_401 + index as u64),
-            "\"mx_tools\":null",
-            &format!("\"mx_tools\":{shape}"),
-        );
-        let worker = t02_scan(&root, &format!("retired{index}.json"), text.as_str())
-            .unwrap_or_else(|e| panic!("mx_tools:{shape} must not refuse the record: {e}"));
-        assert_eq!(&*worker.name, name.as_str());
-        let written = to_json(&worker);
-        assert!(
-            !written.contains("mx_tools"),
-            "a dropped policy was re-emitted: {written}"
-        );
     }
 }
 

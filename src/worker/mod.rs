@@ -26,9 +26,6 @@ pub(crate) struct SpawnRequest {
     pub orchestrator: Option<String>,
     /// Preserve the original parent when restarting.
     pub parent: Option<String>,
-    /// Requested mx tool policy. `None` means "inherit from the parent"; for
-    /// an orchestrator that resolves to every tool.
-    pub mx_tools: Option<String>,
     /// Shared objective slug this worker belongs to. Empty means none.
     pub objective: String,
     /// Model pinned on the harness command line. Empty means the harness

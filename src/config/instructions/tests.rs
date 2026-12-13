@@ -1,9 +1,5 @@
 use super::*;
 
-fn brief_for(policy: &crate::policy::ToolPolicy) -> String {
-    crate::config::brief(&vars(), policy)
-}
-
 /// The block this project's own `AGENTS.md` carries is the one the binary
 /// writes: without this guard a wording change updates the Rust source and
 /// silently leaves the committed block stating the old rule.
@@ -13,23 +9,6 @@ fn the_tracked_agents_block_matches_its_source() {
         include_str!("../../../AGENTS.md").contains(&instructions_text()),
         "regenerate the <!-- mx:begin --> block in AGENTS.md (mx install <harness>)"
     );
-}
-
-/// A restricted worker must not read an inventory it cannot use: naming a
-/// verb the CLI gate refuses is an invitation to burn its context on
-/// refusals.
-#[test]
-fn the_brief_omits_the_shell_form_a_restricted_worker_is_refused() {
-    let parent_only = brief_for(&crate::policy::ToolPolicy::parse("parent-only").unwrap());
-    assert!(
-        !parent_only.contains("mx worker spawn --name"),
-        "{parent_only}"
-    );
-    assert!(parent_only.contains("A worker is an isolated tmux session"));
-    // The unrestricted brief is the canonical one: it carries the shell form.
-    let all = brief_for(&crate::policy::ToolPolicy::all());
-    assert!(all.contains("mx worker spawn --name"), "{all}");
-    assert!(all.contains("mx worker submit-result"), "{all}");
 }
 
 /// The harness list in the CLI brief is the registry's, never a second copy of
@@ -114,7 +93,7 @@ fn every_surface_states_the_same_rule() {
     for (surface, text) in [
         (
             "brief",
-            crate::config::brief(&vars(), &crate::policy::ToolPolicy::all()),
+            crate::config::brief(&vars()),
         ),
         ("project block", instructions_body()),
     ] {
@@ -127,7 +106,7 @@ fn every_surface_states_the_same_rule() {
     // remain available" without a criterion).
     for banned in ["built-in subagents", "Built-in subagents", "shares your context"] {
         for (surface, text) in [
-            ("brief", brief_for(&crate::policy::ToolPolicy::all())),
+            ("brief", crate::config::brief(&vars())),
             ("project block", instructions_body()),
         ] {
             assert!(
@@ -143,7 +122,7 @@ fn every_surface_states_the_same_rule() {
 #[test]
 fn no_surface_advertises_a_tool_control_surface() {
     for (surface, text) in [
-        ("brief", brief_for(&crate::policy::ToolPolicy::all())),
+        ("brief", crate::config::brief(&vars())),
         ("project block", instructions_body()),
         (
             "orchestrator notes",

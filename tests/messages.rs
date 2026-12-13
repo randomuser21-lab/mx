@@ -180,63 +180,6 @@ fn a_broadcast_excludes_the_caller_and_rejects_a_dead_scope() {
 }
 
 #[test]
-fn message_objective_tool_is_listed_gated_and_dispatched() {
-    let p = Project::new("objective-tool");
-    write_config(&p.dir);
-    let (ok, _, err) = p.run(&["objective", "write", "sweep", "Goal"]);
-    assert!(ok, "{err}");
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "spawn",
-        "--name",
-        "member",
-        "--objective",
-        "sweep",
-        "--task",
-        "x",
-    ]);
-    assert!(ok, "{err}");
-    let env = [("MX_AGENT", "member")];
-
-    // The full inventory lists the new tool.
-    let listed = mcp_call(
-        &p,
-        &[],
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
-    );
-    assert!(listed.contains("message_objective"), "{listed}");
-
-    // Dispatch from the orchestrator: a live worker of the objective
-    // gets the message.
-    let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"message_objective\",\"arguments\":{\"message\":\"hold\",\"objective\":\"sweep\"}}}\n";
-    let out = mcp_call(&p, &[], call);
-    assert!(out.contains("\"isError\":false"), "{out}");
-    assert!(out.contains("Delivered to: member"), "{out}");
-    // The caller itself is never a target: called by member, member is
-    // the only worker of the objective, so the scope matches nothing.
-    let out = mcp_call(
-        &p,
-        &[("MX_AGENT", "member")],
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"message_objective\",\"arguments\":{\"message\":\"hold\",\"objective\":\"sweep\"}}}\n",
-    );
-    assert!(
-        out.contains("\"isError\":true"),
-        "self-messaging must fail: {out}"
-    );
-    assert!(out.contains("no worker matches"), "{out}");
-    let _ = env;
-
-    // No selector is an argument error.
-    let out = mcp_call(
-        &p,
-        &[],
-        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"message_objective\",\"arguments\":{\"message\":\"x\"}}}\n",
-    );
-    assert!(out.contains("\"isError\":true"), "{out}");
-    assert!(out.contains("one of"), "{out}");
-}
-
-#[test]
 fn a_broadcast_overlaps_its_sends_instead_of_serialising_the_gaps() {
     let p = Project::new("broadcast-overlap");
     write_config(&p.dir);
@@ -492,58 +435,6 @@ fn a_controls_only_message_is_rejected_without_pressing_enter() {
     let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
     assert!(ok, "{err}");
     assert!(out.contains("\"lines\":[]"), "{out}");
-}
-
-/// T4 (comm04/comm10): `confirm_submitted` used to return `()` and
-/// only log, so `send_as` returned `Ok` and MCP answered "Message
-/// sent" for a text still sitting in the recipient composer. The
-/// result must propagate: CLI exits non-zero, no message-log line
-/// claims delivery, and MCP answers `isError:true`.
-///
-/// Red on the base by code reading: `confirm_submitted(...);` was
-/// called for its log line and its outcome discarded.
-#[test]
-fn a_message_still_parked_in_the_composer_is_not_a_success() {
-    let p = Project::new("send-parked-honest");
-    write_config(&p.dir);
-    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
-    assert!(ok, "{err}");
-    // The fake pane capture is static, so the payload still shows on
-    // the input line after the recovery Enter as well.
-    let pane = [("MX_FAKE_PANE", "composer: parked-tail")];
-    let stamp_lines = || {
-        fs::read_to_string(p.dir.join("stamps.log"))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
-    let before = stamp_lines();
-
-    let (ok, _, err) = p.run_env(&["worker", "send", "kid", "parked-tail"], &pane);
-    assert!(
-        !ok,
-        "CLI must not affirm a parked message was delivered: {err}"
-    );
-    assert!(err.contains("parked"), "{err}");
-    assert_eq!(
-        stamp_lines() - before,
-        3,
-        "text, first Enter, one recovery Enter"
-    );
-
-    // No message-log line claims the parked text was delivered.
-    let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
-    assert!(ok, "{err}");
-    assert!(out.contains("\"lines\":[]"), "{out}");
-
-    // Same honest ack on the MCP surface.
-    let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"message_worker\",\"arguments\":{\"name\":\"kid\",\"message\":\"parked-tail\"}}}\n";
-    let out = mcp_call(&p, &pane, call);
-    assert!(
-        out.contains("\"isError\":true"),
-        "MCP must not answer Message sent for a parked message: {out}"
-    );
-    assert!(out.contains("parked"), "{out}");
 }
 
 /// Locate one worker's on-disk record file (<stem>.json under the local
