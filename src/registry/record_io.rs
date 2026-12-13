@@ -1,7 +1,7 @@
 use super::json::Json;
-use super::record::Worker;
+use super::record::{KNOWN_STATUSES, Worker};
 use super::scan::{scan_literal, scan_number, scan_slice, scan_string, scan_string_into};
-use crate::util::{display_safe, now_secs};
+use crate::util::{display_safe, now_secs, O_NOFOLLOW, O_NONBLOCK};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read as _;
@@ -65,25 +65,6 @@ pub(crate) fn read_record(path: &Path) -> Result<Worker, String> {
 /// and are a few hundred bytes, so anything larger is hostile or corrupt.
 const MAX_RECORD_BYTES: u64 = 1 << 20;
 
-/// `O_NOFOLLOW` and `O_NONBLOCK` (`00004000` on every architecture mx
-/// supports), as in the status-channel reader: spelled here because the crate
-/// stays zero-dependency (no `libc`). `O_NONBLOCK` only keeps the open of
-/// something like a FIFO from blocking before the `fstat` below can refuse it;
-/// it has no effect on reads from a regular file.
-///
-/// `O_NOFOLLOW` is **not** one number: x86 and x86_64 use `00400000`, while the
-/// asm-generic architectures (aarch64, arm, powerpc, riscv, s390x,
-/// loongarch64) use `00100000` — where `00400000` means `O_DIRECTORY` instead.
-/// The single x86 literal this used to carry made the symlink guard a silent
-/// no-op on every aarch64 machine: a record swapped for a symlink was followed
-/// (the registry test `a_symlinked_record_is_refused_without_following_it`
-/// fails there for exactly this reason). Exotic layouts (mips, sparc, alpha)
-/// differ again and are not covered.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-const O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-const O_NOFOLLOW: i32 = 0o100_000;
-const O_NONBLOCK: i32 = 0o4_000;
 
 /// Keys this build understands, including the schema `version`. A repeated
 /// known key falls through the parser's match arms and is discarded there;
@@ -210,6 +191,49 @@ pub(crate) fn read_worker(path: &Path) -> Result<Worker, String> {
 /// skips the rest without materialising them, removes that churn. It validates as it
 /// goes (the same escapes, numbers and nesting rules as `Json::parse`) so a
 /// truncated or corrupt record is still rejected instead of half-read.
+/// Age anchor for a legacy record written before `created` existed: the file's
+/// own modification time.
+///
+/// Reading the clock here (`now_secs`) made the *same* unchanged record parse
+/// to a different identity on every pass: `created` is part of
+/// [`Worker::incarnation_key`], which keys [`PRESERVED_UNKNOWN_FIELDS`], so each
+/// 2 s dashboard pass inserted a fresh entry that no later rewrite could ever
+/// remove — an unbounded table on a record that never changes. The mtime is
+/// stable across parses and is a truthful age for the file. `now` only when the
+/// file cannot be stamped at all.
+fn record_created(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or_else(now_secs, |since| since.as_secs())
+}
+
+/// Record files whose status this process already reported as unreadable, so a
+/// 2 s refresh does not log the same line forever.
+static UNKNOWN_STATUS_WARNED: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn warn_unknown_status_once(path: &Path, status: &str) {
+    let key = format!("{}|{status}", path.display());
+    let first = {
+        let mut warned = UNKNOWN_STATUS_WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        warned.insert(key)
+    };
+    if first {
+        crate::log::warning(
+            "registry",
+            &format!(
+                "record {} carries status `{}`, which is not in the status vocabulary: no status write can move it (fix the record or delete it with `mx worker kill NAME --forget`)",
+                display_safe(&path.display().to_string(), false),
+                display_safe(status, false)
+            ),
+        );
+    }
+}
+
 fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     use super::record::intern;
     let mut scan = Scan::new(text.as_bytes());
@@ -349,7 +373,18 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
             ),
         );
     }
-    let created = created.unwrap_or_else(now_secs);
+    let created = created.unwrap_or_else(|| record_created(path));
+    // A status outside the vocabulary is read verbatim and never invented away
+    // (SPEC-01 §1: `mx worker list --json` reports what the record says). Every
+    // row of `can_transition` treats an unknown `from` as immovable, so such a
+    // record is only *moved* by fixing it on disk or deleting it with
+    // `--forget`; the refusal message names the corrupt value so the operator
+    // sees the cause instead of a transition they cannot explain
+    // (`worker::kill::kill_refusal`).
+    let status = status.unwrap_or_else(|| "waiting".to_string());
+    if !KNOWN_STATUSES.contains(&status.as_str()) {
+        warn_unknown_status_once(path, &status);
+    }
     let worker = Worker {
         name: name.into(),
         harness: intern(&harness.unwrap_or_else(|| "claude".to_string())),
@@ -359,7 +394,7 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
         incarnation: incarnation.unwrap_or_default().into(),
         created,
         updated: updated.unwrap_or(created),
-        status: intern(&status.unwrap_or_else(|| "waiting".to_string())),
+        status: intern(&status),
         orchestrator: orchestrator.unwrap_or_default().into(),
         parent: parent.unwrap_or_default().into(),
         depth: depth.unwrap_or(0) as usize,

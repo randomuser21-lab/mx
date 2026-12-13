@@ -6,8 +6,9 @@ use super::record_io::preserved_unknown_fields;
 /// shared by the on-disk format and the `--json` line output so a new field
 /// cannot go into one and miss the other. `presentation` selects the `--json`
 /// view: the status goes through `status_label()` and the derived `has_outbox`
-/// probe is appended before `objective`, which must stay last because
-/// every `--json` consumer of a record shares this array.
+/// probe is appended right after `socket`, where both layouts keep their key
+/// order identical up to that point, so a new record field lands in front of
+/// the derived and liveness keys instead of splitting them.
 /// `pretty` switches between the indented on-disk layout and the single line.
 fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
     let mut first = true;
@@ -100,6 +101,8 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
             w.last_output_secs.map_or_else(|| "null".to_string(), |secs| secs.to_string())
         );
     }
+    // The macro writes `first = false` after every field, so the last
+    // assignment is never read. Kept explicit rather than silenced silently.
     let _ = first;
     if pretty {
         out.push_str("\n}\n");
