@@ -216,8 +216,7 @@ fn dispatch_after_config(
         }
         "models" => cmd_models(&cfg, tail),
         // The objective document is shared state behind plain CLI verbs.
-        // With the tool allowlist gone there is no gate: the orchestrator and
-        // every worker share it.
+        // There is no gate: the orchestrator and every worker share it.
         "objective" | "objectives" => {
             cmd_objective(&root, tail)
         }

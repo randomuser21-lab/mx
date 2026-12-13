@@ -1,15 +1,15 @@
-//! Global-option parsing and the post-command option allowlists.
+//! Global-option parsing and the post-command `--root`/`--socket` rule.
 //!
 //! Global options (`--root`/`-C`, `--socket`) are only recognised before the
 //! command; past it they may legitimately be part of a task or a message. The
-//! allowlists here name the commands whose tail holds no free text, so a
+//! command table names the commands whose tail holds no free text, so a
 //! `--root`/`--socket` written after them is still a global option.
 
 /// The post-command `--root`/`--socket` rule is one property of the command
-/// table: a tail carries no free text (`cli::surface::strip_safe_*`). The
-/// allowlist used to be a second hand-written list here, and it had drifted
+/// table: a tail carries no free text (`cli::surface::strip_safe_*`). A second
+/// hand-written list here used to name those commands, and it had drifted
 /// from the documented rule (`help.rs` promised the strip for every no-free-text
-/// command while this list omitted `submit-result`, `messages`, `approve`,
+/// command while the list omitted `submit-result`, `messages`, `approve`,
 /// `deny` and `spawn-team`).
 use super::surface;
 
@@ -197,7 +197,7 @@ pub(super) fn extract_globals(args: &[String]) -> Result<Globals, String> {
 }
 
 #[cfg(test)]
-mod allowlist_tests {
+mod strip_tests {
     use crate::cli::surface;
     use crate::help::page_for;
 
@@ -241,7 +241,7 @@ mod allowlist_tests {
         }
     }
 
-    /// The five commands the audit caught missing from the old allowlist keep
+    /// The five commands the audit caught missing from the old list keep
     /// their post-command globals, as `help.rs` promises.
     #[test]
     fn the_documented_rule_covers_the_audited_commands() {

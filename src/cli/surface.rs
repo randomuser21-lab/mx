@@ -2,14 +2,14 @@
 //!
 //! Before this table the same command was described in four places that could
 //! disagree: the usage blocks of `help.rs`, the alias matches in `dispatch.rs`,
-//! the post-command global-strip allowlist in `globals.rs`, and the command
+//! the post-command global-strip rule in `globals.rs`, and the command
 //! lists compiled into the brief and the harness instructions. Each audit in
 //! `sandbox/*` found a different copy that had drifted, so the fix is to keep
 //! one row per verb and render every surface from it:
 //!
 //! - the `Usage:` index of `mx help` and `mx worker --help` ([`index_lines`]),
 //! - the alias tables ([`canonical_worker_sub`], [`top_level_worker_alias`]),
-//! - the post-command `--root`/`--socket` allowlist ([`strip_safe_worker`],
+//! - the post-command `--root`/`--socket` rule ([`strip_safe_worker`],
 //!   [`strip_safe_command`]),
 //! - the brief's command list ([`brief_lines`]) and
 //!   `capabilities::capability_cli_lines`,
@@ -745,11 +745,11 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        one_line: "install mx into that harness's own configuration",
+        one_line: "write the project's instructions block for a harness",
         example: "mx install claude",
         usage: &[
-            "install claude|codex|omp|pi|freepi|opencode|unharnessed",
-            "                             install mx into that harness's own configuration",
+            "install <!--MX_HARNESSES_PIPED-->",
+            "                             write the project's instructions block for a harness",
         ],
         page: INSTALL_HELP,
         in_index: true,
@@ -1051,6 +1051,10 @@ pub(crate) fn index_lines() -> Vec<String> {
 /// One usage line with the `mx ` a new command needs; a continuation line
 /// already carries its own indent and only gets the two-space margin.
 fn index_line(line: &str) -> String {
+    // A usage line spilling the accepted values (the harness list of `mx
+    // install`) carries a marker filled from the built-in registry; the table
+    // holds no second copy of that list.
+    let line = crate::help::expand_harnesses(line);
     if line.starts_with(char::is_whitespace) {
         format!("  {line}")
     } else {
@@ -1232,11 +1236,11 @@ mod tests {
         }
     }
 
-    /// The strip allowlist the audits caught contradicting the documented rule:
+    /// The strip rule the audits caught contradicting the documented one:
     /// every no-free-text worker verb (approve, deny, submit-result, messages,
     /// spawn-team included) keeps its post-command globals.
     #[test]
-    fn the_strip_allowlist_covers_every_no_free_text_verb() {
+    fn the_strip_rule_covers_every_no_free_text_verb() {
         for sub in [
             "list",
             "children",

@@ -29,6 +29,39 @@ const INDEX_MARKER: &str = "<!--MX_INDEX-->";
 const ALIASES_MARKER: &str = "<!--MX_ALIASES-->";
 const WORKER_INDEX_MARKER: &str = "<!--MX_WORKER_INDEX-->";
 
+/// Where the built-in harness list goes: the comma-separated form inside prose,
+/// the `|` form in a usage line that spells the alternatives. Both are filled
+/// from [`harness_names`], so `BUILTINS` is the only list of harnesses in the
+/// tree; the hand-written ones these replace had already lost `freebuff`.
+const HARNESSES_MARKER: &str = "<!--MX_HARNESSES-->";
+const HARNESSES_PIPED_MARKER: &str = "<!--MX_HARNESSES_PIPED-->";
+
+/// The registry's built-ins in the two forms a page needs: comma-separated in
+/// prose, `|`-separated in a usage line.
+pub(crate) fn harness_names() -> (&'static str, &'static str) {
+    static NAMES: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let (names, piped) = NAMES.get_or_init(|| {
+        let names = crate::harness::builtin_names();
+        let piped = names.replace(", ", "|");
+        (names, piped)
+    });
+    (names, piped)
+}
+
+/// Substitute the harness markers in a page or a usage line. A string with no
+/// marker is returned borrowed, so the common path costs two `contains` and no
+/// allocation.
+pub(crate) fn expand_harnesses(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(HARNESSES_MARKER) && !text.contains(HARNESSES_PIPED_MARKER) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let (names, piped) = harness_names();
+    std::borrow::Cow::Owned(
+        text.replace(HARNESSES_MARKER, names)
+            .replace(HARNESSES_PIPED_MARKER, piped),
+    )
+}
+
 pub(crate) const HELP: &str = r#"mx — workers in isolated harness sessions
 
 Usage:
@@ -231,15 +264,18 @@ MX_STATE_MODE=local). An existing valid config is kept. If the file no longer
 parses, mx saves a config.toml.invalid backup and writes a fresh one.
 ";
 
-pub(crate) const INSTALL_HELP: &str = r"mx install claude|codex|omp|pi|freepi|opencode|unharnessed — install mx into that harness's own configuration
+pub(crate) const INSTALL_HELP: &str = r"mx install — write the project's mx instructions block for a harness
 
-Writes mx's wiring into that harness's own configuration, so mx works outside
-a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
-for Codex, .omp/extensions/ for OMP, .pi/ for Pi, .pi/mcp.json plus a FreePi
-trust entry for FreePi, opencode.json for OpenCode and
-.unharnessed/settings.json for Unharnessed. Every install also writes or
-updates the mx instructions block of the project's AGENTS.md (CLAUDE.md for
-Claude).
+Usage:
+  mx install <!--MX_HARNESSES_PIPED-->
+
+Writes or updates the mx instructions block of the project: `<!-- mx:begin -->`
+in AGENTS.md, or in CLAUDE.md for Claude Code. Nothing else is written — no
+server configuration, no harness-specific directory, no extension.
+
+A worker is controlled from the CLI alone: `mx worker spawn` starts it,
+`mx worker wait` blocks until it settles, `mx worker inbox NAME` reads its
+result and `mx worker submit-result` writes one.
 ";
 
 pub(crate) const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login state, host memory and worker state
@@ -463,9 +499,8 @@ Options:
                        characters); generated when omitted
   --harness, -H HARNESS
                        configured harness name; defaults to
-                       general.default_harness. Built-ins are claude, codex,
-                       omp, pi, freepi, opencode and unharnessed;
-                       `mx config` lists what is configured
+                       general.default_harness; `mx config` lists what is
+                       configured (see Built-ins below)
   --task, -t TEXT      the work to do; also accepted as the first free
                        argument. Empty opens the harness interactively
   --dir, -d DIR        working directory (default: the project root)
@@ -494,6 +529,8 @@ Options:
                        0 (the default) uses general.approve_timeout_secs,
                        itself 0 = wait forever. The deadline is stored on the
                        record, so it survives a restart
+
+Built-ins: <!--MX_HARNESSES-->.
 
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
@@ -1040,8 +1077,9 @@ fn alias_block() -> String {
 }
 
 /// Substitute the runtime markers a page carries. Pages are static text; the
-/// index and alias lines are the only parts built from
-/// [`crate::cli::surface`], so a page with none is returned untouched.
+/// index, alias and harness lists are the only parts built from other modules
+/// ([`crate::cli::surface`] and [`harness_names`]), so a page with none is
+/// returned untouched.
 fn render(page: &'static str) -> &'static str {
     if page.contains(INDEX_MARKER) || page.contains(ALIASES_MARKER) {
         return index();
@@ -1055,7 +1093,27 @@ fn render(page: &'static str) -> &'static str {
             )
         });
     }
+    if page.contains(HARNESSES_MARKER) || page.contains(HARNESSES_PIPED_MARKER) {
+        return expand_page(page);
+    }
     page
+}
+
+/// Expand a page's harness markers once, and keep the result for the life of
+/// the process: a page is `&'static str`, so its rendered form must be too, and
+/// a help answer may not touch the filesystem or allocate on every call.
+fn expand_page(page: &'static str) -> &'static str {
+    /// Each page that carries a marker appears once; two entries for the same
+    /// text would be the same page.
+    static RENDERED: std::sync::Mutex<Vec<(&'static str, &'static str)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut rendered = RENDERED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, text)) = rendered.iter().find(|(source, _)| *source == page) {
+        return *text;
+    }
+    let text: &'static str = Box::leak(expand_harnesses(page).into_owned().into_boxed_str());
+    rendered.push((page, text));
+    text
 }
 
 /// The page for a help path, or the refusal for a path mx does not know
@@ -1234,6 +1292,55 @@ mod tests {
         assert!(!text.contains("<!--MX_"), "an index marker leaked into the page");
     }
 
+    /// The harness list is registry data, not page text. Every page that names
+    /// it must spell the list `builtin_names()` returns, in `BUILTINS` order,
+    /// so a built-in added to the registry reaches the pages without a second
+    /// edit — and a page that keeps its own copy fails here. Three such copies
+    /// had already lost `freebuff`.
+    #[test]
+    fn the_harness_pages_read_the_registry() {
+        let (names, piped) = harness_names();
+        assert_eq!(piped, names.replace(", ", "|"), "one list, two spellings");
+
+        let install = page_for(&path(&["install"])).expect("the install page exists");
+        assert!(
+            install.contains(&format!("mx install {piped}")),
+            "the `mx install` usage lost a built-in:\n{install}"
+        );
+
+        let spawn = page_for(&path(&["worker", "spawn"])).expect("the spawn page exists");
+        assert!(
+            spawn.contains(&format!("Built-ins: {names}.")),
+            "the spawn page lost a built-in:\n{spawn}"
+        );
+
+        // The overview prints the same usage line through `index_line`.
+        assert!(
+            index().contains(&format!("mx install {piped}")),
+            "the index lost the `mx install` harness list"
+        );
+    }
+
+    /// A page reaches the reader through [`render`]; one that skipped it would
+    /// ship `<!--MX_HARNESSES-->` as if it were English.
+    #[test]
+    fn no_rendered_page_leaks_a_marker() {
+        let mut pages = vec![index().to_string()];
+        for verb in crate::cli::surface::VERBS {
+            pages.push(render(verb.page).to_string());
+        }
+        for group in crate::cli::surface::GROUPS {
+            pages.push(render(group.page).to_string());
+        }
+        pages.extend(crate::cli::surface::index_lines());
+        for page in pages {
+            assert!(
+                !page.contains("<!--MX_"),
+                "a marker leaked into a page:\n{page}"
+            );
+        }
+    }
+
     /// Every row in the command table reaches its page, through `mx help …`,
     /// `mx <verb> --help` and both accepted spellings. The table is the only
     /// place a command is registered, so a typo in one shows up here.
@@ -1364,7 +1471,7 @@ mod tests {
             ("FEEDBACK_HELP", FEEDBACK_HELP),
             ("LOCK_HELP", LOCK_HELP),
             ("INIT_HELP", INIT_HELP),
-            ("INSTALL_HELP", INSTALL_HELP),
+            ("INSTALL_HELP", render(INSTALL_HELP)),
             ("DOCTOR_HELP", DOCTOR_HELP),
             ("LOG_HELP", LOG_HELP),
             ("HISTORY_HELP", HISTORY_HELP),
@@ -1377,7 +1484,7 @@ mod tests {
             ("ORCHESTRATOR_PROMPT_HELP", ORCHESTRATOR_PROMPT_HELP),
             ("ORCHESTRATOR_SKILL_HELP", ORCHESTRATOR_SKILL_HELP),
             ("WORKER_HELP", render(WORKER_HELP)),
-            ("WORKER_SPAWN_HELP", WORKER_SPAWN_HELP),
+            ("WORKER_SPAWN_HELP", render(WORKER_SPAWN_HELP)),
             ("WORKER_SPAWN_TEAM_HELP", WORKER_SPAWN_TEAM_HELP),
             ("WORKER_LIST_HELP", WORKER_LIST_HELP),
             ("WORKER_CHILDREN_HELP", WORKER_CHILDREN_HELP),
