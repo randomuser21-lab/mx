@@ -92,8 +92,6 @@ pub(crate) struct App {
     pub(crate) workers: Vec<Worker>,
     pub(crate) selected: usize,
     pub(crate) screen: Screen,
-    /// `window_activity` per session, from the refresh pass's `list-panes -a`.
-    pub(crate) pane_activity: std::collections::HashMap<String, u64>,
     pub(crate) toast: Option<(String, u64)>,
     pub(crate) orchestrator: String,
     pub(crate) quit: bool,
@@ -261,8 +259,6 @@ pub(crate) struct Refresh {
     pub(crate) warning: Option<String>,
     /// Channel line counts, measured by the refresh thread's `feed::Counter`.
     pub(crate) feed: Vec<crate::feed::Feed>,
-    /// `window_activity` per session, from the refresh pass's `list-panes -a`.
-    pub(crate) activity: std::collections::HashMap<String, u64>,
     /// Latest structured result per worker, read by the refresh thread only for
     /// workers whose outbox grew this pass. Empty on an idle pass.
     pub(crate) results: Vec<(String, crate::dashboard::ResultHead)>,

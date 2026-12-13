@@ -57,14 +57,16 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `session_live` means a live harness. Every message path and the CLI `send` require
   `session_live`.
 - There is no dashboard preview any more: attaching to a worker is the moment it
-  counts as read (`dashboard/actions.rs`: "The preview is gone"). The
-  `pane_activity` map (`#{window_activity}` per session) is still built by every
-  refresh pass from the same `list-panes -a` sweep and stored on `App`, but nothing
-  draws it: its one live use is a term of the dashboard's "unchanged" predicate
-  (feed, records and result heads are the others), so a changed stamp alone keeps
-  the refresh cadence fast. Health and idle derive from the `Pane.activity` of
-  that same sweep directly, not from this map. A session absent from the sweep
-  simply has no entry.
+  counts as read (`dashboard/actions.rs`: "The preview is gone"). The per-session
+  `#{window_activity}` map that the preview used is gone with it: the refresh pass
+  still takes the `list-panes -a` sweep, but the stamps stay inside the sweep and
+  reach the screen only through what they derive — `Pane.activity` -> `health`
+  and `idle` on the record. The dashboard's "unchanged" predicate (DB-07) compares
+  `health` and `idle` (both drawn: ` · stalled` / ` · error` / ` · idle`), never
+  the raw stamp: a worker that keeps writing output moves that stamp on every
+  pass, so comparing it reset the idle backoff forever and the cadence never
+  left 2 s. A session absent from the sweep simply has no pane, so its health
+  reads unknown and its idle flag clears.
 - A record's on-disk name can differ from its filename, so the reuse memo keys on the
   directory and the file name and remembers the name it parsed, rather than assuming the
   filename is the worker name.

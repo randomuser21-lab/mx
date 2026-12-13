@@ -36,7 +36,7 @@ fn print_status(root: &Path, name: &str) -> Result<i32, String> {
     // A tmux failure degrades the line, it does not fail it: the refresh
     // already synthesizes `exited`/unknown from what it could see, and the
     // warning is printed and logged rather than dropped.
-    let (warning, _) = refresh_statuses(root, cfg.as_ref(), &mut workers, false);
+    let warning = refresh_statuses(root, cfg.as_ref(), &mut workers, false);
     if let Some(warning) = warning {
         crate::log::warning("status", &warning);
     }

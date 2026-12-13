@@ -23,7 +23,7 @@ const SPEC: HarnessSpec = HarnessSpec {
     command: "codex",
     // A worker must run unattended, and it must keep its scrollback: Codex's
     // alternate screen leaves the tmux history empty, which blinds `mx worker
-    // capture` and the wait heuristic.
+    // capture`, the inbox read and the wait heuristic.
     args: &["-a", "never", "-s", "workspace-write", "--no-alt-screen"],
     prompt: "{task}",
     // A worker launched by mx needs the brief in its own argv: the installed

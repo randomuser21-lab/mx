@@ -40,8 +40,12 @@ every worker's context.
       silent worker in a wave is usually still thinking.
 - Read results with `mx worker inbox`; the cursor is per reader
       and at-least-once, so a crash between delivery and commit replays a line
+<<<<<<< HEAD
       instead of losing it. `mx worker messages` does the same for messages you
       sent.
+=======
+      instead of losing it. `mx worker messages` does the same for messages you sent.
+>>>>>>> audit/tui
 - `mx worker send` is a live correction; it also marks the worker `running`.
       Send it early rather than waiting for a full timeout.
 - Check the dashboard tree (`mx worker list --json`) for unexpected depth or

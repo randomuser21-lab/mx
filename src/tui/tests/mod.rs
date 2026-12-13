@@ -23,7 +23,6 @@ fn app_with(screen: Screen) -> App {
         workers: Vec::new(),
         selected: 0,
         screen,
-        pane_activity: std::collections::HashMap::new(),
         toast: None,
         orchestrator: String::new(),
         quit: false,
@@ -182,6 +181,7 @@ fn assert_rows_exact(app: &App, label: &str, width: usize, height: usize) {
 mod feed;
 mod filter;
 mod keys;
+mod keys_map;
 mod layout;
 mod log;
 mod render;

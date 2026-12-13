@@ -40,6 +40,7 @@ mod cli;
 mod commands;
 mod config;
 mod dashboard;
+mod doc_refs;
 mod feed;
 mod feedback;
 mod harness;

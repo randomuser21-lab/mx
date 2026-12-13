@@ -291,7 +291,7 @@ fn draw_workers_row(
         // The SELECTED row's sub-line carries the worker's latest structured
         // result when the refresh thread read one: a glyph, a clipped summary
         // and the first artifact pointer. Everything external goes through
-        // `push_data2`, the same sanitising path the task line uses.
+        // `push_data`, the same sanitising path the task line uses.
         let result = app.results.get(&*worker.name);
         let first = worker.task.lines().next().unwrap_or("");
         let mut line = Line::new(width);
@@ -387,7 +387,6 @@ mod tests {
             workers,
             selected: 0,
             screen: super::super::super::Screen::Browse,
-            pane_activity: std::collections::HashMap::new(),
             toast: None,
             orchestrator: String::new(),
             quit: false,

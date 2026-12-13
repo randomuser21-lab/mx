@@ -40,6 +40,50 @@ fn the_log_overlay_shows_the_tail_of_the_file() {
 }
 
 #[test]
+fn the_log_note_counts_the_lines_it_shows_not_the_read_budget() {
+    // A 40-line log in an 80x24 box shows a 15-row tail. The read budget is
+    // `LOG_LINES` (200), but nothing on screen comes from it: a header that
+    // says "last 200 lines" next to "26-40 of 40" contradicts itself.
+    let app = log_app(40, (80, 24));
+    let shown = log_window(&app);
+    assert_eq!(app.log.len(), 40);
+    assert!(shown > 0 && shown < 40, "fixture must not fit the box");
+    let frame = compose(&app, 80, 24);
+    let text: String = (0..24)
+        .map(|row| strip_escapes(frame.row(row)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains(&format!("last {shown} lines")),
+        "the header must count the lines on screen: {text}"
+    );
+    assert!(
+        !text.contains("last 200 lines"),
+        "the header claims the read budget, not the window: {text}"
+    );
+    assert!(
+        text.contains(&format!("{}-40 of 40", 40 - shown + 1)),
+        "the window readout must stay truthful: {text}"
+    );
+    // Scrolled back the header counts what is drawn, never the budget either.
+    let mut parked = log_app(40, (80, 24));
+    scroll_log_start(&mut parked);
+    let frame = compose(&parked, 80, 24);
+    let parked_text: String = (0..24)
+        .map(|row| strip_escapes(frame.row(row)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        parked_text.contains(&format!("last {shown} lines")),
+        "parked header is wrong: {parked_text}"
+    );
+    assert!(
+        !parked_text.contains("last 200 lines"),
+        "parked header claims the budget: {parked_text}"
+    );
+}
+
+#[test]
 fn the_log_overlay_dismisses_without_quitting() {
     for key in [Key::Char('L'), Key::Esc, Key::Char('q'), Key::CtrlC] {
         let mut app = log_app(20, (80, 24));
