@@ -7,8 +7,6 @@ mod value;
 
 pub(crate) use brief::{brief, default_config_text, orchestrator_instructions};
 pub(crate) use build::expand;
-#[cfg(test)]
-pub(crate) use value::unquote;
 pub(crate) use value::toml_string;
 
 use self::parse::parse_file;

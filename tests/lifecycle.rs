@@ -1200,10 +1200,9 @@ fn forget_on_a_corrupt_record_errors_before_removing_anything() {
 /// LC-08: the self-kill guard also covers the missing-record forget path
 /// (derived session, no record in the listing). A caller inside the
 /// missing target's subtree is refused there too, and `--force` overrides.
-/// (The caller==target shape never reaches `kill` from the CLI -- the
-/// policy gate already refuses a claimed identity with no record -- so
-/// this exercises the guard through a recorded descendant, the shape a
-/// dashboard or other direct caller of `worker::kill` can hit.)
+/// This exercises the guard through a recorded descendant. The caller==target
+/// shape has its own test below: it reaches that arm directly, with no record
+/// and `MX_WORKER` naming the worker to forget.
 #[test]
 fn forget_without_a_record_still_refuses_the_callers_own_session() {
     let p = Project::new("forget-self");
@@ -1252,6 +1251,23 @@ fn forget_without_a_record_still_refuses_the_callers_own_session() {
     assert!(out.contains("lead removed"), "{out}");
     assert!(!p.fake_sessions().contains("mx-lead"), "{}", p.fake_sessions());
     assert!(p.fake_sessions().contains("mx-kid"), "{}", p.fake_sessions());
+}
+
+/// LC-08: the caller==target arm of the no-record forget path. `MX_WORKER`
+/// names the worker being forgotten and no record exists for it, so the guard
+/// has no listing to walk: it must refuse on the environment claim alone.
+#[test]
+fn forget_of_the_callers_own_session_without_a_record_is_refused() {
+    let p = Project::new("forget-self-no-record");
+    write_config(&p.dir);
+    let before = p.logged();
+    let (ok, _, err) = p.run_env(
+        &["worker", "kill", "lead", "--forget"],
+        &[("MX_WORKER", "lead")],
+    );
+    assert!(!ok, "a caller must not forget its own session");
+    assert!(err.contains("refusing to close `lead`"), "{err}");
+    assert_eq!(p.logged(), before, "{}", p.logged());
 }
 
 /// LC-07: submit, forget, respawn under the same name and directory -- the
@@ -1737,8 +1753,44 @@ fn a_worker_drives_the_cli_before_and_after_a_restart() {
     assert!(ok, "a worker may write its own status: {err}");
 }
 
-/// The launch wiring must pin the tmux socket for Claude (inside its spawned
-/// environment) and Codex (inline in `-c`), so a non-default `--socket` works.
+/// A non-default `--socket` must reach the harness environment and stay the
+/// lifecycle target afterwards: the env var is what keeps a worker's own `mx`
+/// calls on the same server, and the record is what a later kill follows.
+#[test]
+fn a_spawn_pins_the_requested_socket_for_the_env_and_the_lifecycle() {
+    let p = Project::new("socket-pin");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "--socket",
+        "probe",
+        "spawn",
+        "--name",
+        "pinned",
+        "--task",
+        "x",
+    ]);
+    assert!(ok, "{err}");
+    let log = p.logged();
+    assert!(
+        log.contains("MX_TMUX_SOCKET probe"),
+        "the harness env does not carry the resolved socket: {log}"
+    );
+    assert!(
+        p.fake_sessions().contains("mx-pinned"),
+        "the session was not created on the named server"
+    );
+    let before = p.socket_log().lines().filter(|line| *line == "probe").count();
+    let (ok, _, err) = p.run(&["worker", "kill", "pinned"]);
+    assert!(ok, "{err}");
+    let after = p.socket_log().lines().filter(|line| *line == "probe").count();
+    assert!(
+        after > before,
+        "the kill did not follow the socket recorded on the worker"
+    );
+}
+
+/// A restart validates before it stops anything: an unknown option is refused
+/// with the tmux log untouched and the record (and its session) still there.
 #[test]
 fn failed_restart_validates_before_stopping_and_keeps_the_record() {
     let p = Project::new("restart-validate");
@@ -1752,7 +1804,8 @@ fn failed_restart_validates_before_stopping_and_keeps_the_record() {
     assert_eq!(before, p.logged(), "a failed restart touched tmux");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(json.contains("\"name\":\"keep\""), "{json}");
-    assert!(!json.contains("bogus"), "{json}");
+    // The refused restart rewrote nothing: the record still carries its task.
+    assert!(json.contains("\"task\":\"x\""), "{json}");
     let sessions = p.fake_sessions();
     assert!(sessions.contains("mx-keep"), "{sessions}");
 }
@@ -2775,11 +2828,11 @@ fn worker_status_name_reads_a_diagnosis() {
     assert!(err.contains("usage: mx worker status"), "{err}");
 }
 
-/// Reading a status is not writing one, and neither form is gated: control is
-/// CLI-only.
+/// Reading a status is not writing one: a worker may read any worker's status
+/// and may write its own record's, and control is CLI-only.
 #[test]
-fn a_worker_reads_and_writes_a_status_without_a_tool_policy() {
-    let p = Project::new("status-read-policy");
+fn a_worker_reads_and_writes_a_status() {
+    let p = Project::new("status-read-write");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
@@ -2792,7 +2845,7 @@ fn a_worker_reads_and_writes_a_status_without_a_tool_policy() {
     assert!(out.contains("lead"), "{out}");
 
     let (ok, _, err) = p.run_env(&["worker", "status", "lead", "done"], &child);
-    assert!(ok, "the CLI is not gated by a tool policy any more: {err}");
+    assert!(ok, "a worker may write a status from the CLI: {err}");
     let (_, out, _) = p.run(&["worker", "status", "lead"]);
     assert!(out.contains("lead done"), "{out}");
 }
