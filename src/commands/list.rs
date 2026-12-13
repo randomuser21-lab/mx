@@ -173,8 +173,7 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
         let allowed: Option<Vec<String>> = match claim {
             Some(claim) if claim.is_empty() => Some(Vec::new()),
             Some(claim) if all.iter().any(|w| *w.name == claim) => {
-                let mut names =
-                    worker::subtree_names_from(&all, &claim, all.len() as u64);
+                let mut names = worker::subtree_names_from(&all, &claim, all.len() as u64);
                 names.push(claim);
                 Some(names)
             }

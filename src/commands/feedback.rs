@@ -3,15 +3,17 @@
 //! so a worker can always say its harness is broken.
 
 use super::caller::caller_name;
-use super::{unknown_option, ArgCursor};
 use super::write_json_array;
+use super::{unknown_option, ArgCursor};
 use crate::help::FEEDBACK_HELP;
 use crate::registry;
 use crate::util::{self, shorten_path};
 use std::io::Write;
 use std::path::Path;
-/// The machine-wide feedback box. `report` is what agents and the OMP native
-/// tool call; `list` and `path` are for the human collecting the reports.
+
+/// The machine-wide feedback box. `report` is the command agents and workers
+/// run to file a report; `list`, `path` and `prune` are for the human
+/// collecting it.
 pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut cursor = ArgCursor::new(args);
     let Some(sub) = cursor.next() else {
