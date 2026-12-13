@@ -1,11 +1,14 @@
 # mx
 
 A tiny tmux-native home for coding harnesses. `mx` runs isolated worker sessions
-— each with its own harness, context window and terminal — and exposes them to
-coding agents as a small MCP server, so an agent can spawn, steer and collect
-workers that outlive its own turn.
+— each with its own harness, context window and terminal — and controls them
+from the command line: one worker per tmux session, driven with `mx worker
+spawn`, `mx worker wait`, `mx worker inbox` and `mx worker submit-result`, with a
+dashboard for the human to watch, type into and steer. A worker outlives the
+turn that started it.
 
-Built-in harnesses: claude, codex, pi, omp, freepi, opencode, unharnessed.
+Built-in harnesses: claude, codex, freebuff, omp, pi, freepi, opencode,
+unharnessed.
 
 The binary is dependency-free Rust and builds with [Forge](https://github.com/0xtlt/forge),
 a Cargo wrapper that swaps LLVM for a Rust codegen backend and shares compiled
@@ -28,7 +31,7 @@ Update Forge itself with `forge self-update`.
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | module map, data flow, invariants, "where to change what" |
 | [docs/dev-workflow.md](docs/dev-workflow.md) | the feature loop: worktree, local binary, test, cleanup |
-| [docs/agent-tools.md](docs/agent-tools.md) | the 12 MCP tools, one section per tool (the `message_*` family shares one) |
+| [docs/agent-tools.md](docs/agent-tools.md) | what a worker can do: one section per CLI verb, identity, reports, source map |
 | [docs/sharp-edges.md](docs/sharp-edges.md) | tmux, statuses, slugs, placeholders, OMP gotchas |
 
 `AGENTS.md` is the agent contract; the `<!-- mx:begin -->` block in it is

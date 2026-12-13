@@ -72,8 +72,8 @@ forge build
 worker count. It is faster than debugging a spawn failure.
 
 When a command fails, `./target/debug/mx log` prints the tail of
-`.mx/mx.log`: every failed command, warning and MCP tool error,
-one line per event, with the `cmd=` that reproduced it.
+`.mx/mx.log`: every failed command and warning, one line per event, with the
+`cmd=` that reproduced it.
 
 ### 4. Work from the local binary
 
@@ -151,14 +151,10 @@ banned while a feature is in progress:
 
 1. `install -m 755 target/debug/mx ~/.local/bin/mx` replaces the user's `mx`.
    The next session in any project runs a half-finished build.
-2. `mx install claude|codex|pi|omp|freepi|opencode|unharnessed` and `mx mcp install`
-   write the current binary's path into harness wiring. Codex entries
-   are machine-wide (`~/.codex/config.toml`), and
-   `mx install freepi` adds a row to free-pi's own trust store
-   (`~/.free-pi/agent/trust.json`); Claude, Pi, free-pi and OMP write
-   project files that pin the path and root, and `mx install omp` rewrites the
-   tracked `.omp/extensions/mx-omp.ts`. Doing this from a worktree points every
-   later session at a path that will be deleted and can dirty a tracked file.
+2. `mx install <harness>` rewrites the project's instructions block
+   (`AGENTS.md`, or `CLAUDE.md` for Claude Code) with the running binary's
+   description. Doing this from a worktree dirties a tracked file with text
+   that describes a build which is about to be deleted.
 
 A deliberate install happens only from the main checkout, after merge:
 
@@ -167,10 +163,9 @@ forge build --profile dist
 install -m 755 target/dist/mx ~/.local/bin/mx
 ```
 
-If a global config was already polluted by a worktree install, inspect the
-`command` entries in `~/.codex/config.toml` and point
-them back at the installed binary. Do not delete the files
-blindly: `mx install` merges, and they may contain other servers.
+If a tracked instructions file was rewritten by a worktree install, restore it
+from git and re-run `mx install <harness>` from the main checkout after the
+merge.
 
 ## Exploration budget
 
@@ -207,9 +202,8 @@ Know what is normal before deleting anything:
 | `.mx/config.toml` | local, created by `mx init` | Project config; don't commit it unless the team explicitly wants it |
 | `.mx/workers/*.json` | local, ignored | Worker records; remove a probe with `mx worker kill NAME --forget`; never commit |
 | `.mx/workers.lock` | local, ignored | Registry flock; leave it, never commit |
-| `.mx/agents/`, `mcp/`, `omp/`, `ORCHESTRATOR.md` | ignored | Generated at runtime; safe to leave |
-| `.mcp.json`, `CLAUDE.md`, `.pi/` | generated, untracked | Written by `mx install` or `mx mcp install`; do not commit from a worktree |
-| `.omp/extensions/mx-omp.ts` | tracked | `mx install omp` rewrites it with an absolute path; don't run that from a worktree |
+| `.mx/agents/`, `omp/`, `ORCHESTRATOR.md` | ignored | Generated at runtime; safe to leave |
+| `AGENTS.md`, `CLAUDE.md` | tracked | Carry the `<!-- mx:begin -->` block `mx install <harness>` rewrites; don't run that from a worktree |
 | `../mx-<name>` | outside the repo | Remove with `git worktree remove` |
 
 A worker that was killed keeps its record on purpose. `mx worker list` shows

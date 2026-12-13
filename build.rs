@@ -1,9 +1,9 @@
 //! Bake a git-derived version into the binary.
 //!
-//! `mx --version` and the MCP `serverInfo` read `MX_VERSION`, which this
-//! script composes from the Cargo version plus the commit count and short
-//! hash, so the number changes with every commit. Without git (an exported
-//! tarball or a vendored build) the Cargo version is used unchanged.
+//! `mx --version` reads `MX_VERSION`, which this script composes from the
+//! Cargo version plus the commit count and short hash, so the number changes
+//! with every commit. Without git (an exported tarball or a vendored build)
+//! the Cargo version is used unchanged.
 //!
 //! The `.dirty` suffix marks a non-pristine worktree (`git status
 //! --porcelain`, untracked files included). Under the reproducible-builds

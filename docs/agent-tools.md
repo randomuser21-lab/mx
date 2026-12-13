@@ -1,383 +1,475 @@
-# Agent tools: what a worker can use
+# What a worker can do: the mx CLI
 
-This page lists every capability an agent started by mx has, both as a parent
-(an agent launched by the orchestrator) and as a child (an agent that agent
-spawns). The tools are the same set; only the reachable workers, the recorded
-tree position and the optional `--mx-tools` policy differ.
+mx runs each agent in its own tmux session with its own harness, and controls it
+through the `mx` binary alone. There is no server to connect to, no tool list to
+advertise and no per-harness wiring: every worker, in every harness, has the
+same handle — `mx` on its PATH, a worker name, and the environment variables mx
+exports at spawn. `mx install <harness>` writes the project instructions block
+and nothing else.
+
+This is a deliberate design decision, not a gap: the CLI is the whole control
+surface, so a model that can run a shell needs no protocol to drive a team. Do
+not add a server back on top of it.
 
 Three layers stack in every harness started by `mx worker spawn`:
 
 1. **The harness's own tools.** Untouched. Claude's subagents, Codex's shell,
    Pi's and OMP's built-in tools all still work. mx workers are an *extra*
    capability, not a replacement.
-2. **The twelve mx tools** (eleven gated plus the always-on `report_feedback`): `spawn_worker`, `spawn_team`, `wait_workers`,
-   `list_workers`, `list_models`, `read_worker`, `message_worker`,
-   `message_parent`, `message_children`, `message_objective`,
-   `set_worker_status`, delivered
-   per harness as MCP tools or, for OMP, as in-process tools — plus the
-   always-available `report_feedback` tool described below.
-3. **The `mx` CLI**, which the harness can also run from a shell. A restricted
-   worker is gated there too, so it cannot route around the tool policy, except
-   for the feedback box (`mx feedback report`), which is deliberately ungated.
+2. **The mx CLI.** `mx worker spawn|list|wait|inbox|messages|send|broadcast|
+   status|submit-result`, plus `mx objective`, `mx feedback report` and
+   `mx back`. Same verbs for the orchestrator and for a worker inside a pane.
+3. **The dashboard** (`mx`, `mx tui`, `mx master`) for the human, who can watch,
+   type into a worker, restart it or close it.
 
-The declaration of record is `TOOL_NAMES` in `src/mcpconfig/`; the tool
-schemas are in `src/mcp/`; the policy is in `src/policy/`. `report_feedback`
-is the one tool outside `TOOL_NAMES` on purpose: it is served by every policy.
+A subagent is your harness's own helper: the harness runs it for a task and
+hands you the result. Use one for exploration, search, mechanical edits and
+fan-out. A worker is an isolated tmux session with its own harness, context
+window and terminal: it keeps running after your turn, mx tracks it and the
+user can watch or steer it in the dashboard, and `--harness` can run a different
+harness. Use one when the work must outlive this turn, when the user should
+watch or steer it, or when it needs its own context window.
 
-## The twelve tools
+Every command documents itself: `mx worker --help` lists the verbs,
+`mx worker <verb> --help` lists the exact options of one, and `mx help COMMAND`
+prints the same page. `mx orchestrator-skill` prints the supervision playbook
+and `--checklist` the longer reference; both are compiled into the binary, so
+they are the same in every harness and every project.
 
-Every tool returns text (MCP wraps it in one `text` content block). The JSON data
-tools (`list_workers`, `list_models`, `spawn_team`) and `read_worker` also attach
-the same JSON as `structuredContent` (raw, validated against their
-`outputSchema`), so a client can parse it without re-reading the text. Business
-errors come back as `isError: true` results, not JSON-RPC errors; a malformed
-request is a JSON-RPC `-32602` instead.
+## mx worker spawn
 
-| Tool | Arguments | What it does |
-|---|---|---|
-| `spawn_worker` | `name`, `task` (required); `harness`, `directory`, `model`, `mx_tools`, `objective` (optional) | Start a worker: a detached tmux session running its own harness. The caller is recorded as the child's parent. |
-| `spawn_team` | `workers` (required array of `{name, task, harness?, model?, memory_mb?, mx_tools?}`); `objective`, `directory`, `mx_tools`, `harness`, `max_in_flight`, `memory_budget_mb`, `stream_timeout_secs` (all optional) | Start a whole team in one call: every member shares the parent, the directory, the objective and the default tool policy. Returns `{"created": [...], "failed": [...]}`; see below for the partial-failure contract. |
-| `wait_workers` | `names` (string array, optional), `objective`, `parent`, `idle_settle` (optional), `timeout_seconds` (1-120, default 45) | Block server-side until workers settle. |
-| `list_workers` | `objective`, `parent`, `limit` (optional) | Every worker in the project as JSON, with refreshed statuses. Either filter narrows the list before the status probe, so a big team does not pay for the members you did not ask about. `limit` caps the returned workers (default 200); `count` is the total and `truncated` is true when more exist. |
-| `list_models` | `harness` (optional) | The model names a harness offers, from its `models_command` or static list. Omit `harness` for `general.default_harness`. |
-| `read_worker` | `name` (required); `inbox`, `messages`, `since`, `response_format` (optional) | The last 80 lines of a worker's terminal, sanitized (`response_format: concise` returns the last 20). With `inbox: true`, the result lines it appended to its outbox since this reader's stored cursor - per-reader, at-least-once (a crash between delivery and commit replays the lines for the same reader; never exactly-once). With `messages: true`, the messages delivered to it since that reader's cursor, from the log `send` appends to. |
-| `message_worker` | `name`, `message` | Type a message plus Enter into a running worker and mark it `running`. Sends to one pane are serialised by a per-pane lock and verified against the located pane incarnation; a lock failure, an incarnation change, or a text still parked in the composer after re-submit is an error, not a delivered message. A settled worker (`done`, `error`, `paused`, `killed`) stays settled: a confirmed delivery does not revive the record, so a broadcast to a finished team does not hang every wait. |
-| `message_parent` | `message` | Message the worker that spawned this session, without knowing its name. |
-| `message_children` | `message`, `depth` (optional, default 1) | One message to the children of this session: its direct children, or with `depth` N every worker N parent hops below it. The log line names the caller (`from`), so a parent can tell its children apart. |
-| `message_objective` | `message` (required); `objective` or `parent` (one required) | One message to every live worker of a scope: an objective's workers, or the direct children of one worker. The caller and its ancestors are never targets. Runs the sends concurrently (at most 8 at once). |
-| `set_worker_status` | `name`, `status` | Set `running`, `waiting`, `done`, `error` or `paused`. `killed` is not a label: it is the record of a closed tmux session, so only `mx worker kill` sets it. |
-| `report_feedback` | `feedback` (required), `context` (optional) | Append a problem report to the machine-wide feedback box. Always available, whatever the policy. |
+```
+mx worker spawn [--name NAME] [--harness HARNESS] [--task TEXT] [-d DIR]
+                [--model NAME] [--objective NAME] [--open]
+                [--approve] [--no-approve] [--approve-timeout SECS]
+```
 
-### Behaviour annotations
+Starts one worker: a record in the registry, then a detached tmux session
+running the harness with the task. The calling session is recorded as the
+child's parent, so the dashboard tree shows whoever actually spawned it.
 
-Every tool carries MCP `annotations` so a client can auto-approve the safe ones
-and confirm the mutating ones. The hints are advisory (never a security
-boundary) but a missing `readOnlyHint` defaults to `false`, which is wrong for a
-read-only tool, so all four are always present.
+- `--name, -n` is unique in the project and at most 48 characters; it becomes
+  the tmux session name and the dashboard label. It is generated when omitted.
+- `--task, -t` is the work to do, also accepted as the first free argument. An
+  empty task opens the harness interactively instead of spawning a worker that
+  waits for input.
+- `--harness, -H` defaults to `general.default_harness`. Built-ins:
+  `claude`, `codex`, `freebuff`, `omp`, `pi`, `freepi`, `opencode`,
+  `unharnessed`; `mx config` lists what this machine has configured.
+- `--dir, -d` defaults to the project root.
+- `--model, -m` pins a model on the harness command line, where the harness's
+  `model_args` template says, and the record keeps it so a restart relaunches
+  the same model. A harness with no `model_args` rejects the flag instead of
+  dropping it; `mx models HARNESS` lists what a harness offers.
+- `--objective, -O` names the shared goal this worker belongs to; the slug goes
+  on the record and the document is folded into the brief (see "Shared
+  objective").
+- `--open` attaches to the new session.
+- `--approve` records the worker as `pending` and stops: the harness starts
+  only after `mx worker approve NAME`. `--no-approve` is the per-spawn
+  countermand to `general.default_approve`, and `--approve-timeout SECS`
+  denies a request nobody answers (`0` uses `general.approve_timeout_secs`,
+  itself `0` = wait forever).
 
-| Tool | readOnly | destructive | idempotent | openWorld |
-|---|---|---|---|---|
-| `list_workers`, `read_worker`, `wait_workers` | yes | no | yes | no |
-| `list_models` | yes | no | yes | yes |
-| `spawn_worker`, `spawn_team` | no | yes | no | yes |
-| `message_worker`, `message_parent`, `message_children`, `message_objective` | no | yes | no | yes |
-| `set_worker_status` | no | yes | yes | no |
-| `report_feedback` | no | no | no | no |
+Output is one line, `SESSION  NAME  HARNESS`. A worker left pending prints
+`NAME  HARNESS  pending approval` and the approve command instead.
 
-The design rationale behind these choices is the per-tool table below.
+Nesting is bounded by `general.max_depth` (default 4; `0` disables spawning
+from inside a worker): a spawn deeper than that fails with "worker nesting limit
+reached".
 
-### spawn_worker
+## mx worker spawn-team
 
-- `name` is unique per project, at most 48 characters, and becomes the tmux
-  session name and the dashboard label.
-- `task` must be non-empty. An empty task is rejected rather than spawning a
-  harness that sits waiting for input.
-- `harness` defaults to `general.default_harness` (built-ins: `claude`,
-  `codex`, `pi`, `omp`, `freepi`, `opencode`, `unharnessed`;
-  `mx config` lists configured ones).
-- `directory` defaults to the project root.
-- `model` pins a model on the harness command line. The flag lands where the
-  harness's `model_args` template says; a harness without `model_args` rejects
-  it. `list_models` reports what a harness offers, and the record keeps the
-  choice for a restart.
-- `mx_tools` narrows the child's policy (`all`, `parent-only`, `none`, or a
-  comma-separated list). It may only be a subset of the caller's policy.
-- `objective` names the shared goal this worker belongs to. The slug is
-  recorded on the worker and the text of `.mx/objectives/NAME.md` is
-  folded into its brief, so a whole team starts from one document instead of a
-  task string repeated by hand. See "Shared objective" below.
-- The MCP server always records the caller as the parent, so a grandchild
-  appears under the worker that actually spawned it.
-- Nesting is bounded by `general.max_depth` (default 4, `0` disables spawning
-  from inside an agent). Exceeding it fails with "agent nesting limit reached".
+```
+mx worker spawn-team SPEC.json [--open]
+                       [--max-in-flight N] [--memory-budget MB]
+                       [--stream-timeout SECS]
+mx worker spawn-team --file SPEC.json
+```
 
-### spawn_team
+Starts a whole team from one JSON spec, so a team a worker describes can be
+replayed by hand and a team written by hand can be handed back unchanged:
 
-One call, one team. The members are validated *before* any tmux session is
-created: an invalid or duplicate name, an empty task, an unknown harness, a
-member that would widen the
-caller's tool policy, two names that map to one session, or a member that
-already exists all fail the call with nothing started.
+```json
+{
+  "objective": "de-risk-mx",
+  "directory": "/path/to/tree",
+  "harness": "omp",
+  "max_in_flight": 4,
+  "stream_timeout_secs": 600,
+  "workers": [
+    {"name": "spawn-audit", "task": "Audit the spawn path", "harness": "omp"},
+    {"name": "protocol", "task": "Check the report channel"}
+  ]
+}
+```
 
-A failure *after* that point is reported, not undone - a tmux session cannot be
-rolled back, so the report is the contract:
+Only `workers` is required, and each member needs `name` and `task`. A member
+may add `harness`, `model` and `memory_mb`; the top-level `harness` is the
+default for members that name none, and the three budget keys are the
+counterparts of `--max-in-flight`, `--memory-budget` and `--stream-timeout`.
+A team is at most 12 members; a larger spec is refused before anything starts.
+
+Every member is validated *before* the first tmux session: a bad or repeated
+name, two names that map to one session, an unknown harness, an empty task or a
+member that already exists fails the call with nothing started. A failure
+*after* that point leaves the earlier members running — a tmux session cannot be
+rolled back — and the report names exactly which ones:
 
 ```json
 {"created":[{"name":"a","session":"mx-a","harness":"omp"}],
  "failed":[{"name":"b","error":"worker `b` already exists"}],
- "warnings":[{"name":"a","warning":"could not bind tmux return key: ..."}]}
+ "warnings":[{"name":"a","warning":"could not bind tmux return key: ..."}],
+ "deferred":["c"]}
 ```
 
-`created` members are live and running. An orchestrator retries exactly the
-failed members. The CLI exits 1 whenever the team was not fully started —
-nothing started, any member failed after preflight, or a stream stopped
-early with members `deferred` — while still printing the report (the MCP
-tool returns the report text and has no exit code). A team is at most
-12 members (`worker::MAX_TEAM`); split a bigger job into waves. The spec's
-top-level keys include `harness` (the default for members that name none;
-a member's own `harness` wins) and the streaming budget `max_in_flight`,
-`memory_budget_mb` and `stream_timeout_secs`; through MCP a non-null budget
-that is not a positive integer is rejected. The CLI side is
-`mx worker spawn-team --file SPEC.json`, and the spec file is the interface -
-the OMP extension writes it in a temp dir and removes it afterwards.
+`deferred` appears only when a stream stopped early. `--max-in-flight` and
+`--memory-budget` turn the batch into a stream: members start in spec order, at
+most N at a time and only while the declared memory of the running members adds
+up to the budget, and the next one starts as one finishes. A member that
+declares no `memory_mb` is assumed to cost an even share of the budget. The call
+is still synchronous: `--stream-timeout SECS` (default 3600) stops the stream
+and lists the members that never started under `deferred`.
 
-### wait_workers
+Exit status is 0 when every member either started or was recorded `pending` for
+approval, and 1 when no member started, when any member failed after preflight,
+or when a stream stopped early. Under `general.default_approve = true` nothing
+is launched: every member is recorded `pending` and listed in `created`, and the
+exit status is 0.
 
-A worker counts as finished when its status is `done`, `error` or `killed`.
-The result is
-`finished: <names>. pending: <names>. errors: <name (reason),...>. statuses: <name=status,...>`.
-`errors:` lists workers whose health probe failed (a wedged pane or an error
-tail), each as `name (reason)`; such a worker settles the wait and is never
-counted under `finished:`.
-Stable output for six seconds (with `idle_settle`) only ends the wait early: an
-idle worker stays in `pending`, with `(idle)` in `statuses`, because its status
-is still running. A false "finished" would invite a second wave over live
-workers. An unknown requested name is an error, not a silent timeout.
-`timeout_seconds` is clamped to 1-120, matching the schema and Codex's 130 s
-tool timeout.
+## mx worker list
 
-`names` is an explicit list. `objective` and `parent` are *selectors*, resolved
-against the registry on every check, so a worker spawned while you wait joins
-the watch instead of being missed. Every explicit selector - names, objective
-or parent - turns the six-second idle rule **off**: a quiet worker is usually
-one that is thinking, and reporting it as finished while it is still running
-is the mistake the rule causes. Pass `idle_settle: true` to get it back, or
-`--idle` on the CLI. A scope that matches no worker at all is an error rather
-than a quiet success.
+```
+mx worker list [--json] [--objective|-O NAME]
+```
 
-### list_workers
+Without `--json`: one line per worker, `NAME HARNESS STATUS AGE TASK`. With
+`--json`: one array with every field per worker — `name`, `harness`, `task`,
+`dir`, `session`, `created`, `updated`, `status`, `orchestrator`, `parent`,
+`depth`, `socket`, `has_outbox`, `objective`, `model`, `health`, `idle` and
+`last_output_secs`. `--objective` keeps only the workers of that team.
 
-Returns `{"calling_agent": ..., "parent": ..., "workers": [...]}` where each
-worker carries the same fields as `mx worker list --json`: `name`, `harness`,
-`task`, `dir`, `session`, `created`, `updated`, `status`, `orchestrator`,
-`parent`, `depth`, `socket`, `mx_tools`, `has_outbox`, `objective` and
-`model`. Statuses are refreshed before the listing, using the same code as the
-CLI.
+Statuses are refreshed against tmux before printing, so `status` and `health`
+describe the pane now and not what was last written. `health` is `ok`,
+`stalled` (the pane is alive but the harness has not written for three
+minutes), `error` (the tail names a cause that will not recover) or `unknown`
+(nothing has looked at tmux yet). Health never changes `status`: a wedged
+harness still reads `running`, which is what `last_output_secs` and the `wait`
+report are for.
 
-`mx_tools` is `null` when the worker inherits its parent's policy and an array
-when it carries its own - an
-empty array is the explicit `none`, which is a different thing from inheriting.
+## mx worker children
 
-### list_models
+```
+mx worker children [NAME] [--json] [--depth|-D N]
+```
 
-Returns `{"harness": ..., "models": [...]}` for one harness: the names come
-from its `models_command` when configured, else its static `models` list in
-`.mx/config.toml`. With no `harness` argument it answers for
-`general.default_harness`. This is the discovery path for `spawn_worker`'s
-`model` argument; `mx models` prints the same list.
+The workers below a parent: the calling worker by default, or `NAME`. `--depth`
+walks that many parent hops down — `1` (the default) is the direct children,
+`2` includes grandchildren. `--json` prints the same records as
+`mx worker list --json`.
 
-### read_worker
+Inside a worker, naming a worker outside its own subtree is refused, with the
+names that are in range; a caller with no resolvable identity at all is an
+error. Without `--json` the output is `NAME STATUS SESSION`, one line per child,
+or `No children.`
 
-Returns `Worker:`, `Harness:`, `Status:`, `Task:` and then the terminal output.
-`remain-on-exit` keeps the pane after the harness exits, so this still works on
-a finished worker and returns its final answer. Text passes through
-`util::sanitize_terminal_text` before display.
+## mx worker wait
 
-With `inbox: true` it reads the worker's report channel instead: the header is
-`Worker:`, `Harness:`, `Status:`, `Task:`, `Outbox:`, `Cursor:`, then a JSON
-array of `{"line":N,"json":VALUE}` entries. Only complete new lines come back
-(no half-written line while a worker is mid-append), malformed lines are
-reported with `"json":null` rather than dropped, and a worker with no outbox is
-an empty array with a null cursor, not an error. The cursor is per reader:
-each named (resolved-caller) reader has its own persisted cursor file and
-lock, and the legacy/orchestrator reader keeps the historical per-worker
-file, so two parents reading the same worker advance independently.
-Delivery is at-least-once, never exactly-once: the cursor is committed only
-after the lines are handed back, so a crash between delivery and commit
-replays those lines on the next read by the same reader; once committed, a
-second read by the same reader returns only what is new. The optional
-`since` argument replays from an explicit cursor without moving the stored
-position. Gated as
-`read_worker`, same as the terminal read and the `mx worker inbox` CLI verb.
-Channel reads are scoped to the caller's subtree: `read_worker` with `inbox:` or
-`messages: true`, `mx worker inbox` and `mx worker messages` (with or without
-`--all`) read the caller itself and its descendants at any depth, and refuse a
-sibling or an uncle by name, listing the names that are in range. The
-orchestrator, and a caller no record owns, still reads every worker. Inside a
-worker both verbs default to the caller's own log.
+```
+mx worker wait [NAME...] [--objective|-O NAME] [--parent NAME]
+               [--idle|--no-idle] [--timeout|-t SECS]
+```
 
-### message_worker / message_parent / message_children / message_objective
+Blocks until the selected workers settle. A worker counts as finished when its
+status is `done`, `error` or `killed`. With no name and no scope, it waits for
+every worker in the project.
 
-The first three go through `worker::send_as` with the caller's name in `from`;
-`message_objective` fans one message out through `worker::broadcast`. A send
-probes the registry lock first - a lock failure is an error with nothing
-typed, there is no lock-free fallback - then holds a per-pane flock across
-locate, type+Enter, the composer confirm and the final save, so two senders
-to the same pane cannot merge their texts and a concurrent kill cannot
-resurrect the record. The pane is located by its immutable `pane_id` and
-re-verified before typing and after the confirm: an incarnation change is
-an error with no keystroke to the successor pane, no status save and no
-message-log line. The registry lock itself is not held across typing, which
-is what lets a broadcast send to many different panes at once (see
-`message_objective`). If the text is still parked in the composer after the
-re-submit Enter, the send errors as not confirmed delivered (the text may
-still be sitting there) before any status save or log append, instead of
-reporting a parked message as sent.
-Empty messages are rejected. A target whose session is not live
-(`session_live`, not the weaker `has_session`) is refused. `message_parent`
-errors with "this worker has no parent" for a worker spawned by the
-orchestrator. `message_children` reports a dead child as `name: not running`
-in the `Failed:` list and fails the call when nothing was delivered; it
-returns `No children to message.` only when the worker has no direct children
-at all.
+The report is one line:
 
-Every successful send - tool or CLI - also appends one JSON line to the
-worker's message log (`.mx/workers/<stem>.messages.jsonl`), shaped
-`{"ts", "from", "to", "text", "kind"}` with newlines escaped so a message is
-always one line. A failed send writes nothing. `read_worker` with
-`messages: true` (and `mx worker messages NAME`, same flags as `inbox`)
-reads that log with the same cursor discipline as the inbox: per reader
-and at-least-once, a consuming read advances this reader's stored cursor
-only after delivery (a crash between delivery and commit replays the lines
-for the same reader), `since` replays without moving it, a
-malformed line survives as `"json":null`. The cursor lives in its own file
-(`<stem>.messages.cursor` for the legacy reader,
-`<stem>.messages.<reader-stem>.cursor` for a named one);
-`mx worker kill --forget` removes it with the
-record. The log is append-only for the same reason the outbox is: a stored
-cursor points into it by byte offset.
+```
+finished: <names>. pending: <names>. errors: <name (reason),...>. pending_approval: <names>. statuses: <name=status,...>
+```
 
-### message_objective
+plus `. disappeared: <names>` when a worker seen during the wait is gone (or
+came back under a new incarnation) at the end. `errors:` lists workers whose
+health probe failed — a wedged pane or an error tail — each as `name (reason)`;
+such a worker ends the wait and is never counted as finished, because its
+harness is still running. `pending_approval:` lists workers waiting for
+`mx worker approve`.
 
-`objective` selects every worker spawned for that objective; `parent`
-selects the direct children of one worker. The two selectors are mutually
-exclusive on this tool: giving both is an error. (The CLI spelling,
-`mx worker broadcast`, instead lets `--objective` win when both are given,
-and has no `-O` alias.) The caller and its ancestor chain are never
-targets, so an
-orchestrator messaging its own team does not message itself, and the sends
-run concurrently - bounded at 8 threads, never more than the target count -
-because every `send_text` waits out a measured 100 ms gap before Enter.
-A dead target is reported as `name: not running` in the `Failed:` list
-rather than skipped. A per-target lock failure, incarnation change, or
-text still parked in the composer after re-submit likewise lands in
-`Failed:` with its reason, never in `Delivered:`; a scope whose every live
-worker is dead, or that matches nobody but the caller and its ancestors, is
-an error ("no worker matches objective `X`"), the `wait_workers` precedent: a
-broadcast to nobody must not read as success.
+`--objective` and `--parent` are *selectors*, resolved against the registry on
+every check, so a worker spawned while you wait joins the watch. `--parent ""`
+waits for the root workers. Every explicit scope — names, objective or parent —
+starts with the idle rule **off**: a quiet worker is usually one that is
+thinking, and reporting it as finished while it is still running invites a
+second wave over live workers. `--idle` turns that rule back on (six seconds of
+unchanged output ends the wait early), and `--no-idle` forbids it explicitly; an
+idle worker stays `pending` with `(idle)` in `statuses`, never `finished`. A
+scope that matches no worker at all is an error, not a quiet success, and an
+unknown requested name is an error rather than a silent timeout.
 
-### set_worker_status
+`--timeout SECS` is a whole number of seconds, defaults to 45 and is clamped to
+1..120. Exit status: 0 when the wait completed (every selected worker finished,
+or it ended under your own rule — an `--idle` settle or a wedged pane under
+`errors:`), and 1 on a timeout with work still unfinished, on a disappeared
+worker, and on an error such as an unknown name or an empty scope.
 
-Only five statuses are accepted — `running`, `waiting`, `done`, `error`,
-`paused`; `killed` belongs to `mx worker kill` alone and `exited` is
-synthesized by refresh, never persisted. A worker reports itself with
-`mx worker submit-result` (status and a readable result line) or, when there
-is nothing to report, `mx worker status done`; both take the caller's name
-from the resolved caller (pane first; a no-tty env claim only when a record
-backs it). On the host side a successful write
-also deletes the worker's status channel, so a self-report that was
-never merged cannot overwrite the newer record. The new status is affirmed
-(`is now X` on this tool, `NAME X` on the CLI) only once the persisted
-record carries it: when `set_status` could only queue the report in the
-status channel, the reply says "queued" until the host merge lands (and
-that merge may still refuse it). `set_worker_status` keeps the
-historical any-target behaviour; the
-policy value `set_worker_status:self` narrows it so the caller may only change
-its own record. Both the MCP tool and the CLI refuse another target with
-`tool set_worker_status:self does not allow setting another worker's status`.
-The two spellings cannot be combined in one policy.
+## mx worker capture
 
-### report_feedback (always available)
+```
+mx worker capture NAME [--lines|-n N] [--json]
+```
 
-An agent that hits a broken harness, a missing capability or a confusing tool
-should call `report_feedback` with what happened and the context it had (task,
-files, exact error, attempts). mx adds the worker name, parent, project root,
-tmux session and harness, then appends one JSON line to a single file on the
-machine:
+The worker's terminal: `NAME`, `SESSION`, `STATUS`, `TASK`, then the output.
+`--lines` defaults to 80. `remain-on-exit` keeps the pane after the harness
+exits, so this still works on a finished worker and returns its final answer;
+text passes through the sanitising display path before it reaches the terminal.
+`--json` returns `name`, `session`, `status` and `output`.
 
-  $XDG_DATA_HOME/mx/feedback.jsonl   (else ~/.local/share/…)
+## mx worker inbox
 
-The box is machine-wide rather than per project: a worktree can be deleted
-while its feedback survives. It is outside the tool policy on purpose — a
-worker with `--mx-tools none` must still be able to say something is broken —
-so `tools/list` advertises it for every policy, `call_tool` serves it before
-the gate, and the Codex/OMP allowlists add it explicitly. Pi gets it through
-tools/list like the other tools.
+```
+mx worker inbox [NAME] [--all] [--json] [--since CURSOR] [--reset]
+```
 
-The other end is the CLI: `mx feedback report --feedback TEXT [--context TEXT]`
-(or `--stdin`), `mx feedback list [--json] [--limit N]`, `mx feedback prune
-(--before DATE | --worker NAME) [--dry-run] [--json]` and `mx feedback path`.
-`MX_FEEDBACK_FILE` overrides the location. Reports are never sent anywhere:
-they stay in that file, newest at the end, with a rotation at 4 MiB.
+The report channel. A worker appends one JSON value per line to
+`<dir>/sandbox/<name>/OUTBOX.jsonl`; `mx worker submit-result` writes the
+result line, and a worker may append its own.
 
-`prune` drops reports: `--before` takes `YYYY-MM-DD` as midnight UTC or an RFC
-3339 stamp, the two filters narrow each other, and a prune with neither is
-refused rather than emptying the box. `--dry-run` prints what would go and
-writes nothing; the rewrite is atomic and keeps the file's mode. `report`
-(also spelled `submit`, with `--message` as an alias of `--feedback`) is
-ungated for every policy. Reading the box back is not: `list`/`ls`, `path`
-and `prune` refuse a caller resolved as a worker — a worker may add to the
-machine-wide file, never read or erase what other projects filed.
+A read returns the complete lines that appeared since *this reader's* last
+committed read. Human output is `name:LINE  <json>` per line, with a malformed
+line printed as `name:LINE  invalid JSON: <text>` instead of swallowed. `--json`
+returns `{"name":…,"cursor":…,"lines":[{"line":N,"json":VALUE}],"skipped":N}`;
+`--all --json` returns `{"workers":{"<name>":{"cursor":…,"lines":[…],"skipped":N}}}`
+and only for workers that actually have an outbox. A worker with no outbox yet
+prints `NAME: no OUTBOX.jsonl yet (path)` rather than an error.
 
-## How each harness receives the tools
+- Inside a worker, `NAME` defaults to that worker's own outbox.
+- `--all` reads every worker in your subtree that has an outbox.
+- `--since CURSOR` replays from an explicit cursor without moving the stored
+  one; `--reset` starts from the beginning. Both choose a starting point, so
+  give one. `--since` and `--all` are exclusive, and so are a name and `--all`.
+- The cursor is keyed by (emitting worker, reader) in the workers directory of
+  the project state directory: the legacy (orchestrator) reader keeps
+  `<stem>.inbox.cursor`, a named resolved caller gets
+  `<stem>.inbox.<reader-stem>.cursor`, so two parents reading the same worker
+  advance independently. Delivery is at-least-once, never exactly-once: the
+  cursor is committed only after the lines are printed and flushed, so a crash
+  in between replays those lines for the same reader.
+- A half-written line (no newline yet) waits. A truncated file resets the
+  cursor with a warning. `has_outbox` in `mx worker list --json` says whether a
+  worker has one at all.
 
-`mx worker spawn` wires the server per launch, so the user's global harness
-configuration is not required and worker identity is exact.
+Reads are scoped to the caller's subtree: `mx worker inbox` and
+`mx worker messages` (with or without `--all`) read the caller itself and its
+descendants at any depth, and refuse a sibling or an uncle by name, listing the
+names that are in range. The orchestrator, and a caller no record owns, still
+reads every worker.
 
-| Harness | Delivery | Identity |
-|---|---|---|
-| `claude` | Per-worker JSON at `.mx/mcp/claude-<slug>.json`, launched with `--mcp-config=<file> --strict-mcp-config --allowedTools=mcp__mx__*`. Tools are called `mcp__mx__spawn_worker`, etc. | `mx mcp --root R --self NAME [--parent P]` in the entry's args |
-| `codex` | `-c mcp_servers.mx={...}` on the invocation, with `startup_timeout_sec=10`, `tool_timeout_sec=130`, `enabled_tools=[...]` filtered by the policy and `default_tools_approval_mode="approve"`. Runs embedded (`--no-daemon`) with `approval_policy="never"` and a private `mx-<slug>` profile carrying the project trust entry. | `--self NAME [--parent P]` in the server args, plus the inherited worker environment |
-| `pi` | Project entry in `.pi/mcp.json` plus `-e <state>/pi/mx-pi.ts`, which registers the server with `exposure: "direct"` and a 130 s timeout. | `--self NAME [--parent P]` from `MX_AGENT`/`MX_PARENT` in the loaded extension |
-| `omp` | In-process TypeScript extension passed with `-e` - the tracked `.omp/extensions/mx-omp.ts` when present and current, otherwise a private copy under `.mx/omp/`. Tools are native (no JSON-RPC), registered only if `MX_TOOLS` permits them. | `MX_AGENT`/`MX_WORKER`/`MX_PARENT` in `process.env` |
-| `freepi` | Project entry in `.pi/mcp.json`, the same file Pi reads. No `-e`: free-pi parses its own argv and exits on `-e`, `--append-system-prompt` or a positional prompt before Pi ever runs. `.pi/` only counts after the project is trusted, so the driver also records the project in `~/.free-pi/agent/trust.json` (the prompt it replaces is one a worker cannot answer). | `--self`/`--parent` absent; identity comes from `MX_AGENT`/`MX_PARENT`, which the stdio child inherits |
-| `opencode` | Project entry in `opencode.json` (read from the start directory and `.opencode/opencode.json`); there is no per-launch flag, so the entry is identical for every worker. | `--self NAME [--parent P]` in the server args, plus the inherited worker environment |
-| `unharnessed` | Project entry in `.unharnessed/settings.json`, read by a standalone session walking up from its start directory. No baked identity: a standalone session has no worker. | none; `mx mcp` walks up to the nearest project root |
+## mx worker messages
 
-### Harnesses with no prompt argument
+```
+mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
+```
 
-`freepi` refuses a positional prompt on its command line (free-pi exits on
-anything it does not document). Its harness entry therefore ships `prompt = ""`,
-and `worker::spawn` types the brief and the task into the pane once it has
-painted (bounded wait, never longer than 15 s), which is the same path
-`mx worker send` uses. free-pi is typed one line and pressed Enter ten times
-over ~10 s, because it wedges on a bracketed paste and drops the first Enter
-after painting; a `freepi` spawn therefore takes ~12 s. A text over 4000 bytes
-is pasted through a tmux buffer instead of one `send-keys` (tmux rejects an
-oversized client command with `command too long`); the single-line case is
-pasted without the bracketed markers. See
-`docs/sharp-edges.md`. A `freepi` restart resumes the saved conversation with
-`resume_args = ["--continue"]` and sends nothing: the record keeps the original
-task for the dashboard, and the worker restarts `waiting`.
+The message log: every message `mx worker send` and `mx worker broadcast`
+delivers is appended to `<stem>.messages.jsonl` in the workers directory, one
+JSON line per message, `{"ts":…,"from":…,"to":…,"text":…,"kind":"message"}` with
+newlines escaped so a message is always one line. This reads that log back.
 
-Any other configured harness gets no mx wiring (`src/harness/` returns no args and
-no files through the driver defaults); its agent can still use the CLI.
+Same flags, same subtree scope and the same per-reader, at-least-once cursor
+discipline as the inbox; cursors live beside the log in
+`<stem>.messages.cursor` (legacy reader) and
+`<stem>.messages.<reader-stem>.cursor` (named reader). The log rotates at 8 MiB
+into `<stem>.messages.jsonl.1`; a failed send writes nothing, because the log
+records deliveries, not intents.
 
-OMP appends `MX_BRIEF` to the system prompt in `before_agent_start`, so the
-tools are known even when the project has no `AGENTS.md`; a session mx did not
-start gets a short sentence instead.
+## mx worker send
 
-The canonical capability text - when a worker beats a built-in subagent, how to
-start one, and one entry per tool written the way a harness describes its own
-tools (call shape, what it is for, when to reach for it) - lives once, in
-`src/mcpconfig/` (`capability_rule_lines` / `capability_cli_lines` /
-`capability_tool_lines_for`, the `TOOL_DOCS` table and the flattened
-`capability_rule_paragraph`). Each surface renders the parts it can carry, so
-none of them can drift:
+```
+mx worker send NAME TEXT
+```
 
-| Surface | What it carries |
-|---|---|
-| The spawn-time brief (system prompt, `MX_BRIEF`) | the title, the rule, the CLI form when the worker's policy allows `spawn_worker`, and one `TOOL_DOCS` entry per tool that same policy allows: naming a tool every call refuses makes a model keep retrying it |
-| `AGENTS.md`/`CLAUDE.md` `<!-- mx:begin -->` block written by `mx install` | everything, for a harness started outside mx and for every tool |
-| Codex `developer_instructions` | the rule and the full tool inventory, flattened to one line (`toml_string` cannot escape newlines) |
-| MCP `initialize.instructions` | only the tool list, or for a restricted worker only its allowed subset: the prose is already in the brief above it |
-| `spawn_worker` tool description (MCP and OMP) | the flattened rule, because that is the text a model reads while deciding |
-| OMP `before_agent_start` | the brief alone when mx started the session; otherwise the tool names this process registered plus the rule |
+Types `TEXT` into the worker's pane followed by Enter, which is how you answer
+a harness that is waiting on a prompt or steer a running worker. `TEXT` is the
+rest of the line, joined with spaces.
 
-Which harnesses put the brief in the system prompt is a per-harness `brief_args`
-question, not a wording one: claude, pi and unharnessed take
-`--append-system-prompt`, codex takes `developer_instructions`, and OMP reads
-`MX_BRIEF`. freepi and opencode expose no system-prompt flag (free-pi's parser
-refuses every flag but its own), so for those two the `mx` block in the project
-instructions file is the only channel - which is why `mx install` writes it.
+Sends to one pane are serialised by a per-pane lock and addressed to the located
+pane incarnation (`pane_id`), re-verified before typing and after the composer
+check: a lock failure is an error with nothing typed, and an incarnation change
+is an error rather than a delivery to the successor pane. If the text is still
+parked in the composer after a re-submit Enter, the send is reported as not
+confirmed delivered instead of as a success. A target whose session is not live
+is refused, and an empty message is rejected. Success prints nothing.
 
-A copy of the extension that still carries the `__MX_CAPABILITY_RULE__` sentinel
-is treated as stale and refreshed: the header alone does not prove the rule was
-injected, and without it the `spawn_worker` description falls back to a short
-sentence. The committed `.omp/extensions/mx-omp.ts` therefore holds the injected
-rule with the binary path left as its sentinel.
+The caller's name is recorded as `from` in the message log. The message thread's
+counterpart from a child's side is `mx worker send` to the parent's name —
+mx does not infer "my parent" for you, but the name is in `MX_PARENT` and in
+`mx worker list --json`.
 
-`mx mcp install` only prepares server wiring; it does not write instructions.
+## mx worker broadcast
+
+```
+mx worker broadcast --objective NAME TEXT
+mx worker broadcast --parent NAME TEXT
+```
+
+One message to every live worker of a scope. `--objective` addresses every live
+worker spawned for that objective; `--parent` addresses every live direct child
+of that worker. Give one scope: if both are given `--objective` wins. There is
+no `-O` alias on this verb (unlike `wait`, `list` and `spawn`).
+
+The caller and its ancestor chain are never targets, so an orchestrator
+messaging its own team does not message itself. A dead target is reported as
+`NAME: not running` in the `Failed:` list rather than skipped; a lock failure,
+an incarnation change or a text still parked in the composer likewise lands in
+`Failed:`, never in `Delivered:`. A scope whose every live worker is dead, or
+that matches nobody but the caller and its ancestors, is an error — a broadcast
+to nobody must not read as success.
+
+The report is `Delivered to: … Failed: ….` and the exit status is 1 when
+nothing was delivered. The per-worker sends run concurrently (at most 8 at a
+time), so a wide fan-out does not pay the per-message Enter gap serially.
+
+## mx worker status
+
+```
+mx worker status NAME           read one worker's status, harness and health
+mx worker status                inside a worker: read this worker's status
+mx worker status NAME STATE     running|waiting|done|error|paused
+mx worker status STATE          from inside a worker: writes the caller's status
+```
+
+The read is one line, e.g.
+
+```
+p2-inbox running (3m old), harness omp, health error (model `x` does not exist for the provider)
+```
+
+and it adds the health clause only when the harness is not healthy, so a wedged
+worker (status still `running`) is distinguishable from a working one. The read
+is the cheap check that says whether a parent should look at the terminal
+before waiting further.
+
+The write is a plain state update for a human, the dashboard or the parent, and
+accepts five statuses. `killed` is not a status you can write: it is the record
+of a closed tmux session, so use `mx worker kill NAME`. A worker finishes with
+`mx worker submit-result`, which records the status and appends the result line
+in one step; from inside a worker a self-write of `done` prints one hint saying
+so and still exits 0.
+
+The new status is affirmed (`NAME STATE`) only once the persisted record carries
+it: when the call could only queue the report in the worker's status channel,
+the line says `queued` until the host merge lands. Inside a worker a one-word
+argument is the self-write shorthand, so a worker literally named `done` cannot
+be read with `mx worker status done` — use `mx worker list --json` for that one.
+
+## mx worker submit-result
+
+```
+mx worker submit-result [--ok|--fail|--error] [--summary TEXT] [--files PATHS]
+                        [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]
+```
+
+The one command that leaves a report behind. It gates the status transition
+*first* (a refused submit leaves no orphan line), then appends one JSON line to
+the worker's outbox and sets the status: `--ok` (the default) means `done`,
+`--fail` / `--error` means `error`.
+
+```
+{"kind":"result","ok":true,"status":"done","summary":"…","files":["…"],
+ "blocked":"","at":1700000000[,"artifact":["…"]]}
+```
+
+- `--summary` is what you did, in one line; `--files` is comma-separated;
+  `--blocked` is what stopped you; `--artifact PATH` records the path of a long
+  write-up (repeatable, or `--artifact=PATH`), trimmed and at most 512 bytes,
+  recorded as given and not checked to exist.
+- `--stdin` reads the summary from standard input. A newline would split one
+  report into two JSONL lines, so line breaks are folded to spaces; a newline
+  inside an `--artifact` path is escaped.
+- From inside a worker the name is optional: the resolved caller supplies it.
+  A worker may only submit its own result (the orchestrator may name a worker),
+  and a pane or an env claim with no record behind it is refused — there is no
+  record for it to complete. The outbox path is the worker's
+  `<dir>/sandbox/<name>/OUTBOX.jsonl`.
+- The reply is `NAME done <outbox path>` once the persisted record carries the
+  status, or `NAME done queued in <path> (record still …)` when only the status
+  channel took the report.
+- Exit status: 0 when the recorded result is `--ok`, 1 when it is
+  `--fail`/`--error`. The line is written either way; the exit code reports the
+  *task* outcome, so a caller branching on `$?` never reads a failed task as a
+  success.
+
+## mx worker restart, kill, prune, approve, deny, open
+
+```
+mx worker restart NAME [--fresh] [--model NAME]
+mx worker kill NAME [--forget] [--force]
+mx worker prune [--done|--failed] [--forget] [--dry-run] [--yes] [--parent NAME]
+mx worker approve NAME
+mx worker deny NAME [REASON]
+mx worker open NAME
+```
+
+- `restart` restarts the harness in the same tmux session. OMP resumes its last
+  conversation; `--fresh` starts a new one. Omitted options keep the recorded
+  values, and `--model` pins a new model (an empty value clears it).
+- `kill` closes the session and prints `NAME closed`; the record stays listed
+  until `--forget`, which prints `NAME removed`. Children of the worker are
+  closed with it. A caller running inside the target's own session (the worker
+  itself, or a descendant) is refused — the kill would end that session before
+  it could report — unless `--force` is passed.
+- `prune` kills and forgets finished workers in one pass: `done` only by
+  default, `--failed` for error workers, `--dry-run` to preview, `--yes` to act
+  (without `--yes` and without `--dry-run` it refuses and removes nothing).
+- `approve` launches a worker recorded `pending` by `--approve` or
+  `general.default_approve`; `deny` leaves the record `denied` with the reason
+  in the log and launches nothing.
+- `open` attaches to the worker's tmux session; `mx back` returns to the
+  orchestrator session.
+
+## mx objective
+
+```
+mx objective list [--json]         the objectives and how many workers share them
+mx objective show NAME             print one document
+mx objective write NAME [TEXT...]  create or replace it (--stdin, --force|-f)
+mx objective rm NAME               delete the document (workers keep the slug)
+```
+
+An objective is a slug plus one Markdown file in the objectives directory of the
+project state directory (`mx config` prints that directory; `<root>/.mx` only
+with `MX_STATE_MODE=local`). The slug is lowercased, accented letters are folded
+to ASCII, non-alphanumerics become dashes, a name longer than 40 characters is
+truncated and hashed, and an empty name becomes `worker`; every spelling of the
+same name names the same objective.
+
+## mx feedback report
+
+```
+mx feedback report --feedback TEXT [--context TEXT] [--stdin]
+mx feedback list [--json] [--limit N]
+mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]
+mx feedback path
+```
+
+`report` appends one JSON line to a single file on the machine —
+`$XDG_DATA_HOME/mx/feedback.jsonl`, else `~/.local/share/mx/feedback.jsonl`,
+overridable with `MX_FEEDBACK_FILE` — together with the worker, parent,
+project, session and harness mx already knows. Use it for a broken harness, a
+missing capability or a confusing command: pass what happened and the context
+you had (task, files, exact error, attempts). Reports are never sent anywhere;
+the file rotates at 4 MiB.
+
+The box is machine-wide rather than per project, so it survives a worktree
+being removed, and it is always open to a worker: `report` (also spelled
+`submit`, with `--message` as an alias of `--feedback`) is ungated. Reading it
+back is not: `list`/`ls`, `path` and `prune` refuse a caller resolved as a
+worker, because a worker may add to the machine-wide file and never read or
+erase what other projects filed. `prune` requires a filter (`--before` takes
+`YYYY-MM-DD` as midnight UTC or an RFC 3339 stamp), the two filters narrow each
+other, and `--dry-run` prints what would go without writing.
 
 ## Identity and environment
 
@@ -392,314 +484,187 @@ Every worker is started with:
 | `MX_DEPTH` | 0 for orchestrator-spawned workers, parent depth + 1 |
 | `MX_ORCHESTRATOR` | the orchestrator session to return to |
 | `MX_PROJECT` | project root |
-| `MX_TOOLS` | the tool policy (`all` or a comma-separated list); informational - the MCP server and CLI gate read the record |
 | `MX_BIN` | the absolute path of the mx binary that spawned it |
 | `MX_TMUX_SOCKET` | the project's tmux socket, so nested calls stay on it |
-| `MX_BRIEF` | the spawn brief, consumed by the OMP extension |
+| `MX_BRIEF` | the spawn brief as text, for a process that reads it from the environment |
 
-These variables are informational for the gate. The CLI gate and the MCP
-server resolve the caller by pane tty first (see Trust model below); an env
-name counts only for a process with no controlling tty, and only when a record
-backs it. Spawn parentage likewise comes from the resolved caller, never from
-an exported `MX_PARENT` alone, although the MCP server still carries
-`MX_PARENT` as its declared parent string and the native extensions read the
-environment they were launched with.
+These describe the worker; none of them grants anything, and none is proof of
+identity (see the next section). `MX_BIN` is the binary to call when you do not
+trust `mx` on PATH to be the same build, and `MX_TMUX_SOCKET` is what keeps a
+nested `mx` call on the tmux server the worker was launched on.
 
-## Tool policy (`--mx-tools`)
+### How the brief reaches the harness
 
-- `all` (default) - every mx tool, and every gated CLI verb.
-- `parent-only` - exactly `message_parent`. It cannot run
-  `mx worker status done` (`set_worker_status` is not in the preset), but it can
-  always run `mx worker submit-result` (the completion channel is outside the
-  policy); that is how such a worker reports instead of settling on the idle
-  timeout.
-- `none` - no gated mx tools (`report_feedback` and the `submit-result`
-  completion channel stay available; see the rule below). It is the explicit
-  empty allowlist and is also what a record containing only retired tool names
-  round-trips to.
-- a list - `message_parent,read_worker` and so on; unknown names are rejected
-  with the known set.
-- `set_worker_status:self` - the status tool, narrowed to the caller's own
-  record. It combines with other names: `set_worker_status:self,read_worker`.
-  `set_worker_status` (any target) and `set_worker_status:self` are mutually
-  exclusive in one policy.
-- `navigate` - `mx back` and `mx worker open`/`attach`/`go`. It is a CLI-only
-  capability, not an MCP tool, so it never appears in `tools/list`.
+The spawn brief is the text that tells a worker it is an mx worker, who its
+parent is and how to finish; harnesses differ in where it can go.
 
-Rules:
+| Harness | Brief channel | Task channel |
+|---|---|---|
+| `claude`, `pi`, `unharnessed` | `--append-system-prompt` | positional prompt |
+| `codex` | `-c developer_instructions={brief}` | positional prompt |
+| `opencode` | `--prompt` (brief, then the task) | same argument |
+| `freebuff`, `freepi` | typed into the pane with the task | typed into the pane once it has painted |
+| `omp` | exported as `MX_BRIEF` only | positional prompt |
 
-- **Inheritance.** A worker spawned by another inherits that parent's recorded
-  policy; a worker spawned by the orchestrator starts unrestricted.
-- **Narrowing only.** `spawn_worker --mx-tools` must be a subset of the
-  caller's policy, otherwise: "tool policy `...` widens what this worker's
-  parent allows (allowed: ...)". A child can never gain a tool its parent
-  lacked.
-- **Completion channel.** `mx worker submit-result` is outside the policy for
-  every record-backed worker (resolved by pane, or by a no-tty env claim a
-  record backs): a worker that cannot report can never settle, and every wait
-  on it blocks. It may only write that worker's own record - a restricted
-  worker naming another worker is refused, and a pane or env claim with no
-  record behind it cannot submit at all - and it is not a way to change a
-  status (`mx worker status` stays gated).
-- **Restart keeps it.** `mx worker restart` and `mx restore` reuse the recorded
-  policy unless an option is given; `--mx-tools all` lifts the policy, and
-  `--mx-tools none` removes every gated
-  tool (the completion channel and `report_feedback` stay).
-- **Enforced in four places.** `tools/list` hides disallowed tools; `call_tool`
-  refuses them by name; the CLI gate refuses the equivalent `mx worker` verbs
-  and `mx back`; and the OMP extension filters at registration time. A record
-  that names a tool this mx no
-  longer defines simply allows nothing under that name; the policy serializes
-  as `none`, so the extension registers nothing either.
+A harness whose CLI refuses a positional prompt (`freebuff`, `freepi`) gets the
+brief and the task typed into the pane after it paints, through the same locked
+path `mx worker send` uses; a typed task never reaching the pane is a failed
+spawn, reported as an error and not a success. For those harnesses, and for
+`omp`, the `<!-- mx:begin -->` block `mx install` writes into the project
+instructions file is the channel a restarted session also reads.
 
-### Trust model
+## Who the caller is
 
-The policy is stored in the worker's record under `.mx/workers/`, and
-a resolved worker's record is the host-side authority. The MCP server reads
-it at connection setup instead of `MX_TOOLS`, and the CLI gate reads the same
-record, so unsetting the environment does not widen a resolved worker's
-policy. Caller resolution is the frozen SPEC-02 contract: the controlling tty
-is matched against
-tmux panes — never an exported `TMUX_PANE` (`MX_TMUX_SOCKET` only chooses
-which server is asked first) — and a pane whose session has a record is that
-worker. A pane with no record (`PaneWithoutRecord`: the record was deleted or
-is unreadable) is restricted to no gated tools, never treated as the
-orchestrator, until it is killed. With no controlling tty, `MX_AGENT` /
-`MX_WORKER` is only a claim: it becomes a worker only when a record backs it,
-and a claimed name with no record is likewise restricted to nothing. A tty
-that matches no pane is the orchestrator, and the environment is ignored even
-if it names a worker. Spawn parentage (single and team) comes from this
-resolved caller, never from `MX_PARENT` alone. A worker that cannot write
-its own record reports through its own status channel
-(`.mx/status/<stem>.status`), which carries a status report only; the host
-merges it into the record, re-judging the transition then.
+The calling process is resolved without trusting its environment. The
+controlling tty is matched against tmux panes across this user's tmux servers —
+never an exported `TMUX_PANE`; `MX_TMUX_SOCKET` only chooses which server is
+asked first — and a pane whose session has a record is that worker. The result
+falls into four cases:
 
-DEC-C is ratified (option C). The remaining unresolved case — no controlling tty and no env claim
-(`NoTty { env_name: None }`: a plain terminal, a pipe/script/CI caller, or a
-worker that detached from its pane) — is treated as the orchestrator, but
-never silently. On the CLI, mutating verbs warn that the caller identity is
-unresolved and treated as the orchestrator (a `log::warning` on stderr and in
-the project log; reads stay quiet, and `mx objective write` warns the same
-way). `mx mcp` without `--self` warns once at startup, repeats the notice in
-`initialize`, and allows every tool. `mx mcp --self NAME` is refused whenever
-the identity is unresolved, unbacked, or does not match the declaration: the
-flag is only for the MCP child mx spawns inside that worker's own session,
-where the pane tty resolves the caller.
+- **A worker**, by its pane: the normal case inside a worker session.
+- **The orchestrator**: a plain terminal or the dashboard. The environment is
+  ignored here even when it names a worker.
+- **A pane with no record** (the record was deleted or is unreadable): this is
+  proof of belonging to a worker pane with no invocable name. It is never
+  treated as the orchestrator.
+- **No controlling tty** (a pipe, a script, CI): `MX_AGENT` / `MX_WORKER` is
+  only a *claim*. It becomes a worker only when a record backs it.
 
-Two channels stay open by design. `report_feedback` / `mx feedback report`
-are available under every policy, sentinel included. And
-`mx worker submit-result` always remains possible for a worker backed by a
-record — by pane, or by a no-tty env claim the record backs — under every
-tool policy including `none`, writing only its own record (the orchestrator
-may name a worker); a pane or claim with no record behind it is refused,
-because there is no record for it to complete.
+Parentage recorded at spawn comes from this resolved caller, never from an
+exported `MX_PARENT` alone. `mx worker submit-result` only ever writes the
+caller's own record, so a process with no record behind it — a pane whose
+record is gone, or a claim nothing backs — cannot complete anything; the
+orchestrator, which has no record, may name a worker.
 
-This boundary is advisory against a hostile same-uid process, and that limit
-is assumed, not accidental. `--mx-tools` shapes a well-behaved agent and
-stops accidental or prompt-injected misuse from inside the pane; it is not a
-sandbox. A process running as the same uid can edit its own record, forge an
-env claim, create a pty, or detach from its tty (`setsid`/`script` with the
-env cleared lands in the warned unresolved case above). Confining such a
-worker would need a boundary outside the process (a separate uid), which mx
-does not provide.
+This boundary is advisory against a hostile same-uid process, and that limit is
+assumed: a process running as the same user can forge an environment, create a
+pty or detach from its tty. It shapes a well-behaved agent and stops accidental
+or prompt-injected misuse from inside a pane; it is not a sandbox.
 
-### CLI gate
+## Parent, children and the tree
 
-A worker with a restricted record that runs `mx worker <sub>` is mapped to the
-tool it performs:
-
-| CLI | Tool |
-|---|---|
-| `mx worker list` | `list_workers` |
-| `mx worker children [NAME]` | `message_children` |
-| `mx worker capture`, `tail`, `read` | `read_worker` |
-| `mx worker inbox` | `read_worker` |
-| `mx worker messages` | `read_worker` |
-| `mx worker broadcast` | `message_objective` |
-| `mx worker submit-result` | always allowed for a record-backed caller (completion channel; own record only — refused with no record behind the caller) |
-| `mx worker status NAME`, `mx worker status` | not gated (a read) |
-| `mx worker status NAME STATE`, `mx worker status STATE` | `set_worker_status` |
-| `mx worker wait` | `wait_workers` |
-| `mx worker spawn`, `new`, `start` | `spawn_worker` |
-| `mx worker spawn-team`, `team` | `spawn_team` |
-| `mx worker send`, `message` | `message_parent` when the target is the caller's recorded parent, else `message_worker` |
-| `mx back`, `mx home` | `navigate` |
-| `mx worker open`, `attach`, `go` | `navigate` |
-
-Any other `mx worker` subcommand is refused for a restricted worker, as are the
-legacy top-level spellings (`mx list`, `mx capture`, ...). An unrestricted
-worker, a record without a policy, and the orchestrator are never gated.
-`mx objective` is not part of the worker tool surface at all: the shared goal
-document belongs to the orchestrator, so a restricted worker is refused even if
-it holds `spawn_worker` - rewriting the objective mid-flight would move the goal
-under a team that already read it.
-`mx doctor`, `mx init`, `mx config` and `mx mcp` are not part of
-the gate. Under `set_worker_status:self`, a `status` invocation that names a
-target other than the caller is refused after the tool check.
-
-## Parent and children
-
-- **Same toolset by default.** A parent and every child it spawns get the
-  eleven gated tools plus the always-on feedback tool, and the CLI. "Parent"
-  is only a position in the tree, recorded as `MX_PARENT` and in the child's
-  `parent` field.
-- **The tree follows the caller.** `spawn_worker` sets the caller as parent, and
-  a child's `spawn_worker` sets *that* child as the parent of its own children,
-  so `depth` and the dashboard tree stay correct at any depth.
-- **Reporting direction.** `message_parent` works from any depth; there is
-  deliberately no `back_to_orchestrator` tool (it was removed so agents report
-  to their actual parent).
-- **Broadcast is one level by default.** `message_children` reaches direct
-  children; `depth: 2` (or `mx worker children [NAME] --depth 2`; the optional
-  name gives the orchestrator the read the MCP tool's `parent` argument already
-  had) reaches grandchildren through the same upward `parent` walk, cycle-safe
-  at any depth.
+- **Same verbs by default.** A parent and every child it spawns run the same
+  `mx` commands. "Parent" is only a position in the tree, recorded as
+  `MX_PARENT` and in the child's `parent` field.
+- **The tree follows the caller.** `mx worker spawn` records the calling worker
+  as the parent, and a child's own spawn records *that* child as the parent of
+  its children, so `depth` and the dashboard tree stay correct at any depth.
+- **Reporting direction.** A child tells its parent what happened by name
+  (`mx worker send PARENT "…"`, read back with `mx worker messages`), and ends
+  with `mx worker submit-result`, which the parent reads with
+  `mx worker inbox NAME`. There is deliberately no `back_to_orchestrator` verb:
+  agents report to their actual parent.
+- **Broadcast is one level by default.** `mx worker children` reaches direct
+  children; `--depth 2` reaches grandchildren through the same upward `parent`
+  walk, cycle-safe at any depth. `mx worker broadcast --parent NAME` fans out
+  one message to the direct children of one worker.
 - **Depth limit.** `general.max_depth` (default 4) bounds nesting regardless of
-  which harness asks; `0` disables spawning from inside an agent.
+  which harness asks; `0` disables spawning from inside a worker.
 - **Lifecycle is shared.** `mx worker kill NAME` closes the worker and its
-  children; killing through MCP is not exposed. A parent that exits does not
-  stop its children - tmux owns them. A worker cannot close its own session
-  (or an ancestor's) by accident: the kill is refused unless `--force` is
-  passed, because the harness would die before it reported.
-- **Status is shared.** Children appear in the parent's `list_workers` with
-  `parent`, `depth` and their own tool policy, and `wait_workers` waits on them
-  the same way.
+  children; a parent that exits does not stop its children, because tmux owns
+  them. A worker cannot close its own session (or an ancestor's) by accident:
+  the kill is refused unless `--force` is passed, because the harness would die
+  before it reported.
+- **Status is shared.** Children appear in `mx worker list --json` with
+  `parent`, `depth` and their own status, and `mx worker wait` waits on them the
+  same way it waits on anyone else.
 
 ## Shared objective
 
 One document, one slug, many workers:
 
 - `mx objective write NAME TEXT` (or `--stdin`, `--force` to replace) stores
-  `.mx/objectives/<slug>.md`. `mx objective list [--json]` shows the
-  documents and how many workers share each; `show` prints one; `rm` deletes it
-  and leaves the workers that carry the slug alone. The slug is
-  `util::truncate_slug(name, 40)`, so `De-risk mx` and `de_risk/mx` are the same
-  objective and `--objective` accepts either spelling.
-- `mx worker spawn --objective NAME` (or `spawn_worker`'s `objective`) records
-  the slug on the worker and folds the document into its brief, truncated at
-  2000 characters with an explicit marker when longer. A worker with no slug
-  carries `"objective":""`.
+  `<slug>.md` in the objectives directory of the project state directory.
+  `mx objective list [--json]` shows the documents and how many workers share
+  each, `show` prints one, and `rm` deletes it and leaves the workers that carry
+  the slug alone.
+- `mx worker spawn --objective NAME` records the slug on the worker and folds
+  the document into its brief, truncated at 2000 characters with an explicit
+  marker when longer. A worker with no slug carries `"objective":""`.
 - The document is read at spawn time, never watched. Rewriting it does not reach
-  a team that is already running; write the objective first, then spawn.
+  a team that is already running: write the objective first, then spawn.
 - An objective that was never written is still recorded: the brief says the
   document does not exist yet, `mx objective list` reports the slug under
   "workers with no document", and the worker still shares the slug so a later
   `mx worker list --objective NAME` finds it.
-- The file lives inside `.mx`; a worker can read the goal but the brief is
-  the shared copy it answers to.
-- `mx worker list --objective NAME` filters by slug. `mx worker restart`
+- `mx worker list --objective NAME` filters by slug, and `mx worker restart`
   preserves a worker's objective.
 
 ## Reading a worker's report
 
 A worker finishes by reporting a result, not just by stopping:
 
-- `mx worker submit-result [--ok|--fail|--error] [--summary TEXT] [--files A,B]
-  [--blocked TEXT] [--artifact PATH] [--stdin] [NAME]` (aliases
-  `submit_result`, `submit`; `--ok=true|false` / `--fail=true|false` and
-  `--artifact=PATH` are accepted too) - the one command that leaves a report
-  behind. It gates the transition before any append - a refused submit
-  leaves no orphan outbox line - then appends a single JSON line to the
-  worker's outbox and sets
-  the status: `--ok` (the default) means `done`, `--fail`/`--error` means
-  `error`, and the CLI exits 1 for a recorded failure (the line is written
-  either way). The status is affirmed only once the persisted record carries
-  it; a channel-queued report is printed as "queued". The
-  line is
-  `{"kind":"result","ok":true,"status":"done","summary":…,"files":[…],"blocked":…,"at":<epoch>}`.
-  A newline inside a line would split one report into two, so `--stdin` folds
-  line breaks to spaces and an embedded newline is rejected. The name is
-  optional inside a worker, where the resolved caller supplies it (pane
-  first; `MX_AGENT`/`MX_WORKER` only with no controlling tty and a record
-  behind the claim).
-- `mx worker status NAME STATE` sets `running`, `waiting`, `done`, `error` or
-  `paused` and nothing else. `killed` is refused: it is the record of a closed
-  tmux session, so `mx worker kill` owns it.
-- `mx worker status NAME` (or `mx worker status` from inside a worker) is the
-  read: one line with the status, its age and the harness, plus
-  `health stalled (no output for 320s)` or `health error (…)` when the pane is
-  wedged. It is not gated by `set_worker_status`. A parent that only sees a
-  status still has to read the terminal for the answer, but this is the cheap
-  check that says whether it should.
+1. `mx worker submit-result` writes one JSON line to the outbox and sets the
+   status (`done` on `--ok`, `error` on `--fail`/`--error`). It is the
+   completion channel: every worker may run it, because a worker that cannot
+   report can never settle and every wait on it would block.
+2. `mx worker wait` returns as soon as the status is final, which is what makes
+   a wait finish without paying the idle timeout. `mx worker status NAME` is the
+   cheap read in between, and `mx worker capture NAME` the terminal.
+3. `mx worker inbox NAME` reads the line back, per reader and at-least-once:
+   replaying a line after a crash is the same result, not a reason to drop it
+   unread.
 
-Two channels read a report back, and one reads what was said:
+The result-line schema, the outbox path, the cursor files and the flags that
+choose a starting point are in "mx worker inbox" and "mx worker submit-result"
+above. `mx worker kill --forget` removes a worker's cursor with its record, and
+seeds the remaining readers' cursors at the outbox's end, so a successor reusing
+the name does not inherit the predecessor's results.
 
-- `read_worker` / `mx worker capture` - the terminal, including the final answer
-  after the harness exits.
-- `read_worker` with `inbox: true`, or `mx worker inbox [NAME]` - the outbox.
-  A worker appends one JSON value per line to
-  `<dir>/sandbox/<name>/OUTBOX.jsonl`; the inbox returns complete new lines and
-  stores its cursor per reader in `.mx/workers/<stem>.inbox.cursor` (legacy
-  reader) or `.mx/workers/<stem>.inbox.<reader-stem>.cursor` (named reader).
-  Delivery is at-least-once, never exactly-once: the cursor is committed
-  only after the lines are delivered, so a crash between delivery and
-  commit replays them on the next read by the same reader (two parents
-  reading the same worker advance independently). `--all`, `--json`,
-  `--since` and `--reset` are
-  available on the CLI, and `since` on the MCP argument replays without moving
-  the stored position. Both are gated as `read_worker`, and `has_outbox` in the
-  list JSON says whether a worker has one at all.
-- `read_worker` with `messages: true`, or `mx worker messages [NAME]` - the
-  message log. Every successful send (`message_worker`, `message_parent`,
-  `broadcast`, `mx worker send`) appends the delivered text to
-  `.mx/workers/<stem>.messages.jsonl`; this reads it back with the
-  same flags and the same per-reader, at-least-once cursor discipline as
-  the inbox, cursor held in `<stem>.messages.cursor` (legacy reader) or
-  `<stem>.messages.<reader-stem>.cursor` (named reader). Gated as
-  `read_worker`.
+## What is not available
 
-The brief tells every worker to finish with `mx worker submit-result`, which is
-what makes `wait_workers` return without waiting for the idle timeout. It is the
-completion channel: every policy may run it, even `none`, as long as the caller
-is backed by its record, and it may only write that record (a restricted worker
-naming another worker is refused; a caller with no record behind it cannot
-submit). `mx worker status done` stays gated for a `parent-only` worker, which
-reports its result instead.
-
-## Not available
-
-- No MCP tool for `kill`, `restart`, `open`, `doctor`, `restore` or `back`;
-  those stay CLI verbs. The inbox is readable through `read_worker` with
-  `inbox: true` rather than a tool of its own. `back` and `open` are gated as
-  the CLI-only `navigate` capability.
-- `back_to_orchestrator` is deliberately absent from the tool list; the MCP
-  test suite asserts it stays out.
-- `mx worker log`/`logs`, `mx worker rm --purge`, `--deadline`/`--warn-at`
-  and `mx worker spawn --brief` are documented as not implemented;
-  `mx worker capture` and `mx doctor` are the supported checks.
-- Custom harnesses configured in `[harnesses.*]` receive no native tools until
-  `src/harness/` learns them; they keep the CLI.
+- There is no `mx worker log`/`logs`: read the terminal with
+  `mx worker capture NAME`, and the project diagnostics log with `mx log`
+  (failures, warnings and failed commands; `mx history` is the global trail).
+- There is no `mx worker purge` / `rm-files`: `mx worker kill --forget` closes
+  the session and deletes the record, and the sandbox directory stays on disk
+  for inspection.
+- There is no `--deadline`/`--warn-at` on a spawn and no `--brief` flag; the
+  brief is written from the config (`general.brief`, `general.brief_extra`).
+- No command can promote a worker's status to `killed`: that value is the record
+  of a closed tmux session, written by `mx worker kill` alone.
+- A custom harness configured in `[harnesses.*]` runs with its own `command`,
+  `args` and `prompt` template (default `{task}`, as a positional prompt) and
+  gets no built-in-specific handling: no brief argument, no `model_args`, no
+  login check. It still gets the CLI, because the CLI is the whole surface.
 
 ## Quick reference
 
-| Capability | Parent (orchestrator-spawned) | Child (default policy) |
+| Capability | Orchestrator | Inside a worker |
 |---|---|---|
-| Spawn its own workers | yes, until `max_depth` | yes, until `max_depth` |
-| Restrict a child's tools | yes | yes, only narrower than its own |
-| Wait for workers | yes, all or by name | yes, all or by name |
-| List / read any worker | yes | yes, unless narrowed |
-| Message a specific worker | yes | yes, unless narrowed |
-| Message its parent | no (no parent) | yes |
-| Message its own children | yes | yes |
-| Set any worker's status | yes | yes, unless narrowed |
-| Read its own inbox | via `mx worker inbox` | via `mx worker inbox` |
-| Share a written objective | `mx worker spawn --objective NAME` | not scriptable; the parent passes the goal in the task |
-| Write the objective document | `mx objective write NAME TEXT` | no (`mx objective` is orchestrator-only) |
-| Report a result | `mx worker submit-result` (any policy) | `mx worker submit-result` (any policy) |
-| Report a problem to the human | `report_feedback` / `mx feedback report` | same, under any policy |
+| Spawn its own workers | `mx worker spawn` | `mx worker spawn`, until `max_depth` |
+| Spawn a team | `mx worker spawn-team --file SPEC.json` | same |
+| Wait for workers | `mx worker wait [NAME…]`, `--objective`, `--parent` | same, subtree-scoped reads |
+| List every worker | `mx worker list --json` | same |
+| List its children | `mx worker children NAME` | `mx worker children` |
+| Read a terminal | `mx worker capture NAME` | `mx worker capture NAME` (own subtree) |
+| Read reports | `mx worker inbox NAME` | `mx worker inbox` reads its own |
+| Read messages sent to a worker | `mx worker messages NAME` | `mx worker messages` reads its own |
+| Steer one worker | `mx worker send NAME TEXT` | same |
+| Steer a team | `mx worker broadcast --objective NAME TEXT` | same |
+| Read / set a status | `mx worker status NAME [STATE]` | `mx worker status [STATE]` |
+| Finish | `mx worker submit-result` | `mx worker submit-result` (always available) |
+| Report a problem to the human | `mx feedback report --feedback TEXT` | same |
+| Share a written objective | `mx objective write NAME TEXT` then `--objective` at spawn | pass the goal in the task |
+| Rewrite an objective | `mx objective write NAME TEXT --force` | no: the document belongs to the orchestrator |
 | Return to the orchestrator | `mx back` | `mx back` |
-| Native tool wiring | Claude, Codex, Pi, OMP | same harness as requested at spawn |
+| Watch, type, restart, close | `mx`, `mx tui`, `mx master` | n/a |
 
 ## Source map
 
 | Concern | File |
 |---|---|
-| Harness identity, per-harness drivers, status source | `src/harness/` |
-| Tool names, instructions text, per-harness wiring bodies | `src/mcpconfig/` |
-| Tool schemas, dispatch, result text | `src/mcp/` |
-| Policy parsing, inheritance subset check, CLI mapping | `src/policy/`, `src/worker/`, `src/policy/tool_for_command.rs`, `src/cli/dispatch.rs` |
-| Shared objective document and slug | `src/objective.rs`, `src/commands/objective.rs` `cmd_objective` |
-| Launch environment, depth limit, parent inference | `src/worker/` |
-| Native OMP/Pi tools | `tools/mx-omp.ts`, `tools/mx-pi.ts` |
-| Inbox/outbox | `src/inbox/` |
-| Contract tests | `src/mcp/` (`#[cfg(test)]`), `tests/` |
+| Verb table: aliases, flags, free-text arity, help index, brief command list | `src/cli/surface.rs` |
+| Static help pages, the text `--help` prints | `src/help.rs` |
+| Verb dispatch and global options | `src/cli/dispatch.rs`, `src/cli/globals.rs` |
+| Spawn, team spawn, restart, kill, wait, status transitions | `src/worker/`, `src/commands/spawn.rs`, `src/commands/lifecycle.rs`, `src/commands/status.rs` |
+| Caller resolution (pane tty, env fallback) and launch environment | `src/worker/identity.rs`, `src/worker/spawn_support.rs` |
+| Worker record, JSON store, flock, tree order | `src/registry/` |
+| Inbox/outbox, cursors, result line | `src/inbox/` |
+| Message log and per-pane sends | `src/messages/`, `src/worker/session.rs`, `src/worker/broadcast.rs` |
+| Shared objective document and slug | `src/objective.rs`, `src/commands/objective.rs` |
+| Feedback box | `src/commands/feedback.rs` |
+| Harness specs (args, brief channel, model handling) | `src/harness/builtins/` |
+| Brief and the project instructions block | `src/config/brief.rs`, `src/config/instructions.rs` |
+| Contract tests for argv, env and JSON shapes | `tests/` |
+
