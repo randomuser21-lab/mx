@@ -4,9 +4,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 
 ## CLI
 
-- `-h`/`--help` is honoured only in the first two tokens of the command path:
-  `mx capture NAME -h` prints a help page, but `mx worker send NAME --help` sends
-  `"--help"` as payload.
+- `-h`/`--help` is a query anywhere up to the command's free-text slot, and a
+  lone `--help` in that slot is still a query: `mx capture NAME -h` and
+  `mx worker send NAME --help` both print a page. Once the payload has started it
+  is text, so `mx worker send NAME "fix --help"` sends that string.
 - Global `--root`/`--socket` are parsed before the command; after a safe-listed command
   they are stripped from the tail. `--root=/dir` and `--socket=name` are accepted, and
   `mx tui` is on the safe list. A `--root=/x` inside a `--task` stays payload.
@@ -86,8 +87,8 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - The tmux socket recorded on the worker is the lifecycle target, not the socket
   the current command resolved. An empty recorded socket means the shared
   `default` server, so pre-migration workers stay killable and restartable.
-- `spawn_worker` records the calling worker as the new record's parent; that link is
-  what the dashboard tree, `depth` and `MX_PARENT` are drawn from.
+- `mx worker spawn` records the calling worker as the new record's parent; that link
+  is what the dashboard tree, `depth` and `MX_PARENT` are drawn from.
 - `mx worker wait` treats six seconds of unchanged output as an early end to
   the wait, not as completion: the worker stays in `pending` with an `(idle)`
   note while its status is still running. Every explicit scope (names,
@@ -95,8 +96,8 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `--timeout` is clamped to 1..120s.
 - `send_text` always waits 100 ms between the text keys and Enter: codex 0.169
   lost 1 in 6 back-to-back sends below 50 ms, so the gap is load-bearing. A
-  `message_objective` broadcast therefore fans its sends out on at most 8
-  threads - the gap is per-target, and a serial fan-out over a wide team would
+  `mx worker broadcast` therefore fans its sends out on at most 8 threads -
+  the gap is per-target, and a serial fan-out over a wide team would
   spend most of its time sleeping. The registry lock is held per send around
   find and save only; the tmux round-trip runs outside it, and the re-find
   before save is what keeps a concurrent kill from resurrecting a record.

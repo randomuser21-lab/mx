@@ -246,7 +246,7 @@ fn gate_direct_transition(from: &str, to: &str) -> Result<(), String> {
 /// `mx worker submit-result`: record a structured result and set the status.
 ///
 /// Two writes, in this order: the outbox line first, then the status. A
-/// status without a line would make `wait_workers` return a worker whose
+/// status without a line would make `mx worker wait` return a worker whose
 /// result a parent can never read. The transition is gated *before* the
 /// append (under the registry lock when this caller can take it), so a
 /// refused transition leaves no orphan line; the status is only printed
