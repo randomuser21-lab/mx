@@ -24,13 +24,12 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `mx worker children` merge the channels with the project root.
 - `mx worker kill --forget NAME` and `mx worker kill NAME --forget` both work (the flag
   is no longer read as the name).
-- The legacy aliases (`mx list/open/send/capture/status/kill`) go through the same
-  mx-tools gate as `mx worker ...`; `mx back` is gated as `navigate`. The caller is
-  resolved by its controlling tty matched against tmux pane sessions (never by an
-  exported `TMUX_PANE`), before the environment, so unsetting
-  MX_AGENT/MX_WORKER does not lift the gate.
-- `MX_TOOLS` is not authoritative: the MCP server and the CLI gate read the policy
-  from the host-side worker record.
+- The legacy aliases (`mx list/open/send/capture/status/kill`) are plain
+  aliases of `mx worker ...`: no verb is gated, because there is no tool policy
+  any more. What still needs the caller identity is the
+  channel scope and the parent link, and that is resolved by the controlling tty
+  matched against tmux pane sessions (never by an exported `TMUX_PANE`), before
+  the environment.
 - `mx worker status NAME killed` is refused: `killed` is the record of a closed
   tmux session, and only `mx worker kill` closes one.
 - A harness that stays alive while its model endpoint fails (a 404 model, an
@@ -39,8 +38,8 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   (`#{window_activity}` plus, past three quiet minutes, the sanitized tail), it
   never writes `status`, and `mx worker wait` reports such a worker under
   `errors:` rather than blocking until the timeout.
-- The feedback box is one machine-wide file outside the mx-tools policy, so a
-  `--mx-tools none` worker can still `mx feedback report`. Reading it back carries
+- The feedback box is one machine-wide file, and any worker can `mx feedback
+  report` into it. Reading it back carries
   the opposite gate (SEC-02): `mx feedback list`/`ls`, `path` and `prune` refuse a
   caller resolved as a worker, so a worker may report into the box but never read
   or erase what other projects filed.
@@ -108,21 +107,20 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `worker::resolve_caller` returns a `Caller`, never a bare `Option`).
   It reads the controlling pty from `/proc/self/stat`, maps it to a session with
   `list-panes -a`, and only then matches a record. A worker that unsets
-  `MX_AGENT`, `MX_WORKER`, `TMUX_PANE` and `MX_TMUX_SOCKET` therefore keeps its
-  `--mx-tools` policy; the environment is consulted only for a process with no
-  controlling tty (pipes, non-Linux), and a name claimed there counts only when a
-  record backs it. Both the CLI gate and `mx mcp` use this resolver.
+  `MX_AGENT`, `MX_WORKER`, `TMUX_PANE` and `MX_TMUX_SOCKET` therefore still owns
+  its channel scope and its parent link; the environment is consulted only for a
+  process with no controlling tty (pipes, non-Linux), and a name claimed there
+  counts only when a record backs it. `commands::caller` is the only resolver.
   `MX_TMUX_SOCKET` only picks which server to ask first: a pane is trusted only
   when its tty is the caller's own, so exporting a sibling's `TMUX_PANE` cannot
   borrow its identity. A pane whose record was deleted resolves to
-  `PaneWithoutRecord` and is restricted to no gated tools (never the
-  orchestrator). Residual, assumed by DEC-C: a process that fully detaches from
+  `PaneWithoutRecord` and owns no channel scope (never the orchestrator's).
+  Residual, assumed by DEC-C: a process that fully detaches from
   its pty (`setsid`) *and* drops the env claim is indistinguishable from an
   orchestrator and is treated as one — but warned, never silently (see the trust
   model in `docs/agent-tools.md`).
-- `restore`, `init`, `install` and `mcp install` have no MCP tool, so the
-  policy map denies them to a restricted worker. `restore` is a spawn under
-  another name and is gated as `spawn_worker`.
+- `restore` is a spawn under another name; every verb is allowed to every
+  caller, since no verb is gated.
 - `util::atomic_write` keeps the target's mode. Harness config files mx rewrites
   can hold provider keys at 0600: a rewrite must not turn one into 0644.
 - `tmux::configure_session` assigns `status-right` (never `-a`, which grew it by
@@ -231,11 +229,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   does not document: `-e`, `--append-system-prompt`, `--session-dir` and a
   positional prompt are all "unknown argument". Never add Pi flags to the
   `freepi` harness; the launch carries none.
-- free-pi reads `.pi/mcp.json` only after the folder is trusted
-  (`~/.free-pi/agent/trust.json`, a boolean per canonical path). A worker inside
-  tmux cannot answer that prompt, so the driver writes the entry at spawn. That
-  file is machine state: never commit it, and do not expect `mx install freepi`
-  to leave the project self-contained.
+- mx writes no per-harness server configuration and no provider trust entry:
+  there is nothing for a harness to load. `mx install freepi` writes the project
+  instructions block and nothing else, so a project is never pinned to the
+  binary that installed it.
 - The harness gets the task through `send_text` after the pane paints. The
   wait is bounded (15 s) and not a readiness signal: if the harness opens a
   consent, login or "resume?" prompt, the typed text lands there instead. Check

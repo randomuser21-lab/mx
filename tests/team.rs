@@ -151,36 +151,6 @@ fn spawn_team_refuses_two_members_that_share_a_session_name() {
     assert!(!p.logged().contains("new-session"), "{}", p.logged());
 }
 
-/// `--mx-tools` is still accepted by the CLI for compatibility, and it changes
-/// nothing: the batch starts every member whatever the flag says. MCP removed,
-/// so no tool policy is derived from a spawn any more.
-#[test]
-fn spawn_team_ignores_a_legacy_mx_tools_flag() {
-    let p = Project::new("team-mx-tools");
-    write_config(&p.dir);
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "spawn",
-        "--name",
-        "lead",
-        "--task",
-        "x",
-        "--mx-tools",
-        "spawn_worker",
-    ]);
-    assert!(ok, "{err}");
-    let spec = p.dir.join("t.json");
-    fs::write(&spec, r#"{"workers": [{"name": "kid", "task": "y"}]}"#).unwrap();
-    let env = [("MX_AGENT", "lead")];
-    let (ok, out, err) = p.run_env(
-        &["worker", "spawn-team", "--file", spec.to_str().unwrap()],
-        &env,
-    );
-    assert!(ok, "a legacy --mx-tools flag must not block a team: {err}");
-    assert!(out.contains("\"failed\":[]"), "{out}");
-    assert!(out.contains("\"name\":\"kid\""), "{out}");
-}
-
 /// depth is the fan-out knob: one hop is the direct children, two reaches the
 /// grandchildren, and both surfaces answer from the same walk.
 #[test]

@@ -357,9 +357,8 @@ fn composer_holds_capture(capture: Result<String, String>, payload: &str) -> boo
 /// The outcome is returned, not only logged: when the text is still on the
 /// input line after the re-press, or the re-press itself failed, the caller
 /// must not affirm delivery. `send_as` propagates this `Err` before any
-/// status save or message-log append, so the CLI, MCP and broadcast
-/// surfaces all answer honestly instead of reporting a parked message as
-/// sent. The text may still be sitting in the composer; the error says
+/// status save or message-log append, so `send` and `broadcast` answer
+/// honestly instead of reporting a parked message as sent. The text may still be sitting in the composer; the error says
 /// delivery is not confirmed rather than claiming the text was lost.
 ///
 /// Pane-addressed: targeted by its immutable `pane_id` (`%N`), so the

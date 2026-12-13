@@ -230,7 +230,7 @@ const O_NOFOLLOW: i32 = 0o100_000;
 ///
 /// `complete` says whether `workers` is the whole registry. Only then may a
 /// channel with no matching record be dropped: a caller handed one worker
-/// (`read_worker`, an MCP objective filter) would otherwise delete every
+/// (`mx worker list --objective`, a partial listing) would otherwise delete every
 /// other worker's pending report. An incomplete list still *applies* what it
 /// can match and leaves the rest on disk for the pass that reads them.
 pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete: bool) -> usize {

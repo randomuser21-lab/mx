@@ -491,3 +491,35 @@ mod security_tests {
         assert_eq!(mode, 0o600, "a private file was widened on rewrite");
     }
 }
+
+/// A named worker must be scoped by project root: two projects with a
+/// `reviewer` each previously shared the bare key `reviewer` (and therefore
+/// one global Codex profile). The same root must stay stable, and the
+/// blank-worker legacy spelling must not move.
+#[test]
+fn session_key_scopes_a_named_worker_by_project_root() {
+    let root_a = TempRoot::new("sesskey-a");
+    let root_b = TempRoot::new("sesskey-b");
+    let a1 = session_key("reviewer", &root_a);
+    let a2 = session_key("reviewer", &root_a);
+    let b = session_key("reviewer", &root_b);
+    assert_eq!(a1, a2, "same root must give a stable key");
+    assert_ne!(a1, b, "same worker name in two roots must not collide");
+    let suffix = a1
+        .strip_prefix("reviewer-")
+        .expect("named key keeps the worker name readable");
+    assert_eq!(suffix.len(), 16, "hex root hash is fixed width: {suffix}");
+    assert!(
+        suffix.chars().all(|c| c.is_ascii_hexdigit()),
+        "root hash must be hex: {suffix}"
+    );
+    assert_eq!(
+        session_key("", &root_a),
+        format!(
+            "project-{}",
+            fnv1a(&root_a.display().to_string())
+        ),
+        "blank-worker legacy spelling must stay byte-for-byte"
+    );
+    assert_ne!(session_key("", &root_a), session_key("", &root_b));
+}

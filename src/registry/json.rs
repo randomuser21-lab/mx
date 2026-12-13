@@ -26,7 +26,8 @@ pub(crate) fn json_string_into(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Shared lightweight JSON value, used by the state files and the MCP server.
+/// Shared lightweight JSON value, used by the state files and the harness
+/// configuration files mx edits in place.
 #[derive(Debug, Clone)]
 pub(crate) enum Json {
     Null,
@@ -61,8 +62,8 @@ impl Json {
         }
     }
 
-    /// Mutable view for read-modify-write of files mx shares with a harness,
-    /// such as `.pi/mcp.json`.
+    /// Mutable view for read-modify-write of files mx shares with a harness
+    /// or with the user, such as a tool's own settings file.
     pub(crate) fn as_object_mut(&mut self) -> Option<&mut Vec<(String, Json)>> {
         match self {
             Json::Object(items) => Some(items),
@@ -77,7 +78,7 @@ impl Json {
         }
     }
 
-    /// String array helper, used by MCP tool arguments.
+    /// String array helper, used by the roster files a harness writes.
     pub(crate) fn as_array_strings(&self) -> Option<Vec<String>> {
         match self {
             Json::Array(items) => items
@@ -141,63 +142,6 @@ impl Json {
                 out.push('}');
             }
         }
-    }
-
-    /// Readable rendering, used when mx edits a configuration file it shares
-    /// with the user (Prime Agent's settings keep their shape this way).
-    pub(crate) fn to_json_pretty(&self) -> String {
-        let mut out = String::new();
-        write_pretty(self, 0, &mut out);
-        out
-    }
-}
-
-fn write_pretty(value: &Json, indent: usize, out: &mut String) {
-    let pad = |n: usize| "  ".repeat(n);
-    match value {
-        Json::Object(items) if !items.is_empty() => {
-            out.push_str("{\n");
-            for (i, (key, item)) in items.iter().enumerate() {
-                out.push_str(&pad(indent + 1));
-                out.push_str(&json_string(key));
-                out.push_str(": ");
-                write_pretty(item, indent + 1, out);
-                if i + 1 < items.len() {
-                    out.push(',');
-                }
-                out.push('\n');
-            }
-            out.push_str(&pad(indent));
-            out.push('}');
-        }
-        Json::Array(items) if !items.is_empty() => {
-            let flat = items
-                .iter()
-                .all(|v| !matches!(v, Json::Object(_) | Json::Array(_)));
-            if flat {
-                out.push('[');
-                out.push_str(
-                    &items
-                        .iter()
-                        .map(Json::to_json)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
-            } else {
-                out.push_str("[\n");
-                for (i, item) in items.iter().enumerate() {
-                    out.push_str(&pad(indent + 1));
-                    write_pretty(item, indent + 1, out);
-                    if i + 1 < items.len() {
-                        out.push(',');
-                    }
-                    out.push('\n');
-                }
-                out.push_str(&pad(indent));
-            }
-            out.push(']');
-        }
-        other => out.push_str(&other.to_json()),
     }
 }
 

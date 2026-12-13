@@ -252,12 +252,25 @@ mod tests {
     /// gives replacement characters, the sanitizer drops the ESC sequence.
     #[test]
     fn stderr_of_sanitizes_invalid_bytes_and_escapes() {
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("printf '\\xff\\x1b[31mred\\x1b[0m plain' 1>&2")
+        // The raw bytes go through `cat`, not a shell `printf`: `sh` is dash on
+        // Debian-family systems, its printf does not interpret `\x`, and the
+        // test failed there while passing elsewhere. Writing the bytes to the
+        // child's stdin tests `stderr_of` and nothing about the shell.
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "cat 1>&2"])
+            .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .output()
+            .stdout(std::process::Stdio::null())
+            .spawn()
             .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"\xff\x1b[31mred\x1b[0m plain")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
         let err = super::stderr_of(&out);
         assert!(err.contains("red") && err.contains("plain"), "{err:?}");
         assert!(!err.contains('\x1b'), "ESC survived: {err:?}");

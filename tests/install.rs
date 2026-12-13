@@ -23,11 +23,6 @@ fn install_writes_only_the_instruction_block() {
     // afterwards: a worker is wired per launch, never through a file mx drops
     // into the project.
     let configs = [
-        ".mcp.json",
-        ".agents/mcp.json",
-        ".omp/extensions/mx-omp.ts",
-        ".pi/extensions/mx-pi.ts",
-        ".pi/mcp.json",
         ".unharnessed/settings.json",
         ".opencode/opencode.json",
         "opencode.json",
@@ -142,15 +137,9 @@ fn spawn_writes_no_harness_config_into_the_project() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "fresh", "--task", "x"]);
     assert!(ok, "{err}");
     for rel in [
-        ".mcp.json",
-        ".pi/mcp.json",
-        ".agents/mcp.json",
         ".unharnessed/settings.json",
         ".opencode/opencode.json",
         "opencode.json",
-        // Neither the discoverable extension nor the private spawn fallback.
-        ".omp/extensions/mx-omp.ts",
-        ".mx/omp/mx-omp.ts",
     ] {
         assert!(!p.dir.join(rel).exists(), "a spawn wrote {rel}");
     }
@@ -186,9 +175,8 @@ fn freepi_spawn_types_the_task_and_resumes_the_conversation() {
     assert!(!command.contains(task), "{command}");
     // free-pi exits on `-e`, so no extension argument may be invented.
     assert!(!command.contains(" -e "), "{command}");
-    // mx wires nothing into free-pi any more, so the spawn writes no server
-    // file and no trust entry for one.
-    assert!(!p.dir.join(".pi/mcp.json").exists(), "{}", p.dir.display());
+    // mx wires nothing into free-pi any more, so the spawn writes no config
+    // file and no trust entry.
     assert!(
         !home.join(".free-pi/agent/trust.json").exists(),
         "{}",

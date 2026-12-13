@@ -23,7 +23,6 @@ fn worker(dir: &Path, name: &str) -> Worker {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        mx_tools: None,
         model: "".into(),
         objective: "".into(),
         health: Health::Unknown,

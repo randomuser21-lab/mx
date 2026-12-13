@@ -125,40 +125,28 @@ fn objective_write_reads_stdin_and_rm_keeps_workers() {
     assert!(err.contains("no objective named"), "{err}");
 }
 
-/// The shared objective belongs to the orchestrator. A restricted worker holds
-/// `spawn_worker` in this test and still cannot rewrite the document its team
-/// read: a goal that moves under the workers is worse than no goal.
+/// The shared objective is a plain document behind the CLI: with the tool
+/// allowlist gone there is no gate left, so any caller, worker included, may
+/// write and remove it.
 #[test]
-fn a_restricted_worker_cannot_write_the_shared_objective() {
-    let p = Project::new("objective-locked");
+fn a_worker_may_write_the_shared_objective() {
+    let p = Project::new("objective-open");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "writer", "--task", "x"]);
     assert!(ok, "{err}");
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "spawn",
-        "--name",
-        "locked",
-        "--task",
-        "y",
-        "--mx-tools",
-        "spawn_worker,message_parent",
-    ]);
-    assert!(ok, "{err}");
-    // The orchestrator (no caller identity) may write it.
+    // The orchestrator (no caller identity) writes it.
     let (ok, out, err) = p.run(&["objective", "write", "shared", "the goal"]);
     assert!(ok, "{err}");
     assert!(out.contains("shared"), "{out}");
-    let env = [("MX_AGENT", "locked"), ("MX_PARENT", "writer")];
-    let (ok, _, err) = p.run_env(&["objective", "write", "shared", "moved"], &env);
-    assert!(!ok, "a restricted worker rewrote the objective");
-    assert!(err.contains("not allowed: mx objective write"), "{err}");
-    let (ok, _, err) = p.run_env(&["objective", "rm", "shared"], &env);
-    assert!(!ok, "{err}");
-    // The document is untouched and still readable by the worker.
+    let env = [("MX_AGENT", "writer")];
+    let (ok, _, err) = p.run_env(&["objective", "write", "shared", "moved", "--force"], &env);
+    assert!(ok, "a worker may write the objective: {err}");
     let (ok, shown, err) = p.run_env(&["objective", "show", "shared"], &env);
     assert!(ok, "{err}");
-    assert!(shown.contains("the goal"), "{shown}");
+    assert!(shown.contains("moved"), "{shown}");
+    let (ok, _, err) = p.run_env(&["objective", "rm", "shared"], &env);
+    assert!(ok, "{err}");
+    assert!(!p.dir.join(".mx/objectives/shared.md").is_file());
 }
 
 /// CLI-02 strict tails: a surplus positional is refused *before* anything

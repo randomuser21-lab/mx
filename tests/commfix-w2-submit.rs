@@ -7,8 +7,8 @@
 //! already `done` submitting `--fail` got its refusal from `set_status`
 //! *after* a contradictory `error` line had landed in its outbox. The
 //! repli-canal cases pin the second half: when `set_status` can only
-//! queue the report in the status channel, the CLI/MCP surfaces used to
-//! print the requested status as already applied.
+//! queue the report in the status channel, the CLI used to print the
+//! requested status as already applied.
 
 mod common;
 
@@ -188,62 +188,8 @@ fn submit_result_accepted_transition_is_unchanged() {
     assert!(text.contains("\"summary\":\"again\""), "{text}");
 }
 
-/// MCP parity: `set_worker_status` refuses the same transitions CLI
-/// `set_status` refuses (record untouched, nothing affirmed) and keeps
-/// its historical success wording on a legal write.
-#[test]
-fn mcp_set_worker_status_matches_the_cli_gate() {
-    let p = Project::new("w2-submit-mcp");
-    write_config(&p.dir);
-    write_record(
-        &p.dir,
-        "donw.json",
-        "donw",
-        "mx-donw",
-        "claude",
-        "done",
-        "x",
-        "",
-    );
-    write_record(
-        &p.dir,
-        "runw.json",
-        "runw",
-        "mx-runw",
-        "claude",
-        "running",
-        "x",
-        "",
-    );
-
-    let refused = mcp_call(
-        &p,
-        &[],
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"donw\",\"status\":\"error\"}}}\n",
-    );
-    assert!(refused.contains("\"isError\":true"), "{refused}");
-    assert!(refused.contains("refused"), "{refused}");
-    assert!(!refused.contains("is now"), "{refused}");
-    assert!(
-        record_has_status(&fixture_record(&p, "donw"), "done"),
-        "refused MCP write moved the record"
-    );
-
-    let accepted = mcp_call(
-        &p,
-        &[],
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"runw\",\"status\":\"done\"}}}\n",
-    );
-    assert!(accepted.contains("\"isError\":false"), "{accepted}");
-    assert!(accepted.contains("runw is now done"), "{accepted}");
-    assert!(
-        record_has_status(&fixture_record(&p, "runw"), "done"),
-        "accepted MCP write did not persist"
-    );
-}
-
-/// Channel fallback (read-only caller): the report is queued, not
-/// merged, so the CLI must say so instead of printing `done` as fact.
+/// Status-channel fallback: the report is queued, not merged, so the CLI
+/// must say so instead of printing `done` as fact.
 /// The next listing merges the channel and only then is `done` true.
 #[test]
 fn queued_status_fallback_is_not_affirmed_until_the_merge() {
@@ -313,46 +259,5 @@ fn queued_submit_fallback_is_not_affirmed_until_the_merge() {
     assert!(ok, "{err}");
     let qsubmit = json.split("\"name\":\"qsubmit\"").nth(1).unwrap();
     assert!(qsubmit.contains("\"status\":\"done\""), "{qsubmit}");
-    assert!(!channel.exists(), "merged channel was left behind");
-}
-
-/// Same fallback through MCP: `set_worker_status` reports the queued
-/// report as queued, never as `is now done`.
-#[test]
-fn queued_mcp_status_fallback_is_not_affirmed_until_the_merge() {
-    let p = Project::new("w2-submit-queued-mcp");
-    write_config(&p.dir);
-    // Spawn, not a `write_record` fixture: the status channel is named
-    // after the canonical `file_stem(name)`, which only a spawned record's
-    // file name carries. With `queuew.json` the queued report would land
-    // in `queuew-<hash>.status` while `status_channel` looked for
-    // `queuew.status`, and the merge below would still find it by name.
-    spawn_one(&p, "queuew");
-    let record = spawned_record(&p, "queuew");
-    let channel = status_channel(&p, &record);
-    let lock = break_registry_lock(&p);
-
-    let out = mcp_call(
-        &p,
-        &[],
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_worker_status\",\"arguments\":{\"name\":\"queuew\",\"status\":\"done\"}}}\n",
-    );
-    fs::remove_dir(&lock).unwrap();
-    assert!(out.contains("\"isError\":false"), "{out}");
-    assert!(out.contains("queued"), "{out}");
-    assert!(!out.contains("is now done"), "{out}");
-    assert!(
-        record_has_status(&fs::read_to_string(&record).unwrap(), "running"),
-        "record already moved before any merge"
-    );
-    assert!(channel.is_file(), "status report was not queued");
-
-    let (ok, json, err) = p.run(&["worker", "list", "--json"]);
-    assert!(ok, "{err}");
-    let listing_tail = json.split("\"name\":\"queuew\"").nth(1).unwrap();
-    assert!(
-        listing_tail.contains("\"status\":\"done\""),
-        "{listing_tail}"
-    );
     assert!(!channel.exists(), "merged channel was left behind");
 }

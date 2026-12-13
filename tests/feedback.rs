@@ -123,31 +123,19 @@ fn submit_result_infers_the_agent_and_folds_stdin_to_one_line() {
     assert!(err.contains("usage: mx worker submit-result"), "{err}");
 }
 
-/// The whole point of the mapping: a `parent-only` worker holds exactly
-/// `message_parent`, so reporting is the one thing it must be able to do.
-/// `mx worker status` stays refused — that is why the brief no longer tells a
-/// restricted worker to finish with it.
+/// A worker reports through the one completion channel: the result line and
+/// the status write are one step, and nothing gates either.
 #[test]
-fn a_parent_only_worker_can_report_but_cannot_set_a_status() {
+fn a_worker_can_report_and_set_its_own_status() {
     let p = Project::new("submit-parent-only");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "spawn",
-        "--name",
-        "quiet",
-        "--task",
-        "y",
-        "--mx-tools",
-        "parent-only",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "quiet", "--task", "y"]);
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "quiet"), ("MX_PARENT", "lead")];
     let (ok, _, err) = p.run_env(&["worker", "status", "done"], &env);
-    assert!(!ok);
-    assert!(err.contains("set_worker_status"), "{err}");
+    assert!(ok, "no allowlist gates the status write: {err}");
     let (ok, out, err) = p.run_env(&["worker", "submit-result", "--summary", "answered"], &env);
     assert!(ok, "{err}");
     assert!(out.contains("quiet done"), "{out}");
@@ -160,74 +148,6 @@ fn a_parent_only_worker_can_report_but_cannot_set_a_status() {
             .contains("\"status\":\"done\""),
         "{json}"
     );
-}
-
-/// The report travels back through the same cursor as any other outbox line, so
-/// the parent's second read is empty rather than a duplicate.
-#[test]
-fn a_result_is_read_back_exactly_once() {
-    let p = Project::new("submit-readback");
-    write_config(&p.dir);
-    spawn_one(&p, "reporter");
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "submit-result",
-        "reporter",
-        "--summary",
-        "done deal",
-    ]);
-    assert!(ok, "{err}");
-    let (ok, out, err) = p.run(&["worker", "inbox", "reporter", "--json"]);
-    assert!(ok, "{err}");
-    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
-    assert!(out.contains("done deal"), "{out}");
-    let (ok, out, err) = p.run(&["worker", "inbox", "reporter", "--json"]);
-    assert!(ok, "{err}");
-    assert_eq!(out.matches("\"line\":").count(), 0, "{out}");
-
-    // The MCP tool is the same read: `read_worker` with inbox:true.
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "submit-result",
-        "reporter",
-        "--summary",
-        "second report",
-    ]);
-    assert!(ok, "{err}");
-    let request = concat!(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
-        "\"name\":\"read_worker\",\"arguments\":{\"name\":\"reporter\",\"inbox\":true}}}\n"
-    );
-    let out = mcp_call(&p, &[], request);
-    assert!(out.contains("\"isError\":false"), "{out}");
-    assert!(out.contains("second report"), "{out}");
-    assert!(out.contains("Outbox:"), "{out}");
-    let out = mcp_call(&p, &[], request);
-    assert!(out.contains("Cursor: "), "{out}");
-    assert!(out.contains("\\n\\n[]"), "second read must be empty: {out}");
-}
-
-/// A worker with no outbox is an empty read, and a terminal read still works
-/// on the same worker: `inbox` is a mode, not a replacement.
-#[test]
-fn read_worker_inbox_without_an_outbox_is_empty_not_an_error() {
-    let p = Project::new("submit-no-outbox");
-    write_config(&p.dir);
-    spawn_one(&p, "silent");
-    let request = concat!(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
-        "\"name\":\"read_worker\",\"arguments\":{\"name\":\"silent\",\"inbox\":true}}}\n"
-    );
-    let out = mcp_call(&p, &[], request);
-    assert!(out.contains("\"isError\":false"), "{out}");
-    assert!(out.contains("Cursor: null"), "{out}");
-    assert!(out.contains("\\n\\n[]"), "{out}");
-    let request = concat!(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{",
-        "\"name\":\"read_worker\",\"arguments\":{\"name\":\"silent\"}}}\n"
-    );
-    let out = mcp_call(&p, &[], request);
-    assert!(out.contains("hello from fake pane"), "{out}");
 }
 
 /// A status a worker reported on its own must not survive the host
@@ -265,77 +185,28 @@ fn setting_a_status_on_the_host_clears_a_stale_channel() {
     );
 }
 
-/// The objective is one document a whole team shares: the slug lands on the
-/// record, the text reaches the worker's brief, and `--objective` accepts any
-/// spelling of the same name.
+/// The report travels back through the same cursor as any other outbox line, so
+/// the parent's second read is empty rather than a duplicate.
 #[test]
-fn report_feedback_stores_report_and_context_for_any_policy() {
-    let p = Project::new("feedback-mcp");
+fn a_result_is_read_back_exactly_once() {
+    let p = Project::new("submit-readback");
     write_config(&p.dir);
-    let file = p.dir.join("feedback.jsonl");
-    let file_arg = file.to_str().unwrap();
-
-    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
-    assert!(ok, "{err}");
-    let (ok, _, err) = p.run_env(
-        &["worker", "spawn", "--name", "api", "--task", "y"],
-        &[("MX_AGENT", "lead")],
-    );
-    assert!(ok, "{err}");
+    spawn_one(&p, "reporter");
     let (ok, _, err) = p.run(&[
         "worker",
-        "spawn",
-        "--name",
-        "mute",
-        "--task",
-        "z",
-        "--mx-tools",
-        "none",
+        "submit-result",
+        "reporter",
+        "--summary",
+        "done deal",
     ]);
     assert!(ok, "{err}");
-
-    let env = [
-        ("MX_AGENT", "api"),
-        ("MX_PARENT", "lead"),
-        ("MX_FEEDBACK_FILE", file_arg),
-    ];
-    let out = mcp_call(
-        &p,
-        &env,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"report_feedback\",\"arguments\":{\"feedback\":\"save button hangs\",\"context\":\"clicked twice after login\"}}}\n",
-    );
-    assert!(out.contains("\"isError\":false"), "{out}");
-
-    // A `none` worker still reaches the tool: it is outside the gate.
-    let mute = [("MX_AGENT", "mute"), ("MX_FEEDBACK_FILE", file_arg)];
-    let out = mcp_call(
-        &p,
-        &mute,
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"report_feedback\",\"arguments\":{\"feedback\":\"no tools work\",\"context\":\"policy none\"}}}\n",
-    );
-    assert!(out.contains("\"isError\":false"), "{out}");
-
-    let raw = fs::read_to_string(&file).unwrap();
-    assert_eq!(raw.lines().count(), 2, "{raw}");
-    assert!(raw.contains("save button hangs"), "{raw}");
-    assert!(raw.contains("clicked twice after login"), "{raw}");
-    assert!(raw.contains("\"worker\":\"api\""), "{raw}");
-    assert!(raw.contains("\"parent\":\"lead\""), "{raw}");
-    assert!(
-        raw.contains(&format!("\"root\":\"{}\"", p.dir.display())),
-        "{raw}"
-    );
-    assert!(raw.contains("\"harness\":"), "{raw}");
-    assert!(raw.contains("no tools work"), "{raw}");
-
-    // An empty report is a business error, not a silent append.
-    let out = mcp_call(
-        &p,
-        &env,
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"report_feedback\",\"arguments\":{\"feedback\":\"   \"}}}\n",
-    );
-    assert!(out.contains("\"isError\":true"), "{out}");
-    assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 2);
+    let (ok, out, err) = p.run(&["worker", "inbox", "reporter", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+    assert!(out.contains("done deal"), "{out}");
+    let (ok, out, err) = p.run(&["worker", "inbox", "reporter", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 0, "{out}");
 }
 
 /// The CLI is the other end of the same channel: report, list and path.
@@ -432,50 +303,18 @@ fn feedback_values_keep_option_looking_tokens() {
     assert!(raw.contains(context), "{raw}");
 }
 
+/// The completion channel is always open: any worker can end, or every wait on
+/// it would block forever.
 #[test]
-fn mcp_feedback_values_keep_option_looking_tokens() {
-    let p = Project::new("feedback-opaque-mcp");
-    write_config(&p.dir);
-    let file = p.dir.join("feedback.jsonl");
-    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
-    let out = mcp_call(
-        &p,
-        &env,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"report_feedback\",\"arguments\":{\"feedback\":\"--objective --parent stay\",\"context\":\"cmd: mx worker wait --objective\"}}}\n",
-    );
-    assert!(out.contains("\"isError\":false"), "{out}");
-
-    let raw = fs::read_to_string(&file).unwrap();
-    assert!(raw.contains("--objective --parent stay"), "{raw}");
-    assert!(raw.contains("cmd: mx worker wait --objective"), "{raw}");
-}
-
-/// The completion channel is outside the policy: a `none` worker has no tools,
-/// but it must still be able to end, or every wait on it blocks forever.
-#[test]
-fn a_none_worker_can_still_submit_its_result() {
+fn a_worker_can_always_submit_its_result() {
     let p = Project::new("submit-none");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "spawn",
-        "--name",
-        "mute",
-        "--task",
-        "y",
-        "--mx-tools",
-        "none",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "mute", "--task", "y"]);
     assert!(ok, "{err}");
     let env = [("MX_AGENT", "mute"), ("MX_PARENT", "lead")];
 
-    // The status verb stays gated...
-    let (ok, _, err) = p.run_env(&["worker", "status", "done"], &env);
-    assert!(!ok);
-    assert!(err.contains("set_worker_status"), "{err}");
-    // ...but reporting a result does not.
     let (ok, out, err) = p.run_env(&["worker", "submit-result", "--summary", "done"], &env);
     assert!(ok, "{err}");
     assert!(out.contains("mute done"), "{out}");
@@ -777,17 +616,13 @@ fn feedback_limit_zero_and_stdin_feedback_conflict_are_refused() {
     assert!(!file.exists(), "a refused report wrote to the box");
 }
 
-/// SEC-02: `list` and `path` read the machine-wide box, so a worker --
-/// here a restricted one -- is refused exactly as for `prune`. Reporting
-/// stays open to it.
+/// SEC-02: `list` and `path` read the machine-wide box, so a worker is
+/// refused exactly as for `prune`. Reporting stays open to it.
 #[test]
-fn a_restricted_worker_cannot_read_the_feedback_box() {
+fn a_worker_cannot_read_the_feedback_box() {
     let p = Project::new("feedback-read-gate");
     write_config(&p.dir);
-    let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "quiet", "--task", "y",
-        "--mx-tools", "parent-only",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "quiet", "--task", "y"]);
     assert!(ok, "{err}");
     let file = p.dir.join("feedback.jsonl");
     let env = [

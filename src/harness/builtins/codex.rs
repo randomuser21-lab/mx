@@ -3,18 +3,17 @@
 //! A worker runs unattended (`-a never`, `-s workspace-write`, scrollback
 //! kept), so the spawn plan writes the per-worker `--profile` layer carrying
 //! the project trust entry: without it a fresh directory stops on "Trust this
-//! folder?" and never runs the task. mx registers no MCP server and installs
-//! no MCP wiring: a worker is controlled through the CLI only.
+//! folder?" and never runs the task. A worker is controlled through the mx CLI
+//! only.
 //!
 //! Everything Codex-specific lives here: the launch spec, the driver (spawn
-//! plan and `mx install`), the trust-profile writer, and the read-only global
-//! config probe doctor still consumes.
+//! plan and `mx install`) and the trust-profile writer.
 use std::path::{Path, PathBuf};
 
+use crate::config::toml_string;
+use crate::config::instructions::install_result;
 use crate::harness::ctx::{HarnessCtx, HarnessDriver, SpawnPlan};
-use crate::mcpconfig::common::{session_key, toml_string};
-use crate::mcpconfig::install::install_result;
-use crate::util::{atomic_write_durable, display_safe};
+use crate::util::{atomic_write_durable, display_safe, session_key};
 
 use super::{Builtin, HarnessSpec};
 
@@ -47,7 +46,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
     spec: &SPEC,
     aliases: &[],
     driver: &Driver,
-    wiring_path: None,
 };
 
 struct Driver;
@@ -57,7 +55,7 @@ impl HarnessDriver for Driver {
         // Codex asks "Trust this folder?" on a directory it has not seen and
         // stops there. The prompt only disappears when the trust entry is in an
         // effective config layer, so the launch owns writing it - and passes
-        // the `--profile` that loads it, which used to ride on the MCP args.
+        // the `--profile` that loads it.
         write_codex_profile(ctx.root, ctx.worker, ctx.dir)?;
         Ok(SpawnPlan {
             args: codex_profile_args(ctx.worker, ctx.root),
@@ -66,8 +64,7 @@ impl HarnessDriver for Driver {
 
     fn install(&self, _name: &str, root: &Path) -> Result<Vec<PathBuf>, String> {
         // The project instruction block and nothing else. The shared
-        // `~/.codex/config.toml` is not touched: it is the user's, and mx no
-        // longer registers a server in it.
+        // `~/.codex/config.toml` is never touched: it is the user's.
         install_result(root, vec![], "AGENTS.md")
     }
 }
@@ -79,19 +76,6 @@ fn codex_profile_args(worker: &str, root: &Path) -> Vec<String> {
         Some(name) => vec!["--profile".to_string(), name],
         None => vec![],
     }
-}
-
-/// The global Codex config path, resolved read-only: `$CODEX_HOME` when
-/// set and non-empty, else `~/.codex/config.toml`. Unlike [`codex_home`]
-/// this creates nothing, so doctor can name the file (HA-03) without
-/// minting a `~/.codex` directory as a side effect of a probe.
-pub(crate) fn codex_config_path() -> PathBuf {
-    let home = std::env::var_os("CODEX_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| crate::util::home_dir().map(|home| home.join(".codex")))
-        .unwrap_or_else(|| PathBuf::from(".codex"));
-    home.join("config.toml")
 }
 
 /// `$CODEX_HOME`, or `~/.codex` when it is unset, without creating anything.
@@ -253,9 +237,9 @@ fn write_codex_profile_in(
 /// embeds the worker/root session key, so it can only be the file mx
 /// wrote for this incarnation. The legacy global profile carries no
 /// root in its name, so forget removes it only on an exact trust-body
-/// match for this root (see [`purge_codex_profile_in`]). The shared
-/// wiring is never touched: `~/.codex/config.toml` (the `mx install` target)
-/// may hold other servers and other projects' entries. A missing file is
+/// match for this root (see [`purge_codex_profile_in`]). The user's shared
+/// `~/.codex/config.toml` is never touched: it may hold settings and other
+/// projects' entries. A missing file is
 /// already the purged state; any other removal failure is propagated so a
 /// forget never reports success over a surviving profile.
 pub(crate) fn purge_codex_profile(root: &Path, worker: &str) -> Result<(), String> {
@@ -289,121 +273,13 @@ fn purge_codex_profile_in(home: &Path, root: &Path, worker: &str) -> Result<(), 
     remove_legacy_codex_profile_matching(home, worker, &file, &codex_profile_body(root))
 }
 
-/// True when a TOML table header names the mx server exactly, so a different
-/// server whose name merely starts with `mx` (`[mcp_servers.mx-backup]`) is
-/// kept. A trailing comment and quoted keys are accepted.
-fn is_mx_server_table(trimmed: &str) -> bool {
-    let Some(inner) = trimmed.strip_prefix('[') else {
-        return false;
-    };
-    let Some(end) = inner.find(']') else {
-        return false;
-    };
-    inner[..end]
-        .trim()
-        .chars()
-        .filter(|c| *c != '"')
-        .eq("mcp_servers.mx".chars())
-}
-
-/// The string value of a TOML basic/literal entry on one line, for the
-/// comparisons above. `crate::config::unquote` would do, but it is
-/// test-only; this local walk honours the escapes `toml_string` emits
-/// (and the common \n/\t/\r) and stops at the closing quote, so a
-/// trailing comment does not corrupt the value. An unterminated value
-/// returns its fragment, which necessarily differs from any expected
-/// complete value.
-fn unquoted_toml_value(value: &str) -> String {
-    let value = value.trim();
-    if let Some(rest) = value.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = rest.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => break,
-                '\\' => match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some(other) => out.push(other),
-                    None => out.push('\\'),
-                },
-                other => out.push(other),
-            }
-        }
-        out
-    } else if let Some(rest) = value.strip_prefix('\'') {
-        rest.split('\'').next().unwrap_or(rest).to_string()
-    } else {
-        value.to_string()
-    }
-}
-
-/// The `command` of the `[mcp_servers.mx]` table in a Codex config, or
-/// `None` when that table (or its command) is absent. Line-based like
-/// [`rewrite_codex_config`]: only the exact mx table counts
-/// (`mx-backup` is a different server), and multi-line strings are
-/// skipped so a fake table header inside one cannot shadow the real
-/// entry. Doctor compares the result against the running binary
-/// (HA-03).
-pub(crate) fn codex_mx_command(config_text: &str) -> Option<String> {
-    let mut in_mx = false;
-    let mut multiline: Option<&'static str> = None;
-    for line in config_text.lines() {
-        let trimmed = line.trim();
-        if let Some(delim) = multiline {
-            if trimmed.contains(delim) {
-                multiline = None;
-            }
-            continue;
-        }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            in_mx = is_mx_server_table(trimmed);
-            continue;
-        }
-        if let Some((key, value)) = trimmed.split_once('=') {
-            let value = value.trim_start();
-            for delim in ["\"\"\"", "'''"] {
-                if value.starts_with(delim) && !(value.len() > 3 && value[3..].contains(delim)) {
-                    multiline = Some(delim);
-                }
-            }
-            if in_mx && key.trim() == "command" {
-                return Some(unquoted_toml_value(value));
-            }
-        }
-    }
-    None
-}
-
-/// Why doctor should warn about the global Codex wiring (HA-03): the
-/// `[mcp_servers.mx]` command in `~/.codex/config.toml` is absent or
-/// names a binary other than the one running. `None` when the config
-/// is current - or unreadable/absent, which doctor's plain unwired
-/// line already reports and a stale warning would only repeat.
-pub(crate) fn stale_codex_mx_binary() -> Option<String> {
-    let config = codex_config_path();
-    let text = std::fs::read_to_string(&config).ok()?;
-    let expected = crate::mcpconfig::mx_binary().display().to_string();
-    match codex_mx_command(&text) {
-        Some(command) if command == expected => None,
-        Some(command) => Some(format!(
-            "mx command {command:?} is not the current binary {expected:?}"
-        )),
-        None => Some("no [mcp_servers.mx] command".to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The trust profile is only effective when the launch loads it: the
-    /// `--profile` arguments moved from the removed MCP wiring into the
-    /// spawn plan, and stay empty without a worker identity.
+    /// `--profile` arguments ride on the spawn plan and stay empty without a
+    /// worker identity.
     #[test]
     fn codex_profile_args_name_the_scoped_profile() {
         let root = crate::util::TempRoot::new("profargs");
@@ -444,9 +320,10 @@ mod tests {
         let file = write_codex_profile_in(&home, &root, "reviewer", &root)
             .unwrap()
             .expect("a worker must get a profile");
-        // Shared wiring in the same home must survive a per-worker purge.
+        // The user's own config in the same home must survive a per-worker
+        // purge.
         let shared = home.join("config.toml");
-        std::fs::write(&shared, "[mcp_servers.mx]\ncommand = \"mx\"\n").unwrap();
+        std::fs::write(&shared, "model = \"gpt-5\"\n").unwrap();
         purge_codex_profile_in(&home, &root, "reviewer").unwrap();
         assert!(!file.exists(), "the per-worker profile survived the purge");
         assert!(shared.is_file(), "shared codex config was purged");
@@ -562,24 +439,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file_b).unwrap(), body_for(&root_b));
         assert!(!legacy.exists(), "spawn B must retire its own legacy profile");
         assert!(file_a.is_file(), "spawn B must not disturb A's scoped profile");
-    }
-
-    /// HA-03: doctor's stale-binary check reads only the exact
-    /// `[mcp_servers.mx]` table - a similarly named server, another
-    /// table's command, or a fake header inside a multi-line string do
-    /// not count.
-    #[test]
-    fn codex_mx_command_reads_only_the_exact_mx_table() {
-        let text = "[mcp_servers.mx-backup]\ncommand = \"backup\"\n\n[mcp_servers.mx]\ncommand = \"/old/mx\"\n";
-        assert_eq!(codex_mx_command(text), Some("/old/mx".to_string()));
-        assert_eq!(
-            codex_mx_command("[features]\ncommand = \"x\"\n"),
-            None,
-            "a command outside the mx table is not the mx binary"
-        );
-        let faked = "prompt = \"\"\"\n[mcp_servers.mx]\ncommand = \"fake\"\n\"\"\"\n[mcp_servers.mx]\ncommand = \"real\"\n";
-        assert_eq!(codex_mx_command(faked), Some("real".to_string()));
-        assert_eq!(codex_mx_command("model = \"x\"\n"), None);
     }
 
 }

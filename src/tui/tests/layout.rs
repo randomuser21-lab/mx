@@ -31,7 +31,6 @@ fn every_box_row_keeps_its_sides() {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        mx_tools: None,
         model: "".into(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
@@ -297,10 +296,10 @@ fn a_deep_chain_at_48_cols_never_exceeds_the_frame() {
 }
 
 /// The new-worker form asks for a name, a harness, a model and a task — and
-/// nothing else: the tool policy the dashboard used to edit is gone with MCP
-/// support, so no label may offer it and the box is two rows shorter.
+/// nothing else: the box is two rows shorter than the form that still offered
+/// a tool policy.
 #[test]
-fn the_new_form_asks_for_four_fields_and_no_tool_policy() {
+fn the_new_form_asks_for_four_fields() {
     let app = app_with(Screen::New(NewAgentForm::new(&Config::default())));
     // Its own documented minimum, then a roomy terminal.
     for (width, height) in [(50, 21), (80, 24), (120, 40)] {
@@ -315,7 +314,7 @@ fn the_new_form_asks_for_four_fields_and_no_tool_policy() {
                 "the {label} field is missing at {width}x{height}: {all}"
             );
         }
-        for gone in ["mx tools", "mx-tools", "parent-only", "policy"] {
+        for gone in ["mx tools", "parent-only", "tool policy"] {
             assert!(
                 !all.contains(gone),
                 "the form still offers {gone:?} at {width}x{height}: {all}"

@@ -297,7 +297,6 @@ mod tests {
             parent: parent.into(),
             depth: 0,
             socket: "".into(),
-            mx_tools: None,
             model: "".into(),
             objective: objective.into(),
             health: crate::worker::Health::Unknown,

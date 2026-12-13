@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// The machine-wide placeholder values a spawn puts in `Vars`
 /// (`{home}`/`{uid}`/`{runtime}`), computed once here so a spawn and every
-/// surface that predicts one (`doctor`, `mx config`, `mx mcp install`, the
+/// surface that predicts one (`doctor`, `mx config`, the
 /// missing-binary hint below) expand a harness command with the same values
 /// instead of copies that drift apart.
 pub(crate) struct MachineVars {
@@ -44,7 +44,7 @@ pub(crate) fn launch_vars<'a>(
     root: &'a str,
     brief: &'a str,
     model: &'a str,
-    mcp_args: &'a [String],
+    plan_args: &'a [String],
     machine: &'a MachineVars,
     objective: &'a str,
     objective_text: &'a str,
@@ -59,7 +59,7 @@ pub(crate) fn launch_vars<'a>(
         root,
         brief,
         model,
-        mcp_args,
+        plan_args,
         home: &machine.home,
         uid: &machine.uid,
         runtime: &machine.runtime,
@@ -76,7 +76,7 @@ pub(crate) fn launch_vars<'a>(
 /// expanded command as a single shell word), so a path with spaces
 /// (`/opt/My Tools/agent`), a `{home}` path and a command with embedded args
 /// (`claude --foo`, one executable literally named that) resolve the same
-/// here, in `doctor`, in `mx config`/`mx mcp install` and in the hint below.
+/// here, in `doctor` and in `mx config`, and in the hint below.
 /// `None` when nothing is left, which callers read as "not known to be
 /// present" rather than a failure.
 pub(crate) fn harness_binary(harness: &crate::config::Harness, root: &Path) -> Option<String> {
@@ -242,7 +242,6 @@ pub(crate) fn build_brief(
     root: &Path,
     objective_slug: &str,
     objective_doc: &str,
-    mx_tools: &crate::policy::ToolPolicy,
     machine: &MachineVars,
 ) -> String {
     if !cfg.general.brief {
@@ -267,9 +266,6 @@ pub(crate) fn build_brief(
             objective_slug,
             objective_doc,
         ),
-        // The worker's own policy: a restricted worker must not read an
-        // inventory of tools its next call is refused.
-        mx_tools,
     );
     if cfg.general.brief_extra.trim().is_empty() {
         base
@@ -294,26 +290,23 @@ pub(crate) fn build_envs(
     depth: usize,
     brief_text: &str,
     socket: &str,
-    // MCP removed: the launch no longer carries an allowlist, so the policy the
-    // callers still pass (`restart.rs` owns that call site) is unused here.
-    _mx_tools: &crate::policy::ToolPolicy,
 ) -> Vec<(String, String)> {
     vec![
         ("MX_AGENT".to_string(), name.to_string()),
-        // The OMP extension runs in-process and can lose MX_AGENT when the
-        // harness starts a child session; MX_WORKER gives it a stable name.
+        // A child session of the harness can lose MX_AGENT; MX_WORKER gives
+        // such a process a stable name to fall back on.
         ("MX_WORKER".to_string(), name.to_string()),
         ("MX_AGENT_SESSION".to_string(), session.to_string()),
         ("MX_ORCHESTRATOR".to_string(), orchestrator.to_string()),
         ("MX_PROJECT".to_string(), root.display().to_string()),
         ("MX_PARENT".to_string(), parent.to_string()),
         ("MX_DEPTH".to_string(), depth.to_string()),
-        // Only the OMP extension consumes this: it appends the brief through
-        // before_agent_start, which keeps .omp/APPEND_SYSTEM.md visible.
+        // The brief as text, for a harness or child process that reads it from
+        // the environment instead of argv.
         ("MX_BRIEF".to_string(), brief_text.to_string()),
         (
             "MX_BIN".to_string(),
-            crate::mcpconfig::mx_binary().display().to_string(),
+            crate::util::mx_binary().display().to_string(),
         ),
         // Keep nested mx calls on the same tmux server as their parent.
         ("MX_TMUX_SOCKET".to_string(), socket.to_string()),
@@ -333,7 +326,6 @@ pub(crate) fn build_record(
     parent: &str,
     depth: usize,
     socket: &str,
-    mx_tools: &crate::policy::ToolPolicy,
     objective_slug: &str,
     now: u64,
 ) -> Worker {
@@ -361,11 +353,6 @@ pub(crate) fn build_record(
         parent: parent.into(),
         depth,
         socket: socket.into(),
-        mx_tools: if mx_tools.is_unrestricted() {
-            None
-        } else {
-            Some(mx_tools.names().iter().map(std::string::ToString::to_string).collect())
-        },
         objective: objective_slug.into(),
         model: request.model.trim().into(),
         // Not in the record: a freshly spawned worker has not been judged yet.
@@ -429,7 +416,6 @@ mod tests {
                 "",
                 0,
                 "",
-                &crate::policy::ToolPolicy::all(),
                 "",
                 100,
             )

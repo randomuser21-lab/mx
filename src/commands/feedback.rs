@@ -2,7 +2,7 @@
 //! and `prune` are for the human collecting the reports. `report` stays ungated
 //! so a worker can always say its harness is broken.
 
-use super::policy::caller_name;
+use super::caller::caller_name;
 use super::{unknown_option, ArgCursor};
 use super::write_json_array;
 use crate::help::FEEDBACK_HELP;

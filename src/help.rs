@@ -21,14 +21,46 @@
 //!   Usage block below it carries the arguments.
 //! - Option items are fragments without a terminal period; full stops belong
 //!   to prose paragraphs. Parentheticals use an em dash.
-//! - Four canonical placeholders: SECS (seconds), HARNESS (harness name), NAME
-//!   (worker or model name), SPEC (a `--mx-tools` value).
+//! - Three canonical placeholders: SECS (seconds), HARNESS (harness name) and
+//!   NAME (worker or model name).
 
 /// Where the runtime index goes in [`HELP`] and [`WORKER_HELP`].
 const INDEX_MARKER: &str = "<!--MX_INDEX-->";
 const ALIASES_MARKER: &str = "<!--MX_ALIASES-->";
 const WORKER_INDEX_MARKER: &str = "<!--MX_WORKER_INDEX-->";
-const MCP_INDEX_MARKER: &str = "<!--MX_MCP_INDEX-->";
+
+/// Where the built-in harness list goes: the comma-separated form inside prose,
+/// the `|` form in a usage line that spells the alternatives. Both are filled
+/// from [`harness_names`], so `BUILTINS` is the only list of harnesses in the
+/// tree; the hand-written ones these replace had already lost `freebuff`.
+const HARNESSES_MARKER: &str = "<!--MX_HARNESSES-->";
+const HARNESSES_PIPED_MARKER: &str = "<!--MX_HARNESSES_PIPED-->";
+
+/// The registry's built-ins in the two forms a page needs: comma-separated in
+/// prose, `|`-separated in a usage line.
+pub(crate) fn harness_names() -> (&'static str, &'static str) {
+    static NAMES: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let (names, piped) = NAMES.get_or_init(|| {
+        let names = crate::harness::builtin_names();
+        let piped = names.replace(", ", "|");
+        (names, piped)
+    });
+    (names, piped)
+}
+
+/// Substitute the harness markers in a page or a usage line. A string with no
+/// marker is returned borrowed, so the common path costs two `contains` and no
+/// allocation.
+pub(crate) fn expand_harnesses(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(HARNESSES_MARKER) && !text.contains(HARNESSES_PIPED_MARKER) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let (names, piped) = harness_names();
+    std::borrow::Cow::Owned(
+        text.replace(HARNESSES_MARKER, names)
+            .replace(HARNESSES_PIPED_MARKER, piped),
+    )
+}
 
 pub(crate) const HELP: &str = r#"mx — workers in isolated harness sessions
 
@@ -54,7 +86,6 @@ Exit codes:
                              warnings alone still exit 0
   mx restore              1 when some workers could not be restored (the
                              report is still printed)
-  mx mcp install          1 when a harness could not be configured
   mx lock acquire -- CMD  mx exits with CMD's own exit code
 
 Global options:
@@ -80,15 +111,9 @@ command reads.
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
   mx worker spawn --name tests --harness codex --task "Add tests for parser.rs"
-  mx worker spawn --name audit --mx-tools parent-only \
-      --task "Read the config and report to me"
   mx objective write de-risk-mx "Harden the spawn path" --force
   mx worker spawn --name api --objective de-risk-mx --task "Audit spawn"
   mx worker open auth
-
-`--mx-tools` limits which mx tools the worker may call: `all`, `parent-only`,
-`none`, or a comma-separated list such as `message_parent,read_worker`. The
-list may also name `navigate` and `set_worker_status:self`.
 
 <!--MX_ALIASES-->
 
@@ -135,9 +160,9 @@ Usage:
   mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]
   mx feedback path
 
-`report_feedback` (MCP) and `mx feedback report` (CLI) are the same channel: one
-JSON line appended to a single file on this machine. Reports from every project
-land there, so they survive a worktree being removed. Each line carries what
+`mx feedback report` appends one JSON line to a single file on this machine.
+Reports from every project land there, so they survive a worktree being
+removed. Each line carries what
 went wrong, the context the worker supplied, and the worker, parent, project,
 session and harness mx already knows.
 
@@ -174,7 +199,7 @@ report, never read or erase what other projects filed.
 The file is $XDG_DATA_HOME/mx/feedback.jsonl, or
 ~/.local/share/mx/feedback.jsonl. `mx feedback path` prints the exact
 path and MX_FEEDBACK_FILE overrides it. This channel is always available, even
-to workers with `--mx-tools none`.
+to a worker whose harness misbehaves.
 "#;
 
 pub(crate) const LOCK_HELP: &str = r#"mx lock — hold, inspect and release named advisory lock tokens
@@ -239,15 +264,18 @@ MX_STATE_MODE=local). An existing valid config is kept. If the file no longer
 parses, mx saves a config.toml.invalid backup and writes a fresh one.
 ";
 
-pub(crate) const INSTALL_HELP: &str = r"mx install claude|codex|omp|pi|freepi|opencode|unharnessed — install mx into that harness's own configuration
+pub(crate) const INSTALL_HELP: &str = r"mx install — write the project's mx instructions block for a harness
 
-Writes mx's wiring into that harness's own configuration, so mx works outside
-a worker launched by mx: a project .mcp.json for Claude, CODEX_HOME/config.toml
-for Codex, .omp/extensions/ for OMP, .pi/ for Pi, .pi/mcp.json plus a FreePi
-trust entry for FreePi, opencode.json for OpenCode and
-.unharnessed/settings.json for Unharnessed. Every install also writes or
-updates the mx instructions block of the project's AGENTS.md (CLAUDE.md for
-Claude).
+Usage:
+  mx install <!--MX_HARNESSES_PIPED-->
+
+Writes or updates the mx instructions block of the project: `<!-- mx:begin -->`
+in AGENTS.md, or in CLAUDE.md for Claude Code. Nothing else is written — no
+server configuration, no harness-specific directory, no extension.
+
+A worker is controlled from the CLI alone: `mx worker spawn` starts it,
+`mx worker wait` blocks until it settles, `mx worker inbox NAME` reads its
+result and `mx worker submit-result` writes one.
 ";
 
 pub(crate) const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login state, host memory and worker state
@@ -256,8 +284,8 @@ Usage:
   mx doctor
 
 Prints the checks, then exits 0 when everything is ready. Warnings — a
-signed-out login, unwired MCP, a stale Codex binary, an old tmux — are reported
-and still leave the exit status at 0. Problems are not: a missing tmux or a
+signed-out login, an old tmux, a Codex launched with an approval prompt — are
+reported and still leave the exit status at 0. Problems are not: a missing tmux or a
 missing default-harness binary makes it fail, after printing the report, with
 exit code 1 and N problem(s) found. A config that does not parse fails earlier
 with the configuration error and no report.
@@ -269,8 +297,8 @@ Usage:
   mx log [--lines|-n N] [--json] [--path]
 
 Every failure mx reports — a command that exits non-zero, a warning from a
-spawn or an inbox read, a dashboard action that did not stick, an MCP tool
-error — is appended to mx.log in the project state directory (`mx log --path`
+spawn or an inbox read, a dashboard action that did not stick — is appended
+to mx.log in the project state directory (`mx log --path`
 prints the exact path), one line per event:
 
   2026-11-15T14:57:06Z pid=4242 v=0.1.0 cmd=worker spawn error spawn tmux ...
@@ -348,28 +376,6 @@ pending, denied and killed records are skipped, and sessions that are still
 alive are left untouched. Parents are restored before their children, so the
 dashboard tree is rebuilt in order. Set general.restore_on_start to run it with
 the dashboard.
-";
-
-pub(crate) const MCP_HELP: &str = r"mx mcp — run the MCP server or prepare its harness wiring
-
-Usage:
-<!--MX_MCP_INDEX-->
-
-The tools are `spawn_worker`, `spawn_team`, `wait_workers`, `list_workers`,
-`list_models`, `read_worker`, `message_worker`, `message_parent`,
-`message_children`, `message_objective` and `set_worker_status`.
-`report_feedback` is always available, even under a restricted tool policy.
-`spawn_worker` accepts name, task, harness, model, directory, mx_tools and
-objective; `list_models` returns the model names a harness offers, so a worker
-can pick one before spawning. `spawn_team` accepts the same spec-level
-arguments (including a top-level harness, the default for members that name
-none) plus a workers array, at most 12 members, and starts the whole team in
-one call; max_in_flight, memory_budget_mb and stream_timeout_secs stream it
-instead of starting everyone at once, and a member may declare its own
-memory_mb. `read_worker` also takes since, messages and response_format, and
-inbox: true reads a worker's reports instead of its terminal. `wait_workers`
-takes names, objective, parent, idle_settle and timeout_seconds to join a whole
-group, and `list_workers` takes objective, parent, limit and view.
 ";
 
 pub(crate) const MASTER_HELP: &str = r"mx master — browse every project's workers
@@ -485,7 +491,6 @@ pub(crate) const WORKER_SPAWN_HELP: &str = r#"mx worker spawn — start a worker
 Usage:
   mx worker spawn [--name NAME] [--harness HARNESS] [--task TEXT] [-d DIR]
                   [--model NAME]
-                  [--mx-tools all|parent-only|none|SPEC]
                   [--objective NAME] [--open]
                   [--approve] [--no-approve] [--approve-timeout SECS]
 
@@ -494,9 +499,8 @@ Options:
                        characters); generated when omitted
   --harness, -H HARNESS
                        configured harness name; defaults to
-                       general.default_harness. Built-ins are claude, codex,
-                       omp, pi, freepi, opencode and unharnessed;
-                       `mx config` lists what is configured
+                       general.default_harness; `mx config` lists what is
+                       configured (see Built-ins below)
   --task, -t TEXT      the work to do; also accepted as the first free
                        argument. Empty opens the harness interactively
   --dir, -d DIR        working directory (default: the project root)
@@ -506,13 +510,6 @@ Options:
                        relaunches the same model. `mx models HARNESS` lists
                        what a harness offers. A harness with no model_args
                        rejects the flag instead of dropping it
-  --mx-tools SPEC      which mx tools the worker may call: all, parent-only,
-                       none, or a comma-separated list such as
-                       message_parent,read_worker. `set_worker_status:self`
-                       allows a worker to report only its own status, and
-                       `navigate` allows `mx back` / `mx worker open`. A child
-                       can only narrow its parent's policy, never widen it.
-                       `none` still allows `mx worker submit-result`
   --objective, -O NAME shared objective this worker belongs to. The slug goes
                        on the record and the objective's document is folded
                        into the brief, so a whole team starts from the same
@@ -526,17 +523,17 @@ Options:
                        consumed until it is approved
   --no-approve         the opposite, for a project that sets
                        general.default_approve = true and wants one spawn
-                       without a human. A restricted caller gets the flag
-                       ignored, with a warning, and the worker stays pending
+                       without a human
   --approve-timeout SECS
                        deny the request if nobody answers within SECS seconds.
                        0 (the default) uses general.approve_timeout_secs,
                        itself 0 = wait forever. The deadline is stored on the
                        record, so it survives a restart
 
+Built-ins: <!--MX_HARNESSES-->.
+
 Examples:
   mx worker spawn --name auth --harness claude --task "Audit the auth flow"
-  mx worker spawn --name audit --mx-tools parent-only --task "Read the config"
   mx worker spawn --name api --objective de-risk-mx --task "Harden the spawn path"
   mx worker spawn --name migrate --approve --task "Run the migration"
   mx worker approve migrate        # then, and only then, it starts
@@ -556,21 +553,19 @@ Usage:
                        [--stream-timeout SECS]
   mx worker spawn-team SPEC.json
 
-The spec is the same object the MCP `spawn_team` tool accepts, so a team that
-a worker describes can be replayed by hand and a team written by hand can be
-handed to a worker unchanged:
+The spec is a plain JSON object, so a team a worker describes can be replayed
+by hand and a team written by hand can be handed back unchanged:
 
   {
     "objective": "de-risk-mx",
     "directory": "/path/to/tree",
-    "mx_tools": "parent-only",
     "harness": "omp",
     "max_in_flight": 4,
     "memory_budget_mb": 15800,
     "stream_timeout_secs": 600,
     "workers": [
       {"name": "spawn-audit", "task": "Audit the spawn path", "harness": "omp", "model": "opus"},
-      {"name": "protocol", "task": "Check the report channel", "mx_tools": "none"}
+      {"name": "protocol", "task": "Check the report channel"}
     ]
   }
 
@@ -580,10 +575,9 @@ top-level "harness" is the default for every member that names none (a
 member's own "harness" wins; with neither, general.default_harness). The
 top-level budget keys are "max_in_flight", "memory_budget_mb" and
 "stream_timeout_secs"; the --max-in-flight, --memory-budget and
---stream-timeout flags override the spec. A member may set its own
-"mx_tools", which must be narrower than the team's, and its own "model" (pinned
-on that member's harness command line, refused when the harness config has no
-model_args). A member may also declare "memory_mb", the memory it expects to
+--stream-timeout flags override the spec. A member may set its own "model"
+(pinned on that member's harness command line, refused when the harness config
+has no model_args). A member may also declare "memory_mb", the memory it expects to
 use; the streaming budget reads it.
 
 Streaming:
@@ -602,11 +596,9 @@ member that has not settled by then stops the stream, and the members that
 never started are listed in "deferred" instead of blocking forever. A team that
 was never fully started exits 1.
 
-Budget values are positive integers. The CLI flags refuse a non-number
-outright, and through MCP a non-null "max_in_flight"/"memory_budget_mb" that
-is not a positive integer is rejected; in a spec file an absent, null, zero
-or otherwise non-positive-integer budget field is treated as unset for that
-field.
+Budget values are positive integers: the CLI flags refuse a non-number
+outright, and in a spec file an absent, null, zero or otherwise
+non-positive-integer budget field is treated as unset for that field.
 
 Every member is checked before the first tmux session starts, so a bad name, a
 repeated name, two names that map to the same session, an unknown harness fails
@@ -651,7 +643,7 @@ Usage:
 Without --json: one line per worker (name, harness, status, age, task).
 With --json: an array with every field per worker: name, harness, task, dir,
 session, created, updated, status, orchestrator, parent, depth, socket,
-mx_tools, has_outbox, objective, model, health, idle and last_output_secs.
+has_outbox, objective, model, health, idle and last_output_secs.
 --objective, -O NAME keeps only the workers of that team.
 
 health is `ok`, `stalled` (the pane is alive but its harness has not written
@@ -787,8 +779,7 @@ Usage:
 
 --objective addresses every live worker spawned for that objective;
 --parent addresses every live direct child of that worker. Give one scope:
-on this CLI, if both are given --objective wins; the MCP `message_objective`
-tool instead refuses `objective` and `parent` together. There is no `-O`
+if both are given --objective wins. There is no `-O`
 alias on this verb (unlike `wait`, `list` and `spawn`): `-O` in option
 position is refused as an unknown option. The caller and its ancestors are never targets (run
 from a worker, its whole caller chain is excluded; the orchestrator's
@@ -882,10 +873,9 @@ From inside a worker the name is optional: the resolved caller is used
 (pane tty first; MX_AGENT/MX_WORKER only for a process with no controlling
 tty whose claimed name matches a record).
 
-This is the completion channel: every tool policy may run it, even
-`--mx-tools none`, provided the caller resolves to a record-backed worker,
-and it only writes that worker's own record (the orchestrator may name a
-worker). A pane, or an env claim, with no record behind it is refused. A
+This is the completion channel: it is always available, provided the caller
+resolves to a record-backed worker, and it only writes that worker's own
+record (the orchestrator may name a worker). A pane, or an env claim, with no record behind it is refused. A
 worker that cannot report can never settle, so a wait on it would block
 forever.
 
@@ -946,18 +936,13 @@ and 1 on an error such as an unknown name or an empty scope.
 pub(crate) const WORKER_RESTART_HELP: &str = r"mx worker restart — restart a worker in the same tmux session
 
 Usage:
-  mx worker restart NAME [--fresh] [--mx-tools SPEC] [--model NAME]
+  mx worker restart NAME [--fresh] [--model NAME]
 
 Restarts the worker's harness in the same tmux session. An OMP worker resumes its
 last conversation; --fresh starts a new conversation instead. Omitted options
-keep the recorded tool policy, as
-does the pinned model; `--mx-tools all` restores an unrestricted policy where
-the parent allows it.
+keep the recorded values.
 `--model NAME` pins a new model (an empty value clears it) and needs a harness
-with `model_args`. A child can never widen its parent's policy, so a request
-that would do so fails before the worker is stopped. `--mx-tools none` gives
-the worker no gated mx tools; it can still report its result and use the
-feedback box.
+with `model_args`.
 ";
 
 pub(crate) const WORKER_KILL_HELP: &str = r"mx worker kill — close a worker's tmux session
@@ -1013,9 +998,9 @@ A worker spawned with `mx worker spawn --approve` (or under
 general.default_approve = true) is recorded as `pending`: it shows up in
 `mx worker list`, its harness has not started, and its inbox is untouched.
 
-  approve   launches it, exactly as if the spawn had not asked. The parent,
-            tool policy and objective are the ones the request
-            recorded, not the ones the approver's environment would imply.
+  approve   launches it, exactly as if the spawn had not asked. The parent
+            and objective are the ones the request recorded, not the ones the
+            approver's environment would imply.
   deny      leaves the record as `denied` with the reason in the log. Nothing
             is launched and nothing is deleted: the request is the audit trail.
             --name NAME (or -n NAME) and --reason TEXT replace the positional
@@ -1092,8 +1077,9 @@ fn alias_block() -> String {
 }
 
 /// Substitute the runtime markers a page carries. Pages are static text; the
-/// index, the alias lines and the MCP usage are the only parts built from
-/// [`crate::cli::surface`], so a page with none is returned untouched.
+/// index, alias and harness lists are the only parts built from other modules
+/// ([`crate::cli::surface`] and [`harness_names`]), so a page with none is
+/// returned untouched.
 fn render(page: &'static str) -> &'static str {
     if page.contains(INDEX_MARKER) || page.contains(ALIASES_MARKER) {
         return index();
@@ -1107,20 +1093,27 @@ fn render(page: &'static str) -> &'static str {
             )
         });
     }
-    if page.contains(MCP_INDEX_MARKER) {
-        static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        return PAGE.get_or_init(|| {
-            let lines: Vec<String> = crate::cli::surface::VERBS
-                .iter()
-                .filter(|v| v.path == "mcp" || v.path == "mcp install")
-                .flat_map(|v| v.usage.iter())
-                .flat_map(|l| l.split('\n'))
-                .map(|l| format!("  mx {l}"))
-                .collect();
-            page.replace(MCP_INDEX_MARKER, &lines.join("\n"))
-        });
+    if page.contains(HARNESSES_MARKER) || page.contains(HARNESSES_PIPED_MARKER) {
+        return expand_page(page);
     }
     page
+}
+
+/// Expand a page's harness markers once, and keep the result for the life of
+/// the process: a page is `&'static str`, so its rendered form must be too, and
+/// a help answer may not touch the filesystem or allocate on every call.
+fn expand_page(page: &'static str) -> &'static str {
+    /// Each page that carries a marker appears once; two entries for the same
+    /// text would be the same page.
+    static RENDERED: std::sync::Mutex<Vec<(&'static str, &'static str)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut rendered = RENDERED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, text)) = rendered.iter().find(|(source, _)| *source == page) {
+        return *text;
+    }
+    let text: &'static str = Box::leak(expand_harnesses(page).into_owned().into_boxed_str());
+    rendered.push((page, text));
+    text
 }
 
 /// The page for a help path, or the refusal for a path mx does not know
@@ -1288,7 +1281,6 @@ mod tests {
             "mx doctor",
             "mx log",
             "mx config",
-            "mx mcp",
             "mx install",
             "mx restore",
             "mx orchestrator-prompt",
@@ -1298,6 +1290,55 @@ mod tests {
             assert!(text.contains(needle), "HELP index lost `{needle}`");
         }
         assert!(!text.contains("<!--MX_"), "an index marker leaked into the page");
+    }
+
+    /// The harness list is registry data, not page text. Every page that names
+    /// it must spell the list `builtin_names()` returns, in `BUILTINS` order,
+    /// so a built-in added to the registry reaches the pages without a second
+    /// edit — and a page that keeps its own copy fails here. Three such copies
+    /// had already lost `freebuff`.
+    #[test]
+    fn the_harness_pages_read_the_registry() {
+        let (names, piped) = harness_names();
+        assert_eq!(piped, names.replace(", ", "|"), "one list, two spellings");
+
+        let install = page_for(&path(&["install"])).expect("the install page exists");
+        assert!(
+            install.contains(&format!("mx install {piped}")),
+            "the `mx install` usage lost a built-in:\n{install}"
+        );
+
+        let spawn = page_for(&path(&["worker", "spawn"])).expect("the spawn page exists");
+        assert!(
+            spawn.contains(&format!("Built-ins: {names}.")),
+            "the spawn page lost a built-in:\n{spawn}"
+        );
+
+        // The overview prints the same usage line through `index_line`.
+        assert!(
+            index().contains(&format!("mx install {piped}")),
+            "the index lost the `mx install` harness list"
+        );
+    }
+
+    /// A page reaches the reader through [`render`]; one that skipped it would
+    /// ship `<!--MX_HARNESSES-->` as if it were English.
+    #[test]
+    fn no_rendered_page_leaks_a_marker() {
+        let mut pages = vec![index().to_string()];
+        for verb in crate::cli::surface::VERBS {
+            pages.push(render(verb.page).to_string());
+        }
+        for group in crate::cli::surface::GROUPS {
+            pages.push(render(group.page).to_string());
+        }
+        pages.extend(crate::cli::surface::index_lines());
+        for page in pages {
+            assert!(
+                !page.contains("<!--MX_"),
+                "a marker leaked into a page:\n{page}"
+            );
+        }
     }
 
     /// Every row in the command table reaches its page, through `mx help …`,
@@ -1401,7 +1442,7 @@ mod tests {
             Ok(None)
         );
     }
-    /// Editorial conventions of the index (see the module docs): the four
+    /// Editorial conventions of the index (see the module docs): the three
     /// canonical placeholders, and no `an worker`. Pinned so an index edit
     /// cannot drift back to a second spelling.
     #[test]
@@ -1410,10 +1451,6 @@ mod tests {
         assert!(!text.contains("an worker"), "`an worker` is not English");
         assert!(text.contains("--harness HARNESS"), "harness placeholder");
         assert!(text.contains("--model NAME"), "model placeholder");
-        assert!(
-            text.contains("[--mx-tools all|parent-only|none|SPEC]"),
-            "mx-tools placeholder"
-        );
         assert!(
             text.contains("[--approve-timeout SECS]"),
             "seconds placeholder"
@@ -1434,21 +1471,20 @@ mod tests {
             ("FEEDBACK_HELP", FEEDBACK_HELP),
             ("LOCK_HELP", LOCK_HELP),
             ("INIT_HELP", INIT_HELP),
-            ("INSTALL_HELP", INSTALL_HELP),
+            ("INSTALL_HELP", render(INSTALL_HELP)),
             ("DOCTOR_HELP", DOCTOR_HELP),
             ("LOG_HELP", LOG_HELP),
             ("HISTORY_HELP", HISTORY_HELP),
             ("CONFIG_HELP", CONFIG_HELP),
             ("MODELS_HELP", MODELS_HELP),
             ("RESTORE_HELP", RESTORE_HELP),
-            ("MCP_HELP", render(MCP_HELP)),
             ("MASTER_HELP", MASTER_HELP),
             ("DASHBOARD_HELP", DASHBOARD_HELP),
             ("BACK_HELP", BACK_HELP),
             ("ORCHESTRATOR_PROMPT_HELP", ORCHESTRATOR_PROMPT_HELP),
             ("ORCHESTRATOR_SKILL_HELP", ORCHESTRATOR_SKILL_HELP),
             ("WORKER_HELP", render(WORKER_HELP)),
-            ("WORKER_SPAWN_HELP", WORKER_SPAWN_HELP),
+            ("WORKER_SPAWN_HELP", render(WORKER_SPAWN_HELP)),
             ("WORKER_SPAWN_TEAM_HELP", WORKER_SPAWN_TEAM_HELP),
             ("WORKER_LIST_HELP", WORKER_LIST_HELP),
             ("WORKER_CHILDREN_HELP", WORKER_CHILDREN_HELP),
@@ -1474,7 +1510,7 @@ mod tests {
             (
                 "capability_cli_lines",
                 Box::leak(
-                    crate::mcpconfig::capabilities::capability_cli_lines()
+                    crate::config::instructions::capability_cli_lines()
                         .join("\n")
                         .into_boxed_str(),
                 ),
@@ -1773,14 +1809,14 @@ mod tests {
             root: "/tmp/project",
             brief: "",
             model: "",
-            mcp_args: &[],
+            plan_args: &[],
             home: "/home/user",
             uid: "1000",
             runtime: "/run/user/1000",
             objective: "",
             objective_text: "",
         };
-        crate::config::brief(&vars, &crate::policy::ToolPolicy::all())
+        crate::config::brief(&vars)
     }
 
 }

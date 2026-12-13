@@ -1,5 +1,6 @@
 mod brief;
 mod build;
+pub(crate) mod instructions;
 mod parse;
 mod spec;
 mod value;
@@ -8,6 +9,7 @@ pub(crate) use brief::{brief, default_config_text, orchestrator_instructions};
 pub(crate) use build::expand;
 #[cfg(test)]
 pub(crate) use value::unquote;
+pub(crate) use value::toml_string;
 
 use self::parse::parse_file;
 use self::spec::builtin_harnesses;
@@ -17,7 +19,7 @@ use crate::util::{
 use std::path::Path;
 
 #[derive(Clone, Debug)]
-pub struct Harness {
+pub(crate) struct Harness {
     pub name: String,
     pub label: String,
     pub command: String,
@@ -58,7 +60,7 @@ pub struct Harness {
 }
 
 #[derive(Clone, Debug)]
-pub struct General {
+pub(crate) struct General {
     pub default_harness: String,
     pub return_key: String,
     pub status_hint: bool,
@@ -97,7 +99,7 @@ pub struct General {
 }
 
 #[derive(Clone, Debug)]
-pub struct Config {
+pub(crate) struct Config {
     pub general: General,
     pub harnesses: Vec<Harness>,
 }
@@ -233,7 +235,7 @@ pub(crate) fn warn_if_local_config_ignored(project_root: &Path) {
 }
 
 impl Config {
-    pub fn load(project_root: &Path) -> Result<Config, String> {
+    pub(crate) fn load(project_root: &Path) -> Result<Config, String> {
         warn_if_local_config_ignored(project_root);
         let mut cfg = Config::default();
         let global = global_config_path();
@@ -419,18 +421,18 @@ impl Config {
 
     /// A configured, enabled harness. A harness disabled in config is treated
     /// as absent everywhere: spawn, restart, `mx models` and `mx doctor`.
-    pub fn harness(&self, name: &str) -> Option<&Harness> {
+    pub(crate) fn harness(&self, name: &str) -> Option<&Harness> {
         self.harnesses.iter().find(|h| h.name == name && h.enabled)
     }
 
     /// Every harness a user can pick, in config order. The new-worker form
     /// cycles through this list; `harness_idx` indexes it.
-    pub fn enabled_harnesses(&self) -> impl Iterator<Item = &Harness> {
+    pub(crate) fn enabled_harnesses(&self) -> impl Iterator<Item = &Harness> {
         self.harnesses.iter().filter(|h| h.enabled)
     }
 }
 
-pub struct Vars<'a> {
+pub(crate) struct Vars<'a> {
     pub name: &'a str,
     pub task: &'a str,
     pub dir: &'a str,
@@ -444,7 +446,10 @@ pub struct Vars<'a> {
     /// `model_args` only; `{model}` in other templates stays literal so a
     /// task text can never leak the model name.
     pub model: &'a str,
-    pub mcp_args: &'a [String],
+    /// Session-scoped arguments the spawn plan contributes (`--profile` for
+    /// Codex, `--session-dir` for OMP): placed before the brief and the
+    /// prompt, never inside the harness's configured `args`.
+    pub plan_args: &'a [String],
     /// User home directory, for the `{home}` placeholder.
     pub home: &'a str,
     /// Effective uid, for the `{uid}` placeholder.
@@ -452,7 +457,7 @@ pub struct Vars<'a> {
     /// `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), for the `{runtime}` placeholder; mask the sockets that live there with `{runtime}`.
     pub runtime: &'a str,
     /// Shared objective slug, empty when the worker belongs to no objective.
-    /// `brief` is deterministic given vars+policy, so the file is read by the caller and the
+    /// `brief` is deterministic given vars, so the file is read by the caller and the
     /// two halves are passed in here.
     pub objective: &'a str,
     /// The objective document, already truncated. Empty when absent.

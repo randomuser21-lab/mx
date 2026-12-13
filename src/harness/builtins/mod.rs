@@ -1,10 +1,10 @@
 //! The built-in harness registry: one file per harness, one [`Builtin`] each.
 //!
 //! A built-in is a single [`Builtin`] value that bundles everything the rest of
-//! mx needs to launch, wire and install it: its [`HarnessSpec`] (the launch
-//! command line), its [`HarnessDriver`] (spawn plan, MCP wiring, install, login
-//! check) and its doctor wiring path. Adding a harness is one new file here plus
-//! one `mod` line and one entry in [`BUILTINS`]; removing one is the reverse.
+//! mx needs to launch and install it: its [`HarnessSpec`] (the launch command
+//! line) and its [`HarnessDriver`] (spawn plan, install, login check). Adding a
+//! harness is one new file here plus one `mod` line and one entry in
+//! [`BUILTINS`]; removing one is the reverse.
 //!
 //! Identity is the [`Builtin`] itself (a `&'static Builtin` is `Copy`): there is
 //! no separate enum to keep in sync. A configured name resolves through
@@ -19,12 +19,10 @@ pub(crate) mod opencode;
 pub(crate) mod pi;
 pub(crate) mod unharnessed;
 
-use std::path::{Path, PathBuf};
-
 use super::ctx::HarnessDriver;
 
-/// The catch-all driver for a harness mx knows nothing about: no MCP entry, no
-/// extra arguments, tmux is the only truth about its state.
+/// The catch-all driver for a harness mx knows nothing about: no extra
+/// arguments, tmux is the only truth about its state.
 struct CustomDriver;
 
 impl HarnessDriver for CustomDriver {}
@@ -51,26 +49,14 @@ pub(crate) struct HarnessSpec {
     pub models_skip_lines: usize,
 }
 
-/// The wiring-location fn pointer every built-in carries: `Some` for a
-/// harness with a persistent wiring file `mx install` writes (project- or
-/// user-level), `None` only when the harness has no such file and is wired
-/// per-worker/launch-arg instead. `None` must not hide a real persistent
-/// file: doctor reports `None` as n/a, so a lying `None` makes a stale
-/// global entry invisible (HA-03).
-type WiringPath = fn(&Path) -> (&'static str, PathBuf);
-
-/// One built-in integration: its launch spec, its driver, any name aliases, and
-/// where its persistent wiring lives (for `mx doctor`). A `&'static Builtin` is
-/// the harness identity used everywhere a name was compared before.
+/// One built-in integration: its launch spec, its driver and any name aliases.
+/// A `&'static Builtin` is the harness identity used everywhere a name was
+/// compared before.
 #[derive(Clone, Copy)]
 pub(crate) struct Builtin {
     pub spec: &'static HarnessSpec,
     pub aliases: &'static [&'static str],
     pub driver: &'static dyn HarnessDriver,
-    /// Where `mx install` writes the persistent wiring, as `(scope, path)`;
-    /// `None` means there is no persistent wiring file (per-worker /
-    /// launch-arg based only). Read-only.
-    pub wiring_path: Option<WiringPath>,
 }
 
 /// The built-in table, in canonical order. One entry per `mod` above.
@@ -86,7 +72,7 @@ pub(crate) static BUILTINS: &[&Builtin] = &[
 ];
 
 /// The catch-all identity for a configured name that matches no built-in: no
-/// MCP entry, no extra arguments, tmux is the only truth about its state.
+/// extra arguments, tmux is the only truth about its state.
 pub(crate) static CUSTOM: Builtin = Builtin {
     spec: &HarnessSpec {
         name: "",
@@ -105,7 +91,6 @@ pub(crate) static CUSTOM: Builtin = Builtin {
     },
     aliases: &[],
     driver: &CUSTOM_DRIVER,
-    wiring_path: None,
 };
 
 /// The built-in names, canonical order, comma-separated: the list `mx install`
@@ -164,11 +149,6 @@ fn exact(name: &str) -> Option<&'static Builtin> {
 }
 
 impl Builtin {
-    /// The built-in's canonical name, or `""` for a custom harness.
-    pub(crate) fn as_str(self) -> &'static str {
-        self.spec.name
-    }
-
     /// True for OMP only, alias included. Kept exact: OMP is the built-in whose
     /// conversations live in a directory of their own, so a resume must not
     /// resend the task and a forgotten worker must drop that directory.
@@ -181,12 +161,6 @@ impl Builtin {
     /// never for status decisions.
     pub(crate) fn is_codex(self) -> bool {
         self.spec.name == "codex"
-    }
-
-    /// True for `OpenCode` only, alias included. Used by [`Self::wiring_paths`],
-    /// the one place doctor needs `OpenCode`'s two accepted wiring locations.
-    pub(crate) fn is_opencode(self) -> bool {
-        self.spec.name == "opencode"
     }
 
     /// How a worker of this harness receives its task.
@@ -218,25 +192,6 @@ impl Builtin {
     /// The login marker `mx doctor` reports, if this harness has one.
     pub(crate) fn login_check(self) -> Option<super::ctx::LoginCheck> {
         self.driver.login_check()
-    }
-
-    /// Where `mx install` writes the persistent wiring, as `(scope, path)`.
-    pub(crate) fn wiring_path(self, root: &Path) -> Option<(&'static str, PathBuf)> {
-        self.wiring_path.map(|path| path(root))
-    }
-
-    /// Every location doctor accepts as this harness's wiring, in display
-    /// order (the `mx install` target first, shown when none exists).
-    /// `OpenCode` is the one harness with two: `install` writes
-    /// `<root>/opencode.json` while a spawn's per-worker setup writes
-    /// `<root>/.opencode/opencode.json`, and both make the server load
-    /// (HA-02). Every other harness reduces to its single [`Self::wiring_path`].
-    pub(crate) fn wiring_paths(self, root: &Path) -> Option<(&'static str, Vec<PathBuf>)> {
-        if self.is_opencode() {
-            return Some(opencode::wiring_paths(root));
-        }
-        self.wiring_path(root)
-            .map(|(scope, path)| (scope, vec![path]))
     }
 }
 

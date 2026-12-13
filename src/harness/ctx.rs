@@ -2,27 +2,19 @@
 //! capability enums, plus the [`HarnessDriver`] trait itself.
 
 use super::builtins::builtin_names;
-use crate::mcpconfig::McpSetup;
-use crate::policy::ToolPolicy;
 use std::path::{Path, PathBuf};
 
 /// Everything a driver may read about the worker it is wiring. Borrowed: a
 /// spawn builds one and passes it to each hook.
 pub(crate) struct HarnessCtx<'a> {
-    /// This worker's own name; `parent` is the worker that spawned it. They
-    /// must stay distinct: `message_parent` targets the parent, `spawn_worker`
-    /// records this worker as the parent of its children.
+    /// This worker's own name. The parent link and the tmux socket are not
+    /// here: a driver contributes argv to a launch, and both of those reach
+    /// the worker through its environment, not through its command line.
     pub worker: &'a str,
-    pub parent: &'a str,
     pub root: &'a Path,
     /// The worker's working directory, for harnesses that resolve
     /// configuration relative to where they start.
     pub dir: &'a Path,
-    /// The tmux socket the worker lives on. Harnesses that do not document
-    /// environment inheritance get it in argv so nested calls cannot drift to
-    /// another server.
-    pub socket: &'a str,
-    pub policy: &'a ToolPolicy,
     /// Durable tmux session name, used to isolate per-worker state.
     pub session: &'a str,
     pub resume: bool,
@@ -30,44 +22,12 @@ pub(crate) struct HarnessCtx<'a> {
     pub fresh: bool,
 }
 
-impl HarnessCtx<'_> {
-    /// The context MCP wiring needs. `session`, `resume` and `fresh` are only
-    /// meaningful while launching, so they stay empty here.
-    pub(crate) fn new<'a>(
-        root: &'a Path,
-        worker: &'a str,
-        parent: &'a str,
-        dir: &'a Path,
-        socket: &'a str,
-        policy: &'a ToolPolicy,
-    ) -> HarnessCtx<'a> {
-        HarnessCtx {
-            worker,
-            parent,
-            root,
-            dir,
-            socket,
-            policy,
-            session: "",
-            resume: false,
-            fresh: false,
-        }
-    }
-
-    /// The mx binary path. Resolved lazily so a driver that does not need it
-    /// never pays for `current_exe`. An associated function on purpose: the
-    /// context carries nothing it reads, so a method would only pretend to.
-    pub(crate) fn mx() -> String {
-        crate::mcpconfig::mx_binary().display().to_string()
-    }
-}
-
 /// The argv a driver contributes to a spawn. A driver that must also write a
 /// file does so while building the plan (Codex writes its trust profile, OMP
 /// creates its session directory): a spawn owns those writes.
 #[derive(Default)]
 pub(crate) struct SpawnPlan {
-    /// Placed after the MCP arguments and before the brief: `resume_args`
+    /// Placed after the model flags and before the brief: `resume_args`
     /// replace the task prompt, so anything that must precede the prompt has to
     /// ride here.
     pub args: Vec<String>,
@@ -99,17 +59,9 @@ pub(crate) struct LoginCheck {
 ///
 /// `Sync` is required to hand out `&'static dyn HarnessDriver`.
 pub(crate) trait HarnessDriver: Sync {
-    /// Arguments and files this harness needs to start, beyond MCP wiring.
+    /// Arguments and files this harness needs to start.
     fn spawn_plan(&self, _ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
         Ok(SpawnPlan::default())
-    }
-
-    /// Prepare the MCP wiring for one session of this harness.
-    fn setup_mcp(&self, _ctx: &HarnessCtx<'_>) -> Result<McpSetup, String> {
-        Ok(McpSetup {
-            args: vec![],
-            files: vec![],
-        })
     }
 
     /// Write the integration into the harness's own configuration.

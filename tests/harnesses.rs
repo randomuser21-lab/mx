@@ -10,8 +10,8 @@ mod common;
 // binary with a fake tmux on PATH, and the argv log (the contract) is asserted.
 //
 // The harness command is overridden to a harmless executable that exists, so
-// the test never needs the real agent installed; the driver (spawn plan, MCP
-// wiring, resume flags) is chosen by harness *name* and is exercised unchanged.
+// the test never needs the real agent installed; the driver (spawn plan,
+// resume flags) is chosen by harness *name* and is exercised unchanged.
 // HOME/XDG/CODEX/OPENCODE/UNHARNESSED are redirected into the temp project so a
 // run leaves no residue in the real home directory.
 

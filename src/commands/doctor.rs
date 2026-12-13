@@ -1,5 +1,5 @@
 //! `mx doctor`: the environment probe. Reports the project, config, memory,
-//! tmux, every enabled harness (binary, login, MCP wiring, codex flags),
+//! tmux, every enabled harness (binary, login, codex flags),
 //! and the worker/session counts. Only doctor's own problems fail the command.
 
 use crate::cli::socket_for;
@@ -86,7 +86,6 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         // are each a single name here, exactly as `build_command` quotes them.
         let bin = crate::worker::harness_binary(h, root).unwrap_or_default();
         let required = h.name == cfg.general.default_harness;
-        let installed = which_cached(&bin).is_some();
         if let Some(path) = which_cached(&bin) { println!(
             "harness     {:<8} ok  {}",
             util::display_safe(&h.name, false),
@@ -115,60 +114,6 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
                     check.hint
                 );
             }
-        }
-        // MCP wiring: an unwired server is invisible everywhere else, and a
-        // missing one is the difference between "mx tools work" and "the agent
-        // has no tools". Never fails doctor: lazy wiring is legal, and the
-        // harness row above already owns the only failure (missing default).
-        // An absent binary prints the same `missing (skipped)` as
-        // Keep the mcp diagnostic in step with `mx mcp install`, so the two agree.
-        if installed {
-            let kind = crate::harness::from_name(&h.name);
-            match kind.wiring_paths(root) {
-                Some((scope, paths)) => {
-                    // Any accepted location counts as wired (OpenCode has
-                    // two, HA-02); the first existing one is shown, else
-                    // the install target doctor used to name.
-                    let shown = paths
-                        .iter()
-                        .find(|path| path.is_file())
-                        .cloned()
-                        .unwrap_or_else(|| paths[0].clone());
-                    let status = if shown.is_file() { "ok" } else { "unwired" };
-                    println!(
-                        "mcp         {:<8} {:<7} {} {}",
-                        util::display_safe(&h.name, false),
-                        status,
-                        scope,
-                        util::display_safe(&shown.display().to_string(), false),
-                    );
-                    // HA-03: the Codex wiring file is global and shared,
-                    // so an mx binary that has since moved stays wrong
-                    // for every session on the machine while this line
-                    // still says ok. Warn (never fail: a deliberate pin
-                    // is the operator's call), naming the remedy.
-                    if kind.is_codex() {
-                        if let Some(detail) =
-                            crate::harness::builtins::codex::stale_codex_mx_binary()
-                        {
-                            println!(
-                                "warning     codex    stale mx binary in {}: {}; rerun `mx install codex`",
-                                util::display_safe(&shown.display().to_string(), false),
-                                util::display_safe(&detail, false),
-                            );
-                        }
-                    }
-                }
-                None => println!(
-                    "mcp         {:<8} n/a     (per-worker/launch-arg wiring)",
-                    util::display_safe(&h.name, false),
-                ),
-            }
-        } else {
-            println!(
-                "mcp         {:<8} missing (skipped)",
-                util::display_safe(&h.name, false)
-            );
         }
         // Codex stalls on its first shell command when it is launched with an
         // interactive approval policy, and the stall looks like a busy worker.

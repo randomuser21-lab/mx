@@ -2,14 +2,14 @@
 //!
 //! Before this table the same command was described in four places that could
 //! disagree: the usage blocks of `help.rs`, the alias matches in `dispatch.rs`,
-//! the post-command global-strip allowlist in `globals.rs`, and the command
+//! the post-command global-strip rule in `globals.rs`, and the command
 //! lists compiled into the brief and the harness instructions. Each audit in
 //! `sandbox/*` found a different copy that had drifted, so the fix is to keep
 //! one row per verb and render every surface from it:
 //!
 //! - the `Usage:` index of `mx help` and `mx worker --help` ([`index_lines`]),
 //! - the alias tables ([`canonical_worker_sub`], [`top_level_worker_alias`]),
-//! - the post-command `--root`/`--socket` allowlist ([`strip_safe_worker`],
+//! - the post-command `--root`/`--socket` rule ([`strip_safe_worker`],
 //!   [`strip_safe_command`]),
 //! - the brief's command list ([`brief_lines`]) and
 //!   `capabilities::capability_cli_lines`,
@@ -51,11 +51,6 @@ pub(crate) struct Verb {
     pub(crate) takes_free_text: bool,
     /// Positional words before free text begins (`send NAME TEXT` → 1).
     pub(crate) fixed_positionals: usize,
-    /// The policy capability the CLI gate maps this verb to (`None`: not part
-    /// of the gated tool surface). Read by the table's parity test today; the
-    /// policy vocabulary rename (PLAN C2) will derive the gate from it.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) capability: Option<&'static str>,
     /// One sentence, used by the brief and the index.
     pub(crate) one_line: &'static str,
     /// A runnable example.
@@ -94,7 +89,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "open the worker dashboard",
         example: "mx tui",
         usage: &["| mx tui | mx dashboard   open the worker dashboard"],
@@ -109,7 +103,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--list", false), flag("-l", false), flag("--json", false)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "browse every project's workers from one screen",
         example: "mx master --list",
         usage: &["master   browse every project's workers from one screen"],
@@ -124,7 +117,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "write the project config and ORCHESTRATOR.md",
         example: "mx init",
         usage: &["init     write the project config and ORCHESTRATOR.md"],
@@ -140,7 +132,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--json", false), flag("--objective", true), flag("-O", true)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("list_workers"),
         one_line: "list workers and their sessions",
         example: "mx worker list --json",
         usage: &[
@@ -158,7 +149,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--json", false), flag("--depth", true), flag("-D", true)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("message_children"),
         one_line: "list a worker's children",
         example: "mx worker children --depth 2",
         usage: &["worker children [NAME] [--json] [--depth N]  list a worker's children"],
@@ -190,7 +180,6 @@ pub(crate) const VERBS: &[Verb] = &[
         ],
         takes_free_text: true,
         fixed_positionals: 0,
-        capability: Some("spawn_worker"),
         one_line: "start a worker in its own tmux session",
         example: "mx worker spawn --name auth --harness claude --task \"Audit the auth flow\"",
         usage: &[
@@ -217,7 +206,6 @@ pub(crate) const VERBS: &[Verb] = &[
         ],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("spawn_team"),
         one_line: "start a whole team from one spec",
         example: "mx worker spawn-team --file team.json",
         usage: &["worker spawn-team SPEC.json  start a whole team from one spec"],
@@ -232,7 +220,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("navigate"),
         one_line: "attach to a worker's tmux session",
         example: "mx worker open auth",
         usage: &["worker open NAME  attach to a worker's tmux session"],
@@ -247,7 +234,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: true,
         fixed_positionals: 1,
-        capability: Some("message_worker"),
         one_line: "send a prompt to a worker",
         example: "mx worker send auth \"check the parser next\"",
         usage: &["worker send NAME TEXT  send a prompt to a worker"],
@@ -262,7 +248,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--lines", true), flag("-n", true), flag("--json", false)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("read_worker"),
         one_line: "read a worker terminal",
         example: "mx worker capture auth --lines 40",
         usage: &["worker capture NAME [--lines N] [--json]  read a worker terminal"],
@@ -282,7 +267,6 @@ pub(crate) const VERBS: &[Verb] = &[
         ],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("read_worker"),
         one_line: "read what workers wrote to their OUTBOX.jsonl",
         example: "mx worker inbox auth",
         usage: &[
@@ -305,7 +289,6 @@ pub(crate) const VERBS: &[Verb] = &[
         ],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("read_worker"),
         one_line: "read what callers messaged to workers",
         example: "mx worker messages auth",
         usage: &[
@@ -323,7 +306,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--objective", true), flag("--parent", true)],
         takes_free_text: true,
         fixed_positionals: 0,
-        capability: Some("message_objective"),
         one_line: "send one message to every live worker of a scope",
         example: "mx worker broadcast --objective de-risk \"status?\"",
         usage: &[
@@ -341,7 +323,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("set_worker_status"),
         one_line: "read or update a worker's status",
         example: "mx worker status auth",
         usage: &[
@@ -374,7 +355,6 @@ pub(crate) const VERBS: &[Verb] = &[
         ],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("message_parent"),
         one_line: "record a result and set the status",
         example: "mx worker submit-result --summary \"what you did\" --files a,b",
         usage: &[
@@ -401,7 +381,6 @@ pub(crate) const VERBS: &[Verb] = &[
         ],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("wait_workers"),
         one_line: "wait until the workers finish",
         example: "mx worker wait --objective de-risk --timeout 600",
         usage: &[
@@ -419,7 +398,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--fresh", false), flag("--model", true)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "restart a worker; OMP resumes unless --fresh",
         example: "mx worker restart auth --fresh",
         usage: &[
@@ -437,7 +415,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--forget", false), flag("--force", false)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "close a worker; --forget deletes the record",
         example: "mx worker kill auth",
         usage: &["worker kill NAME [--forget] [--force]  close it; --forget deletes the record"],
@@ -459,7 +436,6 @@ pub(crate) const VERBS: &[Verb] = &[
         ],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "bulk-remove finished workers",
         example: "mx worker prune --dry-run",
         usage: &[
@@ -477,7 +453,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--name", true), flag("-n", true)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "start a worker spawned with --approve",
         example: "mx worker approve migrate",
         usage: &["worker approve NAME  start a worker spawned with --approve"],
@@ -492,7 +467,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--name", true), flag("-n", true), flag("--reason", true)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "refuse one; the record stays as `denied`",
         example: "mx worker deny migrate \"wait for the freeze\"",
         usage: &["worker deny NAME [REASON]  refuse one; the record stays as `denied`"],
@@ -508,7 +482,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--json", false)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "list objectives and how many workers share them",
         example: "mx objective list",
         usage: &["objective list|show|write|rm  list, show, write and remove shared goals"],
@@ -523,7 +496,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "print one objective's document",
         example: "mx objective show de-risk",
         usage: &[],
@@ -538,7 +510,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--stdin", false), flag("--force", false), flag("-f", false)],
         takes_free_text: true,
         fixed_positionals: 1,
-        capability: None,
         one_line: "create or replace an objective",
         example: "mx objective write de-risk \"Harden the spawn path\"",
         usage: &["objective write NAME [TEXT...]  create or replace it (--stdin, --force|-f)"],
@@ -553,7 +524,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "delete an objective document",
         example: "mx objective rm de-risk",
         usage: &[],
@@ -574,7 +544,6 @@ pub(crate) const VERBS: &[Verb] = &[
         ],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "report a problem, a missing capability or confusing behaviour",
         example: "mx feedback report --feedback \"spawn hung\"",
         usage: &[
@@ -592,7 +561,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--json", false), flag("--limit", true)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "read the machine-wide feedback box",
         example: "mx feedback list --json",
         usage: &["feedback list [--json] [--limit N]  read the machine-wide feedback box"],
@@ -612,7 +580,6 @@ pub(crate) const VERBS: &[Verb] = &[
         ],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "drop old reports from the feedback box",
         example: "mx feedback prune --before 2026-11-22 --dry-run",
         usage: &["feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]"],
@@ -627,7 +594,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "print where the feedback box lives",
         example: "mx feedback path",
         usage: &["feedback path  print where the feedback box lives"],
@@ -649,7 +615,6 @@ pub(crate) const VERBS: &[Verb] = &[
         ],
         takes_free_text: true,
         fixed_positionals: 1,
-        capability: None,
         one_line: "hold one of N tokens; -- CMD runs under it",
         example: "mx lock acquire build --slots 2 -- ./heavy-build",
         usage: &[
@@ -667,7 +632,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--json", false)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "who holds the tokens, who waits",
         example: "mx lock status build",
         usage: &["lock status NAME [--json]  who holds the tokens, who waits"],
@@ -682,7 +646,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--token", true)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "release a token this process holds",
         example: "mx lock release build --token 7",
         usage: &["lock release NAME --token ID  release a token this process holds"],
@@ -698,7 +661,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("navigate"),
         one_line: "return to the orchestrator session",
         example: "mx back",
         usage: &["back [SESSION]  return to the orchestrator session"],
@@ -713,7 +675,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "check tmux, harness commands and config",
         example: "mx doctor",
         usage: &["doctor   check tmux, harness commands and config"],
@@ -728,7 +689,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--lines", true), flag("-n", true), flag("--json", false), flag("--path", false)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "read the project diagnostics log",
         example: "mx log --lines 20",
         usage: &["log [--lines N] [--json] [--path]  read the project diagnostics log"],
@@ -743,7 +703,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--lines", true), flag("-n", true), flag("--json", false), flag("--path", false)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "global audit trail of every mx call",
         example: "mx history --lines 20",
         usage: &["history [--lines N] [--json] [--path]  global audit trail of every mx call"],
@@ -758,7 +717,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "show the project root, config files and harnesses",
         example: "mx config",
         usage: &["config   show the project root, config files and harnesses"],
@@ -773,7 +731,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--json", false)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "list the models a harness offers",
         example: "mx models claude",
         usage: &["models [HARNESS] [--json]  list the models a harness offers"],
@@ -788,12 +745,11 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
-        one_line: "install mx into that harness's own configuration",
+        one_line: "write the project's instructions block for a harness",
         example: "mx install claude",
         usage: &[
-            "install claude|codex|omp|pi|freepi|opencode|unharnessed",
-            "                             install mx into that harness's own configuration",
+            "install <!--MX_HARNESSES_PIPED-->",
+            "                             write the project's instructions block for a harness",
         ],
         page: INSTALL_HELP,
         in_index: true,
@@ -806,7 +762,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: Some("spawn_worker"),
         one_line: "recreate workers lost to a reboot",
         example: "mx restore",
         usage: &["restore   recreate workers lost to a reboot"],
@@ -821,7 +776,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "print notes meant for the orchestrator",
         example: "mx orchestrator-prompt",
         usage: &["orchestrator-prompt   print notes meant for the orchestrator"],
@@ -836,7 +790,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--checklist", false)],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "print the supervision playbook; --checklist prints the full reference",
         example: "mx orchestrator-skill",
         usage: &[
@@ -854,7 +807,6 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
-        capability: None,
         one_line: "print a command's page",
         example: "mx help worker spawn",
         usage: &[],
@@ -1099,6 +1051,10 @@ pub(crate) fn index_lines() -> Vec<String> {
 /// One usage line with the `mx ` a new command needs; a continuation line
 /// already carries its own indent and only gets the two-space margin.
 fn index_line(line: &str) -> String {
+    // A usage line spilling the accepted values (the harness list of `mx
+    // install`) carries a marker filled from the built-in registry; the table
+    // holds no second copy of that list.
+    let line = crate::help::expand_harnesses(line);
     if line.starts_with(char::is_whitespace) {
         format!("  {line}")
     } else {
@@ -1280,32 +1236,11 @@ mod tests {
         }
     }
 
-    /// The capability in the row is the one the CLI gate uses, so a future
-    /// vocabulary rename cannot leave the table behind.
-    #[test]
-    fn table_capabilities_match_the_cli_gate() {
-        for verb in VERBS.iter().filter(|v| v.path.starts_with("worker ")) {
-            let sub = verb.path.strip_prefix("worker ").expect("worker path");
-            if sub == "send" {
-                assert_eq!(
-                    verb.capability,
-                    crate::policy::tool_for_command(sub, Some("peer"), None)
-                );
-                continue;
-            }
-            assert_eq!(
-                verb.capability,
-                crate::policy::tool_for_command(sub, None, None),
-                "`{sub}` capability drifted from the table",
-            );
-        }
-    }
-
-    /// The strip allowlist the audits caught contradicting the documented rule:
+    /// The strip rule the audits caught contradicting the documented one:
     /// every no-free-text worker verb (approve, deny, submit-result, messages,
     /// spawn-team included) keeps its post-command globals.
     #[test]
-    fn the_strip_allowlist_covers_every_no_free_text_verb() {
+    fn the_strip_rule_covers_every_no_free_text_verb() {
         for sub in [
             "list",
             "children",

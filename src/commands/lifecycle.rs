@@ -3,7 +3,7 @@
 //! plus the shared `find_agent` / `enter_agent` / `enter_session` helpers.
 
 use super::named_in;
-use super::policy::caller_name;
+use super::caller::caller_name;
 use crate::config::Config;
 use crate::registry::{self, Worker};
 use crate::tmux::{self, Tmux};
@@ -167,8 +167,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     // The report names workers and their statuses, both read from records.
     println!("{}", util::display_safe(&outcome.report, false));
     // CLI-04 exit codes for `wait`, read off the structured outcome
-    // `worker::wait` produces (the same outcome the MCP `wait_workers`
-    // tool consumes): 0 when the wait completed -- every selected
+    // `worker::wait` produces: 0 when the wait completed -- every selected
     // worker finished, or the wait ended early under the caller's own
     // completion rule (an `--idle` settle, or a wedged pane reported
     // under `errors:`). 1 when the deadline was reached with work
@@ -197,7 +196,6 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
 pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
     let mut name = None;
     let mut fresh = false;
-    let mut mx_tools = None;
     let mut model = None;
     let mut i = 0;
     while i < args.len() {
@@ -205,14 +203,6 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<
             "--fresh" => {
                 fresh = true;
                 i += 1;
-            }
-            "--mx-tools" => {
-                mx_tools = Some(
-                    args.get(i + 1)
-                        .ok_or("--mx-tools needs `all`, `parent-only`, `none` or a list")?
-                        .clone(),
-                );
-                i += 2;
             }
             "--model" => {
                 model = Some(
@@ -224,7 +214,7 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<
             }
             other if other.starts_with('-') => {
                 return Err(format!(
-                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh] [--mx-tools all|parent-only|none|LIST] [--model NAME]",
+                    "unknown restart option `{}`\n\nusage: mx worker restart NAME [--fresh] [--model NAME]",
                     util::display_safe(other, false)
                 ))
             }
@@ -238,11 +228,7 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<
         }
     }
     let name = name.ok_or("mx worker restart needs a worker name")?;
-    let options = worker::RestartOptions {
-        fresh,
-        mx_tools,
-        model,
-    };
+    let options = worker::RestartOptions { fresh, model };
     let agent = worker::restart_with(root, cfg, &name, options)?;
     println!(
         "{} restarted in {}",

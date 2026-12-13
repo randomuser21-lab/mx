@@ -1,7 +1,7 @@
 //! Robustness pass: hostile inputs must never panic mx nor break fail-soft.
 //!
 //! Every worker-controlled channel (records, inbox/message lines, cursors,
-//! displayed text, MCP args) is fed malformed, truncated, oversized or
+//! displayed text, CLI argv) is fed malformed, truncated, oversized or
 //! deeply-nested data. The contract is only that the call returns (Ok or Err)
 //! without panicking and without an unbounded read; the exact error text is
 //! not pinned here (the per-module tests do that).
@@ -30,7 +30,6 @@ fn worker(dir: &Path, name: &str) -> Worker {
         parent: "".into(),
         depth: 0,
         socket: "".into(),
-        mx_tools: None,
         model: "".into(),
         objective: "".into(),
         health: Health::Unknown,
@@ -99,7 +98,7 @@ fn record_truncated_and_invalid_never_panics() {
         b"{\"name\":\"x\",\"session\":\"s\"",
         b"{\"name\": tru",
         b"{\"name\":\"x\",\"session\":\"s\",\"created\": -1}",
-        b"{\"name\":\"x\",\"session\":\"s\",\"mx_tools\": \"none\"}",
+        b"{\"name\":\"x\",\"session\":\"s\",\"future_field\": \"none\"}",
         b"{\"name\":\"x\",\"session\":\"s\"} trailing",
         b"not json at all",
         b"{\"name\":\"\\ud800\"}", // unpaired surrogate

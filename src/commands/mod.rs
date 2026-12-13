@@ -1,10 +1,11 @@
 //! The user-facing commands behind the dispatch in main.rs; the dispatch
 //! stays there and every command lands in a submodule here, so each file stays
-//! reviewable and the policy gates stay visible next to the commands they guard.
+//! reviewable.
 //!
 //! The submodules are private; the public surface is re-exported below so
 //! `crate::commands::X` keeps resolving to the same items it always did.
 
+mod caller;
 mod capture;
 mod channel;
 mod doctor;
@@ -16,26 +17,22 @@ mod lock;
 mod logcmd;
 mod models;
 mod objective;
-mod policy;
 mod spawn;
 mod status;
 
 pub(crate) use capture::cmd_capture;
-pub(crate) use channel::{
-    cmd_broadcast, cmd_inbox, cmd_messages, outside_channel_scope, readable_workers,
-};
+pub(crate) use channel::{cmd_broadcast, cmd_inbox, cmd_messages};
 pub(crate) use doctor::cmd_doctor;
 pub(crate) use feedback::cmd_feedback;
-pub(crate) use install::{cmd_config, cmd_init, cmd_install, cmd_mcp_install};
+pub(crate) use install::{cmd_config, cmd_init, cmd_install};
 pub(crate) use lifecycle::{
     cmd_back, cmd_kill, cmd_open, cmd_prune, cmd_restart, cmd_restore, cmd_send, cmd_wait,
 };
 pub(crate) use list::{cmd_children, cmd_list};
 pub(crate) use lock::cmd_lock;
 pub(crate) use logcmd::{cmd_history, cmd_log};
-pub(crate) use models::{cmd_models, harness_models, resolve_harness};
+pub(crate) use models::cmd_models;
 pub(crate) use objective::cmd_objective;
-pub(crate) use policy::{enforce_objective_policy, enforce_worker_policy};
 pub(crate) use spawn::{cmd_approve, cmd_deny, cmd_spawn, cmd_spawn_team};
 pub(crate) use status::{cmd_status, cmd_submit_result};
 
@@ -222,6 +219,7 @@ fn named_in(listed: &mut Option<Vec<Worker>>, root: &Path, arg: &str) -> bool {
 
 #[cfg(test)]
 mod cli_tests {
+    use super::channel::outside_channel_scope;
     use super::status::{submit_ok_value, STATUS_USAGE};
     use super::*;
     use crate::cli::unimplemented_worker_hint;
@@ -289,14 +287,13 @@ mod cli_tests {
         // Each pair must reach the command's own page: a generic index here
         // is what made agents read mx's source to find out which flags exist.
         let cases: &[(&[&str], &str)] = &[
-            (&["worker", "spawn", "--help"], "--mx-tools SPEC"),
+            (&["worker", "spawn", "--help"], "--approve-timeout SECS"),
             (&["worker", "list", "--help"], "has_outbox"),
             (&["worker", "inbox", "--help"], "--since CURSOR"),
             (&["worker", "--help"], "mx worker capture NAME"),
             (&["help", "worker", "spawn"], "--harness, -H HARNESS"),
             (&["init", "--help"], "config.toml.invalid"),
             (&["restore", "--help"], "restore_on_start"),
-            (&["mcp", "--help"], "spawn_worker"),
             (&["orchestrator-skill", "--help"], "--checklist"),
         ];
         for (args, needle) in cases {
@@ -392,7 +389,6 @@ mod cli_tests {
             parent: "".into(),
             depth: 0,
             socket: "".into(),
-            mx_tools: None,
             model: "".into(),
             objective: "".into(),
             health: crate::worker::Health::Unknown,
@@ -449,13 +445,13 @@ mod cli_tests {
         let err = cursor.flag_value("--name needs a value").unwrap_err();
         assert_eq!(err, "--name needs a value");
 
-        let args = strings(&["--mx-tools"]);
+        let args = strings(&["--approve-timeout"]);
         let mut cursor = ArgCursor::new(&args);
-        assert_eq!(cursor.next(), Some("--mx-tools"));
+        assert_eq!(cursor.next(), Some("--approve-timeout"));
         let err = cursor
-            .flag_value("--mx-tools needs `all`, `parent-only`, `none` or a list")
+            .flag_value("--approve-timeout needs seconds")
             .unwrap_err();
-        assert_eq!(err, "--mx-tools needs `all`, `parent-only`, `none` or a list");
+        assert_eq!(err, "--approve-timeout needs seconds");
     }
 
     /// CLI-01a: the token after a value flag is its value verbatim, even

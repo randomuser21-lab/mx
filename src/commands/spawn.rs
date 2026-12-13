@@ -2,7 +2,6 @@
 //! one or a whole batch, and launching a pending one recorded by `--approve`.
 
 use super::lifecycle::enter_agent;
-use super::policy::{caller_is_restricted, caller_parent, enforce_worker_policy_for};
 use super::{unknown_option, ArgCursor};
 use crate::config::Config;
 use crate::log;
@@ -17,24 +16,14 @@ pub(crate) fn cmd_spawn(
     tmux: &Tmux,
     args: &[String],
 ) -> Result<i32, String> {
-    // A restricted worker drives mx through the CLI as well as through MCP.
-    // Refuse the command here so the policy is not just a prompt hint. The
-    // caller is resolved once (pane first, SPEC-02) and reused below as the
-    // child's parent: the environment alone must not reparent a grandchild
-    // to the root when the pane names a restricted caller (ID-01).
+    // The caller is resolved once (pane first, SPEC-02) and reused below as
+    // the child's parent: the environment alone must not reparent a
+    // grandchild to the root (ID-01).
     let caller = worker::resolve_caller(root);
-    let parent_of_caller = caller_parent(root, &caller);
-    enforce_worker_policy_for(root, "spawn", args, &caller, parent_of_caller.as_deref())?;
-    // A restricted caller may spawn, but its `--no-approve` is filtered
-    // below: it cannot waive `general.default_approve` the way bypassing
-    // the flag would on the orchestrator's own spawn.
-    let caller_restricted = caller_is_restricted(root, &caller);
-    let mut no_approve_filtered = false;
     let mut name = None;
     let mut harness = None;
     let mut task = None;
     let mut dir = None;
-    let mut mx_tools = None;
     let mut objective = String::new();
     let mut model = String::new();
     let mut open = false;
@@ -58,13 +47,6 @@ pub(crate) fn cmd_spawn(
             "--dir" | "-d" => {
                 dir = Some(cursor.flag_value("--dir needs a value")?.clone());
             }
-            "--mx-tools" => {
-                mx_tools = Some(
-                    cursor
-                        .flag_value("--mx-tools needs `all`, `parent-only`, `none` or a list")?
-                        .clone(),
-                );
-            }
             "--objective" | "-O" => {
                 objective.clone_from(
                     cursor.flag_value("--objective needs a name; see `mx objective list`")?,
@@ -79,15 +61,7 @@ pub(crate) fn cmd_spawn(
                 approve = Some(true);
             }
             "--no-approve" => {
-                if caller_restricted {
-                    // Filtered, not refused: leave `approve` untouched so
-                    // the config default (or an explicit `--approve`)
-                    // decides, exactly as MCP `spawn_worker` records the
-                    // same caller. The warning after parsing names it.
-                    no_approve_filtered = true;
-                } else {
-                    approve = Some(false);
-                }
+                approve = Some(false);
             }
             "--approve-timeout" => {
                 let raw = cursor.flag_value("--approve-timeout needs seconds")?;
@@ -138,13 +112,6 @@ pub(crate) fn cmd_spawn(
             }
         }
     }
-    if no_approve_filtered {
-        log::warning(
-            "spawn",
-            "--no-approve ignored for a restricted caller: \
-             general.default_approve applies and the worker stays pending approval",
-        );
-    }
     let task = task.unwrap_or_default();
     let name = name.unwrap_or_else(worker::generate_name);
     let harness = harness.unwrap_or_else(|| cfg.general.default_harness.clone());
@@ -164,7 +131,6 @@ pub(crate) fn cmd_spawn(
             incarnation: None,
             orchestrator: None,
             parent: Some(caller.spawn_parent(root)?),
-            mx_tools,
             objective,
             model,
             memory_mb: None,
@@ -297,9 +263,8 @@ pub(crate) fn cmd_deny(root: &Path, args: &[String]) -> Result<i32, String> {
 }
 /// Start several workers from one JSON specification.
 ///
-/// The file is the same shape the MCP `spawn_team` tool takes, so a spec a
-/// harness writes can be replayed by hand, and a spec debugged by hand can be
-/// handed to a harness unchanged.
+/// The spec is a plain JSON object, so a spec a harness writes can be replayed
+/// by hand, and a spec debugged by hand can be handed to a harness unchanged.
 pub(crate) fn cmd_spawn_team(
     root: &Path,
     cfg: &Config,
@@ -309,8 +274,6 @@ pub(crate) fn cmd_spawn_team(
     // Same resolved caller as a single spawn (ID-02): team members are
     // parented to the caller, never to whatever `MX_PARENT` claims.
     let caller = worker::resolve_caller(root);
-    let parent_of_caller = caller_parent(root, &caller);
-    enforce_worker_policy_for(root, "spawn-team", args, &caller, parent_of_caller.as_deref())?;
     let mut file = None;
     let mut open = false;
     // Streaming overrides: each is optional, and an absent one leaves the
@@ -416,14 +379,14 @@ pub(crate) fn cmd_spawn_team(
         settle_secs: settle_secs.unwrap_or(spec_budget.settle_secs),
     };
     let mut requests = spec.requests(Some(parent.as_str()), &cfg.general.default_harness);
-    // Parity with single `spawn` (and MCP `spawn_team`): `TeamSpec::requests`
+    // Parity with single `spawn`: `TeamSpec::requests`
     // leaves `pending` at the `SpawnRequest` default (`false`), so every
     // member would launch under `general.default_approve = true` unless the
     // surface applies the config here. There is no team `--no-approve`.
     for request in &mut requests {
         request.pending = cfg.general.default_approve;
     }
-    // Same streaming caveat as MCP `spawn_team`: pending records hold no
+    // Same streaming caveat as a started team: pending records hold no
     // in-flight slot and never settle, so keep none of the budget when
     // every member is only being recorded for approval.
     let budget = if cfg.general.default_approve {

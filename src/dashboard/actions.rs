@@ -154,7 +154,7 @@ struct RefreshedList {
 /// as a single `type_text`, or one non-character key sent as before.
 /// The typing runs under the same per-pane flock the message path holds
 /// (`worker::acquire_pane_send_lock`, keyed by socket + session), so a
-/// dashboard keystroke can never merge into a concurrent CLI/MCP send's
+/// dashboard keystroke can never merge into a concurrent CLI/dashboard send's
 /// composer line.
 struct InputJob {
     root: PathBuf,
@@ -474,7 +474,7 @@ fn input_loop(rx: Receiver<InputJob>, tx: Sender<Completion>) {
         let result = match &job.payload {
             // Same serialisation as the message path: take the per-pane
             // flock before typing, so a dashboard keystroke cannot merge
-            // into a concurrent CLI/MCP send's composer line. A lock
+            // into a concurrent CLI/dashboard send's composer line. A lock
             // failure is an honest `Err`; nothing is typed.
             InputPayload::Text(text) => {
                 match crate::worker::acquire_pane_send_lock(
@@ -763,11 +763,6 @@ fn handle_action(
                 incarnation: None,
                 orchestrator: None,
                 parent: None,
-                // The dashboard no longer produces a tool policy: the form
-                // asks for a name, a harness, a model and a task, and the
-                // field itself goes with the policy removal in
-                // `src/worker/` + `src/policy/` (the mcp zone's change).
-                mx_tools: None,
                 objective: String::new(),
                 model,
                 memory_mb: None,
@@ -1008,7 +1003,6 @@ mod tests {
             parent: "".into(),
             depth: 0,
             socket: "".into(),
-            mx_tools: None,
             model: "".into(),
             objective: "".into(),
             health: crate::worker::Health::Unknown,

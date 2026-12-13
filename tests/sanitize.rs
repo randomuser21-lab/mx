@@ -496,45 +496,6 @@ fn argv_and_root_paths_cannot_forge_or_leak() {
         assert_eq!(mx_lines, 1, "{args:?} must report exactly once: {err:?}");
     }
 
-    // (d) The `--mx-tools` spec is argv text that reaches the policy parser,
-    // whose two error messages name the offending tool.
-    for poison in [format!("a\n{forged}"), "a\x1b]0;owned\x07".to_string()] {
-        let (ok, out, err) = p.run(&[
-            "worker",
-            "spawn",
-            "--name",
-            "q",
-            "--harness",
-            "claude",
-            "--mx-tools",
-            &poison,
-            "--task",
-            "t",
-        ]);
-        assert!(!ok, "the policy must refuse {poison:?}");
-        assert!(
-            err.contains("unknown mx tool"),
-            "the policy error must name the tool: {err:?}"
-        );
-        assert!(
-            err.contains("known: spawn_worker"),
-            "the policy error must keep the known-tool list: {err:?}"
-        );
-        assert_no_escapes(&out, "mx-tools stdout");
-        assert_no_escapes(&err, "mx-tools stderr");
-        assert!(
-            !err.lines().any(|l| l.starts_with(forged)),
-            "an mx-tools spec forged an mx line: {err:?}"
-        );
-        assert_eq!(
-            err.lines().filter(|l| l.starts_with("mx: ")).count(),
-            1,
-            "an mx-tools spec must report once: {err:?}"
-        );
-        // The argument is still shown, so the user can see what was refused.
-        assert!(err.contains("`a"), "the tool is still named: {err:?}");
-    }
-
     // (b) A project directory whose NAME carries an escape or a newline. The
     // path is display data wherever it is printed; mx's own resolution keeps
     // the raw value for filesystem work.
@@ -560,8 +521,8 @@ fn argv_and_root_paths_cannot_forge_or_leak() {
                 "the root path forged an mx line: {err:?}"
             );
         }
-        // A poisoned path also reaches the io error messages of the registry
-        // and of the MCP wiring, which used to interpolate the raw Path.
+        // A poisoned path also reaches the io error messages of the registry,
+        // which used to interpolate the raw Path.
         // `workers` as a regular file forces `cannot read <path>`.
         let bad = root.join(".mx/workers");
         let _ = fs::remove_dir_all(&bad);

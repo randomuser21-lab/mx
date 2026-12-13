@@ -38,14 +38,11 @@ impl Default for WaitRequest {
     }
 }
 
-/// The structured result of a wait that produced a report. This is
-/// the one shape both callers consume — the CLI (`worker wait`) and
-/// the MCP `wait_workers` tool are the only callers — so the
-/// completion verdict is decided here, once, instead of each surface
-/// re-deriving it from the report text (the CLI used to parse
+/// The structured result of a wait that produced a report. The
+/// completion verdict is decided here, once, instead of each caller
+/// re-deriving it from the report text (`mx worker wait` used to parse
 /// `pending:` out of the string and compare elapsed time with the
-/// timeout; the MCP surface did not check at all and reported a
-/// timeout as success).
+/// timeout).
 ///
 /// `timed_out` is set only when the deadline was reached with work
 /// still unfinished *and unsettled*: a worker the idle rule settled,
@@ -68,95 +65,22 @@ impl Default for WaitRequest {
 /// appears stays the `unknown worker` error and a scope that never
 /// matched stays the `no worker matches` error, both returned as
 /// `Err` exactly as before.
-/// The buckets beside `report` are the same lists the text renders, taken
-/// where those lists are already computed (never re-parsed from the report):
-/// `finished`, `pending` (the reported pending, after finished workers are
-/// filtered out), `pending_approval` and `disappeared` carry worker names,
-/// `statuses` carries `(name, status_label)` per selected worker in summary
-/// order. `errors` carries names only, unlike the report's `errors:` entries
-/// which append the pane's reason (`name (reason)`); the reason stays in the
-/// text, a machine consumer gets a name it can chain on.
-///
-/// `complete` is the CLI verdict in one word: true exactly when the CLI
-/// would exit 0 for this outcome -- every selected worker finished, or the
-/// wait ended early under the caller's own rule (an idle settle, still
-/// listed in `pending`, or a wedged pane reported under `errors:`). So
-/// `complete == !timed_out && disappeared.is_empty()`. This deliberately
-/// differs from an earlier prototype, whose `complete`
-/// required `pending`/`errors`/`pending_approval` all empty and so read an
-/// idle-settled or wedged wait -- a CLI success -- as incomplete.
+/// `disappeared` is the one bucket beside `report` that the CLI verdict
+/// reads: a worker that vanished (or was respawned under a new incarnation)
+/// while the wait ran makes the wait a non-success even though a report was
+/// still produced. Everything else the caller sees is the report text.
 #[derive(Debug, Clone)]
 pub(crate) struct WaitOutcome {
     pub report: String,
     pub timed_out: bool,
     pub disappeared: Vec<String>,
-    pub finished: Vec<String>,
-    pub pending: Vec<String>,
-    /// Names behind the report's `errors:` entries (see above).
-    pub errors: Vec<String>,
-    pub pending_approval: Vec<String>,
-    /// `(name, status_label)` per selected worker, in summary order.
-    pub statuses: Vec<(String, String)>,
-    pub complete: bool,
 }
 
-impl WaitOutcome {
-    /// The structured form served as MCP `structuredContent`: the buckets
-    /// above by name, `statuses` as a `name -> status_label` object, and
-    /// the two verdict words. Purely additive beside `report` -- the text
-    /// is unchanged and serialising it is the MCP surface's business.
-    /// This is the prototype's `to_json` kernel, adapted: `disappeared`,
-    /// `statuses`, `timed_out` and the CLI-coherent `complete` are added,
-    /// and an optional already-built `next_action` object (raw JSON) is
-    /// inserted verbatim when `Some`. Building that object is the
-    /// caller's job: which tool may be suggested depends on the MCP
-    /// caller's policy, which this layer does not know.
-    pub(crate) fn to_json_with(&self, next_action: Option<&str>) -> String {
-        let list = |items: &[String]| {
-            items
-                .iter()
-                .map(|item| crate::registry::json_string(item))
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        let statuses = self
-            .statuses
-            .iter()
-            .map(|(name, status)| {
-                format!(
-                    "{}:{}",
-                    crate::registry::json_string(name),
-                    crate::registry::json_string(status)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut out = format!(
-            "{{\"finished\":[{}],\"pending\":[{}],\"errors\":[{}],\"pending_approval\":[{}],\"disappeared\":[{}],\"statuses\":{{{}}},\"timed_out\":{},\"complete\":{}",
-            list(&self.finished),
-            list(&self.pending),
-            list(&self.errors),
-            list(&self.pending_approval),
-            list(&self.disappeared),
-            statuses,
-            self.timed_out,
-            self.complete,
-        );
-        if let Some(action) = next_action {
-            out.push_str(",\"next_action\":");
-            out.push_str(action);
-        }
-        out.push('}');
-        out
-    }
-}
-
-/// Wait for workers to finish. Shared by the MCP tool and `mx worker wait`,
-/// so both surfaces behave identically.
+/// Wait for workers to finish, for `mx worker wait`.
 pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, String> {
     use std::collections::{HashMap, HashSet};
     let timeout = request.timeout_secs.clamp(1, 120);
-    // An empty list means "all workers", matching the CLI and the tool schema.
+    // An empty list means "all workers".
     let names = request.names.clone().filter(|n| !n.is_empty());
     // A scoped wait: the selector resolves on every iteration, so a member
     // spawned while we wait is picked up rather than silently ignored.
@@ -484,10 +408,6 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
             // tick, while `pending_approval` workers (never settled)
             // and plain running workers time out here.
             let timed_out = now >= deadline && still_working;
-            // The CLI verdict as one word (see the struct doc): an
-            // idle-settled or wedged wait is a success (`pending` /
-            // `errors` non-empty) and stays complete here.
-            let complete = !timed_out && disappeared.is_empty();
             // The idle rule only ends the wait early; it is not a completion
             // report. Never put a worker whose status is still running in
             // `finished`: a false join invites the caller to launch the next
@@ -517,11 +437,9 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
             // An errored pane is reported with its reason and never as
             // finished: the harness is still running, and a false join is what
             // this clause exists to prevent.
-            let mut errors: Vec<String> = Vec::new();
             let mut error_entries: Vec<String> = Vec::new();
             for w in workers.iter().filter(|w| selected(w)) {
                 if let Health::Error(reason) = &w.health {
-                    errors.push(w.name.to_string());
                     error_entries.push(format!("{} ({})", w.name, reason));
                 }
             }
@@ -536,14 +454,6 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                     };
                     format!("{}{}={}", w.name, note, w.status_label())
                 })
-                .collect();
-            // (name, status_label) per selected worker, in summary order:
-            // the structured `statuses` object renders exactly this (the
-            // summary above adds the `(idle)` / health notes for humans).
-            let statuses: Vec<(String, String)> = workers
-                .iter()
-                .filter(|w| selected(w))
-                .map(|w| (w.name.to_string(), w.status_label().to_string()))
                 .collect();
             // A scope that matches nothing and will never match reads
             // like a clean join; say so instead. A scope whose worker
@@ -596,12 +506,6 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                 report,
                 timed_out,
                 disappeared,
-                finished,
-                pending: reported_pending,
-                errors,
-                pending_approval,
-                statuses,
-                complete,
             });
         }
         // Hand the (refreshed) listing back for the next pass to recycle.

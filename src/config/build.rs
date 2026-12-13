@@ -114,13 +114,13 @@ pub(super) fn validate_template_placeholders(
 
 impl Harness {
     /// The executable prefix plus arguments, ready for a POSIX shell.
-    pub fn build_command(&self, vars: &Vars<'_>) -> String {
+    pub(crate) fn build_command(&self, vars: &Vars<'_>) -> String {
         self.build(vars, false)
     }
 
     /// Build a resume command: `resume_args` replaces the task prompt while
-    /// the harness args, MCP arguments and brief stay in place.
-    pub fn build_resume_command(&self, vars: &Vars<'_>) -> String {
+    /// the harness args, the plan arguments and the brief stay in place.
+    pub(crate) fn build_resume_command(&self, vars: &Vars<'_>) -> String {
         self.build(vars, true)
     }
 
@@ -145,7 +145,7 @@ impl Harness {
         for arg in &self.args {
             part!(crate::util::shell_quote(&expand(arg, vars)));
         }
-        // Model flags sit with the harness args, before the injected MCP
+        // Model flags sit with the harness args, before the plan's own
         // arguments and the prompt: every documented CLI parses its own
         // options up to the first positional, and OMP stops at the message.
         if !vars.model.trim().is_empty() {
@@ -153,7 +153,7 @@ impl Harness {
                 part!(crate::util::shell_quote(&expand_model(arg, vars)));
             }
         }
-        for arg in vars.mcp_args {
+        for arg in vars.plan_args {
             part!(crate::util::shell_quote(arg));
         }
         // A blank brief means the user disabled it: do not inject an empty

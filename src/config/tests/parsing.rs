@@ -55,7 +55,6 @@ fn root_keys_in_a_config_are_rejected() {
         "description",
         "command",
         "enabled",
-        "mcp",
         "interval",
     ] {
         let text = format!("{key} = \"x\"\n[general]\ndefault_harness = \"claude\"\n");
@@ -212,6 +211,25 @@ fn toml_arrays_escape_newlines_so_templates_round_trip() {
     let text = format!("[harnesses.x]\nargs = {}\n", toml_string_array(&values));
     let layer = parse(&text).unwrap();
     assert_eq!(layer.harnesses[0].args.as_deref(), Some(&values[..]));
+}
+
+/// A path may legally contain a newline or a control character on Linux. Left
+/// raw it would terminate a TOML basic string and inject keys, so the writer
+/// must escape it and the reader must get the same value back.
+#[test]
+fn toml_string_escapes_newlines_and_control_chars() {
+    use crate::config::toml_string;
+    assert_eq!(toml_string("a\nb"), "\"a\\nb\"");
+    assert_eq!(toml_string("a\rb"), "\"a\\rb\"");
+    assert_eq!(toml_string("a\tb"), "\"a\\tb\"");
+    assert_eq!(toml_string("a\u{0c}b"), "\"a\\fb\"");
+    assert_eq!(toml_string("a\u{08}b"), "\"a\\bb\"");
+    // Other control chars use the \uXXXX form; no raw newline survives.
+    assert_eq!(toml_string("a\u{01}b"), "\"a\\u0001b\"");
+    assert!(!toml_string("k = 1\ninject = 2").contains('\n'));
+    // Nominal values are unchanged.
+    assert_eq!(toml_string("/plain/path"), "\"/plain/path\"");
+    assert_eq!(toml_string("a\\\"b"), "\"a\\\\\\\"b\"");
 }
 
 #[test]
