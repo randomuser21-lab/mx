@@ -1610,14 +1610,24 @@ mod tests {
     const REMOVED_SURFACES: &[&str] = &[
         "--mx-tools",
         "mx_tools",
-        "read_worker",
+        "messages: true",
+        // The removed server's tool table, in full: a page that tells an agent
+        // to call one of these sends it to an API that does not exist. The
+        // real commands are `mx worker inbox NAME`, `mx worker children`,
+        // `mx worker messages`, `mx worker send` and `mx worker submit-result`.
+        "spawn_worker",
         "list_workers",
+        "list_models",
+        "read_worker",
+        "message_worker",
+        "message_parent",
         "message_children",
         "message_objective",
-        "report_feedback",
+        "set_worker_status",
         "wait_workers",
-        "spawn_worker",
-        "messages: true",
+        "report_feedback",
+        // The mechanism that gated the table, gone with it.
+        "CLI gate",
     ];
 
     /// Every shipped text, compiled or not: the pages the binary prints, the
@@ -1694,27 +1704,59 @@ mod tests {
 
     /// The inverse guard: a shipped text must not name a control surface mx
     /// removed. `compiled_text_only_names_commands_the_surface_has` only checks
-    /// tokens that follow `mx `, so a bare tool name (`read_worker`,
-    /// `message_children`, `wait_workers`) passed every sweep until this test.
+    /// tokens that follow `mx `, so a bare tool name — the spelling the removed
+    /// server used, no `mx` prefix — passed every sweep until this test.
     #[test]
     fn no_shipped_text_names_a_removed_control_surface() {
         let mut problems = Vec::new();
         for (name, text) in shipped_texts().into_iter().chain(doc_texts()) {
-            for (line_no, line) in text.lines().enumerate() {
-                for removed in REMOVED_SURFACES {
-                    if line.contains(removed) {
-                        problems.push(format!(
-                            "{name}:{}: `{removed}` was removed from mx",
-                            line_no + 1
-                        ));
-                    }
-                }
-            }
+            problems.extend(removed_surface_problems(name, text));
         }
         assert!(
             problems.is_empty(),
             "shipped text names a removed control surface:\n{}",
             problems.join("\n")
+        );
+    }
+
+    /// One text's mentions of a removed surface, one problem per hit.
+    fn removed_surface_problems(name: &str, text: &str) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (line_no, line) in text.lines().enumerate() {
+            for removed in REMOVED_SURFACES {
+                if line.contains(removed) {
+                    problems.push(format!(
+                        "{name}:{}: `{removed}` was removed from mx",
+                        line_no + 1
+                    ));
+                }
+            }
+        }
+        problems
+    }
+
+    /// The scan above is only as good as its list, so prove every entry bites:
+    /// each banned name planted in a page line must be reported, and the same
+    /// line with the name swapped for the CLI command that replaced it must
+    /// pass. Without this, a typo in the list (`message_child`, say) keeps the
+    /// guard green while the wording it was meant to catch ships.
+    #[test]
+    fn the_removed_surface_guard_catches_every_banned_name() {
+        assert!(!REMOVED_SURFACES.is_empty(), "the ban list emptied out");
+        for removed in REMOVED_SURFACES {
+            let text = format!(
+                "A worker's parent reads the result with the {removed} surface.\n"
+            );
+            let problems = removed_surface_problems("probe", &text);
+            assert!(
+                problems.iter().any(|p| p.contains(removed)),
+                "the guard let `{removed}` through: {problems:?}"
+            );
+        }
+        let clean = "A worker's parent reads the result with `mx worker inbox NAME`.\n";
+        assert!(
+            removed_surface_problems("probe", clean).is_empty(),
+            "the guard rejects the real command"
         );
     }
 
