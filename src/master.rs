@@ -10,10 +10,16 @@
 //! records' `dir` only for a store that has no marker.
 //!
 //! The interactive screen is deliberately simpler than the project dashboard:
-//! it lists a snapshot, redraws the whole thing on each key (there are only a
-//! handful of rows), and acts by re-executing `mx` against the chosen root, so
-//! a project dashboard or a worker attach runs in a fresh process with the
-//! right config and socket rather than being rebuilt in place.
+//! it lists a snapshot, re-scans it every couple of seconds (and on `r`), and
+//! paints frame-to-frame diffs through the same `tui::paint` the dashboard uses,
+//! keeping only the rows that did not change. It acts by re-executing `mx`
+//! against the chosen root, so a project dashboard or a worker attach runs in a
+//! fresh process with the right config rather than being rebuilt in place; the
+//! tmux socket a worker lives on comes from its record, never from this argv.
+//!
+//! It reads the *global* store only. In local state mode (`MX_STATE_MODE=local`)
+//! each project keeps its records in `<root>/.mx`, which this scan never walks,
+//! so [`run`] refuses rather than presenting an empty store as an empty world.
 
 use crate::registry::{self, Worker};
 use crate::term::{Key, KeyParser, Terminal};
@@ -89,7 +95,11 @@ pub(crate) fn scan() -> Vec<Group> {
             .workers
             .sort_by(|a, b| (a.created, &a.name).cmp(&(b.created, &b.name)));
     }
-    groups.sort_by_key(Group::name);
+    // Name first, root as the tie-break: two checkouts with the same basename
+    // compare equal on the name alone, and `read_dir` order is then whatever the
+    // filesystem felt like, so the block order (and the first row `enter` acts on
+    // before the cursor moves) changed between runs.
+    groups.sort_by(|a, b| a.name().cmp(&b.name()).then_with(|| a.root.cmp(&b.root)));
     groups
 }
 
@@ -170,6 +180,19 @@ fn stored_root(store: &Path) -> Option<PathBuf> {
     if !root.is_absolute() || root == Path::new("/") {
         return None;
     }
+    // The marker must describe *this* store: the root it names has to be the
+    // one whose store directory this is. Without that check a stale marker (the
+    // project moved, the store was copied) or one dropped in by hand fixed the
+    // group's name, its place in the ordering and the root `enter` re-executes
+    // against — pointing the whole row at another checkout or at a directory
+    // that no longer exists, which is exactly the authority this doc says the
+    // file must never have.
+    let own_store = crate::util::project_store_dir(root);
+    if own_store.as_path() != store
+        && fs::canonicalize(&own_store).ok().as_deref() != fs::canonicalize(store).ok().as_deref()
+    {
+        return None;
+    }
     Some(root.to_path_buf())
 }
 
@@ -241,6 +264,13 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
                 display_safe(arg, false)
             ));
         }
+    }
+    // The scan below walks `state_home()/projects`; in local state mode there is
+    // no such directory to walk, because each project keeps its records in its
+    // own `.mx`. Every mode (list, json, interactive) would report an empty
+    // world and exit 0, so refuse once, here, with the reason.
+    if crate::util::state_mode_is_local() {
+        return Err("mx master lists the global store; MX_STATE_MODE=local keeps each project's records in <root>/.mx, so there is nothing global to list (run the dashboard from the project instead)".to_string());
     }
     if args.iter().any(|a| a == "--json") {
         print_json(&scan());
@@ -395,6 +425,10 @@ fn interactive() -> Result<i32, String> {
     let mut last_size: Option<(usize, usize)> = None;
     let mut last_scan = Instant::now();
 
+    // Set when the enter path has already restored the terminal before handing
+    // it to the re-executed process: the teardown below must not restore it a
+    // second time on the one path where `exec` fails.
+    let mut tty_restored = false;
     let result = (|| -> Result<i32, String> {
         loop {
             let (cols, height) = term.size();
@@ -409,7 +443,13 @@ fn interactive() -> Result<i32, String> {
                 rebuild(&groups, &mut rows);
                 last_scan = Instant::now();
             }
-            let width = cols.max(20);
+            // Below this the rows cannot carry a name and a task; the dashboard
+            // refuses to draw under the same bar instead of writing lines wider
+            // than the terminal, which wrap and leave the frame diff repainting
+            // cells it thinks it owns.
+            const MIN_WIDTH: usize = 20;
+            let too_narrow = cols < MIN_WIDTH;
+            let width = if too_narrow { cols.max(1) } else { cols };
             let list_height = height.saturating_sub(2).max(1);
             let selected = rows
                 .iter()
@@ -433,8 +473,15 @@ fn interactive() -> Result<i32, String> {
                 total
             );
             let lines = frame.rows_mut();
-            lines[0] = fit(&title, width);
-            if height >= 2 {
+            lines[0] = if too_narrow {
+                fit(
+                    &format!("mx master needs {MIN_WIDTH} columns (this terminal has {cols})"),
+                    width,
+                )
+            } else {
+                fit(&title, width)
+            };
+            if height >= 2 && !too_narrow {
                 if rows.is_empty() {
                     lines[1] = fit("no workers in the global store yet", width);
                 } else {
@@ -450,6 +497,8 @@ fn interactive() -> Result<i32, String> {
                         };
                     }
                 }
+            }
+            if height >= 2 {
                 lines[height - 1] = fit("up/down move · enter open · r rescan · q/Ctrl-C quit", width);
             }
             // Blank every row the body did not fill, so the frame always covers
@@ -508,6 +557,7 @@ fn interactive() -> Result<i32, String> {
                             rows.get(selected).map(|r| action_for(&groups, r))
                         {
                             term.suspend();
+                            tty_restored = true;
                             return exec_action(&action);
                         }
                     }
@@ -518,7 +568,9 @@ fn interactive() -> Result<i32, String> {
     })();
     // Restore the terminal on any exit path that did not already hand it off
     // to the re-executed process.
-    term.suspend();
+    if !tty_restored {
+        term.suspend();
+    }
     result
 }
 
