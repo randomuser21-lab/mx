@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::log;
 use crate::registry;
 use crate::tui::{self, App};
-use crate::util::now_secs;
+use crate::util::{now_secs, O_NOFOLLOW, O_NONBLOCK};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -46,17 +46,6 @@ const RESULT_TAIL_CAP: u64 = 4 << 10;
 const RESULT_SUMMARY_COLS: usize = 80;
 const RESULT_ARTIFACT_COLS: usize = 40;
 
-/// `O_NOFOLLOW` for Linux (asm-generic and x86 value, `00400000`), the same
-/// spelling as `registry::status_channel`'s reader: the crate stays
-/// zero-dependency (no `libc`).
-#[cfg(unix)]
-const O_NOFOLLOW: i32 = 0o400_000;
-/// `O_NONBLOCK` for Linux (asm-generic value, `0004000`): opening a FIFO for
-/// reading normally blocks until a writer appears; with this flag the open
-/// returns at once and the `fstat` in the caller refuses the non-regular file.
-/// On a regular file the flag has no effect on reads.
-#[cfg(unix)]
-const O_NONBLOCK: i32 = 0o40_00;
 
 /// Open an outbox for reading without following a final-component symlink and
 /// without blocking on a FIFO swap. `O_NOFOLLOW` makes a planted symlink fail

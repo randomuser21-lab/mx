@@ -394,8 +394,10 @@ Usage:
   mx master --list, -l      plain text, one project per block
   mx master --json          one JSON array of {root, workers:[...]}
 
---json wins when both --json and --list are given. A positional argument is
-refused: `mx master list` is a usage error, not a silent listing.
+--json wins when both --json and --list are given; any other option or
+argument is refused with a usage error. Local state mode (`MX_STATE_MODE=local`)
+keeps each project's records in its own `.mx`, so master refuses there instead
+of listing an empty global store.
 
 Keys:
   up/down, k/j   move the selection

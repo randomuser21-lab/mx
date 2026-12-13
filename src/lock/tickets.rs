@@ -63,11 +63,20 @@ pub(super) fn age_secs(path: &Path) -> u64 {
 }
 
 /// Every ticket, oldest first.
-pub(super) fn tickets(dir: &Path) -> Vec<(u64, u32, PathBuf)> {
+///
+/// An unreadable queue is an error, not an empty one: "no tickets" is what
+/// makes `acquire` open the FIFO gate and what `status` reports as zero
+/// waiters, so swallowing the failure let every waiter enter at once on a lock
+/// that simply could not be listed.
+pub(super) fn tickets(dir: &Path) -> Result<Vec<(u64, u32, PathBuf)>, String> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return out;
-    };
+    let entries = fs::read_dir(dir).map_err(|e| {
+        format!(
+            "cannot read the wait queue {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            e
+        )
+    })?;
     for entry in entries.flatten() {
         let Some(rest) = entry
             .file_name()
@@ -86,7 +95,7 @@ pub(super) fn tickets(dir: &Path) -> Vec<(u64, u32, PathBuf)> {
         }
     }
     out.sort_by_key(|(seq, _, _)| *seq);
-    out
+    Ok(out)
 }
 
 /// A ticket whose owner's pid is alive but which has not been touched in this
@@ -116,7 +125,7 @@ pub(super) fn reap_tickets(tickets: &mut Vec<(u64, u32, PathBuf)>) {
 /// breaking FIFO. A write failure is returned, not swallowed: a caller that
 /// cannot create its ticket never joins the queue and must fail the acquire.
 pub(super) fn create_ticket(dir: &Path, pid: u32) -> Result<(u64, PathBuf), String> {
-    let last = tickets(dir).last().map_or(0, |(seq, _, _)| *seq);
+    let last = tickets(dir)?.last().map_or(0, |(seq, _, _)| *seq);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64);

@@ -112,7 +112,7 @@ fn ensure_root_marker(root: &Path, state_dir: &Path) {
 /// Remove `<stem>.tmp.<pid>.<rand>` files older than [`TMP_STALE_SECS`]. The
 /// `.tmp.` infix plus a numeric pid and a non-`json` extension distinguishes
 /// a temp file from a record whose name merely contains `.tmp.`.
-fn sweep_temp_files(dir: &Path) {
+pub(super) fn sweep_temp_files(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -144,12 +144,26 @@ fn sweep_temp_files(dir: &Path) {
     }
 }
 
+/// One lock this thread holds: the descriptor that keeps the `flock` alive and
+/// how many guards share it.
+///
+/// The descriptor lives in this table rather than in the guard because guards
+/// can be dropped out of order. While it lived in the outermost guard, dropping
+/// that guard first closed the descriptor and released the `flock` while this
+/// table still reported depth > 0 — `lock()` then took the reentrant path and
+/// handed the rest of the scope a guard with no lock behind it, which is exactly
+/// the mutual exclusion the file is for.
+struct HeldLock {
+    /// Kept for its `Drop`: closing the descriptor is what releases the flock.
+    _file: fs::File,
+    depth: usize,
+}
+
 /// Advisory project lock around read-modify-write sequences. Reads stay
 /// lock-free because writes are atomic renames.
 pub(crate) struct RegistryLock {
-    /// `None` for a nested acquisition: the outermost guard owns the file.
-    _file: Option<fs::File>,
-    /// Which depth entry this guard owns, so drop releases exactly that one.
+    /// Which entry in `LOCK_DEPTH` this guard owns, so drop releases exactly
+    /// that one.
     key: Option<PathBuf>,
     /// RG-06: the thread that acquired the lock. The depth table is
     /// thread-local, so a guard dropped on another thread would decrement
@@ -168,7 +182,7 @@ pub(crate) struct RegistryLock {
 // the same thread are counted here instead. The file lock still serialises
 // other threads and other processes.
 thread_local! {
-    static LOCK_DEPTH: RefCell<HashMap<PathBuf, usize>> = RefCell::new(HashMap::new());
+    static LOCK_DEPTH: RefCell<HashMap<PathBuf, HeldLock>> = RefCell::new(HashMap::new());
 }
 
 pub(crate) fn lock(root: &Path) -> Result<RegistryLock, String> {
@@ -189,32 +203,37 @@ pub(crate) fn lock(root: &Path) -> Result<RegistryLock, String> {
     // Canonicalise so `/tmp/x` and `/tmp/x/` (or a relative spelling) share
     // one depth entry; otherwise a nested call would wait on our own lock.
     let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-    let nested = LOCK_DEPTH.with(|depth| depth.borrow().get(&key).copied().unwrap_or(0));
-    if nested > 0 {
-        LOCK_DEPTH.with(|depth| {
-            if let Some(count) = depth.borrow_mut().get_mut(&key) {
-                *count += 1;
+    // Reentrant: this thread already holds the flock, so take a second reference
+    // to the same table entry instead of a second descriptor.
+    let held = LOCK_DEPTH.with(|depth| {
+        let mut depth = depth.borrow_mut();
+        match depth.get_mut(&key) {
+            Some(held) => {
+                held.depth += 1;
+                true
             }
-        });
-        return Ok(RegistryLock {
-            _file: None,
-            key: Some(key),
-            owner: std::thread::current().id(),
-            _not_send: PhantomData,
+            None => false,
+        }
+    });
+    if !held {
+        lock_file(&file).map_err(|e| {
+            format!(
+                "cannot lock {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+        LOCK_DEPTH.with(|depth| {
+            depth.borrow_mut().insert(
+                key.clone(),
+                HeldLock {
+                    _file: file,
+                    depth: 1,
+                },
+            );
         });
     }
-    lock_file(&file).map_err(|e| {
-        format!(
-            "cannot lock {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
-    LOCK_DEPTH.with(|depth| {
-        depth.borrow_mut().insert(key.clone(), 1);
-    });
     Ok(RegistryLock {
-        _file: Some(file),
         key: Some(key),
         owner: std::thread::current().id(),
         _not_send: PhantomData,
@@ -225,13 +244,15 @@ impl Drop for RegistryLock {
     fn drop(&mut self) {
         debug_assert_eq!(self.owner, std::thread::current().id());
         // Decrement the depth even for reentrant guards. Only the guard that
-        // takes the count to zero releases the file lock, so dropping an inner
-        // guard cannot unlock the registry while the outer scope still works.
+        // takes the count to zero drops the descriptor and so releases the file
+        // lock, which is what makes a drop order other than the acquisition
+        // order safe: an inner guard outliving the outer one keeps the flock
+        // held until the last of them goes.
         if let Some(key) = self.key.take() {
             LOCK_DEPTH.with(|depth| {
                 let mut depth = depth.borrow_mut();
                 match depth.get_mut(&key) {
-                    Some(count) if *count > 1 => *count -= 1,
+                    Some(held) if held.depth > 1 => held.depth -= 1,
                     _ => {
                         depth.remove(&key);
                     }

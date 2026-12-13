@@ -56,6 +56,13 @@ fn kill_refusal(worker: &Worker) -> String {
              `mx worker kill {name} --forget` removes the record \
              (deletion is not a status write)"
         ),
+        other if !crate::registry::KNOWN_STATUSES.contains(&other) => format!(
+            "this record's status `{}` is not in the status vocabulary, so no \
+             transition can move it; fix the record on disk, or \
+             `mx worker kill {name} --forget` removes it (deletion is not a \
+             status write)",
+            display_safe(other, false)
+        ),
         _ => format!(
             "only a running, waiting, done, error or paused worker can be \
              marked killed; `mx worker kill {name} --forget` removes the \

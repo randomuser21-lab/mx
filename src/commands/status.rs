@@ -12,11 +12,12 @@ use crate::registry::{self, Worker};
 use crate::util::{self, human_age};
 use crate::worker::{self, Caller};
 use std::path::Path;
-// The vocabulary a worker may write: `SETTABLE_STATUSES`, not
-// `RECORD_STATUSES`. The two differ by `killed`, which only `mx worker kill`
-// writes, so keeping the shorthand on the wider list let `mx worker status
-// killed` through the parser to be refused later by the registry.
-pub(crate) use crate::registry::SETTABLE_STATUSES as STATES;
+// The status vocabulary has one definition, in `registry::record`. The
+// self-write shorthand below parses a *writable* state, so it reads
+// `SETTABLE_STATUSES`, not the wider persisted list: `killed` is a status a
+// record can carry but never one a worker may set, and accepting it here
+// turned a read of a worker literally named `killed` into a refused write.
+use crate::registry::SETTABLE_STATUSES;
 /// The usage of `mx worker status`, printed for the shapes that are still
 /// ambiguous: no argument from the orchestrator, or an option in a positional
 /// slot.
@@ -120,7 +121,7 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
         resolved_agent.as_deref(),
     ) {
         (Some(a), Some(s), _) if positionals.len() == 2 => (Some((a.clone(), s.clone())), false),
-        (Some(s), None, Some(a)) if STATES.contains(&s.as_str()) => {
+        (Some(s), None, Some(a)) if SETTABLE_STATUSES.contains(&s.as_str()) => {
             (Some((a.to_string(), s.clone())), true)
         }
         _ => (None, false),

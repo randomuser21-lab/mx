@@ -29,7 +29,8 @@ pub(crate) use lock::{ensure_state, lock, workers_dir, RegistryLock, ROOT_MARKER
 #[cfg(test)]
 pub(crate) use lock::{reset_workers_dir_calls, workers_dir_calls};
 pub(crate) use record::{
-    can_transition, new_incarnation_token, TransitionVia, Worker, SETTABLE_STATUSES,
+    can_transition, new_incarnation_token, TransitionVia, Worker, KNOWN_STATUSES,
+    SETTABLE_STATUSES,
 };
 pub(crate) use record_io::{file_stem, file_stem_into, read_record};
 #[cfg(test)]

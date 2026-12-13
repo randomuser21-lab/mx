@@ -25,11 +25,13 @@ pub(crate) fn try_lock(file: &File, shared: bool) -> bool {
 }
 
 // The whole lock is built on `flock` and `/proc`, so a non-unix target cannot
-// provide mutual exclusion. Fail loudly instead of returning `true`, which
-// would silently hand the same slot to every caller.
+// provide mutual exclusion.`acquire` refuses such a target before it ever gets
+// here (the guard at the top of it), so this only has to exist and keep the
+// `bool` signature its callers use: it must never answer `true`, which would
+// silently hand the same slot to every caller.
 #[cfg(not(unix))]
-pub(crate) fn try_lock(_file: &File, _shared: bool) -> Result<bool, String> {
-    Err("mx lock requires a unix target (flock)".to_string())
+pub(crate) fn try_lock(_file: &File, _shared: bool) -> bool {
+    false
 }
 
 /// Take one token of `name`, waiting up to `wait` for a free slot.
@@ -48,11 +50,21 @@ pub(crate) fn acquire(
     if slots == 0 {
         return Err("--slots needs at least one token".to_string());
     }
+    // Every slot is a `flock` plus a `/proc` liveness read, so a non-unix
+    // target cannot provide mutual exclusion at all. Refuse it here, loudly,
+    // instead of letting `try_lock` answer for slots it cannot judge.
+    #[cfg(not(unix))]
+    return Err("mx lock requires a unix target (flock)".to_string());
     // Declare the capacity before anything can fail: it belongs to the lock,
     // not to this attempt, so a caller that times out (or a waiter still
     // queued) must not leave `status` under-reporting the tokens the lock
     // really offers.
     record_slots(&dir, slots)?;
+    // Probe the lock's whole capacity, not the number this caller asked for: a
+    // process asking for `--slots 1` of a four-token lock must be able to take
+    // any free token, and scanning `0..1` made it wait on a slot held by
+    // somebody else while three sat free.
+    let capacity = declared_slots(&dir).unwrap_or(slots).max(slots);
     let pid = std::process::id();
     // Canonicalise so two spellings of the same directory share one depth entry;
     // otherwise a nested call would not recognise the slot it already holds.
@@ -61,7 +73,7 @@ pub(crate) fn acquire(
     // Reentrant: this thread already holds every slot, so re-acquiring would
     // self-deadlock on our own descriptor. Return a token that shares the outer
     // one; its Drop only decrements the depth.
-    if !held.is_empty() && (0..slots).all(|slot| held.contains(&slot)) {
+    if !held.is_empty() && (0..capacity).all(|slot| held.contains(&slot)) {
         let slot = held[0];
         HELD.with(|h| h.borrow_mut().entry(key.clone()).or_default().push(slot));
         return Ok(Token {
@@ -80,18 +92,28 @@ pub(crate) fn acquire(
         // for a recycled pid. Throttled to ~1s; the ticket is only touched while
         // we are still waiting.
         if last_touch.elapsed() >= Duration::from_secs(1) {
-            let _ = fs::write(&ticket, b"");
+            // A ticket that cannot be refreshed is reaped after `TICKET_TTL`,
+            // and a reaped waiter can never be the queue head again: the wait
+            // would hang forever with no message. Fail the acquire instead and
+            // leave the queue without our entry.
+            if let Err(e) = fs::write(&ticket, b"") {
+                let _ = fs::remove_file(&ticket);
+                return Err(format!(
+                    "cannot keep the wait ticket {} fresh: {e}",
+                    display_safe(&ticket.display().to_string(), false)
+                ));
+            }
             last_touch = Instant::now();
         }
         // One listing per tick: reap the dead, then reuse the survivors for the
         // head instead of a second read_dir.
-        let mut live = tickets(&dir);
+        let mut live = tickets(&dir)?;
         reap_tickets(&mut live);
         // FIFO: only the oldest live ticket may try the slots.
         let oldest = live.first().map(|(seq, _, _)| *seq);
         let mut taken = None;
         if oldest.is_none_or(|head| head == seq) {
-            for slot in 0..slots {
+            for slot in 0..capacity {
                 // A slot this thread already holds is ours; do not re-`flock` it.
                 if held.contains(&slot) {
                     continue;
@@ -252,7 +274,11 @@ mod tests {
     #[test]
     fn a_timeout_names_the_locks_real_capacity_not_the_ask() {
         let root = root("capacity-timeout");
-        let held = acquire(&root, "busy", 3, None, "one").unwrap();
+        // Occupy every token of the three-token lock: one call takes one token,
+        // and the slots are distinct until this thread holds them all.
+        let one = acquire(&root, "busy", 3, None, "one").unwrap();
+        let two = acquire(&root, "busy", 3, None, "two").unwrap();
+        let three = acquire(&root, "busy", 3, None, "three").unwrap();
         // This thread already holds a slot of `busy`, so the reentrant path
         // would answer it; a fresh thread waits instead and times out.
         let waiter_root = root.clone();
@@ -270,6 +296,33 @@ mod tests {
         .err()
         .expect("a lock with every slot taken must time out");
         assert!(err.contains("3 token(s)"), "{err}");
+        drop((one, two, three));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Asking for fewer tokens than the lock has takes a token of the existing
+    /// lock (`tickets::record_slots`), so it must probe the lock's capacity and
+    /// not the caller's number: probing `0..1` on a three-token lock made a
+    /// caller wait on slot 0 while slots 1 and 2 sat free.
+    #[test]
+    fn asking_for_fewer_tokens_takes_a_free_one_of_the_bigger_lock() {
+        let root = root("capacity-fewer");
+        let held = acquire(&root, "wide", 3, None, "one").unwrap();
+        let waiter_root = root.clone();
+        let token = std::thread::spawn(move || {
+            acquire(
+                &waiter_root,
+                "wide",
+                1,
+                Some(Duration::from_secs(2)),
+                "two",
+            )
+        })
+        .join()
+        .unwrap()
+        .expect("a free token of the existing lock must be taken, not waited on");
+        assert_ne!(token.slot, held.slot, "two holders cannot share one slot");
+        drop(token);
         drop(held);
         let _ = fs::remove_dir_all(&root);
     }

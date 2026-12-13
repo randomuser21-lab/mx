@@ -492,3 +492,43 @@ fn master_recovers_a_stable_root_for_a_markerless_store() {
 
     let _ = fs::remove_dir_all(&state);
 }
+
+/// The store's `root` marker is a hint, never an authority: a marker that names
+/// another directory (project moved, store copied, file edited by hand) must not
+/// rename the group, reorder it or become the `--root` behind `enter`. It is
+/// accepted only when the root it names is the project whose store this is;
+/// otherwise the root is recovered from the records.
+#[test]
+fn master_ignores_a_root_marker_that_belongs_to_another_store() {
+    let state = state_home();
+    let p = Project::new("master-stale-marker");
+    let tmux = [("TMUX", "/tmp/tmux-1000/default,1,0")];
+    let (ok, _, err) = p.run_global(
+        &["worker", "spawn", "--name", "alpha", "--task", "x"],
+        &state,
+        &tmux,
+    );
+    assert!(ok, "{err}");
+
+    let store = fs::read_dir(state.join("projects"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.join("workers").is_dir())
+        .expect("store directory missing");
+    fs::write(store.join("root"), "/tmp/not-this-project").unwrap();
+
+    let (ok, json, err) = p.run_global(&["master", "--json"], &state, &[]);
+    assert!(ok, "{err}");
+    let root = p.dir.canonicalize().unwrap();
+    assert!(
+        json.contains(&format!("\"root\":\"{}\"", root.display())),
+        "a stale marker renamed the group: {json}"
+    );
+    assert!(
+        !json.contains("/tmp/not-this-project"),
+        "a stale marker became the project root: {json}"
+    );
+
+    let _ = fs::remove_dir_all(&state);
+}

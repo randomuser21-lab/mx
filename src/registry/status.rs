@@ -5,6 +5,7 @@ use super::record_io::{file_stem, file_stem_into, read_worker};
 use super::write::to_json;
 use crate::util::{
     atomic_write_durable, display_safe, ensure_dir, now_secs, project_state_dir, random_id,
+    O_NOFOLLOW,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -194,17 +195,6 @@ fn warn_invalid_report(claimed: &ClaimedChannel, why: &str) {
     );
 }
 
-/// `O_NOFOLLOW`, used to refuse a symlink planted at a worker-writable status
-/// channel path. Spelled here because the crate stays zero-dependency (no
-/// `libc`), and it is **not** one number: x86 and x86_64 use `00400000`, while
-/// the asm-generic architectures (aarch64, arm, powerpc, riscv, s390x,
-/// loongarch64) use `00100000` — where `00400000` is `O_DIRECTORY`. The single
-/// x86 literal this used to carry left the guard off on every aarch64 machine,
-/// so a symlinked channel was followed instead of refused.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-const O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-const O_NOFOLLOW: i32 = 0o100_000;
 
 /// Merge the pending status channels into an already-loaded worker list and
 /// persist the ones that changed. A worker that cannot write its own
@@ -235,6 +225,11 @@ const O_NOFOLLOW: i32 = 0o100_000;
 /// can match and leaves the rest on disk for the pass that reads them.
 pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete: bool) -> usize {
     let dir = project_state_dir(root).join("status");
+    // Crashed writers' `atomic_write` temps (`<stem>.tmp.<pid>.<rand>`) are
+    // swept by the one rule `ensure_state` uses for the record directories,
+    // not by a second copy of it: two copies of "old enough" drift apart and
+    // one of them stops removing anything.
+    super::lock::sweep_temp_files(&dir);
     let Ok(entries) = fs::read_dir(&dir) else {
         return 0;
     };
@@ -262,16 +257,8 @@ pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], co
             if stale {
                 sources.push(path);
             }
-        } else if file_name.contains(".tmp.") {
-            let stale = fs::symlink_metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age.as_secs() > 3600);
-            if stale {
-                let _ = fs::remove_file(&path);
-            }
         }
+        // `.tmp.` files were swept above, before this listing.
     }
     if sources.is_empty() {
         return 0;
@@ -404,8 +391,23 @@ pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], co
         let w = &mut workers[i];
         // A channel older than the record it would overwrite is stale: a newer
         // status is already on disk, and applying this one would move the
-        // status backwards while `updated` stayed at the newer value.
+        // status backwards while `updated` stayed at the newer value. Say so:
+        // this is the one refusal that used to consume a report in silence, and
+        // a report dropped without a line is a worker whose `wait` never ends
+        // with nothing in the log to explain it.
         if updated < w.updated {
+            if status != &*w.status {
+                crate::log::warning(
+                    "status channel",
+                    &format!(
+                        "status report `{}` for `{}` dropped: report ts {} is older than the record's updated {}",
+                        display_safe(status, false),
+                        display_safe(&w.name, false),
+                        updated,
+                        w.updated
+                    ),
+                );
+            }
             remove_claimed(&claimed, stamp);
             continue;
         }

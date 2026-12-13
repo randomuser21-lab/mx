@@ -730,8 +730,12 @@ fn truncated_record_json_is_rejected() {
         ),
     ];
     for (label, text) in &cases {
-        let err = t02_scan(&root, &format!("{label}.json"), text).unwrap_err();
-        assert!(!err.is_empty(), "{label} must be rejected");
+        let file = format!("{label}.json");
+        let err = t02_scan(&root, &file, text).unwrap_err();
+        // Naming the file is what makes this an assertion instead of a
+        // tautology: `read_worker` prefixes every error with the record path,
+        // so a rejection that lost its context fails here.
+        assert!(err.contains(&file), "{label}: the error must name the record: {err}");
     }
     let err = t02_scan(&root, "noclose2.json", no_close).unwrap_err();
     assert!(
@@ -1183,6 +1187,60 @@ fn save_rewrites_a_renamed_record_at_its_real_path() {
     assert_eq!(list(&root).unwrap().len(), 1, "one record, not a fork pair");
 }
 
+/// RG-04, second save: the directory index that resolves a record's real path
+/// must never be created empty. It used to be, with a stamp taken after the
+/// write, so the *second* save in a process trusted an index holding one name
+/// and answered "no file" for every other one — writing the canonical path for
+/// a record that lives under a legacy file and forking exactly the pair this
+/// test's neighbour forbids.
+#[test]
+fn a_second_save_still_finds_a_legacy_record_instead_of_forking_it() {
+    let root = TempRoot::new("rg04second");
+    ensure_state(&root).unwrap();
+    let dir = workers_dir(&root);
+    let other = dir.join("alpha-other.json");
+    std::fs::write(&other, to_json(&sample("alpha", 1))).unwrap();
+
+    // First save: a canonical record, which builds no index of its own.
+    save(&root, &sample("fresh", 1)).unwrap();
+    // Second save: alpha's record is under a non-canonical file name.
+    let mut loaded = find(&root, "alpha").unwrap().unwrap();
+    loaded.status = "done".into();
+    save(&root, &loaded).unwrap();
+
+    let canonical = dir.join(format!("{}.json", file_stem("alpha")));
+    assert!(!canonical.exists(), "the second save forked a canonical copy");
+    assert_eq!(
+        list(&root).unwrap().iter().filter(|w| &*w.name == "alpha").count(),
+        1,
+        "one record for `alpha`, not a fork pair"
+    );
+}
+
+/// A status outside the vocabulary is read verbatim (SPEC-01: the listing
+/// reports what the record says, it never invents a status) and *named*: no
+/// transition accepts it as a `from`, so the refusal has to point at the value
+/// rather than at the transition, and the log has to say the record is stuck.
+#[test]
+fn an_unknown_status_is_read_verbatim_and_named_not_invented_away() {
+    let root = TempRoot::new("unknownstatus");
+    ensure_state(&root).unwrap();
+    let text =
+        to_json(&sample("odd", 1)).replace("\"status\": \"running\"", "\"status\": \"wedged\"");
+    assert!(text.contains("wedged"), "the fixture must carry the odd status: {text}");
+    let path = workers_dir(&root).join("odd.json");
+    std::fs::write(&path, &text).unwrap();
+
+    let worker = read_record(&path).unwrap();
+    assert_eq!(&*worker.status, "wedged", "the record says what it says");
+    assert!(!KNOWN_STATUSES.contains(&&*worker.status));
+    // No status write can move it, which is why the operator has to be told
+    // which value is at fault (`worker::kill::kill_refusal` and the once-per
+    // (path, value) warning in `record_io`).
+    assert!(!can_transition(&worker.status, "killed", TransitionVia::Kill));
+    assert!(!can_transition(&worker.status, "running", TransitionVia::Direct));
+}
+
 // ---- RG-05: identity fields required outside the legacy form ----
 
 #[test]
@@ -1216,7 +1274,28 @@ fn a_versioned_record_missing_an_identity_field_is_refused() {
     // behaviour pinned in TST-02a, which still parses).
     let legacy = t02_replaced(&t02_record("rg05legacy", 740_002), "\"created\":740002,", "");
     let worker = t02_scan(&root, "rg05legacy.json", &legacy).unwrap();
-    assert!(worker.created >= 1, "legacy default still applied, got {}", worker.created);
+    // The default is the file's own mtime, not the clock: a clock read made the
+    // same unchanged record parse to a different identity on every pass (and
+    // left the preserved-unknown-fields table growing forever). Pinned here so
+    // it cannot silently go back to `now`.
+    let mtime = std::fs::metadata(workers_dir(&root).join("rg05legacy.json"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(
+        worker.created.abs_diff(mtime) <= 1,
+        "legacy `created` must default to the file mtime {mtime}, got {}",
+        worker.created
+    );
+    // And it is stable across parses of the same bytes (the identity used by
+    // `Worker::incarnation_key`, which keys the preserved-fields table).
+    assert_eq!(
+        worker.created,
+        t02_scan(&root, "rg05legacy.json", &legacy).unwrap().created
+    );
 }
 
 // ---- RG-06: periodic orphan sweep, workers/ and legacy agents/ ----

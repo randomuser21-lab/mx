@@ -14,18 +14,13 @@
 //! new directory entry itself survives the crash.
 
 use crate::registry::Worker;
-use crate::util::{display_safe, ensure_dir};
+use crate::util::{display_safe, ensure_dir, O_NOFOLLOW, O_NONBLOCK};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::path::outbox_path;
 
-/// `O_NOFOLLOW` (Linux asm-generic value `00400000`) and `O_NONBLOCK`
-/// (`00004000`), as in `registry::record_io`: spelled here because the crate
-/// stays zero-dependency (no `libc`).
-const O_NOFOLLOW: i32 = 0o400_000;
-const O_NONBLOCK: i32 = 0o4_000;
 
 /// Append one line to a worker's outbox, creating the directory the worker
 /// writes so a fresh worker can report without a harness running.
