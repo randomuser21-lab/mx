@@ -114,13 +114,13 @@ pub(super) fn validate_template_placeholders(
 
 impl Harness {
     /// The executable prefix plus arguments, ready for a POSIX shell.
-    pub fn build_command(&self, vars: &Vars<'_>) -> String {
+    pub(crate) fn build_command(&self, vars: &Vars<'_>) -> String {
         self.build(vars, false)
     }
 
     /// Build a resume command: `resume_args` replaces the task prompt while
     /// the harness args, the plan arguments and the brief stay in place.
-    pub fn build_resume_command(&self, vars: &Vars<'_>) -> String {
+    pub(crate) fn build_resume_command(&self, vars: &Vars<'_>) -> String {
         self.build(vars, true)
     }
 
