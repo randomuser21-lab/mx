@@ -666,7 +666,7 @@ the name does not inherit the predecessor's results.
 | Finish | `mx worker submit-result` | `mx worker submit-result` (always available) |
 | Report a problem to the human | `mx feedback report --feedback TEXT` | same |
 | Share a written objective | `mx objective write NAME TEXT` then `--objective` at spawn | pass the goal in the task |
-| Rewrite an objective | `mx objective write NAME TEXT --force` | no: the document belongs to the orchestrator |
+| Rewrite an objective | `mx objective write NAME TEXT --force` | yes, and `mx objective rm` too: the document is shared state with no caller gate, so every worker of a team can rewrite the goal its siblings spawned from |
 | Return to the orchestrator | `mx back` | `mx back` |
 | Watch, type, restart, close | `mx`, `mx tui`, `mx master` | n/a |
 

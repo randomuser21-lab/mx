@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use std::fs;
 
 /// Every mx invocation leaves a `call`/`exit` pair in the global history, and
 /// every error is mirrored there, so a report can reconstruct what was run and
@@ -46,4 +47,40 @@ fn log_path_answers_before_the_log_exists() {
     assert!(!ok);
     assert!(err.contains("no log yet"), "{err}");
     assert!(err.contains("mx.log") || err.contains("state"), "{err}");
+}
+
+/// A closed pipe is not a failure: `mx log | head` used to panic with
+/// "failed printing to stdout: Broken pipe" and exit 101, so every report
+/// command broke under `head`. The pipe has to be really closed for this, so
+/// the test needs a log big enough that one `write` cannot fit in the pipe
+/// buffer.
+#[test]
+fn a_closed_stdout_pipe_is_not_a_failure() {
+    let p = Project::new("log-epipe");
+    write_config(&p.dir);
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    let mut log = String::new();
+    for i in 0..200_000 {
+        log.push_str(&format!("2026-01-01T00:00:00Z pid=1 info line {i}\n"));
+    }
+    fs::write(p.dir.join(".mx/mx.log"), log).unwrap();
+
+    let script = format!(
+        "{} log --lines 100000 | head -1",
+        common::mx().display()
+    );
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&p.dir)
+        .env("MX_STATE_MODE", "local")
+        .env("HOME", p.dir.join("test-home"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "mx log under `head` failed: {err}"
+    );
+    assert!(!err.contains("Broken pipe"), "the panic leaked: {err}");
 }

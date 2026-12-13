@@ -5,13 +5,24 @@ use std::path::Path;
 
 use super::acquire::try_lock;
 use super::tickets::{
-    age_secs, declared_slots, held_path, lock_dir, pid_alive, slot_path, tickets,
+    age_secs, declared_slots, held_path, pid_alive, slot_path, tickets,
 };
 use super::{Holder, Status, Waiter};
 
 /// What `mx lock status` reports.
 pub(crate) fn status(root: &Path, name: &str) -> Result<Status, String> {
-    let dir = lock_dir(root, name)?;
+    // A lock nobody took has no directory. Creating it here and reporting
+    // `0 token(s)` made a typo indistinguishable from an idle lock, while
+    // `feedback path` and `objective show` both refuse a name that does not
+    // resolve.
+    let dir = super::tickets::lock_dir_path(root, name)?;
+    if !dir.is_dir() {
+        return Err(format!(
+            "no such lock `{}`: nothing has taken it yet (`mx lock acquire {}`)",
+            crate::util::display_safe(name, false),
+            crate::util::display_safe(name, false)
+        ));
+    }
     // The recorded capacity is the truth; the largest slot file is only what
     // someone has actually taken, and a lock whose slots are all free has no
     // slot file at all. A lock created before the capacity file existed (or a

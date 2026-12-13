@@ -4330,3 +4330,119 @@ fn config_names_the_state_dir_and_survives_a_broken_config() {
     assert!(out.contains("state dir"), "{out}");
     assert_eq!(err.lines().count(), 1, "one error is one line: {err:?}");
 }
+
+/// A deadline without a pending request used to be parsed, stored and never
+/// read: the caller asked for an expiry and got a worker that can never expire.
+/// An explicit `0` is "wait forever", which is what the config page documents,
+/// and it is not the same request as leaving the flag out.
+#[test]
+fn approve_timeout_is_refused_unless_the_spawn_waits_for_approval() {
+    let p = Project::new("approve-timeout");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "now",
+        "--approve-timeout",
+        "5",
+        "--task",
+        "x",
+    ]);
+    assert!(!ok, "a deadline with nothing to expire must be refused");
+    assert!(err.contains("--approve-timeout only applies"), "{err}");
+
+    // With --approve the deadline is written, and an explicit 0 saturates to
+    // "never" instead of falling back to the config value.
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "later",
+        "--approve",
+        "--approve-timeout",
+        "0",
+        "--task",
+        "x",
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("pending approval"), "{out}");
+    let deadline = fs::read_to_string(p.dir.join(".mx/approvals/later")).unwrap();
+    assert_eq!(deadline.trim(), u64::MAX.to_string(), "{deadline}");
+}
+
+/// `--open` on a team whose members are all pending used to attach to the first
+/// one unconditionally: there is no session, so it failed the whole batch and
+/// suggested `restart`, which refuses a pending worker. It now says so.
+#[test]
+fn spawn_team_open_survives_a_fully_pending_team() {
+    let p = Project::new("team-open-pending");
+    write_config(&p.dir);
+    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
+    fs::write(
+        p.dir.join(".mx/config.toml"),
+        cfg.replacen("[general]\n", "[general]\ndefault_approve = true\n", 1),
+    )
+    .unwrap();
+    let spec = r#"{"workers":[{"name":"m1","task":"a"},{"name":"m2","task":"b"}]}"#;
+    fs::write(p.dir.join("spec.json"), spec).unwrap();
+    let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", "spec.json", "--open"]);
+    assert!(ok, "a pending batch must not fail on --open: {err}");
+    assert!(!err.contains("restart"), "the old suggestion was unactionable: {err}");
+    // Both members are recorded and waiting, with no session to attach to.
+    let (_, list, _) = p.run(&["worker", "list", "--json"]);
+    assert_eq!(list.matches("\"status\":\"pending\"").count(), 2, "{list}");
+    // The batch is reported, not silently dropped.
+    assert!(out.contains("\"created\""), "{out}");
+}
+
+/// `mx worker wait --json` carries the verdict the prose report buries.
+#[test]
+fn wait_json_carries_the_structured_verdict() {
+    let p = Project::new("wait-json");
+    write_config(&p.dir);
+    spawn_one(&p, "slow");
+    let (ok, out, err) = p.run(&["worker", "wait", "slow", "--json", "--timeout", "1"]);
+    assert!(!ok, "a timed-out wait exits 1");
+    assert!(out.trim_start().starts_with('{'), "{out}");
+    assert!(out.contains("\"timed_out\":true"), "{out} {err}");
+    assert!(out.contains("\"report\":\""), "{out}");
+    assert!(out.contains("\"disappeared\":[]"), "{out}");
+}
+
+/// `worker open --print`/`--json` is the scriptable form: an agent has no tty
+/// to attach with, and the record already carries the session and the socket.
+#[test]
+fn worker_open_can_print_its_target_instead_of_attaching() {
+    let p = Project::new("open-print");
+    write_config(&p.dir);
+    spawn_one(&p, "target");
+    let (ok, out, err) = p.run(&["worker", "open", "target", "--print"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.lines().next(), Some("mx-target"), "{out}");
+    let (ok, out, err) = p.run(&["worker", "open", "target", "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"name\":\"target\""), "{out}");
+    assert!(out.contains("\"session\":\"mx-target\""), "{out}");
+    assert!(out.contains("\"socket\":\""), "{out}");
+    // The bare form still attaches (the fake tmux records the attempt).
+    let (ok, _, err) = p.run(&["worker", "open", "target"]);
+    assert!(ok, "{err}");
+}
+
+/// `mx doctor` names the one command that fixes a project with no installed
+/// instructions block, and stops warning once it is there.
+#[test]
+fn doctor_points_at_install_when_the_block_is_missing() {
+    let p = Project::new("doctor-install");
+    write_config(&p.dir);
+    let (ok, out, _err) = p.run(&["doctor"]);
+    assert!(ok, "a missing block is a warning, not a failure: {out}");
+    assert!(out.contains("no <!-- mx:begin --> block"), "{out}");
+    assert!(out.contains("mx install claude"), "{out}");
+    let (ok, _, err) = p.run(&["install", "claude"]);
+    assert!(ok, "{err}");
+    let (ok, out, _err) = p.run(&["doctor"]);
+    assert!(ok);
+    assert!(!out.contains("no <!-- mx:begin -->"), "{out}");
+}

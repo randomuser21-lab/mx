@@ -30,7 +30,27 @@ impl Tmux {
         let plain =
             self.capture_probe(vec!["capture-pane", "-p", "-J", "-t", &target, "-S", &start]);
         let alternate = self.capture_probe(vec!["capture-pane", "-p", "-J", "-t", &target, "-a"]);
-        Self::choose_capture(plain, alternate)
+        let text = Self::choose_capture(plain, alternate)?;
+        // `-S -N` is a scrollback *offset*: tmux returns N lines of history
+        // plus the whole visible screen, so `--lines 3` printed six and
+        // `--lines 0` printed the viewport. Every caller passes this number to
+        // mean "the last N lines", so the cap belongs here.
+        Ok(Self::tail_lines(&text, lines))
+    }
+
+    /// The last `lines` lines of a capture, newline-terminated like the raw
+    /// `capture-pane` output. `lines` is at least 1 (`--lines 0` is not a
+    /// request for nothing; it is the viewport-sized default every caller
+    /// already relies on).
+    fn tail_lines(text: &str, lines: usize) -> String {
+        let keep = lines.max(1);
+        let all: Vec<&str> = text.lines().collect();
+        let from = all.len().saturating_sub(keep);
+        let mut out = all[from..].join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
     }
 
     /// One `capture-pane` probe as text-or-error: a spawn failure and a

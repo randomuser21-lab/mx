@@ -159,9 +159,9 @@ pub(crate) const FEEDBACK_HELP: &str = r#"mx feedback — report problems and re
 Usage:
   mx feedback report --feedback TEXT [--context TEXT] [--stdin]
   mx feedback submit ...          alias of report
-  mx feedback list [--json] [--limit N]
+  mx feedback list [--json] [--limit N] [--project DIR]
   mx feedback ls ...              alias of list
-  mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]
+  mx feedback prune (--before DATE | --worker NAME | --project DIR) [--dry-run] [--json]
   mx feedback path
 
 `mx feedback report` appends one JSON line to a single file on this machine.
@@ -532,9 +532,12 @@ Options:
                        without a human
   --approve-timeout SECS
                        deny the request if nobody answers within SECS seconds.
-                       0 (the default) uses general.approve_timeout_secs,
-                       itself 0 = wait forever. The deadline is stored on the
-                       record, so it survives a restart
+                       Leaving the flag out uses general.approve_timeout_secs;
+                       an explicit 0 means wait forever. Only a spawn that is
+                       actually pending has a deadline, so without --approve (or
+                       default_approve) the flag is refused instead of stored
+                       and ignored. The deadline is stored on the record, so it
+                       survives a restart
 
 Built-ins: <!--MX_HARNESSES-->.
 
@@ -683,13 +686,21 @@ range, and a caller with no resolvable identity at all is an error.
 its own subtree and nothing above it.
 ";
 
-pub(crate) const WORKER_OPEN_HELP: &str = r"mx worker open — attach to the worker's tmux session
+pub(crate) const WORKER_OPEN_HELP: &str = r#"mx worker open — attach to the worker's tmux session
 
 Usage:
-  mx worker open NAME
+  mx worker open NAME [--print|--json]
+
+Attaching needs a terminal and a live session, so a caller with no tty (an
+agent, a script) has nothing to attach with and tmux's own error is the only
+answer it gets. --print writes the worker's session name and tmux socket, one
+per line, so that caller can attach through its own client; --json writes
+{"name","session","socket"}. A worker whose session is gone refuses the attach:
+restart it with `mx worker restart NAME` first, which is refused for a worker
+still waiting for approval.
 
 Use `mx back` inside a worker to return to the orchestrator session.
-";
+"#;
 
 pub(crate) const WORKER_SEND_HELP: &str = r"mx worker send — type a message into a worker
 
@@ -907,7 +918,7 @@ pub(crate) const WORKER_WAIT_HELP: &str = r#"mx worker wait — wait until the w
 
 Usage:
   mx worker wait [NAME...] [--objective|-O NAME] [--parent NAME]
-                 [--idle|--no-idle] [--timeout|-t SECS]
+                 [--idle|--no-idle] [--json] [--timeout|-t SECS]
 
 Waits for the named workers (all workers when none are named). A worker counts
 as finished when its status is done/error/killed. With --idle, six seconds of
@@ -922,6 +933,8 @@ to 1..120.
   --parent NAME          wait for the direct children of that worker; an empty
                          string waits for the root workers
   --idle / --no-idle     allow or forbid the six-second idle rule
+  --json                 print {"report","timed_out","disappeared"} instead of
+                         the prose report; the exit code is unchanged
   --timeout, -t SECS     give up after SECS seconds
 
 Every explicit scope — named workers, --objective or --parent — starts with

@@ -107,7 +107,7 @@ fn cmd_lock_acquire(root: &Path, args: &[String]) -> Result<i32, String> {
     // (a human who can Ctrl-C) keeps the park-until-killed behaviour.
     if command.is_empty() && ttl.is_none() && !std::io::stdout().is_terminal() {
         return Err(
-            "mx lock acquire needs --ttl D or -- CMD in a non-interactive shell: without one it would park holding the token with no terminal to stop it from"
+            "mx lock acquire needs --ttl D or -- CMD in a non-interactive shell: without one it would park holding the token forever, with no terminal to kill it from"
                 .to_string(),
         );
     }

@@ -62,6 +62,18 @@ mod worker;
 
 use std::env;
 
+/// Whether a panic payload is the `println!`/`eprintln!` "Broken pipe" the
+/// standard library raises when stdout's reader has gone away. Read as a
+/// payload and not as a panic type: std has no dedicated type for it.
+fn panic_mentions_broken_pipe(payload: &(dyn std::any::Any + Send)) -> bool {
+    payload
+        .downcast_ref::<&str>()
+        .is_some_and(|msg| msg.contains("Broken pipe"))
+        || payload
+            .downcast_ref::<String>()
+            .is_some_and(|msg| msg.contains("Broken pipe"))
+}
+
 fn main() {
     let started = std::time::Instant::now();
     // args_os, not args: a path or worker name carrying non-UTF8 bytes makes
@@ -78,9 +90,23 @@ fn main() {
     // long-lived cross-project file and must not persist pasted tasks or
     // secrets that happened to ride in argv.
     log::history("call", &log::redact_argv(&args));
-    let (code, err) = match cli::run(&args) {
-        Ok(code) => (code, None),
-        Err(err) => (1, Some(err)),
+    // A reader that closes the pipe is not an mx failure: `mx log | head` used
+    // to die with "failed printing to stdout: Broken pipe" and exit 101, from
+    // every report command, because Rust turns EPIPE into a panic. Silence the
+    // hook for that one payload and map it to a clean exit below; every other
+    // panic keeps the default hook and the normal failure path.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !panic_mentions_broken_pipe(info.payload()) {
+            default_hook(info);
+        }
+    }));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cli::run(&args)));
+    let (code, err) = match outcome {
+        Ok(Ok(code)) => (code, None),
+        Ok(Err(err)) => (1, Some(err)),
+        Err(payload) if panic_mentions_broken_pipe(payload.as_ref()) => (0, None),
+        Err(payload) => std::panic::resume_unwind(payload),
     };
     if let Some(err) = err {
         // The error can embed a worker name, a session, a socket or a file

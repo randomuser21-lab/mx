@@ -106,6 +106,10 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
         "list" | "ls" => {
             let mut json = false;
             let mut limit: Option<usize> = None;
+            // The box is machine-wide and every entry records the project it
+            // was filed from, but nothing could select on it: cleaning up the
+            // reports of one project meant reading the JSON by hand.
+            let mut project: Option<String> = None;
             let mut cursor = ArgCursor::new(tail);
             while let Some(arg) = cursor.next() {
                 match arg {
@@ -129,16 +133,26 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                         }
                         limit = Some(parsed);
                     }
+                    // Not `--root`: that is a global option (the project root), stripped
+                    // before dispatch, so a filter with that name never ran.
+                    "--project" => {
+                        let value = cursor
+                            .flag_value("mx feedback list --project needs a directory")?;
+                        project = Some(value.clone());
+                    }
                     other => {
                         return Err(unknown_option(
                             "feedback list",
                             other,
-                            "mx feedback list [--json] [--limit N]",
+                            "mx feedback list [--json] [--limit N] [--project DIR]",
                         ));
                     }
                 }
             }
             let mut entries = crate::feedback::read(&crate::feedback::path());
+            if let Some(root) = project.as_deref() {
+                entries.retain(|entry| entry_root_matches(&entry.root, root));
+            }
             if let Some(limit) = limit {
                 if entries.len() > limit {
                     let from = entries.len() - limit;
@@ -191,7 +205,20 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
     }
 }
 
-/// `mx feedback prune [--before DATE] [--worker NAME] [--dry-run] [--json]`.
+/// Two project roots name the same project when they resolve to the same
+/// directory. An entry stores the root the filing process saw, so `/tmp/x`,
+/// `/tmp/x/` and a relative spelling of the same directory are one project; a
+/// string compare would report "no report from that project" about its own
+/// reports.
+fn entry_root_matches(entry_root: &str, wanted: &str) -> bool {
+    let norm = |path: &str| {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| std::path::PathBuf::from(path.trim_end_matches('/')))
+    };
+    norm(entry_root) == norm(wanted)
+}
+
+/// `mx feedback prune [--before DATE] [--worker NAME] [--project DIR] [--dry-run] [--json]`.
 ///
 /// The box is append-only by design and machine-wide, so it only grows: a
 /// report that has been dealt with has no way out except a hand-edited file.
@@ -207,6 +234,7 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
 fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
     let mut before: Option<u64> = None;
     let mut worker: Option<String> = None;
+    let mut project: Option<String> = None;
     let mut dry_run = false;
     let mut json = false;
     let mut cursor = ArgCursor::new(tail);
@@ -228,6 +256,11 @@ fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
                         .clone(),
                 );
             }
+            "--project" => {
+                let value = cursor
+                    .flag_value("mx feedback prune --project needs a directory")?;
+                project = Some(value.clone());
+            }
             "--dry-run" => {
                 dry_run = true;
             }
@@ -238,21 +271,35 @@ fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
                 return Err(unknown_option(
                     "feedback prune",
                     other,
-                    "usage: mx feedback prune (--before DATE | --worker NAME) [--dry-run] [--json]",
+                    "usage: mx feedback prune (--before DATE | --worker NAME | --project DIR) [--dry-run] [--json]",
                 ));
             }
         }
     }
-    if before.is_none() && worker.is_none() {
-        return Err("mx feedback prune needs --before DATE or --worker NAME".to_string());
+    if before.is_none() && worker.is_none() && project.is_none() {
+        return Err(
+            "mx feedback prune needs --before DATE, --worker NAME or --project DIR".to_string(),
+        );
+    }
+    // `--worker ""` is a filter, and it matches every report an orchestrator
+    // filed (their worker field is empty), so it emptied the whole box through
+    // the one path that refuses "no filter". An empty name is not a name.
+    if worker.as_deref().is_some_and(|name| name.trim().is_empty()) {
+        return Err(
+            "mx feedback prune --worker needs a name: an empty name matches every report filed from a shell, which would empty the box; use --before DATE to prune by age"
+                .to_string(),
+        );
     }
     // The predicate is the drop set, so two filters narrow each other: a
     // report survives when it fails either one.
-    let doomed = |entry: &crate::feedback::Entry| match (before, worker.as_deref()) {
-        (Some(limit), Some(name)) => entry.ts < limit && entry.worker == name,
-        (Some(limit), None) => entry.ts < limit,
-        (None, Some(name)) => entry.worker == name,
-        (None, None) => false,
+    let doomed = |entry: &crate::feedback::Entry| {
+        before.is_none_or(|limit| entry.ts < limit)
+            && worker
+                .as_deref()
+                .is_none_or(|name| entry.worker == name)
+            && project
+                .as_deref()
+                .is_none_or(|root| entry_root_matches(&entry.root, root))
     };
     let file = crate::feedback::path();
     if dry_run {

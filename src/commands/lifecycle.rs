@@ -38,11 +38,49 @@ pub(crate) fn cmd_restore(root: &Path, cfg: &Config) -> Result<i32, String> {
     Ok(0)
 }
 pub(crate) fn cmd_open(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
-    if args.len() > 1 {
-        return Err("mx open takes a single worker name".to_string());
+    let mut name: Option<&str> = None;
+    let mut json = false;
+    let mut print = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            // An agent has no terminal to attach: `open` failed with tmux's
+            // own error and printed nothing usable. The record already carries
+            // the session and the socket, so the scriptable form answers with
+            // them instead of attaching.
+            "--print" => print = true,
+            other if other.starts_with('-') && other.len() > 1 => {
+                return Err(format!(
+                    "unknown option `{}`\n\n  usage: mx worker open NAME [--print|--json]",
+                    util::display_safe(other, false)
+                ))
+            }
+            other => {
+                if name.is_some() {
+                    return Err("mx open takes a single worker name".to_string());
+                }
+                name = Some(other);
+            }
+        }
     }
-    let name = args.first().ok_or("mx open needs a worker name")?;
+    let name = name.ok_or("mx open needs a worker name")?;
     let agent = find_agent(root, name)?;
+    if json || print {
+        if json {
+            println!(
+                "{{\"name\":{},\"session\":{},\"socket\":{}}}",
+                registry::json_string(&agent.name),
+                registry::json_string(&agent.session),
+                registry::json_string(&agent.socket)
+            );
+        } else {
+            println!("{}", util::display_safe(&agent.session, false));
+            if !agent.socket.is_empty() {
+                println!("{}", util::display_safe(&agent.socket, false));
+            }
+        }
+        return Ok(0);
+    }
     let cfg = Config::load(root)?;
     enter_agent(&agent, &cfg, tmux)
 }
@@ -100,6 +138,10 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut objective = String::new();
     let mut parent = None;
     let mut idle_settle = None;
+    // The structured verdict `worker::wait` already carries, for a script:
+    // the text report is the human contract, and a caller that wants to branch
+    // on "timed out" or "disappeared" had to parse it.
+    let mut json = false;
     let mut listed: Option<Vec<crate::registry::Worker>> = None;
     let mut i = 0;
     while i < args.len() {
@@ -135,9 +177,13 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
                 idle_settle = Some(false);
                 i += 1;
             }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
             other if other.starts_with('-') && !named_in(&mut listed, root, &args[i]) => {
                 return Err(format!(
-                    "unknown wait option `{}`\n\n  usage: mx worker wait [NAME...] [--objective NAME] [--parent NAME]\n     [--idle|--no-idle] [--timeout SEC]",
+                    "unknown wait option `{}`\n\n  usage: mx worker wait [NAME...] [--objective NAME] [--parent NAME]\n     [--idle|--no-idle] [--json] [--timeout SEC]",
                     util::display_safe(other, false)
                 ));
             }
@@ -165,7 +211,25 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
         },
     )?;
     // The report names workers and their statuses, both read from records.
-    println!("{}", util::display_safe(&outcome.report, false));
+    if json {
+        // Only what the outcome actually carries: the counts live in the
+        // report string, and re-deriving them here would be a second parser of
+        // the same text. A consumer that wants per-worker statuses reads
+        // `mx worker list --json`.
+        let disappeared: Vec<String> = outcome
+            .disappeared
+            .iter()
+            .map(|name| registry::json_string(name))
+            .collect();
+        println!(
+            "{{\"report\":{},\"timed_out\":{},\"disappeared\":[{}]}}",
+            registry::json_string(&outcome.report),
+            outcome.timed_out,
+            disappeared.join(",")
+        );
+    } else {
+        println!("{}", util::display_safe(&outcome.report, false));
+    }
     // CLI-04 exit codes for `wait`, read off the structured outcome
     // `worker::wait` produces: 0 when the wait completed -- every selected
     // worker finished, or the wait ended early under the caller's own

@@ -526,7 +526,7 @@ fn prune_refuses_an_unfiltered_or_a_bad_prune() {
     let (ok, _, err) = p.run_env(&["feedback", "prune"], &env);
     assert!(!ok);
     assert!(
-        err.contains("needs --before DATE or --worker NAME"),
+        err.contains("needs --before DATE, --worker NAME or --project DIR"),
         "{err}"
     );
 
@@ -640,4 +640,70 @@ fn a_worker_cannot_read_the_feedback_box() {
     // Reporting stays open to that same worker.
     let (ok, _, err) = p.run_env(&["feedback", "report", "--feedback", "still a bug"], &env);
     assert!(ok, "{err}");
+}
+
+/// `--worker ""` is a filter that matches every report filed from a shell, so it
+/// emptied the whole box through the one path that refuses "no filter". An empty
+/// name is not a name.
+#[test]
+fn prune_refuses_an_empty_worker_name() {
+    let p = Project::new("feedback-prune-empty-worker");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    fs::write(&file, format!("{}\n", feedback_line(NOV_21, "", "keep me"))).unwrap();
+    let (ok, _, err) = p.run_env(&["feedback", "prune", "--worker", ""], &env);
+    assert!(!ok, "an empty name must not prune");
+    assert!(err.contains("--worker needs a name"), "{err}");
+    let kept = fs::read_to_string(&file).unwrap();
+    assert!(kept.contains("keep me"), "the box was emptied: {kept}");
+}
+
+/// The box is machine-wide and every entry records the project it came from;
+/// `--root` is how one project's reports get selected (and pruned).
+#[test]
+fn feedback_selects_one_projects_reports() {
+    let p = Project::new("feedback-root");
+    write_config(&p.dir);
+    let file = p.dir.join("feedback.jsonl");
+    let env = [("MX_FEEDBACK_FILE", file.to_str().unwrap())];
+    let other = p.dir.join("other-project");
+    fs::create_dir_all(&other).unwrap();
+    let with_root = |worker: &str, text: &str, root: &str| {
+        format!(
+            "{{\"ts\":{NOV_21},\"worker\":{},\"parent\":\"lead\",\"root\":{},\"session\":{},\"harness\":\"omp\",\"feedback\":{},\"context\":\"\"}}",
+            json_lit(worker),
+            json_lit(root),
+            json_lit(&format!("mx-{worker}")),
+            json_lit(text)
+        )
+    };
+    fs::write(
+        &file,
+        format!(
+            "{}\n{}\n",
+            with_root("a", "from here", p.dir.to_str().unwrap()),
+            with_root("b", "from elsewhere", other.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+
+    let here = p.dir.to_str().unwrap();
+    let (ok, out, err) = p.run_env(&["feedback", "list", "--project", here], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("from here"), "{out}");
+    assert!(!out.contains("from elsewhere"), "{out}");
+
+    let (ok, out, err) = p.run_env(
+        &[
+            "feedback",
+            "prune",
+            "--project",
+            other.to_str().unwrap(),
+            "--dry-run",
+        ],
+        &env,
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("would prune 1 of 2"), "{out}");
 }

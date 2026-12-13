@@ -27,11 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::parse::slug;
 
 pub(super) fn lock_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
-    let slug = slug(name);
-    if slug.is_empty() {
-        return Err("lock needs a name".to_string());
-    }
-    let dir = project_state_dir(root).join("locks").join(&slug);
+    let dir = lock_dir_path(root, name)?;
     fs::create_dir_all(&dir).map_err(|e| {
         format!(
             "cannot create {}: {}",
@@ -40,6 +36,18 @@ pub(super) fn lock_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
         )
     })?;
     Ok(dir)
+}
+
+/// Where this lock's directory would be, without creating it. A reader asks
+/// the question "does this lock exist" before a writer answers it by mkdir: a
+/// status read that created the directory it then reported as empty made a typo
+/// read exactly like an idle lock.
+pub(super) fn lock_dir_path(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let slug = slug(name);
+    if slug.is_empty() {
+        return Err("lock needs a name".to_string());
+    }
+    Ok(project_state_dir(root).join("locks").join(&slug))
 }
 
 pub(super) fn pid_alive(pid: u32) -> bool {

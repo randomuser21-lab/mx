@@ -245,9 +245,11 @@ fn acquire_without_ttl_or_command_is_refused_in_a_non_tty() {
     assert!(!ok, "an unbounded non-TTY acquire must be refused");
     assert!(err.contains("--ttl"), "{err}");
     assert!(err.contains("-- CMD"), "{err}");
-    let (ok, out, err) = p.run(&["lock", "status", "build"]);
-    assert!(ok, "{err}");
-    assert!(out.contains("0 held"), "no token was taken: {out}");
+    // A refusal leaves no lock behind, and `status` says so instead of
+    // creating the directory it reports on: a typo used to read as `0 held`.
+    let (ok, _, err) = p.run(&["lock", "status", "build"]);
+    assert!(!ok, "a lock nobody took has no status");
+    assert!(err.contains("no such lock `build`"), "{err}");
 }
 
 /// CLI-02: a bare `mx lock` prints its help at exit 0, like objective and

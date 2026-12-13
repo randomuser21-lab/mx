@@ -172,6 +172,13 @@ impl Builtin {
         self.spec.name == "codex"
     }
 
+    /// True for Claude Code, which reads `CLAUDE.md` instead of `AGENTS.md`.
+    /// The driver decides the file name at install time; this predicate is what
+    /// `mx doctor` uses to ask about the same file without installing.
+    pub(crate) fn is_claude(self) -> bool {
+        self.spec.name == "claude"
+    }
+
     /// How a worker of this harness receives its task.
     pub(crate) fn task_delivery(self) -> super::ctx::TaskDelivery {
         self.driver.task_delivery()

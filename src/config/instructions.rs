@@ -131,6 +131,29 @@ pub(crate) fn capability_cli_lines() -> Vec<String> {
     lines
 }
 
+/// The project file `mx install <harness>` writes its block into, as the
+/// registry names it. One place, so `mx doctor` asks about the file `mx install`
+/// would have written instead of guessing `AGENTS.md`.
+pub(crate) fn instructions_file_for(harness: &str) -> &'static str {
+    // The file name lives in each driver's `install`; this mirrors the one
+    // built-in that does not use AGENTS.md, and a harness mx does not ship (a
+    // custom one) gets the default file.
+    if crate::harness::from_name(harness).is_claude() {
+        "CLAUDE.md"
+    } else {
+        "AGENTS.md"
+    }
+}
+
+/// Whether the project carries mx's block for that harness. Read-only: doctor
+/// only reports it.
+pub(crate) fn has_instructions_block(root: &Path, harness: &str) -> bool {
+    let path = root.join(instructions_file_for(harness));
+    std::fs::read_to_string(path)
+        .map(|text| text.contains(INSTRUCTIONS_BEGIN))
+        .unwrap_or(false)
+}
+
 pub(crate) fn instructions_text() -> String {
     let mut out = String::new();
     out.push_str(INSTRUCTIONS_BEGIN);

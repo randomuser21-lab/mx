@@ -140,6 +140,17 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
             );
         }
     }
+    // The block `mx install` writes is what a worker reads when its harness has
+    // no argv brief channel (OMP) and the rule a user edits on disk. A project
+    // that never installed still works, so this is a warning with the exact
+    // command that fixes it, not a failure.
+    if !crate::config::instructions::has_instructions_block(root, &cfg.general.default_harness) {
+        println!(
+            "warning     install   no {} block for the default harness; run `mx install {}`",
+            "<!-- mx:begin -->",
+            util::display_safe(&cfg.general.default_harness, false)
+        );
+    }
     let state = project_state_dir(root);
     println!(
         "state       {}",

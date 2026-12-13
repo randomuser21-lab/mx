@@ -116,6 +116,25 @@ pub(crate) fn cmd_spawn(
     let name = name.unwrap_or_else(worker::generate_name);
     let harness = harness.unwrap_or_else(|| cfg.general.default_harness.clone());
     let dir = dir.map(PathBuf::from);
+    let pending = approve.unwrap_or(cfg.general.default_approve);
+    // A deadline only means anything while a request is pending, so without
+    // one the flag used to be parsed, stored and never read again: a caller
+    // that asked for an expiry got a worker that can never expire. Refuse the
+    // contradiction instead of dropping it.
+    if approve_timeout.is_some() && !pending {
+        return Err(
+            "--approve-timeout only applies to a spawn that waits for approval: pass --approve (or set general.default_approve = true)"
+                .to_string(),
+        );
+    }
+    // An explicit `0` means "never expire", which is what the config page
+    // documents for general.approve_timeout_secs; leaving the flag out keeps
+    // meaning "use the config value", so the two are not the same request.
+    let approve_timeout_secs = match approve_timeout {
+        Some(0) => u64::MAX,
+        Some(secs) => secs,
+        None => 0,
+    };
     let spawned = worker::spawn(
         root,
         cfg,
@@ -134,8 +153,8 @@ pub(crate) fn cmd_spawn(
             objective,
             model,
             memory_mb: None,
-            pending: approve.unwrap_or(cfg.general.default_approve),
-            approve_timeout_secs: approve_timeout.unwrap_or(0),
+            pending,
+            approve_timeout_secs,
         },
     )?;
     for warning in &spawned.warnings {
@@ -408,8 +427,26 @@ pub(crate) fn cmd_spawn_team(
         }
     }
     if open {
-        if let Some(first) = team.created.first() {
-            enter_agent(&first.agent, cfg, tmux)?;
+        // Only a started member has a session to enter. Under
+        // general.default_approve every member is pending, and the old
+        // unconditional attach failed on a session that does not exist yet,
+        // suggesting `restart` — which `restart` itself refuses for a pending
+        // worker. Say what happened instead of failing the whole batch.
+        match team
+            .created
+            .iter()
+            .find(|s| &*s.agent.status != "pending")
+        {
+            Some(first) => {
+                enter_agent(&first.agent, cfg, tmux)?;
+            }
+            None if !team.created.is_empty() => {
+                log::warning(
+                    "spawn-team",
+                    "no session to open: every member is pending approval; attach after `mx worker approve NAME`",
+                );
+            }
+            None => {}
         }
     }
     // A deferred member is a partial team, not a success: the caller asked for
