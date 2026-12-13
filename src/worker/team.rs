@@ -2,9 +2,9 @@ use super::{Spawned, SpawnRequest};
 use std::path::PathBuf;
 
 /// Fields a `spawn-team` member may carry (`workers[i]` in the spec). The
-/// top-level entry in [`SPAWN_TEAM_ARGS`] is the other half of the schema;
-/// `team_spec_from_json` reads both lists from here so the two levels cannot
-/// drift apart.
+/// top-level keys live in [`SPAWN_TEAM_ARGS`]; `team_spec_from_json` refuses
+/// anything outside either list, so an unknown key is reported at the level
+/// that carries it instead of vanishing.
 const SPAWN_TEAM_MEMBER_ARGS: &[&str] = &["name", "task", "harness", "model", "memory_mb"];
 
 /// The fields a `spawn-team` specification may carry at the top level.
@@ -140,15 +140,19 @@ pub(crate) struct StreamBudget {
 }
 
 impl StreamBudget {
-    /// Read the optional budget fields out of a spec object. Absent, null and
-    /// zero all mean "no budget": a zero limit would deadlock the stream, and
-    /// a caller that writes one means "unset".
+    /// Read the optional budget fields out of a spec object. Absent, null,
+    /// zero and any other non-positive number mean "no budget": a zero limit
+    /// would deadlock the stream, and a caller that writes one means "unset".
+    /// A present value that is not a number at all is refused: a
+    /// `"max_in_flight": "4"` read as "unset" silently starts the whole team,
+    /// which is exactly the cap the caller asked for.
     fn from_json(object: &[(String, crate::registry::Json)]) -> Result<Self, String> {
         let field = |key: &str| object.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         let number = |key: &str| -> Result<Option<u64>, String> {
             match field(key) {
                 None | Some(crate::registry::Json::Null) => Ok(None),
-                Some(value) => Ok(value.as_u64().filter(|n| *n > 0)),
+                Some(crate::registry::Json::Number(raw)) => Ok(raw.parse().ok().filter(|n| *n > 0)),
+                Some(_) => Err(format!("`{key}` must be a positive integer")),
             }
         };
         Ok(StreamBudget {
@@ -293,9 +297,10 @@ impl TeamSpec {
     }
 }
 
-/// Read a team specification from the JSON shape both surfaces accept:
-/// `{"objective":…,"directory":…,"workers":[…]}`
-/// where each worker is `{"name":…,"task":…,"harness":…}`.
+/// Read a team specification from the JSON shape `mx worker spawn-team`
+/// accepts: `{"objective":…,"directory":…,"harness":…,"max_in_flight":…,
+/// "memory_budget_mb":…,"stream_timeout_secs":…,"workers":[…]}` where each
+/// worker is `{"name":…,"task":…,"harness":…,"model":…,"memory_mb":…}`.
 /// Unknown fields are refused at both levels — a member error names
 /// `workers[i].field` — because this parser backs the CLI `spawn-team --file`
 /// surface, where a typo would otherwise vanish.
@@ -392,6 +397,37 @@ mod tests {
                 settle_secs: 0,
             },
         )
+    }
+
+    /// A budget field of the wrong type is a typo in the spec, not "unset":
+    /// reading `"max_in_flight": "4"` as no cap starts every member at once.
+    #[test]
+    fn a_budget_of_the_wrong_type_is_refused_not_ignored() {
+        let spec = |key: &str, value: crate::registry::Json| {
+            vec![("workers".to_string(), crate::registry::Json::Array(Vec::new()))]
+                .into_iter()
+                .chain(std::iter::once((key.to_string(), value)))
+                .collect::<Vec<_>>()
+        };
+        for key in ["max_in_flight", "memory_budget_mb", "stream_timeout_secs"] {
+            let err = StreamBudget::from_json(&spec(key, crate::registry::Json::String("4".into())))
+                .expect_err("a string budget must be refused");
+            assert!(err.contains(key), "the error must name the field: {err}");
+        }
+        // A number is still read, and zero stays "unset" (a zero cap would
+        // deadlock the stream).
+        let ok = StreamBudget::from_json(&spec(
+            "max_in_flight",
+            crate::registry::Json::Number("4".into()),
+        ))
+        .expect("a number is valid");
+        assert_eq!(ok.max_in_flight, Some(4));
+        let zero = StreamBudget::from_json(&spec(
+            "max_in_flight",
+            crate::registry::Json::Number("0".into()),
+        ))
+        .expect("zero is not a type error");
+        assert_eq!(zero.max_in_flight, None);
     }
 
     #[test]

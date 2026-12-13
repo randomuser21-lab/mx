@@ -103,7 +103,7 @@ pub(crate) fn spawn_team(
     }
     if requests.len() > MAX_TEAM {
         return Err(format!(
-            "a team is at most {MAX_TEAM} workers; split it or spawn the rest with spawn_worker"
+            "a team is at most {MAX_TEAM} workers; split it or spawn the rest with `mx worker spawn`"
         ));
     }
     for (i, request) in requests.iter().enumerate() {
