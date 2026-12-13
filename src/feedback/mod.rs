@@ -1,7 +1,7 @@
 //! The machine-wide feedback box.
 //!
-//! An agent that hits a bug, a missing capability or a confusing message calls
-//! `report_feedback`. The report lands in one append-only JSONL file on the
+//! An agent that hits a bug, a missing capability or a confusing message runs
+//! `mx feedback`. The report lands in one append-only JSONL file on the
 //! machine, not in a project: feedback from every worker of every project is
 //! collected in the same place, so it survives a worktree being removed and is
 //! readable long after the session that produced it is gone.
