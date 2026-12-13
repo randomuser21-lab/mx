@@ -84,28 +84,16 @@ Fixed since the audits:
 - **surface §7 (read boundary)**: documented and pinned from both sides —
   `worker list` is the project-wide view, `worker children` the scoped one.
 
-Open, in the order the audits recommend:
+Nothing from the five reports is open. What remains is deliberate:
 
-- **commands §6: the parser↔table pin**, without the dry-run seam it wanted.
-  Two in-crate tests close the loop the audit described: every flag a page's
-  synopsis advertises is declared in `Verb.flags` (the synopsis is a subset of
-  the parser's contract, per verb, not per page — several verbs share one page),
-  and every declared flag is read by the `--help` scanner with a value. In the
-  other direction, `tests/surface.rs` reads the `mx --help` index, walks all 51
-  advertised verbs and asserts each refuses an unknown flag by name. That last
-  one found a real hole: `mx worker send --json x` read `--json` as the worker
-  name and answered "needs a message"; it now names the option and `--` is the
-  documented escape.
-
-Nothing from the five reports is open.
-2. `state` C6 (`remove_cursor` without the pair lock). **Deliberately not
-   fixed**: every caller already holds the registry lock, and the reader takes
-   the pair lock first, so adding it here would invert the documented order and
-   deadlock. The real fix is behavioural — stop deleting cursors on `forget` and
-   seed them at EOF instead — which changes what `kill --forget` leaves behind.
-3. `commands` §6: a test that every `Verb.flags` entry is accepted by the
-   parser and that an unknown flag is refused.
-4. `harness` F2–F5 (F1, the per-worker file purge hook, is done).
+- **`state` C6** (`remove_cursor` without the pair lock). **Not fixed on
+  purpose**: every caller already holds the registry lock and the reader takes
+  the pair lock first, so adding one here inverts the documented order and
+  deadlocks. The behavioural fix — stop deleting cursors on `forget` and seed
+  them at EOF instead — was taken instead.
+- **`harness` F2–F5** are improvements, not defects: F1 (the per-worker file
+  purge as a driver hook) is done, and the rest are about the cost of adding a
+  tenth harness rather than about anything being wrong today.
 
 ## Caveat
 
