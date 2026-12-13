@@ -1,6 +1,6 @@
 # Architecture
 
-mx is a dependency-free Rust binary (~52.5k lines across `src/`, plus a ~16.1k-line
+mx is a dependency-free Rust binary (~50.3k lines across `src/`, plus a ~12.3k-line
 integration suite) that starts and supervises coding harnesses in tmux and
 renders a dashboard above them. This page is the map: read the flow, then only
 the module your task names. You should not need to read a source file end to
@@ -417,12 +417,21 @@ the previous dashboard produced no frame at all within 6 s.
   a word boundary so a custom harness named `company` never inherits OMP
   behaviour. Identity is the `&'static Builtin` itself — there is no enum to keep
   in sync, so adding/removing a harness is one file plus one `BUILTINS` line.
-  The argv order is fixed: harness command and args, spawn-plan args,
-  brief args, prompt (or `resume_args`, which replace the prompt).
+  The argv order is fixed: harness command, its `args`, the `model_args` (only
+  when `--model` is given), the driver's spawn-plan args (`--profile` for Codex,
+  `--session-dir` for OMP and Unharnessed), the `brief_args`, then the prompt —
+  or, on a resume, `resume_args` in the prompt's place (a driver whose resume
+  lives in the spawn plan says so through `continues_conversation` instead).
+  `kill --forget` removes the conversation directory a driver reports through
+  `session_state_dir`, so it is not a per-harness special case.
 - **No machine-specific absolute paths in tracked files.** Use `MX_BIN`,
   `<lab-dir>`, or a sentinel such as `__MX_BIN__`.
-- **OMP receives the brief only through `MX_BRIEF`**; `brief_args` stays `[]`
-  (the legacy vector is cleared at load).
+- **OMP has no argv brief channel**; `brief_args` stays `[]` (the legacy vector
+  is cleared at load). Its `--append-system-prompt` would replace
+  `.omp/APPEND_SYSTEM.md`, and mx installs no extension, so the capability text
+  reaches an OMP worker through the `<!-- mx:begin -->` block `mx install omp`
+  writes into `AGENTS.md`. `MX_BRIEF` is exported for a harness-side reader a
+  user may add; nothing in mx reads it.
 
 ## State, config, identity
 
@@ -498,10 +507,9 @@ resolves the tmux socket recorded on the worker (`socket` empty means the
 pre-migration shared server), so older sessions stay killable and restartable
 after the move to per-project servers.
 
-Tool policies (`--mx-tools all|parent-only|none|LIST`) are documented by the
-CLI: `mx worker spawn --help`. A worker can narrow a child's policy but never
-widen it. A worker that cannot write its own record reports through a status
-channel, which the host merges into the record.
+A worker that cannot write its own record reports through a status channel,
+which the host merges into the record. There is no tool policy and no
+`--mx-tools`: the control surface is the CLI (see `docs/agent-tools.md`).
 
 ## Testing
 

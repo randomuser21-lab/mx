@@ -767,8 +767,7 @@ refused as in the inbox: --since with --all, a name with --all, and --since
 with --reset.
 
 A failed send writes nothing: the log records deliveries, not intents. When run
-inside a worker, it is gated like read_worker (the `messages` arm of the
-CLI gate).
+inside a worker, the read is scoped to that worker's own subtree.
 "#;
 
 pub(crate) const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — send one message to every live worker of a scope
@@ -840,9 +839,9 @@ Usage:
 Appends one line to the worker's outbox
 (<dir>/sandbox/<name>/OUTBOX.jsonl) and sets the status: `--ok` (the default)
 sets `done`, `--fail` (or its alias `--error`) sets `error`. The parent reads it with
-`mx worker inbox NAME` (or the `read_worker` tool with `inbox: true`), whose
-cursor is per reader and at-least-once: a crash between delivery and commit
-replays a line for the same reader instead of losing it.
+`mx worker inbox NAME`, whose cursor is per reader and at-least-once: a crash
+between delivery and commit replays a line for the same reader instead of
+losing it.
 
 A long write-up belongs in a file: pass its path with --artifact (repeatable) so the
 line stays a short record your parent can read in one go.

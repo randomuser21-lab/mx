@@ -504,14 +504,15 @@ parent is and how to finish; harnesses differ in where it can go.
 | `codex` | `-c developer_instructions={brief}` | positional prompt |
 | `opencode` | `--prompt` (brief, then the task) | same argument |
 | `freebuff`, `freepi` | typed into the pane with the task | typed into the pane once it has painted |
-| `omp` | exported as `MX_BRIEF` only | positional prompt |
+| `omp` | the `<!-- mx:begin -->` block in `AGENTS.md` (`MX_BRIEF` is exported but nothing in mx reads it) | positional prompt |
 
 A harness whose CLI refuses a positional prompt (`freebuff`, `freepi`) gets the
 brief and the task typed into the pane after it paints, through the same locked
 path `mx worker send` uses; a typed task never reaching the pane is a failed
 spawn, reported as an error and not a success. For those harnesses, and for
 `omp`, the `<!-- mx:begin -->` block `mx install` writes into the project
-instructions file is the channel a restarted session also reads.
+instructions file is the channel a restarted session also reads; for `omp` it is
+the only brief channel mx has, because it installs no extension into `.omp/`.
 
 ## Who the caller is
 

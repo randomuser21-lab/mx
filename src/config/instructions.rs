@@ -4,9 +4,10 @@
 //! A worker is steered through the mx CLI alone, so this text describes the
 //! verbs (`mx worker spawn|list|wait|inbox|submit-result`) and nothing else:
 //! there is no tool list, no server and no allowlist to advertise. The system
-//! brief ([`crate::config::brief`]), the project context file and `mx init`'s
-//! orchestrator notes all render the functions here, so the three cannot
-//! contradict each other.
+//! brief ([`crate::config::brief`]) and the project context file both render the
+//! functions here, so those two cannot contradict each other. `mx init`'s
+//! orchestrator notes are prose of their own: they are written once and never
+//! regenerated, so an install cannot keep them in step with this file.
 use std::path::{Path, PathBuf};
 
 use crate::util::{atomic_write, display_safe};
@@ -34,11 +35,16 @@ pub(crate) fn capability_rule_lines() -> Vec<String> {
     ]
 }
 
-/// Width the harness list wraps at. The other bullets in this block sit within
-/// 69–74 columns; wrapping the list here keeps it in the same measure and, with
-/// the built-ins the registry ships today, breaks after `or` as the hand-written
-/// line did.
+/// Width the harness list wraps at. Wrapping the list here keeps it in the same
+/// measure as the other bullets and, with the built-ins the registry ships
+/// today, breaks after `or` as the hand-written line did.
 const CLI_LINE_WIDTH: usize = 68;
+
+/// Hard ceiling for every rendered line of the block, continuation lines
+/// included. The bullets measure 69–77 columns today; the test pins the ceiling
+/// so a longer verb or a reformatted sentence cannot widen the block silently.
+#[cfg(test)]
+const BLOCK_MAX_WIDTH: usize = 80;
 
 /// `- HARNESS is <registry>; NAME is a short role name.`, wrapped at
 /// [`CLI_LINE_WIDTH`] with a two-space continuation indent.
@@ -108,10 +114,10 @@ pub(crate) fn capability_cli_lines() -> Vec<String> {
         command("worker wait"),
     ));
     lines.push(format!(
-        "  a worker finishes with `{} --summary ...`, and you read the line",
+        "  a worker finishes with `{} --summary ...` and you",
         command("worker submit-result"),
     ));
-    lines.push(format!("  with `{} NAME`.", command("worker inbox")));
+    lines.push(format!("  read the line with `{} NAME`.", command("worker inbox")));
     lines.push("- mx documents itself: `mx worker spawn --help` and".to_string());
     lines.push("  `mx worker --help` print the exact options, so read them before".to_string());
     lines.push("  working around a missing feature.".to_string());
