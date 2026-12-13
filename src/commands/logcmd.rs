@@ -74,8 +74,20 @@ fn dump_log(path: &Path, args: &[String], label: &str) -> Result<i32, String> {
         return Ok(0);
     }
     // A project that never hit a problem has no file yet; that is not an
-    // error, it is the answer.
-    let entries = log::read_tail(path, lines).unwrap_or_default();
+    // error, it is the answer. Every other read failure is not: swallowing it
+    // printed `(empty)` at exit 0 for a log mx could not open (EACCES, EISDIR),
+    // which reads as "nothing to see" about a file nobody looked at.
+    let entries = match log::read_tail(path, lines) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(format!(
+                "cannot read {}: {}",
+                util::display_safe(&path.display().to_string(), false),
+                util::display_safe(&e.to_string(), false)
+            ))
+        }
+    };
     if json {
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
