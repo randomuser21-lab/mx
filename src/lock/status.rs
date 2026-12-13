@@ -58,7 +58,7 @@ pub(crate) fn status(root: &Path, name: &str) -> Result<Status, String> {
             age_secs: age_secs(&path),
         });
     }
-    let waiting = tickets(&dir)
+    let waiting = tickets(&dir)?
         .into_iter()
         .filter(|(_, pid, _)| pid_alive(*pid))
         .map(|(seq, pid, path)| Waiter {

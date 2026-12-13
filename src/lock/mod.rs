@@ -8,8 +8,10 @@
 //!
 //! A token lives as long as the process that took it: `mx lock acquire` parks
 //! until it is killed, until `--ttl` expires, or until the command after `--`
-//! finishes. `release` is the explicit form, for a caller that holds the token
-//! in the same process.
+//! finishes. `release` is the cleanup form: only the kernel can hand a live
+//! slot back, so releasing a token whose owner is still running is refused, and
+//! releasing one whose owner is gone clears the queue entry and the presentation
+//! file that owner could not remove itself.
 
 mod acquire;
 mod parse;
@@ -58,11 +60,16 @@ impl Drop for Token {
         // outermost guard for a slot owns a descriptor; the reentrant ones just
         // decrement the depth, so the slot is released once, by the guard that
         // took it.
+        // Remove *this* slot, not the top of the stack: a thread holding slot 0
+        // and slot 1 that drops the token of slot 0 first would otherwise pop
+        // the entry for slot 1 and believe a slot it still flocks is free.
         if let Some(key) = self.key.take() {
             HELD.with(|held| {
                 let mut held = held.borrow_mut();
                 if let Some(stack) = held.get_mut(&key) {
-                    stack.pop();
+                    if let Some(at) = stack.iter().rposition(|slot| *slot == self.slot) {
+                        stack.remove(at);
+                    }
                     if stack.is_empty() {
                         held.remove(&key);
                     }
@@ -74,6 +81,9 @@ impl Drop for Token {
 
 impl Token {
     /// The string `mx lock release --token` takes.
+    ///
+    /// A reentrant token carries `seq` 0: it shares the outer guard's
+    /// descriptor, so it has no queue entry and nothing of its own to release.
     pub(crate) fn id(&self) -> String {
         format!("{}-{}-{}", self.slot, self.pid, self.seq)
     }
