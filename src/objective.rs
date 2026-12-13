@@ -10,7 +10,10 @@
 //! `.mx` may be read-only to a worker, so the file is readable from
 //! any worker (and the brief reproduces it in full anyway).
 
-use crate::util::{atomic_write, display_safe, ensure_dir, fnv1a, project_state_dir, slugify};
+use crate::util::{
+    atomic_write, display_safe, ensure_dir, fnv1a, project_state_dir, slug_fell_back, slugify,
+    O_NOFOLLOW, O_NONBLOCK,
+};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -45,7 +48,16 @@ pub(crate) fn dir(root: &Path) -> PathBuf {
 /// [`crate::registry::file_stem`]; the hash is over the folded slug, so the two
 /// spellings of one long name still fold together.
 pub(crate) fn slug(name: &str) -> String {
-    let full = slugify(name);
+    // `slugify` falls back to `worker` when the name has no usable character,
+    // so every non-latin objective (`日本`, `中国`) used to share one file and
+    // `--force` let one team rewrite another's goal. A name that fell back
+    // carries a short hash of the original, so distinct names stay distinct
+    // while the plain spelling of `worker` keeps its slug.
+    let full = if !name.trim().is_empty() && slug_fell_back(name) {
+        format!("worker-{:016x}", fnv1a(name))
+    } else {
+        slugify(name)
+    };
     match full.char_indices().nth(40) {
         None => full,
         Some((cut, _)) => {
@@ -68,6 +80,16 @@ pub(crate) fn write(root: &Path, slug: &str, text: &str) -> Result<PathBuf, Stri
     // exists to prevent, and a cut document reads as a complete one to every
     // worker spawned from it. Nothing is written, so a refused write leaves an
     // existing objective of the same name intact.
+    // A NUL byte cannot travel in argv (`Command::args` refuses it), and the
+    // objective text is folded into every spawn's command line and into
+    // `MX_BRIEF`: accepting one here would make every spawn from this objective
+    // fail with a tmux `InvalidInput` instead of writing the document.
+    if text.as_bytes().contains(&0) {
+        return Err(format!(
+            "objective `{}` contains a NUL byte, which cannot travel in a worker's brief",
+            display_safe(slug, false)
+        ));
+    }
     if text.len() > MAX_OBJECTIVE_BYTES {
         return Err(format!(
             "objective `{}` is {} bytes, over the {} byte limit mx can read back; \
@@ -111,19 +133,25 @@ pub(crate) fn read(root: &Path, slug: &str) -> Option<String> {
     // stays bounded rather than erroring because a file written by an older mx
     // or dropped in by hand must still reach the workers, cut, not missing.
     let path = path(root, slug);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return None;
-    };
-    if !meta.file_type().is_file() {
+    // One open with `O_NOFOLLOW`: the previous check-then-open let a symlink
+    // substituted between `symlink_metadata` and `File::open` be followed. The
+    // descriptor is then the only thing judged — regular file, bounded read —
+    // so there is no window left. `O_NONBLOCK` keeps a FIFO swapped in at the
+    // path from blocking the spawn that reads it.
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
         return None;
     }
     // Bytes, not `read_to_string`: the cap can land inside a multibyte
     // character, and a strict decode of that prefix fails outright, which
     // silently dropped the whole objective instead of one character.
     let mut bytes = Vec::new();
-    fs::File::open(&path)
-        .ok()?
-        .take(64 * 1024)
+    file.take(MAX_OBJECTIVE_BYTES as u64)
         .read_to_end(&mut bytes)
         .ok()?;
     let raw = String::from_utf8_lossy(&bytes);
@@ -148,6 +176,13 @@ pub(crate) fn list(root: &Path) -> Vec<(String, PathBuf)> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        // Only what `read` can actually serve: a symlink (or a directory named
+        // `x.md`) is refused there, so listing it here would advertise an
+        // objective that `show` denies and `spawn --objective` silently leaves
+        // empty. `read` re-checks on the open, so this filter is presentation.
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -187,6 +222,31 @@ mod tests {
         assert_eq!(slug("De-risk mx"), "de-risk-mx");
         assert_eq!(slug("de_risk/mx"), "de-risk-mx");
         assert_eq!(slug(""), "worker");
+        // A name with no usable character folds to the fallback, so it must
+        // carry its own hash: two non-latin objectives used to share
+        // `.mx/objectives/worker.md`, and `--force` let one rewrite the other.
+        assert_ne!(slug("日本"), slug("中国"));
+        assert!(slug("日本").starts_with("worker-"));
+        assert_eq!(slug("worker"), "worker");
+    }
+
+    #[test]
+    fn an_objective_carrying_a_nul_byte_is_refused() {
+        let root = temp("nul");
+        let err = write(&root, "nul", "goal: ok\0more").unwrap_err();
+        assert!(err.contains("NUL"), "{err}");
+        assert_eq!(read(&root, "nul"), None, "nothing may be written");
+    }
+
+    #[test]
+    fn a_symlinked_objective_is_not_listed() {
+        let root = crate::util::TempRoot::new("objective-list-symlink");
+        write(&root, "real", "the goal").unwrap();
+        let host = root.join("host.txt");
+        fs::write(&host, "host secret").unwrap();
+        std::os::unix::fs::symlink(&host, dir(&root).join("evil.md")).unwrap();
+        let listed: Vec<String> = list(&root).into_iter().map(|(slug, _)| slug).collect();
+        assert_eq!(listed, vec!["real".to_string()], "a symlink is not an objective");
     }
 
     #[test]
@@ -296,16 +356,27 @@ mod tests {
     #[test]
     fn a_cut_inside_a_multibyte_character_keeps_the_objective() {
         let root = temp("utf8-cut");
-        // 40k two-byte characters overflow the 64 KiB read by exactly one
-        // byte, so the cap lands inside the last `é`. Deposited directly:
-        // `write` would now refuse a document this large.
-        let text = "é".repeat(40_000);
+        // One ASCII byte then 32768 two-byte characters: the read cap (65536)
+        // lands on the *first* byte of the last `é`, so the prefix really does
+        // end mid-character and the lossy decode produces a U+FFFD to trim.
+        // The previous fixture (40k `é` = 80000 bytes, even, aligned) decoded
+        // cleanly and left the trim path untested. Deposited directly: `write`
+        // refuses a document this large.
+        let text = format!("a{}", "é".repeat(32_768));
         let dir = dir(&root);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("wide.md"), &text).unwrap();
         let read_back = read(&root, "wide").expect("the objective must not vanish");
         assert!(!read_back.contains('\u{FFFD}'), "a half character survived");
-        assert!(read_back.starts_with("é"));
-        assert!(read_back.contains("truncated by mx"));
+        assert!(read_back.starts_with("aé"));
+        // The brief copy is the cap plus the marker, which only holds when the
+        // half character was trimmed instead of counted or decoded into the
+        // text.
+        let marker = "\n[...truncated by mx; read the file in full]";
+        assert_eq!(
+            read_back.chars().count(),
+            MAX_BRIEF_CHARS + marker.chars().count(),
+            "the cut must land on whole characters"
+        );
     }
 }

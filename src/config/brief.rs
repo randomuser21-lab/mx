@@ -146,8 +146,11 @@ fn objective_block(vars: &Vars<'_>) -> String {
         vars.objective
     );
     if vars.objective_text.is_empty() {
+        // `read` answers `Some("")` for a document that exists and holds no
+        // text, and `None` for one that was never written; the brief only gets
+        // the text, so it must not claim the stronger of the two.
         let _ = write!(out, 
-            "\n  Its document is {} (not written yet).",
+            "\n  Its document is {} (not written yet, or empty).",
             objective_path.display()
         );
         return out;
