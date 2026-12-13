@@ -273,8 +273,11 @@ pub(crate) fn read_channel_pending(
         // reset prime over the monotone save guard -- otherwise the
         // persisted phantom offset would replay the fresh file forever.
         // A fingerprint mismatch proves a rename happened even when the
-        // fresh file already grew past the stored offset; a plain
-        // truncation keeps the inode and is caught by the size check.
+        // fresh file already grew past the stored offset. A plain truncation
+        // keeps the inode, so it is caught by the size check only while the
+        // file is still shorter than the stored offset: a truncate-and-regrow
+        // past it -- same dev+ino, no rename -- is undetectable here and is a
+        // known gap, not a guarantee.
         warnings.push(format!(
             "{}: truncated, cursor reset",
             display_safe(&read_path.display().to_string(), false)
@@ -290,10 +293,15 @@ pub(crate) fn read_channel_pending(
             );
         }
         start = Cursor::default();
-    } else if 0 < start.byte_offset && start.byte_offset <= size {
+    } else if 0 < start.byte_offset && start.byte_offset < size {
         // An opaque cursor from another channel, or a hand-edited one, can
         // land mid-line. Starting there fabricates a record out of the tail of
         // the previous line, so only a newline boundary is a usable position.
+        // A stored position at EOF is exempt (`< size`, not `<=`): there is
+        // nothing after it to read, and a channel whose last line has no
+        // newline yet -- exactly the outbox `kill --forget` seeds its cursor
+        // at (`path::outbox_eof`) -- would otherwise be "not at a line
+        // boundary", reset to zero and replay the whole predecessor inbox.
         if probe_is_newline(&mut file, start.byte_offset) == Some(false) {
             warnings.push(format!(
                 "{}: cursor is not at a line boundary, reset",
@@ -308,7 +316,7 @@ pub(crate) fn read_channel_pending(
             }
         }
     }
-    let scanned = scan_complete_lines(file, read_path, start)?;
+    let scanned = scan_complete_lines(&mut file, read_path, start)?;
     warnings.extend(scanned.warnings);
     lines.extend(scanned.lines);
     let end = scanned.end;
@@ -416,16 +424,33 @@ fn drain_rotated_tail(
         ));
         drain_start = Cursor::default();
     }
-    match scan_complete_lines(file, &rotated, drain_start) {
-        Ok(scanned) => {
-            warnings.extend(scanned.warnings);
-            scanned.lines
-        }
-        Err(e) => {
-            warnings.push(e);
-            Vec::new()
+    // A `.1` generation can be twice as long as the 4 MiB one scan reads
+    // (`MESSAGE_LOG_MAX` is 8 MiB), and this drain is the last chance to see
+    // those bytes: the caller commits the *fresh* generation's position right
+    // after, so a tail left unread here is never read again. Loop until the
+    // scan stops advancing, bounded by the size of the rotated file.
+    let mut lines = Vec::new();
+    let mut cursor = drain_start;
+    let rounds = rotated_meta.len() / CHANNEL_READ_CAP + 2;
+    for _ in 0..rounds {
+        match scan_complete_lines(&mut file, &rotated, cursor) {
+            Ok(scanned) => {
+                warnings.extend(scanned.warnings);
+                let end = scanned.end;
+                let advanced = end.byte_offset > cursor.byte_offset;
+                lines.extend(scanned.lines);
+                cursor = end;
+                if !advanced {
+                    break;
+                }
+            }
+            Err(e) => {
+                warnings.push(e);
+                break;
+            }
         }
     }
+    lines
 }
 
 struct Scanned {
@@ -440,7 +465,11 @@ struct Scanned {
 /// newline must not be buffered on the host. A line longer than the cap is
 /// skipped rather than reported forever: leaving the cursor on it made one
 /// oversized report hide every later line and froze the unread badge.
-fn scan_complete_lines(mut file: fs::File, path: &Path, start: Cursor) -> Result<Scanned, String> {
+fn scan_complete_lines(
+    file: &mut fs::File,
+    path: &Path,
+    start: Cursor,
+) -> Result<Scanned, String> {
     const MAX_SKIPS: usize = 64;
     let cannot_read = |e: &std::io::Error| {
         format!(
@@ -463,7 +492,7 @@ fn scan_complete_lines(mut file: fs::File, path: &Path, start: Cursor) -> Result
                 display_safe(&e.to_string(), false)
             )
         })?;
-        (&mut file)
+        (&mut *file)
             .take(CHANNEL_READ_CAP)
             .read_to_end(&mut buffer)
             .map_err(|e| cannot_read(&e))?;
@@ -524,8 +553,9 @@ fn scan_complete_lines(mut file: fs::File, path: &Path, start: Cursor) -> Result
     let mut lines = Vec::new();
     let mut number = start.last_line + 1;
     // Each line is parsed straight out of the read buffer and its text is built
-    // once: no second copy, and the renderer emits that text verbatim instead of
-    // re-serializing a second `Json` tree (see `InboxLine::render_json`).
+    // once. The text is the human path's copy; `InboxLine::render_json` builds
+    // the JSON path from the parsed value instead (see its own comment), so this
+    // String is not a second serialization the renderer has to compare against.
     // `split_inclusive` keeps the \n on the chunk, so the tail is the line
     // without it.
     for chunk in buffer[..complete].split_inclusive(|b| *b == b'\n') {

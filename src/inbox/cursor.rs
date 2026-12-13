@@ -384,30 +384,38 @@ fn channel_file_stem(file_name: &str) -> Option<&str> {
     {
         return Some(stem);
     }
-    for suffix in [".inbox.cursor", ".messages.cursor"] {
-        if let Some(stem) = base.strip_suffix(suffix) {
-            return Some(stem);
-        }
+    // The inbox cursors (`.inbox.cursor`, `.inbox.<reader>.cursor`) are
+    // deliberately NOT sweepable, even though they share the shape: at forget
+    // time `kill --forget` seeds them at the outbox's EOF so a successor under
+    // the same name cannot replay the predecessor's lines (LC-07), and the
+    // outbox itself is never deleted. The record is gone by then, so a sweep
+    // that treated "no record" as "orphan" would silently un-bound the
+    // incarnation after an hour and replay the whole predecessor inbox. The
+    // seed files are a few dozen bytes each and a reused name overwrites them;
+    // `kill --forget` and `Cursor::forget_incarnation` remove them when the
+    // outbox goes away.
+    if let Some(stem) = base.strip_suffix(".messages.cursor") {
+        return Some(stem);
     }
-    if base.ends_with(".cursor") {
-        for separator in [".inbox.", ".messages."] {
-            if let Some(pos) = base.find(separator) {
-                return Some(&base[..pos]);
-            }
+    if let Some(pos) = base.find(".messages.") {
+        if base.ends_with(".cursor") {
+            return Some(&base[..pos]);
         }
     }
     None
 }
 
-/// Drop the channel files whose stem has no matching record: the cursors
-/// (`.inbox.cursor`, `.messages.cursor`, per-reader variants, `.lock`
-/// companions) and the message log with its rotated tail. A crash between
-/// `kill --forget` and the file removal (or a record removed by an older
-/// version) otherwise leaves host state no reader will ever consult -- a
-/// forgotten worker's log costs up to 8 MiB live plus 8 MiB in `.1`. The live
-/// stems come from one listing; anything not in that set is an orphan. Scope
-/// stays `.mx/workers/`: a worker's `sandbox/` and its `OUTBOX.jsonl` are
-/// user-visible workspace mx never truncates or deletes (LC-07).
+/// Drop the message-channel files whose stem has no matching record: the
+/// `.messages.cursor` (legacy and per-reader variants, `.lock` companions) and
+/// the message log with its rotated tail. A crash between `kill --forget` and
+/// the file removal (or a record removed by an older version) otherwise leaves
+/// host state no reader will ever consult -- a forgotten worker's log costs up
+/// to 8 MiB live plus 8 MiB in `.1`. The live stems come from one listing;
+/// anything not in that set is an orphan. Scope stays `.mx/workers/`: a
+/// worker's `sandbox/` and its `OUTBOX.jsonl` are user-visible workspace mx
+/// never truncates or deletes (LC-07), and this sweep leaves the inbox cursors
+/// alone because `kill --forget` seeds them as the incarnation bound
+/// (see [`channel_file_stem`]).
 ///
 /// Removing a log is not a delivery loss: the at-least-once rule covers
 /// readers that exist, and a log whose stem has no record has no possible
@@ -678,8 +686,10 @@ pub(super) fn save_cursor_after_generation_reset(
 }
 
 /// Generation-reset save that also records the new channel generation, so
-/// the next read of this reader can prove whether the file it opens is
-/// the file its cursor was computed against.
+/// the next read of this reader can tell an append from a rotation. The
+/// fingerprint is (device, inode): it proves a rename happened, and it does
+/// NOT move when the file is truncated in place, so a channel truncated and
+/// regrown past the stored offset is indistinguishable from an append here.
 pub(super) fn save_cursor_after_generation_reset_with_generation(
     root: &Path,
     cursor_file: &Path,
@@ -699,12 +709,18 @@ fn save_cursor_inner(
     registry::ensure_state(root)?;
     // Monotone, unless `generation_reset`: the persisted cursor never
     // moves backward within a generation. The scan in `read_channel_pending`
-    // runs under the per-(emitter, reader) lock (see `lock_cursor`), so
-    // the only writers racing this save are legacy/direct saves; the
+    // runs under the per-(emitter, reader) lock (see `lock_cursor`), so the
     // re-read here keeps whichever is further along (`Cursor` orders by
     // `byte_offset` then `last_line`). This makes the save the second,
-    // still-serialized half of the RMW. A generation reset bypasses the
-    // guard entirely: see `save_cursor_after_generation_reset`.
+    // still-serialized half of the RMW. Two writers are outside that lock and
+    // the guard does not order them: `Cursor::forget_incarnation` seeds every
+    // cursor of the name at the outbox EOF while holding only the registry
+    // lock (it cannot take the pair lock there without inverting the lock
+    // order), and a reset save primes over the guard by design. Within one
+    // generation the guard only ever sees saves that already agree, because
+    // the scan and the save hold the pair lock from load to commit. A
+    // generation reset bypasses the guard entirely: see
+    // `save_cursor_after_generation_reset`.
     let cursor = if generation_reset {
         cursor
     } else {
@@ -821,6 +837,13 @@ mod tests {
         let fresh_log = log_path(&root, "fresh");
         fs::write(&fresh_log, "{\"text\":\"racing spawn\"}\n").unwrap();
 
+        // The cursor `kill --forget` seeds at the outbox EOF is the incarnation
+        // bound for a successor (LC-07), and the record it belonged to is gone
+        // by then: the sweep must not read "no record" as "orphan" here.
+        let seed = cursor_path(&root, "gone");
+        fs::write(&seed, "{\n  \"byte_offset\": 12,\n  \"last_line\": 1\n}\n").unwrap();
+        backdate(&seed);
+
         gc_cursors(&root);
 
         assert!(live_log.is_file(), "a live worker keeps its log");
@@ -834,6 +857,10 @@ mod tests {
             "a dead stem's rotated log is swept"
         );
         assert!(outbox.is_file(), "the sandbox outbox is never swept");
+        assert!(
+            seed.is_file(),
+            "the LC-07 incarnation seed outlives the record it was written for"
+        );
         assert!(
             fresh_log.is_file(),
             "the one-hour age bar protects a fresh log"

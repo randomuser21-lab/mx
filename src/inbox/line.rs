@@ -14,10 +14,10 @@ pub(crate) const MAX_ARTIFACT: usize = 512;
 
 /// One complete outbox line.
 ///
-/// The line keeps the bytes it was written with plus its parsed form. The text is
-/// built once, from the read buffer, and is the only copy: rendering emits those
-/// bytes verbatim instead of re-serializing the `Json` tree a second time, which
-/// is what made a full read cost ~13 allocations per line.
+/// The line keeps the bytes it was written with plus its parsed form. Both are
+/// built once, from the read buffer: `text` is the human path's copy (and the
+/// malformed-line fallback), while `render_json` builds the JSON path from the
+/// parsed value, so a line is serialized once whichever path is taken.
 #[derive(Clone, Debug)]
 pub(crate) struct InboxLine {
     /// 1-based line number in OUTBOX.jsonl.
@@ -55,10 +55,10 @@ impl InboxLine {
     /// `String` per line only to copy it. The bytes are identical to
     /// `to_json`.
     ///
-    /// A well-formed line is emitted as the text it was written with: the reader
-    /// only has to reproduce the line, not re-serialize it. A foreign line whose
-    /// bytes are not the compact form `Json::to_json` would produce is still
-    /// normalized, and a malformed line stays `null`.
+    /// A well-formed line is emitted as the parsed value rendered compactly, not
+    /// as the bytes it was written with: a foreign line (extra spacing, a
+    /// different key order, an escaped character) comes back normalized, and a
+    /// malformed line stays `null`. `text` is deliberately not consulted here.
     fn render_json(&self, out: &mut String) {
         use std::fmt::Write as _;
         // `write!` into a `String` is infallible.
@@ -132,8 +132,11 @@ pub(crate) struct ResultLine<'a> {
 
 /// The `{"kind":"result",...}` line a worker appends when it finishes.
 ///
-/// Every field is always written, even empty: a parent parses this, and a key
-/// that disappears when it is empty turns a read into a presence check.
+/// Every field is always written, even empty -- except `artifact`, which is
+/// omitted when the worker passed none. That exception is deliberate (it keeps a
+/// plain result short) and it is the only one: a parent parses this, and a key
+/// that disappears when it is empty would otherwise turn a read into a presence
+/// check.
 pub(crate) fn result_line(result: &ResultLine<'_>) -> String {
     use std::fmt::Write as _;
     // One buffer for the whole line: the files array used to be a `Vec<String>`
