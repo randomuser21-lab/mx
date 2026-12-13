@@ -2,7 +2,7 @@
 
 mx runs each agent in its own tmux session with its own harness, and controls it
 through the `mx` binary alone. There is no server to connect to, no tool list to
-advertise and no per-harness wiring: every worker, in every harness, has the
+advertise and no per-harness tool wiring: every worker, in every harness, has the
 same handle — `mx` on its PATH, a worker name, and the environment variables mx
 exports at spawn. `mx install <harness>` writes the project instructions block
 and nothing else.
