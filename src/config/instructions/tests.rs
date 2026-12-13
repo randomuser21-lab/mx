@@ -206,7 +206,7 @@ fn no_surface_advertises_a_tool_control_surface() {
         ),
     ];
     surfaces.extend(
-        crate::help::compiled_texts()
+        crate::vocabulary::help::compiled_texts()
             .into_iter()
             .map(|(name, text)| (name.to_string(), text.to_string())),
     );

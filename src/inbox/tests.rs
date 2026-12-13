@@ -1090,7 +1090,7 @@ fn remove_cursor_removes_every_reader_cursor_and_lock() {
     for file in &files {
         assert!(file.exists(), "{} must exist before removal", file.display());
     }
-    remove_cursor(&root, "w").unwrap();
+    super::cursor::remove_cursor(&root, "w").unwrap();
     for file in &files {
         assert!(!file.exists(), "{} must be removed", file.display());
         assert!(!with_lock(file).exists(), "{} must be removed", with_lock(file).display());

@@ -688,8 +688,8 @@ the name does not inherit the predecessor's results.
 
 | Concern | File |
 |---|---|
-| Verb table: aliases, flags, free-text arity, help index, brief command list | `src/cli/surface.rs` |
-| Static help pages, the text `--help` prints | `src/help.rs` |
+| Verb table: aliases, flags, free-text arity, help index, brief command list | `src/vocabulary/surface.rs` |
+| Static help pages, the text `--help` prints | `src/vocabulary/help.rs` |
 | Verb dispatch and global options | `src/cli/dispatch.rs`, `src/cli/globals.rs` |
 | Spawn, team spawn, restart, kill, wait, status transitions | `src/worker/`, `src/commands/spawn.rs`, `src/commands/lifecycle.rs`, `src/commands/status.rs` |
 | Caller resolution (pane tty, env fallback) and launch environment | `src/worker/identity.rs`, `src/worker/spawn_support.rs` |

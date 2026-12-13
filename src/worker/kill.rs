@@ -222,15 +222,19 @@ fn kill_impl(
                 }
             }
             remove_status_channel(root, name, true)?;
-            // No record means no worker directory and no harness: a
-            // custom-directory incarnation's outbox cannot be seeded at
-            // EOF here (the recorded path does exactly that), but the
-            // name-keyed channel state and the per-worker files an older mx
-            // wrote (the Codex trust profile, the Claude MCP json) can still
-            // be purged by their derived names -- each is a no-op when
-            // absent and none touches the user's shared config
-            // (LC-07/LC-10 limits).
-            crate::inbox::remove_cursor(root, name)?;
+            // No record means no recorded worker directory: the project root
+            // is the one directory mx can still assume (a worker spawned
+            // without `--dir`). The outbox there is kept by policy, so the
+            // cursor is moved to its EOF rather than dropped -- removing it let
+            // a same-name successor replay the predecessor's result lines. With
+            // no outbox at that path, or one mx cannot vouch for, the cursors
+            // are dropped exactly as before (best effort: a forget with no
+            // record must still complete).
+            Cursor::seed_or_drop_cursors(root, name, root);
+            // The name-keyed channel state and the per-worker files an older mx
+            // wrote (the Codex trust profile, the Claude MCP json) are still
+            // purged by their derived names -- each is a no-op when absent and
+            // none touches the user's shared config (LC-07/LC-10 limits).
             crate::messages::forget(root, name)?;
             crate::harness::builtins::codex::purge_codex_profile(root, name)?;
             crate::harness::builtins::claude::purge_claude_mcp_config(root, name)?;

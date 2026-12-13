@@ -7,11 +7,9 @@
 mod dispatch;
 mod globals;
 mod resolve_root;
-mod socket;
-pub(crate) mod surface;
 
 pub(crate) use dispatch::run;
 // Only the `commands` tests ask for the hint; dispatch itself is the caller.
 #[cfg(test)]
-pub(crate) use dispatch::unimplemented_worker_hint;
-pub(crate) use socket::socket_for;
+pub(crate) use crate::vocabulary::help::unimplemented_worker_hint;
+

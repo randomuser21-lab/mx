@@ -4446,3 +4446,48 @@ fn doctor_points_at_install_when_the_block_is_missing() {
     assert!(ok);
     assert!(!out.contains("no <!-- mx:begin -->"), "{out}");
 }
+
+/// `kill --forget` on a name whose record is already gone still keeps the
+/// outbox (policy: `sandbox/` is the worker's workspace), so dropping the
+/// cursor let a same-name successor replay the predecessor's result lines.
+/// With no record the project root is the only directory mx can assume, and the
+/// cursor is moved to the outbox's EOF there.
+#[test]
+fn a_record_less_forget_seeds_the_cursor_instead_of_dropping_it() {
+    let p = Project::new("forget-seed");
+    write_config(&p.dir);
+    let outbox = p.dir.join("sandbox/ghost/OUTBOX.jsonl");
+    fs::create_dir_all(outbox.parent().unwrap()).unwrap();
+    let lines = "{\"summary\":\"old result\",\"ok\":true}\n";
+    fs::write(&outbox, lines).unwrap();
+
+    let (ok, _, err) = p.run(&["worker", "kill", "ghost", "--forget"]);
+    assert!(ok, "{err}");
+
+    let workers = p.dir.join(".mx/workers");
+    let cursor = fs::read_dir(&workers)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.to_str()
+                .is_some_and(|name| name.ends_with(".inbox.cursor"))
+        })
+        .unwrap_or_else(|| panic!("no cursor written under {}", workers.display()));
+    // The persisted cursor is plain JSON (`{"byte_offset":N,...}`), so the
+    // offset is read directly instead of pinning an encoder.
+    let saved = fs::read_to_string(&cursor).unwrap();
+    let offset = saved
+        .split("\"byte_offset\":")
+        .nth(1)
+        .map(|rest| rest.trim_start().chars().take_while(char::is_ascii_digit).collect::<String>())
+        .unwrap_or_default();
+    assert_eq!(
+        offset,
+        lines.len().to_string(),
+        "the cursor was not seeded at the outbox EOF ({}): {saved}",
+        cursor.display()
+    );
+}

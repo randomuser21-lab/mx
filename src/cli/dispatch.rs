@@ -3,8 +3,9 @@
 
 use super::globals::{extract_globals, strip_if_safe, Globals};
 use super::resolve_root::resolve_root;
-use super::socket::socket_for;
-use super::surface;
+use crate::config::socket_for;
+use crate::vocabulary::help::unimplemented_worker_hint;
+use crate::vocabulary::surface;
 use crate::commands::{
     cmd_approve, cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_deny,
     cmd_doctor, cmd_feedback, cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
@@ -14,7 +15,7 @@ use crate::commands::{
 };
 use crate::config::{self, Config};
 use crate::dashboard::run_tui;
-use crate::help::{flag_page, page_for, ORCHESTRATOR_SKILL_HELP};
+use crate::vocabulary::help::{flag_page, page_for, ORCHESTRATOR_SKILL_HELP};
 use crate::tmux::Tmux;
 use crate::{log, master, skill, util};
 use std::path::{Path, PathBuf};
@@ -42,24 +43,6 @@ fn answer_help(path: &[String]) -> Result<i32, String> {
     // their page.
     print!("{}", page_for(path)?);
     Ok(0)
-}
-
-/// Explain the subcommands agents expect from the broader mx specification.
-/// Answering "unknown subcommand" alone reads like a typo; naming the feature
-/// as not-yet-implemented is what stops a source dive.
-pub(crate) fn unimplemented_worker_hint(sub: &str) -> &'static str {
-    match sub {
-        "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
-        // Plausible inventions from the tool vocabulary: name the verb that
-        // does the job instead of leaving the reader with a typo.
-        "stop" => "\n\n  to close a worker use `mx worker kill NAME`",
-        "logs" => "\n\n  to read a terminal use `mx worker capture NAME`",
-        "result" => {
-            "\n\n  a result is read with `mx worker inbox NAME` and written with `mx worker submit-result`"
-        }
-        "show" | "info" => "\n\n  use `mx worker status NAME` to read one worker",
-        _ => "",
-    }
 }
 
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {

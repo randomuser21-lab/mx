@@ -2,7 +2,7 @@
 //! tmux, every enabled harness (binary, login, codex flags),
 //! and the worker/session counts. Only doctor's own problems fail the command.
 
-use crate::cli::socket_for;
+use crate::config::socket_for;
 use crate::config::Config;
 use crate::registry;
 use crate::tmux::Tmux;

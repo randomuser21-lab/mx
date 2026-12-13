@@ -91,12 +91,12 @@ pub(crate) fn capability_cli_lines() -> Vec<String> {
     // The spellings come from the command table, so this text cannot name a
     // verb or a flag the parser does not accept.
     let example = |path: &str| {
-        crate::cli::surface::verb(path)
+        crate::vocabulary::surface::verb(path)
             .map(|v| v.example)
             .unwrap_or_default()
     };
     let command = |path: &str| {
-        crate::cli::surface::verb(path)
+        crate::vocabulary::surface::verb(path)
             .map(|v| format!("mx {}", v.path))
             .unwrap_or_default()
     };

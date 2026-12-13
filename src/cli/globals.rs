@@ -11,7 +11,7 @@
 /// from the documented rule (`help.rs` promised the strip for every no-free-text
 /// command while the list omitted `submit-result`, `messages`, `approve`,
 /// `deny` and `spawn-team`).
-use super::surface;
+use crate::vocabulary::surface;
 
 pub(super) struct Globals {
     pub(super) root: Option<String>,
@@ -198,8 +198,8 @@ pub(super) fn extract_globals(args: &[String]) -> Result<Globals, String> {
 
 #[cfg(test)]
 mod strip_tests {
-    use crate::cli::surface;
-    use crate::help::page_for;
+    use crate::vocabulary::surface;
+    use crate::vocabulary::help::page_for;
 
     // The command table is the source of truth for which commands exist and
     // which of them take free text; `help.rs` renders the same rows. These

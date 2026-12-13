@@ -2,6 +2,8 @@ mod brief;
 mod build;
 pub(crate) mod instructions;
 mod parse;
+mod socket;
+pub(crate) use socket::socket_for;
 mod spec;
 mod value;
 

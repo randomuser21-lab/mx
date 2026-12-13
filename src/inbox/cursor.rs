@@ -157,59 +157,86 @@ impl Cursor {
     /// channel incarnation, and the inbox module surface
     /// (`crate::inbox::Cursor`) is already re-exported.
     pub(crate) fn forget_incarnation(root: &Path, worker: &Worker) -> Result<(), String> {
-        match super::path::outbox_eof(worker)? {
+        Self::forget_incarnation_at(root, &worker.name, &worker.dir)
+    }
+
+    /// The same incarnation bound from a name and a directory instead of a
+    /// record, for the forget path that has no record left to ask (`kill
+    /// --forget` on a name whose record is already gone). The outbox is kept
+    /// by policy, so dropping the cursor file there let a same-name successor
+    /// replay the predecessor's result lines: the cursor is moved to the EOF
+    /// instead, and only dropped when there is no outbox to seed past.
+    pub(crate) fn forget_incarnation_at(
+        root: &Path,
+        name: &str,
+        dir: &Path,
+    ) -> Result<(), String> {
+        match super::path::outbox_eof_at(name, dir)? {
             Some((byte_offset, last_line)) => {
-                let cursor = Cursor {
-                    byte_offset,
-                    last_line,
-                };
-                // Seed with the outbox's generation fingerprint too, so the
-                // successor's first read matches generations instead of
-                // falling back to the legacy offset-only checks.
-                let generation = match fs::metadata(super::path::outbox_path(worker)) {
-                    Ok(meta) => {
-                        #[cfg(unix)]
-                        let generation = Some(generation_fingerprint(&meta));
-                        #[cfg(not(unix))]
-                        let generation = generation_fingerprint(&meta);
-                        generation
-                    }
-                    Err(_) => None,
-                };
+                let generation = outbox_generation_at(name, dir);
+                Self::seed_cursors(root, name, Cursor { byte_offset, last_line }, generation)
+            }
+            None => remove_cursor(root, name),
+        }
+    }
+
+    /// Best-effort variant for a forget that must not fail on a stale outbox
+    /// nobody can vouch for: a seeding error is logged and the cursors are
+    /// dropped, exactly as the record-less forget did before.
+    pub(crate) fn seed_or_drop_cursors(root: &Path, name: &str, dir: &Path) {
+        let bound = super::path::outbox_eof_at(name, dir);
+        let result = match bound {
+            Ok(Some((byte_offset, last_line))) => {
+                let generation = outbox_generation_at(name, dir);
+                Self::seed_cursors(root, name, Cursor { byte_offset, last_line }, generation)
+            }
+            Ok(None) => remove_cursor(root, name),
+            Err(e) => {
+                crate::log::warning("forget", &e);
+                remove_cursor(root, name)
+            }
+        };
+        if let Err(e) = result {
+            crate::log::warning("forget", &e);
+        }
+    }
+
+    /// Move the legacy cursor and every per-reader cursor already on disk to
+    /// this outbox position. A reader with no cursor file yet cannot be seeded
+    /// (forget cannot invent reader identities it has never seen); its first
+    /// read after a respawn replays the kept outbox from the start, exactly as
+    /// a first-ever read does.
+    fn seed_cursors(
+        root: &Path,
+        name: &str,
+        cursor: Cursor,
+        generation: Option<u64>,
+    ) -> Result<(), String> {
+        save_cursor_after_generation_reset_with_generation(
+            root,
+            &cursor_path(root, name),
+            cursor.clone(),
+            generation,
+        )?;
+        let prefix = format!("{}.inbox.", registry::file_stem(name));
+        let Ok(entries) = fs::read_dir(registry::workers_dir(root)) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if file_name.starts_with(&prefix) && file_name.ends_with(".cursor") {
                 save_cursor_after_generation_reset_with_generation(
                     root,
-                    &cursor_path(root, &worker.name),
-                    cursor,
+                    &entry.path(),
+                    cursor.clone(),
                     generation,
                 )?;
-                // Every per-reader cursor already on disk is bound the same
-                // way, so a reader who has read before cannot replay this
-                // incarnation to the successor. A reader with no cursor
-                // file yet cannot be seeded (forget cannot invent reader
-                // identities it has never seen); its first read after a
-                // respawn replays the kept outbox from the start, exactly
-                // as a first-ever read does today.
-                let prefix = format!("{}.inbox.", registry::file_stem(&worker.name));
-                if let Ok(entries) = fs::read_dir(registry::workers_dir(root)) {
-                    for entry in entries.flatten() {
-                        let file_name = entry.file_name();
-                        let Some(file_name) = file_name.to_str() else {
-                            continue;
-                        };
-                        if file_name.starts_with(&prefix) && file_name.ends_with(".cursor") {
-                            save_cursor_after_generation_reset_with_generation(
-                                root,
-                                &entry.path(),
-                                cursor,
-                                generation,
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
             }
-            None => remove_cursor(root, &worker.name),
         }
+        Ok(())
     }
 }
 
@@ -288,6 +315,22 @@ pub(super) fn lock_cursor(root: &Path, cursor_file: &Path) -> Result<CursorLockG
 /// moves it to `<path>.1` while the fresh file gets a new one, and a
 /// replacement-by-rename likewise lands on a new inode (created while the
 /// old file still existed, so the number cannot be a reuse of the old one).
+/// The generation fingerprint of a kept outbox, from a name and directory.
+/// Mirrors what the recording path derives from a `Worker`, for the forget that
+/// has no record left to ask.
+fn outbox_generation_at(name: &str, dir: &Path) -> Option<u64> {
+    match fs::metadata(super::path::outbox_path_into_for(name, dir)) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            let generation = Some(generation_fingerprint(&meta));
+            #[cfg(not(unix))]
+            let generation = generation_fingerprint(&meta);
+            generation
+        }
+        Err(_) => None,
+    }
+}
+
 /// On unix the hash itself; on platforms without inode numbers there is
 /// no fingerprint (`None`), where generation detection falls back to the
 /// legacy offset-past-EOF check. Callers holding an `Option<u64>`

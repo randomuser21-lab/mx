@@ -3,7 +3,7 @@
 //! `--` finishes, so a printed token is never free before the caller starts.
 
 use super::{unknown_option, ArgCursor};
-use crate::help::LOCK_HELP;
+use crate::vocabulary::help::LOCK_HELP;
 use crate::lock;
 use crate::util;
 use std::io::IsTerminal;

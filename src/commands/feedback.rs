@@ -5,7 +5,7 @@
 use super::caller::caller_name;
 use super::write_json_array;
 use super::{unknown_option, ArgCursor};
-use crate::help::FEEDBACK_HELP;
+use crate::vocabulary::help::FEEDBACK_HELP;
 use crate::registry;
 use crate::util::{self, shorten_path};
 use std::io::Write;

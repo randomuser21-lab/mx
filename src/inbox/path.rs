@@ -52,9 +52,16 @@ pub(crate) fn has_outbox(worker: &Worker) -> bool {
 /// hardening of `append_line_path` and `registry::record_io`: a worker owns its
 /// sandbox and could swap the file for a symlink (seeding from a host file) or
 /// a FIFO (blocking the forget) between the two calls.
-pub(super) fn outbox_eof(worker: &Worker) -> Result<Option<(u64, u64)>, String> {
+/// The outbox for a name and directory, without a record: the forget path that
+/// runs after the record is gone still knows both.
+pub(super) fn outbox_path_into_for(name: &str, dir: &Path) -> PathBuf {
+    crate::util::outbox_path_into(name, dir)
+}
+
+/// [`outbox_eof`] from a name and a directory.
+pub(super) fn outbox_eof_at(name: &str, dir: &Path) -> Result<Option<(u64, u64)>, String> {
     use std::io::Read as _;
-    let path = outbox_path(worker);
+    let path = outbox_path_into_for(name, dir);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

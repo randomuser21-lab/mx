@@ -45,7 +45,6 @@ mod docs;
 mod feed;
 mod feedback;
 mod harness;
-mod help;
 mod inbox;
 mod lock;
 mod log;
@@ -59,6 +58,7 @@ mod term;
 mod tmux;
 mod tui;
 mod util;
+mod vocabulary;
 mod worker;
 
 use std::env;

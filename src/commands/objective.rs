@@ -2,7 +2,7 @@
 //! workers answers to, written by the orchestrator and read at spawn time.
 
 use super::{unknown_option, write_json_array, ArgCursor};
-use crate::help::OBJECTIVE_HELP;
+use crate::vocabulary::help::OBJECTIVE_HELP;
 use crate::registry;
 use crate::util::{self, shorten_path};
 use std::io::Write;

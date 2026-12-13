@@ -80,7 +80,7 @@ const fn flag(name: &'static str, takes_value: bool) -> Flag {
     (name, takes_value)
 }
 
-use crate::help::{
+use crate::vocabulary::help::{
     BACK_HELP, CONFIG_HELP, DASHBOARD_HELP, DOCS_HELP, DOCTOR_HELP, FEEDBACK_HELP, HELP,
     HISTORY_HELP,
     INIT_HELP, INSTALL_HELP, LOCK_HELP, LOG_HELP, MASTER_HELP, MODELS_HELP, OBJECTIVE_HELP, ORCHESTRATOR_PROMPT_HELP, ORCHESTRATOR_SKILL_HELP, RESTORE_HELP, WORKER_HELP,
@@ -1101,7 +1101,7 @@ fn index_line(line: &str) -> String {
     // A usage line spilling the accepted values (the harness list of `mx
     // install`) carries a marker filled from the built-in registry; the table
     // holds no second copy of that list.
-    let line = crate::help::expand_harnesses(line);
+    let line = crate::vocabulary::help::expand_harnesses(line);
     if line.starts_with(char::is_whitespace) {
         format!("  {line}")
     } else {

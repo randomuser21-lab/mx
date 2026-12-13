@@ -6,7 +6,7 @@
 //! is described with one and the same verb everywhere.
 
 use super::*;
-use crate::help::DASHBOARD_HELP;
+use crate::vocabulary::help::DASHBOARD_HELP;
 
 /// The keys one help-table column names, split the way a reader parses it:
 /// a comma or a slash separates alternatives. `/` is itself a key, so it

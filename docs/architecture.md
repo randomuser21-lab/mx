@@ -13,7 +13,7 @@ end to find where a change belongs.
   dashboard leaves sessions running. There is no mx daemon.
 - **By default, one project root = one registry = one tmux socket.** A linked
   git worktree is its own root and therefore its own dashboard world.
-- **CLI text is the interface.** The static help pages in `src/help.rs` are
+- **CLI text is the interface.** The static help pages in `src/vocabulary/help.rs` are
   authoritative and answer before config loading.
 - **The CLI is the whole control surface.** mx once also shipped a stdio tool
   server and a per-harness tool allowlist; the project owner had both removed,
@@ -29,7 +29,7 @@ argv
   -> resolve root: --root > MX_PROJECT > nearest .git / .mx
   -> load config: compiled defaults < global < project
   -> dispatch
-       |-- static help page                        (src/help.rs)
+       |-- static help page                        (src/vocabulary/help.rs)
        |-- worker / registry / tmux verbs          (src/worker/ et al.)
        |-- mx install: the project instructions block (src/config/instructions.rs,
        |               file chosen by HarnessSpec::instructions_file)
@@ -70,9 +70,9 @@ the directory; read `mod.rs` first, then the submodule the task names.
 |---|---:|---|---|
 | `src/main.rs` | 97 | crate root: `mod` declarations + `main`; all CLI logic lives in `cli/` | adding a module, or the top-level entry |
 | `src/cli/` | 2392 | argv, global options (the post-command strip takes its value flags from the command table), dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
-| `src/cli/surface.rs` | — | the one command table: canonical path, aliases (documented/hidden), flags, free-text arity, usage, page | adding a verb, an alias, a flag, or a command-list line anywhere |
+| `src/vocabulary/surface.rs` | 1373 | the one command table: canonical path, aliases (documented/hidden), flags, free-text arity, usage, page | adding a verb, an alias, a flag, or a command-list line anywhere |
 | `src/commands/` | 4347 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
-| `src/help.rs` | 1822 | the static help pages and the one `page_for` resolver; they answer before config loads, and the command vocabulary itself lives in `cli::surface` | adding a command's `--help`, or fixing what an option list promises |
+| `src/vocabulary/help.rs` | 1822 | the static help pages and the one `page_for` resolver; they answer before config loads, alongside the table in `vocabulary::surface` — the two form one level that `config`, `harness` and `commands` all read | adding a command's `--help`, or fixing what an option list promises |
 | `src/skill.rs` | 52 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
 | `src/dashboard/` | 3182 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw | changing what a tick does or how the list is refreshed |
 | `src/tui/` | 5034 | dashboard `App` state, `handle_key` (`keys`), filter/tree/state, and `tui/paint/` (compose/paint, rows, overlays) | changing keys, state, screen flow, layout or styling |
@@ -81,6 +81,7 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/registry/` | 5512 | `Worker` record, JSON store, flock, tree order, legacy records, status channels, snapshot memo, and the per-store `root` marker naming the project it holds | changing the record shape, listing, ordering, persistence, or self-reports |
 | `src/tmux/` | 2138 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/docs.rs` | 200 | the documentation compiled into the binary: `mx docs [TOPIC]` prints `docs/*.md` with no checkout, no config and no network | adding a doc topic, or changing what `mx docs` prints |
+| `src/vocabulary/` | 3195 | the command vocabulary: the verb table (`surface.rs`) and the static pages (`help.rs`), which reference each other and nothing above them | adding a verb, a flag or a page |
 | `src/config/` | 3013 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, the worker brief and the project instructions block (`instructions.rs`), built-in harness names in that block | adding an arg, placeholder, or config key, or changing what `mx install` writes |
 | `src/harness/` | 1946 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, the instructions file it reads, login marker) + the `BUILTINS` registry, the single source of the harness list every surface renders; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
 | `src/feedback/` | 468 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record; the only human channel left | changing what a problem report stores or where it lands |
@@ -171,7 +172,7 @@ same list minus `objective`) -- still cycles, still not a DAG.
 
 | Task | Start | Then | Pinned by |
 |---|---|---|---|
-| Add or change a CLI command/flag | `src/cli/surface.rs` row + `src/help.rs` page, `src/cli/` parser and dispatch | the `cmd_*` body in `src/commands/` | `tests/` command tests |
+| Add or change a CLI command/flag | `src/vocabulary/surface.rs` row + `src/vocabulary/help.rs` page, `src/cli/` parser and dispatch | the `cmd_*` body in `src/commands/` | `tests/` command tests |
 | Change spawn/restart argv, env, launch flags | `src/worker/` | `src/config/` placeholders | fake tmux log assertions |
 | Change a worker record or `list --json` | `src/registry/` | `src/commands/` JSON output | `tests/` JSON shape |
 | Change tmux behavior | `src/tmux/` | - | command tests |
@@ -380,7 +381,7 @@ the previous dashboard produced no frame at all within 6 s.
   verb gates it. Its file is machine-wide (`XDG_DATA_HOME`, else
   `~/.local/share`, overridable by `MX_FEEDBACK_FILE`), never inside a project's
   `.mx`; reading it back is refused to a worker (CLI identity, not policy).
-- **Static help is the interface.** A missing flag is answered by `src/help.rs`
+- **Static help is the interface.** A missing flag is answered by `src/vocabulary/help.rs`
   help text, not by guessing from the parser. Update both together: the flags a
   row accepts live in `cli::surface`, and `every_parsed_flag_is_on_its_page`
   fails the build when a page stops naming one of them.

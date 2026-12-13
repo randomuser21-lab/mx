@@ -3,7 +3,7 @@
 //! for.
 //!
 //! The pages are hand-wrapped text, one constant per topic. The vocabulary
-//! above them lives in one place: [`crate::cli::surface`], whose `VERBS`,
+//! above them lives in one place: [`super::surface`], whose `VERBS`,
 //! `GROUPS` and alias fields name every topic, render the index and the alias
 //! paragraph, and answer the "did you mean" candidates. This module only
 //! resolves a path to a page ([`page_for`], [`flag_page`]) or to the
@@ -1079,7 +1079,7 @@ Examples:
 pub(crate) fn index() -> &'static str {
     static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PAGE.get_or_init(|| {
-        HELP.replace(INDEX_MARKER, &crate::cli::surface::index_lines().join("\n"))
+        HELP.replace(INDEX_MARKER, &crate::vocabulary::surface::index_lines().join("\n"))
             .replace(ALIASES_MARKER, &alias_block())
     })
 }
@@ -1091,7 +1091,7 @@ fn alias_block() -> String {
     let mut out = String::from(
         "Aliases work from the top level (`mx <word>`) and inside `mx worker <word>`:\n",
     );
-    for verb in crate::cli::surface::VERBS {
+    for verb in crate::vocabulary::surface::VERBS {
         if verb.aliases.is_empty() {
             continue;
         }
@@ -1106,7 +1106,7 @@ fn alias_block() -> String {
             } else {
                 format!("mx {alias}")
             };
-            let text = if crate::cli::surface::is_hidden_alias(verb, alias) {
+            let text = if crate::vocabulary::surface::is_hidden_alias(verb, alias) {
                 format!("({text})")
             } else {
                 format!("`{text}`")
@@ -1117,7 +1117,7 @@ fn alias_block() -> String {
         }
         out.push_str(&format!("  mx {:<22} {}\n", verb.path, shown.join(", ")));
     }
-    for group in crate::cli::surface::GROUPS {
+    for group in crate::vocabulary::surface::GROUPS {
         if group.aliases.is_empty() {
             continue;
         }
@@ -1136,7 +1136,7 @@ fn alias_block() -> String {
 
 /// Substitute the runtime markers a page carries. Pages are static text; the
 /// index, alias and harness lists are the only parts built from other modules
-/// ([`crate::cli::surface`] and [`harness_names`]), so a page with none is
+/// ([`super::surface`] and [`harness_names`]), so a page with none is
 /// returned untouched.
 fn render(page: &'static str) -> &'static str {
     if page.contains(INDEX_MARKER) || page.contains(ALIASES_MARKER) {
@@ -1147,7 +1147,7 @@ fn render(page: &'static str) -> &'static str {
         return PAGE.get_or_init(|| {
             page.replace(
                 WORKER_INDEX_MARKER,
-                &crate::cli::surface::worker_index_lines().join("\n"),
+                &crate::vocabulary::surface::worker_index_lines().join("\n"),
             )
         });
     }
@@ -1191,23 +1191,23 @@ pub(crate) fn page_for(path: &[String]) -> Result<&'static str, String> {
         return Ok(index());
     };
     let rest = &path[1..];
-    if let Some(group) = crate::cli::surface::group_name(first) {
+    if let Some(group) = crate::vocabulary::surface::group_name(first) {
         return match rest {
             // A group word always has a page: `GROUPS` carries the const it
             // prints, so the `unwrap_or` fallback could never be taken.
             [] => Ok(render(
-                crate::cli::surface::group_page(group).expect("a group has a page"),
+                crate::vocabulary::surface::group_page(group).expect("a group has a page"),
             )),
             // One lookup for both groups: a worker subcommand is the row
             // `worker <sub>`, which `verb` resolves through the table's own
             // aliases, so the worker branch this replaces restated it.
-            [sub] => crate::cli::surface::verb(&format!("{group} {sub}"))
+            [sub] => crate::vocabulary::surface::verb(&format!("{group} {sub}"))
                 .map(|v| render(v.page))
                 .ok_or_else(|| unknown_topic(path)),
             _ => Err(unknown_topic(path)),
         };
     }
-    let Some(verb) = crate::cli::surface::top_level_verb(first) else {
+    let Some(verb) = crate::vocabulary::surface::top_level_verb(first) else {
         return Err(unknown_topic(path));
     };
     // A top-level leaf command ignores an extra word (`mx help log anything`
@@ -1224,19 +1224,19 @@ pub(crate) fn page_for(path: &[String]) -> Result<&'static str, String> {
 fn unknown_topic(path: &[String]) -> String {
     let first = path.first().map_or("", String::as_str);
     let (token, prefix, candidates): (&str, String, Vec<&'static str>) =
-        if let Some(group) = crate::cli::surface::group_name(first) {
+        if let Some(group) = crate::vocabulary::surface::group_name(first) {
             path.get(1).map_or_else(
-                || (first, "mx ".to_string(), crate::cli::surface::top_level_spellings()),
+                || (first, "mx ".to_string(), crate::vocabulary::surface::top_level_spellings()),
                 |sub| {
                     (
                         sub.as_str(),
                         format!("mx {group} "),
-                        crate::cli::surface::group_spellings(group),
+                        crate::vocabulary::surface::group_spellings(group),
                     )
                 },
             )
         } else {
-            (first, "mx ".to_string(), crate::cli::surface::top_level_spellings())
+            (first, "mx ".to_string(), crate::vocabulary::surface::top_level_spellings())
         };
     let suggestion = crate::util::did_you_mean(token, &candidates)
         .map_or_else(String::new, |best| {
@@ -1262,12 +1262,12 @@ pub(crate) fn flag_page(args: &[String]) -> Result<Option<&'static str>, String>
     if first == "--help" || first == "-h" {
         return Ok(Some(index()));
     }
-    if let Some(group) = crate::cli::surface::group_name(first) {
+    if let Some(group) = crate::vocabulary::surface::group_name(first) {
         if let Some(second) = args.get(1).map(String::as_str) {
             let full = format!("{group} {second}");
-            if let Some(verb) = crate::cli::surface::verb(&full) {
+            if let Some(verb) = crate::vocabulary::surface::verb(&full) {
                 return Ok(
-                    crate::cli::surface::help_query(verb, &args[2..]).map(|_| ())
+                    crate::vocabulary::surface::help_query(verb, &args[2..]).map(|_| ())
                         .and_then(|()| page_for(&args[..2]).ok()),
                 );
             }
@@ -1281,7 +1281,7 @@ pub(crate) fn flag_page(args: &[String]) -> Result<Option<&'static str>, String>
         }
         return Ok(None);
     }
-    let Some(verb) = crate::cli::surface::verb(first) else {
+    let Some(verb) = crate::vocabulary::surface::verb(first) else {
         return Ok(args
             .iter()
             .position(|a| a == "--help" || a == "-h")
@@ -1289,7 +1289,7 @@ pub(crate) fn flag_page(args: &[String]) -> Result<Option<&'static str>, String>
             .map(|pos| page_for(&args[..pos]))
             .transpose()?);
     };
-    Ok(crate::cli::surface::help_query(verb, &args[1..])
+    Ok(crate::vocabulary::surface::help_query(verb, &args[1..])
         .and_then(|_| page_for(&args[..1]).ok()))
 }
 
@@ -1496,13 +1496,13 @@ mod tests {
     #[test]
     fn no_rendered_page_leaks_a_marker() {
         let mut pages = vec![index().to_string()];
-        for verb in crate::cli::surface::VERBS {
+        for verb in crate::vocabulary::surface::VERBS {
             pages.push(render(verb.page).to_string());
         }
-        for group in crate::cli::surface::GROUPS {
+        for group in crate::vocabulary::surface::GROUPS {
             pages.push(render(group.page).to_string());
         }
-        pages.extend(crate::cli::surface::index_lines());
+        pages.extend(crate::vocabulary::surface::index_lines());
         for page in pages {
             assert!(
                 !page.contains("<!--MX_"),
@@ -1516,7 +1516,7 @@ mod tests {
     /// place a command is registered, so a typo in one shows up here.
     #[test]
     fn every_table_entry_reaches_its_page() {
-        for verb in crate::cli::surface::VERBS {
+        for verb in crate::vocabulary::surface::VERBS {
             let words: Vec<&str> = verb.path.split(' ').collect();
             assert_eq!(
                 page_for(&path(&words)),
@@ -1545,7 +1545,7 @@ mod tests {
                 );
             }
         }
-        for group in crate::cli::surface::GROUPS {
+        for group in crate::vocabulary::surface::GROUPS {
             assert_eq!(page_for(&path(&[group.path])), Ok(render(group.page)));
             assert_eq!(
                 flag_page(&path(&[group.path, "--help"])),
@@ -1757,11 +1757,11 @@ mod tests {
     /// they are user-facing text and are scanned for removed surfaces.
     fn doc_texts() -> Vec<(&'static str, &'static str)> {
         vec![
-            ("docs/agent-tools.md", include_str!("../docs/agent-tools.md")),
-            ("docs/architecture.md", include_str!("../docs/architecture.md")),
-            ("docs/dev-workflow.md", include_str!("../docs/dev-workflow.md")),
-            ("docs/sharp-edges.md", include_str!("../docs/sharp-edges.md")),
-            ("AGENTS.md", include_str!("../AGENTS.md")),
+            ("docs/agent-tools.md", include_str!("../../docs/agent-tools.md")),
+            ("docs/architecture.md", include_str!("../../docs/architecture.md")),
+            ("docs/dev-workflow.md", include_str!("../../docs/dev-workflow.md")),
+            ("docs/sharp-edges.md", include_str!("../../docs/sharp-edges.md")),
+            ("AGENTS.md", include_str!("../../AGENTS.md")),
         ]
     }
 
@@ -1892,32 +1892,32 @@ mod tests {
         let Some(first) = words.first() else {
             return false;
         };
-        if crate::cli::surface::group_name(first).is_some() {
+        if crate::vocabulary::surface::group_name(first).is_some() {
             return match words.get(1) {
                 None => true,
                 Some(second) if second.starts_with('-') => true,
                 Some(second) => {
                     let sub = second.split('|').next().unwrap_or(second);
-                    let group = crate::cli::surface::group_name(first).expect("checked");
-                    crate::cli::surface::verb(&format!("{group} {sub}")).is_some()
+                    let group = crate::vocabulary::surface::group_name(first).expect("checked");
+                    crate::vocabulary::surface::verb(&format!("{group} {sub}")).is_some()
                 }
             };
         }
-        crate::cli::surface::top_level_verb(first).is_some()
+        crate::vocabulary::surface::top_level_verb(first).is_some()
     }
 
     /// The verb a mention names, group word included.
-    fn resolve_mention(words: &[String]) -> Option<&'static crate::cli::surface::Verb> {
+    fn resolve_mention(words: &[String]) -> Option<&'static crate::vocabulary::surface::Verb> {
         let first = words.first()?.as_str();
-        if let Some(group) = crate::cli::surface::group_name(first) {
+        if let Some(group) = crate::vocabulary::surface::group_name(first) {
             let second = words.get(1)?.as_str();
             if second.starts_with('-') {
                 return None;
             }
             let sub = second.split('|').next().unwrap_or(second);
-            return crate::cli::surface::verb(&format!("{group} {sub}"));
+            return crate::vocabulary::surface::verb(&format!("{group} {sub}"));
         }
-        crate::cli::surface::top_level_verb(first)
+        crate::vocabulary::surface::top_level_verb(first)
     }
 
     /// The words after an `mx ` on a line, up to two, cleaned of Markdown and
@@ -2019,7 +2019,7 @@ mod tests {
 
     fn declared_flags() -> Vec<&'static str> {
         let mut flags = GLOBAL_FLAGS.to_vec();
-        for verb in crate::cli::surface::VERBS {
+        for verb in crate::vocabulary::surface::VERBS {
             for (name, _) in verb.flags {
                 flags.push(name);
             }
@@ -2035,7 +2035,7 @@ mod tests {
     #[test]
     fn every_parsed_flag_is_on_its_page() {
         let mut missing = Vec::new();
-        for verb in crate::cli::surface::VERBS {
+        for verb in crate::vocabulary::surface::VERBS {
             let words: Vec<String> = verb.path.split(' ').map(String::from).collect();
             let page = page_for(&words).expect("every verb in the table has a page");
             for (flag, _) in verb.flags {
@@ -2098,4 +2098,22 @@ mod tests {
         assert!(text_problems("t", "  mx worker list --json --help").is_empty());
     }
 
+}
+
+/// Explain the subcommands agents expect from the broader mx specification.
+/// Answering "unknown subcommand" alone reads like a typo; naming the feature
+/// as not-yet-implemented is what stops a source dive.
+pub(crate) fn unimplemented_worker_hint(sub: &str) -> &'static str {
+    match sub {
+        "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
+        // Plausible inventions from the tool vocabulary: name the verb that
+        // does the job instead of leaving the reader with a typo.
+        "stop" => "\n\n  to close a worker use `mx worker kill NAME`",
+        "logs" => "\n\n  to read a terminal use `mx worker capture NAME`",
+        "result" => {
+            "\n\n  a result is read with `mx worker inbox NAME` and written with `mx worker submit-result`"
+        }
+        "show" | "info" => "\n\n  use `mx worker status NAME` to read one worker",
+        _ => "",
+    }
 }

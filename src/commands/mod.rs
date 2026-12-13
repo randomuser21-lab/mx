@@ -167,7 +167,7 @@ pub(crate) fn unknown_option(command: &str, arg: &str, hint: &str) -> String {
 /// `did you mean` for a group subcommand (`mx objective lst`), read from the
 /// command table so every group suggests from its own vocabulary.
 pub(crate) fn subcommand_suggestion(group: &str, sub: &str) -> String {
-    crate::util::did_you_mean(sub, &crate::cli::surface::group_spellings(group)).map_or_else(
+    crate::util::did_you_mean(sub, &crate::vocabulary::surface::group_spellings(group)).map_or_else(
         String::new,
         |best| format!("\n\n  did you mean `mx {group} {best}`?"),
     )
@@ -222,8 +222,8 @@ mod cli_tests {
     use super::channel::outside_channel_scope;
     use super::status::{submit_ok_value, STATUS_USAGE};
     use super::*;
-    use crate::cli::unimplemented_worker_hint;
-    use crate::help::{flag_page, page_for};
+    use crate::vocabulary::help::unimplemented_worker_hint;
+    use crate::vocabulary::help::{flag_page, page_for};
     use std::collections::HashSet;
 
     #[test]

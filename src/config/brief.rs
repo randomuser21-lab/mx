@@ -155,7 +155,7 @@ Configuration: run `mx config` for the project file in effect. By default
 <root>/.mx/config.toml; the local path applies only with
 MX_STATE_MODE=local.
 "#,
-        commands = crate::cli::surface::brief_lines().join("\n")
+        commands = crate::vocabulary::surface::brief_lines().join("\n")
     )
 }
 

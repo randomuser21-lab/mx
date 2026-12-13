@@ -47,10 +47,17 @@ Fixed since the audits:
   slot-0: a holder already has that flock, and `flock` is per open file
   description, so re-opening it blocks on ourselves until the acquire timeout).
 
+- **layering M3**: `cli/surface.rs` and `help.rs` are one module, `src/vocabulary/`
+  (the table and the pages it renders). `commands`, `config` and `cli` read it
+  from below instead of reaching up into the dispatcher's namespace, and
+  `unimplemented_worker_hint` moved next to the pages. `socket_for` moved to
+  `config`, so nothing outside `cli` imports `cli` any more.
+
 Open, in the order the audits recommend:
 
-1. `layering` M3 (`surface.rs` + `help.rs` as a `vocabulary` level) — the last
-   move, and the only one that touches the pinned help/flag tests.
+1. The architecture moves are done (M1–M5). What is left is the tests slice:
+   a clock seam for `worker wait` (the largest flake reduction), the attach
+   path, and the 19 unexercised tmux failure branches.
 2. `state` C6 (`remove_cursor` without the pair lock). **Deliberately not
    fixed**: every caller already holds the registry lock, and the reader takes
    the pair lock first, so adding it here would invert the documented order and

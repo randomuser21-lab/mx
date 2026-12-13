@@ -40,7 +40,7 @@ mod read;
 mod tests;
 
 pub(crate) use append::append_line;
-pub(crate) use cursor::{cursor_path_for_reader, gc_cursors, remove_cursor, Cursor, ReaderKey};
+pub(crate) use cursor::{cursor_path_for_reader, gc_cursors, Cursor, ReaderKey};
 pub(crate) use line::{result_line, InboxLine, Options, Outcome, ResultLine};
 pub(crate) use path::{has_outbox, outbox_path};
 pub(crate) use read::PendingRead;
